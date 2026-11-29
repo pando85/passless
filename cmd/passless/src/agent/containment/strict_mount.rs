@@ -238,7 +238,6 @@ fn walk_tree(
 
 fn validate_aliases(mounts: &[MountSpec], forbidden: &[PathBuf]) -> io::Result<()> {
     let mut protected = HashSet::<Inode>::new();
-    let mut devices = HashSet::new();
     for path in forbidden {
         if fs::canonicalize(path)? != *path {
             return Err(invalid(format!(
@@ -248,7 +247,6 @@ fn validate_aliases(mounts: &[MountSpec], forbidden: &[PathBuf]) -> io::Result<(
         }
         walk_tree(path, |_, meta| {
             protected.insert((meta.dev(), meta.ino()));
-            devices.insert(meta.dev());
             Ok(true)
         })?;
     }
@@ -260,9 +258,18 @@ fn validate_aliases(mounts: &[MountSpec], forbidden: &[PathBuf]) -> io::Result<(
                     path.display()
                 )));
             }
-            // With nested mounts forbidden, a different device cannot contain
-            // an inode alias of the protected tree.
-            Ok(devices.contains(&meta.dev()))
+            // A directory bind is recursive; a socket nested inside it
+            // would grant communication without explicit socket authorization.
+            let kind = meta.file_type();
+            let explicit_socket =
+                path == mount.path && matches!(mount.access, MountAccess::ConnectSocket { .. });
+            if !(kind.is_dir() || kind.is_file() || kind.is_symlink() || explicit_socket) {
+                return Err(invalid(format!(
+                    "unexpected special file in mount tree: {}",
+                    path.display()
+                )));
+            }
+            Ok(true)
         })?;
     }
     Ok(())
@@ -465,12 +472,12 @@ mod tests {
 
     #[test]
     fn sockets_require_explicit_communication_access() {
+        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("socket");
         let _listener = UnixListener::bind(&socket).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o660)).unwrap();
         let meta = fs::symlink_metadata(&socket).unwrap();
         let mut mount = MountSpec {
@@ -494,6 +501,12 @@ mod tests {
         let args = plan.bwrap_args();
         assert!(args.contains(&OsString::from("--ro-bind")));
         assert!(args.contains(&socket.into_os_string()));
+        let directory = MountSpec {
+            path: dir.path().to_path_buf(),
+            owner: meta.uid(),
+            access: MountAccess::ReadOnly,
+        };
+        assert!(validate_aliases(&[directory], &[]).is_err());
     }
 
     #[test]
@@ -542,6 +555,25 @@ mod tests {
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let uid = 65534;
         let gid = 65534;
+        let setup = super::super::HardenedChildSetup {
+            target_uid: uid,
+            target_gid: gid,
+            daemon_uid: 0,
+            daemon_gid: 0,
+            rlimit_nofile: 1024,
+            rlimit_nproc: 4096,
+            rlimit_core: 0,
+            rlimit_as: libc::RLIM_INFINITY,
+            bind_parent_death: true,
+        };
+        let parent = std::process::id() as libc::pid_t;
+        let harden = |command: &mut Command| {
+            let setup = setup.clone();
+            command.env_clear().env("PATH", "/usr/bin:/bin");
+            // SAFETY: apply is the same async-signal-safe pre-exec setup
+            // used by the real distinct-UID launcher.
+            unsafe { command.pre_exec(move || setup.apply(&[0, 1, 2], parent)) };
+        };
         let fixture = tempfile::tempdir_in("/run").unwrap();
         fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let workspace = fixture.path().join("workspace");
@@ -553,18 +585,14 @@ mod tests {
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
 
         // Positive control: DAC alone permits the same UID to read this file.
-        assert!(
-            Command::new("/bin/sh")
-                .arg("-c")
-                .arg("test -r \"$1\"")
-                .arg("sh")
-                .arg(&secret)
-                .uid(uid)
-                .gid(gid)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let mut control = Command::new("/bin/sh");
+        control
+            .arg("-c")
+            .arg("test -r \"$1\" && cat \"$1\" >/dev/null")
+            .arg("sh")
+            .arg(&secret);
+        harden(&mut control);
+        assert!(control.status().unwrap().success());
 
         let mut mounts = vec![
             spec("/usr", MountAccess::ReadOnly),
@@ -598,7 +626,8 @@ mod tests {
         }
         let plan = RestrictedMountPlan::new(mounts, std::slice::from_ref(&secret), 0, uid).unwrap();
         let bwrap = super::super::find_bwrap(0).expect("trusted Bubblewrap is required");
-        let output = Command::new(bwrap)
+        let mut command = Command::new(bwrap);
+        command
             .args(plan.bwrap_args())
             .args(aliases)
             .arg("--")
@@ -608,11 +637,9 @@ mod tests {
             .arg("test ! -e \"$1\"; test ! -e /dev/uhid; test ! -e /proc/1; printf ok > \"$2/result\"")
             .arg("sh")
             .arg(&secret)
-            .arg(&workspace)
-            .uid(uid)
-            .gid(gid)
-            .output()
-            .unwrap();
+            .arg(&workspace);
+        harden(&mut command);
+        let output = command.output().unwrap();
         assert!(
             output.status.success(),
             "restricted child failed: {}",
