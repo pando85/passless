@@ -18,7 +18,9 @@ pub(super) enum MountAccess {
     ReadOnly,
     ReadWrite,
     /// A socket grants communication, regardless of bind mount flags.
-    ConnectSocket { group: u32 },
+    ConnectSocket {
+        group: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
