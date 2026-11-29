@@ -3320,6 +3320,7 @@ pub(crate) mod tests {
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: passless_core::agent::config::OsIsolation::Standard,
             }
         }
 
