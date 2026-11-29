@@ -1725,11 +1725,11 @@ impl BrowserProcessManager {
                 .leases
                 .get_mut(lease_id)
                 .and_then(|lease| lease.child.as_mut())
-                && let Ok(Some(status)) = child.try_wait()
+                && !matches!(child_exited_unreaped(child.id()), Ok(false))
             {
-                return Err(AttachFailure::Other(format!(
-                    "the browser exited first ({status})"
-                )));
+                return Err(AttachFailure::Other(
+                    "the browser exited first or its state could not be verified".to_string(),
+                ));
             }
             let status = readiness.status(&bearer);
             let attached_without_incognito = status
@@ -1870,17 +1870,10 @@ impl BrowserProcessManager {
                     LeaseState::Active | LeaseState::AuthenticationPending
                 )
             {
-                if let Some(ref mut child) = lease.child {
-                    match child.try_wait() {
-                        Ok(Some(_)) => {
-                            lease.child_reaped = true;
-                            continue;
-                        }
-                        Ok(None) => {}
-                        Err(_) => {
-                            continue;
-                        }
-                    }
+                if let Some(ref child) = lease.child
+                    && !matches!(child_exited_unreaped(child.id()), Ok(false))
+                {
+                    continue;
                 }
                 if let Some(snapshot) = self.snapshot(&id) {
                     return Some(snapshot);
@@ -2177,10 +2170,16 @@ impl BrowserProcessManager {
                 None => continue,
             };
 
-            match child.try_wait() {
-                Ok(Some(status)) => {
+            match child_exited_unreaped(child.id()) {
+                Ok(true) => {
                     let pid = entry.manifest.pid;
-                    let exit_code = status.code();
+                    let (status, _) = terminate_browser_group(
+                        child,
+                        entry.manifest.pgid,
+                        Duration::ZERO,
+                        self.sigkill_timeout,
+                    );
+                    let exit_code = status.and_then(|status| status.code());
                     entry.child_reaped = true;
                     entry.child = None;
                     entry.cdp = None;
@@ -2190,7 +2189,7 @@ impl BrowserProcessManager {
                         exit_code,
                     });
                 }
-                Ok(None) => {}
+                Ok(false) => {}
                 Err(_) => {
                     let pid = entry.manifest.pid;
                     entry.child_reaped = true;
@@ -3278,9 +3277,11 @@ fn seed_incognito_access_in(
 }
 
 fn ensure_browser_running(child: &mut Child) -> Result<(), LaunchError> {
-    match child.try_wait() {
-        Ok(Some(status)) => Err(LaunchError::BrowserExitedBeforeCdp(status.to_string())),
-        Ok(None) => Ok(()),
+    match child_exited_unreaped(child.id()) {
+        Ok(true) => Err(LaunchError::BrowserExitedBeforeCdp(
+            "browser process exited".to_string(),
+        )),
+        Ok(false) => Ok(()),
         Err(e) => Err(LaunchError::SpawnFailed(format!(
             "failed to query browser process during CDP discovery: {}",
             e
