@@ -5,9 +5,11 @@
 //! until the principal identity handshake, browser resources and fail-closed
 //! lifecycle are integrated and exercised under distinct UIDs.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -15,6 +17,8 @@ use std::path::{Component, Path, PathBuf};
 pub(super) enum MountAccess {
     ReadOnly,
     ReadWrite,
+    /// A socket grants communication, regardless of bind mount flags.
+    ConnectSocket { group: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +60,10 @@ fn overlap(a: &Path, b: &Path) -> bool {
 fn validate_layout(mounts: &[MountSpec], forbidden: &[PathBuf]) -> io::Result<()> {
     for path in forbidden {
         if !normalized(path) {
-            return Err(invalid(format!("invalid forbidden path: {}", path.display())));
+            return Err(invalid(format!(
+                "invalid forbidden path: {}",
+                path.display()
+            )));
         }
     }
     for (i, mount) in mounts.iter().enumerate() {
@@ -95,10 +102,9 @@ fn validate_layout(mounts: &[MountSpec], forbidden: &[PathBuf]) -> io::Result<()
 /// sources and user-writable ancestors; a future pinned-FD mount path can
 /// support additional layouts without relaxing these checks.
 ///
-/// This validates names, ownership and ordinary mode bits, not host mount
-/// aliases, hard links or the contents of an operator-authorized directory.
-/// The caller must supply the complete protected-path inventory and use
-/// trusted, non-overlapping mount trees. Host root is trusted.
+/// This checks the source name and ordinary mode bits. The caller must also
+/// validate mount topology and protected inode aliases. Host root is trusted.
+/// These checks are snapshots, not a substitute for pinned sources at launch.
 fn validate_source(mount: &MountSpec, daemon_uid: u32) -> io::Result<()> {
     let parents = mount.path.ancestors().skip(1).collect::<Vec<_>>();
     for parent in parents.into_iter().rev() {
@@ -113,17 +119,151 @@ fn validate_source(mount: &MountSpec, daemon_uid: u32) -> io::Result<()> {
             )));
         }
     }
+    validate_leaf(mount)
+}
+
+fn validate_leaf(mount: &MountSpec) -> io::Result<()> {
     let path = &mount.path;
     let meta = fs::symlink_metadata(path)?;
     let kind = meta.file_type();
-    if !(kind.is_dir() || kind.is_file() || kind.is_socket())
-        || meta.uid() != mount.owner
-        || meta.mode() & 0o022 != 0
-    {
+    let permitted = match mount.access {
+        MountAccess::ConnectSocket { group } => {
+            kind.is_socket() && meta.gid() == group && meta.mode() & 0o002 == 0
+        }
+        MountAccess::ReadOnly | MountAccess::ReadWrite => {
+            (kind.is_dir() || kind.is_file()) && meta.mode() & 0o022 == 0
+        }
+    };
+    if !permitted || meta.uid() != mount.owner {
         return Err(invalid(format!(
             "unexpected mount source type, owner or permissions: {}",
             path.display()
         )));
+    }
+    Ok(())
+}
+
+/// Decode mountinfo's octal escapes without losing non-UTF-8 path bytes.
+fn mountinfo_path(field: &[u8]) -> io::Result<PathBuf> {
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] != b'\\' {
+            result.push(field[i]);
+            i += 1;
+            continue;
+        }
+        let decoded = match field.get(i + 1..i + 4) {
+            Some(b"040") => b' ',
+            Some(b"011") => b'\t',
+            Some(b"012") => b'\n',
+            Some(b"134") => b'\\',
+            _ => return Err(invalid("invalid mountinfo path escape")),
+        };
+        result.push(decoded);
+        i += 4;
+    }
+    let path = PathBuf::from(OsString::from_vec(result));
+    if !normalized(&path) {
+        return Err(invalid("non-normalized mountinfo path"));
+    }
+    Ok(path)
+}
+
+#[derive(Debug)]
+struct MountEntry {
+    root: PathBuf,
+    point: PathBuf,
+}
+
+fn parse_mountinfo(data: &[u8]) -> io::Result<Vec<MountEntry>> {
+    let mut entries = Vec::new();
+    for line in data
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let fields: Vec<_> = line.split(|byte| *byte == b' ').collect();
+        if fields.len() < 10 || !fields[6..].contains(&b"-".as_slice()) {
+            return Err(invalid("malformed mountinfo"));
+        }
+        entries.push(MountEntry {
+            root: mountinfo_path(fields[3])?,
+            point: mountinfo_path(fields[4])?,
+        });
+    }
+    if !entries.iter().any(|entry| entry.point == Path::new("/")) {
+        return Err(invalid("mountinfo has no root mount"));
+    }
+    Ok(entries)
+}
+
+/// Bubblewrap binds recursively. Reject nested mounts and conservatively reject
+/// sources reached through a subtree mount (including bind-mounted aliases).
+/// This may reject legitimate subvolume layouts; do not silently relax it.
+fn validate_topology(path: &Path, entries: &[MountEntry]) -> io::Result<()> {
+    for entry in entries {
+        if (entry.point != path && entry.point.starts_with(path))
+            || (path.starts_with(&entry.point) && entry.root != Path::new("/"))
+        {
+            return Err(invalid(format!(
+                "unsupported mount topology at {} for {}",
+                entry.point.display(),
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+type Inode = (u64, u64);
+
+/// Walk without following symlinks. This is a conservative preflight snapshot:
+/// a hostile writer can still race a later bind, so it must not be used as the
+/// only launch-time protection.
+fn walk_tree(
+    root: &Path,
+    mut visit: impl FnMut(&Path, &fs::Metadata) -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path)?;
+        if visit(&path, &meta)? && meta.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_aliases(mounts: &[MountSpec], forbidden: &[PathBuf]) -> io::Result<()> {
+    let mut protected = HashSet::<Inode>::new();
+    let mut devices = HashSet::new();
+    for path in forbidden {
+        if fs::canonicalize(path)? != *path {
+            return Err(invalid(format!(
+                "non-canonical protected path: {}",
+                path.display()
+            )));
+        }
+        walk_tree(path, |_, meta| {
+            protected.insert((meta.dev(), meta.ino()));
+            devices.insert(meta.dev());
+            Ok(true)
+        })?;
+    }
+    for mount in mounts {
+        walk_tree(&mount.path, |path, meta| {
+            if protected.contains(&(meta.dev(), meta.ino())) {
+                return Err(invalid(format!(
+                    "mount exposes a protected inode: {}",
+                    path.display()
+                )));
+            }
+            // With nested mounts forbidden, a different device cannot contain
+            // an inode alias of the protected tree.
+            Ok(devices.contains(&meta.dev()))
+        })?;
     }
     Ok(())
 }
@@ -138,7 +278,9 @@ impl RestrictedMountPlan {
         target_uid: u32,
     ) -> io::Result<Self> {
         if daemon_uid != 0 || target_uid == 0 || target_uid == daemon_uid {
-            return Err(invalid("strict mounts require a root daemon and distinct non-root UID"));
+            return Err(invalid(
+                "strict mounts require a root daemon and distinct non-root UID",
+            ));
         }
         validate_layout(&mounts, forbidden)?;
         for mount in &mounts {
@@ -148,17 +290,22 @@ impl RestrictedMountPlan {
                     mount.path.display()
                 )));
             }
-            if mount.access == MountAccess::ReadOnly
-                && mount.owner != daemon_uid
-                && mount.owner != target_uid
-            {
+            if mount.owner != daemon_uid && mount.owner != target_uid {
                 return Err(invalid(format!(
-                    "read-only mount has an unrelated owner: {}",
+                    "mount has an unrelated owner: {}",
                     mount.path.display()
                 )));
             }
             validate_source(mount, daemon_uid)?;
         }
+        let topology = parse_mountinfo(&fs::read("/proc/self/mountinfo")?)?;
+        for path in forbidden
+            .iter()
+            .chain(mounts.iter().map(|mount| &mount.path))
+        {
+            validate_topology(path, &topology)?;
+        }
+        validate_aliases(&mounts, forbidden)?;
         Ok(Self { mounts })
     }
 
@@ -167,13 +314,21 @@ impl RestrictedMountPlan {
     /// executable and descriptor policy. No host /proc is mounted here:
     /// process visibility and PID-namespace lifecycle are separate work.
     pub(super) fn bwrap_args(&self) -> Vec<OsString> {
-        let mut args = ["--dev", "/dev", "--tmpfs", "/tmp", "--die-with-parent", "--chdir", "/"]
-            .into_iter()
-            .map(OsString::from)
-            .collect::<Vec<_>>();
+        let mut args = [
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--die-with-parent",
+            "--chdir",
+            "/",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
         for mount in &self.mounts {
             args.push(OsString::from(match mount.access {
-                MountAccess::ReadOnly => "--ro-bind",
+                MountAccess::ReadOnly | MountAccess::ConnectSocket { .. } => "--ro-bind",
                 MountAccess::ReadWrite => "--bind",
             }));
             args.push(mount.path.as_os_str().to_owned());
@@ -198,14 +353,20 @@ mod tests {
     #[test]
     fn rejects_root_relative_and_non_normalized_paths() {
         for path in ["/", "relative", "/usr/../etc", "/usr/./bin", "/usr//bin"] {
-            assert!(validate_layout(&[spec(path, MountAccess::ReadOnly)], &[]).is_err(), "{path}");
+            assert!(
+                validate_layout(&[spec(path, MountAccess::ReadOnly)], &[]).is_err(),
+                "{path}"
+            );
         }
     }
 
     #[test]
     fn rejects_host_virtual_filesystems() {
         for path in ["/dev", "/dev/uhid", "/proc/1", "/sys", "/tmp/workspace"] {
-            assert!(validate_layout(&[spec(path, MountAccess::ReadOnly)], &[]).is_err(), "{path}");
+            assert!(
+                validate_layout(&[spec(path, MountAccess::ReadOnly)], &[]).is_err(),
+                "{path}"
+            );
         }
     }
 
@@ -213,9 +374,18 @@ mod tests {
     fn rejects_both_directions_of_protected_path_overlap() {
         let denied = vec![PathBuf::from("/var/lib/passless")];
         for path in ["/var", "/var/lib/passless", "/var/lib/passless/agent"] {
-            assert!(validate_layout(&[spec(path, MountAccess::ReadOnly)], &denied).is_err(), "{path}");
+            assert!(
+                validate_layout(&[spec(path, MountAccess::ReadOnly)], &denied).is_err(),
+                "{path}"
+            );
         }
-        assert!(validate_layout(&[spec("/var/lib/passless-work", MountAccess::ReadOnly)], &denied).is_ok());
+        assert!(
+            validate_layout(
+                &[spec("/var/lib/passless-work", MountAccess::ReadOnly)],
+                &denied
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -236,13 +406,15 @@ mod tests {
 
     #[test]
     fn refuses_writable_daemon_resource_even_before_mounting() {
-        assert!(RestrictedMountPlan::new(
-            vec![spec("/var/lib/work", MountAccess::ReadWrite)],
-            &[],
-            0,
-            1001,
-        )
-        .is_err());
+        assert!(
+            RestrictedMountPlan::new(
+                vec![spec("/var/lib/work", MountAccess::ReadWrite)],
+                &[],
+                0,
+                1001,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -260,6 +432,71 @@ mod tests {
     }
 
     #[test]
+    fn topology_rejects_recursive_mounts_and_subtree_aliases() {
+        let data = b"1 0 8:1 / / rw - ext4 /dev/sda rw\n\
+                     2 1 8:1 /protected /alias rw - ext4 /dev/sda rw\n\
+                     3 1 0:42 / /allowed/nested\\040mount rw - tmpfs tmpfs rw\n";
+        let entries = parse_mountinfo(data).unwrap();
+        assert!(validate_topology(Path::new("/allowed"), &entries).is_err());
+        assert!(validate_topology(Path::new("/alias/file"), &entries).is_err());
+        assert!(validate_topology(Path::new("/safe"), &entries).is_ok());
+        assert_eq!(entries[2].point, Path::new("/allowed/nested mount"));
+        assert!(parse_mountinfo(b"broken").is_err());
+        assert!(mountinfo_path(b"/bad\\123").is_err());
+    }
+
+    #[test]
+    fn rejects_protected_hardlink_but_accepts_unrelated_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        let allowed = dir.path().join("allowed");
+        fs::write(&secret, "protected").unwrap();
+        fs::create_dir(&allowed).unwrap();
+        fs::write(allowed.join("ordinary"), "allowed").unwrap();
+        let mounts = [MountSpec {
+            path: allowed.clone(),
+            owner: 0,
+            access: MountAccess::ReadOnly,
+        }];
+        assert!(validate_aliases(&mounts, std::slice::from_ref(&secret)).is_ok());
+        fs::hard_link(&secret, allowed.join("alias")).unwrap();
+        assert!(validate_aliases(&mounts, &[secret]).is_err());
+    }
+
+    #[test]
+    fn sockets_require_explicit_communication_access() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o660)).unwrap();
+        let meta = fs::symlink_metadata(&socket).unwrap();
+        let mut mount = MountSpec {
+            path: socket.clone(),
+            owner: meta.uid(),
+            access: MountAccess::ReadOnly,
+        };
+        assert!(validate_leaf(&mount).is_err());
+        mount.access = MountAccess::ReadWrite;
+        assert!(validate_leaf(&mount).is_err());
+        mount.access = MountAccess::ConnectSocket { group: meta.gid() };
+        assert!(validate_leaf(&mount).is_ok());
+        mount.access = MountAccess::ConnectSocket {
+            group: meta.gid().wrapping_add(1),
+        };
+        assert!(validate_leaf(&mount).is_err());
+        mount.access = MountAccess::ConnectSocket { group: meta.gid() };
+        let plan = RestrictedMountPlan {
+            mounts: vec![mount],
+        };
+        let args = plan.bwrap_args();
+        assert!(args.contains(&OsString::from("--ro-bind")));
+        assert!(args.contains(&socket.into_os_string()));
+    }
+
+    #[test]
     fn bwrap_arguments_have_no_root_bind_or_optional_mount() {
         // Argument compilation is independent of host paths in this unit test.
         let plan = RestrictedMountPlan {
@@ -273,8 +510,19 @@ mod tests {
         assert_eq!(
             args,
             [
-                "--dev", "/dev", "--tmpfs", "/tmp", "--die-with-parent", "--chdir", "/",
-                "--ro-bind", "/usr", "/usr", "--bind", "/var/lib/agent-work", "/var/lib/agent-work",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--die-with-parent",
+                "--chdir",
+                "/",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--bind",
+                "/var/lib/agent-work",
+                "/var/lib/agent-work",
             ]
         );
         assert!(!args.contains(&"--dev-bind"));
@@ -305,16 +553,18 @@ mod tests {
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
 
         // Positive control: DAC alone permits the same UID to read this file.
-        assert!(Command::new("/bin/sh")
-            .arg("-c")
-            .arg("test -r \"$1\"")
-            .arg("sh")
-            .arg(&secret)
-            .uid(uid)
-            .gid(gid)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg("test -r \"$1\"")
+                .arg("sh")
+                .arg(&secret)
+                .uid(uid)
+                .gid(gid)
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let mut mounts = vec![
             spec("/usr", MountAccess::ReadOnly),
@@ -346,8 +596,7 @@ mod tests {
                 other => panic!("unexpected system path {name}: {other:?}"),
             }
         }
-        let plan = RestrictedMountPlan::new(mounts, std::slice::from_ref(&secret), 0, uid)
-            .unwrap();
+        let plan = RestrictedMountPlan::new(mounts, std::slice::from_ref(&secret), 0, uid).unwrap();
         let bwrap = super::super::find_bwrap(0).expect("trusted Bubblewrap is required");
         let output = Command::new(bwrap)
             .args(plan.bwrap_args())
@@ -371,5 +620,4 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(workspace.join("result")).unwrap(), "ok");
     }
-
 }
