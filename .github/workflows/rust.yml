@@ -134,6 +134,15 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH="$GITHUB_WORKSPACE/target/agent-e2e-cache/ms-playwright" \
             node node_modules/playwright-core/cli.js install --with-deps chromium
 
+      - name: Run strict mount planner tests and distinct-UID kernel probe
+        shell: bash
+        run: |
+          cargo test -p passless-rs --features agent --bin passless strict_mount
+          test_bin=$(cargo test -p passless-rs --features agent --bin passless --no-run --message-format=json | \
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "passless" and .profile.test and .executable != null) | .executable')
+          test -n "$test_bin" && test -x "$test_bin"
+          sudo "$test_bin" distinct_uid_mount_boundary --ignored --nocapture
+
       - name: Run agent E2E (CI subset)
         run: make test-agent-e2e
 
