@@ -1325,16 +1325,16 @@ impl BrowserProcessManager {
                 );
             }
         }
-        let proc_identity = read_process_identity(pid).ok_or_else(|| {
-            LaunchError::SpawnFailed(format!(
+        let Some(proc_identity) = read_process_identity(pid) else {
+            terminate_failed_browser_spawn(&mut child);
+            return Err(LaunchError::SpawnFailed(format!(
                 "failed to read identity of spawned pid {} (cgroup/start_time unavailable)",
                 pid
-            ))
-        })?;
+            )));
+        };
 
         if !proc_identity.is_valid() {
-            let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            let _ = child.wait();
+            terminate_failed_browser_spawn(&mut child);
             return Err(LaunchError::SpawnFailed(format!(
                 "spawned pid {} has invalid identity (empty cgroup or zero start_time)",
                 pid
@@ -1356,7 +1356,10 @@ impl BrowserProcessManager {
             ttl_monotonic_secs: login_clamped.as_secs(),
         };
 
-        write_manifest_atomic(&lease_dir, &runtime_dir, &manifest)?;
+        if let Err(error) = write_manifest_atomic(&lease_dir, &runtime_dir, &manifest) {
+            terminate_failed_browser_spawn(&mut child);
+            return Err(error);
+        }
 
         let (daemon_endpoints, consumed_pipes) = if let Some(cdp) = cdp_pipes {
             let endpoints = DaemonCdpEndpoints {
@@ -1521,52 +1524,8 @@ impl BrowserProcessManager {
         let pgid = entry.manifest.pgid;
         let start = Instant::now();
 
-        signal_process_group(pgid, libc::SIGTERM);
-
-        let sigterm_deadline = start + self.sigterm_timeout;
-        let mut exit_status = None;
-
-        loop {
-            let mut status: libc::c_int = 0;
-            let ret = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
-            if ret > 0 {
-                exit_status = decode_wait_status(status);
-                break;
-            }
-            if ret < 0 {
-                break;
-            }
-            if Instant::now() >= sigterm_deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        let mut sigkill_sent = false;
-
-        if exit_status.is_none() {
-            if reverify_identity(pid, expected) {
-                signal_process_group(pgid, libc::SIGKILL);
-            }
-            sigkill_sent = true;
-
-            let sigkill_deadline = Instant::now() + self.sigkill_timeout;
-            loop {
-                let mut status: libc::c_int = 0;
-                let ret = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
-                if ret > 0 {
-                    exit_status = decode_wait_status(status);
-                    break;
-                }
-                if ret < 0 {
-                    break;
-                }
-                if Instant::now() >= sigkill_deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
+        let (exit_status, sigkill_sent) =
+            terminate_browser_group(child, pgid, self.sigterm_timeout, self.sigkill_timeout);
 
         entry.child = None;
         entry.cdp = None;
@@ -3329,13 +3288,111 @@ fn ensure_browser_running(child: &mut Child) -> Result<(), LaunchError> {
     }
 }
 
-fn terminate_failed_browser_spawn(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
+/// Observe child exit without reaping the leader. Its PID must remain reserved
+/// until the last group signal has been sent; otherwise a recycled PGID could
+/// designate an unrelated process group.
+fn child_exited_unreaped(pid: u32) -> io::Result<bool> {
+    loop {
+        // SAFETY: waitid fills the zero-initialized siginfo on success.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
-    signal_process_group(child.id(), libc::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
+}
+
+/// Ignore zombies: they cannot execute, and only their new parent can reap
+/// them. The caller retains the unreaped group leader throughout this check.
+fn group_has_live_members(pgid: u32) -> io::Result<bool> {
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+            continue;
+        }
+        let stat = match fs::read(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(error) => return Err(error),
+        };
+        let stat = String::from_utf8_lossy(&stat);
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = fields.split_whitespace();
+        let state = fields.next();
+        let _parent = fields.next();
+        let group = fields.next().and_then(|value| value.parse::<u32>().ok());
+        if group == Some(pgid) && !matches!(state, Some("Z" | "X" | "x")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Kill the whole group, not just its leader. A browser (or bwrap wrapper)
+/// can exit on TERM before a Chromium descendant has stopped. Do not reap
+/// the leader until escalation and the bounded group-drain check are over.
+fn terminate_browser_group(
+    child: &mut Child,
+    pgid: u32,
+    grace: Duration,
+    kill_timeout: Duration,
+) -> (Option<ExitStatus>, bool) {
+    let pid = child.id();
+    if pgid != pid || child_exited_unreaped(pid).is_err() {
+        return (None, false);
+    }
+
+    let drained = || {
+        matches!(child_exited_unreaped(pid), Ok(true))
+            && matches!(group_has_live_members(pgid), Ok(false))
+    };
+    let mut sigkill_sent = false;
+    if !grace.is_zero() {
+        signal_process_group(pgid, libc::SIGTERM);
+        let deadline = Instant::now() + grace;
+        while !drained() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    if !drained() && child_exited_unreaped(pid).is_ok() {
+        signal_process_group(pgid, libc::SIGKILL);
+        // Also cover a failed setsid before the process has become a group
+        // leader. The unreaped direct child's PID is still reserved.
+        let _ = child.kill();
+        sigkill_sent = true;
+        let deadline = Instant::now() + kill_timeout;
+        while !drained() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    let mut status: libc::c_int = 0;
+    let ret = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
+    let exit_status = if ret > 0 {
+        decode_wait_status(status)
+    } else {
+        None
+    };
+    (exit_status, sigkill_sent)
+}
+
+fn terminate_failed_browser_spawn(child: &mut Child) {
+    let pgid = child.id();
+    let _ = terminate_browser_group(child, pgid, Duration::ZERO, DEFAULT_SIGKILL_TIMEOUT);
 }
 
 #[cfg(test)]
@@ -9373,6 +9430,56 @@ mod tests {
             matches!(state, None | Some('Z')),
             "the grandchild survived the failed launch: state {state:?}"
         );
+    }
+
+    #[test]
+    fn test_browser_group_escalates_after_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("descendant.pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("trap 'exit 0' TERM; (trap '' TERM; echo ready > \"$1.ready\"; exec sleep 60) & echo $! > \"$1\"; wait")
+            .arg("sh")
+            .arg(&pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ready = pid_file.with_extension("pid.ready");
+        while !ready.exists() || !pid_file.exists() {
+            assert!(Instant::now() < deadline, "descendant never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pgid = child.id();
+        let (status, escalated) = terminate_browser_group(
+            &mut child,
+            pgid,
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+        );
+        assert!(status.is_some(), "leader must be reaped");
+        assert!(escalated, "TERM-resistant descendant must receive KILL");
+        let state = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .and_then(|(_, fields)| fields.trim_start().chars().next())
+            });
+        assert!(matches!(state, None | Some('Z' | 'X' | 'x')), "{state:?}");
     }
 
     #[test]
