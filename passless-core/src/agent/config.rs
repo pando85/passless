@@ -49,9 +49,17 @@ const DEFAULT_MAX_OPERATIONS: u16 = 64;
 const MAX_OPERATIONS: u16 = 4096;
 const DEFAULT_MAX_CONCURRENT_SESSIONS: u16 = MAX_CONCURRENT_SESSIONS;
 const MAX_CONCURRENT_SESSIONS: u16 = 64;
+/// Default concurrent session grants (browser signing authorities) per profile.
+const DEFAULT_MAX_CONCURRENT_GRANTS: u16 = 5;
+/// Upper bound for `max_concurrent_grants` (matches the policy engine's limit).
+pub const MAX_CONCURRENT_GRANTS_LIMIT: u16 = 1000;
 
 fn default_max_operations() -> u16 {
     DEFAULT_MAX_OPERATIONS
+}
+
+fn default_max_concurrent_grants() -> u16 {
+    DEFAULT_MAX_CONCURRENT_GRANTS
 }
 
 fn default_max_concurrent_sessions() -> u16 {
@@ -747,6 +755,11 @@ pub struct AgentProfileConfig {
     /// A value of 0 means unlimited and is only valid when browser_scope is "profile".
     #[serde(default = "default_max_concurrent_sessions")]
     pub max_concurrent_sessions: u16,
+    /// Maximum number of concurrent session grants (browser signing authorities) this profile
+    /// may hold, 1 to 1000 (default 5). Expired grants free their slot on the next approval;
+    /// closing a browser lease revokes its grant immediately.
+    #[serde(default = "default_max_concurrent_grants")]
+    pub max_concurrent_grants: u16,
     #[serde(default)]
     pub browser_scope: BrowserScope,
     /// Most persistent granted rules this profile may hold; escalations beyond it are denied.
@@ -817,6 +830,8 @@ struct AgentProfileConfigRepr {
     max_operations: u16,
     #[serde(default = "default_max_concurrent_sessions")]
     max_concurrent_sessions: u16,
+    #[serde(default = "default_max_concurrent_grants")]
+    max_concurrent_grants: u16,
     #[serde(default)]
     browser_scope: BrowserScope,
     #[serde(default = "default_max_granted_rules")]
@@ -889,6 +904,7 @@ impl From<AgentProfileConfigRepr> for AgentProfileConfig {
             max_session_ttl: repr.max_session_ttl,
             max_operations: repr.max_operations,
             max_concurrent_sessions: repr.max_concurrent_sessions,
+            max_concurrent_grants: repr.max_concurrent_grants,
             browser_scope: repr.browser_scope,
             max_granted_rules: repr.max_granted_rules,
             credential_selection: repr.credential_selection,
@@ -1127,6 +1143,14 @@ impl AgentProfileConfig {
             return Err(Error::Config(format!(
                 "agent profile '{}': max_granted_rules must be between 1 and {}",
                 profile_id, MAX_GRANTED_RULES_LIMIT
+            )));
+        }
+        if self.max_concurrent_grants == 0
+            || self.max_concurrent_grants > MAX_CONCURRENT_GRANTS_LIMIT
+        {
+            return Err(Error::Config(format!(
+                "agent profile '{}': max_concurrent_grants must be between 1 and {}",
+                profile_id, MAX_CONCURRENT_GRANTS_LIMIT
             )));
         }
         if let Some(max) = self.max_wildcard_registrations
@@ -2329,6 +2353,7 @@ mod tests {
             max_granted_rules: 64,
             max_operations: 64,
             max_concurrent_sessions: 1,
+            max_concurrent_grants: 5,
             browser_scope: BrowserScope::Session,
             credential_selection: CredentialSelection::Single,
             mode: AgentMode::Isolated,
@@ -2377,6 +2402,28 @@ mod tests {
         assert_eq!(profile.max_concurrent_sessions, 64);
         assert_eq!(profile.max_operations, 64);
         assert_eq!(profile.max_granted_rules, 64);
+        assert_eq!(profile.max_concurrent_grants, 5);
+    }
+
+    /// `max_concurrent_grants` is configurable, defaults to 5, and is bounded to 1..=1000.
+    #[test]
+    fn max_concurrent_grants_override_and_bounds() {
+        assert_eq!(
+            parse_profile("max_concurrent_grants = 12")
+                .unwrap()
+                .max_concurrent_grants,
+            12
+        );
+        for bad in ["max_concurrent_grants = 0", "max_concurrent_grants = 1001"] {
+            let profile = parse_profile(bad).unwrap();
+            let pid = ProfileId::new("coding").unwrap();
+            let err = profile.validate(&pid).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("max_concurrent_grants must be between 1 and 1000"),
+                "{err}"
+            );
+        }
     }
 
     /// A one-profile (`coding`) config acknowledged in `acknowledge_global_same_user`,
@@ -2654,6 +2701,7 @@ verbose = false
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -2711,6 +2759,7 @@ verbose = false
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -2832,6 +2881,7 @@ product_id = 2
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -2887,6 +2937,7 @@ product_id = 2
                     max_granted_rules: 64,
                     max_operations: 64,
                     max_concurrent_sessions: 1,
+                    max_concurrent_grants: 5,
                     browser_scope: BrowserScope::Session,
                     credential_selection: CredentialSelection::Single,
                     mode: AgentMode::Isolated,
@@ -3017,6 +3068,7 @@ backend_type = "local"
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -3084,6 +3136,7 @@ backend_type = "local"
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -3143,6 +3196,7 @@ backend_type = "local"
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -3499,6 +3553,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -3530,6 +3585,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -3616,6 +3672,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -3647,6 +3704,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -3702,6 +3760,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
