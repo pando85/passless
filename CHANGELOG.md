@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.27.4](https://github.com/pando85/passless/tree/v0.27.4) - 2026-11-29
+
+### Fixed
+
+- Free expired and closed-lease grants from the concurrent-grant cap (#646) ([2c93007](https://github.com/pando85/passless/commit/2c930074a216b6ebdcc3e0d72be74e5ddef79615))
+
+### Build
+
+- deps: Update Rust crate psl to v2.1.254 (#615) ([2cf702d](https://github.com/pando85/passless/commit/2cf702d5cfd1ade0f86d68e17bb959a3df610818))
+- deps: Update Rust crate psl to v2.1.255 (#617) ([fd469b4](https://github.com/pando85/passless/commit/fd469b479391aa02b180840828671b8b75650fda))
+- deps: Update Rust crate clap_complete to v4.6.12 (#619) ([495d866](https://github.com/pando85/passless/commit/495d8662ad975c672d589d3c456f31acc6ff74f8))
+- deps: Update Rust crate clap to v4.6.8 (#618) ([f650820](https://github.com/pando85/passless/commit/f650820e422e685ea796dd51080e7576ef643046))
+- deps: Update Rust crate psl to v2.1.256 (#620) ([1981dd8](https://github.com/pando85/passless/commit/1981dd836b88323860919f64f917bc2138bf5f9a))
+- deps: Update Rust crate zeroize to v1.9.2 (#621) ([208c36a](https://github.com/pando85/passless/commit/208c36ab61c4c54696da70b89d19988556f20143))
+- deps: Update Rust crate psl to v2.1.257 (#623) ([9551120](https://github.com/pando85/passless/commit/955112052daf81ba5ea05a7b9f715cfbacc896c0))
+- deps: Update Rust crate ctrlc to v3.5.3 (#622) ([6e6169f](https://github.com/pando85/passless/commit/6e6169f42f573a037e71a4c7efb5d8e9a5a6352f))
+- deps: Update Rust crate psl to v2.1.258 (#624) ([13412ec](https://github.com/pando85/passless/commit/13412eca41ab92767d946a06ef3e9dfe7fcdc8ab))
+- deps: Update Rust crate clap to v4.6.9 (#625) ([53d3981](https://github.com/pando85/passless/commit/53d398156416d3097fee5c3992288ebeaaafbb9c))
+- deps: Update Rust crate zbus to v6.4.0 (#626) ([55b2353](https://github.com/pando85/passless/commit/55b2353ce05fd2fb2646dec7a43375ee2e6fa6c5))
+- deps: Update Rust crate psl to v2.1.259 (#627) ([d49efe2](https://github.com/pando85/passless/commit/d49efe2cc1a0a48442079688170f6c986087334f))
+- deps: Update Rust crate nix to 0.32 (#616) ([7963e6d](https://github.com/pando85/passless/commit/7963e6defaaf38d378dc8c620f0477014397b7d1))
+- deps: Update Rust crate env_logger to v0.11.12 (#628) ([4b4aa9c](https://github.com/pando85/passless/commit/4b4aa9cf5c44011e9377137a7b6df08f6e4f90c0))
+- deps: Update Rust crate url to v2.5.9 (#629) ([3a77f81](https://github.com/pando85/passless/commit/3a77f811841d566776cf41658237e217230c82c0))
+- deps: Update Rust crate zbus to v6.5.0 (#630) ([7c5a7db](https://github.com/pando85/passless/commit/7c5a7db24f67c10a3312d0f93077be546f29f43a))
+- deps: Update Rust crate toml to v1.2.2 (#631) ([e2e3223](https://github.com/pando85/passless/commit/e2e3223b34cec698af4fe28e9718cb6bf3d188c9))
+- deps: Update Rust crate psl to v2.1.260 (#632) ([329fdd0](https://github.com/pando85/passless/commit/329fdd0aa1cdb632c4e43c1fdfc91dbd82a2a416))
+- deps: Update Rust crate psl to v2.1.261 (#633) ([078401e](https://github.com/pando85/passless/commit/078401e2fefd0724a9976c70b27adb4401547d62))
+- deps: Update Rust crate psl to v2.1.262 (#634) ([2cdbd4f](https://github.com/pando85/passless/commit/2cdbd4f25edd719a5642a6ede2b6bab679bd8258))
+- deps: Update Rust crate clap to v4.6.10 (#635) ([fc4bd06](https://github.com/pando85/passless/commit/fc4bd066a52d516909175da1e392c07f5e181b21))
+- deps: Update Rust crate toml to v1.2.3 (#636) ([fdf2d7b](https://github.com/pando85/passless/commit/fdf2d7b42dd5075e64619492a1fe5bf982165117))
+- deps: Update Rust crate psl to v2.1.263 (#637) ([e4b3cac](https://github.com/pando85/passless/commit/e4b3cac76c09a21fcf86dea36f247faba4f4ca9c))
+- deps: Update Rust crate sha2 to v0.11.2 (#638) ([1f6742a](https://github.com/pando85/passless/commit/1f6742a35d0bf5bc2fbb68e6a33655aec0fb44ef))
+- deps: Update Rust crate psl to v2.1.264 (#642) ([e90578e](https://github.com/pando85/passless/commit/e90578e9c4ed3807991fed01c77a410ca56dea6a))
+- deps: Update Rust crate psl to v2.1.265 (#643) ([033ca33](https://github.com/pando85/passless/commit/033ca336311d0e62ddabaa826ab4b4edf87e829a))
+- deps: Update Rust crate psl to v2.1.266 (#644) ([3b202be](https://github.com/pando85/passless/commit/3b202bea85b31238eac0178bffd70acb313aa9ef))
+- deps: Update Rust crate psl to v2.1.267 (#645) ([200585b](https://github.com/pando85/passless/commit/200585bd3fc880f79230df6e3a7e7c558688b3d9))
+
 ## [v0.27.3](https://github.com/pando85/passless/tree/v0.27.3) - 2026-11-13
 
 ### Ci
