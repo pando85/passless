@@ -70,7 +70,7 @@ check <profile>` checks the live profile.
 - A Playwright MCP tool call fails with `WebSocket error: ws://127.0.0.1:<port>/passless/unavailable/<class>
   503 Service Unavailable` and `passless: managed browser unavailable (<class>): <hint>`: no browser
   could be handed out. The classes are `daemon_unreachable`, `session_lost`, `session_ended`,
-  `runtime_root_invalid`, `launch_failed`, `refused` and `unavailable`. The MCP server's stderr (the
+  `runtime_root_invalid`, `launch_failed`, `grant_limit`, `refused` and `unavailable`. The MCP server's stderr (the
   client's MCP log) has the full text; the daemon's log has the launch error:
   `journalctl --user -u passless`. A pipe-mode profile is refused this way (`class` `refused`); the
   stderr line then reads `Playwright browser discovery requires browser_cdp_expose = 'port' ...`
@@ -95,6 +95,12 @@ check <profile>` checks the live profile.
     (`agent-admin principals revoke`, or its profile disabled or removed), or cannot say why (an older
     daemon). The server exits; restart it in the MCP client. Expiry (`max_session_ttl`) is not final.
   - `class` `launch_failed`: see `passless doctor --agents` and the daemon log.
+  - `class` `grant_limit` (`max concurrent grants exceeded (limit: <n>)`): every `max_concurrent_grants`
+    slot is held by a live browser session. Close a browser you are not using, or list and revoke stale
+    sessions with `passless agent-admin sessions list` and `passless agent-admin sessions revoke <id>
+    --confirm`. Expired grants free their slot on the next launch and a closed lease revokes its grant
+    at once, so this only happens with genuinely concurrent browsers; raise `max_concurrent_grants` on
+    the profile to run more at once.
 - `browser_cdp_port <port> on 127.0.0.1 is already in use (<process>, pid <pid>)`, or `the CDP endpoint on
   127.0.0.1:<port> does not belong to the launched browser`: another process (often a browser you started
   with `--remote-debugging-port`) holds the profile's fixed port, so whatever answered there would not be

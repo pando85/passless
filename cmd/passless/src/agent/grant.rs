@@ -590,6 +590,9 @@ impl GrantRegistry {
         _authority: &AdminAuthority,
     ) -> Result<GrantId, GrantError> {
         self.check_clock()?;
+        // Expired grants must not hold cap slots: without a sign ceremony nothing else sweeps
+        // them, and a profile whose browsers all went idle would refuse new launches at the cap.
+        let _ = self.check_expired();
 
         let request = self
             .pending_requests
@@ -658,6 +661,12 @@ impl GrantRegistry {
         }
 
         Ok(grant_id)
+    }
+
+    /// Whether this registry holds the pending request (resolved or not). Lets a caller route
+    /// an approval to the owning registry and propagate its real error instead of masking it.
+    pub fn owns_pending_request(&self, request_id: &GrantRequestId) -> bool {
+        self.pending_requests.contains_key(request_id)
     }
 
     pub fn resolved_grant_id(&self, request_id: &GrantRequestId) -> Option<GrantId> {
@@ -1394,6 +1403,98 @@ mod tests {
             registry.show_grant(&gid).unwrap().state,
             GrantState::Expired
         );
+    }
+
+    /// A profile whose browsers all went idle (no sign ceremony to sweep expiry) must still be
+    /// able to launch a new browser: approval sweeps expired grants before counting the cap.
+    #[test]
+    fn test_expired_grants_free_their_cap_slot() {
+        let clock = test_clock();
+        let mut registry = GrantRegistry::new(
+            clock.clone(),
+            test_policy_gen(),
+            test_policy_digest(),
+            300,
+            test_actions(),
+            2,
+            None,
+        );
+        let session = test_session_id();
+        let _g1 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["a.com".to_string()],
+            vec![test_cred(b"1")],
+            10,
+        );
+        let _g2 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["b.com".to_string()],
+            vec![test_cred(b"2")],
+            10,
+        );
+        assert_eq!(registry.active_count(), 2);
+
+        // Both grants expire; nothing else sweeps them without a sign ceremony.
+        clock.advance(Duration::from_secs(11));
+
+        // The new launch is not refused at the cap: approval expires the stale grants first.
+        let g3 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["c.com".to_string()],
+            vec![test_cred(b"3")],
+            60,
+        );
+        assert_eq!(registry.show_grant(&g3).unwrap().state, GrantState::Active);
+        assert_eq!(registry.active_count(), 1);
+    }
+
+    /// With every slot held by a live grant, approval refuses with the real cap error.
+    #[test]
+    fn test_cap_refusal_when_all_grants_active() {
+        let clock = test_clock();
+        let mut registry = GrantRegistry::new(
+            clock.clone(),
+            test_policy_gen(),
+            test_policy_digest(),
+            300,
+            test_actions(),
+            2,
+            None,
+        );
+        let session = test_session_id();
+        let _g1 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["a.com".to_string()],
+            vec![test_cred(b"1")],
+            60,
+        );
+        let _g2 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["b.com".to_string()],
+            vec![test_cred(b"2")],
+            60,
+        );
+
+        let req = registry
+            .request_grant(GrantRequestParams {
+                profile_id: test_profile_id(),
+                session_id: session.clone(),
+                principal_digest: test_digest(1000),
+                rp_ids: vec!["c.com".to_string()],
+                credentials: vec![test_cred(b"3")],
+                requested_ttl_secs: 60,
+            })
+            .unwrap();
+        let authority = super::super::identity::admin_authority();
+        assert!(matches!(
+            registry.approve_grant(&req, &authority),
+            Err(GrantError::MaxConcurrentGrantsExceeded { limit: 2 })
+        ));
     }
 
     #[test]
