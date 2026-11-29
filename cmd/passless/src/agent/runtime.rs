@@ -1415,6 +1415,18 @@ impl AgentRuntime {
                     ))
                 }
             };
+
+            // Validate os_isolation (#459). Strict mode is not yet available;
+            // the launcher refuses to start a profile with os_isolation = "strict"
+            // until both the principal and browser launch paths are enforced.
+            if profile.os_isolation == passless_core::agent::config::OsIsolation::Strict {
+                return Err(RuntimeError::Config(format!(
+                    "profile '{}': os_isolation = \"strict\" is not yet available; \
+                     the principal and browser launch paths must be fully integrated \
+                     and tested before strict mode can be enabled",
+                    name
+                )));
+            }
             let backend = match backend_result {
                 Ok(backend) => backend,
                 Err(e) => {
