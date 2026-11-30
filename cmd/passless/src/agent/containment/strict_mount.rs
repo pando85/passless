@@ -10,7 +10,7 @@
 //! The initial validation was a snapshot: it checked mode bits and ownership at
 //! compile time, but a hostile writer could rename or replace a source between
 //! validation and the actual bind mount. [`PinnedSource`] opens each source
-//! with `O_PATH | O_NOFOLLOW | O_CLOEXEC` and keeps the descriptor open; the
+//! with `openat2` and `O_PATH | O_CLOEXEC`, rejecting symlink traversal; the
 //! launcher must pass those descriptors using Bubblewrap's explicit FD bind
 //! options. The kernel probe must verify the installed version's behavior.
 //! Pinning a directory does not freeze its contents or recursive submounts.
@@ -23,14 +23,25 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use super::HardenedChildSetup;
+use super::sandbox_exec::{ACK, READY};
+use crate::agent::launcher::{
+    PeerIdentity, capture_peer_identity_double_read, read_namespace_inodes, read_proc_no_new_privs,
+    read_proc_start_time, walk_ancestor_pids,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MountAccess {
+pub enum MountAccess {
     ReadOnly,
     ReadWrite,
     /// A socket grants communication, regardless of bind mount flags.
@@ -40,7 +51,7 @@ pub(super) enum MountAccess {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MountSpec {
+pub struct MountSpec {
     /// Preserve the absolute path in the sandbox; no aliases are accepted.
     pub path: PathBuf,
     pub owner: u32,
@@ -48,7 +59,7 @@ pub(super) struct MountSpec {
 }
 
 #[derive(Debug)]
-pub(super) struct RestrictedMountPlan {
+pub struct RestrictedMountPlan {
     mounts: Vec<MountSpec>,
     /// Pinned file descriptors for each mount source, opened with `O_PATH`.
     /// The launcher passes these descriptors to bwrap via FD bind options.
@@ -93,7 +104,7 @@ fn open_no_symlinks(dirfd: i32, path: &Path, extra_resolve: u64) -> io::Result<f
 /// A pinned mount source. Its metadata comes from the actual open descriptor,
 /// not a second lookup of the original path.
 #[derive(Debug)]
-pub(super) struct PinnedSource {
+pub struct PinnedSource {
     fd: OwnedFd,
     path: PathBuf,
     dev: u64,
@@ -103,7 +114,7 @@ pub(super) struct PinnedSource {
 impl PinnedSource {
     /// Refuse symlink traversal in every path component. O_PATH | O_NOFOLLOW
     /// alone can successfully open a symlink inode instead of returning ELOOP.
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path) -> io::Result<Self> {
         if !normalized(path) {
             return Err(invalid("non-normalized pinned source"));
         }
@@ -129,15 +140,15 @@ impl PinnedSource {
     }
 
     #[cfg(test)]
-    pub(super) fn bwrap_path(&self) -> PathBuf {
+    pub fn bwrap_path(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.raw_fd()))
     }
 
-    pub(super) fn original_path(&self) -> &Path {
+    pub fn original_path(&self) -> &Path {
         &self.path
     }
 
-    pub(super) fn inode(&self) -> (u64, u64) {
+    pub fn inode(&self) -> (u64, u64) {
         (self.dev, self.ino)
     }
 }
@@ -149,15 +160,15 @@ impl PinnedSource {
 /// mount whose source tree exposes a protected inode, and the inventory is
 /// re-validated on reload so that a replaced file is caught before it can be
 /// exposed.
-#[derive(Debug)]
-pub(super) struct ProtectedInventory {
+#[derive(Debug, Default)]
+pub struct ProtectedInventory {
     /// Protected paths and their inodes (device, inode).
     entries: Vec<(PathBuf, HashSet<(u64, u64)>)>,
 }
 
 impl ProtectedInventory {
     /// Create an empty inventory.
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             entries: Vec::new(),
         }
@@ -167,7 +178,7 @@ impl ProtectedInventory {
     ///
     /// The path must be canonical (no symlinks). The walk collects every inode
     /// in the tree, so a mount that exposes any part of it is rejected.
-    pub(super) fn add(&mut self, path: &Path) -> io::Result<()> {
+    pub fn add(&mut self, path: &Path) -> io::Result<()> {
         if fs::canonicalize(path)? != path {
             return Err(invalid(format!(
                 "protected path is not canonical: {}",
@@ -185,7 +196,7 @@ impl ProtectedInventory {
 
     /// Re-validate the inventory: check that every protected path still exists
     /// and has the same inodes. A replaced file is caught here.
-    pub(super) fn revalidate(&self) -> io::Result<()> {
+    pub fn revalidate(&self) -> io::Result<()> {
         for (path, expected_inodes) in &self.entries {
             let mut current_inodes = HashSet::new();
             walk_tree(path, |_, meta| {
@@ -203,14 +214,14 @@ impl ProtectedInventory {
     }
 
     /// Check if a set of inodes overlaps with any protected inode.
-    pub(super) fn overlaps(&self, inodes: &HashSet<(u64, u64)>) -> bool {
+    pub fn overlaps(&self, inodes: &HashSet<(u64, u64)>) -> bool {
         self.entries
             .iter()
             .any(|(_, protected)| inodes.intersection(protected).next().is_some())
     }
 
     /// The protected paths (for diagnostics).
-    pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.entries.iter().map(|(path, _)| path.as_path())
     }
 }
@@ -360,6 +371,7 @@ fn mountinfo_path(field: &[u8]) -> io::Result<PathBuf> {
 struct MountEntry {
     root: PathBuf,
     point: PathBuf,
+    read_only: bool,
 }
 
 fn parse_mountinfo(data: &[u8]) -> io::Result<Vec<MountEntry>> {
@@ -375,6 +387,9 @@ fn parse_mountinfo(data: &[u8]) -> io::Result<Vec<MountEntry>> {
         entries.push(MountEntry {
             root: mountinfo_path(fields[3])?,
             point: mountinfo_path(fields[4])?,
+            read_only: fields[5]
+                .split(|byte| *byte == b',')
+                .any(|flag| flag == b"ro"),
         });
     }
     if !entries.iter().any(|entry| entry.point == Path::new("/")) {
@@ -468,7 +483,7 @@ impl RestrictedMountPlan {
     /// Each mount source is pinned with O_PATH and checked by descriptor.
     /// The caller must still constrain mutable source trees and verify the
     /// actual Bubblewrap mount boundary before production activation.
-    pub(super) fn new(
+    pub fn new(
         mounts: Vec<MountSpec>,
         forbidden: &[PathBuf],
         daemon_uid: u32,
@@ -534,7 +549,7 @@ impl RestrictedMountPlan {
     /// Use explicit FD bind operations, not ordinary path bind operations.
     /// The caller must pass the descriptors through exec, and must verify
     /// that Bubblewrap consumes them before the untrusted payload starts.
-    pub(super) fn bwrap_args(&self) -> Vec<OsString> {
+    pub fn bwrap_args(&self) -> Vec<OsString> {
         let mut args = [
             "--dev",
             "/dev",
@@ -574,7 +589,28 @@ impl RestrictedMountPlan {
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
             .open(format!("/proc/{pid}/root"))?;
         const RESOLVE_IN_ROOT: u64 = 0x10;
+        let topology = parse_mountinfo(&fs::read(format!("/proc/{pid}/mountinfo"))?)?;
         for (mount, source) in self.mounts.iter().zip(&self.pinned_sources) {
+            let entries: Vec<_> = topology
+                .iter()
+                .filter(|entry| entry.point == mount.path)
+                .collect();
+            let read_only = mount.access != MountAccess::ReadWrite;
+            if entries.len() != 1 || entries[0].read_only != read_only {
+                return Err(invalid(format!(
+                    "sandbox mount access mismatch: {}",
+                    mount.path.display()
+                )));
+            }
+            if topology
+                .iter()
+                .any(|entry| entry.point != mount.path && entry.point.starts_with(&mount.path))
+            {
+                return Err(invalid(format!(
+                    "unexpected sandbox submount below {}",
+                    mount.path.display()
+                )));
+            }
             let actual = open_no_symlinks(root.as_raw_fd(), &mount.path, RESOLVE_IN_ROOT)?;
             let meta = actual.metadata()?;
             if (meta.dev(), meta.ino()) != source.inode() {
@@ -587,12 +623,201 @@ impl RestrictedMountPlan {
         Ok(())
     }
 
+    /// Apply the existing hardening to the wrapper, preserving only explicit
+    /// payload FDs (already arranged by the caller) and FD-bind sources.
+    /// No CLOEXEC flag is cleared in the multithreaded daemon.
+    pub fn configure_hardened_child(
+        &self,
+        command: &mut Command,
+        setup: HardenedChildSetup,
+        payload_fds: &[RawFd],
+    ) -> io::Result<()> {
+        setup.validate().map_err(|error| invalid(error.to_string()))?;
+        if setup.daemon_uid != 0
+            || setup.target_uid == 0
+            || setup.target_gid == 0
+            || !setup.bind_parent_death
+        {
+            return Err(invalid("strict sandbox requires root and distinct hardened IDs"));
+        }
+        let mount_fds = self.mount_fds();
+        let mut preserved = vec![0, 1, 2];
+        for &fd in payload_fds {
+            if fd < 3 || preserved.contains(&fd) || mount_fds.contains(&fd) {
+                return Err(invalid("colliding strict sandbox descriptor"));
+            }
+            preserved.push(fd);
+        }
+        let inherited: Vec<_> = payload_fds.iter().copied().chain(mount_fds).collect();
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: only async-signal-safe syscalls run after fork. All vectors
+        // are allocated before fork, and the plan keeps source FDs alive.
+        unsafe {
+            command.pre_exec(move || {
+                setup.apply(&preserved, parent)?;
+                for &fd in &inherited {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
+    /// Wait for the trusted exec gate. The listener must be a unique,
+    /// daemon-created pathname socket included in this mount plan.
+    /// A matching UID alone is not sufficient. No payload is released by
+    /// this function; the caller must explicitly acknowledge verification.
+    pub fn await_ready(
+        &self,
+        listener: &UnixListener,
+        wrapper: &mut Child,
+        target_uid: u32,
+        target_gid: u32,
+        timeout: Duration,
+    ) -> io::Result<VerifiedSandbox> {
+        if target_uid == 0 || target_gid == 0 {
+            return Err(invalid("strict sandbox requires non-root IDs"));
+        }
+        let proc_root = Path::new("/proc");
+        let wrapper_pid = wrapper.id() as i32;
+        let wrapper_start = read_proc_start_time(wrapper_pid, proc_root)
+            .map_err(|error| invalid(error.to_string()))?;
+        let deadline = Instant::now() + timeout;
+        listener.set_nonblocking(true)?;
+        let mut connection = loop {
+            match listener.accept() {
+                Ok((connection, _)) => break connection,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+            if wrapper.try_wait()?.is_some() {
+                return Err(invalid("sandbox wrapper exited before readiness"));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "sandbox readiness"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let identity = capture_peer_identity_double_read(connection.as_raw_fd(), proc_root)
+            .map_err(|error| invalid(error.to_string()))?;
+        if (identity.uid, identity.gid) != (target_uid, target_gid) || identity.pid == wrapper_pid
+        {
+            return Err(invalid("unexpected sandbox peer credentials"));
+        }
+        let pidfd = open_pidfd(identity.pid)?;
+        let daemon_ns = read_namespace_inodes(std::process::id() as i32, proc_root)
+            .map_err(|error| invalid(error.to_string()))?;
+        if identity.ns_inodes.mnt == daemon_ns.mnt
+            || !read_proc_no_new_privs(identity.pid, proc_root)
+                .map_err(|error| invalid(error.to_string()))?
+        {
+            return Err(invalid("sandbox peer lacks mount isolation or hardening"));
+        }
+        let ancestors = walk_ancestor_pids(identity.pid, proc_root)
+            .map_err(|error| invalid(error.to_string()))?;
+        if !ancestors.iter().any(|ancestor| {
+            ancestor.pid == wrapper_pid && ancestor.start_time == wrapper_start
+        }) {
+            return Err(invalid("sandbox peer is not descended from the wrapper"));
+        }
+        self.verify_mounted_sources(identity.pid)?;
+
+        // Read a fixed-size message with one deadline, not a per-byte timeout.
+        connection.set_nonblocking(true)?;
+        let mut message = vec![0; READY.len()];
+        let mut offset = 0;
+        while offset < message.len() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "sandbox ready message",
+                ));
+            }
+            match connection.read(&mut message[offset..]) {
+                Ok(0) => return Err(invalid("sandbox peer disconnected")),
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if message != READY {
+            return Err(invalid("invalid sandbox ready message"));
+        }
+        let current = capture_peer_identity_double_read(connection.as_raw_fd(), proc_root)
+            .map_err(|error| invalid(error.to_string()))?;
+        if current != identity || !pidfd_alive(&pidfd)? {
+            return Err(invalid("sandbox peer identity changed"));
+        }
+        if wrapper.try_wait()?.is_some() {
+            return Err(invalid("sandbox wrapper exited during readiness"));
+        }
+        Ok(VerifiedSandbox {
+            identity,
+            pidfd,
+            connection,
+        })
+    }
+
     /// The descriptors intentionally inherited by bwrap, not by the payload.
     fn mount_fds(&self) -> Vec<i32> {
         self.pinned_sources
             .iter()
             .map(PinnedSource::raw_fd)
             .collect()
+    }
+}
+
+fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes only scalar arguments; a successful FD is owned.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+fn pidfd_alive(fd: &OwnedFd) -> io::Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll points to a single valid struct, timeout is nonblocking.
+    let result = unsafe { libc::poll(&mut poll, 1, 0) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result == 0)
+}
+
+/// The verified, blocked payload identity. Dropping this without release
+/// closes the connection; the trampoline then refuses to exec.
+#[derive(Debug)]
+pub struct VerifiedSandbox {
+    pub identity: PeerIdentity,
+    pub pidfd: OwnedFd,
+    connection: UnixStream,
+}
+
+impl VerifiedSandbox {
+    /// Release only after the caller has reserved the corresponding session
+    /// or lease. The returned identity and pidfd identify the exec payload,
+    /// not the separately supervised Bubblewrap wrapper.
+    pub fn release(mut self) -> io::Result<(PeerIdentity, OwnedFd)> {
+        if !pidfd_alive(&self.pidfd)? {
+            return Err(invalid("sandbox payload exited before release"));
+        }
+        self.connection.set_nonblocking(false)?;
+        self.connection
+            .set_write_timeout(Some(Duration::from_secs(2)))?;
+        self.connection.write_all(&[ACK])?;
+        Ok((self.identity, self.pidfd))
     }
 }
 
@@ -820,10 +1045,6 @@ mod tests {
     #[ignore = "requires root and working unprivileged Bubblewrap"]
     fn distinct_uid_mount_boundary() {
         use std::os::unix::fs::{PermissionsExt, chown};
-        use std::os::unix::net::UnixListener;
-        use std::os::unix::process::CommandExt;
-        use std::process::Command;
-
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let uid = 65534;
         let gid = 65534;
@@ -867,6 +1088,15 @@ mod tests {
         let admin_socket = fixture.path().join("admin.sock");
         let admin_listener = UnixListener::bind(&admin_socket).unwrap();
         fs::set_permissions(&admin_socket, fs::Permissions::from_mode(0o666)).unwrap();
+        let ready_socket = fixture.path().join("ready.sock");
+        let ready_listener = UnixListener::bind(&ready_socket).unwrap();
+        chown(&ready_socket, Some(0), Some(gid)).unwrap();
+        fs::set_permissions(&ready_socket, fs::Permissions::from_mode(0o660)).unwrap();
+        let trampoline = fixture.path().join("sandbox-exec");
+        let built_passless = std::env::var_os("PASSLESS_STRICT_TRAMPOLINE")
+            .expect("set PASSLESS_STRICT_TRAMPOLINE to an agent-enabled passless binary");
+        fs::copy(built_passless, &trampoline).unwrap();
+        fs::set_permissions(&trampoline, fs::Permissions::from_mode(0o755)).unwrap();
         let allowed_socket = fixture.path().join("sign.sock");
         let allowed_listener = UnixListener::bind(&allowed_socket).unwrap();
         chown(&allowed_socket, Some(0), Some(gid)).unwrap();
@@ -904,6 +1134,16 @@ mod tests {
                 path: workspace.clone(),
                 owner: uid,
                 access: MountAccess::ReadWrite,
+            },
+            MountSpec {
+                path: ready_socket.clone(),
+                owner: 0,
+                access: MountAccess::ConnectSocket { group: gid },
+            },
+            MountSpec {
+                path: trampoline.clone(),
+                owner: 0,
+                access: MountAccess::ReadOnly,
             },
             MountSpec {
                 path: allowed_socket.clone(),
@@ -952,6 +1192,9 @@ mod tests {
             .args(plan.bwrap_args())
             .args(aliases)
             .arg("--")
+            .arg(&trampoline)
+            .arg(super::super::sandbox_exec::HIDDEN_ARG)
+            .arg(&ready_socket)
             .arg("/usr/bin/python3")
             .arg("-I")
             .arg("-c")
@@ -979,8 +1222,8 @@ with socket.socket(socket.AF_UNIX) as sock:
     sock.settimeout(10)
     sock.connect(sign)
     sock.sendall(b'ok')
-    assert sock.recv(1) == b'1', 'daemon did not verify sandbox'
 assert pathlib.Path(pinned).read_text() == 'original'
+pathlib.Path(workspace, 'payload-pid').write_text(str(os.getpid()))
 for descriptor in sys.argv[7:]:
     number, dev, ino = map(int, descriptor.split(':'))
     try:
@@ -1002,93 +1245,88 @@ pathlib.Path(workspace, 'result').write_text('ok')
             let (dev, ino) = source.inode();
             command.arg(format!("{}:{dev}:{ino}", source.raw_fd()));
         }
-        harden(&mut command);
-        let mount_fds = plan.mount_fds();
-        // Keep CLOEXEC set in the multithreaded parent. Only the forked
-        // child clears it after the existing hardened FD setup.
-        unsafe {
-            command.pre_exec(move || {
-                for &fd in &mount_fds {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        use crate::agent::launcher::{
-            capture_peer_identity_double_read, read_namespace_inodes, read_proc_no_new_privs,
-            read_proc_start_time, walk_ancestor_pids,
-        };
+        use crate::agent::launcher::spawn_on_launcher_thread;
         use std::process::Stdio;
-        use std::time::{Duration, Instant};
 
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut wrapper = command.spawn().unwrap();
-        let proc_root = Path::new("/proc");
-        let wrapper_pid = wrapper.id() as i32;
-        let wrapper_start = read_proc_start_time(wrapper_pid, proc_root);
-        allowed_listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut connection = loop {
-            match allowed_listener.accept() {
-                Ok((connection, _)) => break connection,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(err) => panic!("sandbox handshake accept: {err}"),
-            }
-            if wrapper.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        plan.configure_hardened_child(&mut command, setup.clone(), &[])
+            .unwrap();
+        let mut wrapper = spawn_on_launcher_thread(command).unwrap();
+        let verified = match plan.await_ready(
+            &ready_listener,
+            &mut wrapper,
+            uid,
+            gid,
+            Duration::from_secs(10),
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
                 let _ = wrapper.kill();
                 let output = wrapper.wait_with_output().unwrap();
                 panic!(
-                    "sandbox did not connect: {}",
+                    "sandbox readiness failed: {error}; {}",
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            std::thread::sleep(Duration::from_millis(20));
         };
-        connection.set_nonblocking(false).unwrap();
-        connection
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut message = [0; 2];
-        std::io::Read::read_exact(&mut connection, &mut message).unwrap();
-        assert_eq!(&message, b"ok");
-
-        // The socket is connected by the actual payload after exec, so its
-        // SO_PEERCRED refers to that process rather than the wrapper or daemon.
-        let identity =
-            capture_peer_identity_double_read(connection.as_raw_fd(), proc_root).unwrap();
-        assert_eq!((identity.uid, identity.gid), (uid, gid));
-        assert_ne!(identity.pid, wrapper_pid);
-        let daemon_ns = read_namespace_inodes(std::process::id() as i32, proc_root).unwrap();
-        assert_ne!(identity.ns_inodes.mnt, daemon_ns.mnt);
-        assert!(read_proc_no_new_privs(identity.pid, proc_root).unwrap());
-        let wrapper_start = wrapper_start.unwrap();
-        assert!(
-            walk_ancestor_pids(identity.pid, proc_root)
-                .unwrap()
-                .iter()
-                .any(|ancestor| {
-                    ancestor.pid == wrapper_pid && ancestor.start_time == wrapper_start
-                })
-        );
-        // A forged PID cannot make a wrong mount appear correct. Check every
-        // actual mount root by inode, then confirm the peer identity is stable.
-        plan.verify_mounted_sources(identity.pid).unwrap();
-        assert_eq!(
-            capture_peer_identity_double_read(connection.as_raw_fd(), proc_root).unwrap(),
-            identity
-        );
-        std::io::Write::write_all(&mut connection, b"1").unwrap();
-        drop(connection);
-
+        let wrapper_pid = wrapper.id() as i32;
+        assert_ne!(verified.identity.pid, wrapper_pid);
+        let (identity, _pidfd) = verified.release().unwrap();
         let output = wrapper.wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "restricted child failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert_eq!(
+            fs::read_to_string(workspace.join("payload-pid"))
+                .unwrap()
+                .parse::<i32>()
+                .unwrap(),
+            identity.pid,
+            "trampoline must exec the payload without changing PID"
+        );
         assert_eq!(fs::read_to_string(workspace.join("result")).unwrap(), "ok");
+        allowed_listener.set_nonblocking(true).unwrap();
+        let (mut connection, _) = allowed_listener.accept().unwrap();
+        connection.set_nonblocking(false).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut message = [0; 2];
+        connection.read_exact(&mut message).unwrap();
+        assert_eq!(&message, b"ok");
+
+        // A hardened same-UID process outside the namespace must not receive
+        // acknowledgment just because it connects and sends the right marker.
+        let forbidden_result = workspace.join("unverified-exec");
+        let mut impostor = Command::new(&trampoline);
+        impostor
+            .arg(super::super::sandbox_exec::HIDDEN_ARG)
+            .arg(&ready_socket)
+            .args(["/bin/sh", "-c", "touch \"$1\"", "sh"])
+            .arg(&forbidden_result)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        harden(&mut impostor);
+        let mut impostor = impostor.spawn().unwrap();
+        let error = plan
+            .await_ready(
+                &ready_listener,
+                &mut impostor,
+                uid,
+                gid,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("credentials"), "{error}");
+        let output = impostor.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(!forbidden_result.exists());
         assert!(admin_listener.accept().is_err());
     }
 
