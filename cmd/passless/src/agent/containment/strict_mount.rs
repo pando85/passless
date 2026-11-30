@@ -385,6 +385,7 @@ struct MountEntry {
     root: PathBuf,
     point: PathBuf,
     read_only: bool,
+    filesystem: Vec<u8>,
 }
 
 fn parse_mountinfo(data: &[u8]) -> io::Result<Vec<MountEntry>> {
@@ -394,7 +395,11 @@ fn parse_mountinfo(data: &[u8]) -> io::Result<Vec<MountEntry>> {
         .filter(|line| !line.is_empty())
     {
         let fields: Vec<_> = line.split(|byte| *byte == b' ').collect();
-        if fields.len() < 10 || !fields[6..].contains(&b"-".as_slice()) {
+        let separator = fields
+            .iter()
+            .position(|field| *field == b"-")
+            .ok_or_else(|| invalid("malformed mountinfo separator"))?;
+        if separator < 6 || separator + 3 >= fields.len() {
             return Err(invalid("malformed mountinfo"));
         }
         entries.push(MountEntry {
@@ -403,6 +408,7 @@ fn parse_mountinfo(data: &[u8]) -> io::Result<Vec<MountEntry>> {
             read_only: fields[5]
                 .split(|byte| *byte == b',')
                 .any(|flag| flag == b"ro"),
+            filesystem: fields[separator + 1].to_vec(),
         });
     }
     if !entries.iter().any(|entry| entry.point == Path::new("/")) {
@@ -603,6 +609,43 @@ impl RestrictedMountPlan {
             .open(format!("/proc/{pid}/root"))?;
         const RESOLVE_IN_ROOT: u64 = 0x10;
         let topology = parse_mountinfo(&fs::read(format!("/proc/{pid}/mountinfo"))?)?;
+        for private in ["/", "/dev", "/tmp"] {
+            let entries: Vec<_> = topology
+                .iter()
+                .filter(|entry| entry.point == Path::new(private))
+                .collect();
+            if entries.len() != 1 || entries[0].filesystem != b"tmpfs" {
+                return Err(invalid(format!("sandbox {private} is not a private tmpfs")));
+            }
+            let actual = open_no_symlinks(root.as_raw_fd(), Path::new(private), RESOLVE_IN_ROOT)?
+                .metadata()?;
+            if let Ok(host) = fs::metadata(private)
+                && (actual.dev(), actual.ino()) == (host.dev(), host.ino())
+            {
+                return Err(invalid(format!("sandbox exposes host {private}")));
+            }
+        }
+        for entry in &topology {
+            if entry.point == Path::new("/")
+                || entry.point == Path::new("/tmp")
+                || entry.point.starts_with("/dev")
+                || self.mounts.iter().any(|mount| mount.path == entry.point)
+            {
+                continue;
+            }
+            return Err(invalid(format!(
+                "unexpected sandbox mount: {}",
+                entry.point.display()
+            )));
+        }
+        let private_dev = format!("/proc/self/fd/{}/dev", root.as_raw_fd());
+        for entry in fs::read_dir(private_dev)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == "uhid" || name.to_string_lossy().starts_with("hidraw") {
+                return Err(invalid("unexpected HID device in sandbox"));
+            }
+        }
         for (mount, source) in self.mounts.iter().zip(&self.pinned_sources) {
             let entries: Vec<_> = topology
                 .iter()
@@ -679,6 +722,92 @@ impl RestrictedMountPlan {
         Ok(())
     }
 
+    fn verify_exec_gate(&self, pid: i32, trampoline: &Path) -> io::Result<()> {
+        let (mount, source) = self
+            .mounts
+            .iter()
+            .zip(&self.pinned_sources)
+            .find(|(mount, _)| mount.path == trampoline)
+            .ok_or_else(|| invalid("trusted exec gate is not in the mount plan"))?;
+        let source_meta = source.metadata()?;
+        if mount.owner != 0
+            || mount.access != MountAccess::ReadOnly
+            || !source_meta.is_file()
+            || source_meta.mode() & 0o111 == 0
+        {
+            return Err(invalid("exec gate must be a root-owned read-only executable"));
+        }
+        let actual = fs::metadata(format!("/proc/{pid}/exe"))?;
+        if (actual.dev(), actual.ino()) != source.inode() {
+            return Err(invalid("sandbox peer is not the pinned trusted exec gate"));
+        }
+        Ok(())
+    }
+
+    fn verify_ready_listener(&self, listener: &UnixListener, target_gid: u32) -> io::Result<()> {
+        let address = listener.local_addr()?;
+        let socket = address
+            .as_pathname()
+            .ok_or_else(|| invalid("sandbox ready listener must have a pathname"))?;
+        let (mount, source) = self
+            .mounts
+            .iter()
+            .zip(&self.pinned_sources)
+            .find(|(mount, _)| mount.path == socket)
+            .ok_or_else(|| invalid("ready listener is not in the mount plan"))?;
+        if mount.owner != 0 || mount.access != (MountAccess::ConnectSocket { group: target_gid }) {
+            return Err(invalid("sandbox ready listener is not explicitly authorized"));
+        }
+        let actual = fs::symlink_metadata(socket)?;
+        if (actual.dev(), actual.ino()) != source.inode() {
+            return Err(invalid("sandbox ready listener was replaced"));
+        }
+        Ok(())
+    }
+
+    /// The trusted gate is single-threaded and blocked in the ready handshake.
+    /// Require exactly stdio, the intentional control/CDP FDs, and its one
+    /// connected Unix socket. Check all descriptor inodes, not just numbers
+    /// originally assigned to mounts.
+    fn verify_payload_fds(&self, pid: i32, payload_fds: &[RawFd]) -> io::Result<()> {
+        let mut expected = HashSet::from([0, 1, 2]);
+        for &fd in payload_fds {
+            if fd < 3 || !expected.insert(fd) {
+                return Err(invalid("invalid expected payload descriptors"));
+            }
+        }
+        let mut handshake_seen = false;
+        for entry in fs::read_dir(format!("/proc/{pid}/fd"))? {
+            let entry = entry?;
+            let fd = entry
+                .file_name()
+                .to_string_lossy()
+                .parse::<RawFd>()
+                .map_err(|_| invalid("invalid payload descriptor number"))?;
+            let meta = fs::metadata(entry.path())?;
+            if self
+                .pinned_sources
+                .iter()
+                .any(|source| source.inode() == (meta.dev(), meta.ino()))
+            {
+                return Err(invalid(format!("mount descriptor leaked to payload: {fd}")));
+            }
+            if expected.remove(&fd) {
+                continue;
+            }
+            let target = fs::read_link(entry.path())?;
+            if !handshake_seen && target.to_string_lossy().starts_with("socket:[") {
+                handshake_seen = true;
+            } else {
+                return Err(invalid(format!("unexpected payload descriptor: {fd}")));
+            }
+        }
+        if !expected.is_empty() || !handshake_seen {
+            return Err(invalid("missing intentional payload or handshake descriptor"));
+        }
+        Ok(())
+    }
+
     /// Wait for the trusted exec gate. The listener must be a unique,
     /// daemon-created pathname socket included in this mount plan.
     /// A matching UID alone is not sufficient. No payload is released by
@@ -687,13 +816,19 @@ impl RestrictedMountPlan {
         &self,
         listener: &UnixListener,
         wrapper: &mut Child,
-        target_uid: u32,
-        target_gid: u32,
+        expectation: SandboxPeerExpectation<'_>,
         timeout: Duration,
     ) -> io::Result<VerifiedSandbox> {
+        let SandboxPeerExpectation {
+            target_uid,
+            target_gid,
+            trampoline,
+            payload_fds,
+        } = expectation;
         if target_uid == 0 || target_gid == 0 {
             return Err(invalid("strict sandbox requires non-root IDs"));
         }
+        self.verify_ready_listener(listener, target_gid)?;
         let proc_root = Path::new("/proc");
         let wrapper_pid = wrapper.id() as i32;
         let wrapper_start = read_proc_start_time(wrapper_pid, proc_root)
@@ -762,6 +897,10 @@ impl RestrictedMountPlan {
         if message != READY {
             return Err(invalid("invalid sandbox ready message"));
         }
+        // Verify after the ready marker: the gate has completed dynamic
+        // linking and is now blocked before exec of the untrusted payload.
+        self.verify_exec_gate(identity.pid, trampoline)?;
+        self.verify_payload_fds(identity.pid, payload_fds)?;
         let current = capture_peer_identity_double_read(connection.as_raw_fd(), proc_root)
             .map_err(|error| invalid(error.to_string()))?;
         if current != identity || !pidfd_alive(&pidfd)? {
@@ -809,16 +948,29 @@ fn pidfd_alive(fd: &OwnedFd) -> io::Result<bool> {
     Ok(result == 0)
 }
 
+/// Expected identity, exec gate and inherited descriptors for a strict launch.
+#[derive(Debug, Clone, Copy)]
+pub struct SandboxPeerExpectation<'a> {
+    pub target_uid: u32,
+    pub target_gid: u32,
+    pub trampoline: &'a Path,
+    pub payload_fds: &'a [RawFd],
+}
+
 /// The verified, blocked payload identity. Dropping this without release
 /// closes the connection; the trampoline then refuses to exec.
 #[derive(Debug)]
 pub struct VerifiedSandbox {
-    pub identity: PeerIdentity,
-    pub pidfd: OwnedFd,
+    identity: PeerIdentity,
+    pidfd: OwnedFd,
     connection: UnixStream,
 }
 
 impl VerifiedSandbox {
+    pub fn identity(&self) -> &PeerIdentity {
+        &self.identity
+    }
+
     /// Release only after the caller has reserved the corresponding session
     /// or lease. The returned identity and pidfd identify the exec payload,
     /// not the separately supervised Bubblewrap wrapper.
@@ -1292,8 +1444,12 @@ pathlib.Path(workspace, 'result').write_text('ok')
         let verified = match plan.await_ready(
             &ready_listener,
             &mut wrapper,
-            uid,
-            gid,
+            SandboxPeerExpectation {
+                target_uid: uid,
+                target_gid: gid,
+                trampoline: &trampoline,
+                payload_fds: &[3, 4],
+            },
             Duration::from_secs(10),
         ) {
             Ok(verified) => verified,
@@ -1307,7 +1463,7 @@ pathlib.Path(workspace, 'result').write_text('ok')
             }
         };
         let wrapper_pid = wrapper.id() as i32;
-        assert_ne!(verified.identity.pid, wrapper_pid);
+        assert_ne!(verified.identity().pid, wrapper_pid);
         // Input is already available, so any payload output here would mean
         // the program ran before the daemon released the verified gate.
         daemon_read.set_nonblocking(true).unwrap();
@@ -1365,8 +1521,12 @@ pathlib.Path(workspace, 'result').write_text('ok')
             .await_ready(
                 &ready_listener,
                 &mut impostor,
-                uid,
-                gid,
+                SandboxPeerExpectation {
+                    target_uid: uid,
+                    target_gid: gid,
+                    trampoline: &trampoline,
+                    payload_fds: &[],
+                },
                 Duration::from_secs(5),
             )
             .unwrap_err();
