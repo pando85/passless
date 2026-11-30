@@ -1811,6 +1811,8 @@ impl AgentConfig {
             let storage = |p: &AgentProfileConfig| p.storage.as_ref().map(|s| format!("{:?}", s));
             let changed = if current.mode != candidate.mode {
                 Some("mode")
+            } else if current.os_isolation != candidate.os_isolation {
+                Some("os_isolation")
             } else if current.principal_user != candidate.principal_user {
                 Some("principal_user")
             } else if current.browser_user != candidate.browser_user {
@@ -5609,6 +5611,21 @@ register = "request"
         next.escalation_timeout = Some(300);
         next.profiles.get_mut("coding").unwrap().max_granted_rules = 8;
         assert_eq!(current.reload_incompatibility(&next), None);
+    }
+
+    #[test]
+    fn os_isolation_changes_require_restart() {
+        let current = escalation_config("agent", None);
+        let mut next = current.clone();
+        next.profiles.get_mut("coding").unwrap().os_isolation = OsIsolation::Strict;
+        assert_eq!(
+            current.reload_incompatibility(&next).as_deref(),
+            Some("agent profile 'coding': os_isolation changed")
+        );
+        assert_eq!(
+            next.reload_incompatibility(&current).as_deref(),
+            Some("agent profile 'coding': os_isolation changed")
+        );
     }
 
     #[test]
