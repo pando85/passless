@@ -11,17 +11,15 @@
 //! compile time, but a hostile writer could rename or replace a source between
 //! validation and the actual bind mount. [`PinnedSource`] opens each source
 //! with `O_PATH | O_NOFOLLOW | O_CLOEXEC` and keeps the descriptor open; the
-//! launcher passes `/proc/self/fd/<n>` to Bubblewrap, so the kernel resolves
-//! the mount target from the pinned inode, not the path. A rename or symlink
-//! swap after validation cannot redirect the bind.
+//! launcher must pass those descriptors using Bubblewrap's explicit FD bind
+//! options. The kernel probe must verify the installed version's behavior.
+//! Pinning a directory does not freeze its contents or recursive submounts.
 //!
 //! ## Protected resource inventory
 //!
-//! [`ProtectedInventory`] collects the daemon's protected paths (credential
-//! storage, audit logs, configuration) and their inodes at startup. The mount
-//! planner rejects any mount whose source tree exposes a protected inode, and
-//! the inventory is re-validated on reload so that a replaced file is caught
-//! before it can be exposed.
+//! [`ProtectedInventory`] is a prototype for tracking protected paths and
+//! inodes. The runtime has not integrated it at startup or reload yet.
+
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -54,80 +52,88 @@ pub(super) struct MountSpec {
 pub(super) struct RestrictedMountPlan {
     mounts: Vec<MountSpec>,
     /// Pinned file descriptors for each mount source, opened with `O_PATH`.
-    /// The launcher passes `/proc/self/fd/<n>` to bwrap so the kernel resolves
-    /// the mount from the pinned inode, not the path.
+    /// The launcher passes these descriptors to bwrap via FD bind options.
     pinned_sources: Vec<PinnedSource>,
 }
 
-/// A race-safe, pinned mount source.
-///
-/// Opens a path with `O_PATH | O_NOFOLLOW | O_CLOEXEC` and keeps the descriptor
-/// open. The launcher passes `/proc/self/fd/<n>` to Bubblewrap, so the kernel
-/// resolves the mount target from the pinned inode, not the path. A rename or
-/// symlink swap after validation cannot redirect the bind.
-///
-/// This is a conservative approach: it rejects symlinks entirely (a legitimate
-/// symlink in the source path would need to be resolved before pinning). The
-/// caller must validate the source before pinning.
+/// A pinned mount source. Its metadata comes from the actual open descriptor,
+/// not a second lookup of the original path.
 #[derive(Debug)]
 pub(super) struct PinnedSource {
-    /// The pinned file descriptor.
     fd: OwnedFd,
-    /// The path this source was opened from (for diagnostics).
     path: PathBuf,
-    /// The inode and device at open time (for validation).
     dev: u64,
     ino: u64,
 }
 
 impl PinnedSource {
-    /// Open a path with `O_PATH | O_NOFOLLOW | O_CLOEXEC` and pin it.
-    ///
-    /// The path must not be a symlink (rejected with `ELOOP`). The caller must
-    /// validate the source (owner, mode, type) before pinning.
+    /// Refuse symlink traversal in every path component. O_PATH | O_NOFOLLOW
+    /// alone can successfully open a symlink inode instead of returning ELOOP.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("path contains NUL: {}", path.display()),
-            )
-        })?;
-        // SAFETY: `c_path` is NUL-terminated; the result is checked.
+
+        if !normalized(path) {
+            return Err(invalid("non-normalized pinned source"));
+        }
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| invalid("pinned source contains NUL"))?;
+        // Linux openat2 ABI (linux/openat2.h). No fallback to a path lookup.
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+        let how = OpenHow {
+            flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: RESOLVE_NO_SYMLINKS,
+        };
+        // SAFETY: the path and versioned ABI structure remain valid.
         let fd = unsafe {
-            libc::open(
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
                 c_path.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                &how,
+                std::mem::size_of::<OpenHow>(),
             )
         };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: a fresh descriptor this object owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        // Validate the pinned inode matches the path (a race between open and
-        // fstat is not a security issue: the FD is pinned, so a later rename
-        // cannot redirect it; we just want to record the inode for diagnostics).
-        let meta = fs::symlink_metadata(path)?;
+        // SAFETY: the successful syscall returned an owned descriptor.
+        let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
         Ok(Self {
-            fd,
+            fd: file.into(),
             path: path.to_path_buf(),
             dev: meta.dev(),
             ino: meta.ino(),
         })
     }
 
-    /// The path to pass to Bubblewrap: `/proc/self/fd/<n>`.
-    pub(super) fn bwrap_path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+    fn metadata(&self) -> io::Result<fs::Metadata> {
+        fs::File::from(self.fd.try_clone()?).metadata()
     }
 
-    /// The original path (for diagnostics and logging).
+    fn raw_fd(&self) -> i32 {
+        self.fd.as_raw_fd()
+    }
+
+    #[cfg(test)]
+    pub(super) fn bwrap_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.raw_fd()))
+    }
+
     pub(super) fn original_path(&self) -> &Path {
         &self.path
     }
 
-    /// The device and inode at open time (for validation).
     pub(super) fn inode(&self) -> (u64, u64) {
         (self.dev, self.ino)
     }
@@ -297,6 +303,11 @@ fn validate_source(mount: &MountSpec, daemon_uid: u32) -> io::Result<()> {
 fn validate_leaf(mount: &MountSpec) -> io::Result<()> {
     let path = &mount.path;
     let meta = fs::symlink_metadata(path)?;
+    validate_metadata(mount, &meta)
+}
+
+fn validate_metadata(mount: &MountSpec, meta: &fs::Metadata) -> io::Result<()> {
+    let path = &mount.path;
     let kind = meta.file_type();
     let permitted = match mount.access {
         MountAccess::ConnectSocket { group } => {
@@ -451,9 +462,9 @@ impl RestrictedMountPlan {
     /// Compile an explicit mount inventory. There is no full-root bind, no
     /// optional bind and no fallback to the native HID-only containment.
     ///
-    /// Each mount source is pinned with `O_PATH` so the kernel resolves the
-    /// bind from the pinned inode, not the path. A rename or symlink swap
-    /// after validation cannot redirect the bind.
+    /// Each mount source is pinned with O_PATH and checked by descriptor.
+    /// The caller must still constrain mutable source trees and verify the
+    /// actual Bubblewrap mount boundary before production activation.
     pub(super) fn new(
         mounts: Vec<MountSpec>,
         forbidden: &[PathBuf],
@@ -489,12 +500,22 @@ impl RestrictedMountPlan {
             validate_topology(path, &topology)?;
         }
         validate_aliases(&mounts, forbidden)?;
-        // Pin each mount source so the kernel resolves the bind from the
-        // pinned inode, not the path. A rename or symlink swap after
-        // validation cannot redirect the bind.
+        // Pin and validate the actual inode. Recursive tree validation
+        // is still a snapshot, not a freeze of writable host contents.
         let pinned_sources = mounts
             .iter()
-            .map(|mount| PinnedSource::open(&mount.path))
+            .map(|mount| {
+                let pinned = PinnedSource::open(&mount.path)?;
+                validate_metadata(mount, &pinned.metadata()?)?;
+                let current = fs::symlink_metadata(&mount.path)?;
+                if pinned.inode() != (current.dev(), current.ino()) {
+                    return Err(invalid(format!(
+                        "mount source changed: {}",
+                        pinned.original_path().display()
+                    )));
+                }
+                Ok(pinned)
+            })
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self {
             mounts,
@@ -507,8 +528,9 @@ impl RestrictedMountPlan {
     /// executable and descriptor policy. No host /proc is mounted here:
     /// process visibility and PID-namespace lifecycle are separate work.
     ///
-    /// Mount sources are passed as `/proc/self/fd/<n>` so the kernel resolves
-    /// the bind from the pinned inode, not the path.
+    /// Use explicit FD bind operations, not ordinary path bind operations.
+    /// The caller must pass the descriptors through exec, and must verify
+    /// that Bubblewrap consumes them before the untrusted payload starts.
     pub(super) fn bwrap_args(&self) -> Vec<OsString> {
         let mut args = [
             "--dev",
@@ -524,15 +546,21 @@ impl RestrictedMountPlan {
         .collect::<Vec<_>>();
         for (mount, pinned) in self.mounts.iter().zip(self.pinned_sources.iter()) {
             args.push(OsString::from(match mount.access {
-                MountAccess::ReadOnly | MountAccess::ConnectSocket { .. } => "--ro-bind",
-                MountAccess::ReadWrite => "--bind",
+                MountAccess::ReadOnly | MountAccess::ConnectSocket { .. } => "--ro-bind-fd",
+                MountAccess::ReadWrite => "--bind-fd",
             }));
-            // Use the pinned FD path so the kernel resolves the bind from
-            // the pinned inode, not the path.
-            args.push(pinned.bwrap_path().into_os_string());
+            args.push(OsString::from(pinned.raw_fd().to_string()));
             args.push(mount.path.as_os_str().to_owned());
         }
         args
+    }
+
+    /// The descriptors intentionally inherited by bwrap, not by the payload.
+    fn mount_fds(&self) -> Vec<i32> {
+        self.pinned_sources
+            .iter()
+            .map(PinnedSource::raw_fd)
+            .collect()
     }
 }
 
@@ -692,12 +720,8 @@ mod tests {
             pinned_sources: vec![pinned],
         };
         let args = plan.bwrap_args();
-        assert!(args.contains(&OsString::from("--ro-bind")));
-        // The source path is /proc/self/fd/<n>, not the original socket path.
-        assert!(
-            args.iter()
-                .any(|arg| arg.to_str().unwrap().starts_with("/proc/self/fd/"))
-        );
+        assert!(args.contains(&OsString::from("--ro-bind-fd")));
+        assert!(args.contains(&OsString::from(plan.mount_fds()[0].to_string())));
         let directory = MountSpec {
             path: dir.path().to_path_buf(),
             owner: meta.uid(),
@@ -745,12 +769,13 @@ mod tests {
                 "/",
             ]
         );
-        // The source paths are /proc/self/fd/<n>, not the original paths.
-        assert!(args[7] == "--ro-bind");
-        assert!(args[8].starts_with("/proc/self/fd/"));
+        // The bind source is an explicitly inherited descriptor.
+        let fds = plan.mount_fds();
+        assert_eq!(args[7], "--ro-bind-fd");
+        assert_eq!(args[8], fds[0].to_string());
         assert_eq!(args[9], path1.to_str().unwrap());
-        assert!(args[10] == "--bind");
-        assert!(args[11].starts_with("/proc/self/fd/"));
+        assert_eq!(args[10], "--bind-fd");
+        assert_eq!(args[11], fds[1].to_string());
         assert_eq!(args[12], path2.to_str().unwrap());
         assert!(!args.contains(&"--dev-bind"));
         assert!(!args.iter().any(|arg| arg.ends_with("-try")));
@@ -853,6 +878,19 @@ mod tests {
             .arg(&secret)
             .arg(&workspace);
         harden(&mut command);
+        let mount_fds = plan.mount_fds();
+        // Keep CLOEXEC set in the multithreaded parent. Only the forked
+        // child clears it after the existing hardened FD setup.
+        unsafe {
+            command.pre_exec(move || {
+                for &fd in &mount_fds {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -886,6 +924,14 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         let err = PinnedSource::open(&link).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+
+        let real_dir = dir.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        fs::write(real_dir.join("file"), "content").unwrap();
+        let dir_link = dir.path().join("dir-link");
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+        let err = PinnedSource::open(&dir_link.join("file")).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
     }
 
     #[test]
@@ -904,6 +950,11 @@ mod tests {
         assert_eq!(ino, meta.ino());
         // The bwrap path still works (it's /proc/self/fd/<n>).
         assert!(pinned.bwrap_path().exists());
+        fs::write(&file, "replacement").unwrap();
+        let pinned_meta = pinned.metadata().unwrap();
+        let replacement = fs::metadata(&file).unwrap();
+        assert_eq!((pinned_meta.dev(), pinned_meta.ino()), (dev, ino));
+        assert_ne!((replacement.dev(), replacement.ino()), (dev, ino));
     }
 
     #[test]
