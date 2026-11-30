@@ -101,6 +101,19 @@ fn open_no_symlinks(dirfd: i32, path: &Path, extra_resolve: u64) -> io::Result<f
     Ok(fs::File::from(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
 }
 
+/// Keep mount sources out of the low descriptor range used for the principal
+/// control channel (3) and Chromium's CDP pipes (3 and 4). This also makes
+/// dup2 ordering independent of which descriptors were originally free.
+fn duplicate_above_payload_fds(fd: RawFd) -> io::Result<OwnedFd> {
+    const MIN_MOUNT_FD: RawFd = 10;
+    // SAFETY: fcntl duplicates an open descriptor; the successful result is owned.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, MIN_MOUNT_FD) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+}
+
 /// A pinned mount source. Its metadata comes from the actual open descriptor,
 /// not a second lookup of the original path.
 #[derive(Debug)]
@@ -124,7 +137,7 @@ impl PinnedSource {
             return Err(io::Error::from_raw_os_error(libc::ELOOP));
         }
         Ok(Self {
-            fd: file.into(),
+            fd: duplicate_above_payload_fds(file.as_raw_fd())?,
             path: path.to_path_buf(),
             dev: meta.dev(),
             ino: meta.ino(),
@@ -1224,6 +1237,8 @@ with socket.socket(socket.AF_UNIX) as sock:
     sock.sendall(b'ok')
 assert pathlib.Path(pinned).read_text() == 'original'
 pathlib.Path(workspace, 'payload-pid').write_text(str(os.getpid()))
+assert os.read(3, 3) == b'fd3', 'control/CDP input descriptor not preserved'
+assert os.write(4, b'fd4') == 3, 'CDP output descriptor not preserved'
 for descriptor in sys.argv[7:]:
     number, dev, ino = map(int, descriptor.split(':'))
     try:
@@ -1253,8 +1268,26 @@ pathlib.Path(workspace, 'result').write_text('ok')
             .env("PATH", "/usr/bin:/bin")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        plan.configure_hardened_child(&mut command, setup.clone(), &[])
+        // Exercise the fixed payload descriptor numbers used by both real
+        // launchers. Duplicate high first so neither dup2 destroys the other
+        // source, then let the shared hardening close all unintended FDs.
+        let (mut daemon_write, child_read) = UnixStream::pair().unwrap();
+        let (child_write, mut daemon_read) = UnixStream::pair().unwrap();
+        let child_read = duplicate_above_payload_fds(child_read.as_raw_fd()).unwrap();
+        let child_write = duplicate_above_payload_fds(child_write.as_raw_fd()).unwrap();
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(child_read.as_raw_fd(), 3) < 0
+                    || libc::dup2(child_write.as_raw_fd(), 4) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        plan.configure_hardened_child(&mut command, setup.clone(), &[3, 4])
             .unwrap();
+        daemon_write.write_all(b"fd3").unwrap();
         let mut wrapper = spawn_on_launcher_thread(command).unwrap();
         let verified = match plan.await_ready(
             &ready_listener,
@@ -1275,6 +1308,14 @@ pathlib.Path(workspace, 'result').write_text('ok')
         };
         let wrapper_pid = wrapper.id() as i32;
         assert_ne!(verified.identity.pid, wrapper_pid);
+        // Input is already available, so any payload output here would mean
+        // the program ran before the daemon released the verified gate.
+        daemon_read.set_nonblocking(true).unwrap();
+        let mut descriptor_output = [0; 3];
+        let error = daemon_read.read(&mut descriptor_output).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!workspace.join("payload-pid").exists());
+
         let (identity, _pidfd) = verified.release().unwrap();
         let output = wrapper.wait_with_output().unwrap();
         assert!(
@@ -1291,6 +1332,12 @@ pathlib.Path(workspace, 'result').write_text('ok')
             "trampoline must exec the payload without changing PID"
         );
         assert_eq!(fs::read_to_string(workspace.join("result")).unwrap(), "ok");
+        daemon_read.set_nonblocking(false).unwrap();
+        daemon_read
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        daemon_read.read_exact(&mut descriptor_output).unwrap();
+        assert_eq!(&descriptor_output, b"fd4");
         allowed_listener.set_nonblocking(true).unwrap();
         let (mut connection, _) = allowed_listener.accept().unwrap();
         connection.set_nonblocking(false).unwrap();
@@ -1336,6 +1383,7 @@ pathlib.Path(workspace, 'result').write_text('ok')
         let file = dir.path().join("file");
         fs::write(&file, "content").unwrap();
         let pinned = PinnedSource::open(&file).unwrap();
+        assert!(pinned.raw_fd() >= 10);
         assert!(
             pinned
                 .bwrap_path()
