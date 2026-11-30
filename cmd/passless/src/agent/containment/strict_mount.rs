@@ -20,7 +20,6 @@
 //! [`ProtectedInventory`] is a prototype for tracking protected paths and
 //! inodes. The runtime has not integrated it at startup or reload yet.
 
-
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
