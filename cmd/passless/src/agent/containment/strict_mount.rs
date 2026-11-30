@@ -782,12 +782,13 @@ mod tests {
     }
 
     /// Run explicitly on a Linux host with root and working unprivileged
-    /// Bubblewrap. This tests the actual kernel boundary, not just the argv.
-    /// The ordinary CI runner cannot create a distinct-UID sandbox reliably.
+    /// Bubblewrap and system Python 3. This tests the actual kernel boundary,
+    /// not just the argv; the privileged CI step runs it explicitly.
     #[test]
     #[ignore = "requires root and working unprivileged Bubblewrap"]
     fn distinct_uid_mount_boundary() {
         use std::os::unix::fs::{PermissionsExt, chown};
+        use std::os::unix::net::UnixListener;
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
@@ -822,16 +823,48 @@ mod tests {
         let secret = fixture.path().join("forbidden");
         fs::write(&secret, "world-readable control").unwrap();
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        let other_profile = fixture.path().join("other-profile");
+        fs::create_dir(&other_profile).unwrap();
+        fs::set_permissions(&other_profile, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(other_profile.join("credential"), "another profile").unwrap();
+        fs::set_permissions(
+            other_profile.join("credential"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let admin_socket = fixture.path().join("admin.sock");
+        let admin_listener = UnixListener::bind(&admin_socket).unwrap();
+        fs::set_permissions(&admin_socket, fs::Permissions::from_mode(0o666)).unwrap();
+        let allowed_socket = fixture.path().join("sign.sock");
+        let allowed_listener = UnixListener::bind(&allowed_socket).unwrap();
+        chown(&allowed_socket, Some(0), Some(gid)).unwrap();
+        fs::set_permissions(&allowed_socket, fs::Permissions::from_mode(0o660)).unwrap();
+        let pinned_file = fixture.path().join("pinned");
+        fs::write(&pinned_file, "original").unwrap();
+        fs::set_permissions(&pinned_file, fs::Permissions::from_mode(0o644)).unwrap();
 
-        // Positive control: DAC alone permits the same UID to read this file.
+        // Positive control: DAC alone permits the same UID to read both
+        // protected files and connect to the protected socket.
         let mut control = Command::new("/bin/sh");
         control
             .arg("-c")
-            .arg("test -r \"$1\" && cat \"$1\" >/dev/null")
+            .arg("test -r \"$1\" && cat \"$1\" >/dev/null && cat \"$2\" >/dev/null")
             .arg("sh")
-            .arg(&secret);
+            .arg(&secret)
+            .arg(other_profile.join("credential"));
         harden(&mut control);
         assert!(control.status().unwrap().success());
+        let mut socket_control = Command::new("/usr/bin/python3");
+        socket_control
+            .args([
+                "-c",
+                "import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])",
+            ])
+            .arg(&admin_socket);
+        harden(&mut socket_control);
+        assert!(socket_control.status().unwrap().success());
+        admin_listener.set_nonblocking(true).unwrap();
+        assert!(admin_listener.accept().is_ok());
 
         let mut mounts = vec![
             spec("/usr", MountAccess::ReadOnly),
@@ -839,6 +872,16 @@ mod tests {
                 path: workspace.clone(),
                 owner: uid,
                 access: MountAccess::ReadWrite,
+            },
+            MountSpec {
+                path: allowed_socket.clone(),
+                owner: 0,
+                access: MountAccess::ConnectSocket { group: gid },
+            },
+            MountSpec {
+                path: pinned_file.clone(),
+                owner: 0,
+                access: MountAccess::ReadOnly,
             },
         ];
         // Test fixture only: support both merged-/usr and conventional roots.
@@ -863,20 +906,68 @@ mod tests {
                 other => panic!("unexpected system path {name}: {other:?}"),
             }
         }
-        let plan = RestrictedMountPlan::new(mounts, std::slice::from_ref(&secret), 0, uid).unwrap();
+        let forbidden = [secret.clone(), other_profile.clone(), admin_socket.clone()];
+        let plan = RestrictedMountPlan::new(mounts, &forbidden, 0, uid).unwrap();
+
+        // Substitute the source pathname after planning. The actual bind must
+        // still reference the original pinned inode, not this replacement.
+        fs::rename(&pinned_file, fixture.path().join("original")).unwrap();
+        fs::write(&pinned_file, "replacement").unwrap();
+
         let bwrap = super::super::find_bwrap(0).expect("trusted Bubblewrap is required");
         let mut command = Command::new(bwrap);
         command
             .args(plan.bwrap_args())
             .args(aliases)
             .arg("--")
-            .arg("/bin/sh")
-            .arg("-eu")
+            .arg("/usr/bin/python3")
+            .arg("-I")
             .arg("-c")
-            .arg("test ! -e \"$1\"; test ! -e /dev/uhid; test ! -e /proc/1; printf ok > \"$2/result\"")
-            .arg("sh")
+            .arg(
+                r#"
+import errno, os, pathlib, socket, sys
+secret, other, admin, sign, workspace, pinned = sys.argv[1:7]
+for path in (secret, other, '/dev/uhid', '/proc/1'):
+    assert not os.path.exists(path), path
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as err:
+        assert err.errno in (errno.ENOENT, errno.EACCES), (path, err)
+    else:
+        os.close(fd)
+        raise AssertionError('unexpected access: ' + path)
+with socket.socket(socket.AF_UNIX) as sock:
+    try:
+        sock.connect(admin)
+    except OSError as err:
+        assert err.errno in (errno.ENOENT, errno.EACCES), err
+    else:
+        raise AssertionError('admin socket reachable')
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.connect(sign)
+    sock.sendall(b'ok')
+assert pathlib.Path(pinned).read_text() == 'original'
+for descriptor in sys.argv[7:]:
+    number, dev, ino = map(int, descriptor.split(':'))
+    try:
+        meta = os.fstat(number)
+    except OSError as err:
+        assert err.errno == errno.EBADF, err
+    else:
+        assert (meta.st_dev, meta.st_ino) != (dev, ino), ('leaked mount fd', number)
+pathlib.Path(workspace, 'result').write_text('ok')
+"#,
+            )
             .arg(&secret)
-            .arg(&workspace);
+            .arg(other_profile.join("credential"))
+            .arg(&admin_socket)
+            .arg(&allowed_socket)
+            .arg(&workspace)
+            .arg(&pinned_file);
+        for source in &plan.pinned_sources {
+            let (dev, ino) = source.inode();
+            command.arg(format!("{}:{dev}:{ino}", source.raw_fd()));
+        }
         harden(&mut command);
         let mount_fds = plan.mount_fds();
         // Keep CLOEXEC set in the multithreaded parent. Only the forked
@@ -898,6 +989,16 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(fs::read_to_string(workspace.join("result")).unwrap(), "ok");
+        allowed_listener.set_nonblocking(true).unwrap();
+        let (mut connection, _) = allowed_listener.accept().unwrap();
+        connection.set_nonblocking(false).unwrap();
+        connection
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut message = [0; 2];
+        std::io::Read::read_exact(&mut connection, &mut message).unwrap();
+        assert_eq!(&message, b"ok");
+        assert!(admin_listener.accept().is_err());
     }
 
     #[test]
