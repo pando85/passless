@@ -56,6 +56,41 @@ pub(super) struct RestrictedMountPlan {
     pinned_sources: Vec<PinnedSource>,
 }
 
+/// Linux openat2 ABI. No fallback that would traverse symlinks.
+fn open_no_symlinks(dirfd: i32, path: &Path, extra_resolve: u64) -> io::Result<fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid("pinned source contains NUL"))?;
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_NO_SYMLINKS | extra_resolve,
+    };
+    // SAFETY: the path and versioned ABI structure remain valid.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dirfd,
+            c_path.as_ptr(),
+            &how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful syscall returned an owned descriptor.
+    Ok(fs::File::from(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+}
+
 /// A pinned mount source. Its metadata comes from the actual open descriptor,
 /// not a second lookup of the original path.
 #[derive(Debug)]
@@ -70,41 +105,10 @@ impl PinnedSource {
     /// Refuse symlink traversal in every path component. O_PATH | O_NOFOLLOW
     /// alone can successfully open a symlink inode instead of returning ELOOP.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        use std::os::unix::ffi::OsStrExt;
-
         if !normalized(path) {
             return Err(invalid("non-normalized pinned source"));
         }
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| invalid("pinned source contains NUL"))?;
-        // Linux openat2 ABI (linux/openat2.h). No fallback to a path lookup.
-        #[repr(C)]
-        struct OpenHow {
-            flags: u64,
-            mode: u64,
-            resolve: u64,
-        }
-        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-        let how = OpenHow {
-            flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
-            mode: 0,
-            resolve: RESOLVE_NO_SYMLINKS,
-        };
-        // SAFETY: the path and versioned ABI structure remain valid.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                libc::AT_FDCWD,
-                c_path.as_ptr(),
-                &how,
-                std::mem::size_of::<OpenHow>(),
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the successful syscall returned an owned descriptor.
-        let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        let file = open_no_symlinks(libc::AT_FDCWD, path, 0)?;
         let meta = file.metadata()?;
         if meta.file_type().is_symlink() {
             return Err(io::Error::from_raw_os_error(libc::ELOOP));
@@ -555,6 +559,35 @@ impl RestrictedMountPlan {
         args
     }
 
+    /// Verify the actual mounted roots from the daemon, not argv or a
+    /// payload's self-report. The caller must hold a live, verified payload
+    /// identity (ideally a pidfd) while this check runs.
+    fn verify_mounted_sources(&self, pid: i32) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if pid <= 1 {
+            return Err(invalid("invalid sandbox PID"));
+        }
+        // /proc/PID/root is the one intentional kernel magic link. Subsequent
+        // path resolution is confined to this open root and rejects symlinks.
+        let root = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(format!("/proc/{pid}/root"))?;
+        const RESOLVE_IN_ROOT: u64 = 0x10;
+        for (mount, source) in self.mounts.iter().zip(&self.pinned_sources) {
+            let actual = open_no_symlinks(root.as_raw_fd(), &mount.path, RESOLVE_IN_ROOT)?;
+            let meta = actual.metadata()?;
+            if (meta.dev(), meta.ino()) != source.inode() {
+                return Err(invalid(format!(
+                    "sandbox mount identity mismatch: {}",
+                    mount.path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The descriptors intentionally inherited by bwrap, not by the payload.
     fn mount_fds(&self) -> Vec<i32> {
         self.pinned_sources
@@ -944,8 +977,10 @@ with socket.socket(socket.AF_UNIX) as sock:
     else:
         raise AssertionError('admin socket reachable')
 with socket.socket(socket.AF_UNIX) as sock:
+    sock.settimeout(10)
     sock.connect(sign)
     sock.sendall(b'ok')
+    assert sock.recv(1) == b'1', 'daemon did not verify sandbox'
 assert pathlib.Path(pinned).read_text() == 'original'
 for descriptor in sys.argv[7:]:
     number, dev, ino = map(int, descriptor.split(':'))
@@ -982,22 +1017,79 @@ pathlib.Path(workspace, 'result').write_text('ok')
                 Ok(())
             });
         }
-        let output = command.output().unwrap();
+        use crate::agent::launcher::{
+            capture_peer_identity_double_read, read_namespace_inodes, read_proc_no_new_privs,
+            read_proc_start_time, walk_ancestor_pids,
+        };
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut wrapper = command.spawn().unwrap();
+        let proc_root = Path::new("/proc");
+        let wrapper_pid = wrapper.id() as i32;
+        let wrapper_start = read_proc_start_time(wrapper_pid, proc_root);
+        allowed_listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut connection = loop {
+            match allowed_listener.accept() {
+                Ok((connection, _)) => break connection,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("sandbox handshake accept: {err}"),
+            }
+            if wrapper.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                let _ = wrapper.kill();
+                let output = wrapper.wait_with_output().unwrap();
+                panic!(
+                    "sandbox did not connect: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        connection.set_nonblocking(false).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut message = [0; 2];
+        std::io::Read::read_exact(&mut connection, &mut message).unwrap();
+        assert_eq!(&message, b"ok");
+
+        // The socket is connected by the actual payload after exec, so its
+        // SO_PEERCRED refers to that process rather than the wrapper or daemon.
+        let identity =
+            capture_peer_identity_double_read(connection.as_raw_fd(), proc_root).unwrap();
+        assert_eq!((identity.uid, identity.gid), (uid, gid));
+        assert_ne!(identity.pid, wrapper_pid);
+        let daemon_ns = read_namespace_inodes(std::process::id() as i32, proc_root).unwrap();
+        assert_ne!(identity.ns_inodes.mnt, daemon_ns.mnt);
+        assert!(read_proc_no_new_privs(identity.pid, proc_root).unwrap());
+        let wrapper_start = wrapper_start.unwrap();
+        assert!(
+            walk_ancestor_pids(identity.pid, proc_root)
+                .unwrap()
+                .iter()
+                .any(|ancestor| {
+                    ancestor.pid == wrapper_pid && ancestor.start_time == wrapper_start
+                })
+        );
+        // A forged PID cannot make a wrong mount appear correct. Check every
+        // actual mount root by inode, then confirm the peer identity is stable.
+        plan.verify_mounted_sources(identity.pid).unwrap();
+        assert_eq!(
+            capture_peer_identity_double_read(connection.as_raw_fd(), proc_root).unwrap(),
+            identity
+        );
+        std::io::Write::write_all(&mut connection, b"1").unwrap();
+        drop(connection);
+
+        let output = wrapper.wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "restricted child failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(fs::read_to_string(workspace.join("result")).unwrap(), "ok");
-        allowed_listener.set_nonblocking(true).unwrap();
-        let (mut connection, _) = allowed_listener.accept().unwrap();
-        connection.set_nonblocking(false).unwrap();
-        connection
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-        let mut message = [0; 2];
-        std::io::Read::read_exact(&mut connection, &mut message).unwrap();
-        assert_eq!(&message, b"ok");
         assert!(admin_listener.accept().is_err());
     }
 
