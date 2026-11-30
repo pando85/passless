@@ -346,6 +346,22 @@ fn audit_lease_launch(
 /// Re-read and validate the configuration file, check it can replace `current` without a restart,
 /// and apply it to `policy_runtime`. On any error nothing changes: the old generation, sessions and
 /// revocation epoch stay in force (ADR 0014 section 6.4).
+/// Until both launchers enforce strict isolation, reject the option before
+/// opening storage, binding sockets or publishing a reloaded policy.
+fn validate_supported_os_isolation(config: &AgentConfig) -> Result<(), String> {
+    for (name, profile) in &config.profiles {
+        if profile.os_isolation == passless_core::agent::config::OsIsolation::Strict {
+            return Err(format!(
+                "profile '{}': os_isolation = \"strict\" is not yet available; \
+                 the principal and browser launch paths must be fully integrated \
+                 and tested before strict mode can be enabled",
+                name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn reload_policy_from_source(
     source: Option<&AgentConfigSource>,
     current: &AgentConfig,
@@ -355,6 +371,7 @@ fn reload_policy_from_source(
     let source =
         source.ok_or_else(|| "the daemon was started without a configuration file".to_string())?;
     let config = source.load()?;
+    validate_supported_os_isolation(&config)?;
     if let Some(reason) = current.reload_incompatibility(&config) {
         return Err(format!("{} (restart the daemon to apply it)", reason));
     }
@@ -1004,6 +1021,7 @@ impl AgentRuntime {
         agent_config
             .validate_human_path_interaction(human_path_automatic)
             .map_err(|e| RuntimeError::Config(e.to_string()))?;
+        validate_supported_os_isolation(agent_config).map_err(RuntimeError::Config)?;
         let human_backend = CredentialBackendHandle::human(
             human_storage,
             human_pin_storage,
@@ -1416,17 +1434,6 @@ impl AgentRuntime {
                 }
             };
 
-            // Validate os_isolation (#459). Strict mode is not yet available;
-            // the launcher refuses to start a profile with os_isolation = "strict"
-            // until both the principal and browser launch paths are enforced.
-            if profile.os_isolation == passless_core::agent::config::OsIsolation::Strict {
-                return Err(RuntimeError::Config(format!(
-                    "profile '{}': os_isolation = \"strict\" is not yet available; \
-                     the principal and browser launch paths must be fully integrated \
-                     and tested before strict mode can be enabled",
-                    name
-                )));
-            }
             let backend = match backend_result {
                 Ok(backend) => backend,
                 Err(e) => {
@@ -5123,6 +5130,24 @@ register = "deny"
         let (_dir, source, config, runtime) = reload_fixture();
         let err = reload_policy_from_source(Some(&source), &config, &runtime, true).unwrap_err();
         assert!(err.contains("allow_automatic_human_path"), "{err}");
+        assert_eq!(runtime.generation_number(), 1);
+        assert_eq!(runtime.revocation_epoch(), 1);
+    }
+
+    #[test]
+    fn strict_isolation_is_rejected_at_startup_and_reload() {
+        let (dir, source, config, runtime) = reload_fixture();
+        assert!(validate_supported_os_isolation(&config).is_ok());
+        write_agent_config(
+            &source.path,
+            &dir.path().join("audit"),
+            "os_isolation = \"strict\"\n",
+        );
+        let strict = source.load().unwrap();
+        let err = validate_supported_os_isolation(&strict).unwrap_err();
+        assert!(err.contains("os_isolation = \"strict\""), "{err}");
+        let err = reload_policy_from_source(Some(&source), &config, &runtime, false).unwrap_err();
+        assert!(err.contains("os_isolation = \"strict\""), "{err}");
         assert_eq!(runtime.generation_number(), 1);
         assert_eq!(runtime.revocation_epoch(), 1);
     }
