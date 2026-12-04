@@ -111,6 +111,12 @@ else
   echo "::error::pass CLI encryption failed"
   status=1
 fi
+export PASSLESS_RFC9980_TEST_FIXTURES="$work"
+echo "Passless published vector decryption"
+if ! cargo test -p passless-rs --lib rfc9980_pass_backend_published_vectors -- --ignored --nocapture; then
+  echo "::error::Passless published vector decryption failed"
+  status=1
+fi
 echo "Passless backend round trip"
 if ! cargo test -p passless-rs --lib rfc9980_pass_backend_roundtrip -- --ignored --nocapture; then
   echo "::error::Passless backend round trip failed"

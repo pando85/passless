@@ -1126,10 +1126,10 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with(":pubkey enc packet:"))
             .collect();
-        assert_eq!(recipients.len(), 1);
-        assert!(recipients[0].contains("algo 35,"));
-
         let mut failures = Vec::new();
+        if recipients.len() != 1 || !recipients[0].contains("algo 35,") {
+            failures.push(format!("unexpected recipient packets: {recipients:?}"));
+        }
         for backend in [GpgBackend::GnupgBin, GpgBackend::Gpgme] {
             let mut reader = create_adapter(root);
             reader.gpg_backend = backend;
@@ -1143,6 +1143,35 @@ mod tests {
                     }
                 }
                 Err(error) => failures.push(format!("{backend}: {error:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GnuPG RFC 9980 test keyring and vectors"]
+    fn rfc9980_pass_backend_published_vectors() {
+        let home = std::env::var("GNUPGHOME").expect("isolated GNUPGHOME");
+        assert!(Path::new(&home).join("passless-rfc9980-test").is_file());
+        let fixtures = PathBuf::from(
+            std::env::var("PASSLESS_RFC9980_TEST_FIXTURES").expect("RFC fixtures"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = create_adapter(dir.path());
+        let mut failures = Vec::new();
+        for name in ["rfc-seipdv1.asc", "rfc-seipdv2.asc"] {
+            let ciphertext = fs::read(fixtures.join(name)).unwrap();
+            let expected = fs::read(fixtures.join(format!("{name}.out"))).unwrap();
+            match decrypt_with_gnupg_binary(Path::new("gpg"), &ciphertext, None) {
+                Ok(result) if result.plaintext.as_slice() == expected.as_slice() => {}
+                Ok(_) => failures.push(format!("{name}: gnupg-bin plaintext mismatch")),
+                Err(error) => failures.push(format!("{name}: gnupg-bin: {error:?}")),
+            }
+            let mut context = adapter.create_crypto_context().unwrap();
+            match context.decrypt(Ciphertext::from(ciphertext)) {
+                Ok(result) if result.unsecure_ref() == expected.as_slice() => {}
+                Ok(_) => failures.push(format!("{name}: prs-lib plaintext mismatch")),
+                Err(error) => failures.push(format!("{name}: prs-lib: {error:?}")),
             }
         }
         assert!(failures.is_empty(), "{failures:?}");
