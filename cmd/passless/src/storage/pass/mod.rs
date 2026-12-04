@@ -1128,15 +1128,23 @@ mod tests {
         assert_eq!(recipients.len(), 1);
         assert!(recipients[0].contains("algo 35,"));
 
+        let mut failures = Vec::new();
         for backend in [GpgBackend::GnupgBin, GpgBackend::Gpgme] {
             let mut reader = create_adapter(root);
             reader.gpg_backend = backend;
             reader.indexes = load_credential_paths(&scope, "gpg").unwrap();
-            let restored = reader.read(&original.id).expect("backend decryption");
-            let restored_bytes =
-                Zeroizing::new(Credential::from_soft_fido2(&restored).to_bytes().unwrap());
-            assert!(restored_bytes.as_slice() == bytes.as_slice());
+            match reader.read(&original.id) {
+                Ok(restored) => {
+                    let restored_bytes =
+                        Zeroizing::new(Credential::from_soft_fido2(&restored).to_bytes().unwrap());
+                    if restored_bytes.as_slice() != bytes.as_slice() {
+                        failures.push(format!("{backend}: credential mismatch"));
+                    }
+                }
+                Err(error) => failures.push(format!("{backend}: {error:?}")),
+            }
         }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]

@@ -7,3 +7,7 @@ Run `bash tests/crypto/rfc9980-interop.sh` with a GnuPG build supporting `--allo
 The upstream GnuPG 2.5.23+ release notes describe RFC 9980 processing, not a guarantee of standards-compliant key generation. Remaining PL-01 work includes key generation/export and independent implementation checks, v6 coverage, mixed recipients, PIN storage, re-encryption, external clients, and explicit version evidence. Never claim PQ storage support based on a version string alone.
 
 References: [RFC 9980](https://www.rfc-editor.org/rfc/rfc9980.html), [GnuPG release notes](https://dev.gnupg.org/T8425.html), [upstream package installation](https://www.gnupg.org/blog/20250827-new-repository.html).
+
+## Initial CI evidence
+
+[First run](https://github.com/pando85/passless/actions/runs/47420765848): upstream GnuPG 2.5.24/libgcrypt 1.12.4 installed successfully; the RFC v4 key imported with the expected fingerprint and algorithm 35. The pass CLI encrypted the fixture, but decryption returned `No secret key` before the Rust test ran. This is a blocker for claiming interoperability, not yet proof of the underlying cause. The next probe isolates published ciphertext decryption, raw GnuPG, pass and both Passless readers; failures remain visible and the job returns failure if any check fails.
