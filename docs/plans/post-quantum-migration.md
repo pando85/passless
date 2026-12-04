@@ -70,7 +70,7 @@ Current implementation anchors (reviewed against Passless 0.27.4 and soft-fido2 
 | --- | --- | --- | --- | --- |
 | SF-01 | soft-fido2 | Crypto-agility and shared codecs | — | In progress: [soft-fido2#192](https://github.com/pando85/soft-fido2/pull/192) |
 | PL-01 | Passless | OpenPGP capability and interoperability spike | — | In progress: [Passless#658](https://github.com/pando85/passless/pull/658) |
-| SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | Planned |
+| SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | In progress: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193) |
 | PL-02 | Passless | Pass backend PQ policy and safe re-encryption | PL-01 | Planned |
 | PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-02 | Planned |
 | VAL-01 | Both | Cross-stack validation and migration rehearsal | PL-02, PL-03 | Planned |
@@ -146,6 +146,12 @@ Exit: mixed/nested recipients, stale/expired keys, unsupported backends, malform
 - Keep TPM defaults, supported algorithms, serialization and hardware-only guarantees unchanged.
 
 Exit: human and agent register/authenticate PQ credentials against an independent verifier, with unchanged policy enforcement; pass store reload/sync and backup/restore work; old credentials remain usable; no TPM regressions.
+
+### Evidence update (2026-12-04)
+
+- SF-01: [soft-fido2#192](https://github.com/pando85/soft-fido2/pull/192) passed Rust, pre-commit and the repository's FIDO 2.3 batch compatibility CI. It is not merged and does not establish certification or completion of all SF-01 requirements.
+- SF-02: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193) introduces experimental, feature-gated ML-DSA primitives and RFC 9964 AKP encoding. It deliberately does not enable CTAP generation or advertisement yet. The RustCrypto dependency requires independent validation and security review.
+- PL-01: [CI run 47421165634](https://github.com/pando85/passless/actions/runs/47421165634) imported the RFC 9980 v4 secret key and decrypted both published SEIPDv1/v2 vectors, but new GnuPG 2.5.24 ciphertext was reported as PKESK version 6, algorithm 0; direct GnuPG and pass decryption failed. This reproduces the problem outside Passless. The Rust test also had a validated RP ID type mismatch, corrected in the next commit. No production PQ encryption enablement until output format and decryptability are proven.
 
 ## 5. Migration of registered passkeys
 
