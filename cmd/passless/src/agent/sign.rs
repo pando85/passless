@@ -3303,6 +3303,7 @@ pub(crate) mod tests {
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: selection,
                 mode: AgentMode::SameUser,

@@ -3,7 +3,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::config::{AgentRpRule, CredentialSelection};
+use super::config::{
+    AgentRpRule, CredentialSelection,
+    MAX_CONCURRENT_GRANTS_LIMIT as CONFIG_MAX_CONCURRENT_GRANTS_LIMIT,
+};
 use super::ids::{CredentialRef, ProfileId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +45,7 @@ impl std::error::Error for PolicyError {}
 /// a reload compares configuration only.
 pub const CURRENT_POLICY_VERSION: u8 = 7;
 const MAX_TTL: u64 = 86400 * 365;
-const MAX_CONCURRENT_GRANTS_LIMIT: u64 = 1000;
+const MAX_CONCURRENT_GRANTS_LIMIT: u64 = CONFIG_MAX_CONCURRENT_GRANTS_LIMIT as u64;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PolicyParams {

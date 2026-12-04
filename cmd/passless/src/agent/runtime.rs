@@ -248,6 +248,24 @@ fn close_leases_by_id(
     }
 }
 
+/// Revoke the session grants of a closed lease and return the principal sessions they belonged
+/// to, so the caller can drop those sessions' pre-approvals. A grant the registries no longer
+/// hold (a policy reload replaced them) or that already expired is ignored: the slot is free
+/// either way. Takes the policy-grants lock (70) per call, never nested.
+fn revoke_grants_of_closed_lease(
+    policy_runtime: &PolicyRuntime,
+    grants: &[GrantId],
+) -> Vec<PrincipalSessionId> {
+    let mut principals = Vec::new();
+    for grant_id in grants {
+        if let Some(principal) = policy_runtime.grant_principal_session(grant_id) {
+            principals.push(principal);
+        }
+        let _ = policy_runtime.revoke_grant_by_id(grant_id);
+    }
+    principals
+}
+
 /// Revoke, terminate and clean up one lease and audit it (ADR 0014 section 12):
 /// `browser_lease.revoke` with `reason`, then `browser_lease.cleanup` (and `quarantine` when the
 /// cleanup found a problem). A lease that is already gone writes nothing, so each teardown is
@@ -1321,16 +1339,16 @@ impl AgentRuntime {
 
         let sign_registry = Arc::new(SignContextRegistry::new());
         {
-            // A revoked lease drops the pre-approvals of the principal session its grant belongs
-            // to (ADR 0014 amendment section 2.3). Called with no registry lock held: policy
-            // grants (70), then the escalation mutex (80) and the audit gate (90).
+            // A closed lease frees its session grants' cap slots at once (a dead browser must
+            // not hold signing authority or a `max_concurrent_grants` slot until its TTL), and
+            // drops the pre-approvals of the principal sessions they belonged to (ADR 0014
+            // amendment section 2.3). Called with no registry lock held: policy grants (70),
+            // then the escalation mutex (80) and the audit gate (90).
             let policy_runtime = policy_runtime.clone();
             let escalation = escalation.clone();
             sign_registry.set_lease_observer(Box::new(move |grants| {
-                for grant_id in grants {
-                    if let Some(principal) = policy_runtime.grant_principal_session(grant_id) {
-                        escalation.lease_revoked(&principal);
-                    }
+                for principal in revoke_grants_of_closed_lease(&policy_runtime, grants) {
+                    escalation.lease_revoked(&principal);
                 }
             }));
         }
@@ -5071,6 +5089,41 @@ mod tests {
     }
 
     // --- P5: reload re-reads and validates the configuration file (ADR 0014 section 6.4) ---
+
+    /// Closing a browser lease revokes its session grant at once (a dead browser must not hold
+    /// signing authority or a `max_concurrent_grants` slot until its TTL) and reports the
+    /// principal session so its pre-approvals can be dropped.
+    #[test]
+    fn closing_a_lease_revokes_its_grant_and_frees_the_slot() {
+        let (_dir, _source, _config, runtime) = reload_fixture();
+        let pid = ProfileId::new("coding").unwrap();
+        let session = PrincipalSessionId::new();
+        let request = runtime
+            .admin_request_session_grant(
+                crate::agent::grant::GrantRequestParams {
+                    profile_id: pid.clone(),
+                    session_id: session.clone(),
+                    principal_digest: [7u8; 32],
+                    rp_ids: vec!["example.com".to_string()],
+                    credentials: Vec::new(),
+                    requested_ttl_secs: 3600,
+                },
+                true,
+            )
+            .unwrap();
+        let grant_id = runtime
+            .admin_approve_grant(&request, &crate::agent::identity::admin_authority())
+            .unwrap();
+        assert_eq!(runtime.active_grant_count_for_profile(&pid), 1);
+
+        let principals = revoke_grants_of_closed_lease(&runtime, std::slice::from_ref(&grant_id));
+        assert_eq!(principals, vec![session]);
+        assert_eq!(runtime.active_grant_count_for_profile(&pid), 0);
+
+        // A second close is harmless: the slot stays free.
+        let _ = revoke_grants_of_closed_lease(&runtime, std::slice::from_ref(&grant_id));
+        assert_eq!(runtime.active_grant_count_for_profile(&pid), 0);
+    }
 
     fn write_agent_config(path: &std::path::Path, audit: &std::path::Path, extra: &str) {
         std::fs::write(
