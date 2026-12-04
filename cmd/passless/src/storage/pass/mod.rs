@@ -1110,7 +1110,8 @@ mod tests {
         let bytes = Zeroizing::new(Credential::from_soft_fido2(&original).to_bytes().unwrap());
         let mut writer = create_adapter(root);
         writer.write_credential_bytes(&original, &bytes).unwrap();
-        let target = get_credential_path(&scope, "example.com", &original.id, "gpg");
+        let rp_id = validate_rp_id_for_storage("example.com").unwrap();
+        let target = get_credential_path(&scope, &rp_id, &original.id, "gpg");
 
         // Verify the actual recipient packet, not just the keyring capability.
         let output = Command::new("gpg")
