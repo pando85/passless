@@ -68,8 +68,8 @@ Current implementation anchors (reviewed against Passless 0.27.4 and soft-fido2 
 
 | ID | Owner | Deliverable | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| SF-01 | soft-fido2 | Crypto-agility and shared codecs | — | Planned |
-| PL-01 | Passless | OpenPGP capability and interoperability spike | — | Planned |
+| SF-01 | soft-fido2 | Crypto-agility and shared codecs | — | In progress: [soft-fido2#192](https://github.com/pando85/soft-fido2/pull/192) |
+| PL-01 | Passless | OpenPGP capability and interoperability spike | — | In progress: [Passless#658](https://github.com/pando85/passless/pull/658) |
 | SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | Planned |
 | PL-02 | Passless | Pass backend PQ policy and safe re-encryption | PL-01 | Planned |
 | PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-02 | Planned |
