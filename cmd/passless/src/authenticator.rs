@@ -2058,6 +2058,7 @@ mod tests {
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: false,
+            enable_p384: false,
             enable_credential_backup: false,
             always_uv: true,
             user_verification_registration: true,
