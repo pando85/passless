@@ -64,7 +64,7 @@ impl LocalStorageAdapter {
     }
 
     fn load_credential_from_path(&self, path: &Path) -> Result<soft_fido2::Credential> {
-        debug!("Loading credential from: {:?}", path);
+        debug!("Loading credential");
         let mut file = fs::File::open(path).map_err(|_| soft_fido2::Error::DoesNotExist)?;
         let mut contents = Vec::new();
         file.read_to_end(&mut contents)
@@ -85,11 +85,7 @@ impl LocalStorageAdapter {
 
         let parent = path.parent().ok_or(soft_fido2::Error::Other)?;
         create_secure_dir_all(parent).map_err(|e| {
-            error!(
-                "Failed to create credential directory {}: {}",
-                parent.display(),
-                e
-            );
+            error!("Failed to create credential directory: {}", e);
             soft_fido2::Error::Other
         })?;
 
@@ -100,13 +96,13 @@ impl LocalStorageAdapter {
             .and_then(|n| n.to_str())
             .ok_or(soft_fido2::Error::Other)?;
         atomic_write_in_dir(parent, filename, &bytes).map_err(|e| {
-            error!("Failed to persist credential {}: {}", path.display(), e);
+            error!("Failed to persist credential: {}", e);
             soft_fido2::Error::Other
         })?;
 
         update_indexes_on_write(&mut self.indexes, path_info);
 
-        debug!("Saved credential for RP: {}", cred.rp.id);
+        debug!("Saved credential");
         Ok(())
     }
 
@@ -131,7 +127,7 @@ impl LocalStorageAdapter {
 
 impl CredentialStorage for LocalStorageAdapter {
     fn read_first(&mut self, filter: CredentialFilter) -> Result<soft_fido2::Credential> {
-        debug!("read_first called with filter: {:?}", filter);
+        debug!("Reading first credential matching filter");
 
         self.iteration_index = 0;
         self.iteration_files = self.indexes.resolve_filter(&filter, &self.storage_dir);
@@ -173,13 +169,12 @@ impl CredentialStorage for LocalStorageAdapter {
             .ok_or(soft_fido2::Error::DoesNotExist)?;
 
         let path = path_info.to_path(&self.storage_dir);
-        let rp_id = path_info.rp_id.clone();
 
         fs::remove_file(&path).map_err(|_| soft_fido2::Error::Other)?;
 
         update_indexes_on_delete(&mut self.indexes, id);
 
-        debug!("Deleted credential for RP: {}", rp_id);
+        debug!("Deleted credential");
         Ok(())
     }
 
