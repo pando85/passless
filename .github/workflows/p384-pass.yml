@@ -1,0 +1,19 @@
+name: P-384 pass storage interoperability
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  p384-pass:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y gnupg pass libudev-dev
+      - run: rustup toolchain install stable --profile minimal
+      - run: bash tests/crypto/p384-pass-roundtrip.sh
