@@ -1,6 +1,6 @@
 # Post-quantum migration: Passless and soft-fido2
 
-Status: proposed | Scope: software FIDO2 authenticator with the `pass` backend | 2026-12-04
+Status: proposed | Scope: software FIDO2 authenticator with the `pass` backend | Updated 2026-12-05
 
 This document is the coordination point for the migration across [Passless](https://github.com/pando85/passless) and [soft-fido2](https://github.com/pando85/soft-fido2). Each implementation PR should reference its work package below, publish its validation evidence, and update this plan when assumptions or dependencies change.
 
@@ -23,7 +23,9 @@ Out of scope for this migration: TPM key generation, portable parent migration, 
 | [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) | ML-DSA COSE identifiers, AKP encoding and seed representation | Standard |
 | [RFC 9980](https://www.rfc-editor.org/rfc/rfc9980.html) | OpenPGP composite ML-KEM encryption | Standard |
 | [CTAP 2.3](https://fidoalliance.org/specs/fido-v2.3-ps-20260226/fido-client-to-authenticator-protocol-v2.3-ps-20260226.html) | Authenticator semantics and transport limits | Proposed Standard; retain actual supported version claims |
-| [WebAuthn Level 3](https://www.w3.org/TR/webauthn-3/) | RP and browser interface | Track published status |
+| [WebAuthn Level 3](https://www.w3.org/TR/webauthn-3/) | RP and browser interface | W3C Recommendation, 2026-08-25 |
+| [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html) | Fully specified COSE algorithms | Standard |
+| [SEC 1 v2.0, section 4.1.6](https://www.secg.org/sec1-v2.pdf) | ECDSA public-key recovery | Technical reference |
 | [FIDO server 2.3 requirements](https://fidoalliance.org/specs/fidoserver/fido-server-v2.3-rd-20260226.html) | Ecosystem algorithm requirements | Review draft |
 | [ML-DSA for Web Authentication](https://datatracker.ietf.org/doc/draft-vitap-ml-dsa-webauthn/) | Integration and transport considerations | Internet-Draft, non-normative for existing conformance |
 | [WebAuthn algorithm policy explainer](https://github.com/w3c/webauthn/blob/main/explainers/alg-policy.md) | Future credential upgrade mechanism | Proposal only |
@@ -36,7 +38,17 @@ Treat a future classical or quantum break of asymmetric primitives as a threat m
 3. PIN/UV channel: existing CTAP protocols use P-256 ECDH. Keep the specified wire protocol; do not describe the resulting authenticator as end-to-end post-quantum.
 4. Local compromise: software keys remain accessible during authorized signing/decryption. PQ algorithms do not protect against host compromise. The unencrypted local storage backend is not equivalent to the pass backend.
 
-The initial goal is PQ signatures plus PQ-protected current storage, with explicit disclosure of remaining risks. ML-KEM is for key establishment, not WebAuthn signatures.
+The initial goal is stronger classical signatures as an interim mitigation, PQ signatures, and PQ-protected current storage, with explicit disclosure of remaining risks. ML-KEM is for key establishment, not WebAuthn signatures.
+
+### 2026-12-05 threat-model refinement: credential public-key exposure
+
+The indexed summary of [Webauthn and ECDSA P-256](https://fy.blackhats.net.au/blog/2026-12-05-webauthn-p256/) ([accessible indexed summary](https://devblogs.sh/posts/webauthn-and-ecdsa-p-256)) recommends limiting exposure of registered public keys, stronger classical algorithms such as ES384/RS256, and incident-triggered re-enrollment. The original article was not retrievable when this update was prepared; this plan uses the indexed summary and independently checked standards, not an asserted full-text review.
+
+- Per-RP credential public keys are ordinarily distributed less widely than WebPKI keys. This reduces routine exposure and limits the scope of a single compromised credential, but does not confer cryptographic secrecy. An RP breach, backups, logs, registration transcripts, exported public keys and other copies can disclose them. ECDSA public-key recovery from a known signed message and signature (SEC 1 v2.0 §4.1.6) also means assertion transcripts can expose candidate public keys. Treat full transcripts as security-sensitive and minimize collection and retention.
+- Restrict access to RP credential databases, backups and exports; encrypt at rest with separately managed keys where appropriate. These are defense-in-depth measures, not a change to WebAuthn or a claim that public keys are secrets equivalent to passwords. The RP must still be able to verify assertions. A one-way hash of a public key is not a drop-in replacement for the verification key.
+- Distinguish exposure of RP-side public keys/transcripts from disclosure of Passless encrypted private material and compromise of a live authenticator. Each incident has a different scope, but a credible signature break can require revocation and replacement even when private storage remains encrypted.
+- No published evidence here establishes a practical break of P-256. Do not equate P-384 or RSA with quantum resistance, and do not assume Ed25519 is a safe hedge against a general elliptic-curve attack.
+- Passless can minimize its own exposure and help users rotate credentials, but cannot secure arbitrary RP databases, infer a breach automatically, or revoke credentials at third-party services. Treat server-side recommendations as deployment guidance, not required work in these two repositories.
 
 ## 3. Architecture and ownership
 
@@ -71,13 +83,15 @@ Current implementation anchors (reviewed against Passless 0.27.4 and soft-fido2 
 | SF-01 | soft-fido2 | Crypto-agility and shared codecs | — | In progress: [soft-fido2#192](https://github.com/pando85/soft-fido2/pull/192) |
 | PL-01 | Passless | OpenPGP capability and interoperability spike | — | In progress: [Passless#658](https://github.com/pando85/passless/pull/658) |
 | SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | In progress: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193) |
+| SF-03 | soft-fido2 | P-384 classical transition; evaluate RSA | SF-01 | High priority, planned |
 | PL-02 | Passless | Pass backend PQ policy and safe re-encryption | PL-01 | Planned |
-| PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-02 | Planned |
-| VAL-01 | Both | Cross-stack validation and migration rehearsal | PL-02, PL-03 | Planned |
+| PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-03 for classical milestone; SF-02 for PQ milestone | Planned |
+| PL-04 | Passless | Exposure-aware inventory, diagnostic redaction and incident rotation guidance | Independent for audit; PL-03 for new algorithms | High priority, planned |
+| VAL-01 | Both | Cross-stack validation and migration rehearsal | PL-02, PL-03, PL-04 | Planned |
 | REL-01 | Passless | Opt-in rollout and documentation | VAL-01 | Planned |
 | FUT-01 | Both | Track standards for PIN/UV and credential upgrades | Independent | Deferred |
 
-SF-01 and PL-01 can run in parallel. PL-02 may ship independently of ML-DSA if its own acceptance tests pass. Do not couple the release of storage protection to RP adoption of PQ signatures. The tracker lives here; link actual issues, implementation PRs, release tags and evidence as work proceeds.
+SF-01 and PL-01 can run in parallel. SF-03 and SF-02 can proceed independently after SF-01; prioritize a small P-384 implementation and its Passless integration rather than waiting for full PQ ecosystem support. PL-04 audit and redaction can start immediately. PL-02 may ship independently of ML-DSA if its own acceptance tests pass. Do not couple the release of storage protection or classical mitigation to RP adoption of PQ signatures. The tracker lives here; link actual issues, implementation PRs, release tags and evidence as work proceeds.
 
 ### SF-01 — Crypto-agility without behavioral changes
 
@@ -91,7 +105,7 @@ Exit: existing tests and legacy fixtures pass; human and agent encoders can shar
 
 ### SF-02 — Post-quantum credential signatures
 
-Initial targets: ML-DSA-44 (-48) and ML-DSA-65 (-49); ML-DSA-87 (-50) only after transport validation. P-384 and fully specified classical COSE identifiers are optional separate follow-ups, not prerequisites for PQ support.
+Initial targets: ML-DSA-44 (-48) and ML-DSA-65 (-49); ML-DSA-87 (-50) only after transport validation. P-384 is now a high-priority parallel work package (SF-03), not a dependency that blocks PQ development.
 
 Use a reviewed Rust ML-DSA implementation (evaluate RustCrypto ml-dsa and alternatives for maturity, maintained versions, no_std requirements, randomness, side-channel properties, licensing and zeroization). Use pure ML-DSA with the standard message and context rules, not a bespoke prehash or COSE_Sign1 wrapper for WebAuthn. RFC 9964 uses AKP public keys and 32-byte seeds for private representation; store the seed in an explicit algorithm-specific format, zeroize sensitive temporaries and never log secrets. Verify exact COSE fields, algorithm IDs and signature sizes.
 
@@ -106,6 +120,14 @@ Preserve RP/client preference order per the applicable CTAP rules and only choos
 CTAPHID maximum message size is 7609 bytes; the actual response includes framing-independent CBOR, authenticator data, credential ID and extensions. Validate both requests and responses, actual platform limits, self-attestation, fragmentation, cancellation and memory bounds. Gate unsupported variants rather than silently truncating. Initially target discoverable credentials; non-discoverable wrapping must be supported or explicitly constrained in a standards-compatible way before advertising the relevant capability. Keep credential ID limits and CTAP conformance; a 32-byte seed alone does not establish that the full wrapped ID fits.
 
 Exit: official vectors, independent signature verification, exact COSE fixtures, negative tests, CTAP ceremonies over real UHID, fuzzing and unchanged legacy behavior. Publish a soft-fido2 release before PL-03 integration.
+
+### SF-03 — Classical transition (high priority)
+
+Implement software ES384 (-35) and ESP384 (-51) using maintained RustCrypto P-384 primitives, SHA-384, WebAuthn DER ECDSA signatures, and uncompressed P-384 COSE EC2 public keys. Use algorithm-bound, versioned 48-byte secret scalar material and validate curve points, lengths and formats. Share the encoder, provider and policy between human and agent paths; review wrapped-credential size, credential ID constraints, backup formats and downgrade behavior. Preserve exact selected COSE identifiers and RP order; do not silently map P-256 keys to P-384.
+
+Evaluate RS256 (-257) as a second interim option, not a prerequisite for P-384: its broad RP support can help when P-384 is not offered. RS256 denotes RSA PKCS#1 v1.5 with SHA-256, not a modulus size. Evaluate RSA-3072 with exponent 65537, actual client/RP acceptance, maintained library and signing implementation (including blinding and side-channel review), key generation latency, private serialization, resident/nonresident handling, backup/transport limits and independent verification. RSA-2048 is not the desired new-key baseline. If RSA cannot satisfy the security and portability gates, defer it and document why; do not implement RSA primitives in-house. Neither alternative is post-quantum.
+
+Exit: independent signature verification, exact COSE fixtures, malformed/mismatched key rejection, default/legacy compatibility, resident and applicable nonresident CTAP ceremonies, agent ceremonies, pass storage and backup round trips, and browser/RP compatibility evidence. No TPM changes.
 
 ### PL-01 — OpenPGP interoperability spike
 
@@ -145,7 +167,17 @@ Exit: mixed/nested recipients, stale/expired keys, unsupported backends, malform
 - Test agent IPC/JSON/base64 and browser transport bounds (including existing 16 KiB protocol cap) using real encoded ceremonies. Do not raise limits globally without bounded validation.
 - Keep TPM defaults, supported algorithms, serialization and hardware-only guarantees unchanged.
 
-Exit: human and agent register/authenticate PQ credentials against an independent verifier, with unchanged policy enforcement; pass store reload/sync and backup/restore work; old credentials remain usable; no TPM regressions.
+Exit: human and agent register/authenticate each released new algorithm against an independent verifier, with unchanged policy enforcement; pass store reload/sync and backup/restore work; old credentials remain usable; no TPM regressions. Ship the classical milestone independently of ML-DSA and PQ OpenPGP where tests allow.
+
+### PL-04 — Exposure-aware inventory, policy and incident response
+
+- Add a read-only local inventory grouped by RP and signature algorithm (ES256/ESP256, Ed25519/EdDSA, ES384/ESP384, RSA with known modulus strength, ML-DSA, unknown), separately from storage protection and historical exposure. Prefer existing metadata when available; if decryption is required for algorithm inventory, require explicit local unlock and use bounded reads, never exposing private material. No telemetry or remote RP probing by default.
+- Record user-supplied incident scope locally (affected RP/account or all affected credentials) and show actionable rotation guidance, without claiming that public keys were exposed or the algorithm was broken. Keep statuses distinct: unknown, review recommended, replacement pending, replacement verified by user, RP revocation confirmed by user. Local deletion is not server revocation.
+- Audit human CTAP, agent IPC/CDP, debug logs, error paths, diagnostics and CI artifacts. Do not persist complete registration/assertion transcripts, raw credential public keys, signatures paired with message hashes, private keys or sensitive account/credential identifiers by default. Allow bounded synthetic-fixture diagnostics for tests. Keep necessary audit security events and redacted algorithm IDs; do not reduce authorization visibility.
+- Expose explicit registration policies: compatible (existing defaults), strengthened-classical/PQ (allow only explicitly approved stronger algorithms for new registrations), and experimental PQ-only. Names are provisional. Treat legacy authentication policy separately, preserve recovery, respect client ordering and do not claim restrictive profiles meet every mandatory FIDO capability. No fallback to a disallowed algorithm on negotiation failure.
+- Publish RP-side guidance for operators (including IdPs): access control/encryption and minimized retention for credential databases, backups, exports and ceremony logs; offer stronger algorithms in RP preference order; test recovery and re-enrollment after relevant breaches; revoke affected registrations explicitly. Do not silently change other repositories or require nonstandard WebAuthn behavior.
+
+Exit: inventory/incident workflow and policy unit tests, no-secret logging tests (including success/failure paths and agent traces), unsupported RP recovery test, and documentation that differentiates public-key exposure, encrypted private-material exposure and verified compromise. Audit/reporting may ship before new signature support.
 
 ### Evidence update (2026-12-04)
 
@@ -159,7 +191,7 @@ Re-encrypting a private key does not change its signature algorithm or replace t
 
 For an RP that supports PQ algorithms, establish a recovery path first, create a new credential using the RP's supported registration ceremony, verify login with the new credential, and then explicitly revoke the old RP-side credential and remove its local record as appropriate. Do not overwrite or delete the only usable credential. CTAP discoverable replacement semantics for the same RP/user may require a separate authenticator instance/store during transition; validate this workflow before recommending it. Do not change credential uniqueness rules based on a draft.
 
-Where PQ registration is unavailable, retain the classical credential and report it as pending. Do not automate web logins or revocations in this phase. Track future WebAuthn algorithm-policy work separately.
+Where PQ registration is unavailable, consider a tested P-384 or RSA-3072 replacement if the RP accepts it and it addresses the assessed threat. Otherwise retain the classical credential for continuity and mark it pending; after a credible breach prioritize affected credentials, privileged accounts and recovery paths, and follow the RP's incident instructions. Never describe a classical replacement as PQ-safe. Do not automate web logins or revocations in this phase. Track future WebAuthn algorithm-policy work separately.
 
 ## 6. Validation and release gates
 
@@ -167,7 +199,8 @@ Where PQ registration is unavailable, retain the classical credential and report
 | --- | --- |
 | Cryptography | FIPS 204 known-answer/negative tests, independent implementation verification, exact COSE public key and signature encoding, randomness and secret-handling review |
 | CTAP | GetInfo consistency, selection order, mandatory features for claimed version, UP/UV, PIN protocols unchanged, attestation/assertion, resident replacement rules, malformed and oversized messages |
-| Interoperability | Actual Linux Chrome/Chromium, Firefox and libfido2 tests, independent RP/server with ML-DSA and legacy-only RP; record versions, results and unsupported paths |
+| Interoperability | Actual Linux Chrome/Chromium, Firefox and libfido2 tests, independent RP/server with P-384, evaluated RSA if implemented, ML-DSA and legacy-only RP; record versions, results and unsupported paths |
+| Incident response | Redacted local inventory, no transcript leakage, registration policy rejection, recovery and user-confirmed RP revocation workflows |
 | Storage | RFC 9980 packet evidence, GnuPG/pass round trip, backend matrix, all-recipient enforcement, Git sync/recovery, multi-client fixtures |
 | Compatibility | Old serialized credentials, existing signatures, backup/restore, old/new software coexistence and safe downgrade limitations, TPM regression tests |
 | Agent security | Existing policy, revocation, replay, cancellation, approval and audit regression suites; PQ ceremonies within bounded transport |
@@ -175,7 +208,7 @@ Where PQ registration is unavailable, retain the classical credential and report
 
 Use official FIDO conformance tools where accessible; document actual results and any unavailable certification tooling. Passing local tests is not FIDO certification. Do not claim a new CTAP version solely because a new signature algorithm works. If optional algorithms or policies conflict with normative behavior, disable them for the affected profile until resolved.
 
-Rollout: (1) behavior-preserving refactor; (2) independently ship verified PQ storage support; (3) experimental PQ registration opt-in after end-to-end tests; (4) promote to supported optional feature after compatibility and security review; (5) reconsider defaults only after real ecosystem adoption and documented upgrade/recovery path. No calendar-based commitment to default changes.
+Rollout: (1) crypto-agility refactor and local inventory/redaction; (2) opt-in P-384 classical milestone after end-to-end tests, plus RSA only if its separate evaluation passes; (3) independently ship verified PQ storage support; (4) experimental PQ registration opt-in after end-to-end tests; (5) promote to supported optional feature after compatibility and security review; (6) reconsider defaults only after real ecosystem adoption and documented upgrade/recovery path. These independent milestones need not wait for each other. No calendar-based commitment to default changes.
 
 Rollback: disable new PQ registrations without disabling authentication of existing PQ credentials. Do not automatically revert encryption to classical, replace credentials, or downgrade on-disk formats. Keep a compatible build and verified key backups available. Old binaries unable to sign PQ credentials are not a viable rollback for those credentials.
 
@@ -184,8 +217,10 @@ Rollback: disable new PQ registrations without disabling authentication of exist
 - [ ] SF-01: shared crypto-agility implementation merged and reviewed.
 - [ ] PL-01: OpenPGP capability matrix with reproducible tests.
 - [ ] SF-02: released soft-fido2 with validated optional ML-DSA signatures.
+- [ ] SF-03: released P-384 support and documented RSA evaluation.
 - [ ] PL-02: safe, auditable PQ pass backend and migration procedure.
-- [ ] PL-03: released integration preserving human/agent and legacy behavior.
+- [ ] PL-03: released classical and PQ milestones preserving human/agent and legacy behavior.
+- [ ] PL-04: exposure-aware audit, diagnostic redaction and incident rotation guidance.
 - [ ] VAL-01: end-to-end evidence, security review, migration and recovery rehearsal.
 - [ ] REL-01: documented opt-in, compatibility matrix and accurate security/conformance claims.
 
