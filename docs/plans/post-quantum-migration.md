@@ -85,7 +85,7 @@ Current implementation anchors (reviewed against Passless 0.27.4 and soft-fido2 
 | SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | In progress: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193) |
 | SF-03 | soft-fido2 | P-384 classical transition; evaluate RSA | SF-01 | In progress: [soft-fido2#194](https://github.com/pando85/soft-fido2/pull/194) |
 | PL-02 | Passless | Pass backend PQ policy and safe re-encryption | PL-01 | Planned |
-| PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-03 for classical milestone; SF-02 for PQ milestone | Planned |
+| PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-03 for classical milestone; SF-02 for PQ milestone | In progress: [Passless#661](https://github.com/pando85/passless/pull/661) |
 | PL-04 | Passless | Exposure-aware inventory, diagnostic redaction and incident rotation guidance | Independent for audit; PL-03 for new algorithms | In progress: [Passless#660](https://github.com/pando85/passless/pull/660) |
 | VAL-01 | Both | Cross-stack validation and migration rehearsal | PL-02, PL-03, PL-04 | Planned |
 | REL-01 | Passless | Opt-in rollout and documentation | VAL-01 | Planned |
@@ -192,6 +192,10 @@ Exit: inventory/incident workflow and policy unit tests, no-secret logging tests
 - PL-01: [run 47440072291](https://github.com/pando85/passless/actions/runs/47440072291) passed both Passless decryption paths on published RFC 9980 vectors. New ciphertext still fails packet inspection and both readers; direct GnuPG and pass also fail. Keep the write gate closed. Ordinary Rust build/test jobs on x86_64 and aarch64 passed; formatting was corrected in the next commit; deterministic agent validation also reported a browser concurrency test failure, not yet diagnosed.
 
 - PL-04: [Passless#660](https://github.com/pando85/passless/pull/660) removes raw credential IDs, RP identifiers and per-credential paths from routine human and pass/local storage diagnostics; retains structured audit records. Full transcript/error-path review, captured-log tests, inventory and incident workflow remain open.
+
+- SF-03: #194 passed Rust, pre-commit and FIDO batch compatibility at revision 026bd85; scalar validation was subsequently added for safe imports. Full independent verification and complete ceremonies remain gates.
+- PL-03: [Passless#661](https://github.com/pando85/passless/pull/661) integrates P-384 via a pinned prerelease Git revision for CI only, keeps new-registration opt-in, shares COSE encoding, preserves software format v2 in storage and validates backup algorithm/version/scalar. Switch to released crates and commit the regenerated lockfile before merge. Do not mix legacy writers with new-format records.
+- PL-04: #660's Rust and pre-commit CI passed. PL-01: ordinary Rust and pre-commit CI passed at 17f2bea; RFC 9980 write interoperability remains blocked.
 
 ## 5. Migration of registered passkeys
 
