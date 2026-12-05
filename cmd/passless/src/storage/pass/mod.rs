@@ -1153,9 +1153,8 @@ mod tests {
     fn rfc9980_pass_backend_published_vectors() {
         let home = std::env::var("GNUPGHOME").expect("isolated GNUPGHOME");
         assert!(Path::new(&home).join("passless-rfc9980-test").is_file());
-        let fixtures = PathBuf::from(
-            std::env::var("PASSLESS_RFC9980_TEST_FIXTURES").expect("RFC fixtures"),
-        );
+        let fixtures =
+            PathBuf::from(std::env::var("PASSLESS_RFC9980_TEST_FIXTURES").expect("RFC fixtures"));
         let dir = tempfile::tempdir().unwrap();
         let adapter = create_adapter(dir.path());
         let mut failures = Vec::new();
