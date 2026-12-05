@@ -186,6 +186,20 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub constant_signature_counter: bool,
 
+    /// Allow ES384 and ESP384 for new software credentials, in addition to
+    /// the existing algorithms. Does not change the RP preference order,
+    /// existing credentials or TPM support. P-384 is not post-quantum.
+    #[arg(
+        long = "enable-p384",
+        env = "PASSLESS_ENABLE_P384",
+        action = ArgAction::Set,
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    #[serde(default)]
+    pub enable_p384: bool,
+
     /// Enable Passless encrypted credential backup/restore vendor commands.
     ///
     /// Also sets the WebAuthn backup-eligibility (BE) flag assigned to newly

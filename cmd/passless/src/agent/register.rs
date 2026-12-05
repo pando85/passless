@@ -440,7 +440,10 @@ impl RegisterHandler {
             .pub_key_cred_params
             .iter()
             .copied()
-            .find(|algorithm| self.key_provider.supports_algorithm(*algorithm))
+            .find(|algorithm| {
+                (!matches!(*algorithm, -35 | -51) || self.security_config.enable_p384)
+                    && self.key_provider.supports_algorithm(*algorithm)
+            })
         else {
             return Err(self.deny(
                 target,
@@ -1055,46 +1058,10 @@ fn generate_credential_id() -> Result<Vec<u8>, rand::Error> {
     Ok(id)
 }
 
-/// Encode a provider public key as a COSE_Key (RFC 9052 section 7) in CTAP2 canonical form.
-///
-/// - ES256 (-7): `{1: 2, 3: -7, -1: 1, -2: x, -3: y}` from an uncompressed SEC1 point.
-/// - EdDSA (-8) and Ed25519 (-19): `{1: 1, 3: alg, -1: 6, -2: x}` from the 32-byte public key.
-///
-/// Map keys are sorted by their encoded bytes (1, 3, -1, -2, -3), which is the CTAP2 canonical order.
+/// Use the same canonical COSE encoder as the CTAP authenticator.
 fn cose_key_from_raw_public_key(algorithm: i32, raw: &[u8]) -> Result<Vec<u8>, &'static str> {
-    use ciborium::Value;
-
-    let int = |n: i64| Value::Integer(n.into());
-    let entries = match algorithm {
-        -7 => {
-            if raw.len() != 65 || raw[0] != 0x04 {
-                return Err("expected an uncompressed P-256 point");
-            }
-            vec![
-                (int(1), int(2)),
-                (int(3), int(-7)),
-                (int(-1), int(1)),
-                (int(-2), Value::Bytes(raw[1..33].to_vec())),
-                (int(-3), Value::Bytes(raw[33..65].to_vec())),
-            ]
-        }
-        -8 | -19 => {
-            if raw.len() != 32 {
-                return Err("expected a 32-byte Ed25519 public key");
-            }
-            vec![
-                (int(1), int(1)),
-                (int(3), int(i64::from(algorithm))),
-                (int(-1), int(6)),
-                (int(-2), Value::Bytes(raw.to_vec())),
-            ]
-        }
-        _ => return Err("unsupported COSE algorithm"),
-    };
-
-    let mut out = Vec::with_capacity(80);
-    ciborium::into_writer(&Value::Map(entries), &mut out).map_err(|_| "CBOR encoding failed")?;
-    Ok(out)
+    soft_fido2_ctap::algorithms::encode_cose_public_key(raw, algorithm)
+        .map_err(|_| "invalid or unsupported COSE public key")
 }
 
 fn build_authenticator_data_for_registration(
@@ -2084,6 +2051,20 @@ mod tests {
         assert_eq!(cose_int(&key, 3), Some(-19));
         assert_eq!(cose_int(&key, -1), Some(6));
         assert_eq!(cose_bytes(&key, -2), Some(vec![0x33; 32]));
+    }
+
+    #[test]
+    fn test_cose_key_p384_encoding() {
+        let (_, public) = soft_fido2_crypto::ecdsa_p384::generate_keypair().unwrap();
+        for algorithm in [-35, -51] {
+            let cose = cose_key_from_raw_public_key(algorithm, &public).unwrap();
+            let key: ciborium::Value = ciborium::from_reader(cose.as_slice()).unwrap();
+            assert_eq!(cose_int(&key, 1), Some(2));
+            assert_eq!(cose_int(&key, 3), Some(i64::from(algorithm)));
+            assert_eq!(cose_int(&key, -1), Some(2));
+            assert_eq!(cose_bytes(&key, -2).unwrap(), public[1..49]);
+            assert_eq!(cose_bytes(&key, -3).unwrap(), public[49..97]);
+        }
     }
 
     #[test]
