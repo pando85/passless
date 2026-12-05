@@ -83,7 +83,7 @@ Current implementation anchors (reviewed against Passless 0.27.4 and soft-fido2 
 | SF-01 | soft-fido2 | Crypto-agility and shared codecs | — | In progress: [soft-fido2#192](https://github.com/pando85/soft-fido2/pull/192) |
 | PL-01 | Passless | OpenPGP capability and interoperability spike | — | In progress: [Passless#658](https://github.com/pando85/passless/pull/658) |
 | SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | In progress: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193) |
-| SF-03 | soft-fido2 | P-384 classical transition; evaluate RSA | SF-01 | High priority, planned |
+| SF-03 | soft-fido2 | P-384 classical transition; evaluate RSA | SF-01 | In progress: [soft-fido2#194](https://github.com/pando85/soft-fido2/pull/194) |
 | PL-02 | Passless | Pass backend PQ policy and safe re-encryption | PL-01 | Planned |
 | PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-03 for classical milestone; SF-02 for PQ milestone | Planned |
 | PL-04 | Passless | Exposure-aware inventory, diagnostic redaction and incident rotation guidance | Independent for audit; PL-03 for new algorithms | High priority, planned |
@@ -184,6 +184,12 @@ Exit: inventory/incident workflow and policy unit tests, no-secret logging tests
 - SF-01: [soft-fido2#192](https://github.com/pando85/soft-fido2/pull/192) passed Rust, pre-commit and the repository's FIDO 2.3 batch compatibility CI. It is not merged and does not establish certification or completion of all SF-01 requirements.
 - SF-02: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193) introduces experimental, feature-gated ML-DSA primitives and RFC 9964 AKP encoding. It deliberately does not enable CTAP generation or advertisement yet. The RustCrypto dependency requires independent validation and security review.
 - PL-01: [CI run 47421165634](https://github.com/pando85/passless/actions/runs/47421165634) imported the RFC 9980 v4 secret key and decrypted both published SEIPDv1/v2 vectors, but new GnuPG 2.5.24 ciphertext was reported as PKESK version 6, algorithm 0; direct GnuPG and pass decryption failed. This reproduces the problem outside Passless. The Rust test also had a validated RP ID type mismatch, corrected in the next commit. No production PQ encryption enablement until output format and decryptability are proven.
+
+### Evidence update (2026-12-05)
+
+- SF-02: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193) passed Rust, pre-commit and batch compatibility workflows, including its feature-enabled std/no_std primitive checks. Provider integration and independent verification remain pending.
+- SF-03: [soft-fido2#194](https://github.com/pando85/soft-fido2/pull/194) adds opt-in ES384/ESP384 software key generation, signing, COSE encoding, version-2 scalar format, selection and wrapped-ID tests. Await CI, independent verification, full ceremonies and Passless integration. No default changes. Reserve software format v2 for P-384 and use a distinct algorithm-bound format for ML-DSA.
+- PL-01: [run 47440072291](https://github.com/pando85/passless/actions/runs/47440072291) passed both Passless decryption paths on published RFC 9980 vectors. New ciphertext still fails packet inspection and both readers; direct GnuPG and pass also fail. Keep the write gate closed. Ordinary Rust build/test jobs on x86_64 and aarch64 passed; formatting was corrected in the next commit; deterministic agent validation also reported a browser concurrency test failure, not yet diagnosed.
 
 ## 5. Migration of registered passkeys
 
