@@ -39,6 +39,7 @@ passless-core.workspace = true
 soft-fido2.workspace = true
 soft-fido2-transport.workspace = true
 soft-fido2-ctap.workspace = true
+soft-fido2-crypto.workspace = true
 log.workspace = true
 env_logger.workspace = true
 systemd-journal-logger.workspace = true

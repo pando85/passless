@@ -1073,6 +1073,76 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable GnuPG keyring; run via tests/crypto/p384-pass-roundtrip.sh"]
+    fn p384_pass_backend_roundtrip() {
+        use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};
+
+        let home = std::env::var("GNUPGHOME").expect("isolated GNUPGHOME");
+        assert!(Path::new(&home).join("passless-p384-test").is_file());
+        let recipient = std::env::var("PASSLESS_P384_TEST_RECIPIENT").expect("test recipient");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let scope = root.join("fido2");
+        fs::create_dir_all(&scope).unwrap();
+        write_gpg_id(&scope, &format!("{recipient}\n"));
+
+        let provider = SoftwareCredentialKeyProvider;
+        for (index, algorithm) in [-35, -51].into_iter().enumerate() {
+            let generated = provider.generate(algorithm).unwrap();
+            let original = soft_fido2::Credential {
+                id: vec![index as u8; 32],
+                rp: soft_fido2_ctap::types::RelyingParty {
+                    id: "p384.example".into(),
+                    name: None,
+                },
+                user: soft_fido2_ctap::types::User {
+                    id: vec![1],
+                    name: None,
+                    display_name: None,
+                },
+                sign_count: 7,
+                alg: algorithm,
+                key: generated.key,
+                created: 0,
+                discoverable: true,
+                backup_state: soft_fido2::CredentialBackupState::Eligible,
+                extensions: soft_fido2::Extensions::default(),
+            };
+            let bytes = Zeroizing::new(Credential::from_soft_fido2(&original).to_bytes().unwrap());
+            let mut writer = create_adapter(root);
+            writer.write_credential_bytes(&original, &bytes).unwrap();
+            drop(writer);
+
+            for backend in [GpgBackend::GnupgBin, GpgBackend::Gpgme] {
+                let mut reader = create_adapter(root);
+                reader.gpg_backend = backend;
+                reader.indexes = load_credential_paths(&scope, "gpg").unwrap();
+                let mut restored = reader.read(&original.id).expect("decrypt and reload");
+                assert_eq!(restored, original);
+                restored.sign_count += 1;
+                let signature = provider.sign(&restored.key, algorithm, b"fixture").unwrap();
+                soft_fido2_crypto::ecdsa_p384::verify(
+                    &generated.cose_public_key,
+                    b"fixture",
+                    &signature,
+                )
+                .unwrap();
+                let updated =
+                    Zeroizing::new(Credential::from_soft_fido2(&restored).to_bytes().unwrap());
+                reader.write_credential_bytes(&restored, &updated).unwrap();
+                drop(reader);
+
+                let mut reloaded = create_adapter(root);
+                reloaded.gpg_backend = backend;
+                reloaded.indexes = load_credential_paths(&scope, "gpg").unwrap();
+                assert_eq!(reloaded.read(&original.id).unwrap(), restored);
+                // Restore the original fixture for the next backend.
+                reloaded.write_credential_bytes(&original, &bytes).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn metadata_enumeration_uses_path_index_without_decryption() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

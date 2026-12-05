@@ -147,6 +147,7 @@ impl Fixture {
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: true,
+            enable_p384: false,
             enable_credential_backup: false,
             always_uv: false,
             user_verification_registration: false,
