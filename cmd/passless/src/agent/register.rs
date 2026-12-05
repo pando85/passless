@@ -2104,6 +2104,46 @@ mod tests {
         assert!(soft_fido2_crypto::ecdsa::verify(&sec1, b"other message", &signature).is_err());
     }
 
+    #[test]
+    fn p384_registration_policy_is_opt_in_and_respects_rp_order() {
+        for algorithm in [-35, -51] {
+            let f = RegisterTestFixture::new();
+            let mut req = f.make_req();
+            req.pub_key_cred_params = vec![algorithm];
+            let err = f.make_handler().register(&f.make_ctx(), &req).unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotSupported);
+
+            let mut handler = f.make_handler();
+            handler.security_config.enable_p384 = true;
+            req.pub_key_cred_params = vec![algorithm, -7];
+            let resp = handler.register(&f.make_ctx(), &req).unwrap();
+            assert_eq!(resp.public_key_algorithm, algorithm);
+            let auth_data = b64u_decode(&resp.authenticator_data_b64u).unwrap();
+            let (id, cose) = parse_attested_credential_data(&auth_data);
+            assert_eq!(cose_int(&cose, 3), Some(i64::from(algorithm)));
+            assert_eq!(cose_int(&cose, -1), Some(2));
+            let mut point = vec![4];
+            point.extend(cose_bytes(&cose, -2).unwrap());
+            point.extend(cose_bytes(&cose, -3).unwrap());
+            let stored = f.storage.lock().unwrap().read(&id).unwrap();
+            assert_eq!(stored.key.format_version, 2);
+            let signature = f
+                .key_provider
+                .sign(&stored.key, algorithm, b"fixture")
+                .unwrap();
+            soft_fido2_crypto::ecdsa_p384::verify(&point, b"fixture", &signature).unwrap();
+
+            // The RP's first supported algorithm remains authoritative.
+            let f = RegisterTestFixture::new();
+            let mut handler = f.make_handler();
+            handler.security_config.enable_p384 = true;
+            let mut req = f.make_req();
+            req.pub_key_cred_params = vec![-7, algorithm];
+            let resp = handler.register(&f.make_ctx(), &req).unwrap();
+            assert_eq!(resp.public_key_algorithm, -7);
+        }
+    }
+
     // --- registration authority is policy only (ADR 0014 section 10.3) ---
 
     fn deny_reasons(f: &RegisterTestFixture) -> Vec<(String, String)> {
