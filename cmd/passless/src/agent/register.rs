@@ -1267,6 +1267,7 @@ mod tests {
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: false,
+            enable_p384: false,
             enable_credential_backup: false,
             always_uv: false,
             user_verification_registration: false,
@@ -2055,7 +2056,7 @@ mod tests {
             let cose = cose_key_from_raw_public_key(algorithm, &public).unwrap();
             let key: ciborium::Value = ciborium::from_reader(cose.as_slice()).unwrap();
             assert_eq!(cose_int(&key, 1), Some(2));
-            assert_eq!(cose_int(&key, 3), Some(i64::from(algorithm)));
+            assert_eq!(cose_int(&key, 3), Some(i128::from(algorithm)));
             assert_eq!(cose_int(&key, -1), Some(2));
             assert_eq!(cose_bytes(&key, -2).unwrap(), public[1..49]);
             assert_eq!(cose_bytes(&key, -3).unwrap(), public[49..97]);
@@ -2120,7 +2121,7 @@ mod tests {
             assert_eq!(resp.public_key_algorithm, algorithm);
             let auth_data = b64u_decode(&resp.authenticator_data_b64u).unwrap();
             let (id, cose) = parse_attested_credential_data(&auth_data);
-            assert_eq!(cose_int(&cose, 3), Some(i64::from(algorithm)));
+            assert_eq!(cose_int(&cose, 3), Some(i128::from(algorithm)));
             assert_eq!(cose_int(&cose, -1), Some(2));
             let mut point = vec![4];
             point.extend(cose_bytes(&cose, -2).unwrap());

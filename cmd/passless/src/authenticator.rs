@@ -854,9 +854,9 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
                 CredentialBackupState::NotEligible
             })
             .algorithms(if security_config.enable_p384 {
-                vec![-7, -35, -51]
+                vec![-7, -19, -35, -51]
             } else {
-                vec![-7]
+                vec![-7, -19]
             })
             .max_pin_retries(pin_config.max_retries)
             .auto_lock_timeout(pin_config.auto_lock_timeout)
