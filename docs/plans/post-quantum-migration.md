@@ -197,6 +197,14 @@ Exit: inventory/incident workflow and policy unit tests, no-secret logging tests
 - PL-03: [Passless#661](https://github.com/pando85/passless/pull/661) integrates P-384 via a pinned prerelease Git revision for CI only, keeps new-registration opt-in, shares COSE encoding, preserves software format v2 in storage and validates backup algorithm/version/scalar. Switch to released crates and commit the regenerated lockfile before merge. Do not mix legacy writers with new-format records.
 - PL-04: #660's Rust and pre-commit CI passed. PL-01: ordinary Rust and pre-commit CI passed at 17f2bea; RFC 9980 write interoperability remains blocked.
 
+### P-384 integration evidence (2026-12-05)
+
+- [Passless#661](https://github.com/pando85/passless/pull/661) integrates opt-in P-384 in human and agent registration, shared COSE encoding, versioned storage and portable backups. The temporary git revision must be replaced with a released soft-fido2 version and the lockfile regenerated before merge.
+- First integration CI exposed existing OpenSSH reliance on implicit EdDSA acceptance. Preserve that legacy software behavior by explicitly advertising Ed25519; keep the tightened algorithm policy and TPM advertisement unchanged. Corrected agent test fixtures and rerun all CI. This is a compatibility correction, not a P-384 default change.
+- [soft-fido2#194](https://github.com/pando85/soft-fido2/pull/194) now includes resident/nonresident MakeCredential/GetAssertion tests with independent OpenSSL SHA-384 DER verification. Corrected the test configuration to disable forced resident keys when exercising the nonresident path. Rust workflow [47538486786](https://github.com/pando85/soft-fido2/actions/runs/47538486786) passed; final batch compatibility remains to be checked.
+- Added a dedicated real-GnuPG P-384 pass storage workflow to exercise both decryption backends, fresh reloads and counter updates. It uses classical OpenPGP and is independent of the RFC 9980 write blocker. Await CI before claiming storage interoperability.
+- PL-04 initial redaction [Passless#660](https://github.com/pando85/passless/pull/660) passed Rust and pre-commit. PL-01 ordinary Rust CI passed after formatting fixes, but RFC 9980 new ciphertext remains blocked.
+
 ## 5. Migration of registered passkeys
 
 Re-encrypting a private key does not change its signature algorithm or replace the public key held by an RP. No unilateral conversion is possible.
