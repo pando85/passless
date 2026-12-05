@@ -215,7 +215,8 @@ impl<'a> Credential<'a> {
     #[inline]
     #[allow(dead_code)]
     pub fn from_soft_fido2_ref(cred_ref: soft_fido2::CredentialRef<'a>) -> Self {
-        let legacy_software = cred_ref.key.provider.is_software() && cred_ref.key.format_version == 1;
+        let legacy_software =
+            cred_ref.key.provider.is_software() && cred_ref.key.format_version == 1;
         Self {
             id: std::borrow::Cow::Borrowed(cred_ref.id),
             rp: RelyingParty {

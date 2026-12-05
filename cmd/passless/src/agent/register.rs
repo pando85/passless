@@ -436,15 +436,10 @@ impl RegisterHandler {
         if req.authenticator_attachment.as_deref() == Some("platform") {
             return Err(unsupported("a platform authenticator is not supported"));
         }
-        let Some(algorithm) = req
-            .pub_key_cred_params
-            .iter()
-            .copied()
-            .find(|algorithm| {
-                (!matches!(*algorithm, -35 | -51) || self.security_config.enable_p384)
-                    && self.key_provider.supports_algorithm(*algorithm)
-            })
-        else {
+        let Some(algorithm) = req.pub_key_cred_params.iter().copied().find(|algorithm| {
+            (!matches!(*algorithm, -35 | -51) || self.security_config.enable_p384)
+                && self.key_provider.supports_algorithm(*algorithm)
+        }) else {
             return Err(self.deny(
                 target,
                 (
