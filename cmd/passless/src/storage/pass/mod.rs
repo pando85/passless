@@ -11,7 +11,7 @@ use crate::storage::index::{
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
 use crate::storage::{CredentialFilter, CredentialStorage, RelyingPartyMetadata};
-use crate::util::{bytes_to_hex, create_secure_dir_all};
+use crate::util::create_secure_dir_all;
 use passless_core::error::{Error, Result};
 
 use std::collections::HashMap;
@@ -183,7 +183,7 @@ impl PassStorageAdapter {
 
     /// Finalize changes to the store (commits and pushes to git remote if configured)
     fn sync_finalize(&self, message: &str) -> Result<()> {
-        debug!("Finalizing password store sync: {}", message);
+        debug!("Finalizing password store sync");
 
         let store = Store::open(self.store_path.to_string_lossy().as_ref()).map_err(|e| {
             debug!("Failed to open store for sync: {:?}", e);
@@ -288,17 +288,14 @@ impl PassStorageAdapter {
     fn read_credential_from_path(&mut self, path: &Path) -> Result<soft_fido2::Credential> {
         if let Some(cached) = self.cache.get(path) {
             if Instant::now() < cached.expires_at {
-                debug!("Cache HIT for path: {:?}", path);
+                debug!("Credential cache HIT");
                 return Ok(cached.credential.clone());
             } else {
-                debug!("Cache entry expired for path: {:?}", path);
+                debug!("Credential cache entry expired");
             }
         }
 
-        debug!(
-            "Cache MISS - reading and decrypting credential from path: {:?}",
-            path
-        );
+        debug!("Credential cache MISS - reading and decrypting");
 
         // Evict expired entries before adding new one
         self.cache.evict_expired();
@@ -331,7 +328,7 @@ impl PassStorageAdapter {
         let credential: soft_fido2::Credential = Credential::from_bytes(plaintext.as_slice())
             .map(|cred| cred.to_soft_fido2())
             .map_err(|e| {
-                error!("Failed to parse credential from {:?}: {:?}", path, e);
+                error!("Failed to parse credential");
                 Error::Storage(format!("Failed to parse credential: {:?}", e))
             })?;
 
@@ -370,7 +367,7 @@ impl PassStorageAdapter {
             .map_err(|e| Error::Storage(format!("Invalid RP ID: {}", e)))?;
 
         let path = get_credential_path(&self.get_fido2_path(), &rp_id, &cred.id, "gpg");
-        debug!("Writing credential to: {:?}", path);
+        debug!("Writing encrypted credential");
 
         // Ensure parent directory exists with secure permissions
         if let Some(parent) = path.parent() {
@@ -402,7 +399,7 @@ impl PassStorageAdapter {
     fn delete_credential(&mut self, id: &[u8]) -> Result<()> {
         self.cache.evict_expired();
 
-        debug!("Deleting credential with ID: {}", bytes_to_hex(id));
+        debug!("Deleting credential");
 
         let path_info = self
             .indexes
@@ -570,7 +567,7 @@ impl PassStorageAdapter {
         );
         self.sync_finalize(&message)?;
 
-        info!("Re-encrypted {}", path.display());
+        info!("Re-encrypted credential");
         Ok(())
     }
 }
@@ -906,7 +903,7 @@ impl CredentialStorage for PassStorageAdapter {
     ) -> soft_fido2::Result<soft_fido2::Credential> {
         self.cache.evict_expired();
 
-        debug!("read_first called with filter: {:?}", filter);
+        debug!("Reading first credential matching filter");
 
         self.iteration_entries = self.indexes.resolve_filter(&filter, &self.get_fido2_path());
         self.iteration_index = 0;
@@ -930,7 +927,7 @@ impl CredentialStorage for PassStorageAdapter {
     fn read(&mut self, id: &[u8]) -> soft_fido2::Result<soft_fido2::Credential> {
         self.cache.evict_expired();
 
-        debug!("read called with id: {}", bytes_to_hex(id));
+        debug!("Reading credential by ID");
 
         // Load and return credential directly (no re-serialization)
         self.read_credential_by_id(id).map_err(Into::into)
@@ -939,7 +936,7 @@ impl CredentialStorage for PassStorageAdapter {
     fn write(&mut self, cred_ref: soft_fido2::CredentialRef) -> soft_fido2::Result<()> {
         self.cache.evict_expired();
 
-        debug!("write called for RP: {}", cred_ref.rp_id);
+        debug!("Writing credential");
 
         let credential = cred_ref.to_owned();
         // Convert to our format for controlled serialization
@@ -956,7 +953,7 @@ impl CredentialStorage for PassStorageAdapter {
     fn delete(&mut self, id: &[u8]) -> soft_fido2::Result<()> {
         self.cache.evict_expired();
 
-        debug!("delete called with id: {}", bytes_to_hex(id));
+        debug!("Deleting credential by ID");
         self.delete_credential(id).map_err(Into::into)
     }
 

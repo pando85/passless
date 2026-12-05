@@ -12,7 +12,6 @@ use crate::human_prompts::{PromptHandle, desktop_prompts, lock_prompts};
 use crate::notification::NotificationResult;
 use crate::pin_storage::{PinStorage, lock_pin_storage};
 use crate::storage::{CredentialFilter, CredentialStorage, lock_shared_storage};
-use crate::util::bytes_to_hex;
 
 use passless_core::config::{PinConfig, PinEnforcement, SecurityConfig};
 
@@ -620,21 +619,17 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 
     fn write_credential(&self, credential: &CredentialRef) -> Result<()> {
-        info!("Storing credential for RP: {}", credential.rp_id);
-        debug!("Credential ID: {}", bytes_to_hex(credential.id));
+        info!("Storing credential (COSE algorithm {})", credential.alg);
 
         let mut storage = lock_shared_storage(&self.storage);
 
         storage.write(*credential)?;
-        info!(
-            "Credential persisted successfully for RP: {}",
-            credential.rp_id
-        );
+        info!("Credential persisted successfully");
         Ok(())
     }
 
     fn read_credential(&self, cred_id: &[u8]) -> Result<Option<Credential>> {
-        debug!("Reading credential: id={}", bytes_to_hex(cred_id));
+        debug!("Reading credential by ID");
 
         let mut storage = lock_shared_storage(&self.storage);
 
@@ -655,7 +650,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 
     fn delete_credential(&self, cred_id: &[u8]) -> Result<()> {
-        info!("Removing credential ID: {}", bytes_to_hex(cred_id));
+        info!("Removing credential");
 
         let mut storage = lock_shared_storage(&self.storage);
 
@@ -665,15 +660,12 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 
     fn list_credentials(&self, rp_id: &str, _user_id: Option<&[u8]>) -> Result<Vec<Credential>> {
-        if let Err(e) = crate::storage::ValidatedRpId::try_from(rp_id) {
-            warn!(
-                "Rejected list_credentials for invalid RP ID '{}': {}",
-                rp_id, e
-            );
+        if crate::storage::ValidatedRpId::try_from(rp_id).is_err() {
+            warn!("Rejected list_credentials for invalid RP ID");
             return Err(soft_fido2::Error::Other);
         }
 
-        info!("Listing credentials for RP: {}", rp_id);
+        info!("Listing credentials for requested RP");
 
         let mut storage = lock_shared_storage(&self.storage);
 
@@ -683,28 +675,20 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
 
         match storage.read_first(filter) {
             Ok(first_cred) => {
-                info!(
-                    "Found first credential for RP {}: id={}",
-                    rp_id,
-                    bytes_to_hex(&first_cred.id)
-                );
+                debug!("Found first credential");
                 credentials.push(first_cred);
 
                 while let Ok(cred) = storage.read_next() {
-                    info!("Found additional credential: id={}", bytes_to_hex(&cred.id));
+                    debug!("Found additional credential");
                     credentials.push(cred);
                 }
             }
-            Err(e) => {
-                debug!("No credentials found for RP {}: {:?}", rp_id, e);
+            Err(_) => {
+                debug!("No credentials returned for requested RP");
             }
         }
 
-        info!(
-            "Total credentials found for RP {}: {}",
-            rp_id,
-            credentials.len()
-        );
+        info!("Total credentials found: {}", credentials.len());
         Ok(credentials)
     }
 
