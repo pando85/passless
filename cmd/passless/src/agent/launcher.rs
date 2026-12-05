@@ -1308,7 +1308,8 @@ pub fn spawn_principal(config: SpawnConfig) -> Result<PrincipalSession, Launcher
         });
     }
     let parent_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let child_fd = fds[1];
+    let child_control_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let child_fd = child_control_fd.as_raw_fd();
 
     let capability = SessionCapability::generate();
 
@@ -1350,6 +1351,9 @@ pub fn spawn_principal(config: SpawnConfig) -> Result<PrincipalSession, Launcher
         detail: format!("exec {} failed: {}", config.program.display(), e),
     })?;
 
+    // The parent must not retain the child's control endpoint; in particular
+    // a failed launch must not leave a second copy of this capability channel.
+    drop(child_control_fd);
     let child_pid = child.id() as i32;
     let proc_root = Path::new("/proc");
 

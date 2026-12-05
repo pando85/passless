@@ -325,6 +325,14 @@ Run the following commands as root:\n\
   udevadm control --reload-rules && udevadm trigger";
 
 fn main() {
+    #[cfg(feature = "agent")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == agent::containment::sandbox_exec::HIDDEN_ARG)
+    {
+        process::exit(agent::containment::sandbox_exec::child_main());
+    }
+
     // The escalation prompt child (ADR 0014 section 8.2) is this binary re-executed with a hidden
     // first argument. It is dispatched before argument parsing and before any config is loaded.
     #[cfg(feature = "agent")]
