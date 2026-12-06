@@ -42,6 +42,8 @@ struct Report {
     ml_dsa_compiled: bool,
     ml_dsa_registration_enabled: bool,
     historical_git_exposure: &'static str,
+    core_dumps_disabled_config: bool,
+    mlock_check_enabled_config: bool,
     counts: Counts,
     #[serde(skip_serializing_if = "Option::is_none")]
     by_rp: Option<BTreeMap<String, Counts>>,
@@ -70,7 +72,8 @@ fn signature_label(bytes: &[u8], rp: &str) -> &'static str {
     match meta.alg {
         -7 => "ES256",
         -9 => "ESP256",
-        -8 | -19 => "Ed25519",
+        -8 => "EdDSA (curve not verified)",
+        -19 => "Ed25519",
         -35 => "ES384",
         -51 => "ESP384",
         -257 => "RS256 (modulus strength unknown)",
@@ -302,7 +305,10 @@ fn scan(report: &mut Report, root: &Path, encrypted: bool) -> Result<()> {
         if rp.starts_with('.') {
             continue;
         }
-        if crate::storage::rp_id::validate_rp_id_for_storage(rp).is_err() {
+        if rp != rp.trim()
+            || rp.chars().any(char::is_control)
+            || crate::storage::rp_id::ValidatedRpId::try_from(rp).is_err()
+        {
             report.skipped_entries += 1;
             continue;
         }
@@ -340,53 +346,61 @@ fn scan(report: &mut Report, root: &Path, encrypted: bool) -> Result<()> {
             break;
         }
     }
-    report.scan_complete &= report.skipped_entries == 0;
+    report.scan_complete &= report.skipped_entries == 0
+        && !report.counts.signatures.contains_key("unreadable")
+        && !report.counts.storage.contains_key("unreadable");
     Ok(())
 }
 
 fn guidance(report: &Report) -> Vec<&'static str> {
     let mut notes = Vec::new();
+    if !report.scan_complete {
+        notes.push("[Check first] Some entries were skipped or unreadable. Resolve access errors and rerun before treating this report as complete.");
+    }
     if !report.inspect_credentials {
-        notes.push("Run passless crypto audit --inspect-credentials to inventory signature algorithms; this may unlock your GPG key.");
+        notes.push("[Check first] Run passless crypto audit --inspect-credentials to inventory signature algorithms; this may unlock your GPG key.");
     }
-    if !report.scan_complete
-        || report.counts.signatures.contains_key("unreadable")
-        || report.counts.storage.contains_key("unreadable")
-    {
-        notes.push("Some entries were skipped or unreadable. Resolve access errors and rerun before treating this report as complete.");
+    if report.counts.signatures.contains_key("unknown_algorithm") {
+        notes.push("[Check first] Unknown signature metadata found. Verify client compatibility and credential provenance before changing or deleting anything.");
     }
+    if report.backend == "local" {
+        notes.push("[Storage] Local credential files are not encrypted by Passless. Prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
+    } else {
+        if report.counts.storage.contains_key("classical_recipient_observed") {
+            notes.push("[Storage] Classical OpenPGP recipient observed. Protect the current GPG key; migrate only after verified hybrid-recipient write support is available.");
+        }
+        if report.counts.storage.contains_key("openpgp_unknown") {
+            notes.push("[Storage] Unknown OpenPGP packet layout: verify recipients and encryption with a trusted OpenPGP implementation.");
+        }
+        notes.push("[Storage] Packet hints are not a security guarantee. Effective recipients and RFC 9980 write interoperability are not validated; hybrid candidates are not proof of PQ protection.");
+    }
+    notes.push("[Exposure] If a private key may have been exposed, revoke its credential at the RP and replace it using a trusted device. Review Git clones, remotes and backups; re-encryption cannot protect historical copies.");
+    if !report.core_dumps_disabled_config {
+        notes.push("[Host] Set disable_core_dumps = true under [security] to reduce credential leakage through process dumps.");
+    }
+    if !report.mlock_check_enabled_config {
+        notes.push("[Host] Set check_mlock = true under [security] to check memory-lock capability; this is a probe, not proof that all secret buffers are locked.");
+    }
+    notes.push("[Host] Restrict store and GPG key access to trusted users, protect swap and backups, and keep credential backup/export disabled unless needed.");
     if !report.p384_registration_enabled {
-        notes.push("For stronger classical signatures, set enable_p384 = true under [security] in config.toml and restart Passless (systemctl --user restart passless).");
-    }
-    if !report.ml_dsa_compiled {
-        notes.push("Use an official release binary or build with experimental-ml-dsa to test post-quantum signatures.");
-    } else if !report.ml_dsa_registration_enabled {
-        notes.push("For experimental PQ registration, set enable_ml_dsa = true under [security] and restart Passless. Keep a working recovery credential.");
+        notes.push("[Classical upgrade] Set enable_p384 = true under [security] in config.toml and restart Passless (systemctl --user restart passless).");
     }
     if report.counts.signatures.keys().any(|name| {
         matches!(
             name.as_str(),
-            "ES256" | "ESP256" | "Ed25519" | "RS256 (modulus strength unknown)"
+            "ES256" | "ESP256" | "Ed25519" | "EdDSA (curve not verified)" | "RS256 (modulus strength unknown)"
         )
     }) {
-        notes.push("Classical credentials found: prioritize privileged accounts and credentials affected by known incidents. Use P-384 when supported or test ML-DSA with a recovery credential.");
+        notes.push("[Classical upgrade] Prioritize privileged accounts for replacement with P-384 when supported. Existing classical credentials are not automatically compromised.");
     }
-    notes.push("P-384 is classical; ML-DSA remains experimental. Browser and RP support is required. Enabling an algorithm does not override the RP preference order.");
-    notes.push("To upgrade a passkey, register a new one at the website, verify its algorithm and sign-in, then revoke the old key at the website. Never delete the only working credential.");
-    if report.backend == "local" {
-        notes.push("Local credential files are not encrypted by Passless. Prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
-    } else {
-        if report
-            .counts
-            .storage
-            .contains_key("classical_recipient_observed")
-        {
-            notes.push("Classical OpenPGP recipient observed: protect your current GPG key and prepare a verified hybrid-recipient migration when RFC 9980 support is ready.");
-        }
-        notes.push("OpenPGP packet hints are not a security guarantee. Hybrid recipient policy and RFC 9980 write interoperability are not yet validated; do not treat candidate packets as PQ-protected.");
+    if !report.ml_dsa_compiled {
+        notes.push("[Experimental PQ] Use an official all-features release binary or build with experimental-ml-dsa to test post-quantum signatures.");
+    } else if !report.ml_dsa_registration_enabled {
+        notes.push("[Experimental PQ] For testing only, set enable_ml_dsa = true under [security] and restart Passless. Keep a working recovery credential.");
     }
-    notes.push("Review Git clones, remote repositories and backups. Re-encrypting the current store cannot protect historical ciphertext already copied elsewhere. Rotate affected credentials at their RPs.");
-    notes.push("Keep all Passless clients updated before enabling new key formats. Do not downgrade or mix incompatible writers. This audit does not cover PIN state, separate agent stores, TPM, backups or Git history.");
+    notes.push("[Algorithms] P-384 is classical; ML-DSA remains experimental. Browser and RP support is required. Enabling an algorithm does not override the RP preference order.");
+    notes.push("[Replacement] Update all shared-store clients first. Register a new passkey at the website, verify its algorithm and sign-in, then revoke the old key at the website. Never delete the only working credential.");
+    notes.push("[Scope] This audit does not cover PIN state, separate agent stores, TPM, backups or Git history. See docs/security/crypto-audit.md for the safe upgrade procedure.");
     notes
 }
 
@@ -396,9 +410,12 @@ pub fn audit(
     by_rp: bool,
     output: OutputFormat,
 ) -> Result<()> {
-    let config = AppConfig::load(args)?;
-    let backend = config.backend()?;
-    backend.validate()?;
+    let config = AppConfig::load(args)
+        .map_err(|_| Error::Config("Cannot load audit configuration".into()))?;
+    let backend = config.backend()
+        .map_err(|_| Error::Config("Invalid audit backend configuration".into()))?;
+    backend.validate()
+        .map_err(|_| Error::Config("Invalid audit backend configuration".into()))?;
     let (name, encrypted) = match &backend {
         BackendConfig::Local { .. } => ("local", false),
         BackendConfig::Pass { .. } => ("pass", true),
@@ -440,6 +457,8 @@ pub fn audit(
         ml_dsa_registration_enabled: cfg!(feature = "experimental-ml-dsa")
             && config.security.enable_ml_dsa,
         historical_git_exposure: "not_assessed",
+        core_dumps_disabled_config: config.security.disable_core_dumps,
+        mlock_check_enabled_config: config.security.check_mlock,
         counts: Counts::default(),
         by_rp: by_rp.then(BTreeMap::new),
         recommendations: Vec::new(),
@@ -474,6 +493,10 @@ pub fn audit(
             for (name, count) in &report.counts.storage {
                 println!("  {name}: {count}");
             }
+            println!(
+                "Core dumps disabled (config): {} | Memory-lock check enabled (config): {}",
+                report.core_dumps_disabled_config, report.mlock_check_enabled_config
+            );
             println!("Historical Git exposure: not assessed");
             if let Some(by_rp) = &report.by_rp {
                 println!("By RP (sensitive metadata):");
@@ -510,6 +533,8 @@ mod tests {
             ml_dsa_compiled: false,
             ml_dsa_registration_enabled: false,
             historical_git_exposure: "not_assessed",
+            core_dumps_disabled_config: true,
+            mlock_check_enabled_config: true,
             counts: Counts::default(),
             by_rp: by_rp.then(BTreeMap::new),
             recommendations: Vec::new(),
@@ -588,6 +613,7 @@ mod tests {
         scan(&mut inspected, dir.path(), false).unwrap();
         assert_eq!(inspected.counts.signatures["ML-DSA-44"], 1);
         assert_eq!(inspected.counts.signatures["unreadable"], 1);
+        assert!(!inspected.scan_complete);
         let json = serde_json::to_string(&inspected).unwrap();
         for secret in ["SECRET_FIXTURE", "ACCOUNT_FIXTURE", "example.com", "01.bin"] {
             assert!(!json.contains(secret));
@@ -596,6 +622,33 @@ mod tests {
         let mut grouped = report(true, true);
         scan(&mut grouped, dir.path(), false).unwrap();
         assert_eq!(grouped.by_rp.unwrap()["example.com"].total, 2);
+    }
+
+    #[test]
+    fn unsafe_rp_names_are_skipped_even_in_grouped_output() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["secret\\invalid", "secret\x1b[31m", " secret"] {
+            let rp = dir.path().join(name);
+            fs::create_dir(&rp).unwrap();
+            fs::write(rp.join("01.bin"), b"invalid").unwrap();
+        }
+        let mut audit = report(false, true);
+        scan(&mut audit, dir.path(), false).unwrap();
+        assert_eq!(audit.skipped_entries, 3);
+        assert!(!audit.scan_complete);
+        assert!(!serde_json::to_string(&audit).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn guidance_reports_unknown_algorithms_and_disabled_host_hardening() {
+        let mut audit = report(true, false);
+        audit.core_dumps_disabled_config = false;
+        audit.mlock_check_enabled_config = false;
+        audit.counts.record("unknown_algorithm", "local_plaintext");
+        let text = guidance(&audit).join(" ");
+        assert!(text.contains("Unknown signature metadata"));
+        assert!(text.contains("disable_core_dumps = true"));
+        assert!(text.contains("check_mlock = true"));
     }
 
     #[test]
