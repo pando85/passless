@@ -16,5 +16,5 @@ gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key \
 fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" && !found { print $10; found=1 }')
 test -n "$fingerprint"
 export PASSLESS_P384_TEST_RECIPIENT="$fingerprint"
-cargo test -p passless-rs --lib p384_pass_backend_roundtrip -- --ignored --nocapture
-cargo test -p passless-rs --features experimental-ml-dsa --lib p384_pass_backend_roundtrip -- --ignored --nocapture
+cargo test --locked -p passless-rs --lib p384_pass_backend_roundtrip -- --ignored --nocapture
+cargo test --locked -p passless-rs --features experimental-ml-dsa --lib p384_pass_backend_roundtrip -- --ignored --nocapture
