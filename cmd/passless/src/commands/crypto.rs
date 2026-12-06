@@ -376,7 +376,11 @@ fn guidance(report: &Report) -> Vec<&'static str> {
     if report.backend == "local" {
         notes.push("Local credential files are not encrypted by Passless. Prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
     } else {
-        if report.counts.storage.contains_key("classical_recipient_observed") {
+        if report
+            .counts
+            .storage
+            .contains_key("classical_recipient_observed")
+        {
             notes.push("Classical OpenPGP recipient observed: protect your current GPG key and prepare a verified hybrid-recipient migration when RFC 9980 support is ready.");
         }
         notes.push("OpenPGP packet hints are not a security guarantee. Hybrid recipient policy and RFC 9980 write interoperability are not yet validated; do not treat candidate packets as PQ-protected.");
