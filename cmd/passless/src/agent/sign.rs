@@ -3433,6 +3433,8 @@ pub(crate) mod tests {
                     check_mlock: false,
                     disable_core_dumps: false,
                     constant_signature_counter: constant_counter,
+                    enable_p384: false,
+                    enable_ml_dsa: false,
                     enable_credential_backup: false,
                     always_uv: false,
                     user_verification_registration: false,
@@ -4102,6 +4104,8 @@ pub(crate) mod tests {
                     check_mlock: false,
                     disable_core_dumps: false,
                     constant_signature_counter: true,
+                    enable_p384: false,
+                    enable_ml_dsa: false,
                     enable_credential_backup: false,
                     // The RP-facing UV knobs must not matter under `allow`.
                     always_uv: false,

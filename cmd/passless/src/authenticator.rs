@@ -837,7 +837,16 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             } else {
                 CredentialBackupState::NotEligible
             })
-            .algorithms(vec![-7])
+            .algorithms({
+                let mut algorithms = vec![-7, -19];
+                if security_config.enable_p384 {
+                    algorithms.extend([-35, -51]);
+                }
+                if cfg!(feature = "experimental-ml-dsa") && security_config.enable_ml_dsa {
+                    algorithms.extend([-48, -49]);
+                }
+                algorithms
+            })
             .max_pin_retries(pin_config.max_retries)
             .auto_lock_timeout(pin_config.auto_lock_timeout)
             .build();
@@ -2038,6 +2047,8 @@ mod tests {
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: false,
+            enable_p384: false,
+            enable_ml_dsa: false,
             enable_credential_backup: false,
             always_uv: true,
             user_verification_registration: true,
