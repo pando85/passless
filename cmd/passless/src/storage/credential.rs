@@ -613,8 +613,15 @@ mod tests {
             let generated = SoftwareCredentialKeyProvider.generate(algorithm).unwrap();
             let original = soft_fido2::Credential {
                 id: vec![1, 2, 3],
-                rp: soft_fido2_ctap::types::RelyingParty { id: "example.com".into(), name: None },
-                user: soft_fido2_ctap::types::User { id: vec![4], name: None, display_name: None },
+                rp: soft_fido2_ctap::types::RelyingParty {
+                    id: "example.com".into(),
+                    name: None,
+                },
+                user: soft_fido2_ctap::types::User {
+                    id: vec![4],
+                    name: None,
+                    display_name: None,
+                },
                 sign_count: 7,
                 alg: algorithm,
                 key: generated.key,
@@ -628,7 +635,9 @@ mod tests {
             let bytes = zeroize::Zeroizing::new(stored.to_bytes().unwrap());
             let restored = Credential::from_bytes(&bytes).unwrap().to_soft_fido2();
             assert_eq!(restored, original);
-            let signature = SoftwareCredentialKeyProvider.sign(&restored.key, algorithm, b"fixture").unwrap();
+            let signature = SoftwareCredentialKeyProvider
+                .sign(&restored.key, algorithm, b"fixture")
+                .unwrap();
             ml_dsa::verify(params, &generated.cose_public_key, b"fixture", &signature).unwrap();
         }
     }

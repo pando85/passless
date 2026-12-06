@@ -439,7 +439,8 @@ impl RegisterHandler {
         let Some(algorithm) = req.pub_key_cred_params.iter().copied().find(|algorithm| {
             (!matches!(*algorithm, -35 | -51) || self.security_config.enable_p384)
                 && (!matches!(*algorithm, -48 | -49)
-                    || (cfg!(feature = "experimental-ml-dsa") && self.security_config.enable_ml_dsa))
+                    || (cfg!(feature = "experimental-ml-dsa")
+                        && self.security_config.enable_ml_dsa))
                 && self.key_provider.supports_algorithm(*algorithm)
         }) else {
             return Err(self.deny(
@@ -2173,7 +2174,10 @@ mod tests {
             let public = cose_bytes(&cose, -1).unwrap();
             let stored = f.storage.lock().unwrap().read(&id).unwrap();
             assert_eq!(stored.key.format_version, version);
-            let signature = f.key_provider.sign(&stored.key, algorithm, b"fixture").unwrap();
+            let signature = f
+                .key_provider
+                .sign(&stored.key, algorithm, b"fixture")
+                .unwrap();
             ml_dsa::verify(params, &public, b"fixture", &signature).unwrap();
 
             let f = RegisterTestFixture::new();
@@ -2181,7 +2185,13 @@ mod tests {
             handler.security_config.enable_ml_dsa = true;
             let mut req = f.make_req();
             req.pub_key_cred_params = vec![-7, algorithm];
-            assert_eq!(handler.register(&f.make_ctx(), &req).unwrap().public_key_algorithm, -7);
+            assert_eq!(
+                handler
+                    .register(&f.make_ctx(), &req)
+                    .unwrap()
+                    .public_key_algorithm,
+                -7
+            );
         }
     }
 

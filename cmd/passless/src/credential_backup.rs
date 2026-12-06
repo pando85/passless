@@ -544,7 +544,10 @@ mod tests {
         for (algorithm, other) in [(-48, -49), (-49, -48)] {
             let mut original = credential(CredentialBackupState::BackedUp);
             original.alg = algorithm;
-            original.key = SoftwareCredentialKeyProvider.generate(algorithm).unwrap().key;
+            original.key = SoftwareCredentialKeyProvider
+                .generate(algorithm)
+                .unwrap()
+                .key;
             let bundle =
                 encrypt_credential_with_key(&original, "backup-main", &test_key(0x12)).unwrap();
             let restored =
