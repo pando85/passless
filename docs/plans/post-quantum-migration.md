@@ -1,6 +1,6 @@
 # Post-quantum migration: Passless and soft-fido2
 
-Status: proposed | Scope: software FIDO2 authenticator with the `pass` backend | Updated 2026-12-05
+Status: proposed | Scope: software FIDO2 authenticator with the `pass` backend | Updated 2026-12-06
 
 This document is the coordination point for the migration across [Passless](https://github.com/pando85/passless) and [soft-fido2](https://github.com/pando85/soft-fido2). Each implementation PR should reference its work package below, publish its validation evidence, and update this plan when assumptions or dependencies change.
 
@@ -82,7 +82,7 @@ Current implementation anchors (reviewed against Passless 0.27.4 and soft-fido2 
 | --- | --- | --- | --- | --- |
 | SF-01 | soft-fido2 | Crypto-agility and shared codecs | — | In progress: [soft-fido2#192](https://github.com/pando85/soft-fido2/pull/192) |
 | PL-01 | Passless | OpenPGP capability and interoperability spike | — | In progress: [Passless#658](https://github.com/pando85/passless/pull/658) |
-| SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | In progress: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193) |
+| SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | In progress: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193), [#195](https://github.com/pando85/soft-fido2/pull/195) |
 | SF-03 | soft-fido2 | P-384 classical transition; evaluate RSA | SF-01 | In progress: [soft-fido2#194](https://github.com/pando85/soft-fido2/pull/194) |
 | PL-02 | Passless | Pass backend PQ policy and safe re-encryption | PL-01 | Planned |
 | PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-03 for classical milestone; SF-02 for PQ milestone | In progress: [Passless#661](https://github.com/pando85/passless/pull/661) |
@@ -204,6 +204,12 @@ Exit: inventory/incident workflow and policy unit tests, no-secret logging tests
 - [soft-fido2#194](https://github.com/pando85/soft-fido2/pull/194) now includes resident/nonresident MakeCredential/GetAssertion tests with independent OpenSSL SHA-384 DER verification. Corrected the test configuration to disable forced resident keys when exercising the nonresident path. Rust workflow [47538486786](https://github.com/pando85/soft-fido2/actions/runs/47538486786) passed; final batch compatibility remains to be checked.
 - Added a dedicated real-GnuPG P-384 pass storage workflow to exercise both decryption backends, fresh reloads and counter updates. It uses classical OpenPGP and is independent of the RFC 9980 write blocker. Await CI before claiming storage interoperability.
 - PL-04 initial redaction [Passless#660](https://github.com/pando85/passless/pull/660) passed Rust and pre-commit. PL-01 ordinary Rust CI passed after formatting fixes, but RFC 9980 new ciphertext remains blocked.
+
+### Evidence update (2026-12-06)
+
+- SF-03: [soft-fido2#194](https://github.com/pando85/soft-fido2/pull/194) at 2a3c0e4 passed Rust, pre-commit and FIDO batch compatibility, including resident/nonresident CTAP ceremonies verified with OpenSSL. PL-03: [Passless#661](https://github.com/pando85/passless/pull/661) at 4396c38 passed Rust, pre-commit and dedicated P-384 pass storage interoperability. Keep the upstream release/lockfile gate, and distinguish the test harness from real browser/RP compatibility for new algorithms.
+- SF-02: [soft-fido2#195](https://github.com/pando85/soft-fido2/pull/195) adds feature-gated ML-DSA-44/65 software provider and explicit registration configuration, distinct format versions v3/v4 (v2 is P-384), GetInfo, malformed/cross-format rejection, resident/nonresident CTAP ceremonies and message-length checks. Stacked on #193, independent of the P-384 branch until reconciled. This is experimental; CI, FIPS known-answer vectors, independent verification, actual HID fragmentation and browser/RP interoperability remain gates.
+- PL-01: no change to the RFC 9980 write blocker; ordinary Rust CI is green. PL-04: first redaction PR #660 is green, full exposure audit and inventory remain open.
 
 ## 5. Migration of registered passkeys
 
