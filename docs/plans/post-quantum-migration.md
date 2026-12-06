@@ -215,6 +215,8 @@ Exit: inventory/incident workflow and policy unit tests, no-secret logging tests
 
 - Combined implementation: [soft-fido2#196](https://github.com/pando85/soft-fido2/pull/196) reconciles both validated branches with both parents retained; it is the proposed integration candidate, not an instruction to merge the overlapping PRs independently. #195's formatting follow-up c22dde4 completed all CI successfully. [Passless#662](https://github.com/pando85/passless/pull/662) stacks the experimental ML-DSA integration on the classical milestone, with build/runtime opt-in, v3/v4 storage and backup validation, agent registration and real pass backend regression tests. Await combined CI. The pass test deliberately uses classical OpenPGP encryption and does not resolve PL-01. No release or merge has been performed; replace Git pins with released crates and regenerate the lockfile before release.
 
+- Release integration (2026-12-06): soft-fido2 #196 merged and [v0.21.0](https://github.com/pando85/soft-fido2/releases/tag/v0.21.0) published successfully. Passless #662 includes #661 and passed all pre-release integration CI at 0faa0c5. The consolidated Passless PR now uses all four registry crates at 0.21.0; Cargo resolved the dependencies and generated the lockfile in [CI](https://github.com/pando85/passless/actions/runs/47631519774), committed at 05e9cf8 with locked interop tests. Await final registry-based CI. The earlier Git-pinned #661 is superseded by #662; do not merge both independently. Experimental production-use gates and the RFC 9980 write blocker remain unchanged.
+
 ## 5. Migration of registered passkeys
 
 Re-encrypting a private key does not change its signature algorithm or replace the public key held by an RP. No unilateral conversion is possible.
