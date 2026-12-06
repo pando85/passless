@@ -131,7 +131,10 @@ fn decrypt(ciphertext: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     });
     let output = output.ok()?;
     let plaintext = Zeroizing::new(output.stdout);
-    if !matches!(written, Some(Ok(()))) || !output.status.success() || plaintext.len() > MAX_PLAINTEXT {
+    if !matches!(written, Some(Ok(())))
+        || !output.status.success()
+        || plaintext.len() > MAX_PLAINTEXT
+    {
         return None;
     }
     Some(plaintext)
@@ -151,9 +154,15 @@ fn packet(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
             0..=191 => (usize::from(first), tail),
             192..=223 => {
                 let (&second, data) = tail.split_first()?;
-                (((usize::from(first) - 192) << 8) + usize::from(second) + 192, data)
+                (
+                    ((usize::from(first) - 192) << 8) + usize::from(second) + 192,
+                    data,
+                )
             }
-            255 => (u32::from_be_bytes(tail.get(..4)?.try_into().ok()?) as usize, tail.get(4..)?),
+            255 => (
+                u32::from_be_bytes(tail.get(..4)?.try_into().ok()?) as usize,
+                tail.get(4..)?,
+            ),
             _ => return None,
         };
         (header & 0x3f, len, data)
@@ -164,7 +173,10 @@ fn packet(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
             2 => 4,
             _ => return None,
         };
-        let len = rest.get(..n)?.iter().fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
+        let len = rest
+            .get(..n)?
+            .iter()
+            .fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
         ((header >> 2) & 15, len, rest.get(n..)?)
     };
     Some((tag, data.get(..len)?, data.get(len..)?))
@@ -176,7 +188,10 @@ fn pkesk_algorithm(body: &[u8]) -> Option<u8> {
         6 => {
             let recipient_len = usize::from(*body.get(1)?);
             if recipient_len != 0
-                && !matches!((recipient_len, body.get(2).copied()), (21, Some(4)) | (33, Some(6)))
+                && !matches!(
+                    (recipient_len, body.get(2).copied()),
+                    (21, Some(4)) | (33, Some(6))
+                )
             {
                 return None;
             }
@@ -216,7 +231,11 @@ fn storage_hint(mut bytes: &[u8]) -> &'static str {
 
 fn record_file(report: &mut Report, path: &Path, rp: &str, encrypted: bool) {
     let mut signature = "not_inspected";
-    let mut storage = if encrypted { "openpgp_unknown" } else { "local_plaintext" };
+    let mut storage = if encrypted {
+        "openpgp_unknown"
+    } else {
+        "local_plaintext"
+    };
     if encrypted || report.inspect_credentials {
         match read_bounded(path) {
             Ok(bytes) => {
@@ -243,7 +262,10 @@ fn record_file(report: &mut Report, path: &Path, rp: &str, encrypted: bool) {
     }
     report.counts.record(signature, storage);
     if let Some(by_rp) = &mut report.by_rp {
-        by_rp.entry(rp.into()).or_default().record(signature, storage);
+        by_rp
+            .entry(rp.into())
+            .or_default()
+            .record(signature, storage);
     }
 }
 
@@ -303,7 +325,10 @@ fn scan(report: &mut Report, root: &Path, encrypted: bool) -> Result<()> {
                 continue;
             }
             let valid_name = path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                !s.is_empty() && s.len() <= 2046 && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                !s.is_empty()
+                    && s.len() <= 2046
+                    && s.len() % 2 == 0
+                    && s.bytes().all(|b| b.is_ascii_hexdigit())
             });
             if !valid_name || !file.file_type().is_ok_and(|t| t.is_file()) {
                 report.skipped_entries += 1;
@@ -324,7 +349,10 @@ fn guidance(report: &Report) -> Vec<&'static str> {
     if !report.inspect_credentials {
         notes.push("Run passless crypto audit --inspect-credentials to inventory signature algorithms; this may unlock your GPG key.");
     }
-    if !report.scan_complete || report.counts.signatures.contains_key("unreadable") || report.counts.storage.contains_key("unreadable") {
+    if !report.scan_complete
+        || report.counts.signatures.contains_key("unreadable")
+        || report.counts.storage.contains_key("unreadable")
+    {
         notes.push("Some entries were skipped or unreadable. Resolve access errors and rerun before treating this report as complete.");
     }
     if !report.p384_registration_enabled {
@@ -347,7 +375,12 @@ fn guidance(report: &Report) -> Vec<&'static str> {
     notes
 }
 
-pub fn audit(args: &mut Args, inspect_credentials: bool, by_rp: bool, output: OutputFormat) -> Result<()> {
+pub fn audit(
+    args: &mut Args,
+    inspect_credentials: bool,
+    by_rp: bool,
+    output: OutputFormat,
+) -> Result<()> {
     let config = AppConfig::load(args)?;
     let backend = config.backend()?;
     backend.validate()?;
@@ -355,19 +388,29 @@ pub fn audit(args: &mut Args, inspect_credentials: bool, by_rp: bool, output: Ou
         BackendConfig::Local { .. } => ("local", false),
         BackendConfig::Pass { .. } => ("pass", true),
         #[cfg(feature = "tpm")]
-        BackendConfig::Tpm { .. } => return Err(Error::Config("Crypto audit currently supports only pass and local stores".into())),
+        BackendConfig::Tpm { .. } => {
+            return Err(Error::Config(
+                "Crypto audit currently supports only pass and local stores".into(),
+            ));
+        }
     };
     let root = backend.state_path();
     if !root.is_dir() {
-        return Err(Error::Storage("Audit store does not exist or is not a directory".into()));
+        return Err(Error::Storage(
+            "Audit store does not exist or is not a directory".into(),
+        ));
     }
     // Offline store audit: share the existing exclusive daemon lock, never
     // construct an adapter that might initialize or clean up the store.
     let _lock = crate::instance_lock::InstanceLock::acquire(&backend).map_err(|_| {
-        Error::Other("Cannot lock audit store; stop Passless and other writers before auditing".into())
+        Error::Other(
+            "Cannot lock audit store; stop Passless and other writers before auditing".into(),
+        )
     })?;
     if inspect_credentials {
-        config.apply_security_hardening().map_err(|_| Error::Other("Cannot apply configured security hardening".into()))?;
+        config
+            .apply_security_hardening()
+            .map_err(|_| Error::Other("Cannot apply configured security hardening".into()))?;
     }
     let mut report = Report {
         scope: "configured_human_store_only",
@@ -379,7 +422,8 @@ pub fn audit(args: &mut Args, inspect_credentials: bool, by_rp: bool, output: Ou
         p384_compiled: true,
         p384_registration_enabled: config.security.enable_p384,
         ml_dsa_compiled: cfg!(feature = "experimental-ml-dsa"),
-        ml_dsa_registration_enabled: cfg!(feature = "experimental-ml-dsa") && config.security.enable_ml_dsa,
+        ml_dsa_registration_enabled: cfg!(feature = "experimental-ml-dsa")
+            && config.security.enable_ml_dsa,
         historical_git_exposure: "not_assessed",
         counts: Counts::default(),
         by_rp: by_rp.then(BTreeMap::new),
@@ -388,12 +432,25 @@ pub fn audit(args: &mut Args, inspect_credentials: bool, by_rp: bool, output: Ou
     scan(&mut report, &root, encrypted)?;
     report.recommendations = guidance(&report);
     match output {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report).map_err(|_| Error::Serialization("Cannot serialize audit report".into()))?),
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|_| Error::Serialization("Cannot serialize audit report".into()))?
+        ),
         OutputFormat::Plain => {
             println!("Crypto audit (configured human store only)");
-            println!("Backend: {} | Entries: {} | Scan complete: {} | Skipped: {}", report.backend, report.counts.total, report.scan_complete, report.skipped_entries);
-            println!("P-384 registration enabled: {}", report.p384_registration_enabled);
-            println!("ML-DSA compiled: {} | Registration enabled: {}", report.ml_dsa_compiled, report.ml_dsa_registration_enabled);
+            println!(
+                "Backend: {} | Entries: {} | Scan complete: {} | Skipped: {}",
+                report.backend, report.counts.total, report.scan_complete, report.skipped_entries
+            );
+            println!(
+                "P-384 registration enabled: {}",
+                report.p384_registration_enabled
+            );
+            println!(
+                "ML-DSA compiled: {} | Registration enabled: {}",
+                report.ml_dsa_compiled, report.ml_dsa_registration_enabled
+            );
             println!("Signature algorithm metadata:");
             for (name, count) in &report.counts.signatures {
                 println!("  {name}: {count}");
@@ -406,7 +463,10 @@ pub fn audit(args: &mut Args, inspect_credentials: bool, by_rp: bool, output: Ou
             if let Some(by_rp) = &report.by_rp {
                 println!("By RP (sensitive metadata):");
                 for (rp, counts) in by_rp {
-                    println!("  {rp}: {} entries; signatures {:?}; storage {:?}", counts.total, counts.signatures, counts.storage);
+                    println!(
+                        "  {rp}: {} entries; signatures {:?}; storage {:?}",
+                        counts.total, counts.signatures, counts.storage
+                    );
                 }
             }
             println!("How to improve security:");
@@ -452,7 +512,8 @@ mod tests {
             "alg": -48,
             "private_key": "SECRET_FIXTURE",
             "user": {"name": "ACCOUNT_FIXTURE"}
-        })).unwrap();
+        }))
+        .unwrap();
         fs::write(&path, &fixture).unwrap();
         fs::write(rp.join("02.bin"), b"invalid").unwrap();
         let mut metadata = report(false, false);
@@ -483,7 +544,10 @@ mod tests {
             out
         }
         assert_eq!(storage_hint(&message(&[35])), "hybrid_candidate_unverified");
-        assert_eq!(storage_hint(&message(&[35, 18])), "classical_recipient_observed");
+        assert_eq!(
+            storage_hint(&message(&[35, 18])),
+            "classical_recipient_observed"
+        );
         assert_eq!(storage_hint(&message(&[35, 0])), "openpgp_unknown");
         assert_eq!(storage_hint(&[0xc1, 255, 0]), "openpgp_unknown");
     }

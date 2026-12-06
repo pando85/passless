@@ -364,11 +364,12 @@ fn run() -> Result<()> {
     }
 
     if let Some(Commands::Crypto {
-        action: passless_core::config::CryptoAction::Audit {
-            inspect_credentials,
-            by_rp,
-            output,
-        },
+        action:
+            passless_core::config::CryptoAction::Audit {
+                inspect_credentials,
+                by_rp,
+                output,
+            },
     }) = &args.command
     {
         let options = (*inspect_credentials, *by_rp, *output);
