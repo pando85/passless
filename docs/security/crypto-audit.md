@@ -41,3 +41,7 @@ Prefer the encrypted pass backend to plaintext local storage. Protect GPG
 keys and backups, use full-disk encryption, and minimize historical ciphertext
 exposure. RFC 9980 writing is still blocked; no automatic migration or
 end-to-end PQ claim. Re-encryption cannot revoke previously copied ciphertext.
+
+The storage interoperability CI also runs the audit against a disposable GPG
+keyring and real serialized P-384 credentials, asserting that neither encrypted
+files nor sensitive account data are modified or disclosed.

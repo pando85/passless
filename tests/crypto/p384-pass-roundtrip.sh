@@ -18,3 +18,4 @@ test -n "$fingerprint"
 export PASSLESS_P384_TEST_RECIPIENT="$fingerprint"
 cargo test --locked -p passless-rs --lib p384_pass_backend_roundtrip -- --ignored --nocapture
 cargo test --locked -p passless-rs --features experimental-ml-dsa --lib p384_pass_backend_roundtrip -- --ignored --nocapture
+cargo test --locked -p passless-rs --bin passless real_gpg_crypto_audit -- --ignored --nocapture

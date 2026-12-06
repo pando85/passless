@@ -363,11 +363,22 @@ fn guidance(report: &Report) -> Vec<&'static str> {
     } else if !report.ml_dsa_registration_enabled {
         notes.push("For experimental PQ registration, set security.enable_ml_dsa = true and restart Passless. Keep a working recovery credential.");
     }
+    if report.counts.signatures.keys().any(|name| {
+        matches!(
+            name.as_str(),
+            "ES256" | "ESP256" | "Ed25519" | "RS256 (modulus strength unknown)"
+        )
+    }) {
+        notes.push("Classical credentials found: prioritize privileged accounts and credentials affected by known incidents. Use P-384 when supported or test ML-DSA with a recovery credential.");
+    }
     notes.push("The RP chooses from mutually supported algorithms in its offered order. Enabling a stronger algorithm does not force its selection.");
     notes.push("To upgrade a passkey, register a new one at the website, verify its algorithm and sign-in, then revoke the old key at the website. Never delete the only working credential.");
     if report.backend == "local" {
         notes.push("Local credential files are not encrypted by Passless. Prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
     } else {
+        if report.counts.storage.contains_key("classical_recipient_observed") {
+            notes.push("Classical OpenPGP recipient observed: protect your current GPG key and prepare a verified hybrid-recipient migration when RFC 9980 support is ready.");
+        }
         notes.push("OpenPGP packet hints are not a security guarantee. Hybrid recipient policy and RFC 9980 write interoperability are not yet validated; do not treat candidate packets as PQ-protected.");
     }
     notes.push("Review Git clones, remote repositories and backups. Re-encrypting the current store cannot protect historical ciphertext already copied elsewhere. Rotate affected credentials at their RPs.");
@@ -550,6 +561,74 @@ mod tests {
         );
         assert_eq!(storage_hint(&message(&[35, 0])), "openpgp_unknown");
         assert_eq!(storage_hint(&[0xc1, 255, 0]), "openpgp_unknown");
+    }
+
+    #[test]
+    #[ignore = "requires disposable GnuPG keyring from tests/crypto/p384-pass-roundtrip.sh"]
+    fn real_gpg_crypto_audit() {
+        use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};
+
+        let home = std::env::var("GNUPGHOME").expect("isolated GNUPGHOME");
+        assert!(Path::new(&home).join("passless-p384-test").is_file());
+        let recipient = std::env::var("PASSLESS_P384_TEST_RECIPIENT").expect("test recipient");
+        let dir = tempfile::tempdir().unwrap();
+        let rp = dir.path().join("example.com");
+        fs::create_dir(&rp).unwrap();
+        let generated = SoftwareCredentialKeyProvider.generate(-35).unwrap();
+        let credential = soft_fido2::Credential {
+            id: vec![1],
+            rp: soft_fido2_ctap::types::RelyingParty {
+                id: "example.com".into(),
+                name: None,
+            },
+            user: soft_fido2_ctap::types::User {
+                id: vec![2],
+                name: Some("ACCOUNT_FIXTURE".into()),
+                display_name: None,
+            },
+            sign_count: 7,
+            alg: -35,
+            key: generated.key,
+            created: 0,
+            discoverable: true,
+            backup_state: soft_fido2::CredentialBackupState::NotEligible,
+            extensions: soft_fido2::Extensions::default(),
+        };
+        let encoded = Zeroizing::new(
+            crate::storage::credential::Credential::from_soft_fido2(&credential)
+                .to_bytes()
+                .unwrap(),
+        );
+        let path = rp.join("01.gpg");
+        let mut gpg = Command::new("gpg")
+            .args(["--batch", "--yes", "--trust-model", "always", "--recipient"])
+            .arg(recipient)
+            .arg("--output")
+            .arg(&path)
+            .arg("--encrypt")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        gpg.stdin.take().unwrap().write_all(&encoded).unwrap();
+        assert!(gpg.wait().unwrap().success());
+        let before = fs::read(&path).unwrap();
+
+        let mut metadata = report(false, false);
+        scan(&mut metadata, dir.path(), true).unwrap();
+        assert_eq!(metadata.counts.signatures["not_inspected"], 1);
+        assert_eq!(metadata.counts.storage["classical_recipient_observed"], 1);
+        let mut inspected = report(true, false);
+        scan(&mut inspected, dir.path(), true).unwrap();
+        assert_eq!(inspected.counts.signatures["ES384"], 1);
+        assert_eq!(inspected.counts.storage["classical_recipient_observed"], 1);
+        assert!(
+            !serde_json::to_string(&inspected)
+                .unwrap()
+                .contains("ACCOUNT_FIXTURE")
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
     }
 
     #[test]
