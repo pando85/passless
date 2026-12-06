@@ -80,13 +80,13 @@ Current implementation anchors (reviewed against Passless 0.27.4 and soft-fido2 
 
 | ID | Owner | Deliverable | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| SF-01 | soft-fido2 | Crypto-agility and shared codecs | — | In progress: [soft-fido2#192](https://github.com/pando85/soft-fido2/pull/192) |
+| SF-01 | soft-fido2 | Crypto-agility and shared codecs | — | Released in soft-fido2 v0.21.0 (#196) |
 | PL-01 | Passless | OpenPGP capability and interoperability spike | — | In progress: [Passless#658](https://github.com/pando85/passless/pull/658) |
-| SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | In progress: [soft-fido2#193](https://github.com/pando85/soft-fido2/pull/193), [#195](https://github.com/pando85/soft-fido2/pull/195) |
-| SF-03 | soft-fido2 | P-384 classical transition; evaluate RSA | SF-01 | In progress: [soft-fido2#194](https://github.com/pando85/soft-fido2/pull/194) |
+| SF-02 | soft-fido2 | ML-DSA software provider and CTAP integration | SF-01 | Experimental provider released in v0.21.0; production gates open |
+| SF-03 | soft-fido2 | P-384 classical transition; evaluate RSA | SF-01 | P-384 released in v0.21.0; RSA deferred |
 | PL-02 | Passless | Pass backend PQ policy and safe re-encryption | PL-01 | Planned |
-| PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-03 for classical milestone; SF-02 for PQ milestone | In progress: [Passless#661](https://github.com/pando85/passless/pull/661), [#662](https://github.com/pando85/passless/pull/662) |
-| PL-04 | Passless | Exposure-aware inventory, diagnostic redaction and incident rotation guidance | Independent for audit; PL-03 for new algorithms | In progress: [Passless#660](https://github.com/pando85/passless/pull/660) |
+| PL-03 | Passless | Integrate released soft-fido2; human/agent and storage | SF-03 for classical milestone; SF-02 for PQ milestone | Released in Passless v0.28.0 (#662); production validation pending |
+| PL-04 | Passless | Exposure-aware inventory, diagnostic redaction and incident rotation guidance | Independent for audit; PL-03 for new algorithms | Redaction shipped (#660); audit [#666](https://github.com/pando85/passless/pull/666) in progress |
 | VAL-01 | Both | Cross-stack validation and migration rehearsal | PL-02, PL-03, PL-04 | Planned |
 | REL-01 | Passless | Opt-in rollout and documentation | VAL-01 | Planned |
 | FUT-01 | Both | Track standards for PIN/UV and credential upgrades | Independent | Deferred |

@@ -356,12 +356,12 @@ fn guidance(report: &Report) -> Vec<&'static str> {
         notes.push("Some entries were skipped or unreadable. Resolve access errors and rerun before treating this report as complete.");
     }
     if !report.p384_registration_enabled {
-        notes.push("For stronger classical signatures, set security.enable_p384 = true in config.toml and restart Passless. P-384 is not post-quantum.");
+        notes.push("For stronger classical signatures, set enable_p384 = true under [security] in config.toml and restart Passless (systemctl --user restart passless).");
     }
     if !report.ml_dsa_compiled {
         notes.push("Use an official release binary or build with experimental-ml-dsa to test post-quantum signatures.");
     } else if !report.ml_dsa_registration_enabled {
-        notes.push("For experimental PQ registration, set security.enable_ml_dsa = true and restart Passless. Keep a working recovery credential.");
+        notes.push("For experimental PQ registration, set enable_ml_dsa = true under [security] and restart Passless. Keep a working recovery credential.");
     }
     if report.counts.signatures.keys().any(|name| {
         matches!(
@@ -371,7 +371,7 @@ fn guidance(report: &Report) -> Vec<&'static str> {
     }) {
         notes.push("Classical credentials found: prioritize privileged accounts and credentials affected by known incidents. Use P-384 when supported or test ML-DSA with a recovery credential.");
     }
-    notes.push("The RP chooses from mutually supported algorithms in its offered order. Enabling a stronger algorithm does not force its selection.");
+    notes.push("P-384 is classical; ML-DSA remains experimental. Browser and RP support is required. Enabling an algorithm does not override the RP preference order.");
     notes.push("To upgrade a passkey, register a new one at the website, verify its algorithm and sign-in, then revoke the old key at the website. Never delete the only working credential.");
     if report.backend == "local" {
         notes.push("Local credential files are not encrypted by Passless. Prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
@@ -517,6 +517,56 @@ mod tests {
     }
 
     #[test]
+    fn cli_requires_explicit_inspection_and_rp_output() {
+        use clap::Parser;
+        use passless_core::config::{Commands, CryptoAction};
+
+        let args = Args::try_parse_from(["passless", "crypto", "audit"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Commands::Crypto {
+                action: CryptoAction::Audit {
+                    inspect_credentials: false,
+                    by_rp: false,
+                    output: OutputFormat::Plain,
+                },
+            })
+        ));
+        let args = Args::try_parse_from([
+            "passless",
+            "crypto",
+            "audit",
+            "--inspect-credentials",
+            "--by-rp",
+            "--output",
+            "json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Commands::Crypto {
+                action: CryptoAction::Audit {
+                    inspect_credentials: true,
+                    by_rp: true,
+                    output: OutputFormat::Json,
+                },
+            })
+        ));
+    }
+
+    #[test]
+    fn guidance_preserves_recovery_and_explains_pq_limits() {
+        let mut audit = report(true, false);
+        audit.counts.record("ES256", "local_plaintext");
+        let text = guidance(&audit).join(" ");
+        assert!(text.contains("enable_p384 = true under [security]"));
+        assert!(text.contains("ML-DSA remains experimental"));
+        assert!(text.contains("verify its algorithm and sign-in"));
+        assert!(text.contains("Never delete the only working credential"));
+        assert!(text.contains("not encrypted by Passless"));
+    }
+
+    #[test]
     fn audit_is_redacted_and_does_not_inspect_by_default() {
         let dir = tempfile::tempdir().unwrap();
         let rp = dir.path().join("example.com");
@@ -565,6 +615,15 @@ mod tests {
         );
         assert_eq!(storage_hint(&message(&[35, 0])), "openpgp_unknown");
         assert_eq!(storage_hint(&[0xc1, 255, 0]), "openpgp_unknown");
+        assert_eq!(
+            storage_hint(&[0xc1, 4, 6, 0, 35, 1, 0xd2, 1, 2]),
+            "hybrid_candidate_unverified"
+        );
+        assert_eq!(
+            storage_hint(&[0xc1, 4, 6, 0, 25, 1, 0xd2, 1, 2]),
+            "classical_recipient_observed"
+        );
+        assert_eq!(storage_hint(b"-----BEGIN PGP MESSAGE-----"), "openpgp_unknown");
     }
 
     #[test]
