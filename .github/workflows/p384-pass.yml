@@ -17,3 +17,5 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y gnupg pass libudev-dev
       - run: rustup toolchain install stable --profile minimal
       - run: bash tests/crypto/p384-pass-roundtrip.sh
+      - run: cargo test -p passless-rs --features experimental-ml-dsa --lib ml_dsa
+      - run: cargo test -p passless-rs --features agent,experimental-ml-dsa --bin passless ml_dsa_registration_policy_and_signature

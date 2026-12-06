@@ -1087,7 +1087,12 @@ mod tests {
         write_gpg_id(&scope, &format!("{recipient}\n"));
 
         let provider = SoftwareCredentialKeyProvider;
-        for (index, algorithm) in [-35, -51].into_iter().enumerate() {
+        let algorithms = if cfg!(feature = "experimental-ml-dsa") {
+            vec![-35, -51, -48, -49]
+        } else {
+            vec![-35, -51]
+        };
+        for (index, algorithm) in algorithms.into_iter().enumerate() {
             let generated = provider.generate(algorithm).unwrap();
             let original = soft_fido2::Credential {
                 id: vec![index as u8; 32],
@@ -1121,12 +1126,25 @@ mod tests {
                 assert_eq!(restored, original);
                 restored.sign_count += 1;
                 let signature = provider.sign(&restored.key, algorithm, b"fixture").unwrap();
-                soft_fido2_crypto::ecdsa_p384::verify(
-                    &generated.cose_public_key,
-                    b"fixture",
-                    &signature,
-                )
-                .unwrap();
+                match algorithm {
+                    #[cfg(feature = "experimental-ml-dsa")]
+                    -48 | -49 => {
+                        use soft_fido2_crypto::ml_dsa::{self, ParameterSet};
+                        let params = if algorithm == -48 {
+                            ParameterSet::MlDsa44
+                        } else {
+                            ParameterSet::MlDsa65
+                        };
+                        ml_dsa::verify(params, &generated.cose_public_key, b"fixture", &signature)
+                            .unwrap();
+                    }
+                    _ => soft_fido2_crypto::ecdsa_p384::verify(
+                        &generated.cose_public_key,
+                        b"fixture",
+                        &signature,
+                    )
+                    .unwrap(),
+                }
                 let updated =
                     Zeroizing::new(Credential::from_soft_fido2(&restored).to_bytes().unwrap());
                 reader.write_credential_bytes(&restored, &updated).unwrap();

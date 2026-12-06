@@ -200,6 +200,19 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub enable_p384: bool,
 
+    /// Experimental ML-DSA-44/65 registration; requires an ML-DSA-enabled build.
+    /// Existing authentication is unaffected. Not enabled by default.
+    #[arg(
+        long = "enable-ml-dsa",
+        env = "PASSLESS_ENABLE_ML_DSA",
+        action = ArgAction::Set,
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    #[serde(default)]
+    pub enable_ml_dsa: bool,
+
     /// Enable Passless encrypted credential backup/restore vendor commands.
     ///
     /// Also sets the WebAuthn backup-eligibility (BE) flag assigned to newly

@@ -438,6 +438,8 @@ impl RegisterHandler {
         }
         let Some(algorithm) = req.pub_key_cred_params.iter().copied().find(|algorithm| {
             (!matches!(*algorithm, -35 | -51) || self.security_config.enable_p384)
+                && (!matches!(*algorithm, -48 | -49)
+                    || (cfg!(feature = "experimental-ml-dsa") && self.security_config.enable_ml_dsa))
                 && self.key_provider.supports_algorithm(*algorithm)
         }) else {
             return Err(self.deny(
@@ -1268,6 +1270,7 @@ mod tests {
             disable_core_dumps: false,
             constant_signature_counter: false,
             enable_p384: false,
+            enable_ml_dsa: false,
             enable_credential_backup: false,
             always_uv: false,
             user_verification_registration: false,
@@ -2142,6 +2145,43 @@ mod tests {
             req.pub_key_cred_params = vec![-7, algorithm];
             let resp = handler.register(&f.make_ctx(), &req).unwrap();
             assert_eq!(resp.public_key_algorithm, -7);
+        }
+    }
+
+    #[cfg(feature = "experimental-ml-dsa")]
+    #[test]
+    fn ml_dsa_registration_policy_and_signature() {
+        use soft_fido2_crypto::ml_dsa::{self, ParameterSet};
+        for (algorithm, version, params) in [
+            (-48, 3, ParameterSet::MlDsa44),
+            (-49, 4, ParameterSet::MlDsa65),
+        ] {
+            let f = RegisterTestFixture::new();
+            let mut req = f.make_req();
+            req.pub_key_cred_params = vec![algorithm];
+            let err = f.make_handler().register(&f.make_ctx(), &req).unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotSupported);
+            let mut handler = f.make_handler();
+            handler.security_config.enable_ml_dsa = true;
+            req.pub_key_cred_params = vec![algorithm, -7];
+            let response = handler.register(&f.make_ctx(), &req).unwrap();
+            assert_eq!(response.public_key_algorithm, algorithm);
+            let data = b64u_decode(&response.authenticator_data_b64u).unwrap();
+            let (id, cose) = parse_attested_credential_data(&data);
+            assert_eq!(cose_int(&cose, 1), Some(7));
+            assert_eq!(cose_int(&cose, 3), Some(i128::from(algorithm)));
+            let public = cose_bytes(&cose, -1).unwrap();
+            let stored = f.storage.lock().unwrap().read(&id).unwrap();
+            assert_eq!(stored.key.format_version, version);
+            let signature = f.key_provider.sign(&stored.key, algorithm, b"fixture").unwrap();
+            ml_dsa::verify(params, &public, b"fixture", &signature).unwrap();
+
+            let f = RegisterTestFixture::new();
+            let mut handler = f.make_handler();
+            handler.security_config.enable_ml_dsa = true;
+            let mut req = f.make_req();
+            req.pub_key_cred_params = vec![-7, algorithm];
+            assert_eq!(handler.register(&f.make_ctx(), &req).unwrap().public_key_algorithm, -7);
         }
     }
 

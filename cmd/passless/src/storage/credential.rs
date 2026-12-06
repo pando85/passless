@@ -601,6 +601,38 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "experimental-ml-dsa")]
+    #[test]
+    fn ml_dsa_software_format_survives_storage_roundtrip() {
+        use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};
+        use soft_fido2_crypto::ml_dsa::{self, ParameterSet};
+        for (algorithm, version, params) in [
+            (-48, 3, ParameterSet::MlDsa44),
+            (-49, 4, ParameterSet::MlDsa65),
+        ] {
+            let generated = SoftwareCredentialKeyProvider.generate(algorithm).unwrap();
+            let original = soft_fido2::Credential {
+                id: vec![1, 2, 3],
+                rp: soft_fido2_ctap::types::RelyingParty { id: "example.com".into(), name: None },
+                user: soft_fido2_ctap::types::User { id: vec![4], name: None, display_name: None },
+                sign_count: 7,
+                alg: algorithm,
+                key: generated.key,
+                created: 0,
+                discoverable: true,
+                backup_state: soft_fido2::CredentialBackupState::NotEligible,
+                extensions: soft_fido2::Extensions::default(),
+            };
+            let stored = Credential::from_soft_fido2(&original);
+            assert_eq!(stored.key_format_version, Some(version));
+            let bytes = zeroize::Zeroizing::new(stored.to_bytes().unwrap());
+            let restored = Credential::from_bytes(&bytes).unwrap().to_soft_fido2();
+            assert_eq!(restored, original);
+            let signature = SoftwareCredentialKeyProvider.sign(&restored.key, algorithm, b"fixture").unwrap();
+            ml_dsa::verify(params, &generated.cose_public_key, b"fixture", &signature).unwrap();
+        }
+    }
+
     #[test]
     fn p384_software_format_survives_storage_roundtrip() {
         use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};

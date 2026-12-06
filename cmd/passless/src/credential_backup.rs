@@ -460,6 +460,7 @@ fn valid_portable_software_key(algorithm: i32, version: u16, material: &[u8]) ->
     match (algorithm, version) {
         (-7 | -8 | -19, 1) => material.len() == 32,
         (-35 | -51, 2) => soft_fido2_crypto::ecdsa_p384::valid_private_key(material),
+        (-48, 3) | (-49, 4) => cfg!(feature = "experimental-ml-dsa") && material.len() == 32,
         _ => false,
     }
 }
@@ -534,6 +535,28 @@ mod tests {
                 .map(SecBytes::as_slice),
             Some([0x4a; 32].as_slice())
         );
+    }
+
+    #[cfg(feature = "experimental-ml-dsa")]
+    #[test]
+    fn ml_dsa_backup_roundtrip_and_cross_format_rejection() {
+        use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};
+        for (algorithm, other) in [(-48, -49), (-49, -48)] {
+            let mut original = credential(CredentialBackupState::BackedUp);
+            original.alg = algorithm;
+            original.key = SoftwareCredentialKeyProvider.generate(algorithm).unwrap().key;
+            let bundle =
+                encrypt_credential_with_key(&original, "backup-main", &test_key(0x12)).unwrap();
+            let restored =
+                decrypt_bundle_with_key(decode_bundle(&bundle).unwrap(), &test_key(0x12)).unwrap();
+            assert_eq!(restored, original);
+            let mut portable = PortableCredentialV1::from_credential(&original).unwrap();
+            portable.algorithm = other;
+            assert!(portable.validate().is_err());
+            portable.algorithm = algorithm;
+            portable.software_key_format_version = 1;
+            assert!(portable.validate().is_err());
+        }
     }
 
     #[test]
