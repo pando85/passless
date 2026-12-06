@@ -1,6 +1,6 @@
 # P-384 software transition (experimental integration)
 
-Tracks PL-03 in [the migration roadmap](https://github.com/pando85/passless/pull/657). This draft pins the unreleased soft-fido2 #194 revision solely for integration testing. Before merging, replace all four git dependencies with the released version, regenerate and commit Cargo.lock, and rerun CI.
+Tracks PL-03 in [the migration roadmap](https://github.com/pando85/passless/pull/657). This integration uses the published soft-fido2 v0.21.0 release, including the unified P-384 and experimental ML-DSA provider. Validate the regenerated Cargo.lock and rerun CI before merging.
 
 New registration can opt in via `[security] enable_p384 = true` or `--enable-p384`. Existing human and agent ES256/Ed25519 behavior remains available by default. Human GetInfo now explicitly advertises Ed25519: older soft-fido2 implicitly accepted EdDSA even when only ES256 was configured, and the OpenSSH regression suite depends on this behavior. The shared policy correction requires explicit opt-in for the legacy alias; this is not a new default signature preference. TPM advertisement stays unchanged. RP order remains authoritative. P-384 is not PQ protection. TPM remains limited to its existing algorithms. Disabling registration does not disable authentication with previously created P-384 credentials.
 
