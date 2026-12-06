@@ -211,6 +211,8 @@ Exit: inventory/incident workflow and policy unit tests, no-secret logging tests
 - SF-02: [soft-fido2#195](https://github.com/pando85/soft-fido2/pull/195) adds feature-gated ML-DSA-44/65 software provider and explicit registration configuration, distinct format versions v3/v4 (v2 is P-384), GetInfo, malformed/cross-format rejection, resident/nonresident CTAP ceremonies and message-length checks. Stacked on #193, independent of the P-384 branch until reconciled. This is experimental; CI, FIPS known-answer vectors, independent verification, actual HID fragmentation and browser/RP interoperability remain gates.
 - PL-01: no change to the RFC 9980 write blocker; ordinary Rust CI is green. PL-04: first redaction PR #660 is green, full exposure audit and inventory remain open.
 
+- SF-02 validation: [soft-fido2#195](https://github.com/pando85/soft-fido2/pull/195) at b6d105d passed Rust, pre-commit and batch compatibility, including ML-DSA-44/65 resident/nonresident MakeCredential/GetAssertion ceremonies using the RustCrypto verifier. Follow-up 7be2638 routes the same ceremonies through the production CTAPHID handler (INIT, fragmentation, reassembly and truncated-response rejection), and adds a mandatory dedicated OpenSSL verification job using RFC 9881 SubjectPublicKeyInfo and pure ML-DSA, including tampered-message rejection. Await its CI; this is in-memory CTAPHID framing, not a Linux UHID or real-browser test. Official FIPS vectors and security review remain gates.
+
 ## 5. Migration of registered passkeys
 
 Re-encrypting a private key does not change its signature algorithm or replace the public key held by an RP. No unilateral conversion is possible.
