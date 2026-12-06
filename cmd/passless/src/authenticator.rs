@@ -853,7 +853,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             } else {
                 CredentialBackupState::NotEligible
             })
-            .algorithms(vec![-7])
+            .algorithms(vec![-8, -7])
             .max_pin_retries(pin_config.max_retries)
             .auto_lock_timeout(pin_config.auto_lock_timeout)
             .build();
@@ -984,7 +984,7 @@ impl<
             } else {
                 CredentialBackupState::NotEligible
             })
-            .algorithms(vec![-7])
+            .algorithms(vec![-8, -7])
             .max_pin_retries(pin_config.max_retries)
             .auto_lock_timeout(pin_config.auto_lock_timeout)
             .build();
