@@ -809,21 +809,17 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 
     fn write_credential(&self, credential: &CredentialRef) -> Result<()> {
-        info!("Storing credential for RP: {}", credential.rp_id);
-        debug!("Credential ID: {}", bytes_to_hex(credential.id));
+        info!("Storing credential (COSE algorithm {})", credential.alg);
 
         let mut storage = lock_shared_storage(&self.storage);
 
         storage.write(*credential)?;
-        info!(
-            "Credential persisted successfully for RP: {}",
-            credential.rp_id
-        );
+        info!("Credential persisted successfully");
         Ok(())
     }
 
     fn read_credential(&self, cred_id: &[u8]) -> Result<Option<Credential>> {
-        debug!("Reading credential: id={}", bytes_to_hex(cred_id));
+        debug!("Reading credential by ID");
 
         let mut storage = lock_shared_storage(&self.storage);
 
@@ -844,7 +840,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 
     fn delete_credential(&self, cred_id: &[u8]) -> Result<()> {
-        info!("Removing credential ID: {}", bytes_to_hex(cred_id));
+        info!("Removing credential");
 
         let mut storage = lock_shared_storage(&self.storage);
 
@@ -854,15 +850,12 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 
     fn list_credentials(&self, rp_id: &str, _user_id: Option<&[u8]>) -> Result<Vec<Credential>> {
-        if let Err(e) = crate::storage::ValidatedRpId::try_from(rp_id) {
-            warn!(
-                "Rejected list_credentials for invalid RP ID '{}': {}",
-                rp_id, e
-            );
+        if crate::storage::ValidatedRpId::try_from(rp_id).is_err() {
+            warn!("Rejected list_credentials for invalid RP ID");
             return Err(soft_fido2::Error::Other);
         }
 
-        info!("Listing credentials for RP: {}", rp_id);
+        info!("Listing credentials for requested RP");
 
         let mut storage = lock_shared_storage(&self.storage);
 
@@ -872,28 +865,20 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
 
         match storage.read_first(filter) {
             Ok(first_cred) => {
-                info!(
-                    "Found first credential for RP {}: id={}",
-                    rp_id,
-                    bytes_to_hex(&first_cred.id)
-                );
+                debug!("Found first credential");
                 credentials.push(first_cred);
 
                 while let Ok(cred) = storage.read_next() {
-                    info!("Found additional credential: id={}", bytes_to_hex(&cred.id));
+                    debug!("Found additional credential");
                     credentials.push(cred);
                 }
             }
-            Err(e) => {
-                debug!("No credentials found for RP {}: {:?}", rp_id, e);
+            Err(_) => {
+                debug!("No credentials returned for requested RP");
             }
         }
 
-        info!(
-            "Total credentials found for RP {}: {}",
-            rp_id,
-            credentials.len()
-        );
+        info!("Total credentials found: {}", credentials.len());
         Ok(credentials)
     }
 
@@ -1185,7 +1170,16 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             } else {
                 CredentialBackupState::NotEligible
             })
-            .algorithms(vec![-7])
+            .algorithms({
+                let mut algorithms = vec![-7, -19];
+                if security_config.enable_p384 {
+                    algorithms.extend([-35, -51]);
+                }
+                if cfg!(feature = "experimental-ml-dsa") && security_config.enable_ml_dsa {
+                    algorithms.extend([-48, -49]);
+                }
+                algorithms
+            })
             .max_pin_retries(pin_config.max_retries)
             .auto_lock_timeout(pin_config.auto_lock_timeout)
             .build();
@@ -2643,6 +2637,8 @@ mod tests {
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: false,
+            enable_p384: false,
+            enable_ml_dsa: false,
             enable_credential_backup: false,
             always_uv: true,
             user_verification_registration: true,

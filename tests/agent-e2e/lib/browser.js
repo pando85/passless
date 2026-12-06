@@ -263,13 +263,13 @@ async function startPlain(variant, prof, extraArgs, { hidraw, spawnFn, env, time
   let exited = null;
   child.once('exit', (code, signal) => { exited = signal ? `signal ${signal}` : `exit status ${code}`; });
   const portFile = path.join(prof, 'DevToolsActivePort');
-  for (let waited = 0; waited < timeoutMs && !fs.existsSync(portFile) && !exited; waited += 200) await sleep(200);
-  if (!fs.existsSync(portFile)) {
+  const port = await waitForDevToolsPort(portFile, timeoutMs, () => exited !== null);
+  if (port === null) {
     let tail = '';
     try { tail = fs.readFileSync(errFile, 'utf8').trim().split('\n').slice(-12).join('\n'); } catch { /* no stderr captured */ }
-    return { ok: false, child, detail: `${exited ? `the browser exited (${exited})` : `no DevToolsActivePort after ${timeoutMs / 1000}s`}${tail ? `; stderr tail:\n${tail}` : ''}` };
+    return { ok: false, child, detail: `${exited ? `the browser exited (${exited})` : `no complete valid DevToolsActivePort after ${timeoutMs / 1000}s`}${tail ? `; stderr tail:\n${tail}` : ''}` };
   }
-  return { ok: true, child, cdpUrl: `http://127.0.0.1:${fs.readFileSync(portFile, 'utf8').split('\n')[0]}` };
+  return { ok: true, child, cdpUrl: `http://127.0.0.1:${port}` };
 }
 
 /**
@@ -296,9 +296,28 @@ async function preflightPlainBrowsers() {
   return failures;
 }
 
+// Chromium may create DevToolsActivePort before writing its contents. Wait for
+// a complete, newline-terminated port number, not merely file existence.
+async function waitForDevToolsPort(portFile, timeoutMs, hasExited) {
+  const deadline = Date.now() + timeoutMs;
+  while (!hasExited()) {
+    let contents = '';
+    try { contents = fs.readFileSync(portFile, 'utf8'); } catch { /* not readable yet */ }
+    const match = /^([0-9]{1,5})\r?\n/.exec(contents);
+    if (match) {
+      const port = Number(match[1]);
+      if (port > 0 && port <= 65535) return port;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(200, remaining));
+  }
+  return null;
+}
+
 function bwrapPath() {
   for (const d of (process.env.PATH || '').split(':')) { const p = path.join(d, 'bwrap'); if (fs.existsSync(p)) return p; }
   return null;
 }
 
-module.exports = { bwrapPath, discover, matrix, variantArgs, connect, launchPlain, preflightPlainBrowsers, classify, waitForExtensionWorker, extensionWorkerTargets, stopExtensionWorker, EXTENSION_ID, EXTENSION_WORKER_URL };
+module.exports = { waitForDevToolsPort, bwrapPath, discover, matrix, variantArgs, connect, launchPlain, preflightPlainBrowsers, classify, waitForExtensionWorker, extensionWorkerTargets, stopExtensionWorker, EXTENSION_ID, EXTENSION_WORKER_URL };

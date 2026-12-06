@@ -182,7 +182,7 @@ impl<'a> Credential<'a> {
     /// Create a new Credential from a soft_fido2::Credential (zero-copy)
     #[inline]
     pub fn from_soft_fido2(cred: &'a soft_fido2::Credential) -> Self {
-        let is_software = cred.key.provider.is_software();
+        let legacy_software = cred.key.provider.is_software() && cred.key.format_version == 1;
         Self {
             id: std::borrow::Cow::Borrowed(&cred.id),
             rp: RelyingParty::from_soft_fido2(&cred.rp),
@@ -190,12 +190,12 @@ impl<'a> Credential<'a> {
             sign_count: cred.sign_count,
             alg: cred.alg,
             private_key: cred.key.material.clone(),
-            key_provider: if is_software {
+            key_provider: if legacy_software {
                 None
             } else {
                 Some(cred.key.provider.as_bytes().to_vec())
             },
-            key_format_version: if is_software {
+            key_format_version: if legacy_software {
                 None
             } else {
                 Some(cred.key.format_version)
@@ -215,7 +215,8 @@ impl<'a> Credential<'a> {
     #[inline]
     #[allow(dead_code)]
     pub fn from_soft_fido2_ref(cred_ref: soft_fido2::CredentialRef<'a>) -> Self {
-        let is_software = cred_ref.key.provider.is_software();
+        let legacy_software =
+            cred_ref.key.provider.is_software() && cred_ref.key.format_version == 1;
         Self {
             id: std::borrow::Cow::Borrowed(cred_ref.id),
             rp: RelyingParty {
@@ -230,12 +231,12 @@ impl<'a> Credential<'a> {
             sign_count: *cred_ref.sign_count,
             alg: *cred_ref.alg,
             private_key: cred_ref.key.material.clone(),
-            key_provider: if is_software {
+            key_provider: if legacy_software {
                 None
             } else {
                 Some(cred_ref.key.provider.as_bytes().to_vec())
             },
-            key_format_version: if is_software {
+            key_format_version: if legacy_software {
                 None
             } else {
                 Some(cred_ref.key.format_version)
@@ -259,7 +260,17 @@ impl<'a> Credential<'a> {
                 version,
                 self.private_key.clone(),
             ),
-            _ => soft_fido2_ctap::CredentialKey::software(self.private_key.clone()),
+            (None, Some(version)) => soft_fido2_ctap::CredentialKey::new(
+                soft_fido2_ctap::CredentialKeyProviderId::software(),
+                version,
+                self.private_key.clone(),
+            ),
+            (Some(provider_bytes), None) => soft_fido2_ctap::CredentialKey::new(
+                soft_fido2_ctap::CredentialKeyProviderId::new(provider_bytes),
+                0,
+                self.private_key.clone(),
+            ),
+            (None, None) => soft_fido2_ctap::CredentialKey::software(self.private_key.clone()),
         };
 
         soft_fido2::Credential {
@@ -395,6 +406,11 @@ impl<'a> Credential<'a> {
 
         let owned: OwnedCredential =
             soft_fido2_ctap::cbor::decode(data).map_err(|_| soft_fido2::Error::Other)?;
+        // A missing provider version must never turn an opaque provider key into
+        // a legacy software key. Explicit software versions are preserved.
+        if owned.key_provider.is_some() && owned.key_format_version.is_none() {
+            return Err(soft_fido2::Error::Other);
+        }
 
         Ok(Credential {
             id: std::borrow::Cow::Owned(owned.id),
@@ -583,6 +599,93 @@ mod tests {
             deserialized.backup_state,
             soft_fido2::CredentialBackupState::NotEligible
         );
+    }
+
+    #[cfg(feature = "experimental-ml-dsa")]
+    #[test]
+    fn ml_dsa_software_format_survives_storage_roundtrip() {
+        use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};
+        use soft_fido2_crypto::ml_dsa::{self, ParameterSet};
+        for (algorithm, version, params) in [
+            (-48, 3, ParameterSet::MlDsa44),
+            (-49, 4, ParameterSet::MlDsa65),
+        ] {
+            let generated = SoftwareCredentialKeyProvider.generate(algorithm).unwrap();
+            let original = soft_fido2::Credential {
+                id: vec![1, 2, 3],
+                rp: soft_fido2_ctap::types::RelyingParty {
+                    id: "example.com".into(),
+                    name: None,
+                },
+                user: soft_fido2_ctap::types::User {
+                    id: vec![4],
+                    name: None,
+                    display_name: None,
+                },
+                sign_count: 7,
+                alg: algorithm,
+                key: generated.key,
+                created: 0,
+                discoverable: true,
+                backup_state: soft_fido2::CredentialBackupState::NotEligible,
+                extensions: soft_fido2::Extensions::default(),
+            };
+            let stored = Credential::from_soft_fido2(&original);
+            assert_eq!(stored.key_format_version, Some(version));
+            let bytes = zeroize::Zeroizing::new(stored.to_bytes().unwrap());
+            let restored = Credential::from_bytes(&bytes).unwrap().to_soft_fido2();
+            assert_eq!(restored, original);
+            let signature = SoftwareCredentialKeyProvider
+                .sign(&restored.key, algorithm, b"fixture")
+                .unwrap();
+            ml_dsa::verify(params, &generated.cose_public_key, b"fixture", &signature).unwrap();
+        }
+    }
+
+    #[test]
+    fn p384_software_format_survives_storage_roundtrip() {
+        use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};
+        let provider = SoftwareCredentialKeyProvider;
+        for algorithm in [-35, -51] {
+            let generated = provider.generate(algorithm).unwrap();
+            let original = soft_fido2::Credential {
+                id: vec![1, 2, 3],
+                rp: soft_fido2_ctap::types::RelyingParty {
+                    id: "example.com".into(),
+                    name: None,
+                },
+                user: soft_fido2_ctap::types::User {
+                    id: vec![4],
+                    name: None,
+                    display_name: None,
+                },
+                sign_count: 7,
+                alg: algorithm,
+                key: generated.key,
+                created: 0,
+                discoverable: true,
+                backup_state: soft_fido2::CredentialBackupState::NotEligible,
+                extensions: soft_fido2::Extensions::default(),
+            };
+            let stored = Credential::from_soft_fido2(&original);
+            assert_eq!(stored.key_format_version, Some(2));
+            assert!(stored.key_provider.is_some());
+            let bytes = zeroize::Zeroizing::new(stored.to_bytes().unwrap());
+            let restored = Credential::from_bytes(&bytes).unwrap().to_soft_fido2();
+            assert_eq!(restored, original);
+            let signature = provider.sign(&restored.key, algorithm, b"fixture").unwrap();
+            soft_fido2_crypto::ecdsa_p384::verify(
+                &generated.cose_public_key,
+                b"fixture",
+                &signature,
+            )
+            .unwrap();
+
+            let mut malformed = stored.into_owned();
+            malformed.key_format_version = None;
+            let bytes = zeroize::Zeroizing::new(malformed.to_bytes().unwrap());
+            assert!(Credential::from_bytes(&bytes).is_err());
+        }
     }
 
     #[test]

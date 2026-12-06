@@ -436,12 +436,13 @@ impl RegisterHandler {
         if req.authenticator_attachment.as_deref() == Some("platform") {
             return Err(unsupported("a platform authenticator is not supported"));
         }
-        let Some(algorithm) = req
-            .pub_key_cred_params
-            .iter()
-            .copied()
-            .find(|algorithm| self.key_provider.supports_algorithm(*algorithm))
-        else {
+        let Some(algorithm) = req.pub_key_cred_params.iter().copied().find(|algorithm| {
+            (!matches!(*algorithm, -35 | -51) || self.security_config.enable_p384)
+                && (!matches!(*algorithm, -48 | -49)
+                    || (cfg!(feature = "experimental-ml-dsa")
+                        && self.security_config.enable_ml_dsa))
+                && self.key_provider.supports_algorithm(*algorithm)
+        }) else {
             return Err(self.deny(
                 target,
                 (
@@ -1055,46 +1056,10 @@ fn generate_credential_id() -> Result<Vec<u8>, rand::Error> {
     Ok(id)
 }
 
-/// Encode a provider public key as a COSE_Key (RFC 9052 section 7) in CTAP2 canonical form.
-///
-/// - ES256 (-7): `{1: 2, 3: -7, -1: 1, -2: x, -3: y}` from an uncompressed SEC1 point.
-/// - EdDSA (-8) and Ed25519 (-19): `{1: 1, 3: alg, -1: 6, -2: x}` from the 32-byte public key.
-///
-/// Map keys are sorted by their encoded bytes (1, 3, -1, -2, -3), which is the CTAP2 canonical order.
+/// Use the same canonical COSE encoder as the CTAP authenticator.
 fn cose_key_from_raw_public_key(algorithm: i32, raw: &[u8]) -> Result<Vec<u8>, &'static str> {
-    use ciborium::Value;
-
-    let int = |n: i64| Value::Integer(n.into());
-    let entries = match algorithm {
-        -7 => {
-            if raw.len() != 65 || raw[0] != 0x04 {
-                return Err("expected an uncompressed P-256 point");
-            }
-            vec![
-                (int(1), int(2)),
-                (int(3), int(-7)),
-                (int(-1), int(1)),
-                (int(-2), Value::Bytes(raw[1..33].to_vec())),
-                (int(-3), Value::Bytes(raw[33..65].to_vec())),
-            ]
-        }
-        -8 | -19 => {
-            if raw.len() != 32 {
-                return Err("expected a 32-byte Ed25519 public key");
-            }
-            vec![
-                (int(1), int(1)),
-                (int(3), int(i64::from(algorithm))),
-                (int(-1), int(6)),
-                (int(-2), Value::Bytes(raw.to_vec())),
-            ]
-        }
-        _ => return Err("unsupported COSE algorithm"),
-    };
-
-    let mut out = Vec::with_capacity(80);
-    ciborium::into_writer(&Value::Map(entries), &mut out).map_err(|_| "CBOR encoding failed")?;
-    Ok(out)
+    soft_fido2_ctap::algorithms::encode_cose_public_key(raw, algorithm)
+        .map_err(|_| "invalid or unsupported COSE public key")
 }
 
 fn build_authenticator_data_for_registration(
@@ -1305,6 +1270,8 @@ mod tests {
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: false,
+            enable_p384: false,
+            enable_ml_dsa: false,
             enable_credential_backup: false,
             always_uv: false,
             user_verification_registration: false,
@@ -2087,6 +2054,20 @@ mod tests {
     }
 
     #[test]
+    fn test_cose_key_p384_encoding() {
+        let (_, public) = soft_fido2_crypto::ecdsa_p384::generate_keypair().unwrap();
+        for algorithm in [-35, -51] {
+            let cose = cose_key_from_raw_public_key(algorithm, &public).unwrap();
+            let key: ciborium::Value = ciborium::from_reader(cose.as_slice()).unwrap();
+            assert_eq!(cose_int(&key, 1), Some(2));
+            assert_eq!(cose_int(&key, 3), Some(i128::from(algorithm)));
+            assert_eq!(cose_int(&key, -1), Some(2));
+            assert_eq!(cose_bytes(&key, -2).unwrap(), public[1..49]);
+            assert_eq!(cose_bytes(&key, -3).unwrap(), public[49..97]);
+        }
+    }
+
+    #[test]
     fn test_cose_key_rejects_malformed_public_keys() {
         assert!(cose_key_from_raw_public_key(-7, &[0x04; 10]).is_err());
         let mut compressed = vec![0x02];
@@ -2126,6 +2107,92 @@ mod tests {
         soft_fido2_crypto::ecdsa::verify(&sec1, message, &signature)
             .expect("signature verifies with the public key decoded from authenticatorData");
         assert!(soft_fido2_crypto::ecdsa::verify(&sec1, b"other message", &signature).is_err());
+    }
+
+    #[test]
+    fn p384_registration_policy_is_opt_in_and_respects_rp_order() {
+        for algorithm in [-35, -51] {
+            let f = RegisterTestFixture::new();
+            let mut req = f.make_req();
+            req.pub_key_cred_params = vec![algorithm];
+            let err = f.make_handler().register(&f.make_ctx(), &req).unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotSupported);
+
+            let mut handler = f.make_handler();
+            handler.security_config.enable_p384 = true;
+            req.pub_key_cred_params = vec![algorithm, -7];
+            let resp = handler.register(&f.make_ctx(), &req).unwrap();
+            assert_eq!(resp.public_key_algorithm, algorithm);
+            let auth_data = b64u_decode(&resp.authenticator_data_b64u).unwrap();
+            let (id, cose) = parse_attested_credential_data(&auth_data);
+            assert_eq!(cose_int(&cose, 3), Some(i128::from(algorithm)));
+            assert_eq!(cose_int(&cose, -1), Some(2));
+            let mut point = vec![4];
+            point.extend(cose_bytes(&cose, -2).unwrap());
+            point.extend(cose_bytes(&cose, -3).unwrap());
+            let stored = f.storage.lock().unwrap().read(&id).unwrap();
+            assert_eq!(stored.key.format_version, 2);
+            let signature = f
+                .key_provider
+                .sign(&stored.key, algorithm, b"fixture")
+                .unwrap();
+            soft_fido2_crypto::ecdsa_p384::verify(&point, b"fixture", &signature).unwrap();
+
+            // The RP's first supported algorithm remains authoritative.
+            let f = RegisterTestFixture::new();
+            let mut handler = f.make_handler();
+            handler.security_config.enable_p384 = true;
+            let mut req = f.make_req();
+            req.pub_key_cred_params = vec![-7, algorithm];
+            let resp = handler.register(&f.make_ctx(), &req).unwrap();
+            assert_eq!(resp.public_key_algorithm, -7);
+        }
+    }
+
+    #[cfg(feature = "experimental-ml-dsa")]
+    #[test]
+    fn ml_dsa_registration_policy_and_signature() {
+        use soft_fido2_crypto::ml_dsa::{self, ParameterSet};
+        for (algorithm, version, params) in [
+            (-48, 3, ParameterSet::MlDsa44),
+            (-49, 4, ParameterSet::MlDsa65),
+        ] {
+            let f = RegisterTestFixture::new();
+            let mut req = f.make_req();
+            req.pub_key_cred_params = vec![algorithm];
+            let err = f.make_handler().register(&f.make_ctx(), &req).unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotSupported);
+            let mut handler = f.make_handler();
+            handler.security_config.enable_ml_dsa = true;
+            req.pub_key_cred_params = vec![algorithm, -7];
+            let response = handler.register(&f.make_ctx(), &req).unwrap();
+            assert_eq!(response.public_key_algorithm, algorithm);
+            let data = b64u_decode(&response.authenticator_data_b64u).unwrap();
+            let (id, cose) = parse_attested_credential_data(&data);
+            assert_eq!(cose_int(&cose, 1), Some(7));
+            assert_eq!(cose_int(&cose, 3), Some(i128::from(algorithm)));
+            let public = cose_bytes(&cose, -1).unwrap();
+            let stored = f.storage.lock().unwrap().read(&id).unwrap();
+            assert_eq!(stored.key.format_version, version);
+            let signature = f
+                .key_provider
+                .sign(&stored.key, algorithm, b"fixture")
+                .unwrap();
+            ml_dsa::verify(params, &public, b"fixture", &signature).unwrap();
+
+            let f = RegisterTestFixture::new();
+            let mut handler = f.make_handler();
+            handler.security_config.enable_ml_dsa = true;
+            let mut req = f.make_req();
+            req.pub_key_cred_params = vec![-7, algorithm];
+            assert_eq!(
+                handler
+                    .register(&f.make_ctx(), &req)
+                    .unwrap()
+                    .public_key_algorithm,
+                -7
+            );
+        }
     }
 
     // --- registration authority is policy only (ADR 0014 section 10.3) ---

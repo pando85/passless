@@ -33,6 +33,7 @@ default = []
 tpm = ["passless-core/tpm", "tss-esapi", "p256", "hkdf", "aes", "cipher"]
 face = ["dep:nokhwa", "dep:face_id", "dep:image", "dep:ort"]
 agent = ["passless-core/agent"]
+experimental-ml-dsa = ["soft-fido2/experimental-ml-dsa", "soft-fido2-ctap/experimental-ml-dsa", "soft-fido2-crypto/experimental-ml-dsa"]
 agent-validation = ["agent"]
 
 [dependencies]
@@ -40,6 +41,7 @@ passless-core.workspace = true
 soft-fido2.workspace = true
 soft-fido2-transport.workspace = true
 soft-fido2-ctap.workspace = true
+soft-fido2-crypto.workspace = true
 log.workspace = true
 env_logger.workspace = true
 systemd-journal-logger.workspace = true

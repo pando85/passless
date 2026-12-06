@@ -184,8 +184,11 @@ impl PortableCredentialV1 {
             || self.rp_id.len() > 253
             || self.user_id.is_empty()
             || self.user_id.len() > 64
-            || self.software_key_format_version != 1
-            || self.private_key.as_slice().len() != 32
+            || !valid_portable_software_key(
+                self.algorithm,
+                self.software_key_format_version,
+                self.private_key.as_slice(),
+            )
             || !self.backup_eligible
         {
             return Err(BackupError::InvalidBundle);
@@ -453,10 +456,22 @@ fn validate_recipient(recipient: &str) -> Result<(), BackupError> {
     Ok(())
 }
 
+fn valid_portable_software_key(algorithm: i32, version: u16, material: &[u8]) -> bool {
+    match (algorithm, version) {
+        (-7 | -8 | -19, 1) => material.len() == 32,
+        (-35 | -51, 2) => soft_fido2_crypto::ecdsa_p384::valid_private_key(material),
+        (-48, 3) | (-49, 4) => cfg!(feature = "experimental-ml-dsa") && material.len() == 32,
+        _ => false,
+    }
+}
+
 fn ensure_exportable_credential(credential: &Credential) -> Result<(), BackupError> {
     if !credential.key.provider.is_software()
-        || credential.key.format_version != 1
-        || credential.key.material.as_slice().len() != 32
+        || !valid_portable_software_key(
+            credential.alg,
+            credential.key.format_version,
+            credential.key.material.as_slice(),
+        )
         || !credential.backup_state.is_eligible()
     {
         return Err(BackupError::UnsupportedCredential);
@@ -520,6 +535,55 @@ mod tests {
                 .map(SecBytes::as_slice),
             Some([0x4a; 32].as_slice())
         );
+    }
+
+    #[cfg(feature = "experimental-ml-dsa")]
+    #[test]
+    fn ml_dsa_backup_roundtrip_and_cross_format_rejection() {
+        use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};
+        for (algorithm, other) in [(-48, -49), (-49, -48)] {
+            let mut original = credential(CredentialBackupState::BackedUp);
+            original.alg = algorithm;
+            original.key = SoftwareCredentialKeyProvider
+                .generate(algorithm)
+                .unwrap()
+                .key;
+            let bundle =
+                encrypt_credential_with_key(&original, "backup-main", &test_key(0x12)).unwrap();
+            let restored =
+                decrypt_bundle_with_key(decode_bundle(&bundle).unwrap(), &test_key(0x12)).unwrap();
+            assert_eq!(restored, original);
+            let mut portable = PortableCredentialV1::from_credential(&original).unwrap();
+            portable.algorithm = other;
+            assert!(portable.validate().is_err());
+            portable.algorithm = algorithm;
+            portable.software_key_format_version = 1;
+            assert!(portable.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn p384_backup_round_trip_and_malformed_key_rejection() {
+        use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};
+        let provider = SoftwareCredentialKeyProvider;
+        for algorithm in [-35, -51] {
+            let mut original = credential(CredentialBackupState::BackedUp);
+            original.alg = algorithm;
+            original.key = provider.generate(algorithm).unwrap().key;
+            let bundle =
+                encrypt_credential_with_key(&original, "backup-main", &test_key(0x12)).unwrap();
+            let restored =
+                decrypt_bundle_with_key(decode_bundle(&bundle).unwrap(), &test_key(0x12)).unwrap();
+            assert_eq!(restored, original);
+            let mut portable = PortableCredentialV1::from_credential(&original).unwrap();
+            portable.software_key_format_version = 1;
+            assert!(portable.validate().is_err());
+            portable.software_key_format_version = 2;
+            portable.private_key = SecBytes::from_slice(&[0; 48]);
+            assert!(portable.validate().is_err());
+            original.alg = -7;
+            assert!(ensure_exportable_credential(&original).is_err());
+        }
     }
 
     #[test]
