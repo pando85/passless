@@ -397,3 +397,8 @@ and work normally while the authenticator is running.
 A big thank you to the [PassKeeZ](https://github.com/Zig-Sec/PassKeeZ) project for being such a
 great source of inspiration. Their work on a FIDO2 / Passkey-compatible Linux authenticator gave
 this project both motivation and direction.
+
+## Cryptographic audit
+
+Inspect the configured human store and get security recommendations with `passless crypto audit`.
+See [the crypto audit guide](docs/security/crypto-audit.md) for explicit credential inspection, privacy boundaries, and safe passkey replacement.

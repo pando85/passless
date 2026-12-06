@@ -8,6 +8,7 @@ pub mod agent_browser;
 pub mod agent_mcp_install;
 pub mod client;
 pub mod config_check;
+pub mod crypto;
 pub mod custom;
 #[cfg(feature = "agent")]
 pub mod doctor;
