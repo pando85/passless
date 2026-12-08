@@ -229,6 +229,50 @@ impl std::str::FromStr for BrowserScope {
     }
 }
 
+/// OS-level isolation mode for a profile (#459).
+///
+/// `Standard` retains the current native-path HID containment (private `/dev`
+/// when `bwrap` works, hidraw check otherwise). `Strict` adds a default-deny
+/// filesystem mount plan with distinct-UID isolation, pinned mount sources,
+/// and a protected resource inventory. Strict mode requires a root daemon
+/// and a distinct non-root target UID; it is not available until both the
+/// principal and browser launch paths are fully integrated and tested.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OsIsolation {
+    /// Current native-path HID containment (private `/dev` or hidraw check).
+    #[default]
+    Standard,
+    /// Default-deny filesystem mount plan with distinct-UID isolation.
+    /// Not yet available; the launcher refuses to start a profile with
+    /// `os_isolation = "strict"` until both launch paths are enforced.
+    Strict,
+}
+
+impl fmt::Display for OsIsolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Standard => f.write_str("standard"),
+            Self::Strict => f.write_str("strict"),
+        }
+    }
+}
+
+impl std::str::FromStr for OsIsolation {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "standard" => Ok(OsIsolation::Standard),
+            "strict" => Ok(OsIsolation::Strict),
+            _ => Err(format!(
+                "Invalid OS isolation mode '{}'. Must be: standard, strict",
+                s
+            )),
+        }
+    }
+}
+
 /// What a rule does for one action (ADR 0014 section 6.1).
 ///
 /// * `deny`: reject before credential enumeration or key access; never prompts.
@@ -807,9 +851,19 @@ pub struct AgentProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_cdp_port: Option<u16>,
 
+    /// OS-level isolation mode (#459). Default `standard` retains current
+    /// native-path HID containment. `Strict` adds a default-deny filesystem
+    /// mount plan with distinct-UID isolation; not yet available.
+    #[serde(default, skip_serializing_if = "is_default_isolation")]
+    pub os_isolation: OsIsolation,
+
     /// Deprecated vocabulary seen while parsing (not part of the config schema).
     #[serde(default, skip_serializing)]
     pub legacy: LegacyConfigUse,
+}
+
+fn is_default_isolation(isolation: &OsIsolation) -> bool {
+    *isolation == OsIsolation::Standard
 }
 
 /// The profile as written in a config file. It carries the removed profile keys so that a config
@@ -862,6 +916,8 @@ struct AgentProfileConfigRepr {
     browser_cdp_expose: Option<CdpExposeMode>,
     #[serde(default)]
     browser_cdp_port: Option<u16>,
+    #[serde(default)]
+    os_isolation: OsIsolation,
 
     // Removed profile keys (ADR 0014 section 6.4): detected only to produce a migration message.
     #[serde(default)]
@@ -920,6 +976,7 @@ impl From<AgentProfileConfigRepr> for AgentProfileConfig {
             browser_runtime_root: repr.browser_runtime_root,
             browser_cdp_expose: repr.browser_cdp_expose,
             browser_cdp_port: repr.browser_cdp_port,
+            os_isolation: repr.os_isolation,
             legacy,
         }
     }
@@ -1778,6 +1835,8 @@ impl AgentConfig {
             let storage = |p: &AgentProfileConfig| p.storage.as_ref().map(|s| format!("{:?}", s));
             let changed = if current.mode != candidate.mode {
                 Some("mode")
+            } else if current.os_isolation != candidate.os_isolation {
+                Some("os_isolation")
             } else if current.principal_user != candidate.principal_user {
                 Some("principal_user")
             } else if current.browser_user != candidate.browser_user {
@@ -2374,6 +2433,7 @@ mod tests {
             browser_runtime_root: None,
             browser_cdp_expose: None,
             browser_cdp_port: None,
+            os_isolation: OsIsolation::Standard,
         }
     }
 
@@ -2722,6 +2782,7 @@ verbose = false
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         let config = AgentConfig {
@@ -2780,6 +2841,7 @@ verbose = false
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         let config = AgentConfig {
@@ -2902,6 +2964,7 @@ product_id = 2
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         let config = AgentConfig {
@@ -2958,6 +3021,7 @@ product_id = 2
                     browser_runtime_root: None,
                     browser_cdp_expose: None,
                     browser_cdp_port: None,
+                    os_isolation: OsIsolation::Standard,
                 },
             );
         }
@@ -3089,6 +3153,7 @@ backend_type = "local"
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         let config = AgentConfig {
@@ -3157,6 +3222,7 @@ backend_type = "local"
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         let config = AgentConfig {
@@ -3217,6 +3283,7 @@ backend_type = "local"
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         let config = AgentConfig {
@@ -3574,6 +3641,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         profiles.insert(
@@ -3606,6 +3674,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         let config = AgentConfig {
@@ -3693,6 +3762,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         profiles.insert(
@@ -3725,6 +3795,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         let config = AgentConfig {
@@ -3781,6 +3852,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 browser_runtime_root: None,
                 browser_cdp_expose: None,
                 browser_cdp_port: None,
+                os_isolation: OsIsolation::Standard,
             },
         );
         let config = AgentConfig {
@@ -5598,6 +5670,21 @@ register = "request"
         next.escalation_timeout = Some(300);
         next.profiles.get_mut("coding").unwrap().max_granted_rules = 8;
         assert_eq!(current.reload_incompatibility(&next), None);
+    }
+
+    #[test]
+    fn os_isolation_changes_require_restart() {
+        let current = escalation_config("agent", None);
+        let mut next = current.clone();
+        next.profiles.get_mut("coding").unwrap().os_isolation = OsIsolation::Strict;
+        assert_eq!(
+            current.reload_incompatibility(&next).as_deref(),
+            Some("agent profile 'coding': os_isolation changed")
+        );
+        assert_eq!(
+            next.reload_incompatibility(&current).as_deref(),
+            Some("agent profile 'coding': os_isolation changed")
+        );
     }
 
     #[test]

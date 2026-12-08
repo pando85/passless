@@ -42,6 +42,11 @@ use std::time::{Duration, Instant};
 
 use super::launcher::HardenedChildSetup;
 
+// #459: shared strict launcher components. Runtime activation remains gated
+// until both production launch paths are integrated and validated.
+pub mod sandbox_exec;
+pub mod strict_mount;
+
 /// The `bwrap` options that give the browser a private `/dev` and tie it to its parent.
 pub const BWRAP_PRIVATE_DEV_ARGS: [&str; 6] =
     ["--dev-bind", "/", "/", "--dev", "/dev", "--die-with-parent"];
