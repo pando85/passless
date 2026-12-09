@@ -15,6 +15,19 @@ Remote Agent Authenticator (RAA) extends this model into an open-source,
 self-hosted authentication and session broker. Forkline is an intended consumer,
 not a dependency. Existing local and desktop behavior must remain compatible.
 
+Three properties of the current implementation shape this proposal:
+
+- **Principal identity is local.** ADR 0014 §3 authenticates a principal with a
+  launcher capability plus peer credentials, process ancestry, namespace and
+  cgroup checks, and states that a copied capability outside that boundary is
+  insufficient. A remote agent has no OS relationship with the daemon.
+- **The agent runtime depends on the desktop.** It starts only after the UHID
+  device is created (`main.rs`), and escalations are approved only through the
+  D-Bus notification server (ADR 0014 §8).
+- **The agent can already read browser state in port mode.** With
+  `browser_cdp_expose = "port"` the agent holds CDP and can read every cookie;
+  only in pipe mode does the daemon alone hold CDP.
+
 ## Proposed architecture
 
 Authenticate once through a trusted browser and delegate the resulting session
@@ -23,75 +36,200 @@ independent from browser automation and content extraction.
 
 ```mermaid
 flowchart TD
-    A[Remote agent] --> M[Remote MCP / service API]
-    M --> P[Identity, policy, approvals and audit]
+    A[Remote agent] --> M[MCP gateway / service API]
+    M --> I[Principal authenticator]
+    I --> P[Identity, policy, approvals and audit]
     P --> H[Authentication engine]
     H --> C[Managed Chromium]
     H --> K[Credential providers: pass / TPM]
+    M --> T[Hosted browser MCP servers]
+    T --> C
     C --> S[Session broker]
     P --> S
-    S --> B[Playwright: interactive browsing]
-    S --> F[Firecrawl: authenticated extraction]
-    S --> O[Future session consumers]
+    S --> F[Future session consumers, e.g. Firecrawl]
 ```
 
 - **Authentication engine:** reuse the existing WebAuthn bridge and delegation
-  engine; add protected password and TOTP login.
+  engine; later add protected password and TOTP login.
+- **Principal authenticator:** maps a network credential to a profile and a
+  principal session (see [Remote principal identity](#remote-principal-identity)).
+- **MCP gateway:** Passless hosts browser-controlling MCP servers server-side
+  and fronts them with an authenticated HTTP endpoint (see
+  [MCP gateway](#mcp-gateway)).
 - **Session broker:** manage scoped, opaque session handles, encrypted state
   (when persisted), leases, expiry and reauthentication.
 - **Session consumers:** trusted adapters that use an authenticated session
-  without returning its credentials to the agent. Playwright is the reference
-  interactive consumer; self-hosted Firecrawl is the first external extraction
-  consumer. Consumers may have different capabilities.
+  without returning its credentials to the agent.
 - **Service interfaces:** remote MCP for agent operations and a management API
   for provisioning, policies, approvals and lifecycle. Authorization belongs in
   the core, not in MCP.
 
-### Firecrawl integration
+### Remote principal identity
+
+Locally the kernel identifies the principal. Remotely the only proof is a
+credential presented in the request, so remote mode adds a new identity mode,
+`identity = "remote"`, alongside ADR 0014's modes. This deliberately relaxes the
+ADR 0014 §3 rule that a capability alone is insufficient; it is acceptable only
+because the deployment unit is an isolated instance whose container is the
+trust boundary (see [Deployment model](#deployment-model)).
+
+Authentication is behind one interface so mechanisms can be added without
+changing session, lease or policy handling:
+
+```text
+HTTP request ─▶ PrincipalAuthenticator ─▶ (profile, principal_id) ─▶ principal session ─▶ policy
+                 ├─ StaticToken   (MVP)
+                 └─ OidcJwt       (target)
+```
+
+**MVP: static bearer tokens issued by Passless.**
+
+```text
+operator                     Passless                              remote agent
+   │ passless agent token create  │                                     │
+   │   --profile coding ─────────▶│ stores sha256(token) → profile      │
+   │◀──────── token (shown once) ─│                                     │
+   │──── configures token in the agent's MCP client ───────────────────▶│
+   │                              │◀── Authorization: Bearer <token> ───│
+   │                              │ hash, look up → profile → session   │
+```
+
+- Tokens are random (256 bits), shown once, stored only as hashes, bound to
+  one profile, listed and revoked through the administrative interface, and
+  accepted only over TLS (a reverse proxy may terminate it).
+- Every token use is audited with its token ID, never the token.
+- Accepted risk: a copied token impersonates the agent until revoked.
+
+**Target: OIDC/JWT from an external identity provider.**
+
+```text
+IdP (Keycloak, Forkline,      remote agent                       Passless
+k8s SA, CI OIDC)                   │                                 │
+   │◀── authenticate workload ─────│                                 │
+   │── JWT {iss, aud, sub, exp} ──▶│── Bearer <JWT> ────────────────▶│
+   │◀─────────────────────── fetch JWKS; verify signature, iss, aud, │
+   │                         exp, nbf; map sub/claims → user, profile│
+```
+
+- Short-lived tokens bound to a workload replace long-lived secrets, and a
+  platform such as Forkline can provision agents dynamically.
+- Claims map to a **user** (credential owner) and a **profile** (authority).
+  This separation is the basis for multi-user support (see
+  [Multi-user target](#multi-user-target)).
+- mTLS was considered and not chosen: common MCP clients only send header
+  tokens to remote MCP servers.
+
+### MCP gateway
+
+Passless reuses existing browser MCP servers rather than defining its own
+browser tools. It already wraps Playwright MCP and chrome-devtools-mcp locally
+(`passless agent mcp`); remote mode hosts the same servers, attached over CDP to
+the principal session's managed browser, and exposes them through one
+authenticated HTTP endpoint.
+
+```text
+remote agent ─HTTPS+token─▶ MCP gateway ─▶ browser MCP server ─CDP─▶ managed Chromium
+                            │ authenticate   (Playwright first,       + extension
+                            │ principal      chrome-devtools-mcp, …)  → daemon signs
+                            │ tool allowlist
+                            └ audit
+```
+
+- Playwright MCP is the first supported server.
+- The gateway filters `tools/list` and `tools/call` against an allowlist per
+  server. Tools that run arbitrary code or expose raw CDP are excluded by
+  default: page-level evaluation can read local storage and non-HttpOnly
+  cookies.
+- The browser MCP server and the browser run inside the instance; CDP is never
+  reachable from outside it.
+- Because the gateway is an MCP proxy, a later consumer adapter can inject
+  session state into a consumer MCP call (for example a Firecrawl MCP) on the
+  server side, without the agent seeing it.
+
+### Escalation in headless mode
+
+An escalation is the ADR 0014 §8 flow in which a rule resolving to `request`
+asks a human, through a desktop notification, to approve the access once and
+persist it as a grant. A headless instance has no notification server.
+
+- **MVP:** in headless mode `request` fails closed like `deny`, and the refusal
+  is audited. Operators preconfigure `allow` rules for remote profiles.
+- **Later:** approvals move to the management API (list, approve, deny) and to
+  platform notifications. The approval channel must authenticate the human
+  approver separately from the agent's principal credential.
+
+### Session delegation and Firecrawl
+
+Session delegation is meaningful only in pipe mode: in port mode the agent
+already holds CDP and can read the session itself.
 
 Authenticate in Passless-managed Chromium, then transfer only the session state
-required for the authorized destination directly to Firecrawl. Start with
-cookie-based sessions and authenticated scrape; use structured cookie injection
-where supported, preserving domain, path, expiry and security attributes.
-Do not expose a generic Cookie header or export operation to agents. Prefer a
-trusted self-hosted Firecrawl deployment and isolate authenticated requests from
-shared caches, logs and other tenants.
+required for the authorized destination directly to a consumer. Do not expose
+a generic Cookie header or export operation to agents. Cookie transfer is not
+universally sufficient: local storage, partitioned cookies, device binding or
+other browser state may prevent portability; in that case retain the original
+managed browser.
 
-Validate cookie transfer, redirects, session renewal and extraction against
-representative applications. Cookie transfer is not universally sufficient:
-local storage, partitioned cookies, device binding or other browser state may
-prevent portability. In that case retain the original managed browser. Native
-WebAuthn bridges in third-party browser providers are optional future work, not
-a prerequisite for the Firecrawl adapter.
+Firecrawl is the first candidate external consumer but is not part of the
+first release. Before it is enabled, a proof of concept must show that its
+cookie handling preserves domain scoping across redirects and that
+authenticated requests stay out of shared caches, logs and other tenants.
+
+### Password and TOTP login
+
+The agent controls the managed browser, so it could read a password typed into
+a page it drives. Password and TOTP login therefore run in a separate,
+broker-controlled browser context that agents cannot instrument, and the
+resulting session is moved into the agent's context by the session broker.
+This makes the session broker a prerequisite for password and TOTP support.
+
+### Deployment model
+
+The first deployment unit is one Passless instance per user, packaged as a
+container holding the daemon, the managed browser and the hosted MCP servers.
+The container is the trust boundary that replaces ADR 0014's OS-level
+principal checks. Such an instance runs agents-only: no UHID device and no
+desktop dependencies.
+
+### Multi-user target
+
+The end state is one deployment serving several users, with OIDC identities:
+
+- each request resolves to a user and a profile from validated token claims;
+- each user has separate credential storage, policy, grants, audit and browser
+  profiles; no lease, session or credential is reachable across users;
+- quotas and resource limits apply per user.
+
+Multi-user support is built only after per-user instances are validated, and
+only with negative tests for cross-user access.
 
 ## High-level roadmap
 
 | Phase | Scope | Acceptance milestone |
 | --- | --- | --- |
-| 0. Architecture | Define remote trust boundaries, provider contracts, session delegation and threat model; validate Firecrawl portability early. | Design review and a controlled cookie-transfer proof of concept. |
-| 1. Server mode | Decouple local process identity and IPC from the delegation engine; add optional headless mode without UHID or desktop dependencies, external identity validation, remote MCP and service API. | A remote agent authenticates with an existing passkey through managed Chromium. |
-| 2. Authentication | Extend credential providers and policy to passwords and TOTP; protect login and preserve Password Store interoperability. | Authorized password and TOTP login without exposing secrets to the agent. |
-| 3. Session broker | Extract supported session state, scope access, manage leases, expiry, revocation and renewal; persist encrypted state only when needed. | Authorized session reuse and rejection of expired or unauthorized leases. |
-| 4. Session consumers | Adapt Playwright and self-hosted Firecrawl; negotiate capabilities and fall back to the original browser when transfer fails. Consider an HTTP adapter later. | Authenticated extraction through Firecrawl without cookies in agent-visible output. |
-| 5. Platform integration | Management API, dynamic provisioning, remote policy approvals, OCI packaging, deployment examples and audit/metrics integration. | A platform such as Forkline provisions isolated instances and delegates access to remote workloads. |
-| 6. Enterprise readiness | Evaluate native multi-tenancy, external storage, quotas and further hardening. | Shared deployments only after explicit isolation and security validation. |
+| 1. Headless mode | Agents-only daemon: no UHID device, no D-Bus; escalation fails closed. | Existing agent E2E scenarios pass without UHID and without a notification server. |
+| 2. Remote identity | `identity = "remote"`, `PrincipalAuthenticator` with static tokens, token administration and audit. | A token maps to the right profile; missing, wrong and revoked tokens are refused. |
+| 3. MCP gateway | Host Playwright MCP over HTTP behind the gateway, with a tool allowlist; container packaging. | **MVP:** a remote MCP client signs in with an existing passkey; policy and audit apply. |
+| 4. OIDC | `OidcJwt` authenticator: JWKS, issuer, audience, expiry, claim mapping. | Remote agents authenticate with short-lived IdP tokens. |
+| 5. Session broker | Extract session state in pipe mode; scoped leases, expiry, revocation and renewal. | Authorized session reuse and rejection of expired or unauthorized leases. |
+| 6. Password and TOTP | Credential providers and policy for passwords and TOTP; broker-controlled login context; Password Store interoperability. | Authorized password and TOTP login without exposing secrets to the agent. |
+| 7. Consumers and platform | Firecrawl proof of concept and adapter, remote approvals, management API, dynamic provisioning, deployment examples. | A platform such as Forkline provisions instances and approves escalations remotely. |
+| 8. Multi-user | Per-user isolation in one deployment, quotas, external storage. | Cross-user access is refused in negative and end-to-end tests. |
 
-Phases 0–1 form the remote passkey MVP. The session broker and Firecrawl
-integration can be developed against existing passkeys before password/TOTP
-support is complete.
+Phases 1–3 form the remote passkey MVP.
 
 ## Security and scope
 
-- Preserve ADR 0014 invariants: daemon-owned signing, policy rechecks, replay
-  protection, pre-use audit and fail-closed behavior. Do not equate agent
-  verification evidence with human UV.
+- Preserve ADR 0014 invariants except the local principal checks, which remote
+  mode replaces as described above: daemon-owned signing, policy rechecks,
+  replay protection, pre-use audit and fail-closed behavior. Do not equate
+  agent verification evidence with human UV.
 - Distinguish workload identity, credential owner and session consumer. Bind
   grants to authenticated principals, permitted connections and destinations;
   validate issuer, audience, expiry and scope of remote tokens.
 - Never expose private keys, passwords, TOTP seeds/codes or session tokens to
   agents. Restrict browser tools and keep raw CDP, arbitrary code execution and
-  credential-bearing traces outside the agent interface. Password login requires
-  a broker-controlled context that agents cannot instrument.
+  credential-bearing traces outside the agent interface.
 - Treat session consumers as trusted infrastructure: a session cookie is a
   credential. Enforce origin/domain and redirect restrictions, network
   isolation, cache isolation, and secret redaction.
@@ -99,8 +237,6 @@ support is complete.
   does not guarantee invalidation at the relying party. Authentication
   delegation is not application-level authorization.
 - Prefer scoped OAuth, service accounts and workload identity when available.
-  Use isolated Passless instances per user initially; defer a shared
-  multi-tenant daemon until the security model is validated.
 - Require negative and end-to-end tests for remote authorization, session
   leakage, cross-user access, redirects, revocation, provider failure and
   regression of the local authenticator.
@@ -112,6 +248,6 @@ on Forkline, expose a raw credential API to agents, or require integrating
 WebAuthn into every consumer. Forkline-specific provisioning and product UX
 belong in Forkline.
 
-Exact protocol schemas, crate boundaries, session storage formats and deployment
-topologies remain implementation decisions. Firecrawl session interoperability
-and containment must be demonstrated before enabling it for real accounts.
+Exact protocol schemas, crate boundaries, session storage formats, the gateway's
+default tool allowlist and deployment topologies remain implementation
+decisions.
