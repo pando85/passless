@@ -155,6 +155,7 @@ fn with_fake_tools() -> Allowlists {
 struct Options {
     idle_timeout: Duration,
     max_sessions_per_token: usize,
+    max_sessions: usize,
     with_access_tool: bool,
     pass_env: Vec<String>,
     server: McpServer,
@@ -169,6 +170,7 @@ impl Default for Options {
         Self {
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
+            max_sessions: 32,
             with_access_tool: false,
             pass_env: Vec::new(),
             server: McpServer::Playwright,
@@ -237,6 +239,7 @@ impl Gateway {
             server: options.server,
             idle_timeout: options.idle_timeout,
             max_sessions_per_token: options.max_sessions_per_token,
+            max_sessions: options.max_sessions,
             allowlists: options.allowlists,
             allowed_origins: options.allowed_origins,
             trusted_proxies: options.trusted_proxies,
@@ -841,6 +844,76 @@ async fn caps_sessions_per_token() {
             .any(|line| line["outcome"] == "session_limit")
     );
     gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caps_sessions_on_the_gateway() {
+    let gateway = Gateway::start(Options {
+        max_sessions_per_token: 2,
+        max_sessions: 3,
+        ..Options::default()
+    })
+    .await;
+    let (first, _, _) = gateway.initialize(&gateway.alice).await;
+    gateway.initialize(&gateway.alice).await;
+    gateway.initialize(&gateway.bob).await;
+    // Bob is under his own cap, the gateway is full.
+    let over = gateway.post(Some(&gateway.bob), None, &initialize(1)).await;
+    assert_eq!(over.status, 503, "{}", over.text());
+    // Alice is over both: the per-token cap answers.
+    let over = gateway
+        .post(Some(&gateway.alice), None, &initialize(1))
+        .await;
+    assert_eq!(over.status, 429);
+    let deleted = gateway
+        .request("DELETE", Some(&gateway.alice), Some(&first), None)
+        .await;
+    assert_eq!(deleted.status, 204);
+    gateway.initialize(&gateway.bob).await;
+    let outcomes: Vec<_> = gateway
+        .audit_lines()
+        .into_iter()
+        .filter(|line| line["event"] == "refusal")
+        .map(|line| (line["token_id"].clone(), line["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (json!("bob"), json!("gateway_session_limit")),
+            (json!("alice"), json!("session_limit")),
+        ]
+    );
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_initializes_respect_the_session_caps() {
+    let gateway = Arc::new(
+        Gateway::start(Options {
+            max_sessions_per_token: 10,
+            max_sessions: 3,
+            ..Options::default()
+        })
+        .await,
+    );
+    let starts: Vec<_> = (0..8)
+        .map(|_| {
+            let gateway = gateway.clone();
+            tokio::spawn(async move {
+                gateway
+                    .post(Some(&gateway.alice), None, &initialize(1))
+                    .await
+                    .status
+            })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for start in starts {
+        statuses.push(start.await.unwrap());
+    }
+    statuses.sort();
+    assert_eq!(statuses, [200, 200, 200, 503, 503, 503, 503, 503]);
+    Arc::into_inner(gateway).unwrap().stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

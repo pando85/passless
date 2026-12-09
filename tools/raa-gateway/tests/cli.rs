@@ -136,6 +136,7 @@ chrome-devtools = ["navigate_page"]
     assert_eq!(file["idle_timeout"].as_integer(), Some(111));
     assert_eq!(file["server"].as_str(), Some("chrome-devtools"));
     assert_eq!(file["passless"].as_str(), Some("passless"));
+    assert_eq!(file["max_sessions"].as_integer(), Some(32));
     assert_eq!(file["backoff"]["after"].as_integer(), Some(9));
     assert_eq!(file["backoff"]["initial_ms"].as_integer(), Some(1000));
     assert_eq!(
@@ -159,6 +160,7 @@ chrome-devtools = ["navigate_page"]
                 "https://a.example,https://b.example",
             )
             .env("RAA_GATEWAY_AUTH_BACKOFF_AFTER", "4")
+            .env("RAA_GATEWAY_MAX_SESSIONS", "7")
             .env(
                 "RAA_GATEWAY_ALLOW_TOOLS",
                 "take_snapshot,playwright:browser_click",
@@ -174,6 +176,7 @@ chrome-devtools = ["navigate_page"]
     assert_eq!(merged["listen"].as_str(), Some("127.0.0.1:7002"));
     assert_eq!(merged["idle_timeout"].as_integer(), Some(333));
     assert_eq!(merged["max_sessions_per_token"].as_integer(), Some(3));
+    assert_eq!(merged["max_sessions"].as_integer(), Some(7));
     assert_eq!(merged["with_access_tool"].as_bool(), Some(false));
     assert_eq!(
         merged["allowed_origins"],

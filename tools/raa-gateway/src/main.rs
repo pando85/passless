@@ -90,6 +90,9 @@ struct ServeArgs {
     /// Live sessions allowed per token [default: 1].
     #[arg(long, env = "RAA_GATEWAY_MAX_SESSIONS_PER_TOKEN")]
     max_sessions_per_token: Option<usize>,
+    /// Live sessions allowed on the gateway, all tokens together [default: 32].
+    #[arg(long, env = "RAA_GATEWAY_MAX_SESSIONS")]
+    max_sessions: Option<usize>,
     /// Allowed tool (repeatable); replaces the default allowlist of SERVER (the default server
     /// when not given).
     #[arg(
@@ -223,6 +226,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         server: args.server,
         idle_timeout: args.idle_timeout,
         max_sessions_per_token: args.max_sessions_per_token,
+        max_sessions: args.max_sessions,
         with_access_tool: args.with_access_tool,
         audit_log: args.audit_log.clone(),
         shutdown_grace: args.shutdown_grace,
@@ -290,6 +294,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
         max_sessions_per_token: resolved.max_sessions_per_token,
+        max_sessions: resolved.max_sessions,
         allowlists: resolved.allowlists,
         allowed_origins: resolved.allowed_origins,
         trusted_proxies: resolved.trusted_proxies,

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 pub const DEFAULT_IDLE_TIMEOUT: u64 = 900;
 pub const DEFAULT_SHUTDOWN_GRACE: u64 = 5;
+pub const DEFAULT_MAX_SESSIONS: usize = 32;
 
 /// All `serve` options, each optional until defaults are applied.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,8 @@ pub struct Settings {
     pub idle_timeout: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sessions_per_token: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_access_tool: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,6 +103,7 @@ pub struct Resolved {
     pub server: McpServer,
     pub idle_timeout: Duration,
     pub max_sessions_per_token: usize,
+    pub max_sessions: usize,
     pub with_access_tool: bool,
     pub audit_log: Option<PathBuf>,
     pub shutdown_grace: Duration,
@@ -155,6 +159,7 @@ impl Settings {
             server: self.server.or(lower.server),
             idle_timeout: self.idle_timeout.or(lower.idle_timeout),
             max_sessions_per_token: self.max_sessions_per_token.or(lower.max_sessions_per_token),
+            max_sessions: self.max_sessions.or(lower.max_sessions),
             with_access_tool: self.with_access_tool.or(lower.with_access_tool),
             audit_log: self.audit_log.or(lower.audit_log),
             shutdown_grace: self.shutdown_grace.or(lower.shutdown_grace),
@@ -189,6 +194,7 @@ impl Settings {
             server: self.server.or(Some(McpServer::default())),
             idle_timeout: self.idle_timeout.or(Some(DEFAULT_IDLE_TIMEOUT)),
             max_sessions_per_token: self.max_sessions_per_token.or(Some(1)),
+            max_sessions: self.max_sessions.or(Some(DEFAULT_MAX_SESSIONS)),
             with_access_tool: self.with_access_tool.or(Some(false)),
             shutdown_grace: self.shutdown_grace.or(Some(DEFAULT_SHUTDOWN_GRACE)),
             allowed_origins: self.allowed_origins.or(Some(Vec::new())),
@@ -218,6 +224,10 @@ impl Settings {
         let max_sessions_per_token = settings.max_sessions_per_token.unwrap_or(1);
         if max_sessions_per_token == 0 {
             return Err("max_sessions_per_token must be at least 1".to_string());
+        }
+        let max_sessions = settings.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
+        if max_sessions == 0 {
+            return Err("max_sessions must be at least 1".to_string());
         }
         let allowed_origins = settings
             .allowed_origins
@@ -271,6 +281,7 @@ impl Settings {
             server: settings.server.unwrap_or_default(),
             idle_timeout: Duration::from_secs(idle_timeout),
             max_sessions_per_token,
+            max_sessions,
             with_access_tool: settings.with_access_tool.unwrap_or(false),
             audit_log: settings.audit_log,
             shutdown_grace: Duration::from_secs(
@@ -331,6 +342,7 @@ passless = "bin/passless"
 server = "chrome-devtools"
 idle_timeout = 60
 max_sessions_per_token = 2
+max_sessions = 8
 with_access_tool = true
 audit_log = "/var/log/raa/audit.jsonl"
 shutdown_grace = 3
@@ -363,6 +375,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.server, McpServer::ChromeDevtools);
         assert_eq!(resolved.idle_timeout, Duration::from_secs(60));
         assert_eq!(resolved.max_sessions_per_token, 2);
+        assert_eq!(resolved.max_sessions, 8);
         assert!(resolved.with_access_tool);
         assert_eq!(resolved.shutdown_grace, Duration::from_secs(3));
         assert_eq!(resolved.allowed_origins, ["https://claude.ai"]);
@@ -417,6 +430,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         for (text, expected) in [
             ("idle_timeout = 0", "idle_timeout"),
             ("max_sessions_per_token = 0", "max_sessions_per_token"),
+            ("max_sessions = 0", "max_sessions must"),
             ("allowed_origins = [\"claude.ai\"]", "invalid origin"),
             ("[allowlist]\nfirefox = []", "unknown server"),
             ("[allowlist]\nplaywright = [\"\"]", "invalid tool"),
@@ -494,6 +508,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.server, McpServer::Playwright);
         assert_eq!(resolved.idle_timeout, Duration::from_secs(900));
         assert_eq!(resolved.max_sessions_per_token, 1);
+        assert_eq!(resolved.max_sessions, 32);
         assert!(!resolved.with_access_tool);
         assert_eq!(resolved.audit_log, None);
         assert!(resolved.allowed_origins.is_empty());

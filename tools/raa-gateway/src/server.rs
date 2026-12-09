@@ -88,6 +88,8 @@ pub struct ServeConfig {
     pub server: McpServer,
     pub idle_timeout: Duration,
     pub max_sessions_per_token: usize,
+    /// Most sessions at once, all tokens together.
+    pub max_sessions: usize,
     pub allowlists: Allowlists,
     /// Accepted `Origin` values, normalized (see [`normalize_origin`]). Requests without an
     /// `Origin` header are accepted.
@@ -104,6 +106,27 @@ struct Gateway {
     audit: Audit,
     backoff: Backoff,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Sessions being started, per token: counted against the limits while their wrapper is
+    /// spawned outside the `sessions` lock. Locked after `sessions` when both are held.
+    starting: Mutex<HashMap<String, usize>>,
+}
+
+/// A place for a session being started, released when dropped.
+struct Reservation<'a> {
+    gateway: &'a Gateway,
+    token_id: String,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut starting = self.gateway.lock_starting();
+        if let Some(count) = starting.get_mut(&self.token_id) {
+            *count -= 1;
+            if *count == 0 {
+                starting.remove(&self.token_id);
+            }
+        }
+    }
 }
 
 /// Normalize an origin for comparison: `scheme://host[:port]`, lower case, no trailing slash.
@@ -162,6 +185,7 @@ pub async fn serve(
         config,
         audit,
         sessions: Mutex::new(HashMap::new()),
+        starting: Mutex::new(HashMap::new()),
     });
     let reaper = tokio::spawn(reap(gateway.clone()));
     let app = Router::new()
@@ -186,6 +210,53 @@ pub async fn serve(
 impl Gateway {
     fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Session>>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_starting(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.starting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hold a place for a new session of `principal`, within both session limits.
+    fn reserve(&self, principal: &Principal) -> Result<Reservation<'_>, Response> {
+        let refusal = {
+            let sessions = self.lock_sessions();
+            let mut starting = self.lock_starting();
+            let mine = sessions
+                .values()
+                .filter(|session| session.principal.token_id == principal.token_id)
+                .count()
+                + starting.get(&principal.token_id).copied().unwrap_or(0);
+            let all = sessions.len() + starting.values().sum::<usize>();
+            if mine >= self.config.max_sessions_per_token {
+                (
+                    "session_limit",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many sessions for this token",
+                )
+            } else if all >= self.config.max_sessions {
+                (
+                    "gateway_session_limit",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "too many sessions on this gateway",
+                )
+            } else {
+                *starting.entry(principal.token_id.clone()).or_default() += 1;
+                return Ok(Reservation {
+                    gateway: self,
+                    token_id: principal.token_id.clone(),
+                });
+            }
+        };
+        let (outcome, status, message) = refusal;
+        self.audit.log(
+            Event::Refusal,
+            Some(&principal.token_id),
+            None,
+            Some("initialize"),
+            None,
+            outcome,
+        );
+        Err(plain(status, message))
     }
 
     fn find(&self, id: &str) -> Option<Arc<Session>> {
@@ -399,41 +470,28 @@ impl Gateway {
     ) -> Response {
         strip_client_capabilities(&mut message);
         let session = {
-            let mut sessions = self.lock_sessions();
-            let live = sessions
-                .values()
-                .filter(|session| session.principal.token_id == principal.token_id)
-                .count();
-            if live >= self.config.max_sessions_per_token {
-                drop(sessions);
-                self.audit.log(
-                    Event::Refusal,
-                    Some(&principal.token_id),
-                    None,
-                    Some("initialize"),
-                    None,
-                    "session_limit",
-                );
-                return plain(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many sessions for this token",
-                );
-            }
+            let reservation = match self.reserve(&principal) {
+                Ok(reservation) => reservation,
+                Err(response) => return response,
+            };
             let id = new_session_id();
-            match Session::spawn(
+            // Spawned without the sessions lock: other sessions are served meanwhile.
+            let spawned = Session::spawn(
                 id.clone(),
                 principal.clone(),
                 self.server_of(&principal),
                 &self.config.wrapper,
                 self.config.max_line,
-            ) {
+            );
+            match spawned {
                 Ok(session) => {
                     let session = Arc::new(session);
-                    sessions.insert(id, session.clone());
+                    self.lock_sessions().insert(id, session.clone());
+                    drop(reservation);
                     session
                 }
                 Err(e) => {
-                    drop(sessions);
+                    drop(reservation);
                     log::error!(
                         "cannot start {}: {e}",
                         self.config.wrapper.program.display()
