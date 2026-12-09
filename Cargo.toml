@@ -5,6 +5,7 @@ members = [
     "passless-core",
     "tools/agent-principal-probe",
     "tools/notify-double",
+    "tools/raa-gateway",
 ]
 resolver = "2"
 
