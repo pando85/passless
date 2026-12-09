@@ -86,6 +86,7 @@ test-agent-e2e-full:	## run the full agent E2E matrix (all scenarios, all browse
 test-agent-fuzz-smoke:	## run bounded agent protocol fuzz smoke tests (requires cargo-fuzz + nightly)
 	cargo +nightly fuzz run agent_protocol_decode -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 	cargo +nightly fuzz run agent_request_validation -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
+	cargo +nightly fuzz run raa_gateway_jsonrpc -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 
 .PHONY: update-changelog
 update-changelog:	## automatically update changelog based on commits

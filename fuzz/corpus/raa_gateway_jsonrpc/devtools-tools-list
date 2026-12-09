@@ -1,0 +1,2 @@
+~!{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"navigate_page","inputSchema":{"type":"object","properties":{"url":{},"initScript":{}},"required":["initScript"]}},{"name":"evaluate_script","inputSchema":{}},{"name":"take_screenshot","inputSchema":{"properties":{"filePath":{}}}}]}}
+{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info"}}
