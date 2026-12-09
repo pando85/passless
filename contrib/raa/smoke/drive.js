@@ -1,7 +1,7 @@
 'use strict';
-// The remote agent of contrib/raa/smoke.sh: speaks MCP Streamable HTTP to raa-gateway with a bearer
-// token, uses only allowlisted Playwright MCP tools to create a passkey and sign in at the test RP,
-// then asks the RP itself whether both ceremonies verified.
+// The remote agent of contrib/raa/smoke.sh and smoke-pass.sh: speaks MCP Streamable HTTP to
+// raa-gateway with a bearer token, uses only allowlisted Playwright MCP tools to create a passkey
+// and/or sign in at the test RP, then asks the RP itself whether the ceremonies verified.
 //
 //   node drive.js   (configuration in the environment, see below)
 //
@@ -11,6 +11,11 @@
 // RP_STATE_URL   the RP's /api/state as reachable from here, e.g. https://127.0.0.1:8443/api/state
 // RP_CA          CA certificate (PEM) the RP's certificate chains to
 // RP_ID          RP ID (TLS server name for RP_STATE_URL)
+// DRIVE_STEPS    optional: what to do, in order, e.g. `signin` (default `register,signin`)
+//
+// Afterwards the RP must have verified every ceremony it saw (on this or an earlier run against the
+// same RP), with one registered credential, each sign-in with that credential and a sign counter
+// above the previous one, and as many sign-ins in all as there were sign-in steps on all runs.
 
 const fs = require('node:fs');
 const https = require('node:https');
@@ -27,6 +32,8 @@ const RP_STATE_URL = env('RP_STATE_URL');
 const RP_CA = fs.readFileSync(env('RP_CA'));
 const RP_ID = env('RP_ID');
 const USERNAME = 'alice';
+const STEPS = (process.env.DRIVE_STEPS || 'register,signin').split(',');
+if (STEPS.some(s => s !== 'register' && s !== 'signin')) throw new Error(`DRIVE_STEPS: ${STEPS}`);
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const log = (...args) => console.log('[drive]', ...args);
@@ -130,24 +137,31 @@ async function main() {
   if (!/RAA smoke relying party/.test(nav)) log(nav);
   check(/RAA smoke relying party/.test(nav), `browser_navigate opened ${RP_ORIGIN}/login (first browser call ${Date.now() - navStarted} ms)`);
 
-  await call('browser_type', { element: 'Username', target: ref(nav, 'textbox', 'Username'), text: USERNAME });
-  await call('browser_click', { element: 'Create passkey', target: ref(nav, 'button', 'Create passkey') });
-  const registered = await statusAfter('registration');
-  check(registered.includes(`Passkey created as ${USERNAME}`), `registration: page says "${registered}"`);
+  const before = await rpState();
+  for (const step of STEPS) {
+    const page = text(await call('browser_snapshot'));
+    await call('browser_type', { element: 'Username', target: ref(page, 'textbox', 'Username'), text: USERNAME });
+    if (step === 'register') {
+      await call('browser_click', { element: 'Create passkey', target: ref(page, 'button', 'Create passkey') });
+      const registered = await statusAfter('registration');
+      check(registered.includes(`Passkey created as ${USERNAME}`), `registration: page says "${registered}"`);
+    } else {
+      await call('browser_click', { element: 'Sign in with a passkey', target: ref(page, 'button', 'Sign in with a passkey') });
+      const signedIn = await statusAfter('sign-in');
+      check(signedIn.includes(`Signed in as ${USERNAME}`), `sign-in: page says "${signedIn}"`);
+    }
+  }
 
-  const page = text(await call('browser_snapshot'));
-  await call('browser_click', { element: 'Sign in with a passkey', target: ref(page, 'button', 'Sign in with a passkey') });
-  const signedIn = await statusAfter('sign-in');
-  check(signedIn.includes(`Signed in as ${USERNAME}`), `sign-in: page says "${signedIn}"`);
-
-  // The RP's own record: both ceremonies verified with @simplewebauthn/server.
+  // The RP's own record: every ceremony verified with @simplewebauthn/server.
   const state = await rpState();
   const reg = state.registrations.filter(r => r.ok);
   const auth = state.authentications.filter(a => a.ok);
+  const signIns = STEPS.filter(s => s === 'signin').length;
   check(reg.length === 1 && reg[0].username === USERNAME, `RP verified 1 registration for ${USERNAME} (credential ${reg[0] && reg[0].credentialId}, aaguid ${reg[0] && reg[0].aaguid})`);
-  check(auth.length === 1 && auth[0].username === USERNAME && auth[0].credentialId === reg[0].credentialId,
-    `RP verified 1 sign-in with that credential (origin ${auth[0] && auth[0].origin}, uv ${auth[0] && auth[0].userVerified}, counter ${auth[0] && auth[0].counter})`);
-  check(state.registrations.length === 1 && state.authentications.length === 1, 'RP saw no failed ceremony');
+  const mine = auth.slice(before.authentications.filter(a => a.ok).length);
+  check(mine.length === signIns && mine.every(a => a.username === USERNAME && a.credentialId === reg[0].credentialId && a.counterIncreased),
+    `RP verified ${signIns} sign-in(s) with that credential, each with a higher counter (origin ${mine[0] && mine[0].origin}, uv ${mine[0] && mine[0].userVerified}, counters ${mine.map(a => `${a.previousCounter}->${a.counter}`).join(', ')})`);
+  check(state.registrations.length === reg.length && state.authentications.length === auth.length, 'RP saw no failed ceremony');
 
   const del = await fetch(URL_MCP, { method: 'DELETE', headers: { authorization: `Bearer ${TOKEN}`, 'mcp-session-id': session } });
   check(del.status >= 200 && del.status < 300, `DELETE ends the session (${del.status})`);
