@@ -1,0 +1,88 @@
+# Connecting MCP clients
+
+The gateway is an MCP server over Streamable HTTP at `https://<RAA_DOMAIN>/mcp`, authenticated with
+`Authorization: Bearer <token>`. Create one token per client ([deploy](deploy.md#tokens)).
+
+## Claude Code
+
+```bash
+claude mcp add --transport http passless https://raa.example.org/mcp \
+  --header "Authorization: Bearer $RAA_TOKEN"
+claude mcp list        # passless should be listed as connected
+```
+
+Add `--scope user` to use it in every project. Then ask Claude to open a site and sign in; the
+browser runs in the container, and only sites with an `allow` rule in `config.toml` can use a
+passkey.
+
+## Other MCP clients
+
+Any client with the Streamable HTTP transport and custom headers works. The usual configuration:
+
+```json
+{
+  "mcpServers": {
+    "passless": {
+      "type": "http",
+      "url": "https://raa.example.org/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+- Clients that send an `Origin` header (web applications) get 403 unless that origin is in
+  `allowed_origins` of `gateway.toml`. Command-line and desktop clients send none.
+- The gateway does not offer OAuth: a client that can only authenticate with OAuth cannot connect.
+- For a test deployment on a `*.localhost` or `*.internal` name, the client must trust Caddy's root
+  certificate (for Node clients: `NODE_EXTRA_CA_CERTS=caddy-root.crt`).
+
+Checking by hand:
+
+```bash
+curl -sS https://raa.example.org/mcp -H "Authorization: Bearer $RAA_TOKEN" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
+```
+
+The reply names the browser server; its `Mcp-Session-Id` header identifies the session for the next
+requests, and `DELETE /mcp` with that header ends it.
+
+## Playwright or chrome-devtools
+
+Each session runs one browser MCP server, chosen by the token (`token create --server`) or, for
+tokens without one, by `server` in `gateway.toml` (default `playwright`). Both drive the same managed
+Chromium and the same passkey rules; they differ in tools.
+
+| | `playwright` (`@playwright/mcp`) | `chrome-devtools` (`chrome-devtools-mcp`) |
+| --- | --- | --- |
+| Tools | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill_form`, tabs, dialogs, screenshots | `navigate_page`, `take_snapshot`, `click`, `fill`, `type_text`, `list_pages`, dialogs, screenshots |
+| Pages | the current tab | every call names a `pageId` (from `list_pages`) |
+| Use it for | the default; what the image's smoke tests sign in with | clients and prompts written for chrome-devtools-mcp |
+
+Script evaluation, network and console inspection and file access are not available on either
+([allowlists](../../tools/raa-gateway/README.md#servers-and-allowlists)). A refused tool returns an
+error and an audit `refusal`.
+
+## Sessions
+
+- A token has one live session at a time by default (`max_sessions_per_token`); a second
+  `initialize` gets 429 until the first ends. Give each concurrent client its own token.
+- A session ends on `DELETE`, after `idle_timeout` seconds without a request (default 900), on
+  revocation of its token, or on a restart. Its next request then gets 404, and the client must
+  initialize again.
+- Each session gets its own principal session in the daemon, limited by the profile's
+  `max_session_ttl` and `max_operations` ([configuration](../agents/configuration.md)).
+
+## Errors
+
+| Status | Meaning |
+| --- | --- |
+| 401 | no token, or a wrong or revoked one |
+| 403 | an `Origin` not in `allowed_origins` |
+| 404 | the session ended: initialize again |
+| 429 | too many wrong tokens from this address (`Retry-After`), or too many sessions for the token |
+| 502 | the browser server did not start: see `docker compose logs raa` |
+
+A passkey refused by policy is not an HTTP error: the page's WebAuthn call fails, and the daemon
+audit records a `policy.deny` with its reason.

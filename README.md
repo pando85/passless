@@ -104,7 +104,8 @@ useful when a workflow genuinely needs to authenticate through WebAuthn.
 To let an agent sign in through Playwright MCP, follow the [agent quick start](docs/agents/quick-start.md).
 See the [agent-mode overview](docs/agents/README.md) for configuration and threat-model guidance,
 and read the [agent security model](docs/agents/security.md) before enabling autonomous
-authentication.
+authentication. For agents on other machines, deploy the
+[remote agent access container](docs/raa/README.md).
 
 ## Android
 

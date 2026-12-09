@@ -1,0 +1,181 @@
+# Deploying RAA
+
+[contrib/raa/compose.yaml](../../contrib/raa/compose.yaml) runs two services: `raa` (the image, with
+the hardening flags of [contrib/raa](../../contrib/raa/README.md#run)) and `caddy`, which gets a
+certificate for your domain and is the only one that publishes ports. Passkeys, tokens and audit
+logs live in the `raa-data` volume.
+
+## Requirements
+
+- Docker Engine with the compose plugin (`docker compose`).
+- A DNS name (`A`/`AAAA` record) for this host, and ports 80 and 443 reachable from the internet
+  for Let's Encrypt or ZeroSSL. Caddy redirects HTTP to HTTPS.
+- Unprivileged user namespaces, which Chromium's sandbox needs. The compose file adds the system
+  calls (`seccomp.json`). Hosts that restrict them through AppArmor (Ubuntu 23.10 and later) also
+  need the restriction lifted, or the browser fails with "No usable sandbox":
+
+  ```bash
+  echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/60-raa-userns.conf
+  sudo sysctl --system
+  ```
+
+  That loosens a host-wide hardening; run RAA on a host dedicated to it. The image never uses
+  `--no-sandbox`.
+
+## First start
+
+```bash
+git clone --depth 1 --branch v<version> https://github.com/pando85/passless
+cp -r passless/contrib/raa ~/raa && cd ~/raa
+cp env.example .env     # RAA_DOMAIN, and RAA_IMAGE pinned to the same <version>
+```
+
+Edit two files before starting:
+
+- `config.toml`: the daemon's profile and rules. As shipped it has no rules, so no passkey can be
+  used. Add one `[[agents.profiles.remote.rules]]` per site, with `allow` (an unattended daemon
+  refuses `request` rules, see [security](security.md#headless-means-fail-closed)). See
+  [rules](../agents/rules.md).
+- `gateway.toml`: the gateway (idle timeout, sessions per token, default browser server,
+  `allowed_origins`). Its comments list every option; the
+  [raa-gateway reference](../../tools/raa-gateway/README.md#configuration) explains them. Leave
+  `trusted_proxies` empty: compose sets it to Caddy's address.
+
+Check both, then start:
+
+```bash
+docker compose run --rm --no-deps raa passless config check
+docker compose run --rm --no-deps raa raa-gateway serve --print-config
+docker compose up -d
+docker compose logs -f raa              # "Agents-only daemon is running"
+curl -fsS https://raa.example.org/healthz
+```
+
+A start fails, with a message in the log, on an invalid configuration or a missing `pass` input.
+
+## Tokens
+
+Each client gets its own token, bound to a profile and, optionally, to a browser server:
+
+```bash
+docker compose exec raa raa-gateway token create --id laptop --profile remote
+docker compose exec raa raa-gateway token create --id ci --profile remote --server chrome-devtools
+docker compose exec raa raa-gateway token list
+docker compose exec raa raa-gateway token revoke --id laptop
+```
+
+`create` prints the token once; the file (`/data/tokens.toml`, from `RAA_GATEWAY_TOKENS`) keeps only
+its SHA-256. Changes apply to the next request, without a restart. Connect a client as in
+[clients](clients.md).
+
+## DNS and TLS
+
+`RAA_DOMAIN` is the site address of the [Caddyfile](../../contrib/raa/Caddyfile). Caddy obtains and
+renews the certificate and keeps it, with its ACME account, in the `caddy-data` volume. Set an
+e-mail for expiry notices in the Caddyfile's global block.
+
+- **Other ports.** `RAA_HTTPS_PORT` and `RAA_HTTP_PORT` in `.env` (clients then use
+  `https://<name>:<port>/mcp`). ACME needs port 80 (HTTP challenge) or 443 (TLS-ALPN challenge)
+  reachable on the standard port; without either, bring your own certificate.
+- **A private or test name.** `localhost`, `*.localhost` and `*.internal` names get a certificate
+  from Caddy's own CA instead. Clients must trust its root:
+  `docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt caddy-root.crt`.
+- **Your own certificate.** Replace the site block's automatic HTTPS with `tls cert.pem key.pem`
+  and mount the files into the `caddy` service.
+- **Subnet.** The compose network is `172.30.80.0/24` with Caddy at `.10`, the only address whose
+  `X-Forwarded-For` the gateway believes. If the subnet is taken, set `RAA_SUBNET` and
+  `RAA_PROXY_IP` together.
+
+Do not publish the gateway's port 8080 or put another proxy between Caddy and the gateway: the
+audit log's client addresses and the authentication back-off depend on Caddy being the only
+trusted hop.
+
+## Your password store (`pass` backend)
+
+With [compose.pass.yaml](../../contrib/raa/compose.pass.yaml), the container uses the passkeys in
+your password store instead of the volume: it clones the store, and its writes come back to you
+through git. Read [the `pass` backend's caveats](security.md#pass-backend) first. Prepare once, on
+your machine:
+
+```bash
+mkdir -m 700 secrets
+# A dedicated encryption subkey for passkeys; the container gets this subkey only and cannot
+# decrypt your other passwords.
+gpg --quick-add-key "$KEYFPR" cv25519 encr never
+SUBFPR=...                         # the new subkey: gpg -K --with-subkey-fingerprint
+pass init -p fido2 "$SUBFPR!"      # fido2/.gpg-id; re-encrypts the existing passkeys
+gpg --armor --export-secret-subkeys "$SUBFPR!" > secrets/gpg-key.asc
+# A deploy key with write access to the store's repository only, without a passphrase.
+ssh-keygen -t ed25519 -N '' -C raa -f secrets/ssh-key
+ssh-keyscan github.com > secrets/known_hosts   # check the fingerprints
+chmod 444 secrets/*
+```
+
+Add the deploy key's public half (`secrets/ssh-key.pub`) to the repository with write access. Then,
+in `.env`:
+
+```bash
+COMPOSE_FILE=compose.yaml:compose.pass.yaml
+RAA_PASS_GIT_URL=git@github.com:you/password-store.git
+```
+
+- Compose mounts the files as secrets at `/run/secrets/raa_pass_*`, where the entrypoint looks for
+  them. They are bind mounts with the host's permissions, so the container's user (UID 10001) must
+  be able to read them; the `700` directory keeps other host users out.
+- If the GPG key has a passphrase, put it in `secrets/gpg-passphrase` and uncomment the two
+  `raa_pass_gpg_passphrase` entries in `compose.pass.yaml`. It is preset in the container's
+  gpg-agent and never prompted for.
+- The first start clones into `/data/password-store`; later starts pull. The start fails on a key
+  that cannot encrypt to and decrypt for `fido2/.gpg-id`, an unknown host key, or a failed clone or
+  pull. `RAA_PASS_PATH` selects a directory other than `fido2`.
+
+The other variables are in [contrib/raa](../../contrib/raa/README.md#variables).
+
+## Upgrading
+
+Releases publish `<version>`, `<major>.<minor>` and `latest`. Pin a version in `.env` and change it
+to upgrade:
+
+```bash
+# .env: RAA_IMAGE=ghcr.io/pando85/passless-raa:<new version>
+docker compose pull
+docker compose up -d
+```
+
+- Read the release notes and [agent migration notes](../agents/migration.md) first, and
+  [verify the signature](../../contrib/raa/README.md#image) if you want to.
+- Compare your copies of the compose files, `Caddyfile`, `seccomp.json`, `config.toml` and
+  `gateway.toml` with the new release's: the Caddy digest and the seccomp profile change there.
+- Live MCP sessions end on restart. A client's next request on its old session gets 404, and it
+  must initialize a new one.
+
+## Backups
+
+The `raa-data` volume holds everything that matters:
+
+| Path | Content |
+| --- | --- |
+| `fido2/` | passkeys (`local` backend); with `pass`, `password-store/` is a clone of your remote |
+| `gnupg/`, `ssh/` | rebuilt from the secrets on every start (`pass`) |
+| `tokens.toml` | token hashes |
+| `gateway-audit.jsonl`, `agent-audit/` | the gateway's and the daemon's audit logs |
+| `agent-state/` | daemon state (granted rules, sessions) |
+
+Stop the service for a consistent copy, then stream the volume through the image:
+
+```bash
+docker compose stop raa
+docker compose run --rm --no-deps -T raa tar -czf - -C /data . > raa-data-$(date +%F).tar.gz
+docker compose start raa
+```
+
+Restore into an empty volume (a new host, or after `docker compose down -v`):
+
+```bash
+docker compose run --rm --no-deps -T raa tar -xzf - -C /data < raa-data-2026-01-01.tar.gz
+docker compose up -d
+docker compose exec raa passless agent-admin audit verify
+```
+
+The backup contains the passkeys of the `local` backend unencrypted: store it like the passkeys
+themselves. `caddy-data` needs no backup; Caddy obtains a new certificate.

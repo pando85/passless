@@ -1,0 +1,136 @@
+# RAA security
+
+Read the [agent security model](../agents/security.md) first: RAA is agent mode with a network
+front end, and the same limit applies. Passless controls which sites the agent may sign in to with
+which passkey; after a sign-in, the agent can do whatever that browser session can.
+
+## The trust boundary is the container
+
+The `remote` profile is `same-user`: the daemon, the browser and the MCP server share one UID in the
+container. Rules, session limits and the audit log restrict the agent; no process boundary does.
+Inside the container:
+
+- **Anyone with a token** can use every passkey its profile's rules allow, within the profile's
+  `max_session_ttl` and `max_operations`.
+- **Anyone with the `raa-data` volume** has the passkeys (`local` backend), the clone of your store
+  (`pass`), the token hashes and the audit logs. So does anyone who controls the Docker daemon on
+  the host.
+- **Nothing reaches the host's authenticator.** There is no `/dev/uhid` and no D-Bus: the host sees
+  no security key, and the container cannot sign for a browser outside it.
+- **The browser's DevTools port** (`browser_cdp_expose = "port"`) is bound to 127.0.0.1 inside the
+  container. Do not publish it.
+
+The compose file runs the container with no capabilities, `no-new-privileges`, a read-only root
+file system and a seccomp profile that adds only what Chromium's sandbox needs. Only Caddy publishes
+ports; the gateway's plain HTTP stays on the compose network.
+
+## What a token grants
+
+A token is a bearer secret bound to one profile and one browser server. With it a client can:
+
+- start MCP sessions (one at a time by default), each with its own principal session in the daemon;
+- call the server's allowlisted tools: navigate anywhere, read pages, type and click. Script
+  evaluation, network and console inspection and file access are refused
+  ([allowlists](../../tools/raa-gateway/README.md#servers-and-allowlists));
+- sign in, or register, at the sites the profile's rules `allow`, as the passkey's user.
+
+It does not grant the daemon's administrative interface, the configuration, or a shell. Tokens have
+no expiry: rotate them yourself.
+
+The gateway stores only each token's SHA-256. It checks `Origin` (403 before authentication when not
+in `allowed_origins`), and after `backoff.after` wrong tokens from one address it answers 429 for a
+growing interval. It identifies that address from Caddy's `X-Forwarded-For`, believed only from
+Caddy's fixed address, so a client cannot choose the address it is throttled and audited as.
+
+## Rotation and revocation
+
+```bash
+docker compose exec raa raa-gateway token revoke --id laptop     # immediate; its sessions end
+```
+
+To rotate, create a token with a new ID, switch the client to it, then revoke the old one. Changes
+to the token file apply to the next request, without a restart. To cut off every client at once,
+stop the service (`docker compose stop raa`).
+
+If you suspect a token leaked, revoke it, then read the audit trail below for what it did. To take
+a passkey away from the agent, remove its rule from `config.toml` and restart, or delete the
+passkey at the site.
+
+## The audit trail
+
+Two logs, both in the volume:
+
+- **The gateway's**, `/data/gateway-audit.jsonl`: one JSON line per session start and end, request,
+  tool refusal and authentication failure, with `token_id`, the gateway's `session_id`, method and
+  tool. Failures carry the `client` address.
+- **The daemon's**, `/data/agent-audit/`: hash-chained records of every policy decision, ceremony,
+  browser lease and principal session ([audit](../agents/audit.md)). The gateway launches each
+  session with the external principal `token:<token id>`, and every record of that session carries
+  it as `external_principal` ([external principal](../agents/audit.md#external-principal)).
+
+So the token ID joins the two: what a client asked for in the gateway log, what it signed in the
+daemon log.
+
+```bash
+docker compose exec raa grep '"token_id":"laptop"' /data/gateway-audit.jsonl
+docker compose exec raa passless agent-admin audit verify
+docker compose exec raa passless agent-admin --output json audit export --format json  # prints the export's path
+docker compose exec raa cat /data/agent-audit/audit-export-<time>.jsonl \
+  | jq -c '.event | select(.external_principal == "token:laptop") | {ts, kind, action, rp_id, result}'
+```
+
+The label is the gateway's word: the daemon records it as asserted over its administrative socket.
+Keep both logs if you keep either; back them up with the volume ([deploy](deploy.md#backups)).
+
+## Headless means fail-closed
+
+The container runs the daemon with `--agents-only`: there is no human to ask. A ceremony or pre-request
+that a `request` rule would put to a desktop prompt is refused instead, and audited as
+`policy.deny` with reason `headless`. A site without a rule is denied. So the agent can use exactly
+the sites with an `allow` rule, and the shipped `config.toml`, with none, allows nothing. Prefer
+exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
+[`isolated`](../agents/isolated.md) identities where the site allows a separate account.
+
+## `pass` backend
+
+- **Give the container a dedicated encryption subkey** for the passkeys directory (`fido2/.gpg-id`),
+  never your main key ([deploy](deploy.md#your-password-store-pass-backend)). It can then decrypt
+  the passkeys and nothing else in your store. It can still sign in to every site those passkeys
+  are for, within the rules.
+- **The deploy key can push to the whole repository.** A compromised container could rewrite or
+  delete other entries (it cannot decrypt them). Use a repository-scoped deploy key, keep history you can
+  restore from, and review unexpected commits (the container's author is `RAA_PASS_GIT_USER_NAME`).
+- **Using the store from your machine at the same time.** Every sign-in rewrites the passkey's file
+  with the next signature counter, as one commit and push; passless pulls before writes and at most
+  every 2 seconds before reads, so each side signs with the other's latest counter.
+  - Run a passless with that pull-before-read behaviour on your machine too (the same version or
+    later). Otherwise its next sign-in after one by the container reuses a counter, and the site
+    refuses it.
+  - Writes on both sides in the same second race: one push is refused, and that side's next pull
+    merges. The container merges with `-X theirs` (the remote's file wins a conflict). Set the same
+    on your clone, or git stops at "divergent branches" until you merge by hand:
+    `git -C ~/.password-store config pull.rebase false` and
+    `git -C ~/.password-store config branch.main.mergeOptions "-X theirs"` (with your branch).
+  - A passkey deleted on one side while the other signs with it comes back: the merge keeps the
+    modified file. Delete it again once the container is idle.
+  - Nothing is lost or corrupted (each passkey is its own file, written atomically), but a racing
+    sign-in can still reuse a counter; signing in again fixes it. A failed pull or push is logged
+    and retried with the next write; an unreachable remote adds up to 10 seconds to a sign-in.
+
+## Known limitations
+
+- **Same-user mode in one container.** The browser runs as the daemon's user, without bubblewrap:
+  the daemon logs that native-path containment is not required, since the container has no hidraw
+  devices. A browser exploit inside the container reaches the daemon's files.
+- **Bearer tokens only.** No OAuth, no mutual TLS, no expiry. Anyone who sees a token can use it
+  until it is revoked; it travels in every request, so TLS in front is required.
+- **One trusted hop.** Client addresses are right only when Caddy is the only proxy. Behind a CDN
+  or load balancer, every client appears as that proxy's address, in the audit log and for the
+  back-off, unless Caddy is configured to trust it.
+- **Addresses only on failures.** The gateway audit records `client` on authentication failures
+  and back-off events, not on successful requests; Caddy's access log (off by default) has them.
+- **Policy is per profile, not per token.** Tokens bound to the same profile share its rules and
+  passkeys; for different permissions, define another profile and bind tokens to it.
+- **No prompts.** `request` rules and escalations cannot be approved from the container.
+- **Unprivileged user namespaces** must be allowed on the host for Chromium's sandbox
+  ([requirements](deploy.md#requirements)).

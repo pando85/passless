@@ -8,8 +8,8 @@ by an allowlist and audited. See
 [RAA proof of concept plan](../../docs/plans/raa-poc.md).
 
 The release tarballs and both AUR packages (`passless`, `passless-bin`) install `raa-gateway` next
-to `passless`. From source: `cargo install --path tools/raa-gateway`. For a ready container, see
-[contrib/raa](../../contrib/raa/README.md).
+to `passless`. From source: `cargo install --path tools/raa-gateway`. For a ready container
+behind TLS, see the [RAA deployment guide](../../docs/raa/README.md).
 
 ```bash
 # Create a token for the `remote` profile (printed once; only its SHA-256 is stored)
