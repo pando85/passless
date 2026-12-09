@@ -366,7 +366,11 @@ fn guidance(report: &Report) -> Vec<&'static str> {
     if report.backend == "local" {
         notes.push("[Storage] Local credential files are not encrypted by Passless. Prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
     } else {
-        if report.counts.storage.contains_key("classical_recipient_observed") {
+        if report
+            .counts
+            .storage
+            .contains_key("classical_recipient_observed")
+        {
             notes.push("[Storage] Classical OpenPGP recipient observed. Protect the current GPG key; migrate only after verified hybrid-recipient write support is available.");
         }
         if report.counts.storage.contains_key("openpgp_unknown") {
@@ -388,7 +392,11 @@ fn guidance(report: &Report) -> Vec<&'static str> {
     if report.counts.signatures.keys().any(|name| {
         matches!(
             name.as_str(),
-            "ES256" | "ESP256" | "Ed25519" | "EdDSA (curve not verified)" | "RS256 (modulus strength unknown)"
+            "ES256"
+                | "ESP256"
+                | "Ed25519"
+                | "EdDSA (curve not verified)"
+                | "RS256 (modulus strength unknown)"
         )
     }) {
         notes.push("[Classical upgrade] Prioritize privileged accounts for replacement with P-384 when supported. Existing classical credentials are not automatically compromised.");
@@ -412,9 +420,11 @@ pub fn audit(
 ) -> Result<()> {
     let config = AppConfig::load(args)
         .map_err(|_| Error::Config("Cannot load audit configuration".into()))?;
-    let backend = config.backend()
+    let backend = config
+        .backend()
         .map_err(|_| Error::Config("Invalid audit backend configuration".into()))?;
-    backend.validate()
+    backend
+        .validate()
         .map_err(|_| Error::Config("Invalid audit backend configuration".into()))?;
     let (name, encrypted) = match &backend {
         BackendConfig::Local { .. } => ("local", false),
@@ -676,7 +686,10 @@ mod tests {
             storage_hint(&[0xc1, 4, 6, 0, 25, 1, 0xd2, 1, 2]),
             "classical_recipient_observed"
         );
-        assert_eq!(storage_hint(b"-----BEGIN PGP MESSAGE-----"), "openpgp_unknown");
+        assert_eq!(
+            storage_hint(b"-----BEGIN PGP MESSAGE-----"),
+            "openpgp_unknown"
+        );
     }
 
     #[test]
