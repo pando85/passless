@@ -228,6 +228,9 @@ loopback listener.
 E2E-78 (RAA V1 security review): Playwright file arguments (`filename` of screenshots and snapshots) are refused and hidden;
 each wrapper and its Playwright MCP server run in a private `raa-session-*` directory removed with the session, with the
 gateway's environment reduced to its allowlist.
+E2E-79 (RAA V1 security review): against the real Playwright MCP, requests other than ping, tools/list and tools/call
+get -32601, other notifications than `notifications/initialized` are dropped, client responses get 400, each audited as a
+refusal; an `initialize` advertising roots, sampling and elicitation still opens a working session.
 
 ## Expected failures
 

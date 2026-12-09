@@ -4,6 +4,11 @@
 //! Every `/mcp` request is checked in this order: `Origin` (403), authentication back-off (429),
 //! bearer token (401), then the message itself; requests on a session also have their
 //! `MCP-Protocol-Version` checked (400).
+//!
+//! Only the methods a tool-using client needs reach the wrapper: the requests in
+//! [`FORWARDED_REQUESTS`] and the notifications in [`FORWARDED_NOTIFICATIONS`]. Client
+//! capabilities that would let the server reach back into the client are removed from
+//! `initialize` ([`STRIPPED_CAPABILITIES`]).
 
 use crate::allowlist::{Allowlists, McpServer, REFUSED_CODE, error_response};
 use crate::audit::{Audit, Event, Extra};
@@ -49,7 +54,29 @@ pub const DEFAULT_MAX_LINE: usize = 32 * 1024 * 1024;
 /// JSON-RPC codes used by the gateway itself.
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
+
+/// Client requests forwarded to the wrapper; any other gets -32601 (`initialize` only opens a
+/// session).
+pub const FORWARDED_REQUESTS: &[&str] = &["initialize", "ping", "tools/list", "tools/call"];
+/// Client notifications forwarded to the wrapper; others are dropped. Not
+/// `notifications/cancelled`: a server that honours it sends no response, and the session, which
+/// runs one request at a time, would wait for it.
+pub const FORWARDED_NOTIFICATIONS: &[&str] = &["notifications/initialized"];
+/// Client capabilities removed from `initialize`: the gateway relays no server requests, so the
+/// server must not count on file system roots, sampling or elicitation from the client.
+pub const STRIPPED_CAPABILITIES: &[&str] = &["roots", "sampling", "elicitation"];
+
+/// Remove [`STRIPPED_CAPABILITIES`] from an `initialize` request, in place.
+pub fn strip_client_capabilities(message: &mut Value) {
+    if let Some(capabilities) = message
+        .pointer_mut("/params/capabilities")
+        .and_then(Value::as_object_mut)
+    {
+        capabilities.retain(|name, _| !STRIPPED_CAPABILITIES.contains(&name.as_str()));
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
@@ -355,9 +382,10 @@ impl Gateway {
     async fn initialize(
         self: &Arc<Self>,
         principal: Principal,
-        message: Value,
+        mut message: Value,
         id: Value,
     ) -> Response {
+        strip_client_capabilities(&mut message);
         let session = {
             let mut sessions = self.lock_sessions();
             let live = sessions
@@ -627,10 +655,18 @@ async fn post_mcp(
             );
         }
     };
-    let method = message
-        .get("method")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let method = match message.get("method") {
+        None => None,
+        Some(Value::String(method)) => Some(method.clone()),
+        Some(_) => {
+            return jsonrpc_error(
+                StatusCode::BAD_REQUEST,
+                &Value::Null,
+                INVALID_REQUEST,
+                "method must be a string",
+            );
+        }
+    };
     let id = match message.get("id") {
         None => None,
         Some(Value::String(_) | Value::Number(_)) => message.get("id").cloned(),
@@ -659,9 +695,34 @@ async fn post_mcp(
         Err(response) => return response,
     };
     let allowlist = gateway.config.allowlists.get(session.server);
+    let refuse = |method: Option<&str>, outcome: &str| {
+        gateway.audit.log(
+            Event::Refusal,
+            Some(&principal.token_id),
+            Some(&session.id),
+            method.map(crate::allowlist::shorten).as_deref(),
+            None,
+            outcome,
+        );
+    };
 
-    let (Some(method), Some(id)) = (method, id) else {
-        // A notification, or a response from the client: forward, nothing to wait for.
+    let Some(method) = method else {
+        // A response or an error from the client: the gateway relays no server requests, so
+        // there is nothing it could answer.
+        refuse(None, "no_method");
+        return jsonrpc_error(
+            StatusCode::BAD_REQUEST,
+            &Value::Null,
+            INVALID_REQUEST,
+            "The MCP gateway accepts only requests and notifications",
+        );
+    };
+    let Some(id) = id else {
+        if !FORWARDED_NOTIFICATIONS.contains(&method.as_str()) {
+            refuse(Some(&method), "notification_dropped");
+            return StatusCode::ACCEPTED.into_response();
+        }
+        // Nothing to wait for.
         return match session.notify(&message).await {
             Ok(()) => StatusCode::ACCEPTED.into_response(),
             Err(_) => {
@@ -670,6 +731,24 @@ async fn post_mcp(
             }
         };
     };
+    if method == "initialize" {
+        refuse(Some(&method), "already_initialized");
+        return jsonrpc_error(
+            StatusCode::OK,
+            &id,
+            INVALID_REQUEST,
+            "The session is already initialized",
+        );
+    }
+    if !FORWARDED_REQUESTS.contains(&method.as_str()) {
+        refuse(Some(&method), "method_not_allowed");
+        return jsonrpc_error(
+            StatusCode::OK,
+            &id,
+            METHOD_NOT_FOUND,
+            "Method not available through this gateway",
+        );
+    }
 
     let audit = |event, tool: Option<&str>, outcome: &str| {
         gateway.audit.log(
@@ -828,6 +907,28 @@ mod tests {
         // The version the session negotiated is accepted.
         assert!(check_protocol_version(&headers, Some("2024-11-05")).is_ok());
         assert!(check_protocol_version(&headers, Some("2025-06-18")).is_err());
+    }
+
+    #[test]
+    fn strips_client_capabilities() {
+        let mut message = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {
+                "roots": { "listChanged": true }, "sampling": {}, "elicitation": {},
+                "experimental": { "x": {} } } } });
+        strip_client_capabilities(&mut message);
+        assert_eq!(
+            message["params"]["capabilities"],
+            serde_json::json!({ "experimental": { "x": {} } })
+        );
+        // Anything else is left alone.
+        for mut odd in [
+            serde_json::json!({ "method": "initialize" }),
+            serde_json::json!({ "params": { "capabilities": "none" } }),
+        ] {
+            let before = odd.clone();
+            strip_client_capabilities(&mut odd);
+            assert_eq!(odd, before);
+        }
     }
 
     #[test]

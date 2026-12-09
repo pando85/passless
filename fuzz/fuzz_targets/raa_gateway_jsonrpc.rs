@@ -7,6 +7,7 @@
 use libfuzzer_sys::fuzz_target;
 use raa_gateway::allowlist::{Allowlist, McpServer};
 use raa_gateway::navigation::check_url;
+use raa_gateway::server::{STRIPPED_CAPABILITIES, strip_client_capabilities};
 use raa_gateway::session::{Frame, frames};
 use serde_json::Value;
 
@@ -145,6 +146,29 @@ fuzz_target!(|input: &[u8]| {
     for message in &messages {
         for (server, list) in &lists {
             check_allowlist(*server, list, message);
+        }
+        // initialize: the capabilities that reach back into the client are gone, nothing else.
+        let mut stripped = message.clone();
+        strip_client_capabilities(&mut stripped);
+        match (
+            message
+                .pointer("/params/capabilities")
+                .and_then(Value::as_object),
+            stripped
+                .pointer("/params/capabilities")
+                .and_then(Value::as_object),
+        ) {
+            (Some(before), Some(after)) => {
+                for name in STRIPPED_CAPABILITIES {
+                    assert!(!after.contains_key(*name));
+                }
+                for (name, value) in before {
+                    if !STRIPPED_CAPABILITIES.contains(&name.as_str()) {
+                        assert_eq!(after.get(name), Some(value));
+                    }
+                }
+            }
+            _ => assert_eq!(&stripped, message),
         }
     }
 });

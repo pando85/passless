@@ -48,7 +48,8 @@ fn fake_mcp_child() {
         out.write_all(&line).unwrap();
         out.flush().unwrap();
     };
-    let mut notifications = 0;
+    let mut notifications: Vec<String> = Vec::new();
+    let mut requests: Vec<String> = Vec::new();
     let mut answered_server_request = false;
     let mut calls: Vec<String> = Vec::new();
     for line in stdin.lock().lines() {
@@ -65,9 +66,10 @@ fn fake_mcp_child() {
             continue;
         };
         let Some(id) = id else {
-            notifications += 1;
+            notifications.push(method.to_string());
             continue;
         };
+        requests.push(method.to_string());
         match method {
             "initialize" => {
                 send(json!({ "jsonrpc": "2.0", "method": "notifications/message",
@@ -86,6 +88,7 @@ fn fake_mcp_child() {
                         "pid": std::process::id(),
                         "argv": argv,
                         "principal": principal,
+                        "client_capabilities": message["params"]["capabilities"],
                         "cwd": std::env::current_dir().ok(),
                         "env": std::env::vars_os()
                             .map(|(name, _)| name.to_string_lossy().into_owned())
@@ -108,10 +111,20 @@ fn fake_mcp_child() {
             "tools/call" => {
                 let name = message["params"]["name"].as_str().unwrap_or_default();
                 calls.push(name.to_string());
+                match name {
+                    "fake_big" => {
+                        send(json!({ "jsonrpc": "2.0", "id": id,
+                            "result": { "data": "x".repeat(100_000) } }));
+                        continue;
+                    }
+                    "fake_exit" => std::process::exit(3),
+                    _ => {}
+                }
                 let echo = json!({
                     "name": name,
                     "arguments": message["params"]["arguments"],
                     "calls": calls,
+                    "requests": requests,
                     "notifications": notifications,
                     "answered_server_request": answered_server_request,
                 });
@@ -119,17 +132,23 @@ fn fake_mcp_child() {
                     "content": [{ "type": "text", "text": echo.to_string() }],
                 }}));
             }
-            "fake/big" => {
-                send(
-                    json!({ "jsonrpc": "2.0", "id": id, "result": { "data": "x".repeat(100_000) } }),
-                );
-            }
-            "fake/exit" => std::process::exit(3),
             _ => send(json!({ "jsonrpc": "2.0", "id": id,
                 "error": { "code": -32601, "message": "unknown method" } })),
         }
     }
     std::process::exit(0);
+}
+
+/// The Playwright default allowlist plus the fake server's test tools (`fake_big` answers over
+/// the line bound, `fake_exit` exits).
+fn with_fake_tools() -> Allowlists {
+    let mut tools: Vec<String> = McpServer::Playwright
+        .default_tools()
+        .iter()
+        .map(|tool| tool.to_string())
+        .collect();
+    tools.extend(["fake_big".to_string(), "fake_exit".to_string()]);
+    Allowlists::new(BTreeMap::from([(McpServer::Playwright, tools)]))
 }
 
 struct Options {
@@ -529,7 +548,11 @@ async fn refuses_missing_wrong_and_revoked_tokens() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bridges_a_session_and_enforces_the_allowlist() {
-    let gateway = Gateway::start(Options::default()).await;
+    let gateway = Gateway::start(Options {
+        allowlists: with_fake_tools(),
+        ..Options::default()
+    })
+    .await;
     let (session, _, info) = gateway.initialize(&gateway.alice).await;
     assert_eq!(info["argv"], "agent mcp playwright --profile remote");
     // The interface contract with the wrapper: the external principal arrives in the environment.
@@ -584,25 +607,15 @@ async fn bridges_a_session_and_enforces_the_allowlist() {
     // The refused call never reached the server.
     assert_eq!(echo["calls"], json!(["browser_navigate"]));
     // The client's notification was forwarded; the server's request was answered by the gateway.
-    assert_eq!(echo["notifications"], 1);
+    assert_eq!(echo["notifications"], json!(["notifications/initialized"]));
     assert_eq!(echo["answered_server_request"], true);
-
-    // Unknown methods are forwarded and their errors returned.
-    let unknown = gateway
-        .post(
-            Some(&gateway.alice),
-            Some(&session),
-            &json!({ "jsonrpc": "2.0", "id": "x", "method": "resources/list" }),
-        )
-        .await;
-    assert_eq!(unknown.json()["error"]["code"], -32601);
 
     // Oversized responses are not returned.
     let big = gateway
         .post(
             Some(&gateway.alice),
             Some(&session),
-            &json!({ "jsonrpc": "2.0", "id": 5, "method": "fake/big" }),
+            &call(5, "fake_big", json!({})),
         )
         .await;
     assert_eq!(big.json()["error"]["code"], -32603);
@@ -644,6 +657,111 @@ async fn bridges_a_session_and_enforces_the_allowlist() {
         && line["method"] == "tools/call"
         && line["tool"] == "browser_navigate"
         && line["outcome"] == "ok"));
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwards_only_the_methods_a_tool_client_needs() {
+    let gateway = Gateway::start(Options::default()).await;
+    let (session, _, info) = gateway.initialize(&gateway.alice).await;
+    // `roots` (and sampling, elicitation) never reach the server.
+    assert_eq!(info["client_capabilities"], json!({}));
+    let post = async |body: Value| {
+        gateway
+            .post(Some(&gateway.alice), Some(&session), &body)
+            .await
+    };
+
+    // Requests outside the list: -32601, not forwarded.
+    for (id, method) in [
+        (10, "resources/list"),
+        (11, "resources/read"),
+        (12, "prompts/get"),
+        (13, "completion/complete"),
+        (14, "logging/setLevel"),
+        (15, "roots/list"),
+        (16, "fake/exit"),
+    ] {
+        let reply =
+            post(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} })).await;
+        assert_eq!(reply.status, 200, "{method}");
+        let reply = reply.json();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["error"]["code"], -32601, "{method}: {reply}");
+    }
+    // A second initialize on the session.
+    let again = post(initialize(17)).await.json();
+    assert_eq!(again["error"]["code"], -32600, "{again}");
+    // Notifications outside the list are accepted and dropped.
+    for method in [
+        "notifications/cancelled",
+        "notifications/roots/list_changed",
+        "notifications/progress",
+        "fake/notify",
+    ] {
+        let reply = post(json!({ "jsonrpc": "2.0", "method": method, "params": {} })).await;
+        assert_eq!(reply.status, 202, "{method}");
+    }
+    // Messages without a method (responses to server requests the gateway never relays).
+    for body in [
+        json!({ "jsonrpc": "2.0", "id": "srv-1", "result": {} }),
+        json!({ "jsonrpc": "2.0", "id": "srv-2", "error": { "code": 1, "message": "x" } }),
+        json!({ "jsonrpc": "2.0" }),
+    ] {
+        let reply = post(body.clone()).await;
+        assert_eq!(reply.status, 400, "{body}");
+        assert_eq!(reply.json()["error"]["code"], -32600);
+    }
+    let reply = post(json!({ "jsonrpc": "2.0", "id": 18, "method": 7 })).await;
+    assert_eq!(reply.status, 400);
+
+    // ping, tools/list and tools/call still reach the server; nothing else did.
+    let ping = post(json!({ "jsonrpc": "2.0", "id": 19, "method": "ping" })).await;
+    assert_eq!(
+        ping.json()["result"],
+        json!(null),
+        "the fake server has no ping"
+    );
+    assert_eq!(post(tools_list(20)).await.status, 200);
+    let echo = post(call(21, "browser_click", json!({}))).await.echo();
+    assert_eq!(
+        echo["requests"],
+        json!(["initialize", "ping", "tools/list", "tools/call"])
+    );
+    assert_eq!(echo["notifications"], json!(["notifications/initialized"]));
+    assert_eq!(echo["calls"], json!(["browser_click"]));
+
+    let refusals: Vec<(Value, Value)> = gateway
+        .audit_lines()
+        .into_iter()
+        .filter(|line| line["event"] == "refusal")
+        .map(|line| (line["method"].clone(), line["outcome"].clone()))
+        .collect();
+    let expected: Vec<(Value, Value)> = [
+        "resources/list",
+        "resources/read",
+        "prompts/get",
+        "completion/complete",
+        "logging/setLevel",
+        "roots/list",
+        "fake/exit",
+    ]
+    .into_iter()
+    .map(|method| (json!(method), json!("method_not_allowed")))
+    .chain([(json!("initialize"), json!("already_initialized"))])
+    .chain(
+        [
+            "notifications/cancelled",
+            "notifications/roots/list_changed",
+            "notifications/progress",
+            "fake/notify",
+        ]
+        .into_iter()
+        .map(|method| (json!(method), json!("notification_dropped"))),
+    )
+    .chain((0..3).map(|_| (Value::Null, json!("no_method"))))
+    .collect();
+    assert_eq!(refusals, expected);
     gateway.stop().await;
 }
 
@@ -838,6 +956,7 @@ async fn idle_timeout_ends_the_wrapper() {
 async fn wrapper_exit_ends_the_session() {
     let gateway = Gateway::start(Options {
         max_sessions_per_token: 2,
+        allowlists: with_fake_tools(),
         ..Options::default()
     })
     .await;
@@ -848,7 +967,7 @@ async fn wrapper_exit_ends_the_session() {
         .post(
             Some(&gateway.alice),
             Some(&session),
-            &json!({ "jsonrpc": "2.0", "id": 2, "method": "fake/exit" }),
+            &call(2, "fake_exit", json!({})),
         )
         .await;
     assert_eq!(exiting.status, 404);

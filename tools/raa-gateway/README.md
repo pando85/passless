@@ -122,6 +122,12 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   version the session negotiated in `initialize`; anything else gets 400. A request without the
   header is treated as `2025-03-26`, as the specification says.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
+- Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the
+  server; any other request gets -32601 (a second `initialize`, -32600). Only
+  `notifications/initialized` is forwarded; other notifications get 202 and are dropped. A message
+  without a method (a response to a server request) gets 400. Each is audited as a `refusal`
+  (`method_not_allowed`, `already_initialized`, `notification_dropped`, `no_method`). The client
+  capabilities `roots`, `sampling` and `elicitation` are removed from `initialize`.
 - Authentication back-off: after `after` wrong bearer tokens from one client address, the client
   waits `initial_ms`, doubled per further failure up to `max_secs`; while it waits every request
   gets 429 with `Retry-After`, without its token being checked. Missing or non-Bearer credentials
