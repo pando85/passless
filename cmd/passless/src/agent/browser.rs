@@ -3827,12 +3827,12 @@ fn kill_descendants(pid: u32, sig: libc::c_int) {
         let children_path = format!("/proc/{}/task/{}/children", parent, parent);
         if let Ok(content) = fs::read_to_string(&children_path) {
             for child_str in content.split_whitespace() {
-                if let Ok(child_pid) = child_str.parse::<u32>() {
-                    if visited.insert(child_pid) {
-                        // Send signal to this child
-                        unsafe { libc::kill(child_pid as i32, sig) };
-                        stack.push(child_pid);
-                    }
+                if let Ok(child_pid) = child_str.parse::<u32>()
+                    && visited.insert(child_pid)
+                {
+                    // Send signal to this child
+                    unsafe { libc::kill(child_pid as i32, sig) };
+                    stack.push(child_pid);
                 }
             }
         }
