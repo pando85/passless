@@ -58,6 +58,20 @@
       enabled: true,
     },
     {
+      // GitHub Actions pinned by commit with a version comment (`uses: owner/action@<sha> # vX.Y.Z`,
+      // the jobs of rust.yml that can write packages or mint OIDC tokens): Renovate updates the
+      // digest and the comment together, under the version rules above. A new commit for the
+      // same version (a moved tag) is not automerged. pinDigests stays off, so actions referenced
+      // by tag elsewhere are left as they are.
+      matchManagers: [
+        'github-actions',
+      ],
+      matchUpdateTypes: [
+        'digest',
+      ],
+      automerge: false,
+    },
+    {
       groupName: 'soft-fido2',
       matchPackageNames: [
         'soft-fido2',
