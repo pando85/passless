@@ -157,7 +157,7 @@ read from the daemon's source) and `SIGN_IN_SUMMARY`.
 | E2E-63 | `request-access` for `authenticate`: approved (a fresh principal session), the prompt is daemon-derived text with `Origin: none yet` and `Requested by: the agent in advance`, a hostile `--note` is in no notification and, sanitized, in the audit, a grant with `source = pre_request` and no origin (store version 2) that signs in with no further prompt; denied, then a page's ceremony and a new request hit the cooldown without a prompt; `already_allowed`, `not_requestable` (deny rule, no rule) and `not_enabled` without a prompt; in the agent's own session `pending` (`--wait 0`), the same call again with no second prompt, `rate_limited` for a second site while one is pending, and `approved` when polled; `--register` outside a session is an error; `grants list` shows `SOURCE` and `-` in the table, and `null` for the origin in the JSON |
 | E2E-64 | `request-access --register`: a one-use token (at most the session's remaining TTL) consumed by the next registration of the session's browser, with no second prompt, and a third registration prompts again; another principal session of the profile is `not_requestable`; a pending request is adopted by the page's registration (one prompt, no token); a token ends with its principal session (`session_end`), also at a short profile's session limit |
 | E2E-65 | `agent mcp playwright --with-access-tool` (port only): without the flag the tool is absent; with it `tools/list` is Playwright's tools in their order plus `passless_request_access`, the definition is the ADR's, a call before any browser exists returns `approved` with `expires_in_secs`, `isError` is false for `not_requestable` and true with a `ProtocolError` for a malformed call, Playwright's own tools and the registration through the browser work (the token is consumed by the broker session's browser), the flag is not passed to the server, and the tool fails fast while the daemon is down and works again on the same stdio session after a restart |
-| E2E-66 | Audit schema 5: every record is version 5; `approval_source` (`null` on a grant, `pre_request` for a joined pre-request and a consumed token, `ceremony` for a page-raised escalation, repeated by the terminal record); escalation `source`, `principal_session_id_hash` and `origin: null`; `agent_note` sanitized and on one `requested` record only; `pre_approval.issued`, `consumed` (with the request) and `expired` with `session_end`, `policy_reload`, `lease_revoked` and `grant_revoked` (each triggered for real); the three new `policy.deny` reasons; no note in any prompt; the audit export labels `agent_note` (JSON `agent_supplied`, CSV column) |
+| E2E-66 | Audit schema 5: every record carries one version, 5 or later; `approval_source` (`null` on a grant, `pre_request` for a joined pre-request and a consumed token, `ceremony` for a page-raised escalation, repeated by the terminal record); escalation `source`, `principal_session_id_hash` and `origin: null`; `agent_note` sanitized and on one `requested` record only; `pre_approval.issued`, `consumed` (with the request) and `expired` with `session_end`, `policy_reload`, `lease_revoked` and `grant_revoked` (each triggered for real); the three new `policy.deny` reasons; no note in any prompt; the audit export labels `agent_note` (JSON `agent_supplied`, CSV column) |
 
 `ttl` (10 minutes) is not run end to end: a token capped by a short principal session ends with the session and is recorded as
 `session_end` (E2E-64); the core unit tests cover `ttl`.
@@ -174,6 +174,16 @@ result after key use, `PASSLESS_E2E_OMIT_AGENT_EXTENSION` drops the generated ex
 `PASSLESS_E2E_DISABLE_BWRAP` makes the launcher treat bwrap as unavailable (E2E-46/refused);
 `PASSLESS_E2E_SKIP_CDP_PORT_PROBE` skips the pre-launch probe of a fixed `browser_cdp_port`, so that E2E-56 meets the ownership
 check after the launch (profile key `cdpPort` sets the fixed port).
+
+## Agents-only daemon (ADR 0015, RAA W1)
+
+`ctx.stack({ agentsOnly: true, ... })` starts the daemon with `--agents-only`: no UHID device, so `stack.daemon.hidraw` is null,
+`stack.seedHuman` cannot be used (register through an `allow` rule instead) and `stack.daemon.humanHidrawAppeared()` says
+whether a human node appeared anyway.
+
+| ID | What it proves |
+|---|---|
+| E2E-67 | `--agents-only`: no human hidraw node; `allow` registers and signs in (same-user store), `deny` is NotAllowedError; a `request` rule's sign-in and registration are NotAllowedError at once and `request-access` is `unavailable`, all three audited `policy.deny` `headless` with no escalation record and no notification (the double would approve); audit schema 6. E2E-67/refused: agents-only without a profile refuses to start, naming `[agents.profiles.<name>]` |
 
 ## Agent-browser easy path (P10b)
 

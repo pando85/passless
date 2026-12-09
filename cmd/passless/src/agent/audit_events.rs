@@ -34,9 +34,11 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 ///   their `origin` may be null; new kinds `pre_approval.issued`, `pre_approval.consumed` and
 ///   `pre_approval.expired`; `policy.deny` gains `not_requestable`, `pre_request_rate_limited`
 ///   and `pre_request_not_enabled`.
+/// - 6 (ADR 0015, agents-only daemon): `policy.deny` gains `headless`, the refusal of a `request`
+///   resolution by a daemon that runs agents-only and so has no human to ask.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 5;
+pub const AUDIT_SCHEMA_VERSION: u32 = 6;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -1151,6 +1153,7 @@ impl OperationResult {
             | R::OriginMismatch
             | R::AllowCredentialsMismatch
             | R::EscalationUnavailable
+            | R::Headless
             | R::EscalationCooldown
             | R::WildcardRegistrationCap
             | R::WildcardRegistrationRate
@@ -1538,6 +1541,10 @@ pub enum PolicyDenyReason {
     PreRequestRateLimited,
     /// A pre-request for an action the profile does not list in `pre_request_actions`.
     PreRequestNotEnabled,
+    /// A `request` resolution (a ceremony or a pre-request) in a daemon that runs agents-only
+    /// (ADR 0015): no human can be asked, so it fails closed like `deny`. Refused before any
+    /// prompt or session bus access; nothing was prompted.
+    Headless,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3958,9 +3965,8 @@ mod tests {
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
         assert_eq!(
-            AUDIT_SCHEMA_VERSION, 5,
-            "operation records gained `approval_source` and escalation records `source` \
-             (ADR 0014 amendment section 8, Phase 2)"
+            AUDIT_SCHEMA_VERSION, 6,
+            "`policy.deny` gained the reason `headless` (ADR 0015, agents-only daemon)"
         );
     }
 
@@ -4052,7 +4058,7 @@ mod tests {
             ..escalation_context(&pid)
         };
         let requested = serde_json::to_value(pre_request.requested()).unwrap();
-        assert_eq!(requested["v"], 5);
+        assert_eq!(requested["v"], AUDIT_SCHEMA_VERSION);
         assert_eq!(requested["source"], "pre_request");
         assert!(requested["origin"].is_null());
         assert_eq!(requested["agent_note"], "because");
@@ -4467,6 +4473,7 @@ mod tests {
                 PolicyDenyReason::EscalationUnavailable,
                 "escalation_unavailable",
             ),
+            (PolicyDenyReason::Headless, "headless"),
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), expected);
         }

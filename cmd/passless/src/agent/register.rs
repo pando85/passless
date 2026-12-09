@@ -3323,7 +3323,10 @@ mod tests {
         assert_eq!(requested["action"], "register");
         let reservation = events.iter().find(|e| e["kind"] == "policy.allow").unwrap();
         assert_eq!(reservation["rule"], "*");
-        assert_eq!(reservation["v"], 5);
+        assert_eq!(
+            reservation["v"],
+            crate::agent::audit_events::AUDIT_SCHEMA_VERSION
+        );
         assert!(reservation["credential_scope"].is_null());
         assert_eq!(reservation["approval_source"], "ceremony");
         let added = events

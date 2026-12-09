@@ -30,7 +30,8 @@ use super::audit_events::{
 use super::backend::CredentialBackendHandle;
 use super::browser::{BrowserConfig, BrowserProcessManager, Clock, SystemClock};
 use super::escalation::{
-    EscalationDeps, EscalationService, Prompter, StoreGrantWriter, UnavailablePrompter,
+    EscalationDeps, EscalationService, HeadlessPrompter, Prompter, StoreGrantWriter,
+    UnavailablePrompter,
 };
 use super::granted_rules::GrantedRulesStore;
 use super::ipc::{AdminHandler, IpcServer, PrincipalHandler, ProfileAccess, RuntimeDir};
@@ -72,6 +73,9 @@ pub struct RuntimeStartParams<'a> {
     pub config_source: Option<AgentConfigSource>,
     /// `PASSLESS_INTERACTION_MODE=automatic` is in force for the human path (R19).
     pub human_path_automatic: bool,
+    /// The daemon runs agents-only (ADR 0015): no human authenticator and no one to ask, so every
+    /// escalation is refused with `headless`.
+    pub agents_only: bool,
 }
 
 /// The configuration file a policy reload re-reads and validates (ADR 0014 section 6.4).
@@ -115,22 +119,29 @@ fn open_granted_rules(agent_config: &AgentConfig) -> GrantedRulesStore {
 /// The escalation coordinator (ADR 0014 section 8): prompts go to `agents.notify_user` through
 /// the privilege-dropping prompt child. A daemon that cannot reach any session bus
 /// (`escalation_unavailable_reason`) refuses every escalation with `escalation_unavailable`
-/// without prompting.
+/// without prompting. An agents-only daemon (ADR 0015) refuses every escalation with `headless`
+/// and never resolves a session bus.
 fn build_escalation_service(
     agent_config: &AgentConfig,
     daemon_uid: u32,
+    agents_only: bool,
     audit_gate: Arc<AuditGate>,
     granted_rules: Arc<GrantedRulesStore>,
     policy_runtime: Arc<PolicyRuntime>,
 ) -> Arc<EscalationService> {
-    let prompter: Arc<dyn Prompter> = match agent_config.escalation_unavailable_reason(daemon_uid) {
-        Some(reason) => {
-            warn!("agent escalation unavailable: {}", reason);
-            Arc::new(UnavailablePrompter::new(reason))
+    let prompter: Arc<dyn Prompter> = if agents_only {
+        info!("agents-only mode: `request` rules are refused (headless) without a prompt");
+        Arc::new(HeadlessPrompter)
+    } else {
+        match agent_config.escalation_unavailable_reason(daemon_uid) {
+            Some(reason) => {
+                warn!("agent escalation unavailable: {}", reason);
+                Arc::new(UnavailablePrompter::new(reason))
+            }
+            None => Arc::new(NotificationPrompter::new(Arc::new(ProcessSpawner::new(
+                agent_config.notify_user.clone(),
+            )))),
         }
-        None => Arc::new(NotificationPrompter::new(Arc::new(ProcessSpawner::new(
-            agent_config.notify_user.clone(),
-        )))),
     };
     EscalationService::new(EscalationDeps {
         audit: audit_gate,
@@ -988,6 +999,7 @@ impl AgentRuntime {
         shutdown: Arc<AtomicBool>,
         config_source: Option<AgentConfigSource>,
         human_path_automatic: bool,
+        agents_only: bool,
     ) -> Result<Arc<Self>, RuntimeError> {
         Self::start_with_factories(RuntimeStartParams {
             human_storage,
@@ -1000,6 +1012,7 @@ impl AgentRuntime {
             shutdown,
             config_source,
             human_path_automatic,
+            agents_only,
         })
     }
 
@@ -1015,6 +1028,7 @@ impl AgentRuntime {
             shutdown,
             config_source,
             human_path_automatic,
+            agents_only,
         } = params;
         // R19 (ADR 0014 section 7): with the human path approving its own prompts, a request
         // that reached the native path would be signed silently. Refused before anything starts;
@@ -1060,6 +1074,7 @@ impl AgentRuntime {
         let escalation = build_escalation_service(
             agent_config,
             daemon_uid,
+            agents_only,
             audit_gate.clone(),
             granted_rules.clone(),
             policy_runtime.clone(),

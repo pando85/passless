@@ -107,6 +107,20 @@ A reload that changes the effective policy revokes every session; an unchanged r
 A portable TPM prevents key export while still letting the daemon use the key for an authorized
 operation. Software credentials under the same Unix user do not.
 
+## Agents-only daemon
+
+For a host without a human at the keyboard, run only the agent runtime:
+
+```bash
+passless --agents-only          # or PASSLESS_AGENTS_ONLY=true, or agents_only = true in config.toml
+```
+
+No UHID device is created, so browsers and `passless client` see no authenticator. The daemon refuses
+to start unless `[agents] enabled = true` and at least one profile is configured. `allow` and `deny`
+rules work as usual; a `request` rule (a ceremony or `request-access`) is refused without a prompt or
+session bus access and audited as `policy.deny` with reason `headless`, so use `allow` rules. Stop it
+with Ctrl+C or SIGTERM as usual.
+
 ## Audit
 
 Records are hash-chained, owner-only JSONL. Details: [Audit](audit.md).
