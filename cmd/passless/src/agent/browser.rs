@@ -1547,6 +1547,9 @@ impl BrowserProcessManager {
         if exit_status.is_none() {
             if reverify_identity(pid, expected) {
                 signal_process_group(pgid, libc::SIGKILL);
+                // Also kill all descendants explicitly, in case they're in a different
+                // process group or have been reparented (e.g., Chrome's zygote process)
+                kill_descendants(pid, libc::SIGKILL);
             }
             sigkill_sent = true;
 
@@ -3333,7 +3336,11 @@ fn terminate_failed_browser_spawn(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
-    signal_process_group(child.id(), libc::SIGKILL);
+    let pid = child.id();
+    signal_process_group(pid, libc::SIGKILL);
+    // Also kill all descendants explicitly, in case they're in a different
+    // process group or have been reparented (e.g., Chrome's zygote process)
+    kill_descendants(pid, libc::SIGKILL);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -3805,6 +3812,31 @@ fn try_open_pidfd(pid: u32) -> Option<RawFd> {
 
 fn signal_process_group(pgid: u32, sig: libc::c_int) {
     unsafe { libc::kill(-(pgid as i32), sig) };
+}
+
+/// Kill all descendant processes of `pid` by reading `/proc/<pid>/task/<tid>/children` recursively.
+/// This ensures that child processes (like Chrome's zygote) are killed even if they're in a
+/// different process group or have been reparented.
+fn kill_descendants(pid: u32, sig: libc::c_int) {
+    let mut stack = vec![pid];
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(pid);
+
+    while let Some(parent) = stack.pop() {
+        // Try to read children from /proc/<pid>/task/<tid>/children
+        let children_path = format!("/proc/{}/task/{}/children", parent, parent);
+        if let Ok(content) = fs::read_to_string(&children_path) {
+            for child_str in content.split_whitespace() {
+                if let Ok(child_pid) = child_str.parse::<u32>()
+                    && visited.insert(child_pid)
+                {
+                    // Send signal to this child
+                    unsafe { libc::kill(child_pid as i32, sig) };
+                    stack.push(child_pid);
+                }
+            }
+        }
+    }
 }
 
 fn verify_path_safety(path: &Path, expected_fp: &ProfileFingerprint) -> CleanupSafety {

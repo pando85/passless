@@ -363,9 +363,23 @@ fn run() -> Result<()> {
         return commands::config_check::dispatch(&mut args, config_path);
     }
 
+    if let Some(Commands::Crypto {
+        action:
+            passless_core::config::CryptoAction::Audit {
+                inspect_credentials,
+                by_rp,
+                output,
+            },
+    }) = &args.command
+    {
+        let options = (*inspect_credentials, *by_rp, *output);
+        return commands::crypto::audit(&mut args, options.0, options.1, options.2);
+    }
+
     // Handle subcommands first
     if let Some(command) = &args.command {
         return match command {
+            Commands::Crypto { .. } => unreachable!("handled above"),
             Commands::Config { action } => match action {
                 ConfigAction::Check { .. } => unreachable!("handled above"),
                 ConfigAction::Print => {

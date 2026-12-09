@@ -814,6 +814,11 @@ impl std::fmt::Display for OutputFormat {
 /// Subcommands for passless
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
+    /// Audit local credential cryptography without modifying the store
+    Crypto {
+        #[command(subcommand)]
+        action: CryptoAction,
+    },
     /// Configuration management commands
     Config {
         #[command(subcommand)]
@@ -1302,6 +1307,23 @@ pub enum AgentSkillTarget {
 pub enum AgentSkillScope {
     User,
     Project,
+}
+
+/// Local cryptographic inventory commands
+#[derive(Subcommand, Debug, Clone)]
+pub enum CryptoAction {
+    /// Inspect storage protection and optionally credential signature algorithms
+    Audit {
+        /// Explicitly allow reading/decrypting credential contents (may prompt for GPG unlock)
+        #[arg(long)]
+        inspect_credentials: bool,
+        /// Include relying-party domains in the report (sensitive metadata)
+        #[arg(long)]
+        by_rp: bool,
+        /// Output format: plain or json
+        #[arg(short = 'o', long, default_value = "plain")]
+        output: OutputFormat,
+    },
 }
 
 /// Client actions for FIDO2 authenticator management
