@@ -17,6 +17,15 @@ const ADAPTERS = ['playwright', 'chrome-devtools'];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const shq = s => `'${String(s).replace(/'/g, "'\\''")}'`;
 
+/** A directory of the scenario's own whose `npx` is the harness shim: put it first on a PATH to run the pinned copies. */
+function npxOnPath(stack) {
+  const shimDir = path.join(stack.env.dirs.work, 'npx-on-path');
+  fs.mkdirSync(shimDir, { recursive: true });
+  const link = path.join(shimDir, 'npx');
+  if (!fs.existsSync(link)) fs.symlinkSync(NPX_SHIM, link);
+  return shimDir;
+}
+
 /**
  * @param {object} stack
  * @param {'playwright'|'chrome-devtools'} kind
@@ -30,10 +39,7 @@ function startAdapter(stack, kind, { profile, flags = [], extra = [], defaultNpx
   let shimDir = null;
   if (defaultNpx) {
     // As a real client config would: no --npx, `npx` found on the client's PATH.
-    shimDir = path.join(stack.env.dirs.work, 'npx-on-path');
-    fs.mkdirSync(shimDir, { recursive: true });
-    const link = path.join(shimDir, 'npx');
-    if (!fs.existsSync(link)) fs.symlinkSync(NPX_SHIM, link);
+    shimDir = npxOnPath(stack);
     env = { ...env, PATH: `${shimDir}:${env.PATH}` };
     npxArgs = [];
   }
@@ -127,4 +133,10 @@ function browserProcesses(stack, processesMentioning) {
   return processesMentioning(stack.env.root).filter(pid => /--user-data-dir=/.test(cmdline(pid)) && /--remote-debugging/.test(cmdline(pid)));
 }
 
-module.exports = { startAdapter, startPrincipalShell, startAgentBrowser, NPX_SHIM, toolText, evalJson, authenticateFn, browserProcesses };
+/** `passless agent mcp-session-broker` processes of this run: the principal sessions `agent mcp playwright` wrappers keep. */
+function brokerProcesses(stack, processesMentioning) {
+  const argv = pid => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0'); } catch { return []; } };
+  return processesMentioning('mcp-session-broker').filter(pid => { const a = argv(pid); return a[0] === stack.daemon.bin && a.includes('mcp-session-broker'); });
+}
+
+module.exports = { startAdapter, startPrincipalShell, startAgentBrowser, NPX_SHIM, npxOnPath, toolText, evalJson, authenticateFn, browserProcesses, brokerProcesses };

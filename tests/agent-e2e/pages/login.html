@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><title>E2E RP (sign-in form)</title>
+<body>
+<h1>Passkey sign-in</h1>
+<p>
+  <label for="username">Username</label>
+  <input id="username" name="username" autocomplete="username">
+</p>
+<p>
+  <button type="button" id="register">Create passkey</button>
+  <button type="button" id="signin">Sign in with passkey</button>
+</p>
+<p id="status" role="status">Signed out</p>
+</body>
+<script src="/rp.js"></script>
+<script>
+// A sign-in form an agent drives with typing and clicks only (Playwright MCP's browser_type / browser_click), no script of
+// its own: the outcome is the status line, which the agent reads from an accessibility snapshot. The RP server verifies
+// every ceremony; the harness judges the server's record, never this text.
+(function () {
+  const status = document.getElementById('status');
+  const username = () => document.getElementById('username').value.trim();
+  const show = text => { status.textContent = text; };
+  const failure = r => `${r.name || 'Error'}: ${r.message || r.error || JSON.stringify(r)}`;
+  document.getElementById('register').addEventListener('click', async () => {
+    const name = username();
+    show('Working: creating a passkey');
+    const r = await window.e2e.register({ username: name, userVerification: 'preferred', timeout: 30000 });
+    show(r.ok ? `Passkey created for ${name}` : `Registration failed: ${failure(r)}`);
+  });
+  document.getElementById('signin').addEventListener('click', async () => {
+    const name = username();
+    show('Working: signing in');
+    const r = await window.e2e.authenticate({ username: name, userVerification: 'preferred', timeout: 30000 });
+    show(r.ok ? `Signed in as ${name}` : `Sign-in failed: ${failure(r)}`);
+  });
+})();
+</script>

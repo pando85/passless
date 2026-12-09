@@ -35,7 +35,7 @@ Chromium's own namespace sandbox abort (exit 134) when the browser runs under bw
 | `AGENT_E2E_TIMEOUT` | overall limit in whole seconds (default 900 ci, 14400 full); exit 124 when it fires, whole run group stopped (TERM, then KILL after 20 s) |
 | `AGENT_E2E_OFFLINE=1` | never download browsers (a missing browser is a SKIP, i.e. a failure unless allowed) |
 | `AGENT_E2E_KEEP=1` | keep the temp root; `AGENT_E2E_DEBUG=1` extra logging |
-| `AGENT_E2E_PASSLESS_BIN`, `AGENT_E2E_NOTIFY_DOUBLE_BIN`, `AGENT_E2E_NO_BUILD=1` | use prebuilt binaries |
+| `AGENT_E2E_PASSLESS_BIN`, `AGENT_E2E_NOTIFY_DOUBLE_BIN`, `AGENT_E2E_GATEWAY_BIN`, `AGENT_E2E_NO_BUILD=1` | use prebuilt binaries (all three, or none) |
 
 Failure artifacts (daemon log, audit, config, RP state) are kept in `target/agent-e2e-artifacts/`.
 
@@ -77,7 +77,7 @@ Chrome for Testing are downloaded once into `target/agent-e2e-cache/` (never int
 - `lib/env.js` hermetic env and guards; `lib/daemon.js` config + daemon + product browser launch;
   `lib/browser.js` discovery and matrix; `lib/rp-server.js` + `pages/` test RP; `lib/tls.js` test CA and
   `rp-a.test` ... `rp-j.test` / `evil.test` via `--host-resolver-rules`; `lib/notify-double.js` (Rust tool in
-  `tools/notify-double`); `lib/escalation.js` (helpers of the P7 escalation scenarios, and the pre-request prompt text); `lib/agent-session.js` (`passless agent request-access` outside and inside a principal session); `lib/mcp-client.js` minimal MCP client; `lib/scenario.js` matrix, CI tags and xfail.
+  `tools/notify-double`); `lib/escalation.js` (helpers of the P7 escalation scenarios, and the pre-request prompt text); `lib/agent-session.js` (`passless agent request-access` outside and inside a principal session); `lib/mcp-client.js` minimal MCP clients (stdio, and Streamable HTTP for the gateway); `lib/gateway.js` `raa-gateway` in front of the wrapper; `lib/scenario.js` matrix, CI tags and xfail.
 - `scenarios/e2e-NN-*.test.js` follow the catalogue in `docs/plans/agent-delegation-implementation.md`.
 - `lib/helpers.js`: `extensionEndpoint` (bearer, socket and build version from the extension worker), `FramedClient`
   (the daemon's wire protocol v2: `hello`, `request`, `abort`), proxy-shaped request bodies, and the daemon log patterns
@@ -202,6 +202,17 @@ E2E-38 (browser-use) and E2E-39 (agent-browser) are local and optional: without 
 fails a run (`AGENT_E2E_AGENT_BROWSER`, `AGENT_E2E_BROWSER_USE_PYTHON` name the tools). E2E-42 needs `dunst` and a display (headed
 variants under Xvfb). E2E-40 is the matrix itself: `AGENT_E2E_MATRIX=full tests/agent-e2e/run.sh E2E-01 E2E-23 E2E-34` runs the
 core flows on every browser, headed and headless.
+
+## Remote MCP gateway (RAA POC)
+
+E2E-68 to 71 run `tools/raa-gateway` (`docs/plans/raa-poc.md`) in front of the real `passless agent mcp playwright`, port
+mode only. `stack.gateway({ tokens, idleTimeout, allowTools, withAccessTool })` (`lib/gateway.js`) creates the tokens with
+`raa-gateway token create` and starts `serve` on `127.0.0.1:0` with the daemon's hermetic environment and `bin/npx` first on
+`PATH`; its token file is in `work/`, its audit and log in `logs/`. `gw.client(token)` is an HTTP MCP client.
+E2E-68: 401 without a valid token, sessions bound to their token (404), revocation ends the live session; E2E-69: tool
+allowlist (hidden, refused, audited, never forwarded); E2E-70: register and sign in at `/login` using navigate, type, click
+and snapshot only; E2E-71: `DELETE /mcp` and the idle timeout end the wrapper, principal session and browser. All are in the
+CI subset (5 to 10 s each).
 
 ## Expected failures
 
