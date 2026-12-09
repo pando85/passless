@@ -85,6 +85,14 @@ command line; a name without `SERVER:` belongs to the default server.
   (writes on the gateway host) are refused and hidden from the tool schemas, whatever the
   allowlist.
 
+Navigation URLs (`browser_navigate.url`, `browser_tabs.url`, `navigate_page.url`,
+`new_page.url`) must be `http` or `https` and must not name the gateway host: loopback
+(`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`,
+`fe80::/10`), IPv4-mapped forms of those, `localhost` and `*.localhost`, in any spelling (numeric,
+hex or short IPv4, trailing dots, case, user info). Refused calls get -32602 and an audit
+`refusal` with outcome `url_refused`. The check sees only the URL in the call: a redirect, or a
+DNS name that resolves to a local address, is not caught; block those in the browser policy.
+
 ## HTTP behaviour
 
 - `Origin`: a request carrying one must match `allowed_origins` exactly (scheme, host, port), or

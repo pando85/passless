@@ -2,10 +2,11 @@
 
 //! `raa-gateway`'s handling of what crosses it: the newline framing of a wrapper's JSON-RPC
 //! output, and the per-server tool allowlist applied to `tools/list` results and `tools/call`
-//! parameters.
+//! parameters (navigation URL checks included).
 
 use libfuzzer_sys::fuzz_target;
 use raa_gateway::allowlist::{Allowlist, McpServer};
+use raa_gateway::navigation::check_url;
 use raa_gateway::session::{Frame, frames};
 use serde_json::Value;
 
@@ -31,6 +32,15 @@ fn reference(data: &[u8], max: usize) -> Vec<Frame> {
 fn denied(server: McpServer, tool: &str) -> Vec<&'static str> {
     server
         .denied_arguments()
+        .iter()
+        .filter(|(name, _)| *name == tool)
+        .map(|(_, argument)| *argument)
+        .collect()
+}
+
+fn url_arguments(server: McpServer, tool: &str) -> Vec<&'static str> {
+    server
+        .url_arguments()
         .iter()
         .filter(|(name, _)| *name == tool)
         .map(|(_, argument)| *argument)
@@ -86,6 +96,12 @@ fn check_allowlist(server: McpServer, list: &Allowlist, message: &Value) {
                     for argument in denied(server, &name) {
                         assert!(!arguments.contains_key(argument));
                     }
+                    for argument in url_arguments(server, &name) {
+                        if let Some(url) = arguments.get(argument) {
+                            let url = url.as_str().expect("a forwarded URL is a string");
+                            assert_eq!(check_url(url), Ok(()));
+                        }
+                    }
                 }
             }
             Err(refusal) => {
@@ -118,6 +134,13 @@ fuzz_target!(|input: &[u8]| {
         .collect();
     if let Ok(whole) = serde_json::from_slice(data) {
         messages.push(whole);
+    }
+    // Any text as a URL: the check never panics, and what it allows is an http(s) URL.
+    if let Ok(text) = std::str::from_utf8(data)
+        && check_url(text).is_ok()
+    {
+        let lower = text.trim_matches(|c: char| c <= ' ').to_ascii_lowercase();
+        assert!(!lower.starts_with("file:") && !lower.starts_with("javascript:"));
     }
     for message in &messages {
         for (server, list) in &lists {

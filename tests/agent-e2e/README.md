@@ -222,6 +222,9 @@ V1): two tokens, one session each, and the daemon audit attributes `principal.la
 label: launch and exit are audited, no record is attributed. All are in the CI subset (5 to 10 s each). E2E-75 (local, like E2E-36) runs `serve --server chrome-devtools` in front of the real
 `passless agent mcp chrome-devtools`: the filtered tool list, `evaluate_script` and `navigate_page.initScript` refused, the
 external principal in the wrapper's environment, and a passkey sign-in with navigate, snapshot, fill and click only.
+E2E-77 (RAA V1 security review): navigation URLs naming the gateway host (every spelling of loopback, `localhost`,
+link-local) or another scheme than http(s) are refused (-32602, audit `url_refused`) and never reach Playwright MCP or a
+loopback listener.
 
 ## Expected failures
 

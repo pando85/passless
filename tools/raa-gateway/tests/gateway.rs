@@ -953,6 +953,68 @@ async fn chrome_devtools_allowlist_and_refused_arguments() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn refuses_local_and_non_http_navigation_urls() {
+    let gateway = Gateway::start(Options::default()).await;
+    for (token, tool) in [
+        (gateway.alice.clone(), "browser_navigate"),
+        (gateway.carol.clone(), "navigate_page"),
+    ] {
+        let (session, _, _) = gateway.initialize(&token).await;
+        for (id, url) in [
+            "http://127.0.0.1:9222/json/version",
+            "http://0x7f.1/secret-local",
+            "localhost:3000",
+            "http://[::ffff:127.0.0.1]/",
+            "http://app.localhost./",
+            "file:///etc/passwd",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let refused = gateway
+                .post(
+                    Some(&token),
+                    Some(&session),
+                    &call(10 + id as u64, tool, json!({ "type": "url", "url": url })),
+                )
+                .await;
+            assert_eq!(refused.status, 200);
+            let refused = refused.json();
+            assert_eq!(refused["error"]["code"], -32602, "{url}: {refused}");
+        }
+        let allowed = gateway
+            .post(
+                Some(&token),
+                Some(&session),
+                &call(
+                    2,
+                    tool,
+                    json!({ "type": "url", "url": "https://rp.example/" }),
+                ),
+            )
+            .await;
+        // Only the allowed navigation reached the server.
+        assert_eq!(allowed.echo()["calls"], json!([tool]));
+        let deleted = gateway
+            .request("DELETE", Some(&token), Some(&session), None)
+            .await;
+        assert_eq!(deleted.status, 204);
+    }
+    let lines = gateway.audit_lines();
+    let refused = lines
+        .iter()
+        .filter(|line| line["event"] == "refusal" && line["outcome"] == "url_refused")
+        .count();
+    assert_eq!(refused, 12);
+    assert!(
+        !std::fs::read_to_string(&gateway.audit)
+            .unwrap()
+            .contains("secret-local")
+    );
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn validates_origin() {
     let gateway = Gateway::start(Options {
         allowed_origins: vec!["https://claude.ai".to_string()],

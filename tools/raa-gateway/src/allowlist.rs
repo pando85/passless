@@ -1,7 +1,10 @@
 //! Tool allowlists (ADR 0015 "MCP gateway"), one per browser MCP server: `tools/list` responses
 //! are filtered and `tools/call` for any other tool is answered by the gateway without reaching
 //! the wrapper. A few allowed tools also have arguments the gateway refuses (and removes from the
-//! advertised schema), where that one argument would undo the reason the tool is safe.
+//! advertised schema), where that one argument would undo the reason the tool is safe, and URL
+//! arguments it checks (see [`crate::navigation`]).
+
+use crate::navigation::check_url;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -61,6 +64,14 @@ impl McpServer {
         match self {
             Self::Playwright => &[],
             Self::ChromeDevtools => CHROME_DEVTOOLS_DENIED_ARGUMENTS,
+        }
+    }
+
+    /// Arguments that name a page to open: `(tool, argument)`.
+    pub fn url_arguments(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Playwright => PLAYWRIGHT_URL_ARGUMENTS,
+            Self::ChromeDevtools => CHROME_DEVTOOLS_URL_ARGUMENTS,
         }
     }
 }
@@ -130,6 +141,14 @@ pub const CHROME_DEVTOOLS_DENIED_ARGUMENTS: &[(&str, &str)] = &[
     ("take_screenshot", "filePath"),
 ];
 
+/// Playwright MCP arguments that open a URL (`browser_tabs` with `action: "new"`).
+pub const PLAYWRIGHT_URL_ARGUMENTS: &[(&str, &str)] =
+    &[("browser_navigate", "url"), ("browser_tabs", "url")];
+
+/// chrome-devtools-mcp arguments that open a URL (`navigate_page` with `type: "url"`).
+pub const CHROME_DEVTOOLS_URL_ARGUMENTS: &[(&str, &str)] =
+    &[("navigate_page", "url"), ("new_page", "url")];
+
 /// JSON-RPC "invalid params", which MCP uses for an unknown tool.
 pub const REFUSED_CODE: i64 = -32602;
 /// Longest tool name echoed in an error or the audit log.
@@ -140,6 +159,8 @@ pub struct Allowlist {
     tools: BTreeSet<String>,
     /// Tool name to the arguments refused on it.
     denied_arguments: BTreeMap<String, BTreeSet<String>>,
+    /// Tool name to its arguments that must be an allowed navigation URL.
+    url_arguments: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Default for Allowlist {
@@ -155,6 +176,8 @@ pub struct Refusal {
     /// The requested tool name, shortened, if one was given.
     pub tool: Option<String>,
     pub message: String,
+    /// The audited outcome: `refused` (tool or argument) or `url_refused`.
+    pub outcome: &'static str,
 }
 
 impl Allowlist {
@@ -163,6 +186,7 @@ impl Allowlist {
         Self {
             tools: tools.into_iter().collect(),
             denied_arguments: BTreeMap::new(),
+            url_arguments: BTreeMap::new(),
         }
     }
 
@@ -180,6 +204,12 @@ impl Allowlist {
         let mut list = Self::new(tools);
         for (tool, argument) in server.denied_arguments() {
             list.denied_arguments
+                .entry(tool.to_string())
+                .or_default()
+                .insert(argument.to_string());
+        }
+        for (tool, argument) in server.url_arguments() {
+            list.url_arguments
                 .entry(tool.to_string())
                 .or_default()
                 .insert(argument.to_string());
@@ -204,36 +234,64 @@ impl Allowlist {
         self.denied_arguments.get(tool)
     }
 
-    /// Check the parameters of a `tools/call` request.
+    /// Check the parameters of a `tools/call` request: an allowed tool, none of its refused
+    /// arguments, and an allowed URL in each of its URL arguments.
     pub fn check_call(&self, params: Option<&Value>) -> Result<String, Refusal> {
         match params.and_then(|params| params.get("name")) {
             Some(Value::String(name)) if self.allows(name) => {
-                let denied = self.denied(name).and_then(|denied| {
-                    let arguments = params?.get("arguments")?.as_object()?;
-                    arguments.keys().find(|key| denied.contains(key.as_str()))
-                });
-                match denied {
-                    None => Ok(name.clone()),
-                    Some(argument) => Err(Refusal {
+                let arguments = params
+                    .and_then(|params| params.get("arguments"))
+                    .and_then(Value::as_object);
+                let denied = self
+                    .denied(name)
+                    .and_then(|denied| arguments?.keys().find(|key| denied.contains(key.as_str())));
+                if let Some(argument) = denied {
+                    return Err(Refusal {
                         tool: Some(shorten(name)),
                         message: format!(
                             "Argument '{}' of tool '{}' is not available through this gateway",
                             shorten(argument),
                             shorten(name)
                         ),
-                    }),
+                        outcome: "refused",
+                    });
                 }
+                let urls = self.url_arguments.get(name.as_str());
+                for (argument, value) in arguments
+                    .into_iter()
+                    .flatten()
+                    .filter(|(key, _)| urls.is_some_and(|urls| urls.contains(key.as_str())))
+                {
+                    let checked = match value {
+                        Value::String(url) => check_url(url),
+                        _ => Err(crate::navigation::UrlRefusal::NotAString),
+                    };
+                    if let Err(refusal) = checked {
+                        return Err(Refusal {
+                            tool: Some(shorten(name)),
+                            message: format!(
+                                "Argument '{argument}' of tool '{}' is refused by this gateway: {}",
+                                shorten(name),
+                                refusal.reason()
+                            ),
+                            outcome: "url_refused",
+                        });
+                    }
+                }
+                Ok(name.clone())
             }
             Some(Value::String(name)) => {
                 let shown = shorten(name);
                 Err(Refusal {
                     message: format!("Tool '{shown}' is not available through this gateway"),
                     tool: Some(shown),
+                    outcome: "refused",
                 })
             }
             _ => Err(Refusal {
                 tool: None,
                 message: "tools/call requires a tool name".to_string(),
+                outcome: "refused",
             }),
         }
     }
@@ -551,6 +609,56 @@ mod tests {
             list.check_call(Some(&json!({ "name": "click",
                 "arguments": { "uid": "1_2", "filePath": "x" } })))
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn checks_url_arguments() {
+        for server in McpServer::ALL {
+            let list = Allowlist::for_server(server, None);
+            for (tool, argument) in server.url_arguments() {
+                assert!(list.allows(tool), "{tool}");
+                let call = |url: Value| {
+                    list.check_call(Some(&json!({ "name": tool,
+                        "arguments": { "type": "url", "action": "new", *argument: url } })))
+                };
+                assert_eq!(call(json!("https://rp-a.test/login")), Ok(tool.to_string()));
+                for refused in [
+                    json!("http://127.0.0.1:9222/json"),
+                    json!("localhost:3000"),
+                    json!("http://[::ffff:127.0.0.1]/"),
+                    json!("file:///etc/passwd"),
+                    json!("javascript:alert(1)"),
+                    json!(["https://rp-a.test"]),
+                    Value::Null,
+                ] {
+                    let refusal = call(refused.clone()).unwrap_err();
+                    assert_eq!(refusal.tool.as_deref(), Some(*tool), "{refused}");
+                    assert_eq!(refusal.outcome, "url_refused");
+                    assert!(refusal.message.contains(argument), "{}", refusal.message);
+                    // The URL is not echoed.
+                    assert!(
+                        !refusal.message.contains("127.0.0.1"),
+                        "{}",
+                        refusal.message
+                    );
+                }
+            }
+        }
+        // Calls without the argument (browser_tabs list, navigate_page back) are not affected.
+        let list = Allowlist::default();
+        assert!(
+            list.check_call(Some(&json!({ "name": "browser_tabs",
+                "arguments": { "action": "list" } })))
+                .is_ok()
+        );
+        // URL checks apply to the server's tools only: an allowlist override keeps them.
+        let list =
+            Allowlist::for_server(McpServer::Playwright, Some(vec!["browser_navigate".into()]));
+        assert!(
+            list.check_call(Some(&json!({ "name": "browser_navigate",
+                "arguments": { "url": "http://localhost/" } })))
+                .is_err()
         );
     }
 }

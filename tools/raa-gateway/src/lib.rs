@@ -9,6 +9,7 @@ pub mod allowlist;
 pub mod audit;
 pub mod backoff;
 pub mod config;
+pub mod navigation;
 pub mod server;
 pub mod session;
 pub mod token;

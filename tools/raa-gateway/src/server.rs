@@ -687,7 +687,7 @@ async fn post_mcp(
         match allowlist.check_call(message.get("params")) {
             Ok(name) => tool = Some(name),
             Err(refusal) => {
-                audit(Event::Refusal, refusal.tool.as_deref(), "refused");
+                audit(Event::Refusal, refusal.tool.as_deref(), refusal.outcome);
                 return jsonrpc_error(StatusCode::OK, &id, REFUSED_CODE, &refusal.message);
             }
         }
