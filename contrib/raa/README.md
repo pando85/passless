@@ -2,15 +2,34 @@
 
 One image that lets a remote MCP client (an agent somewhere else) drive a headless browser that can
 use passkeys: `passless --agents-only` (no UHID, no human authenticator), `raa-gateway` on port
-8080, Playwright's Chromium and a pinned `@playwright/mcp`. Nothing is downloaded at runtime.
+8080, Playwright's Chromium, and pinned `@playwright/mcp` and `chrome-devtools-mcp`. Nothing is
+downloaded at runtime.
 
-## Build and run
+## Image
 
-From the repository root:
+Releases publish `ghcr.io/pando85/passless-raa` for linux/amd64 and linux/arm64, tagged
+`<version>`, `<major>.<minor>` and `latest`, with SBOM and provenance attestations and a keyless
+cosign signature:
+
+```bash
+cosign verify ghcr.io/pando85/passless-raa:latest \
+  --certificate-identity-regexp '^https://github\.com/pando85/passless/\.github/workflows/rust\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Or build it from the repository root:
 
 ```bash
 docker build -f contrib/raa/Dockerfile -t passless-raa .
+```
 
+The Chromium revision is the one `@playwright/mcp` pins (through `playwright-core`), so it changes
+only when Renovate bumps `@playwright/mcp` in `package.json`. Renovate also refreshes the lock file
+and the base image digests; every such PR runs both smoke tests.
+
+## Run
+
+```bash
 docker run -d --name raa \
   --security-opt seccomp=contrib/raa/seccomp.json \
   --security-opt no-new-privileges --cap-drop ALL \
@@ -137,8 +156,8 @@ for example Caddy: `reverse_proxy 127.0.0.1:8080`. The bearer token travels in e
   container's network namespace. Do not publish it.
 - **No bubblewrap.** The daemon logs that native-path containment is not required: the container has
   no hidraw devices the browser could open.
-- **`npx` is a shim.** It runs the preinstalled `@playwright/mcp` and refuses any other package.
-  `npm` is removed.
+- **`npx` is a shim.** It runs the preinstalled `@playwright/mcp` or `chrome-devtools-mcp` (any
+  other version or package is refused). There is no `npm`.
 
 ## Smoke test
 
