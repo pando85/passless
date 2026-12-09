@@ -967,6 +967,14 @@ impl std::fmt::Debug for ManagedPrincipalSession {
     }
 }
 
+/// A principal session taken out of its slot by the reaper, its end already recorded.
+struct EndedSession {
+    profile_id: ProfileId,
+    managed: ManagedPrincipalSession,
+    exit_status: Option<std::process::ExitStatus>,
+    reason: SessionEndReason,
+}
+
 pub struct CompletedSession {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
@@ -2395,7 +2403,12 @@ impl AgentRuntime {
                 RecommendedAction::FixRequest,
             ));
         }
-        let terminating = std::mem::take(&mut *sessions);
+        // Recorded before the processes are stopped, so their ends always have a reason.
+        let terminating = Self::end_all_sessions_in_slot(
+            &self.completed_sessions,
+            &mut sessions,
+            SessionEndReason::Terminated,
+        );
         drop(sessions);
 
         for mut managed in terminating {
@@ -2408,12 +2421,6 @@ impl AgentRuntime {
             if let Some(profile) = self.profiles.get(profile_id) {
                 self.cleanup_browser_for_session(profile, &managed.session_id);
             }
-            // Recorded before the process is stopped, so its end always has a reason.
-            self.record_session_end(
-                &managed.session_id,
-                None,
-                passless_core::agent::SessionEndReason::Terminated,
-            );
             let exit_status = managed.session.terminate(TERMINATE_TIMEOUT);
             self.record_session_end(
                 &managed.session_id,
@@ -2448,21 +2455,18 @@ impl AgentRuntime {
                     found = true;
                     match sessions[pos].session.child.try_wait() {
                         Ok(Some(status)) => {
-                            let managed = sessions.remove(pos);
+                            let managed = Self::end_session_in_slot(
+                                &self.completed_sessions,
+                                &mut sessions,
+                                pos,
+                                Some(status),
+                                SessionEndReason::Exited,
+                            );
                             drop(sessions);
-                            let (exit_code, signal) = if let Some(code) = status.code() {
-                                (Some(code), None)
-                            } else {
-                                (None, status.signal())
-                            };
+                            let (exit_code, signal) = exit_parts(Some(status));
                             if let Some(profile) = self.profiles.get(profile_id) {
                                 self.cleanup_browser_for_session(profile, session_id);
                             }
-                            self.record_session_end(
-                                &managed.session_id,
-                                Some(status),
-                                passless_core::agent::SessionEndReason::Exited,
-                            );
                             self.audit_principal_exit(
                                 &managed,
                                 Some(status),
@@ -2488,7 +2492,10 @@ impl AgentRuntime {
             }
 
             if !found {
-                let mut completed_map = self.completed_sessions.lock().unwrap();
+                let mut completed_map = super::lock_order::lock(
+                    &self.completed_sessions,
+                    super::lock_order::LockLevel::CompletedSessions,
+                );
                 if let Some(completed) = completed_map.remove(&session_id.to_string()) {
                     return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
                         running: false,
@@ -2547,14 +2554,47 @@ impl AgentRuntime {
     }
 
     fn reap_expired_sessions(&self) {
-        use passless_core::agent::SessionEndReason;
+        let ended = Self::take_ended_sessions(
+            &self.managed_sessions,
+            &self.completed_sessions,
+            Instant::now(),
+        );
+        for EndedSession {
+            profile_id,
+            managed,
+            exit_status,
+            reason,
+        } in ended
+        {
+            let session_id = managed.session_id.clone();
+            let external_principal = managed.external_principal.clone();
+            // Now the process may go (dropping the session kills it).
+            drop(managed);
 
-        let now = Instant::now();
-        // The sessions stay alive (their processes unkilled) until their end is recorded, so a
-        // client that sees the process go can always ask why (`SessionEnd`).
-        let mut to_reap: Vec<(ProfileId, ManagedPrincipalSession, SessionEndReason)> = Vec::new();
+            if let Some(profile) = self.profiles.get(&profile_id) {
+                self.cleanup_browser_for_session(profile, &session_id);
+            }
+            self.record_principal_exit(
+                &session_id,
+                &profile_id,
+                external_principal.as_ref(),
+                exit_status,
+                reason,
+            );
+        }
+    }
 
-        for (profile_id, session_slot) in &self.managed_sessions {
+    /// Take the exited, expired and orphaned sessions out of their slots, each one's end recorded
+    /// by [`Self::end_session_in_slot`]. The sessions stay alive (their processes unkilled) until
+    /// the caller drops them, so a client that sees the process go can always ask why
+    /// (`SessionEnd`).
+    fn take_ended_sessions(
+        managed_sessions: &BTreeMap<ProfileId, Mutex<Vec<ManagedPrincipalSession>>>,
+        completed_sessions: &Mutex<BTreeMap<String, CompletedSession>>,
+        now: Instant,
+    ) -> Vec<EndedSession> {
+        let mut ended = Vec::new();
+        for (profile_id, session_slot) in managed_sessions {
             let mut sessions =
                 super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
             let mut index = 0;
@@ -2586,32 +2626,60 @@ impl AgentRuntime {
                 };
 
                 if let Some(reason) = reason {
-                    to_reap.push((profile_id.clone(), sessions.remove(index), reason));
+                    let exit_status = sessions[index].session.child.try_wait().ok().flatten();
+                    let managed = Self::end_session_in_slot(
+                        completed_sessions,
+                        &mut sessions,
+                        index,
+                        exit_status,
+                        reason,
+                    );
+                    ended.push(EndedSession {
+                        profile_id: profile_id.clone(),
+                        managed,
+                        exit_status,
+                        reason,
+                    });
                 } else {
                     index += 1;
                 }
             }
         }
+        ended
+    }
 
-        for (profile_id, mut taken, reason) in to_reap {
-            let exit_status = taken.session.child.try_wait().ok().flatten();
-            let session_id = taken.session_id.clone();
-            self.record_session_end(&session_id, exit_status, reason);
-            let external_principal = taken.external_principal.clone();
-            // Now the process may go (dropping the session kills it).
-            drop(taken);
+    /// Take the session at `pos` out of its slot `sessions` (whose lock the caller holds), its end
+    /// recorded first in the same critical section. `WaitPrincipal` and `SessionEnd` look in the
+    /// slot and then among the ended sessions, so a session is always in one or the other: a
+    /// session that left its slot before its end was recorded was briefly in neither, and a
+    /// launcher waiting on it got `not_found` for a principal that had simply exited.
+    fn end_session_in_slot(
+        completed_sessions: &Mutex<BTreeMap<String, CompletedSession>>,
+        sessions: &mut Vec<ManagedPrincipalSession>,
+        pos: usize,
+        exit_status: Option<std::process::ExitStatus>,
+        reason: SessionEndReason,
+    ) -> ManagedPrincipalSession {
+        Self::record_end(
+            completed_sessions,
+            &sessions[pos].session_id,
+            exit_status,
+            reason,
+        );
+        sessions.remove(pos)
+    }
 
-            if let Some(profile) = self.profiles.get(&profile_id) {
-                self.cleanup_browser_for_session(profile, &session_id);
-            }
-            self.record_principal_exit(
-                &session_id,
-                &profile_id,
-                external_principal.as_ref(),
-                exit_status,
-                reason,
-            );
+    /// Every session of the slot `sessions` (whose lock the caller holds), each one's end recorded
+    /// with `reason` and no exit status yet ([`Self::end_session_in_slot`]).
+    fn end_all_sessions_in_slot(
+        completed_sessions: &Mutex<BTreeMap<String, CompletedSession>>,
+        sessions: &mut Vec<ManagedPrincipalSession>,
+        reason: SessionEndReason,
+    ) -> Vec<ManagedPrincipalSession> {
+        for managed in sessions.iter() {
+            Self::record_end(completed_sessions, &managed.session_id, None, reason);
         }
+        std::mem::take(sessions)
     }
 
     /// The `principal.exit` record of `managed`, written once, when the session has left
@@ -2658,10 +2726,22 @@ impl AgentRuntime {
         &self,
         session_id: &PrincipalSessionId,
         exit_status: Option<std::process::ExitStatus>,
-        reason: passless_core::agent::SessionEndReason,
+        reason: SessionEndReason,
+    ) {
+        Self::record_end(&self.completed_sessions, session_id, exit_status, reason);
+    }
+
+    fn record_end(
+        completed_sessions: &Mutex<BTreeMap<String, CompletedSession>>,
+        session_id: &PrincipalSessionId,
+        exit_status: Option<std::process::ExitStatus>,
+        reason: SessionEndReason,
     ) {
         let (exit_code, signal) = exit_parts(exit_status);
-        let mut completed_map = self.completed_sessions.lock().unwrap();
+        let mut completed_map = super::lock_order::lock(
+            completed_sessions,
+            super::lock_order::LockLevel::CompletedSessions,
+        );
         Self::prune_completed_before_insert(&mut completed_map);
         completed_map.insert(
             session_id.to_string(),
@@ -2694,7 +2774,10 @@ impl AgentRuntime {
                 ));
             }
         }
-        let completed_map = self.completed_sessions.lock().unwrap();
+        let completed_map = super::lock_order::lock(
+            &self.completed_sessions,
+            super::lock_order::LockLevel::CompletedSessions,
+        );
         match completed_map.get(&session_id.to_string()) {
             Some(completed) => Ok(AdminResponse::SessionEnd(
                 passless_core::agent::SessionEndResponse {
@@ -2711,25 +2794,27 @@ impl AgentRuntime {
     }
 
     fn prune_completed_sessions(&self) {
-        let mut completed_map = self.completed_sessions.lock().unwrap();
+        let mut completed_map = super::lock_order::lock(
+            &self.completed_sessions,
+            super::lock_order::LockLevel::CompletedSessions,
+        );
         Self::prune_completed_before_insert(&mut completed_map);
     }
 
     fn shutdown_all_sessions(&self) {
         for (profile_id, session_slot) in &self.managed_sessions {
-            let ending: Vec<ManagedPrincipalSession> =
-                super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession)
-                    .drain(..)
-                    .collect();
+            let ending = Self::end_all_sessions_in_slot(
+                &self.completed_sessions,
+                &mut super::lock_order::lock(
+                    session_slot,
+                    super::lock_order::LockLevel::ManagedSession,
+                ),
+                SessionEndReason::DaemonShutdown,
+            );
             for managed in ending {
                 info!(
                     "Shutting down principal session {} for profile {}",
                     managed.session_id, profile_id
-                );
-                self.record_session_end(
-                    &managed.session_id,
-                    None,
-                    passless_core::agent::SessionEndReason::DaemonShutdown,
                 );
                 if let Some(profile) = self.profiles.get(profile_id) {
                     self.cleanup_browser_for_session(profile, &managed.session_id);
@@ -3327,22 +3412,21 @@ impl AgentRuntime {
         self.cleanup_all_browsers_for_profile(profile, RevokeReason::AdminRevoked);
 
         if let Some(session_slot) = self.managed_sessions.get(profile_id) {
-            let ending: Vec<ManagedPrincipalSession> =
-                super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession)
-                    .drain(..)
-                    .collect();
+            // Recorded before the processes are killed, so their ends always have a reason.
+            let ending = Self::end_all_sessions_in_slot(
+                &self.completed_sessions,
+                &mut super::lock_order::lock(
+                    session_slot,
+                    super::lock_order::LockLevel::ManagedSession,
+                ),
+                SessionEndReason::ProfileDisabled,
+            );
             for managed in ending {
                 info!(
                     "Disabling profile '{}' terminates session {} (pid {})",
                     profile_id,
                     managed.session_id,
                     managed.session.child.id()
-                );
-                // Recorded before the process is killed, so its end always has a reason.
-                self.record_session_end(
-                    &managed.session_id,
-                    None,
-                    passless_core::agent::SessionEndReason::ProfileDisabled,
                 );
                 self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
                 drop(managed.session);
@@ -4136,7 +4220,14 @@ impl AgentRuntime {
                 .iter()
                 .position(|managed| managed.session_id == *session_id)
             {
-                let managed = sessions.remove(pos);
+                // Recorded before the process is killed, so its end always has a reason.
+                let managed = Self::end_session_in_slot(
+                    &self.completed_sessions,
+                    &mut sessions,
+                    pos,
+                    None,
+                    SessionEndReason::Revoked,
+                );
                 drop(sessions);
                 info!(
                     "Revoking session {} for profile {} (pid {})",
@@ -4152,13 +4243,6 @@ impl AgentRuntime {
                 .build()
                 .attributed_to(managed.external_principal.as_ref());
                 let _ = self.audit_gate.record(revoke_event);
-
-                // Recorded before the process is killed, so its end always has a reason.
-                self.record_session_end(
-                    session_id,
-                    None,
-                    passless_core::agent::SessionEndReason::Revoked,
-                );
 
                 if let Some(profile) = self.profiles.get(profile_id) {
                     self.cleanup_browser_for_session(profile, session_id);
@@ -6127,5 +6211,96 @@ register = "deny"
         assert_eq!(lease_records(&audit_dir, "browser_lease.cleanup").len(), 1);
         assert!(manager.snapshot(&lease_id).is_none(), "the lease is gone");
         assert!(manager.check_expired().is_empty(), "an expiry is seen once");
+    }
+
+    /// A principal session that has already exited (`true`), as the runtime holds it.
+    fn exited_managed_session(profile: &ProfileId) -> ManagedPrincipalSession {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let pid = child.id() as i32;
+        let now = Instant::now();
+        ManagedPrincipalSession {
+            session_id: PrincipalSessionId::new(),
+            profile_id: profile.clone(),
+            session: super::super::launcher::PrincipalSession {
+                child,
+                capability: super::super::launcher::SessionCapability::generate(),
+                identity: super::super::launcher::PeerIdentity::new(
+                    unsafe { libc::getuid() },
+                    unsafe { libc::getgid() },
+                    pid,
+                    0,
+                    String::new(),
+                    super::super::launcher::NamespaceInodes::new(0, 0, 0),
+                ),
+                pidfd: None,
+                proc_root: PathBuf::from("/proc"),
+            },
+            process_digest: super::super::identity::ProcessIdentityDigest::compute(0, 0, 0, &[]),
+            created_at: now,
+            deadline: now + Duration::from_secs(3600),
+            client_pid: std::process::id() as i32,
+            external_principal: None,
+        }
+    }
+
+    /// CI flake of E2E-67: the launcher of a principal that exited at once got `not_found` from
+    /// `WaitPrincipal`, because the reaper took the session out of its slot and recorded its end
+    /// only after releasing the slot. Here the reaper finds the end table held: whatever it does
+    /// until it can record the end, the session must still be in its slot (it holds the slot
+    /// meanwhile), never in neither place.
+    #[test]
+    fn a_reaped_session_stays_in_its_slot_until_its_end_is_recorded() {
+        let profile = ProfileId::new("coding").unwrap();
+        let managed = exited_managed_session(&profile);
+        let session_id = managed.session_id.clone();
+        let slots = BTreeMap::from([(profile.clone(), Mutex::new(vec![managed]))]);
+        let completed = Mutex::new(BTreeMap::new());
+
+        let ended = std::thread::scope(|scope| {
+            let held = completed.lock().unwrap();
+            let reaper = scope
+                .spawn(|| AgentRuntime::take_ended_sessions(&slots, &completed, Instant::now()));
+
+            let slot = &slots[&profile];
+            let in_slot = |sessions: &Vec<ManagedPrincipalSession>| {
+                sessions.iter().any(|m| m.session_id == session_id)
+            };
+            // Until the reaper has the slot, then for a while after: the session never leaves it
+            // while its end cannot be recorded.
+            let started = Instant::now();
+            let mut reaper_since: Option<Instant> = None;
+            loop {
+                match slot.try_lock() {
+                    Ok(sessions) => assert!(
+                        in_slot(&sessions),
+                        "the session left its slot before its end was recorded"
+                    ),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let since = *reaper_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(100) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => panic!("{e}"),
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the reaper never took the slot"
+                );
+                std::thread::yield_now();
+            }
+            drop(held);
+            reaper.join().unwrap()
+        });
+
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].managed.session_id, session_id);
+        assert_eq!(ended[0].reason, SessionEndReason::Exited);
+        assert!(slots[&profile].lock().unwrap().is_empty());
+        let completed = completed.lock().unwrap();
+        let end = &completed[&session_id.to_string()];
+        assert_eq!(end.reason, SessionEndReason::Exited);
+        assert_eq!((end.exit_code, end.signal), (Some(0), None));
     }
 }
