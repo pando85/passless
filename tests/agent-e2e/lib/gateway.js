@@ -44,8 +44,6 @@ const DEFAULT_TOOLS = PLAYWRIGHT_TOOLS;
  * @param {string[]} [o.allowTools]          `--allow-tool` each (replaces the default server's allowlist)
  * @param {boolean} [o.withAccessTool]       `--with-access-tool`
  * @param {Array<{id:string,profile:string,server?:string}>} [o.tokens]  tokens created before the gateway starts; their values are in `gw.tokens[id]`
- * @param {string} [o.externalPrincipal]     `PASSLESS_AGENT_EXTERNAL_PRINCIPAL` in the gateway's environment, which every
- *                                           wrapper inherits and asserts on its `LaunchPrincipal` (e.g. `token:agent1`)
  */
 async function startGateway(stack, o = {}) {
   const { env } = stack;
@@ -61,7 +59,6 @@ async function startGateway(stack, o = {}) {
     PATH: `${npxOnPath(stack)}:${stack.daemon.cliEnv.PATH}`,
     RUST_LOG: 'info,raa_gateway=debug',
     RUST_LOG_STYLE: 'never',
-    ...(o.externalPrincipal ? { PASSLESS_AGENT_EXTERNAL_PRINCIPAL: o.externalPrincipal } : {}),
   };
   const tokenCli = (...args) => execFileSync(bins.gateway, ['token', ...args, '--tokens', tokensPath], { env: gwEnv, encoding: 'utf8', timeout: 30000 });
 

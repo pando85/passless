@@ -5,7 +5,8 @@ const { toolText } = require('../lib/adapters');
 const { snapshotRef, snapshotStatus, footprint, assertEnded } = require('../lib/gateway');
 
 const profiles = { remote: { mode: 'same-user', rules: [{ rp: 'rp-a.test', authenticate: 'allow', register: 'allow' }] } };
-const LABEL = 'token:agent1';
+const TOKENS = ['agent1', 'agent2'];
+const label = id => `token:${id}`;
 
 /** Poll the page's status line through `browser_snapshot` until it leaves "Working"; returns it. */
 async function settledStatus(client, what) {
@@ -19,108 +20,130 @@ async function settledStatus(client, what) {
   return last;
 }
 
-// Catalogue E2E-72 (RAA V1-A, V1-B): one token followed from the gateway's audit through the daemon's. The gateway runs
-// with `PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:agent1`, which its wrapper inherits and asserts on `LaunchPrincipal`. Through
-// the gateway the agent registers a passkey and signs in with it, then ends the session with DELETE. Then:
-//   - the gateway's audit has one session for token `agent1`;
-//   - while the session runs, `agent-admin principals list` and `show` name the label;
-//   - the daemon's audit has one `principal.launch` and, after DELETE, one `principal.exit` for the session (same
-//     `principal_session_id_hash`), each carrying `external_principal = token:agent1`;
-//   - the browser lease records, the reservations (`policy.allow`) and terminal records of both signatures carry it too;
-//   - records that belong to no session (`daemon.start`) do not; every record is schema version 7.
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-72', title: 'raa-gateway: the token is the external principal of every daemon audit record of its session, launch to exit', ci: true, timeoutMs: 240000 }, async ctx => {
-  const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
-  const rp = stack.rp.a;
-  const gw = await stack.gateway({ tokens: [{ id: 'agent1', profile: 'remote' }], externalPrincipal: LABEL });
-  const client = gw.client(gw.tokens.agent1);
+/** An initialized gateway session of `token` with a `call(name, args)` that fails on a tool error and `el()` for snapshot refs. */
+async function session(gw, token) {
+  const client = gw.client(gw.tokens[token]);
+  await client.initialize();
+  const clickProps = (await client.listTools()).find(t => t.name === 'browser_click').inputSchema?.properties || {};
+  const refKey = 'target' in clickProps ? 'target' : 'ref';
   const call = async (name, args, timeoutMs) => {
     const res = await client.callTool(name, args, timeoutMs);
-    assert.ok(!res.isError, `${name}: ${toolText(res).slice(0, 800)}`);
+    assert.ok(!res.isError, `${token}: ${name}: ${toolText(res).slice(0, 800)}`);
     return toolText(res);
   };
-
-  await client.initialize();
-  const listed = await client.listTools();
-  const clickProps = listed.find(t => t.name === 'browser_click').inputSchema?.properties || {};
-  const refKey = 'target' in clickProps ? 'target' : 'ref';
   const el = (page, role, name) => ({ element: name, [refKey]: snapshotRef(page, role, name) });
+  /** At `/login`: type alice and press `button`; returns the settled status line. */
+  const passkey = async (origin, button, firstNav) => {
+    await call('browser_navigate', { url: `${origin}/login` }, firstNav ? 120000 : 60000);
+    const page = await call('browser_snapshot', {});
+    await call('browser_type', { ...el(page, 'textbox', 'Username'), text: 'alice' });
+    await call('browser_click', el(page, 'button', button));
+    return settledStatus(client, `${token}: ${button}`);
+  };
+  return { client, passkey };
+}
 
-  // ---- register, then sign in: two signatures by the token's session.
-  await call('browser_navigate', { url: `${rp.origin}/login` }, 120000);
-  let page = await call('browser_snapshot', {});
-  await call('browser_type', { ...el(page, 'textbox', 'Username'), text: 'alice' });
-  await call('browser_click', el(page, 'button', 'Create passkey'));
-  assert.equal(await settledStatus(client, 'registration'), 'Passkey created for alice');
-  await call('browser_navigate', { url: `${rp.origin}/login` }, 60000);
-  page = await call('browser_snapshot', {});
-  await call('browser_type', { ...el(page, 'textbox', 'Username'), text: 'alice' });
-  await call('browser_click', el(page, 'button', 'Sign in with passkey'));
-  assert.equal(await settledStatus(client, 'sign-in'), 'Signed in as alice');
-  assert.equal(rp.authentications.length, 1);
-  assert.equal(rp.authentications[0].ok, true, `RP verification failed: ${rp.authentications[0].error}`);
+// Catalogue E2E-72 (RAA V1-A, V1-B): two tokens on one gateway, each followed from the gateway's audit through the daemon's.
+// The gateway labels every wrapper it spawns with `PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<id>`, which the wrapper asserts
+// on `LaunchPrincipal`. Tokens `agent1` and `agent2` each open a session, both live at once, each with its own browser
+// (`browser_scope = "session"`): agent1 registers a passkey and signs in with it, agent2 signs in with it; both end with
+// DELETE. Then:
+//   - the gateway's audit has one session per token;
+//   - while both run, `agent-admin principals list` and `show` name each session's label;
+//   - the daemon's audit has one `principal.launch` and one `principal.exit` per session (same `principal_session_id_hash`),
+//     each carrying its own token's label; the session's browser lease records carry it too, in order launch, lease,
+//     signatures, exit;
+//   - the reservations (`policy.allow`) and terminal records are attributed per token: agent1 register and authenticate,
+//     agent2 authenticate;
+//   - records that belong to no session (`daemon.start`) carry no label; every record is schema version 7.
+// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
+scenario({ id: 'E2E-72', title: 'raa-gateway: each token is the external principal of every daemon audit record of its own session, launch to exit', ci: true, timeoutMs: 240000 }, async ctx => {
+  const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles, browserScope: 'session' });
+  const rp = stack.rp.a;
+  const gw = await stack.gateway({ tokens: TOKENS.map(id => ({ id, profile: 'remote' })) });
+  const s1 = await session(gw, 'agent1');
+  const s2 = await session(gw, 'agent2');
 
-  // ---- the administrative view names the label of the live session.
+  // ---- agent1 registers and signs in, agent2 signs in: three signatures, two sessions live at once.
+  assert.equal(await s1.passkey(rp.origin, 'Create passkey', true), 'Passkey created for alice');
+  assert.equal(await s1.passkey(rp.origin, 'Sign in with passkey'), 'Signed in as alice');
+  assert.equal(await s2.passkey(rp.origin, 'Sign in with passkey', true), 'Signed in as alice');
+  assert.equal(rp.authentications.length, 2);
+  assert.ok(rp.authentications.every(a => a.ok), `RP verification failed: ${JSON.stringify(rp.authentications)}`);
+
+  // ---- the administrative view names the label of each live session.
   const fp = await footprint(stack, gw, 'remote');
-  assert.equal(fp.sessions.length, 1, `one principal session: ${JSON.stringify(fp.sessions)}`);
+  assert.equal(fp.sessions.length, 2, `two principal sessions: ${JSON.stringify(fp.sessions)}`);
+  assert.equal(fp.leases.length, 2, `a browser lease per session: ${JSON.stringify(fp.leases)}`);
   const list = await stack.daemon.adminJson('principals', 'list', '--profile', 'remote');
-  assert.deepEqual(list.sessions.map(s => s.external_principal), [LABEL], JSON.stringify(list));
-  const show = await stack.daemon.adminJson('principals', 'show', fp.sessions[0]);
-  assert.equal(show.external_principal, LABEL, JSON.stringify(show));
+  assert.deepEqual(list.sessions.map(s => s.external_principal).sort(), TOKENS.map(label), JSON.stringify(list));
+  for (const s of list.sessions) {
+    const show = await stack.daemon.adminJson('principals', 'show', s.session_id);
+    assert.equal(show.external_principal, s.external_principal, JSON.stringify(show));
+  }
 
-  // ---- DELETE ends the session; its exit is audited.
-  assert.equal(await client.close(), 204, 'DELETE /mcp');
+  // ---- DELETE ends both sessions; their exits are audited.
+  assert.equal(await s1.client.close(), 204, 'DELETE /mcp (agent1)');
+  assert.equal(await s2.client.close(), 204, 'DELETE /mcp (agent2)');
   await assertEnded(stack, fp, 'DELETE');
   let audit = [];
-  await waitFor('the daemon to audit principal.exit', async () => {
+  await waitFor('the daemon to audit both principal.exit', async () => {
     audit = auditEvents(await stack.daemon.audit());
-    return audit.some(e => e.kind === 'principal.exit');
+    return audit.filter(e => e.kind === 'principal.exit').length >= 2;
   }, { timeoutMs: 30000, intervalMs: 500 });
+  for (const id of fp.sessions) assert.ok(!JSON.stringify(audit).includes(id), 'a session ID itself is never recorded');
 
-  // ---- the gateway's side: one session, for token agent1.
-  const gwAudit = gw.audit();
-  assert.deepEqual(gwAudit.filter(e => e.event === 'session_start').map(e => [e.token_id, e.outcome]), [['agent1', 'ok']]);
+  // ---- the gateway's side: one session per token.
+  const gwStarts = gw.audit().filter(e => e.event === 'session_start').map(e => [e.token_id, e.outcome]);
+  assert.deepEqual(gwStarts.sort(), TOKENS.map(id => [id, 'ok']), JSON.stringify(gwStarts));
 
-  // ---- the daemon's side: launch and exit of that one session, both attributed.
+  // ---- the daemon's side, per token: launch, lease, signatures and exit of its own session, all carrying its label.
   const launches = audit.filter(e => e.kind === 'principal.launch');
   const exits = audit.filter(e => e.kind === 'principal.exit');
-  assert.equal(launches.length, 1, `one principal.launch: ${JSON.stringify(launches)}`);
-  assert.equal(exits.length, 1, `one principal.exit: ${JSON.stringify(exits)}`);
-  const [launch] = launches;
-  const [exit] = exits;
-  assert.equal(launch.external_principal, LABEL, JSON.stringify(launch));
-  assert.equal(launch.profile_id, 'remote');
-  assert.match(launch.principal_session_id_hash, /^[0-9a-f]{16,}$/, JSON.stringify(launch));
-  assert.ok(!JSON.stringify(audit).includes(fp.sessions[0]), 'the session ID itself is never recorded');
-  assert.equal(exit.external_principal, LABEL, JSON.stringify(exit));
-  assert.equal(exit.principal_session_id_hash, launch.principal_session_id_hash, 'the exit names the launched session');
-  assert.ok(['exited', 'terminated', 'revoked', 'client_gone'].includes(exit.reason), `exit reason: ${JSON.stringify(exit)}`);
-  assert.ok(audit.indexOf(launch) < audit.indexOf(exit), 'launch before exit');
-
-  // ---- the browser lease, both reservations and both terminal records carry the label.
-  const leaseKinds = ['browser_lease.launch', 'browser_lease.revoke', 'browser_lease.cleanup'];
-  for (const kind of leaseKinds) {
-    const records = audit.filter(e => e.kind === kind && fp.leases.includes(e.lease_id));
-    assert.equal(records.length, 1, `one ${kind}: ${JSON.stringify(records)}`);
-    assert.equal(records[0].external_principal, LABEL, `${kind}: ${JSON.stringify(records[0])}`);
-  }
+  assert.deepEqual(launches.map(e => e.external_principal).sort(), TOKENS.map(label), JSON.stringify(launches));
+  assert.equal(exits.length, 2, `two principal.exit: ${JSON.stringify(exits)}`);
   const allows = policyEvents(audit, 'policy.allow').filter(e => e.profile_id === 'remote');
-  assert.deepEqual(allows.map(e => e.action).sort(), ['authenticate', 'register'], JSON.stringify(allows));
-  const terminals = policyEvents(audit, 'operation.terminal').filter(e => allows.some(a => a.request_id === e.request_id));
-  assert.equal(terminals.length, 2, JSON.stringify(terminals));
-  for (const e of [...allows, ...terminals]) {
-    assert.equal(e.external_principal, LABEL, `${e.kind} ${e.action}: ${JSON.stringify(e)}`);
-  }
-  assert.ok(terminals.every(e => e.result === 'success'), JSON.stringify(terminals));
-  const between = audit.slice(audit.indexOf(launch), audit.indexOf(exit) + 1);
-  for (const e of [...allows, ...terminals]) assert.ok(between.includes(e), `${e.kind} lies between launch and exit`);
+  const terminals = policyEvents(audit, 'operation.terminal');
+  assert.equal(allows.length, 3, JSON.stringify(allows));
+  const expectedActions = { agent1: ['authenticate', 'register'], agent2: ['authenticate'] };
+  for (const id of TOKENS) {
+    const want = label(id);
+    const launch = launches.find(e => e.external_principal === want);
+    assert.equal(launch.profile_id, 'remote');
+    assert.match(launch.principal_session_id_hash, /^[0-9a-f]{16,}$/, JSON.stringify(launch));
+    const hash = launch.principal_session_id_hash;
+    const exit = exits.find(e => e.principal_session_id_hash === hash);
+    assert.ok(exit, `${id}: the exit names the launched session: ${JSON.stringify(exits)}`);
+    assert.equal(exit.external_principal, want, JSON.stringify(exit));
+    assert.ok(['exited', 'terminated', 'revoked', 'client_gone'].includes(exit.reason), `${id}: exit reason: ${JSON.stringify(exit)}`);
+    const ofSession = audit.filter(e => e.principal_session_id_hash === hash);
+    assert.ok(ofSession.every(e => e.external_principal === want), `${id}: ${JSON.stringify(ofSession)}`);
 
-  // ---- every record of the session carries it; daemon records do not; one schema version.
+    // Its browser lease: launch, revoke and cleanup, all labelled, after the session's launch and before its exit.
+    const leaseLaunch = audit.find(e => e.kind === 'browser_lease.launch' && fp.leases.includes(e.lease_id) && e.external_principal === want);
+    assert.ok(leaseLaunch, `${id}: a browser lease of its own: ${JSON.stringify(audit.filter(e => e.kind === 'browser_lease.launch'))}`);
+    for (const kind of ['browser_lease.launch', 'browser_lease.revoke', 'browser_lease.cleanup']) {
+      const records = audit.filter(e => e.kind === kind && e.lease_id === leaseLaunch.lease_id);
+      assert.equal(records.length, 1, `${id}: one ${kind}: ${JSON.stringify(records)}`);
+      assert.equal(records[0].external_principal, want, `${id}: ${kind}: ${JSON.stringify(records[0])}`);
+    }
+
+    // Its signatures: reservations and terminal records, attributed to it alone, between the lease and the exit.
+    const mine = allows.filter(e => e.external_principal === want);
+    assert.deepEqual(mine.map(e => e.action).sort(), expectedActions[id], `${id}: ${JSON.stringify(mine)}`);
+    const myTerminals = terminals.filter(e => mine.some(a => a.request_id === e.request_id));
+    assert.equal(myTerminals.length, mine.length, `${id}: ${JSON.stringify(myTerminals)}`);
+    assert.ok(myTerminals.every(e => e.result === 'success' && e.external_principal === want), `${id}: ${JSON.stringify(myTerminals)}`);
+    const at = e => audit.indexOf(e);
+    for (const e of [...mine, ...myTerminals]) {
+      assert.ok(at(leaseLaunch) < at(e) && at(e) < at(exit), `${id}: ${e.kind} ${e.action} lies between its lease and its exit`);
+    }
+    assert.ok(at(launch) < at(leaseLaunch), `${id}: launch before lease`);
+  }
+
+  // ---- labelled records carry one of the two labels; daemon records carry none; one schema version.
   const attributed = audit.filter(e => e.external_principal !== undefined);
-  assert.ok(attributed.every(e => e.external_principal === LABEL), JSON.stringify(attributed.filter(e => e.external_principal !== LABEL)));
-  const sessionHash = launch.principal_session_id_hash;
-  const ofSession = audit.filter(e => e.principal_session_id_hash === sessionHash);
-  assert.ok(ofSession.every(e => e.external_principal === LABEL), JSON.stringify(ofSession));
+  assert.ok(attributed.every(e => TOKENS.map(label).includes(e.external_principal)), JSON.stringify(attributed));
   const daemonRecords = audit.filter(e => /^daemon\./.test(e.kind));
   assert.ok(daemonRecords.length >= 1, 'daemon.start is audited');
   assert.ok(daemonRecords.every(e => !('external_principal' in e)), JSON.stringify(daemonRecords));
@@ -128,30 +151,40 @@ scenario({ id: 'E2E-72', title: 'raa-gateway: the token is the external principa
   assert.deepEqual(versions, [7], `one schema version: ${versions}`);
 });
 
-// E2E-72/unlabelled: without the variable, the same gateway session still gets principal.launch and principal.exit (the
+// E2E-72/unlabelled: the wrapper started directly over stdio (`passless agent mcp playwright`, as a local MCP client
+// does), without `PASSLESS_AGENT_EXTERNAL_PRINCIPAL`: its session still gets principal.launch and principal.exit (the
 // wrapper's sessions were missing them before schema 7), and no daemon record carries an external principal.
-scenario({ id: 'E2E-72/unlabelled', title: 'raa-gateway without an external principal: launch and exit are audited, no record is attributed', ci: true, timeoutMs: 180000 }, async ctx => {
+scenario({ id: 'E2E-72/unlabelled', title: 'agent mcp over stdio without an external principal: launch and exit are audited, no record is attributed', ci: true, timeoutMs: 180000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
-  const gw = await stack.gateway({ tokens: [{ id: 'agent1', profile: 'remote' }] });
-  const client = gw.client(gw.tokens.agent1);
-  await client.initialize();
-  const nav = await client.callTool('browser_navigate', { url: `${stack.rp.a.origin}/sw` }, 120000);
+  assert.ok(!('PASSLESS_AGENT_EXTERNAL_PRINCIPAL' in stack.daemon.cliEnv), 'the wrapper is given no external principal');
+  const mcp = stack.adapter('playwright', { profile: 'remote' });
+  await mcp.client.initialize();
+  const nav = await mcp.client.callTool('browser_navigate', { url: `${stack.rp.a.origin}/sw` }, 120000);
   assert.ok(!nav.isError, `browser_navigate: ${toolText(nav).slice(0, 600)}`);
-  const fp = await footprint(stack, gw, 'remote');
   const list = await stack.daemon.adminJson('principals', 'list', '--profile', 'remote');
   assert.ok(list.sessions.length === 1 && !('external_principal' in list.sessions[0]), JSON.stringify(list));
+  const [sessionId] = list.sessions.map(s => s.session_id);
 
-  assert.equal(await client.close(), 204, 'DELETE /mcp');
-  await assertEnded(stack, fp, 'DELETE');
+  // End the wrapper as its MCP client would: close its stdin.
+  const child = mcp.client.child;
+  const exited = child.exitCode !== null ? Promise.resolve() : new Promise(r => child.once('exit', r));
+  child.stdin.end();
+  await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error(`the wrapper did not exit on stdin EOF: ${mcp.client.stderr.slice(-600)}`)), 30000))]);
   let audit = [];
-  await waitFor('the daemon to audit principal.exit', async () => {
+  await waitFor('the daemon to drop the session and audit principal.exit', async () => {
+    const live = (await stack.daemon.adminJson('principals', 'list', '--profile', 'remote')).sessions;
     audit = auditEvents(await stack.daemon.audit());
-    return audit.some(e => e.kind === 'principal.exit');
+    return live.length === 0 && audit.some(e => e.kind === 'principal.exit');
   }, { timeoutMs: 30000, intervalMs: 500 });
   const launches = audit.filter(e => e.kind === 'principal.launch');
   const exits = audit.filter(e => e.kind === 'principal.exit');
   assert.equal(launches.length, 1, JSON.stringify(launches));
   assert.equal(exits.length, 1, JSON.stringify(exits));
+  assert.equal(launches[0].profile_id, 'remote');
   assert.equal(exits[0].principal_session_id_hash, launches[0].principal_session_id_hash);
+  assert.ok(audit.indexOf(launches[0]) < audit.indexOf(exits[0]), 'launch before exit');
+  assert.ok(!JSON.stringify(audit).includes(sessionId), 'the session ID itself is never recorded');
+  assert.ok(audit.some(e => e.kind === 'browser_lease.launch'), 'the session launched a browser');
   assert.deepEqual(audit.filter(e => 'external_principal' in e), [], 'no record is attributed');
+  assert.deepEqual([...new Set(audit.map(e => e.v))], [7], 'one schema version');
 });

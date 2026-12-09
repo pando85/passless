@@ -206,15 +206,16 @@ core flows on every browser, headed and headless.
 ## Remote MCP gateway (RAA POC)
 
 E2E-68 to 71 run `tools/raa-gateway` (`docs/plans/raa-poc.md`) in front of the real `passless agent mcp playwright`, port
-mode only. `stack.gateway({ tokens, server, idleTimeout, allowTools, withAccessTool, externalPrincipal })` (`lib/gateway.js`) creates the tokens with
+mode only. `stack.gateway({ tokens, server, idleTimeout, allowTools, withAccessTool })` (`lib/gateway.js`) creates the tokens with
 `raa-gateway token create` and starts `serve` on `127.0.0.1:0` with the daemon's hermetic environment and `bin/npx` first on
-`PATH`; its token file is in `work/`, its audit and log in `logs/`. `externalPrincipal` sets
-`PASSLESS_AGENT_EXTERNAL_PRINCIPAL` in the gateway's environment, which every wrapper inherits. `gw.client(token)` is an HTTP MCP client.
+`PATH`; its token file is in `work/`, its audit and log in `logs/`. The gateway labels each wrapper it spawns with
+`PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<id>`. `gw.client(token)` is an HTTP MCP client.
 E2E-68: 401 without a valid token, sessions bound to their token (404), revocation ends the live session; E2E-69: tool
 allowlist (hidden, refused, audited, never forwarded); E2E-70: register and sign in at `/login` using navigate, type, click
 and snapshot only; E2E-71: `DELETE /mcp` and the idle timeout end the wrapper, principal session and browser; E2E-72 (RAA
-V1): the daemon audit attributes `principal.launch`, the lease, both signatures and `principal.exit` of a token's session to
-`token:<id>`. All are in the CI subset (5 to 10 s each). E2E-75 (local, like E2E-36) runs `serve --server chrome-devtools` in front of the real
+V1): two tokens, one session each, and the daemon audit attributes `principal.launch`, the lease, the signatures and
+`principal.exit` of each session to its own `token:<id>`; E2E-72/unlabelled runs `agent mcp playwright` over stdio without a
+label: launch and exit are audited, no record is attributed. All are in the CI subset (5 to 10 s each). E2E-75 (local, like E2E-36) runs `serve --server chrome-devtools` in front of the real
 `passless agent mcp chrome-devtools`: the filtered tool list, `evaluate_script` and `navigate_page.initScript` refused, the
 external principal in the wrapper's environment, and a passkey sign-in with navigate, snapshot, fill and click only.
 
