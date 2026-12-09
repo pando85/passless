@@ -28,6 +28,17 @@ idle_timeout = 900
 # (passless config) applies too.
 max_sessions_per_token = 1
 
+# Live sessions of all tokens together (over it: 503). Each is a Chromium of a few hundred MB in
+# this container; the gateway's default is 32.
+max_sessions = 8
+
+# Environment of the MCP server wrappers: the gateway clears it and passes a fixed list (PATH,
+# HOME, LANG, LC_*, TZ, XDG_*, PASSLESS_*, PLAYWRIGHT_BROWSERS_PATH, CHROME_DEVTOOLS_MCP_*, ...;
+# tools/raa-gateway/README.md, "Wrapper processes"), which is all the image needs. Name extra
+# variables here. The browser is the daemon's and does not get them.
+pass_env = []
+# pass_env = ["HTTPS_PROXY", "NO_PROXY"]
+
 # Browser origins allowed to call the gateway. Requests without `Origin` (Claude Code and other
 # non-browser MCP clients) are accepted; a request with any other Origin gets 403.
 allowed_origins = []
