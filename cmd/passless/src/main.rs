@@ -172,9 +172,11 @@ fn run_with_service<
     uhid: UhidDevice,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
-    run_with_service_inner(service, uhid, shutdown, None)
+    run_with_service_inner(service, Some(uhid), shutdown, None)
 }
 
+/// The agent daemon's main loop. Without a UHID device (agents-only mode, ADR 0015) there is no
+/// human CTAP loop: it waits for shutdown while the agent runtime serves.
 #[cfg(feature = "agent")]
 fn run_with_service_and_lock<
     S: CredentialStorage + 'static,
@@ -182,7 +184,7 @@ fn run_with_service_and_lock<
     K: CredentialKeyProvider + Send + Sync + 'static,
 >(
     service: AuthenticatorService<S, P, K>,
-    uhid: UhidDevice,
+    uhid: Option<UhidDevice>,
     shutdown: Arc<AtomicBool>,
     operation_lock: Arc<Mutex<()>>,
 ) -> Result<()> {
@@ -203,7 +205,8 @@ fn spawn_agent_runtime(
     uv_config: passless_core::config::UvConfig,
     shutdown: Arc<AtomicBool>,
     config_source: Option<agent::runtime::AgentConfigSource>,
-) -> Option<std::thread::JoinHandle<()>> {
+    agents_only: bool,
+) -> Option<std::thread::JoinHandle<Result<()>>> {
     let shutdown_for_runtime = shutdown.clone();
     match std::thread::Builder::new()
         .name("agent-runtime-bootstrap".to_string())
@@ -221,24 +224,44 @@ fn spawn_agent_runtime(
                 shutdown_for_runtime.clone(),
                 config_source,
                 notification::human_path_is_automatic(),
+                agents_only,
             ) {
                 Ok(runtime) => {
                     while !shutdown_for_runtime.load(Ordering::Relaxed) {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     runtime.shutdown();
+                    Ok(())
+                }
+                Err(e) if agents_only => {
+                    // Nothing else to serve: stop the daemon instead of idling.
+                    error!(
+                        "Agent subsystem failed to start: {}; agents-only daemon stops",
+                        e
+                    );
+                    shutdown_for_runtime.store(true, Ordering::Relaxed);
+                    Err(Error::Other(format!(
+                        "agent subsystem failed to start: {}",
+                        e
+                    )))
                 }
                 Err(e) => {
                     warn!(
                         "Agent subsystem failed to start: {}; human path remains available",
                         e
                     );
+                    Ok(())
                 }
             }
         }) {
         Ok(handle) => {
             debug!("Agent runtime initialization started in background");
             Some(handle)
+        }
+        Err(e) if agents_only => {
+            error!("Failed to start agent initialization thread: {}", e);
+            shutdown.store(true, Ordering::Relaxed);
+            None
         }
         Err(e) => {
             warn!(
@@ -250,12 +273,16 @@ fn spawn_agent_runtime(
     }
 }
 
+/// Join the agent runtime thread. Its error is the agents-only daemon's start failure.
 #[cfg(feature = "agent")]
-fn join_agent_runtime(handle: Option<std::thread::JoinHandle<()>>) {
-    if let Some(handle) = handle
-        && handle.join().is_err()
-    {
-        warn!("Agent runtime thread panicked during shutdown");
+fn join_agent_runtime(handle: Option<std::thread::JoinHandle<Result<()>>>) -> Result<()> {
+    match handle.map(|handle| handle.join()) {
+        None | Some(Ok(Ok(()))) => Ok(()),
+        Some(Ok(Err(e))) => Err(e),
+        Some(Err(_)) => {
+            warn!("Agent runtime thread panicked during shutdown");
+            Ok(())
+        }
     }
 }
 
@@ -265,11 +292,15 @@ fn run_with_service_inner<
     K: CredentialKeyProvider + Send + Sync + 'static,
 >(
     mut service: AuthenticatorService<S, P, K>,
-    uhid: UhidDevice,
+    uhid: Option<UhidDevice>,
     shutdown: Arc<AtomicBool>,
     operation_lock: Option<Arc<Mutex<()>>>,
 ) -> Result<()> {
     info!("{}", service.storage_info());
+
+    let Some(uhid) = uhid else {
+        return wait_agents_only(service, shutdown);
+    };
 
     register_yubikey_credential_mgmt(&mut service);
 
@@ -321,6 +352,35 @@ fn run_with_service_inner<
     }
 }
 
+/// Agents-only mode (ADR 0015): no UHID device and no human CTAP loop. The agent runtime serves on
+/// its own threads; this keeps the human storage's credential cache cleanup and waits for shutdown.
+fn wait_agents_only<
+    S: CredentialStorage + 'static,
+    P: PinStorage + 'static,
+    K: CredentialKeyProvider + Send + Sync + 'static,
+>(
+    service: AuthenticatorService<S, P, K>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    info!("Agents-only daemon is running: no UHID device, no human authenticator");
+    info!("Press Ctrl+C to stop");
+
+    let cleanup_interval = WorkerConfig::default().cache_cleanup_interval;
+    let mut last_cleanup = std::time::Instant::now();
+    while !shutdown.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if last_cleanup.elapsed() >= cleanup_interval {
+            storage::lock_shared_storage(&service.storage).cleanup_expired_cache();
+            last_cleanup = std::time::Instant::now();
+        }
+    }
+
+    info!("Shutdown signal received, cleaning up...");
+    storage::lock_shared_storage(&service.storage).cleanup_expired_cache();
+    info!("Agents-only daemon stopped");
+    Ok(())
+}
+
 const UHID_ERROR_MESSAGE: &str = "Make sure you have the uhid kernel module loaded and proper permissions.\n\
 Run the following commands as root:\n\
   modprobe uhid\n\
@@ -369,9 +429,23 @@ fn run() -> Result<()> {
         return commands::config_check::dispatch(&mut args, config_path);
     }
 
+    if let Some(Commands::Crypto {
+        action:
+            passless_core::config::CryptoAction::Audit {
+                inspect_credentials,
+                by_rp,
+                output,
+            },
+    }) = &args.command
+    {
+        let options = (*inspect_credentials, *by_rp, *output);
+        return commands::crypto::audit(&mut args, options.0, options.1, options.2);
+    }
+
     // Handle subcommands first
     if let Some(command) = &args.command {
         return match command {
+            Commands::Crypto { .. } => unreachable!("handled above"),
             Commands::Config { action } => match action {
                 ConfigAction::Check { .. } => unreachable!("handled above"),
                 ConfigAction::Print => {
@@ -639,33 +713,41 @@ fn run() -> Result<()> {
             debug!("Daemon locks acquired");
 
             let shutdown = Arc::new(AtomicBool::new(false));
+            let agents_only = config.agents_only;
 
-            info!("Creating UHID device...");
+            let uhid = if agents_only {
+                info!("Agents-only mode: no UHID device is created");
+                None
+            } else {
+                info!("Creating UHID device...");
 
-            #[cfg(debug_assertions)]
-            let (vendor_id, product_id) = {
-                let vendor_id = std::env::var("PASSLESS_TEST_VENDOR_ID").ok().and_then(|s| {
-                    let s = s.strip_prefix("0x").unwrap_or(&s);
-                    u16::from_str_radix(s, 16).ok()
-                });
-                let product_id = std::env::var("PASSLESS_TEST_PRODUCT_ID")
-                    .ok()
-                    .and_then(|s| {
+                #[cfg(debug_assertions)]
+                let (vendor_id, product_id) = {
+                    let vendor_id = std::env::var("PASSLESS_TEST_VENDOR_ID").ok().and_then(|s| {
                         let s = s.strip_prefix("0x").unwrap_or(&s);
                         u16::from_str_radix(s, 16).ok()
                     });
-                (vendor_id, product_id)
+                    let product_id = std::env::var("PASSLESS_TEST_PRODUCT_ID")
+                        .ok()
+                        .and_then(|s| {
+                            let s = s.strip_prefix("0x").unwrap_or(&s);
+                            u16::from_str_radix(s, 16).ok()
+                        });
+                    (vendor_id, product_id)
+                };
+
+                #[cfg(not(debug_assertions))]
+                let (vendor_id, product_id) = (Some(0x15d9), Some(0x0a37));
+
+                Some(
+                    UhidDevice::create_fido_device_with_ids(None, vendor_id, product_id, None)
+                        .map_err(|e| Error::Uhid(format!("{:?}", e)))
+                        .inspect_err(|_e| {
+                            error!("Failed to create UHID device");
+                            error!("\n{}", UHID_ERROR_MESSAGE);
+                        })?,
+                )
             };
-
-            #[cfg(not(debug_assertions))]
-            let (vendor_id, product_id) = (Some(0x15d9), Some(0x0a37));
-
-            let uhid = UhidDevice::create_fido_device_with_ids(None, vendor_id, product_id, None)
-                .map_err(|e| Error::Uhid(format!("{:?}", e)))
-                .inspect_err(|_e| {
-                    error!("Failed to create UHID device");
-                    error!("\n{}", UHID_ERROR_MESSAGE);
-                })?;
 
             let shutdown_clone = shutdown.clone();
             let ctrlc_pressed = Arc::new(AtomicBool::new(false));
@@ -722,11 +804,11 @@ fn run() -> Result<()> {
                         uv_config,
                         shutdown.clone(),
                         agent_config_source.clone(),
+                        agents_only,
                     );
 
                     let result = run_with_service_and_lock(service, uhid, shutdown, operation_lock);
-                    join_agent_runtime(agent_runtime);
-                    result
+                    result.and(join_agent_runtime(agent_runtime))
                 }
                 BackendConfig::Pass {
                     store_path,
@@ -774,11 +856,11 @@ fn run() -> Result<()> {
                         uv_config,
                         shutdown.clone(),
                         agent_config_source.clone(),
+                        agents_only,
                     );
 
                     let result = run_with_service_and_lock(service, uhid, shutdown, operation_lock);
-                    join_agent_runtime(agent_runtime);
-                    result
+                    result.and(join_agent_runtime(agent_runtime))
                 }
                 #[cfg(feature = "tpm")]
                 BackendConfig::Tpm {
@@ -824,12 +906,12 @@ fn run() -> Result<()> {
                             uv_config,
                             shutdown.clone(),
                             agent_config_source.clone(),
+                            agents_only,
                         );
 
                         let result =
                             run_with_service_and_lock(service, uhid, shutdown, operation_lock);
-                        join_agent_runtime(agent_runtime);
-                        result
+                        result.and(join_agent_runtime(agent_runtime))
                     } else {
                         let storage = TpmStorageAdapter::new_with_options(
                             path.clone().into(),
@@ -861,12 +943,12 @@ fn run() -> Result<()> {
                             uv_config,
                             shutdown.clone(),
                             agent_config_source.clone(),
+                            agents_only,
                         );
 
                         let result =
                             run_with_service_and_lock(service, uhid, shutdown, operation_lock);
-                        join_agent_runtime(agent_runtime);
-                        result
+                        result.and(join_agent_runtime(agent_runtime))
                     }
                 }
             }

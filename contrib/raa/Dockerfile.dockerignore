@@ -1,0 +1,12 @@
+# Build context: the repository root, reduced to what contrib/raa/Dockerfile needs.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!cmd/
+!passless-core/
+!passless-config-doc/
+!tools/
+!contrib/raa/
+**/target/
+**/node_modules/

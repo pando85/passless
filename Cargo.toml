@@ -5,19 +5,20 @@ members = [
     "passless-core",
     "tools/agent-principal-probe",
     "tools/notify-double",
+    "tools/raa-gateway",
 ]
 resolver = "2"
 
 [workspace.package]
 authors = ["Pando85 <pando855@gmail.com>"]
 edition = "2024"
-version = "0.27.4"
+version = "0.28.0"
 license-file = "./LICENSE"
 repository = "https://github.com/pando85/passless"
 [workspace.dependencies]
 # Workspace crates
-passless-core = { path = "./passless-core", version = "0.27.4" }
-passless-config-doc = { path = "./passless-config-doc", version = "0.27.4" }
+passless-core = { path = "./passless-core", version = "0.28.0" }
+passless-config-doc = { path = "./passless-config-doc", version = "0.28.0" }
 
 soft-fido2 = "0.21.0"
 soft-fido2-ctap = "0.21.0"

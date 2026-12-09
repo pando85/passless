@@ -183,7 +183,8 @@ function walkFiles(dir) {
 
 /**
  * Start the daemon. Throws DaemonStartError (with the relevant log lines) when the process exits or
- * the agent subsystem does not come up.
+ * the agent subsystem does not come up. `o.agentsOnly` starts it with `--agents-only`: no UHID
+ * device, so `hidraw` is null and `humanHidrawAppeared` says whether a human node appeared anyway.
  */
 async function startDaemon(env, o) {
   const bins = ensureBuilt();
@@ -204,8 +205,10 @@ async function startDaemon(env, o) {
   const logFile = path.join(env.dirs.logs, 'daemon.log');
   const logStart = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0; // restarts append to the same file
   const out = fs.openSync(logFile, 'a');
-  const child = env.spawnTracked(spawn, bins.passless,
-    ['--config-path', configPath, '--backend-type', 'local', '--local-path', env.dirs.store, '--always-uv=false'],
+  const daemonArgs = ['--config-path', configPath, '--backend-type', 'local', '--local-path', env.dirs.store, '--always-uv=false'];
+  if (o.agentsOnly) daemonArgs.push('--agents-only');
+  const ready = o.agentsOnly ? /Agents-only daemon is running/ : /Authenticator is running/;
+  const child = env.spawnTracked(spawn, bins.passless, daemonArgs,
     { env: childEnv, detached: true, stdio: ['ignore', out, out] });
   fs.closeSync(out);
   let exited = null;
@@ -224,7 +227,7 @@ async function startDaemon(env, o) {
       if (/Agent subsystem failed to start/.test(log)) {
         throw new DaemonStartError(`agent subsystem failed to start: ${log.split('\n').find(l => /Agent subsystem failed/.test(l))}`);
       }
-      if (/Agent runtime loop started/.test(log) && /Authenticator is running/.test(log)) break;
+      if (/Agent runtime loop started/.test(log) && ready.test(log)) break;
       if (Date.now() > deadline) throw new DaemonStartError(`daemon not ready within 45s\n${tail()}`);
       await sleep(150);
     }
@@ -233,7 +236,10 @@ async function startDaemon(env, o) {
     env.killTree(child.pid);
     throw e;
   }
-  const human = await identifyHumanHidraw(hidrawBefore);
+  const human = o.agentsOnly
+    ? { error: 'agents-only daemon: no UHID device' }
+    : await identifyHumanHidraw(hidrawBefore);
+  const humanHidrawAppeared = () => [...hidrawNodes()].some(([n, d]) => !hidrawBefore.has(n) && d.name === HUMAN_DEVICE.name && d.phys === HUMAN_DEVICE.phys);
 
   const admin = (...args) => run(bins.passless, ['agent-admin', '--output', 'json', ...args], childEnv);
   const adminJson = async (...args) => {
@@ -259,6 +265,8 @@ async function startDaemon(env, o) {
     bin: bins.passless, cliEnv: childEnv,
     /** This daemon's own human hidraw node (or why it could not be identified). */
     hidraw: human.node || null, hidrawError: human.error || null,
+    /** Whether a new hidraw node with the human UHID identity appeared since the daemon started. */
+    humanHidrawAppeared,
     log: readLog,
     admin, adminJson, adminPlain, doctorAgents,
     /** Launch the managed browser for a profile through the product path. */

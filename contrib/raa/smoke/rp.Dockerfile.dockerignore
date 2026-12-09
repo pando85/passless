@@ -1,0 +1,6 @@
+*
+!tests/agent-e2e/package.json
+!tests/agent-e2e/package-lock.json
+!tests/agent-e2e/lib/rp-server.js
+!tests/agent-e2e/pages/
+!contrib/raa/smoke/rp.js

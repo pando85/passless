@@ -315,6 +315,12 @@ fn refused_status(
             AccessRequestState::Unavailable,
             "No prompt can be shown right now.".to_string(),
         ),
+        EscalationRefusal::Headless => (
+            AccessRequestState::Unavailable,
+            "This Passless daemon runs agents-only: no human can approve requests. Ask the \
+             operator for an `allow` rule."
+                .to_string(),
+        ),
         EscalationRefusal::Busy => (
             AccessRequestState::Busy,
             if register {
@@ -824,6 +830,11 @@ mod tests {
             ),
             (
                 PreRequestState::Refused(EscalationRefusal::Unavailable),
+                &auth,
+                AccessRequestState::Unavailable,
+            ),
+            (
+                PreRequestState::Refused(EscalationRefusal::Headless),
                 &auth,
                 AccessRequestState::Unavailable,
             ),

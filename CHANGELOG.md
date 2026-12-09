@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.28.0](https://github.com/pando85/passless/tree/v0.28.0) - 2026-12-06
+
+### Added
+
+- Opt-in ES384 and ESP384 software passkeys (P-384) using soft-fido2 v0.21.0.
+- Experimental ML-DSA-44 and ML-DSA-65 software passkeys. Requires a build with
+  `experimental-ml-dsa` and explicit `[security] enable_ml_dsa = true`.
+  P-384 requires `enable_p384 = true`. New algorithm selection respects RP
+  preference order; legacy ES256 and Ed25519 remain available.
+- Versioned credential persistence and encrypted backup/restore for new software
+  key formats, with regression coverage for both pass decryption backends.
+
+### Fixed
+
+- Preserve software key format versions during credential serialization and
+  reject unsupported algorithm/format combinations during backup import.
+- Remove routine credential identifiers and relying-party paths from selected
+  authenticator and storage diagnostics.
+
+### Security and compatibility
+
+- ML-DSA remains experimental. Browser/RP interoperability for the new
+  algorithms and independent security review remain production-use gates.
+- Existing credentials are not automatically migrated or revoked. Upgrade all
+  readers and writers of a shared store before enabling new key formats.
+  Keep recovery credentials; do not downgrade a store containing new formats.
+- P-384 is classical. OpenPGP storage encryption and PIN/UV key agreement are
+  unchanged; RFC 9980 write interoperability remains blocked. No TPM changes.
+- This is not a FIDO certification or a claim of end-to-end post-quantum security.
+
+### Build
+
+- Upgrade all four soft-fido2 crates to v0.21.0 and commit the resolved lockfile.
+
 ## [v0.27.4](https://github.com/pando85/passless/tree/v0.27.4) - 2026-11-29
 
 ### Fixed

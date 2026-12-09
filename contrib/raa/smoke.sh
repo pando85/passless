@@ -1,0 +1,138 @@
+#!/bin/bash
+# End-to-end smoke test of the RAA container: builds the image, starts it next to a test relying
+# party (tests/agent-e2e's RP in a sidecar, reached by the container's browser as https://rp-a.test),
+# creates a token, and lets contrib/raa/smoke/drive.js register a passkey and sign in through the
+# gateway with allowlisted Playwright MCP tools only. The RP verifies both ceremonies.
+#
+# Needs docker, node (>= 20) and openssl on the host. Run from anywhere:
+#   contrib/raa/smoke.sh
+# SMOKE_SKIP_BUILD=1 reuses the images; SMOKE_KEEP=1 keeps containers for inspection.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+image=${RAA_IMAGE:-passless-raa:smoke}
+rp_image=${RAA_RP_IMAGE:-passless-raa-smoke-rp:smoke}
+rp_id="rp-a.test"
+run_id=raa-smoke-$$
+net=$run_id
+raa=$run_id-raa
+rp=$run_id-rp
+work=$(mktemp -d "${TMPDIR:-/tmp}/raa-smoke.XXXXXX")
+
+say() { printf '\n== %s\n' "$*"; }
+
+cleanup() {
+	local status=$?
+	if [ "$status" != 0 ]; then
+		echo "--- container log ($raa) ---" >&2
+		docker logs "$raa" 2>&1 | tail -n 80 >&2 || true
+		echo "--- gateway audit ---" >&2
+		docker exec "$raa" cat /data/gateway-audit.jsonl 2>/dev/null | tail -n 20 >&2 || true
+	fi
+	if [ "${SMOKE_KEEP:-0}" != 1 ]; then
+		docker rm -f -v "$raa" "$rp" >/dev/null 2>&1 || true
+		docker network rm "$net" >/dev/null 2>&1 || true
+		rm -rf "$work"
+	fi
+	exit "$status"
+}
+trap cleanup EXIT
+
+if [ "${SMOKE_SKIP_BUILD:-0}" != 1 ]; then
+	say "build $image"
+	start=$(date +%s)
+	docker build -q -f "$repo/contrib/raa/Dockerfile" -t "$image" "$repo" >/dev/null
+	echo "built in $(($(date +%s) - start)) s"
+	say "build $rp_image"
+	docker build -q -f "$repo/contrib/raa/smoke/rp.Dockerfile" -t "$rp_image" "$repo" >/dev/null
+fi
+docker image inspect "$image" --format 'image size: {{.Size}} bytes' | awk '{printf "image size: %.0f MB\n", $3 / 1000000}'
+
+say "TLS material for $rp_id (tests/agent-e2e/lib/tls.js)"
+tls=$work/tls
+mkdir -m 700 "$tls"
+tls_json=$(AGENT_E2E_TLS_DIR=$tls node -e '
+	const t = require(process.argv[1]).ensureTestTls();
+	console.log(JSON.stringify({ spki: t.spki.join(",") }));
+' "$repo/tests/agent-e2e/lib/tls.js")
+spki=$(node -p 'JSON.parse(process.argv[1]).spki' "$tls_json")
+
+say "daemon configuration: allow $rp_id (authenticate and register)"
+cat >"$work/config.toml" <<EOF
+backend_type = "local"
+agents_only = true
+
+[local]
+path = "/data/fido2"
+
+[agents]
+enabled = true
+audit_path = "/data/agent-audit"
+state_dir = "/data/agent-state"
+acknowledge_same_user_registration = ["remote"]
+
+[agents.profiles.remote]
+mode = "same-user"
+principal_user = "passless"
+browser_cdp_expose = "port"
+max_session_ttl = 600
+max_operations = 8
+# The test CA is trusted for this browser only, by key pin.
+browser_command = ["/usr/local/bin/chromium", "--headless=new", "--ignore-certificate-errors-spki-list=$spki"]
+
+[[agents.profiles.remote.rules]]
+rp_id = "$rp_id"
+authenticate = "allow"
+register = "allow"
+EOF
+chmod 644 "$work/config.toml"
+
+say "start the relying party and the RAA container"
+docker network create "$net" >/dev/null
+docker run -d --name "$rp" --network "$net" --network-alias "$rp_id" \
+	-v "$tls:/tls:ro" -p 127.0.0.1::443 \
+	"$rp_image" "$rp_id" /tls/leaf.key /tls/chain.pem >/dev/null
+start_ms=$(date +%s%3N)
+# The run flags of README.md.
+docker run -d --name "$raa" --network "$net" \
+	--security-opt seccomp="$here/seccomp.json" --security-opt no-new-privileges --cap-drop ALL \
+	--read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 --shm-size 256m \
+	-p 127.0.0.1::8080 \
+	-v "$work/config.toml:/etc/passless/config.toml:ro" \
+	"$image" >/dev/null
+gateway_port=$(docker port "$raa" 8080/tcp | head -n1 | sed 's/.*://')
+rp_port=$(docker port "$rp" 443/tcp | head -n1 | sed 's/.*://')
+
+for _ in $(seq 1 100); do
+	if curl -fsS "http://127.0.0.1:$gateway_port/healthz" >/dev/null 2>&1 \
+		&& docker logs "$raa" 2>&1 | grep -q 'Agents-only daemon is running'; then
+		break
+	fi
+	sleep 0.1
+done
+echo "container ready in $(($(date +%s%3N) - start_ms)) ms"
+docker logs "$raa" 2>&1 | grep -E 'Agents-only daemon is running|listening on|WARN|ERROR' || true
+if docker exec "$raa" sh -c 'ls /dev/uhid /dev/hidraw* 2>/dev/null'; then
+	echo "unexpected: UHID or hidraw device nodes in the container" >&2
+	exit 1
+fi
+echo "no /dev/uhid or /dev/hidraw* in the container"
+# shellcheck disable=SC2016 # expanded in the container
+docker exec "$raa" sh -c 'test ! -e /run/dbus/system_bus_socket \
+	&& echo "no D-Bus: no system bus socket, DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unset}"'
+
+say "create a token"
+token=$(docker exec "$raa" raa-gateway token create --id smoke --profile remote)
+docker exec "$raa" raa-gateway token list
+
+say "drive the gateway"
+RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" \
+	RP_ORIGIN="https://$rp_id" RP_ID="$rp_id" RP_CA="$tls/ca.pem" \
+	RP_STATE_URL="https://127.0.0.1:$rp_port/api/state" \
+	node "$here/smoke/drive.js"
+
+say "audit"
+docker exec "$raa" cat /data/gateway-audit.jsonl
+docker exec "$raa" passless agent-admin audit verify 2>&1 | tail -n 3 || true
+say "PASS"
