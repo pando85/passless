@@ -1,0 +1,32 @@
+[package]
+name = "raa-gateway"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Authenticated MCP Streamable HTTP gateway to `passless agent mcp playwright`"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
+clap.workspace = true
+env_logger.workspace = true
+hex.workspace = true
+libc.workspace = true
+log.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2.6"
+tempfile = "3.14"
+thiserror.workspace = true
+tokio = { version = "1.0", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "signal", "process", "io-util", "net", "fs"] }
+toml.workspace = true
+
+[lib]
+name = "raa_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raa-gateway"
+path = "src/main.rs"
