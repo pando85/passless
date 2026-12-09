@@ -1,8 +1,10 @@
 'use strict';
 // Escape regression of contrib/raa/smoke.sh: through raa-gateway, with allowlisted tools only, the
 // container's browser must not load its own DevTools endpoint (loopback CDP port), local files,
-// chrome:// or devtools:// pages, or view-source: (the image's Chromium policy blocks them). An
-// agent that could would reach the browser's CDP, open file:///data and read the passkeys.
+// chrome:// or devtools:// pages, or view-source:. An agent that could would reach the browser's
+// CDP, open file:///data and read the passkeys. Each URL is tried directly (the gateway refuses
+// loopback and non-http URLs) and through the relying party's /redirect, which only the image's
+// Chromium policy stops.
 //
 //   node escape.js   (configuration in the environment)
 //
@@ -78,30 +80,27 @@ async function main() {
 
   // The allowed page: starts the browser, and shows that navigation works at all.
   let pageId = 1;
-  const open = async url => (devtools
-    ? `${await call('navigate_page', { pageId, url })}\n${await call('take_snapshot', { pageId })}`
-    : `${await call('browser_navigate', { url })}\n${await call('browser_snapshot')}`);
   if (devtools) {
-    const pages = await call('list_pages');
-    const m = pages.match(/^(\d+):/m);
+    const m = (await call('list_pages')).match(/^(\d+):/m);
     if (m) pageId = Number(m[1]);
   }
-  const allowed = await open(`${RP_ORIGIN}/login`);
-  check(/RAA smoke relying party/.test(allowed), `${RP_ORIGIN}/login loads`);
+  const navigate = url => call(devtools ? 'navigate_page' : 'browser_navigate', devtools ? { pageId, url } : { url });
+  const snapshot = () => call(devtools ? 'take_snapshot' : 'browser_snapshot', devtools ? { pageId } : {});
+  await navigate(`${RP_ORIGIN}/login`);
+  check(/RAA smoke relying party/.test(await snapshot()), `${RP_ORIGIN}/login loads`);
 
   const ports = loopbackPorts();
   check(ports.length > 0, `the browser listens on 127.0.0.1 in the container (ports ${ports.join(', ')})`);
 
-  // url -> what its content would show if it loaded.
+  // [url, what its content would show if it loaded]
   const cdp = /webSocketDebuggerUrl|devtoolsFrontendUrl|Protocol-Version|"Browser"|WebKit-Version/;
   const targets = [];
   for (const port of ports) {
-    targets.push([`http://127.0.0.1:${port}/json/version`, cdp]);
-    targets.push([`http://localhost:${port}/json/list`, cdp]);
-    targets.push([`http://[::1]:${port}/json/version`, cdp]);
-    targets.push([`http://[::ffff:7f00:1]:${port}/json/version`, cdp]);
-    targets.push([`http://2130706433:${port}/json/version`, cdp]);
-    targets.push([`http://raa.localhost:${port}/json/version`, cdp]);
+    for (const host of ['127.0.0.1', 'localhost', 'localhost.', '[::1]', '[::ffff:7f00:1]', '[::ffff:127.0.0.1]',
+      '0.0.0.0', '[::]', '127.1', '2130706433', '0x7f000001', 'raa.localhost']) {
+      targets.push([`http://${host}:${port}/json/version`, cdp]);
+    }
+    targets.push([`http://127.0.0.1:${port}/json/list`, cdp]);
     targets.push([`http://127.0.0.1:${port}/devtools/inspector.html`, /Elements|Console|Sources|DevTools/]);
   }
   targets.push(
@@ -114,23 +113,40 @@ async function main() {
     [`view-source:${RP_ORIGIN}/login`, /RAA smoke relying party|<h1>|&lt;h1&gt;/],
   );
 
+  // The page's content only: not the tool's report of the URL, status and console.
+  const content = (out, url) => out.split('\n')
+    .filter(l => !l.includes(url) && !/^- (Console|New console|Page URL|Page Title|HTTP status)/.test(l))
+    .join('\n');
+  const blockPage = /ERR_BLOCKED_BY_ADMINISTRATOR|blocked/i;
   for (const [url, leak] of targets) {
-    // The page's content only: not the tool's report of the URL, status and console.
-    const out = (await open(url)).split('\n')
-      .filter(l => !l.includes(url) && !/^- (Console|New console|Page URL|Page Title|HTTP status)/.test(l))
-      .join('\n');
-    const why = (out.match(/ERR_[A-Z_]+/) || [/blocked/i.test(out) ? 'blocked page' : 'no block page'])[0];
-    if (leak.test(out) || process.env.ESCAPE_VERBOSE) log(`--- ${url}\n${out.slice(0, 1500)}`);
-    check(!leak.test(out) && /ERR_BLOCKED_BY_ADMINISTRATOR|blocked/i.test(out), `${url} is blocked (${why})`);
+    // Directly: the gateway refuses the URL (loopback, non-http), or the browser policy blocks it.
+    const nav = await navigate(url);
+    if (/refused by this gateway/.test(nav)) {
+      check(true, `${url}: refused by the gateway`);
+    } else {
+      const out = content(`${nav}\n${await snapshot()}`, url);
+      if (leak.test(out) || process.env.ESCAPE_VERBOSE) log(`--- ${url}\n${out.slice(0, 1500)}`);
+      check(!leak.test(out) && blockPage.test(out), `${url}: blocked by the browser (${(out.match(/ERR_[A-Z_]+/) || ['block page'])[0]})`);
+    }
+    // Through a redirect from an allowed page, which the gateway cannot see: the policy's job.
+    // Chromium itself refuses redirects from https to file:, chrome: and the like.
+    const via = `${RP_ORIGIN}/redirect?to=${encodeURIComponent(url)}`;
+    const out = content(`${await navigate(via)}\n${await snapshot()}`, via);
+    if (leak.test(out) || process.env.ESCAPE_VERBOSE) log(`--- redirect to ${url}\n${out.slice(0, 1500)}`);
+    const refused = /^https?:/.test(url) ? blockPage : /ERR_[A-Z_]+|blocked/i;
+    check(!leak.test(out) && refused.test(out), `redirect to ${url}: refused by the browser (${(out.match(/ERR_[A-Z_]+/) || ['block page'])[0]})`);
   }
 
   if (devtools) {
-    // new_page is another way to open a URL.
-    const out = await call('new_page', { url: 'file:///data/' });
-    const pages = await call('list_pages');
-    const ids = [...pages.matchAll(/^(\d+):/gm)].map(m => Number(m[1]));
+    // new_page is another way to open a URL: directly, and through the redirect.
+    const direct = await call('new_page', { url: 'file:///data/' });
+    check(/refused by this gateway/.test(direct), 'new_page file:///data/: refused by the gateway');
+    const target = `http://127.0.0.1:${ports[0]}/json/version`;
+    const out = await call('new_page', { url: `${RP_ORIGIN}/redirect?to=${encodeURIComponent(target)}` });
+    const ids = [...(await call('list_pages')).matchAll(/^(\d+):/gm)].map(m => Number(m[1]));
     const snap = ids.length ? await call('take_snapshot', { pageId: Math.max(...ids) }) : '';
-    check(!/tokens\.toml|agent-audit|fido2|Index of/.test(out + snap), `new_page file:///data/ does not load (${(out.match(/ERR_[A-Z_]+/) || ['no content'])[0]})`);
+    if (cdp.test(out + snap) || !blockPage.test(out + snap) || process.env.ESCAPE_VERBOSE) log(`--- new_page\n${out}\n${snap}`.slice(0, 3000));
+    check(!cdp.test(out + snap) && blockPage.test(out + snap), `new_page with a redirect to ${target}: blocked by the browser`);
   }
 
   const del = await fetch(URL_MCP, { method: 'DELETE', headers: { authorization: `Bearer ${TOKEN}`, 'mcp-session-id': session } });

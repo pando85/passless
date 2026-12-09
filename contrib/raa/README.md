@@ -109,8 +109,9 @@ They need docker, node and openssl (`smoke-compose.sh` also curl and docker comp
 the images, starts a test relying party (`https://rp-a.test`, from `tests/agent-e2e`) and, through
 the gateway with allowlisted tools only, creates a passkey and signs in; the relying party confirms
 that both ceremonies verified. `smoke.sh` then tries the browser's DevTools port, local files and
-`chrome://` pages with Playwright and chrome-devtools, and fails if one loads. `smoke-pass.sh` also
-checks that the entrypoint refuses bad inputs.
+`chrome://` pages with Playwright and chrome-devtools, directly and through a redirect from the
+relying party, and fails if one loads. `smoke-pass.sh` also checks that the entrypoint refuses bad
+inputs.
 `smoke-compose.sh` goes through Caddy over HTTPS (`raa.localhost`, Caddy's own CA): redirects, 401,
 403 for a foreign `Origin`, the client address in the gateway audit, a chrome-devtools token, and
 the token labels in the daemon audit. `SMOKE_SKIP_BUILD=1` reuses existing images.
