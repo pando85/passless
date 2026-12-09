@@ -1,5 +1,5 @@
 'use strict';
-// `raa-gateway` (tools/raa-gateway, docs/plans/raa-poc.md W2) in front of the real `passless agent mcp playwright`:
+// `raa-gateway` (tools/raa-gateway, docs/plans/raa-poc.md W2) in front of the real `passless agent mcp playwright` (or `chrome-devtools`):
 // each MCP session over HTTP is one wrapper process the gateway spawns for the token's profile. The gateway runs with
 // the daemon's own CLI environment (the hermetic HOME/XDG_*/PASSLESS_* of the scenario), which every wrapper inherits,
 // and with the harness's npx stand-in first on PATH (the gateway passes no `--npx`, as a real deployment would not).
@@ -21,13 +21,18 @@ const cmdline = pid => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'u
 
 let serial = 0;
 
-/** The gateway's default tool allowlist, read from its source (`DEFAULT_TOOLS` in tools/raa-gateway/src/allowlist.rs). */
-const DEFAULT_TOOLS = (() => {
+/** A tool allowlist of the gateway, read from its source (`name` in tools/raa-gateway/src/allowlist.rs). */
+function sourceList(name) {
   const src = fs.readFileSync(path.join(REPO_ROOT, 'tools', 'raa-gateway', 'src', 'allowlist.rs'), 'utf8');
-  const body = /pub const DEFAULT_TOOLS: &\[&str\] = &\[([\s\S]*?)\];/.exec(src);
-  if (!body) throw new Error('DEFAULT_TOOLS not found in tools/raa-gateway/src/allowlist.rs');
+  const body = new RegExp(`pub const ${name}: &\\[&str\\] = &\\[([\\s\\S]*?)\\];`).exec(src);
+  if (!body) throw new Error(`${name} not found in tools/raa-gateway/src/allowlist.rs`);
   return [...body[1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
-})();
+}
+/** The default allowlist of each MCP server the gateway can run (`--server`). */
+const PLAYWRIGHT_TOOLS = sourceList('PLAYWRIGHT_TOOLS');
+const CHROME_DEVTOOLS_TOOLS = sourceList('CHROME_DEVTOOLS_TOOLS');
+/** The Playwright allowlist, the gateway's default server. */
+const DEFAULT_TOOLS = PLAYWRIGHT_TOOLS;
 
 /**
  * Start `raa-gateway serve` for `stack` on an ephemeral loopback port.
@@ -35,9 +40,10 @@ const DEFAULT_TOOLS = (() => {
  * @param {object} [o]
  * @param {number} [o.idleTimeout]           `--idle-timeout` seconds (gateway default 900)
  * @param {number} [o.maxSessionsPerToken]   `--max-sessions-per-token`
- * @param {string[]} [o.allowTools]          `--allow-tool` each (replaces the default allowlist)
+ * @param {string} [o.server]               `--server` (`playwright` by default, or `chrome-devtools`)
+ * @param {string[]} [o.allowTools]          `--allow-tool` each (replaces the default server's allowlist)
  * @param {boolean} [o.withAccessTool]       `--with-access-tool`
- * @param {Array<{id:string,profile:string}>} [o.tokens]  tokens created before the gateway starts; their values are in `gw.tokens[id]`
+ * @param {Array<{id:string,profile:string,server?:string}>} [o.tokens]  tokens created before the gateway starts; their values are in `gw.tokens[id]`
  */
 async function startGateway(stack, o = {}) {
   const { env } = stack;
@@ -59,17 +65,20 @@ async function startGateway(stack, o = {}) {
   const gw = {
     bin: bins.gateway, dir, tokensPath, auditPath, logFile, env: gwEnv, tokens: {}, child: null, url: null, base: null,
     /** `raa-gateway token create`: returns the token (printed once) and remembers it in `gw.tokens[id]`. */
-    createToken(id, profile) {
-      const token = tokenCli('create', '--id', id, '--profile', profile).trim();
+    createToken(id, profile, server) {
+      const token = tokenCli('create', '--id', id, '--profile', profile, ...(server ? ['--server', server] : [])).trim();
       if (!/^[A-Za-z0-9_-]{40,}$/.test(token)) throw new Error(`token create printed no token: ${JSON.stringify(token)}`);
       gw.tokens[id] = token;
       return token;
     },
     /** `raa-gateway token revoke`. */
     revoke(id) { tokenCli('revoke', '--id', id); },
-    /** `raa-gateway token list`: [{id, profile, created}]. */
+    /** `raa-gateway token list`: [{id, profile, created, server}] (`server` is null when the token names none). */
     list() {
-      return tokenCli('list').split('\n').filter(Boolean).map(l => { const [id, profile, created] = l.split('\t'); return { id, profile, created }; });
+      return tokenCli('list').split('\n').filter(Boolean).map(l => {
+        const [id, profile, created, server] = l.split('\t');
+        return { id, profile, created, server: server && server !== '-' ? server : null };
+      });
     },
     /** An HTTP MCP client for `token` (a raw string; `null` sends no Authorization header). */
     client(token) { return new HttpMcpClient({ url: gw.url, token }); },
@@ -81,12 +90,13 @@ async function startGateway(stack, o = {}) {
     auditText: () => (fs.existsSync(auditPath) ? fs.readFileSync(auditPath, 'utf8') : ''),
     /** The gateway's stderr (with the wrappers' own, which they inherit). */
     log: () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : ''),
-    /** PIDs of the wrapper processes (`passless agent mcp playwright`) the gateway runs now. */
-    wrappers() {
+    /** PIDs of the wrapper processes (`passless agent mcp <server>`, any server by default) the gateway runs now. */
+    wrappers(server) {
       if (!gw.child || gw.child.exitCode !== null) return [];
       return descendants(gw.child.pid).filter(pid => {
         const argv = cmdline(pid);
-        return argv[0] === stack.daemon.bin && argv[1] === 'agent' && argv[2] === 'mcp' && argv[3] === 'playwright';
+        return argv[0] === stack.daemon.bin && argv[1] === 'agent' && argv[2] === 'mcp'
+          && (server ? argv[3] === server : ['playwright', 'chrome-devtools'].includes(argv[3]));
       });
     },
     async healthz() {
@@ -105,9 +115,10 @@ async function startGateway(stack, o = {}) {
     },
   };
 
-  for (const t of o.tokens || []) gw.createToken(t.id, t.profile);
+  for (const t of o.tokens || []) gw.createToken(t.id, t.profile, t.server);
 
   const args = ['serve', '--tokens', tokensPath, '--listen', '127.0.0.1:0', '--passless', stack.daemon.bin, '--audit-log', auditPath];
+  if (o.server) args.push('--server', o.server);
   if (o.idleTimeout !== undefined) args.push('--idle-timeout', String(o.idleTimeout));
   if (o.maxSessionsPerToken !== undefined) args.push('--max-sessions-per-token', String(o.maxSessionsPerToken));
   for (const tool of o.allowTools || []) args.push('--allow-tool', tool);
@@ -198,4 +209,4 @@ function snapshotStatus(text) {
   return m ? m[1].trim() : null;
 }
 
-module.exports = { startGateway, footprint, assertEnded, snapshotRef, snapshotStatus, DEFAULT_TOOLS };
+module.exports = { startGateway, footprint, assertEnded, snapshotRef, snapshotStatus, DEFAULT_TOOLS, PLAYWRIGHT_TOOLS, CHROME_DEVTOOLS_TOOLS };
