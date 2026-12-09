@@ -9,6 +9,6 @@
     "test": "node --test tests/test_server.js"
   },
   "dependencies": {
-    "@simplewebauthn/server": "14.1.0"
+    "@simplewebauthn/server": "14.2.0"
   }
 }
