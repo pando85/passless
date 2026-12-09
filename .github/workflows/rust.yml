@@ -363,6 +363,11 @@ jobs:
           SMOKE_SKIP_BUILD: 1
         run: contrib/raa/smoke-pass.sh
 
+      - name: Smoke test (compose.yaml behind Caddy, both backends)
+        env:
+          SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke-compose.sh
+
       - name: Show AppArmor denials
         if: failure()
         run: sudo dmesg 2>/dev/null | grep -i 'apparmor=.*DENIED' | tail -n 40 || true
@@ -403,7 +408,7 @@ jobs:
             org.opencontainers.image.title=passless-raa
             org.opencontainers.image.description=Remote Agent Authentication: passkeys for remote AI agents through an authenticated MCP gateway (passless, raa-gateway, Chromium)
             org.opencontainers.image.licenses=GPL-3.0
-            org.opencontainers.image.documentation=https://github.com/pando85/passless/blob/master/contrib/raa/README.md
+            org.opencontainers.image.documentation=https://github.com/pando85/passless/blob/master/docs/raa/README.md
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
