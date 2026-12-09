@@ -137,8 +137,10 @@ scenario({ id: 'E2E-66', exposeModes: ['port', 'pipe'], title: 'audit schema 5: 
   const all = auditEvents(audit);
   const fields = section12();
 
+  // Every record carries one schema version, at least 5 (the Phase 2 fields); agents-only (ADR 0015) writes 6.
   const versions = [...new Set(all.map(e => e.v))];
-  assert.deepEqual(versions, [5], `one schema version: ${versions}`);
+  assert.equal(versions.length, 1, `one schema version: ${versions}`);
+  assert.ok(versions[0] >= 5, `schema version 5 or later: ${versions}`);
 
   // Operation records: every canonical field, `approval_source` among them.
   const operations = all.filter(e => fields.operationKinds.includes(e.kind));

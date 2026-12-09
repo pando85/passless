@@ -34,9 +34,10 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 5; readers accept every version
+Every record carries its schema version as `v`. This is version 6; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
-and the wildcard registration reasons, version 5 the pre-request fields below.
+and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
+`headless` deny reason.
 
 ## Operation records
 
@@ -69,7 +70,9 @@ prompt are `wildcard_registration_cap` (the profile holds `max_wildcard_registra
 profile-wide cooldown). The reasons of a refused pre-request (see [Asking in advance](rules.md#asking-in-advance))
 are `not_requestable` (the live rules do not resolve the action at the site to `request`, or this session
 does not own the browser), `pre_request_rate_limited` (the session has a request pending or asked too
-often) and `pre_request_not_enabled` (the profile does not list the action in `pre_request_actions`). A page can loop a
+often) and `pre_request_not_enabled` (the profile does not list the action in `pre_request_actions`).
+`headless` is a `request` (a ceremony or a pre-request) refused by an agents-only daemon, which has no
+human to ask and shows no prompt (see [Agents-only daemon](operations.md#agents-only-daemon)). A page can loop a
 refused request, so refusals are coalesced per session, RP, action and reason: the first 16 in a
 60 second window are written in full, and the rest are counted. The count is written as one
 `policy.deny` with `suppressed` set to the number of refusals it stands for (its `origin` fields are

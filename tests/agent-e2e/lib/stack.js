@@ -41,6 +41,7 @@ async function waitForPage(context, url, timeoutMs = 15000) {
  * @param {string} [o.browserScope]            `browser_scope` of every profile (default "profile")
  * @param {boolean} [o.noBrowserCommand]       profiles get no `browser_command`: the daemon picks the browser (`agents.browser_path`)
  * @param {object} [o.daemonEnv]
+ * @param {boolean} [o.agentsOnly]             start the daemon with `--agents-only` (no UHID device, no seedHuman)
  */
 async function createStack(label, variant, o) {
   const env = createEnv(label);
@@ -61,6 +62,7 @@ async function createStack(label, variant, o) {
       agents: o.agents,
       browserScope: o.browserScope,
       noBrowserCommand: o.noBrowserCommand,
+      agentsOnly: o.agentsOnly,
       browserExe: variant.browser.exe,
       browserArgs: [...variantArgs(variant), ...rpBrowserArgs(rpList)],
       // The principal sessions the daemon starts inherit its environment: the npx shim logs here.

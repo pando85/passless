@@ -70,7 +70,7 @@ scenario({ id: 'E2E-62', exposeModes: ['port', 'pipe'], title: 'audit schema 4: 
   const all = auditEvents(audit);
   const fields = section12();
 
-  // Every record carries one schema version, at least 4 (the Phase 1 fields); Phase 2 writes 5.
+  // Every record carries one schema version, at least 4 (the Phase 1 fields); later phases write more.
   const versions = [...new Set(all.map(e => e.v))];
   assert.equal(versions.length, 1, `one schema version: ${versions}`);
   assert.ok(versions[0] >= 4, `schema version 4 or later: ${versions}`);

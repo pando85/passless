@@ -85,6 +85,12 @@ tell your users:
 - `passless agent-admin sessions list`, `show` and `revoke` work again (they ended in "unexpected
   response").
 
+## Upgrading to agents-only mode
+
+- **The audit schema goes to version 6.** `policy.deny` gains the reason `headless` (a `request`
+  refused by an agents-only daemon). Nothing else changes; the default daemon never writes it. See
+  [Agents-only daemon](operations.md#agents-only-daemon).
+
 ## From a plain Playwright MCP
 
 Before agent mode, an MCP client started its own browser (`npx @playwright/mcp`, `pnpm dlx
