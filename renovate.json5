@@ -92,6 +92,19 @@
       groupName: 'RAA base images',
     },
     {
+      // RAA compose deployment (contrib/raa/compose*.yaml): Caddy pinned by digest. The RAA image
+      // itself is `${RAA_IMAGE:-...}`, which Renovate skips: operators choose its tag. The PR's RAA
+      // image job runs contrib/raa/smoke-compose.sh with the new Caddy.
+      matchManagers: [
+        'docker-compose',
+      ],
+      matchFileNames: [
+        'contrib/raa/compose*.yaml',
+      ],
+      pinDigests: true,
+      groupName: 'RAA Caddy image',
+    },
+    {
       // RAA image: the preinstalled MCP servers, exact versions with a lock file that is refreshed
       // too. @playwright/mcp pins playwright-core, and the image installs the Chromium revision of
       // that playwright-core: bumping @playwright/mcp updates the browser as well. The PR's RAA
