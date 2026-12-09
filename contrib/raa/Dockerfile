@@ -81,6 +81,7 @@ COPY --from=node-deps /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-deps /opt/raa/node_modules /opt/raa/node_modules
 
 RUN ln -s "$(ls -d /opt/ms-playwright/chromium-*/chrome-linux*/chrome)" /usr/local/bin/chromium \
+    && install -d -m 0755 /etc/opt/chrome_for_testing/policies/managed /etc/chromium/policies/managed \
     && missing=$(for f in /usr/local/bin/node /opt/ms-playwright/chromium-*/chrome-linux*/chrome \
             /opt/ms-playwright/chromium-*/chrome-linux*/chrome_crashpad_handler \
             /opt/ms-playwright/chromium-*/chrome-linux*/*.so*; do ldd "$f"; done | grep 'not found' | sort -u) \
@@ -92,6 +93,12 @@ COPY --chmod=0755 contrib/raa/npx /usr/local/bin/npx
 COPY --chmod=0755 contrib/raa/entrypoint.sh /usr/local/bin/raa-entrypoint
 COPY --chmod=0644 contrib/raa/config.toml /etc/passless/
 COPY --chmod=0644 contrib/raa/gateway.toml /etc/raa-gateway/config.toml
+# Managed Chromium policy: the agent's browser cannot open its own DevTools endpoint on loopback,
+# local files, chrome:// or devtools:// pages, or download (docs/raa/security.md). Chrome for
+# Testing (amd64) reads /etc/opt/chrome_for_testing, Chromium (arm64) /etc/chromium. Root-owned;
+# the directories are created above (COPY would make them 0700, and Chromium would skip them).
+COPY --chmod=0644 contrib/raa/chromium-policy.json /etc/opt/chrome_for_testing/policies/managed/passless-raa.json
+COPY --chmod=0644 contrib/raa/chromium-policy.json /etc/chromium/policies/managed/passless-raa.json
 COPY --from=build /out/passless /out/sign-proxy /out/raa-gateway /usr/local/bin/
 
 # XDG_RUNTIME_DIR holds the daemon's sockets and the browser runtime root. The gateway's settings
