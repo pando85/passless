@@ -1,0 +1,54 @@
+# Passless daemon configuration of the RAA container (`passless --agents-only`).
+# Mount your own over /etc/passless/config.toml, or set PASSLESS_CONFIG. Check it with
+#   docker run --rm -v ./config.toml:/etc/passless/config.toml:ro passless-raa passless config check
+# Reference: docs/agents/configuration.md and docs/agents/rules.md.
+
+backend_type = "local"
+agents_only = true
+# Debug logging is on by default; every agent decision is also in the audit log under /data.
+# verbose = false
+
+[local]
+# Credentials live on the /data volume. Same-user profiles sign with this store.
+path = "/data/fido2"
+
+[agents]
+enabled = true
+audit_path = "/data/agent-audit"
+state_dir = "/data/agent-state"
+# Playwright's Chromium (Chrome for Testing), installed in the image. Headless by default.
+browser_path = "/usr/local/bin/chromium"
+# Profiles allowed to create passkeys in the store above (needed by any `register = "allow"`).
+# acknowledge_same_user_registration = ["remote"]
+
+# The profile every gateway token of the README is bound to. The container is the trust boundary:
+# same-user mode and a loopback CDP port are acceptable inside it.
+[agents.profiles.remote]
+mode = "same-user"
+principal_user = "passless"
+browser_cdp_expose = "port"
+max_session_ttl = 3600
+max_operations = 32
+# Chromium's sandbox needs unprivileged user namespaces, which Docker's default seccomp profile
+# blocks: run the container with `--security-opt seccomp=contrib/raa/seccomp.json` (README). A
+# profile's browser_command replaces the default flags, so keep --headless=new in it, e.g.
+# browser_command = ["/usr/local/bin/chromium", "--headless=new"]
+
+# Rules: one table per site (RP ID). A site without a rule is denied, so as shipped the agent can
+# browse but never use a passkey. Headless, a `request` rule is refused (nobody can approve it),
+# so use `allow`.
+#
+# Sign in with a passkey that is already in /data/fido2:
+#
+# [[agents.profiles.remote.rules]]
+# rp_id = "example.com"
+# authenticate = "allow"
+# register = "deny"
+#
+# Let the agent create (register) a passkey at one site too; also uncomment
+# acknowledge_same_user_registration above:
+#
+# [[agents.profiles.remote.rules]]
+# rp_id = "app.example.org"
+# authenticate = "allow"
+# register = "allow"

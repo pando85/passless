@@ -1,0 +1,29 @@
+#!/bin/sh
+# `npx` of the RAA image. `passless agent mcp playwright` runs `npx --yes @playwright/mcp <args>`;
+# here that runs the copy preinstalled in /opt/raa/node_modules (pinned by package-lock.json), so
+# nothing is fetched at runtime. Any other package is refused: the image has no npm.
+set -eu
+
+modules=/opt/raa/node_modules
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--) shift; break ;;
+	-*) shift ;; # npx's own flags (--yes, -y, ...)
+	*) break ;;
+	esac
+done
+
+spec=${1:-}
+[ $# -gt 0 ] && shift
+
+pinned=$(node -p 'require(process.argv[1]).version' "$modules/@playwright/mcp/package.json")
+case "$spec" in
+@playwright/mcp | "@playwright/mcp@$pinned")
+	exec node "$modules/@playwright/mcp/cli.js" "$@"
+	;;
+*)
+	echo "npx (RAA image): only @playwright/mcp@$pinned is installed, refusing '$spec'" >&2
+	exit 127
+	;;
+esac
