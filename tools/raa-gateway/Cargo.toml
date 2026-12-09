@@ -1,6 +1,6 @@
 [package]
 name = "raa-gateway"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 publish = false
 description = "Authenticated MCP Streamable HTTP gateway to `passless agent mcp playwright`"

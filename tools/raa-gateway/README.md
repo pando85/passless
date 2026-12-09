@@ -7,6 +7,10 @@ by an allowlist and audited. See
 [ADR 0015](../../docs/decisions/0015-remote-agent-authentication.md) and the
 [RAA proof of concept plan](../../docs/plans/raa-poc.md).
 
+The release tarballs and both AUR packages (`passless`, `passless-bin`) install `raa-gateway` next
+to `passless`. From source: `cargo install --path tools/raa-gateway`. For a ready container, see
+[contrib/raa](../../contrib/raa/README.md).
+
 ```bash
 # Create a token for the `remote` profile (printed once; only its SHA-256 is stored)
 raa-gateway token create --tokens tokens.toml --id agent1 --profile remote

@@ -26,6 +26,7 @@ package() {
 	install -Dm755 passless-git-sync "${pkgdir}/usr/bin/passless-git-sync"
 	install -Dm755 sign-proxy "${pkgdir}/usr/bin/sign-proxy"
 	install -Dm755 agent-prompt-probe "${pkgdir}/usr/bin/agent-prompt-probe"
+	install -Dm755 raa-gateway "${pkgdir}/usr/bin/raa-gateway"
 
 	# Install shell completions (the tarball is required, fail if any file is missing)
 	install -Dm0644 passless.bash \
