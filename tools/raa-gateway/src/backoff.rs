@@ -5,6 +5,8 @@
 //! after each further failure, up to `max`. While it waits, requests get HTTP 429 with
 //! `Retry-After` and the token is not checked. A client's failures are forgotten `window` after
 //! its last one (a success does not reset them, so a valid token does not buy free guesses).
+//! [`Backoff::attempt`] checks the wait, verifies the token and counts the failure under one lock,
+//! so concurrent requests cannot all pass the check before any failure is counted.
 //!
 //! The client address is the TCP peer, unless the peer is a configured trusted proxy: then the
 //! nearest `X-Forwarded-For` hop that is not a trusted proxy. IPv6 addresses are keyed by their
@@ -255,6 +257,17 @@ pub struct Throttled {
     pub first: bool,
 }
 
+/// The outcome of [`Backoff::attempt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attempt<T> {
+    /// The credentials were verified.
+    Accepted(T),
+    /// The client must wait; the credentials were not checked.
+    Throttled(Throttled),
+    /// The credentials were refused; `delay` is the wait the failure started, if any.
+    Refused { delay: Option<Duration> },
+}
+
 /// The failure table.
 pub struct Backoff {
     config: BackoffConfig,
@@ -277,9 +290,47 @@ impl Backoff {
         self.config.window.max(self.config.max)
     }
 
-    /// Whether `client` must wait before trying again.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ClientKey, Entry>> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `client` must wait before trying again. Advisory (a cheap early refusal):
+    /// [`Backoff::attempt`] checks again.
     pub fn check(&self, client: ClientKey, now: Instant) -> Option<Throttled> {
-        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        Self::check_locked(&mut self.lock(), client, now)
+    }
+
+    /// One authentication attempt, atomically: refused without calling `verify` while `client`
+    /// must wait; otherwise `verify` runs and, when it fails and `counts`, the failure is counted
+    /// before any other attempt of any client is checked. `verify` runs under the table's lock:
+    /// keep it short and free of I/O.
+    pub fn attempt<T>(
+        &self,
+        client: ClientKey,
+        now: Instant,
+        counts: bool,
+        verify: impl FnOnce() -> Option<T>,
+    ) -> Attempt<T> {
+        let mut table = self.lock();
+        if let Some(throttled) = Self::check_locked(&mut table, client, now) {
+            return Attempt::Throttled(throttled);
+        }
+        if let Some(verified) = verify() {
+            return Attempt::Accepted(verified);
+        }
+        let delay = if counts {
+            self.fail_locked(&mut table, client, now)
+        } else {
+            None
+        };
+        Attempt::Refused { delay }
+    }
+
+    fn check_locked(
+        table: &mut HashMap<ClientKey, Entry>,
+        client: ClientKey,
+        now: Instant,
+    ) -> Option<Throttled> {
         let entry = table.get_mut(&client)?;
         let until = entry.blocked_until.filter(|until| *until > now)?;
         let first = !entry.throttle_reported;
@@ -292,11 +343,19 @@ impl Backoff {
 
     /// Count a failure; returns the wait it starts, if any.
     pub fn fail(&self, client: ClientKey, now: Instant) -> Option<Duration> {
+        self.fail_locked(&mut self.lock(), client, now)
+    }
+
+    fn fail_locked(
+        &self,
+        table: &mut HashMap<ClientKey, Entry>,
+        client: ClientKey,
+        now: Instant,
+    ) -> Option<Duration> {
         if self.config.after == 0 || self.config.capacity == 0 {
             return None;
         }
         let forget = self.forget_after();
-        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         if !table.contains_key(&client) && table.len() >= self.config.capacity {
             table.retain(|_, entry| live(entry, now, forget));
             if table.len() >= self.config.capacity {
@@ -330,12 +389,11 @@ impl Backoff {
     /// Drop forgotten clients.
     pub fn prune(&self, now: Instant) {
         let forget = self.forget_after();
-        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        table.retain(|_, entry| live(entry, now, forget));
+        self.lock().retain(|_, entry| live(entry, now, forget));
     }
 
     pub fn len(&self) -> usize {
-        self.table.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -541,6 +599,91 @@ mod tests {
         }
         assert!(backoff.is_empty());
         assert_eq!(backoff.check(key("192.0.2.1"), now), None);
+    }
+
+    #[test]
+    fn concurrent_attempts_cannot_pass_the_check_together() {
+        let backoff = Backoff::new(BackoffConfig {
+            after: 3,
+            initial: Duration::from_secs(60),
+            ..BackoffConfig::default()
+        });
+        let client = key("192.0.2.1");
+        let now = Instant::now();
+        let verified = std::sync::atomic::AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(64);
+        let outcomes: Vec<Attempt<()>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..64)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        backoff.attempt(client, now, true, || {
+                            verified.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            // A slow verification widens any window between check and count.
+                            std::thread::sleep(Duration::from_millis(2));
+                            None
+                        })
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        // Exactly `after` guesses were checked; the third started the wait.
+        assert_eq!(verified.into_inner(), 3);
+        let refused: Vec<_> = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                Attempt::Refused { delay } => Some(*delay),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused.len(), 3);
+        assert_eq!(
+            refused.iter().filter(|delay| delay.is_some()).count(),
+            1,
+            "{refused:?}"
+        );
+        let throttled = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Attempt::Throttled(_)))
+            .count();
+        assert_eq!(throttled, 61);
+    }
+
+    #[test]
+    fn attempts_without_credentials_do_not_count() {
+        let backoff = Backoff::new(BackoffConfig {
+            after: 1,
+            ..BackoffConfig::default()
+        });
+        let client = key("192.0.2.1");
+        let now = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(
+                backoff.attempt(client, now, false, || None::<()>),
+                Attempt::Refused { delay: None }
+            );
+        }
+        assert_eq!(
+            backoff.attempt(client, now, true, || Some(7)),
+            Attempt::Accepted(7)
+        );
+        assert_eq!(
+            backoff.attempt(client, now, true, || None::<()>),
+            Attempt::Refused {
+                delay: Some(Duration::from_secs(1))
+            }
+        );
+        let mut called = false;
+        let throttled = backoff.attempt(client, now, true, || {
+            called = true;
+            Some(())
+        });
+        assert!(matches!(
+            throttled,
+            Attempt::Throttled(Throttled { first: true, .. })
+        ));
+        assert!(!called, "a waiting client's credentials are not checked");
     }
 
     #[test]

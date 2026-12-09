@@ -12,7 +12,9 @@
 
 use crate::allowlist::{Allowlists, McpServer, REFUSED_CODE, error_response};
 use crate::audit::{Audit, Event, Extra};
-use crate::backoff::{Backoff, BackoffConfig, ClientKey, TrustedProxies, retry_after_secs};
+use crate::backoff::{
+    Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
+};
 use crate::session::{BridgeError, Session, Wrapper, short};
 use crate::token::{Principal, TokenFile};
 
@@ -283,7 +285,7 @@ impl Gateway {
         session_id: Option<&str>,
     ) -> Result<Principal, Response> {
         let client_text = client.to_string();
-        if let Some(throttled) = self.backoff.check(client, Instant::now()) {
+        let throttle = |throttled: Throttled| {
             let secs = retry_after_secs(throttled.retry_after);
             if throttled.first {
                 self.audit.log_with(
@@ -300,7 +302,11 @@ impl Gateway {
                     },
                 );
             }
-            return Err(too_many_failures(secs));
+            too_many_failures(secs)
+        };
+        // An early refusal, before the token file is read; `attempt` below decides.
+        if let Some(throttled) = self.backoff.check(client, Instant::now()) {
+            return Err(throttle(throttled));
         }
         let tokens = self.load_tokens().await?;
         if let Some(session) = session_id.and_then(|id| self.find(id))
@@ -309,9 +315,17 @@ impl Gateway {
             self.end(&session, EndReason::Revoked).await;
         }
         let presented = bearer(headers);
-        if let Some(principal) = presented.and_then(|token| tokens.verify(token)) {
-            return Ok(principal);
-        }
+        // Check, verify and count under one lock: concurrent guesses cannot all pass the check
+        // before the first failure is counted. Missing or non-Bearer credentials do not count.
+        let delay = match self
+            .backoff
+            .attempt(client, Instant::now(), presented.is_some(), || {
+                presented.and_then(|token| tokens.verify(token))
+            }) {
+            Attempt::Accepted(principal) => return Ok(principal),
+            Attempt::Throttled(throttled) => return Err(throttle(throttled)),
+            Attempt::Refused { delay } => delay,
+        };
         let client_extra = Extra {
             client: Some(&client_text),
             ..Extra::default()
@@ -325,9 +339,7 @@ impl Gateway {
             "unauthorized",
             client_extra.clone(),
         );
-        if presented.is_some()
-            && let Some(delay) = self.backoff.fail(client, Instant::now())
-        {
+        if let Some(delay) = delay {
             let secs = retry_after_secs(delay);
             log::warn!("authentication back-off for {client_text}: {secs} s");
             self.audit.log_with(

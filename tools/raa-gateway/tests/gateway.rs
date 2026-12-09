@@ -8,6 +8,7 @@
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use std::collections::BTreeMap;
@@ -1488,6 +1489,47 @@ async fn backs_off_repeated_authentication_failures() {
         ]
     );
     gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_guesses_do_not_outrun_the_backoff() {
+    let gateway = Arc::new(
+        Gateway::start(Options {
+            backoff: BackoffConfig {
+                after: 3,
+                initial: Duration::from_secs(60),
+                ..BackoffConfig::default()
+            },
+            ..Options::default()
+        })
+        .await,
+    );
+    let guesses: Vec<_> = (0..40)
+        .map(|i| {
+            let gateway = gateway.clone();
+            tokio::spawn(async move {
+                gateway
+                    .post(Some(&format!("guess-{i}")), None, &initialize(1))
+                    .await
+                    .status
+            })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for guess in guesses {
+        statuses.push(guess.await.unwrap());
+    }
+    statuses.sort();
+    let unauthorized = statuses.iter().filter(|status| **status == 401).count();
+    assert_eq!(unauthorized, 3, "{statuses:?}");
+    assert!(statuses.iter().all(|status| [401, 429].contains(status)));
+    let failures = gateway
+        .audit_lines()
+        .iter()
+        .filter(|line| line["event"] == "auth_failure")
+        .count();
+    assert_eq!(failures, 3);
+    Arc::into_inner(gateway).unwrap().stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

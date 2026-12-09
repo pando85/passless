@@ -130,8 +130,9 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   capabilities `roots`, `sampling` and `elicitation` are removed from `initialize`.
 - Authentication back-off: after `after` wrong bearer tokens from one client address, the client
   waits `initial_ms`, doubled per further failure up to `max_secs`; while it waits every request
-  gets 429 with `Retry-After`, without its token being checked. Missing or non-Bearer credentials
-  do not count. IPv6 clients are grouped by /64. `X-Forwarded-For` is used only when the
+  gets 429 with `Retry-After`, without its token being checked. The check, the token comparison
+  and the failure count are one atomic step, so concurrent requests get no extra guesses. Missing
+  or non-Bearer credentials do not count. IPv6 clients are grouped by /64. `X-Forwarded-For` is used only when the
   connection comes from a `trusted_proxies` address (the rightmost untrusted address is the
   client). At most 4096 clients are tracked; when full, the stalest entry is dropped first. The
   audit log records `auth_failure` (with `client`) and `auth_backoff` (`blocked` when a wait
