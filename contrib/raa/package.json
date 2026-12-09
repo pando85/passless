@@ -4,7 +4,7 @@
   "private": true,
   "description": "Node packages preinstalled in the RAA container image: nothing is fetched at runtime",
   "dependencies": {
-    "@playwright/mcp": "0.0.85",
+    "@playwright/mcp": "0.0.86",
     "chrome-devtools-mcp": "1.16.0"
   }
 }
