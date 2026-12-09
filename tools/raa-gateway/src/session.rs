@@ -1,17 +1,17 @@
-//! One MCP session: a wrapper process (`passless agent mcp playwright --profile P`) spoken to over
+//! One MCP session: a wrapper process (`passless agent mcp <server> --profile P`) spoken to over
 //! newline-delimited JSON-RPC on its stdio.
 //!
 //! Requests are serialized: one is in flight at a time, and lines are read until the response
 //! with the same `id`. Other server messages are not forwarded: notifications are dropped, and
 //! requests (the client cannot answer them without a stream) are answered by the gateway.
 
-use crate::allowlist::error_response;
+use crate::allowlist::{McpServer, error_response};
 use crate::token::Principal;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -24,24 +24,35 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 /// JSON-RPC "method not found", for server requests the gateway cannot relay.
 const METHOD_NOT_FOUND: i64 = -32601;
 
+/// Environment variable through which the wrapper learns the external principal it launches its
+/// principal sessions for (RAA V1-A). Older wrappers ignore it.
+pub const EXTERNAL_PRINCIPAL_ENV: &str = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL";
+
 /// How to start a wrapper.
 #[derive(Debug, Clone)]
 pub struct Wrapper {
     /// The `passless` executable (overridable, e.g. for tests).
     pub program: PathBuf,
+    /// Adds `passless_request_access` (Playwright only: `agent mcp chrome-devtools` has no such
+    /// option).
     pub with_access_tool: bool,
 }
 
 impl Wrapper {
-    pub fn args(&self, profile: &str) -> Vec<String> {
-        let mut args = ["agent", "mcp", "playwright", "--profile", profile]
+    pub fn args(&self, server: McpServer, profile: &str) -> Vec<String> {
+        let mut args = ["agent", "mcp", server.as_str(), "--profile", profile]
             .map(String::from)
             .to_vec();
-        if self.with_access_tool {
+        if self.with_access_tool && server == McpServer::Playwright {
             args.push("--with-access-tool".to_string());
         }
         args
     }
+}
+
+/// The external principal the gateway asserts for a token: `token:<token_id>`.
+pub fn external_principal(token_id: &str) -> String {
+    format!("token:{token_id}")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,6 +70,10 @@ struct Reader {
 pub struct Session {
     pub id: String,
     pub principal: Principal,
+    /// The browser MCP server the wrapper runs.
+    pub server: McpServer,
+    /// The protocol version the wrapper answered `initialize` with.
+    protocol_version: OnceLock<String>,
     pid: Option<u32>,
     max_line: usize,
     /// Held for the whole of a request: serializes requests and owns the wrapper's stdout.
@@ -70,15 +85,21 @@ pub struct Session {
 }
 
 impl Session {
-    /// Start the wrapper. Its stderr goes to the gateway's stderr; its environment is inherited.
+    /// Start the wrapper. Its stderr goes to the gateway's stderr; its environment is inherited,
+    /// plus the external principal of the token.
     pub fn spawn(
         id: String,
         principal: Principal,
+        server: McpServer,
         wrapper: &Wrapper,
         max_line: usize,
     ) -> std::io::Result<Self> {
         let mut child = Command::new(&wrapper.program)
-            .args(wrapper.args(&principal.profile))
+            .args(wrapper.args(server, &principal.profile))
+            .env(
+                EXTERNAL_PRINCIPAL_ENV,
+                external_principal(&principal.token_id),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -95,6 +116,8 @@ impl Session {
         Ok(Self {
             id,
             principal,
+            server,
+            protocol_version: OnceLock::new(),
             pid: child.id(),
             max_line,
             turn: Mutex::new(Reader {
@@ -109,6 +132,15 @@ impl Session {
 
     pub fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// Record the protocol version the wrapper negotiated (the first call wins).
+    pub fn set_protocol_version(&self, version: &str) {
+        let _ = self.protocol_version.set(version.to_string());
+    }
+
+    pub fn protocol_version(&self) -> Option<&str> {
+        self.protocol_version.get().map(String::as_str)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -346,6 +378,39 @@ pub fn default_program() -> &'static Path {
     Path::new("passless")
 }
 
+/// One line of wrapper output, as the bridge frames it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    /// A complete line, without its newline.
+    Line(Vec<u8>),
+    /// A line over the size bound, discarded.
+    Oversize,
+}
+
+/// Frame `input` exactly as the bridge reads a wrapper's stdout, with a read buffer of
+/// `capacity` bytes and lines bounded by `max` bytes. For fuzzing and tests.
+pub fn frames(input: &[u8], max: usize, capacity: usize) -> Vec<Frame> {
+    let mut reader = BufReader::with_capacity(capacity.max(1), input);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut out = Vec::new();
+    loop {
+        let mut buf = Vec::new();
+        let line = {
+            let mut read = std::pin::pin!(read_line(&mut reader, &mut buf, max));
+            match std::future::Future::poll(read.as_mut(), &mut cx) {
+                std::task::Poll::Ready(line) => line,
+                // Reading a slice never waits.
+                std::task::Poll::Pending => unreachable!("reading a slice never waits"),
+            }
+        };
+        match line {
+            Line::Eof => return out,
+            Line::Oversize => out.push(Frame::Oversize),
+            Line::Complete => out.push(Frame::Line(buf)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,22 +446,53 @@ mod tests {
     }
 
     #[test]
+    fn frames_like_the_bridge() {
+        assert_eq!(
+            frames(b"{\"a\":1}\nthis line is too long\nok\nlast", 8, 3),
+            vec![
+                Frame::Line(b"{\"a\":1}".to_vec()),
+                Frame::Oversize,
+                Frame::Line(b"ok".to_vec()),
+                Frame::Line(b"last".to_vec()),
+            ]
+        );
+        assert_eq!(
+            frames(b"\n\n", 8, 0),
+            vec![Frame::Line(vec![]), Frame::Line(vec![])]
+        );
+        assert!(frames(b"", 8, 1).is_empty());
+    }
+
+    #[test]
     fn wrapper_arguments() {
         let wrapper = Wrapper {
             program: default_program().to_path_buf(),
             with_access_tool: false,
         };
         assert_eq!(
-            wrapper.args("remote"),
+            wrapper.args(McpServer::Playwright, "remote"),
             ["agent", "mcp", "playwright", "--profile", "remote"]
+        );
+        assert_eq!(
+            wrapper.args(McpServer::ChromeDevtools, "remote"),
+            ["agent", "mcp", "chrome-devtools", "--profile", "remote"]
         );
         let wrapper = Wrapper {
             with_access_tool: true,
             ..wrapper
         };
         assert_eq!(
-            wrapper.args("remote").last().map(String::as_str),
+            wrapper
+                .args(McpServer::Playwright, "remote")
+                .last()
+                .map(String::as_str),
             Some("--with-access-tool")
         );
+        // `agent mcp chrome-devtools` has no access tool option.
+        assert_eq!(
+            wrapper.args(McpServer::ChromeDevtools, "remote"),
+            ["agent", "mcp", "chrome-devtools", "--profile", "remote"]
+        );
+        assert_eq!(external_principal("agent1"), "token:agent1");
     }
 }

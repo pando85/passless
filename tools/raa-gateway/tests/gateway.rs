@@ -10,8 +10,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use raa_gateway::allowlist::Allowlist;
+use std::collections::BTreeMap;
+
+use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
+use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::TokenFile;
@@ -21,6 +24,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const FAKE_TOOLS: &[&str] = &["browser_navigate", "browser_evaluate", "browser_click"];
+/// What the fake server lists when run as `agent mcp chrome-devtools`.
+const FAKE_DEVTOOLS_TOOLS: &[&str] = &["navigate_page", "evaluate_script", "take_snapshot"];
 
 /// The fake MCP server. A normal test run passes through it as a no-op.
 #[test]
@@ -29,6 +34,12 @@ fn fake_mcp_child() {
         return;
     }
     let argv = std::env::var("RAA_FAKE_ARGV").unwrap_or_default();
+    let principal = std::env::var("PASSLESS_AGENT_EXTERNAL_PRINCIPAL").ok();
+    let tool_names = if argv.contains("mcp chrome-devtools ") {
+        FAKE_DEVTOOLS_TOOLS
+    } else {
+        FAKE_TOOLS
+    };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     let mut send = |value: Value| {
@@ -62,22 +73,31 @@ fn fake_mcp_child() {
                 send(json!({ "jsonrpc": "2.0", "method": "notifications/message",
                     "params": { "level": "info", "data": "hello" } }));
                 send(json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "roots/list" }));
+                // Agree to the client's version, like a server that supports it.
+                let version = message["params"]["protocolVersion"]
+                    .as_str()
+                    .unwrap_or("2025-06-18");
                 send(json!({ "jsonrpc": "2.0", "id": id, "result": {
-                    "protocolVersion": "2025-06-18",
+                    "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
                         "name": "fake-mcp",
                         "version": "1",
                         "pid": std::process::id(),
                         "argv": argv,
+                        "principal": principal,
                     },
                 }}));
             }
             "tools/list" => {
                 send(json!({ "jsonrpc": "2.0", "id": "stale", "result": {} }));
-                let tools: Vec<Value> = FAKE_TOOLS
+                let tools: Vec<Value> = tool_names
                     .iter()
-                    .map(|name| json!({ "name": name, "inputSchema": { "type": "object" } }))
+                    .map(|name| {
+                        json!({ "name": name, "inputSchema": { "type": "object",
+                            "properties": { "url": {}, "initScript": {}, "filePath": {} },
+                            "required": ["initScript"] } })
+                    })
                     .collect();
                 send(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } }));
             }
@@ -112,6 +132,11 @@ struct Options {
     idle_timeout: Duration,
     max_sessions_per_token: usize,
     with_access_tool: bool,
+    server: McpServer,
+    allowlists: Allowlists,
+    allowed_origins: Vec<String>,
+    trusted_proxies: TrustedProxies,
+    backoff: BackoffConfig,
 }
 
 impl Default for Options {
@@ -120,6 +145,11 @@ impl Default for Options {
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
             with_access_tool: false,
+            server: McpServer::Playwright,
+            allowlists: Allowlists::default(),
+            allowed_origins: Vec::new(),
+            trusted_proxies: TrustedProxies::default(),
+            backoff: BackoffConfig::default(),
         }
     }
 }
@@ -130,6 +160,8 @@ struct Gateway {
     audit: PathBuf,
     alice: String,
     bob: String,
+    /// A token whose entry names chrome-devtools.
+    carol: String,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     _dir: tempfile::TempDir,
@@ -159,6 +191,14 @@ impl Gateway {
         let mut file = TokenFile::default();
         let alice = file.create("alice", "remote", "now".into()).unwrap();
         let bob = file.create("bob", "other", "now".into()).unwrap();
+        let carol = file
+            .create_for(
+                "carol",
+                "remote",
+                Some(McpServer::ChromeDevtools),
+                "now".into(),
+            )
+            .unwrap();
         file.store(&tokens).unwrap();
 
         let config = ServeConfig {
@@ -167,9 +207,13 @@ impl Gateway {
                 program: write_fake_wrapper(dir.path()),
                 with_access_tool: options.with_access_tool,
             },
+            server: options.server,
             idle_timeout: options.idle_timeout,
             max_sessions_per_token: options.max_sessions_per_token,
-            allowlist: Allowlist::default(),
+            allowlists: options.allowlists,
+            allowed_origins: options.allowed_origins,
+            trusted_proxies: options.trusted_proxies,
+            backoff: options.backoff,
             shutdown_grace: Duration::from_secs(2),
             max_line: 64 * 1024,
         };
@@ -190,6 +234,7 @@ impl Gateway {
             audit,
             alice,
             bob,
+            carol,
             shutdown: Some(tx),
             task: Some(task),
             _dir: dir,
@@ -212,7 +257,19 @@ impl Gateway {
         session: Option<&str>,
         body: Option<&Value>,
     ) -> Reply {
-        let mut headers = Vec::new();
+        self.request_with(method, token, session, body, &[]).await
+    }
+
+    /// A request with extra header lines (`Name: value`).
+    async fn request_with(
+        &self,
+        method: &str,
+        token: Option<&str>,
+        session: Option<&str>,
+        body: Option<&Value>,
+        extra: &[&str],
+    ) -> Reply {
+        let mut headers: Vec<String> = extra.iter().map(|line| line.to_string()).collect();
         if let Some(token) = token {
             headers.push(format!("Authorization: Bearer {token}"));
         }
@@ -468,6 +525,8 @@ async fn bridges_a_session_and_enforces_the_allowlist() {
     let gateway = Gateway::start(Options::default()).await;
     let (session, _, info) = gateway.initialize(&gateway.alice).await;
     assert_eq!(info["argv"], "agent mcp playwright --profile remote");
+    // The interface contract with the wrapper: the external principal arrives in the environment.
+    assert_eq!(info["principal"], "token:alice");
 
     let list = gateway
         .post(Some(&gateway.alice), Some(&session), &tools_list(2))
@@ -744,5 +803,489 @@ async fn wrapper_exit_ends_the_session() {
             .iter()
             .any(|line| { line["event"] == "session_end" && line["outcome"] == "wrapper_exited" })
     );
+    gateway.stop().await;
+}
+
+fn tool_names(list: &Value) -> Vec<&str> {
+    list["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("not a tools/list result: {list}"))
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn selects_the_server_per_token_and_globally() {
+    let gateway = Gateway::start(Options {
+        with_access_tool: true,
+        max_sessions_per_token: 2,
+        ..Options::default()
+    })
+    .await;
+    // A token naming chrome-devtools; the access tool option is Playwright's only.
+    let (_, _, info) = gateway.initialize(&gateway.carol).await;
+    assert_eq!(info["argv"], "agent mcp chrome-devtools --profile remote");
+    assert_eq!(info["principal"], "token:carol");
+    // Other tokens get the gateway's default.
+    let (_, _, info) = gateway.initialize(&gateway.alice).await;
+    assert_eq!(
+        info["argv"],
+        "agent mcp playwright --profile remote --with-access-tool"
+    );
+    let starts: Vec<_> = gateway
+        .audit_lines()
+        .into_iter()
+        .filter(|line| line["event"] == "session_start")
+        .map(|line| (line["token_id"].clone(), line["server"].clone()))
+        .collect();
+    assert_eq!(
+        starts,
+        [
+            (json!("carol"), json!("chrome-devtools")),
+            (json!("alice"), json!("playwright"))
+        ]
+    );
+    gateway.stop().await;
+
+    let gateway = Gateway::start(Options {
+        server: McpServer::ChromeDevtools,
+        ..Options::default()
+    })
+    .await;
+    let (_, _, info) = gateway.initialize(&gateway.bob).await;
+    assert_eq!(info["argv"], "agent mcp chrome-devtools --profile other");
+    assert_eq!(info["principal"], "token:bob");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chrome_devtools_allowlist_and_refused_arguments() {
+    let gateway = Gateway::start(Options {
+        // A Playwright override does not touch the chrome-devtools list.
+        allowlists: Allowlists::new(BTreeMap::from([(
+            McpServer::Playwright,
+            vec!["browser_click".to_string()],
+        )])),
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.carol).await;
+    let token = Some(gateway.carol.as_str());
+    let list = gateway
+        .post(token, Some(&session), &tools_list(2))
+        .await
+        .json();
+    assert_eq!(tool_names(&list), ["navigate_page", "take_snapshot"]);
+    // `initScript` is hidden from navigate_page's schema, `filePath` from take_snapshot's.
+    assert_eq!(
+        list["result"]["tools"][0]["inputSchema"],
+        json!({ "type": "object", "properties": { "url": {}, "filePath": {} }, "required": [] })
+    );
+    assert_eq!(
+        list["result"]["tools"][1]["inputSchema"]["properties"],
+        json!({ "url": {}, "initScript": {} })
+    );
+
+    let evaluate = gateway
+        .post(
+            token,
+            Some(&session),
+            &call(3, "evaluate_script", json!({ "function": "() => 1" })),
+        )
+        .await
+        .json();
+    assert_eq!(evaluate["error"]["code"], -32602);
+    let init_script = gateway
+        .post(
+            token,
+            Some(&session),
+            &call(
+                4,
+                "navigate_page",
+                json!({ "type": "url", "url": "https://rp.example", "initScript": "steal()" }),
+            ),
+        )
+        .await
+        .json();
+    assert_eq!(init_script["error"]["code"], -32602);
+    assert!(
+        init_script["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("initScript")
+    );
+    let navigate = gateway
+        .post(
+            token,
+            Some(&session),
+            &call(
+                5,
+                "navigate_page",
+                json!({ "type": "url", "url": "https://rp.example" }),
+            ),
+        )
+        .await;
+    // Only the clean call reached the server.
+    assert_eq!(navigate.echo()["calls"], json!(["navigate_page"]));
+
+    let refusals: Vec<_> = gateway
+        .audit_lines()
+        .into_iter()
+        .filter(|line| line["event"] == "refusal")
+        .map(|line| line["tool"].clone())
+        .collect();
+    assert_eq!(refusals, [json!("evaluate_script"), json!("navigate_page")]);
+    assert!(
+        !std::fs::read_to_string(&gateway.audit)
+            .unwrap()
+            .contains("steal()")
+    );
+
+    // The Playwright override applies to Playwright sessions.
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let list = gateway
+        .post(Some(&gateway.alice), Some(&session), &tools_list(6))
+        .await
+        .json();
+    assert_eq!(tool_names(&list), ["browser_click"]);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn validates_origin() {
+    let gateway = Gateway::start(Options {
+        allowed_origins: vec!["https://claude.ai".to_string()],
+        ..Options::default()
+    })
+    .await;
+    let alice = Some(gateway.alice.as_str());
+    for origin in [
+        "Origin: https://evil.example",
+        "Origin: null",
+        "Origin: https://claude.ai.evil.example",
+        "Origin: http://claude.ai",
+    ] {
+        let post = gateway
+            .request_with("POST", alice, None, Some(&initialize(1)), &[origin])
+            .await;
+        assert_eq!(post.status, 403, "{origin}");
+        // Refused before authentication: a bad origin with a bad token is still 403.
+        let post = gateway
+            .request_with("POST", Some("wrong"), None, Some(&initialize(1)), &[origin])
+            .await;
+        assert_eq!(post.status, 403, "{origin}");
+        let get = gateway
+            .request_with("GET", alice, None, None, &[origin])
+            .await;
+        assert_eq!(get.status, 403, "{origin}");
+    }
+    // Nothing was spawned or audited as an authentication failure.
+    assert!(gateway.audit_lines().is_empty());
+
+    let allowed = gateway
+        .request_with(
+            "POST",
+            alice,
+            None,
+            Some(&initialize(1)),
+            &["Origin: https://Claude.ai"],
+        )
+        .await;
+    assert_eq!(allowed.status, 200, "{}", allowed.text());
+    let session = allowed.header("mcp-session-id").unwrap().to_string();
+    let get = gateway
+        .request_with("GET", alice, None, None, &["Origin: https://claude.ai"])
+        .await;
+    assert_eq!(get.status, 405);
+    let evil_delete = gateway
+        .request_with(
+            "DELETE",
+            alice,
+            Some(&session),
+            None,
+            &["Origin: https://evil.example"],
+        )
+        .await;
+    assert_eq!(evil_delete.status, 403);
+    // No Origin at all (a non-browser client) is accepted.
+    let list = gateway.post(alice, Some(&session), &tools_list(2)).await;
+    assert_eq!(list.status, 200);
+    gateway.stop().await;
+}
+
+/// The request sequence of a Streamable HTTP client such as Claude Code: `initialize`, then
+/// every request with `MCP-Protocol-Version`, a `GET` for a stream it does not get, `DELETE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn handles_protocol_versions_like_an_http_client() {
+    let gateway = Gateway::start(Options {
+        max_sessions_per_token: 2,
+        ..Options::default()
+    })
+    .await;
+    let alice = Some(gateway.alice.as_str());
+    // `initialize` may carry the header; negotiation happens in the body.
+    let init = gateway
+        .request_with(
+            "POST",
+            alice,
+            None,
+            Some(&initialize(1)),
+            &["MCP-Protocol-Version: 2025-06-18"],
+        )
+        .await;
+    assert_eq!(init.status, 200);
+    assert_eq!(init.json()["result"]["protocolVersion"], "2025-06-18");
+    let session = init.header("mcp-session-id").unwrap().to_string();
+    let with = |version: &'static str| [version];
+    let initialized = gateway
+        .request_with(
+            "POST",
+            alice,
+            Some(&session),
+            Some(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })),
+            &with("MCP-Protocol-Version: 2025-06-18"),
+        )
+        .await;
+    assert_eq!(initialized.status, 202);
+    let get = gateway
+        .request_with(
+            "GET",
+            alice,
+            Some(&session),
+            None,
+            &with("MCP-Protocol-Version: 2025-06-18"),
+        )
+        .await;
+    assert_eq!(get.status, 405);
+    assert_eq!(get.header("allow"), Some("POST, DELETE"));
+    for version in ["2025-03-26", "2025-06-18", "2025-11-25"] {
+        let header = format!("MCP-Protocol-Version: {version}");
+        let list = gateway
+            .request_with(
+                "POST",
+                alice,
+                Some(&session),
+                Some(&tools_list(2)),
+                &[&header],
+            )
+            .await;
+        assert_eq!(list.status, 200, "{version}");
+    }
+    // Missing: the spec's default applies.
+    let list = gateway.post(alice, Some(&session), &tools_list(3)).await;
+    assert_eq!(list.status, 200);
+    for version in ["2099-01-01", "2024-11-05", "garbage"] {
+        let header = format!("MCP-Protocol-Version: {version}");
+        let refused = gateway
+            .request_with(
+                "POST",
+                alice,
+                Some(&session),
+                Some(&call(4, "browser_click", json!({}))),
+                &[&header],
+            )
+            .await;
+        assert_eq!(refused.status, 400, "{version}");
+        // Plain text, not JSON-RPC: a sessionless client falls back to `initialize` on it.
+        assert!(
+            refused
+                .header("content-type")
+                .unwrap()
+                .starts_with("text/plain")
+        );
+        let delete = gateway
+            .request_with("DELETE", alice, Some(&session), None, &[&header])
+            .await;
+        assert_eq!(delete.status, 400, "{version}");
+    }
+    let call_ok = gateway
+        .request_with(
+            "POST",
+            alice,
+            Some(&session),
+            Some(&call(5, "browser_click", json!({}))),
+            &with("MCP-Protocol-Version: 2025-06-18"),
+        )
+        .await;
+    // The refused requests never reached the server.
+    assert_eq!(call_ok.echo()["calls"], json!(["browser_click"]));
+
+    // A session whose server negotiated an older version accepts that version too.
+    let mut old = initialize(6);
+    old["params"]["protocolVersion"] = json!("2024-11-05");
+    let init = gateway.post(alice, None, &old).await;
+    let old_session = init.header("mcp-session-id").unwrap().to_string();
+    let list = gateway
+        .request_with(
+            "POST",
+            alice,
+            Some(&old_session),
+            Some(&tools_list(7)),
+            &with("MCP-Protocol-Version: 2024-11-05"),
+        )
+        .await;
+    assert_eq!(list.status, 200);
+
+    let deleted = gateway
+        .request_with(
+            "DELETE",
+            alice,
+            Some(&session),
+            None,
+            &with("MCP-Protocol-Version: 2025-06-18"),
+        )
+        .await;
+    assert_eq!(deleted.status, 204);
+    gateway.stop().await;
+}
+
+fn fast_backoff() -> BackoffConfig {
+    BackoffConfig {
+        after: 3,
+        initial: Duration::from_millis(400),
+        max: Duration::from_secs(1),
+        ..BackoffConfig::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backs_off_repeated_authentication_failures() {
+    let gateway = Gateway::start(Options {
+        backoff: fast_backoff(),
+        ..Options::default()
+    })
+    .await;
+    // Missing or non-Bearer credentials do not count (clients probe for an auth scheme).
+    for _ in 0..5 {
+        assert_eq!(gateway.post(None, None, &initialize(1)).await.status, 401);
+        let basic = gateway
+            .request_with(
+                "POST",
+                None,
+                None,
+                Some(&initialize(1)),
+                &["Authorization: Basic YTpi"],
+            )
+            .await;
+        assert_eq!(basic.status, 401);
+    }
+    // Wrong bearer tokens do; `X-Forwarded-For` from an untrusted peer changes nothing.
+    for i in 0..3 {
+        let forwarded = format!("X-Forwarded-For: 203.0.113.{i}");
+        let wrong = gateway
+            .request_with(
+                "POST",
+                Some("wrong"),
+                None,
+                Some(&initialize(1)),
+                &[&forwarded],
+            )
+            .await;
+        assert_eq!(wrong.status, 401);
+    }
+    // Now even the right token waits, without its token being checked.
+    let throttled = gateway
+        .post(Some(&gateway.alice), None, &initialize(1))
+        .await;
+    assert_eq!(throttled.status, 429, "{}", throttled.text());
+    assert_eq!(throttled.header("retry-after"), Some("1"));
+    let throttled = gateway
+        .request("DELETE", Some(&gateway.alice), Some("x"), None)
+        .await;
+    assert_eq!(throttled.status, 429);
+
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    gateway.initialize(&gateway.alice).await;
+    // The failures are not forgotten on success: the next wrong token waits twice as long.
+    let wrong = gateway.post(Some("wrong"), None, &initialize(1)).await;
+    assert_eq!(wrong.status, 401);
+    let throttled = gateway.post(Some(&gateway.bob), None, &initialize(1)).await;
+    assert_eq!(throttled.status, 429);
+
+    let audit = gateway.audit_lines();
+    let failures = audit
+        .iter()
+        .filter(|line| line["event"] == "auth_failure")
+        .count();
+    assert_eq!(failures, 14, "every 401 is audited, 429s are not failures");
+    assert!(
+        audit
+            .iter()
+            .filter(|line| line["event"] == "auth_failure")
+            .all(|line| line["client"] == "127.0.0.1")
+    );
+    let backoff: Vec<_> = audit
+        .iter()
+        .filter(|line| line["event"] == "auth_backoff")
+        .map(|line| {
+            (
+                line["outcome"].as_str().unwrap(),
+                line["retry_after_secs"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    // One `throttled` record per wait, however many requests it refuses.
+    assert_eq!(
+        backoff,
+        [
+            ("blocked", 1),
+            ("throttled", 1),
+            ("blocked", 1),
+            ("throttled", 1)
+        ]
+    );
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backoff_follows_forwarded_for_from_trusted_proxies() {
+    let gateway = Gateway::start(Options {
+        backoff: fast_backoff(),
+        trusted_proxies: TrustedProxies::new(vec!["127.0.0.1".parse().unwrap()]),
+        ..Options::default()
+    })
+    .await;
+    let from = |client: &str| format!("X-Forwarded-For: 198.51.100.1, {client}");
+    for _ in 0..3 {
+        let header = from("203.0.113.7");
+        let wrong = gateway
+            .request_with(
+                "POST",
+                Some("wrong"),
+                None,
+                Some(&initialize(1)),
+                &[&header],
+            )
+            .await;
+        assert_eq!(wrong.status, 401);
+    }
+    let header = from("203.0.113.7");
+    let throttled = gateway
+        .request_with(
+            "POST",
+            Some(&gateway.alice),
+            None,
+            Some(&initialize(1)),
+            &[&header],
+        )
+        .await;
+    assert_eq!(throttled.status, 429);
+    // Another client behind the same proxy, and the proxy itself, are not affected.
+    let header = from("203.0.113.8");
+    let other = gateway
+        .request_with(
+            "POST",
+            Some(&gateway.alice),
+            None,
+            Some(&initialize(1)),
+            &[&header],
+        )
+        .await;
+    assert_eq!(other.status, 200, "{}", other.text());
+    let audit = gateway.audit_lines();
+    assert!(audit.iter().any(|line| line["event"] == "auth_backoff"
+        && line["outcome"] == "blocked"
+        && line["client"] == "203.0.113.7"));
     gateway.stop().await;
 }

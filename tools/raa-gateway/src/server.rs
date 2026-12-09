@@ -1,20 +1,26 @@
 //! MCP Streamable HTTP, request/response subset (no server-initiated stream), bridged to one
 //! wrapper process per session.
+//!
+//! Every `/mcp` request is checked in this order: `Origin` (403), authentication back-off (429),
+//! bearer token (401), then the message itself; requests on a session also have their
+//! `MCP-Protocol-Version` checked (400).
 
-use crate::allowlist::{Allowlist, REFUSED_CODE, error_response};
-use crate::audit::{Audit, Event};
+use crate::allowlist::{Allowlists, McpServer, REFUSED_CODE, error_response};
+use crate::audit::{Audit, Event, Extra};
+use crate::backoff::{Backoff, BackoffConfig, ClientKey, TrustedProxies, retry_after_secs};
 use crate::session::{BridgeError, Session, Wrapper, short};
 use crate::token::{Principal, TokenFile};
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -26,6 +32,12 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 
 pub const SESSION_HEADER: &str = "mcp-session-id";
+pub const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+/// MCP protocol versions accepted in `MCP-Protocol-Version`: the revisions of the session-based
+/// Streamable HTTP transport this gateway implements. A session also accepts the version its
+/// MCP server negotiated. Later, sessionless revisions get `400` with a non-JSON-RPC body, on
+/// which their clients fall back to `initialize`.
+pub const PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2025-06-18", "2025-11-25"];
 /// Random bytes in a session ID.
 const SESSION_ID_BYTES: usize = 32;
 /// Session IDs carry at least 128 random bits.
@@ -43,9 +55,16 @@ const INTERNAL_ERROR: i64 = -32603;
 pub struct ServeConfig {
     pub tokens: PathBuf,
     pub wrapper: Wrapper,
+    /// The server of tokens that do not name one.
+    pub server: McpServer,
     pub idle_timeout: Duration,
     pub max_sessions_per_token: usize,
-    pub allowlist: Allowlist,
+    pub allowlists: Allowlists,
+    /// Accepted `Origin` values, normalized (see [`normalize_origin`]). Requests without an
+    /// `Origin` header are accepted.
+    pub allowed_origins: Vec<String>,
+    pub trusted_proxies: TrustedProxies,
+    pub backoff: BackoffConfig,
     /// How long a wrapper has to exit after its stdin is closed.
     pub shutdown_grace: Duration,
     pub max_line: usize,
@@ -54,7 +73,28 @@ pub struct ServeConfig {
 struct Gateway {
     config: ServeConfig,
     audit: Audit,
+    backoff: Backoff,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+}
+
+/// Normalize an origin for comparison: `scheme://host[:port]`, lower case, no trailing slash.
+pub fn normalize_origin(origin: &str) -> Result<String, String> {
+    let lower = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    let valid = lower.split_once("://").is_some_and(|(scheme, authority)| {
+        !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+            && !authority.is_empty()
+            && !authority.contains(['/', '?', '#', ' ', '@'])
+    });
+    if valid {
+        Ok(lower)
+    } else {
+        Err(format!(
+            "invalid origin '{origin}' (expected scheme://host[:port])"
+        ))
+    }
 }
 
 /// Why a session ended, as audited.
@@ -89,6 +129,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let gateway = Arc::new(Gateway {
+        backoff: Backoff::new(config.backoff),
         config,
         audit,
         sessions: Mutex::new(HashMap::new()),
@@ -99,9 +140,12 @@ pub async fn serve(
         .route("/mcp", get(get_mcp).post(post_mcp).delete(delete_mcp))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(gateway.clone());
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await;
     reaper.abort();
     let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
     for session in sessions {
@@ -172,39 +216,140 @@ impl Gateway {
         session.shutdown(self.config.shutdown_grace).await;
     }
 
+    /// The client a request is attributed to, for the back-off.
+    fn client(&self, peer: SocketAddr, headers: &HeaderMap) -> ClientKey {
+        let forwarded = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|value| value.to_str().ok());
+        ClientKey::new(self.config.trusted_proxies.client(peer.ip(), forwarded))
+    }
+
+    /// `403` unless the request has no `Origin` or an allowed one.
+    fn check_origin(&self, headers: &HeaderMap) -> Result<(), Response> {
+        let Some(origin) = headers.get(header::ORIGIN) else {
+            return Ok(());
+        };
+        let allowed = origin
+            .to_str()
+            .ok()
+            .and_then(|origin| normalize_origin(origin).ok())
+            .is_some_and(|origin| self.config.allowed_origins.contains(&origin));
+        if allowed {
+            Ok(())
+        } else {
+            log::debug!("refused a request from origin {origin:?}");
+            Err(plain(StatusCode::FORBIDDEN, "origin not allowed"))
+        }
+    }
+
     /// Authenticate a request. A session named in the request whose token has been revoked is
     /// ended first, whoever sends the request.
+    ///
+    /// A client in back-off gets `429` without its token being looked at. A wrong bearer token
+    /// counts towards the back-off; a missing one (e.g. a client discovering how to authorize)
+    /// does not.
     async fn authenticate(
         &self,
+        client: ClientKey,
         headers: &HeaderMap,
         session_id: Option<&str>,
     ) -> Result<Principal, Response> {
+        let client_text = client.to_string();
+        if let Some(throttled) = self.backoff.check(client, Instant::now()) {
+            let secs = retry_after_secs(throttled.retry_after);
+            if throttled.first {
+                self.audit.log_with(
+                    Event::AuthBackoff,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "throttled",
+                    Extra {
+                        client: Some(&client_text),
+                        retry_after_secs: Some(secs),
+                        ..Extra::default()
+                    },
+                );
+            }
+            return Err(too_many_failures(secs));
+        }
         let tokens = self.load_tokens().await?;
         if let Some(session) = session_id.and_then(|id| self.find(id))
             && !tokens.contains(&session.principal.token_id, &session.principal.sha256)
         {
             self.end(&session, EndReason::Revoked).await;
         }
-        match bearer(headers).and_then(|token| tokens.verify(token)) {
-            Some(principal) => Ok(principal),
-            None => {
-                self.audit
-                    .log(Event::AuthFailure, None, None, None, None, "unauthorized");
-                Err(unauthorized())
-            }
+        let presented = bearer(headers);
+        if let Some(principal) = presented.and_then(|token| tokens.verify(token)) {
+            return Ok(principal);
         }
+        let client_extra = Extra {
+            client: Some(&client_text),
+            ..Extra::default()
+        };
+        self.audit.log_with(
+            Event::AuthFailure,
+            None,
+            None,
+            None,
+            None,
+            "unauthorized",
+            client_extra.clone(),
+        );
+        if presented.is_some()
+            && let Some(delay) = self.backoff.fail(client, Instant::now())
+        {
+            let secs = retry_after_secs(delay);
+            log::warn!("authentication back-off for {client_text}: {secs} s");
+            self.audit.log_with(
+                Event::AuthBackoff,
+                None,
+                None,
+                None,
+                None,
+                "blocked",
+                Extra {
+                    retry_after_secs: Some(secs),
+                    ..client_extra
+                },
+            );
+        }
+        Err(unauthorized())
     }
 
-    /// The caller's session, or `404` if it is unknown or belongs to another token.
+    /// The gates in front of every `/mcp` request but `GET`: origin, then authentication.
+    async fn admit(
+        &self,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+        session_id: Option<&str>,
+    ) -> Result<Principal, Response> {
+        self.check_origin(headers)?;
+        let client = self.client(peer, headers);
+        self.authenticate(client, headers, session_id).await
+    }
+
+    /// The caller's session, or `404` if it is unknown or belongs to another token; `400` if the
+    /// request names a protocol version the session does not speak.
     fn owned_session(
         &self,
         principal: &Principal,
         session_id: &str,
+        headers: &HeaderMap,
     ) -> Result<Arc<Session>, Response> {
-        match self.find(session_id) {
-            Some(session) if session.principal == *principal && !session.is_closed() => Ok(session),
-            _ => Err(plain(StatusCode::NOT_FOUND, "unknown session")),
-        }
+        let session = match self.find(session_id) {
+            Some(session) if session.principal == *principal && !session.is_closed() => session,
+            _ => return Err(plain(StatusCode::NOT_FOUND, "unknown session")),
+        };
+        check_protocol_version(headers, session.protocol_version())?;
+        Ok(session)
+    }
+
+    /// The server a principal's sessions run.
+    fn server_of(&self, principal: &Principal) -> McpServer {
+        principal.server.unwrap_or(self.config.server)
     }
 
     async fn initialize(
@@ -238,6 +383,7 @@ impl Gateway {
             match Session::spawn(
                 id.clone(),
                 principal.clone(),
+                self.server_of(&principal),
                 &self.config.wrapper,
                 self.config.max_line,
             ) {
@@ -271,21 +417,32 @@ impl Gateway {
             Err(BridgeError::TooLarge) => "response_too_large",
             Err(BridgeError::Lost) => "wrapper_exited",
         };
-        self.audit.log(
+        self.audit.log_with(
             Event::SessionStart,
             Some(&principal.token_id),
             Some(&session.id),
             Some("initialize"),
             None,
             outcome,
+            Extra {
+                server: Some(session.server.as_str()),
+                ..Extra::default()
+            },
         );
         match result {
             Ok(response) if outcome == "ok" => {
+                if let Some(version) = response
+                    .pointer("/result/protocolVersion")
+                    .and_then(Value::as_str)
+                {
+                    session.set_protocol_version(version);
+                }
                 log::info!(
-                    "session {} started for token '{}' (profile '{}', pid {:?})",
+                    "session {} started for token '{}' (profile '{}', server {}, pid {:?})",
                     short(&session.id),
                     principal.token_id,
                     principal.profile,
+                    session.server,
                     session.pid()
                 );
                 let mut response = json_response(StatusCode::OK, &response);
@@ -329,6 +486,37 @@ fn unauthorized() -> Response {
     response
 }
 
+/// `429` for a client in authentication back-off.
+fn too_many_failures(retry_after_secs: u64) -> Response {
+    let mut response = plain(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many authentication failures; retry later",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_secs));
+    response
+}
+
+/// Accept a missing `MCP-Protocol-Version` (the spec's default applies), a version this gateway
+/// supports or the one the session negotiated; `400` for anything else.
+fn check_protocol_version(headers: &HeaderMap, negotiated: Option<&str>) -> Result<(), Response> {
+    let Some(value) = headers.get(PROTOCOL_VERSION_HEADER) else {
+        return Ok(());
+    };
+    let supported = value
+        .to_str()
+        .is_ok_and(|version| PROTOCOL_VERSIONS.contains(&version) || negotiated == Some(version));
+    if supported {
+        Ok(())
+    } else {
+        Err(plain(
+            StatusCode::BAD_REQUEST,
+            "unsupported MCP-Protocol-Version",
+        ))
+    }
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
@@ -364,7 +552,10 @@ fn jsonrpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Re
     json_response(status, &error_response(id, code, message))
 }
 
-async fn get_mcp() -> Response {
+async fn get_mcp(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    if let Err(response) = gateway.check_origin(&headers) {
+        return response;
+    }
     let mut response = plain(
         StatusCode::METHOD_NOT_ALLOWED,
         "this gateway has no server-initiated stream",
@@ -375,16 +566,20 @@ async fn get_mcp() -> Response {
     response
 }
 
-async fn delete_mcp(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+async fn delete_mcp(
+    State(gateway): State<Arc<Gateway>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     let session_id = session_header(&headers);
-    let principal = match gateway.authenticate(&headers, session_id).await {
+    let principal = match gateway.admit(peer, &headers, session_id).await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
     let Some(session_id) = session_id else {
         return plain(StatusCode::BAD_REQUEST, "Mcp-Session-Id header required");
     };
-    match gateway.owned_session(&principal, session_id) {
+    match gateway.owned_session(&principal, session_id, &headers) {
         Ok(session) => {
             gateway.end(&session, EndReason::Delete).await;
             StatusCode::NO_CONTENT.into_response()
@@ -395,11 +590,12 @@ async fn delete_mcp(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> 
 
 async fn post_mcp(
     State(gateway): State<Arc<Gateway>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let session_id = session_header(&headers);
-    let principal = match gateway.authenticate(&headers, session_id).await {
+    let principal = match gateway.admit(peer, &headers, session_id).await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -458,10 +654,11 @@ async fn post_mcp(
             ),
         };
     };
-    let session = match gateway.owned_session(&principal, session_id) {
+    let session = match gateway.owned_session(&principal, session_id, &headers) {
         Ok(session) => session,
         Err(response) => return response,
     };
+    let allowlist = gateway.config.allowlists.get(session.server);
 
     let (Some(method), Some(id)) = (method, id) else {
         // A notification, or a response from the client: forward, nothing to wait for.
@@ -487,7 +684,7 @@ async fn post_mcp(
 
     let mut tool = None;
     if method == "tools/call" {
-        match gateway.config.allowlist.check_call(message.get("params")) {
+        match allowlist.check_call(message.get("params")) {
             Ok(name) => tool = Some(name),
             Err(refusal) => {
                 audit(Event::Refusal, refusal.tool.as_deref(), "refused");
@@ -499,7 +696,7 @@ async fn post_mcp(
     match gateway.forward(&session, message, id.clone()).await {
         Ok(mut response) => {
             if method == "tools/list" {
-                let removed = gateway.config.allowlist.filter_tools_list(&mut response);
+                let removed = allowlist.filter_tools_list(&mut response);
                 if removed > 0 {
                     log::debug!("session {}: hid {removed} tools", short(&session.id));
                 }
@@ -541,6 +738,7 @@ async fn reap(gateway: Arc<Gateway>) {
         (gateway.config.idle_timeout / 4).clamp(Duration::from_millis(100), Duration::from_secs(5));
     loop {
         tokio::time::sleep(tick).await;
+        gateway.backoff.prune(Instant::now());
         let tokens = gateway.load_tokens().await.ok();
         let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
         for session in sessions {
@@ -580,6 +778,63 @@ mod tests {
             headers.insert(header::AUTHORIZATION, HeaderValue::from_static(value));
             assert_eq!(bearer(&headers), expected, "{value}");
         }
+    }
+
+    #[test]
+    fn normalizes_origins() {
+        assert_eq!(
+            normalize_origin("HTTPS://Claude.AI/").unwrap(),
+            "https://claude.ai"
+        );
+        assert_eq!(
+            normalize_origin("http://127.0.0.1:6274").unwrap(),
+            "http://127.0.0.1:6274"
+        );
+        for bad in [
+            "",
+            "null",
+            "claude.ai",
+            "https://",
+            "https://a/b",
+            "https://a?x",
+            "://a",
+            "https://u@a",
+        ] {
+            assert!(normalize_origin(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn checks_protocol_versions() {
+        let mut headers = HeaderMap::new();
+        assert!(check_protocol_version(&headers, None).is_ok());
+        for version in PROTOCOL_VERSIONS {
+            headers.insert(PROTOCOL_VERSION_HEADER, HeaderValue::from_static(version));
+            assert!(check_protocol_version(&headers, None).is_ok(), "{version}");
+        }
+        headers.insert(
+            PROTOCOL_VERSION_HEADER,
+            HeaderValue::from_static("2024-11-05"),
+        );
+        let refused = check_protocol_version(&headers, None).unwrap_err();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        // Not JSON-RPC: a sessionless client takes this as "fall back to initialize".
+        assert!(
+            refused.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+        // The version the session negotiated is accepted.
+        assert!(check_protocol_version(&headers, Some("2024-11-05")).is_ok());
+        assert!(check_protocol_version(&headers, Some("2025-06-18")).is_err());
+    }
+
+    #[test]
+    fn throttle_response_has_retry_after() {
+        let response = too_many_failures(7);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "7");
     }
 
     #[test]
