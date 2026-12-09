@@ -172,7 +172,9 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind(args.listen)
             .await
             .map_err(|e| format!("cannot listen on {}: {e}", args.listen))?;
-        log::info!("listening on http://{}/mcp", args.listen);
+        // The bound address, not the requested one: `--listen 127.0.0.1:0` picks a free port.
+        let local = listener.local_addr().unwrap_or(args.listen);
+        log::info!("listening on http://{local}/mcp");
         serve(config, audit, listener, shutdown_signal())
             .await
             .map_err(|e| e.to_string())
