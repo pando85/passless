@@ -68,6 +68,11 @@ docker run -d --name raa \
   wins over the file (`docker run -e RAA_GATEWAY_IDLE_TIMEOUT=300 ...`). The entrypoint checks it
   before starting; `raa-gateway serve --print-config` shows the result.
 
+- [chromium-policy.json](chromium-policy.json), a managed Chromium policy
+  (`/etc/opt/chrome_for_testing/policies/managed/`, root-owned): the browser cannot open loopback,
+  `file://`, `chrome://`, `devtools://` or `view-source:` URLs
+  ([why](../../docs/raa/security.md#the-browsers-own-endpoints)).
+
 Tokens: `docker exec raa raa-gateway token create --id laptop --profile remote` (prints it once),
 `token list`, `token revoke --id laptop`. They are in `/data/tokens.toml` (`RAA_GATEWAY_TOKENS`).
 
@@ -103,7 +108,9 @@ contrib/raa/smoke-compose.sh   # compose.yaml behind Caddy, both backends
 They need docker, node and openssl (`smoke-compose.sh` also curl and docker compose). Each builds
 the images, starts a test relying party (`https://rp-a.test`, from `tests/agent-e2e`) and, through
 the gateway with allowlisted tools only, creates a passkey and signs in; the relying party confirms
-that both ceremonies verified. `smoke-pass.sh` also checks that the entrypoint refuses bad inputs.
+that both ceremonies verified. `smoke.sh` then tries the browser's DevTools port, local files and
+`chrome://` pages with Playwright and chrome-devtools, and fails if one loads. `smoke-pass.sh` also
+checks that the entrypoint refuses bad inputs.
 `smoke-compose.sh` goes through Caddy over HTTPS (`raa.localhost`, Caddy's own CA): redirects, 401,
 403 for a foreign `Origin`, the client address in the gateway audit, a chrome-devtools token, and
 the token labels in the daemon audit. `SMOKE_SKIP_BUILD=1` reuses existing images.

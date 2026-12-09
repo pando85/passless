@@ -18,7 +18,8 @@ Inside the container:
 - **Nothing reaches the host's authenticator.** There is no `/dev/uhid` and no D-Bus: the host sees
   no security key, and the container cannot sign for a browser outside it.
 - **The browser's DevTools port** (`browser_cdp_expose = "port"`) is bound to 127.0.0.1 inside the
-  container. Do not publish it.
+  container. Do not publish it, and see [the browser's own endpoints](#the-browsers-own-endpoints)
+  for why the agent's browser must not reach it either.
 
 The compose file runs the container with no capabilities, `no-new-privileges`, a read-only root
 file system and a seccomp profile that adds only what Chromium's sandbox needs. Only Caddy publishes
@@ -41,6 +42,42 @@ The gateway stores only each token's SHA-256. It checks `Origin` (403 before aut
 in `allowed_origins`), and after `backoff.after` wrong tokens from one address it answers 429 for a
 growing interval. It identifies that address from Caddy's `X-Forwarded-For`, believed only from
 Caddy's fixed address, so a client cannot choose the address it is throttled and audited as.
+
+## The browser's own endpoints
+
+"Navigate anywhere" includes the container itself. The DevTools port is on the browser's loopback,
+and the browser reads the container's files, so an agent with only allowlisted tools could:
+
+- open `http://127.0.0.1:<port>/json/list` or the DevTools inspector, and drive the browser
+  through its CDP WebSocket with every command the gateway's allowlist refuses;
+- open `file:///data/` and read the passkeys (`local` backend), the token hashes and the logs;
+- through CDP, make the browser download files into `/data`, for example a `.gitconfig` that runs
+  a command on the next git operation of the `pass` backend.
+
+Three layers close this:
+
+- **Chromium policy in the image.** A managed policy
+  ([chromium-policy.json](../../contrib/raa/chromium-policy.json), installed root-owned and
+  read-only in `/etc/opt/chrome_for_testing/policies/managed/`, and in
+  `/etc/chromium/policies/managed/` for arm64) blocks navigation to loopback (`127.0.0.1`,
+  `localhost` and its subdomains, `[::1]`, `0.0.0.0`), `file://`, `chrome://`, `devtools://`,
+  `view-source:` and every extension but Passless's. It also blocks downloads, file pickers,
+  printing and the File System Access API. A blocked page shows `ERR_BLOCKED_BY_ADMINISTRATOR`.
+- **The daemon** no longer starts the browser with `--remote-allow-origins=*`, so a WebSocket a
+  web page opens to the DevTools port is refused; CDP clients, which send no `Origin`, still
+  connect.
+- **The gateway** filters the URLs of navigation tools.
+
+`contrib/raa/smoke.sh` tries each of these URLs through the gateway, with Playwright and with
+chrome-devtools, and fails if one loads.
+
+Two exceptions keep the browser usable. `chrome://omnibox-popup.top-chrome` is allowed: headless
+Chromium loads it as a page, and blocking it stalls clicks. `DeveloperToolsAvailability: 2` is not
+set: it also refuses the CDP sessions of the MCP servers.
+
+The policy matches URLs as written and applies to navigations. A host name that resolves to
+loopback is not on the list, and requests a page makes itself (`fetch`, WebSocket) are not
+navigations; the daemon's `Origin` check above covers the DevTools WebSocket.
 
 ## Rotation and revocation
 
@@ -97,6 +134,11 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
   never your main key ([deploy](deploy.md#your-password-store-pass-backend)). It can then decrypt
   the passkeys and nothing else in your store. It can still sign in to every site those passkeys
   are for, within the rules.
+- **Whoever can push to the remote gets the passkeys.** The container encrypts each passkey it
+  writes, after every sign-in, to the recipients in the store's `.gpg-id` as last pulled. Someone
+  who adds their key there receives every passkey the container signs with from then on. Protect
+  the deploy key and the remote (who can push, branch protection, review of `.gpg-id` changes) as
+  you protect the passkeys themselves.
 - **The deploy key can push to the whole repository.** A compromised container could rewrite or
   delete other entries (it cannot decrypt them). Use a repository-scoped deploy key, keep history you can
   restore from, and review unexpected commits (the container's author is `RAA_PASS_GIT_USER_NAME`).
@@ -121,7 +163,9 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
 
 - **Same-user mode in one container.** The browser runs as the daemon's user, without bubblewrap:
   the daemon logs that native-path containment is not required, since the container has no hidraw
-  devices. A browser exploit inside the container reaches the daemon's files.
+  devices. The browser has the same UID as the daemon: a browser exploit inside the container, or
+  anything that gets past the policy above, reaches the daemon's files and its keys. Running the
+  browser as a separate user is future work.
 - **Bearer tokens only.** No OAuth, no mutual TLS, no expiry. Anyone who sees a token can use it
   until it is revoked; it travels in every request, so TLS in front is required.
 - **One trusted hop.** Client addresses are right only when Caddy is the only proxy. Behind a CDN
