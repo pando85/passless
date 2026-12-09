@@ -175,6 +175,10 @@ result after key use, `PASSLESS_E2E_OMIT_AGENT_EXTENSION` drops the generated ex
 `PASSLESS_E2E_SKIP_CDP_PORT_PROBE` skips the pre-launch probe of a fixed `browser_cdp_port`, so that E2E-56 meets the ownership
 check after the launch (profile key `cdpPort` sets the fixed port).
 
+E2E-76 (port mode) checks that the managed browser runs without `--remote-allow-origins`: a WebSocket upgrade with no
+`Origin` (CDP clients) is accepted, one with a page origin is refused, and pages on another loopback port or at the RP
+cannot open the browser endpoint.
+
 ## Agents-only daemon (ADR 0015, RAA W1)
 
 `ctx.stack({ agentsOnly: true, ... })` starts the daemon with `--agents-only`: no UHID device, so `stack.daemon.hidraw` is null,

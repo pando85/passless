@@ -3062,8 +3062,12 @@ fn build_browser_command_inner(
         }
         CdpExposeMode::Port => {
             cmd.arg(format!("--remote-debugging-port={}", config.cdp_port));
+            // No `--remote-allow-origins`: CDP clients (Playwright, chrome-devtools-mcp, the
+            // daemon's `/json/version`) send no `Origin` and are accepted without it, while a
+            // WebSocket from a web page carries the page's origin and Chromium rejects it unless
+            // the page is served from the endpoint's own host and port. `*` would let any page
+            // the browser loads drive the browser through this endpoint.
             cmd.arg("--remote-debugging-address=127.0.0.1");
-            cmd.arg("--remote-allow-origins=*");
         }
     }
 
@@ -8124,7 +8128,7 @@ mod tests {
             args.iter()
                 .any(|a| a == "--remote-debugging-address=127.0.0.1")
         );
-        assert!(args.iter().any(|a| a == "--remote-allow-origins=*"));
+        assert!(!args.iter().any(|a| a.starts_with("--remote-allow-origins")));
         assert!(!args.iter().any(|a| a == "--remote-debugging-pipe"));
     }
 
