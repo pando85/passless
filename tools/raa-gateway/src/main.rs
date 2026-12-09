@@ -130,6 +130,16 @@ struct ServeArgs {
         value_delimiter = ','
     )]
     trusted_proxies: Vec<IpNet>,
+    /// Environment variable passed to the wrappers (repeatable), besides PATH, HOME, the locale,
+    /// XDG_* and the PASSLESS_* / browser variables they need; the rest of the gateway's
+    /// environment is not.
+    #[arg(
+        long = "pass-env",
+        value_name = "NAME",
+        env = "RAA_GATEWAY_PASS_ENV",
+        value_delimiter = ','
+    )]
+    pass_env: Vec<String>,
     /// Wrong tokens from one client before it must wait; 0 disables the back-off [default: 5].
     #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_AFTER")]
     auth_backoff_after: Option<u32>,
@@ -218,6 +228,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         shutdown_grace: args.shutdown_grace,
         allowed_origins: (!args.allowed_origins.is_empty()).then(|| args.allowed_origins.clone()),
         trusted_proxies: (!args.trusted_proxies.is_empty()).then(|| args.trusted_proxies.clone()),
+        pass_env: (!args.pass_env.is_empty()).then(|| args.pass_env.clone()),
         backoff: BackoffSettings {
             after: args.auth_backoff_after,
             initial_ms: args.auth_backoff_initial_ms,
@@ -274,6 +285,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
         wrapper: Wrapper {
             program: resolved.passless,
             with_access_tool: resolved.with_access_tool,
+            pass_env: resolved.pass_env,
         },
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,

@@ -1,8 +1,8 @@
 'use strict';
 // `raa-gateway` (tools/raa-gateway, docs/plans/raa-poc.md W2) in front of the real `passless agent mcp playwright` (or `chrome-devtools`):
 // each MCP session over HTTP is one wrapper process the gateway spawns for the token's profile. The gateway runs with
-// the daemon's own CLI environment (the hermetic HOME/XDG_*/PASSLESS_* of the scenario), which every wrapper inherits,
-// and with the harness's npx stand-in first on PATH (the gateway passes no `--npx`, as a real deployment would not).
+// the daemon's own CLI environment (the hermetic HOME/XDG_*/PASSLESS_* of the scenario), of which every wrapper gets the
+// gateway's allowlist (session.rs WRAPPER_ENV) plus the npx stand-in's variables, and with the harness's npx stand-in first on PATH (the gateway passes no `--npx`, as a real deployment would not).
 // Its token file and audit log live in the scenario's temp root.
 
 const fs = require('node:fs');
@@ -43,6 +43,7 @@ const DEFAULT_TOOLS = PLAYWRIGHT_TOOLS;
  * @param {string} [o.server]               `--server` (`playwright` by default, or `chrome-devtools`)
  * @param {string[]} [o.allowTools]          `--allow-tool` each (replaces the default server's allowlist)
  * @param {boolean} [o.withAccessTool]       `--with-access-tool`
+ * @param {string[]} [o.passEnv]             further `--pass-env` names (the npx stand-in's variables are always passed)
  * @param {Array<{id:string,profile:string,server?:string}>} [o.tokens]  tokens created before the gateway starts; their values are in `gw.tokens[id]`
  */
 async function startGateway(stack, o = {}) {
@@ -123,6 +124,8 @@ async function startGateway(stack, o = {}) {
   if (o.maxSessionsPerToken !== undefined) args.push('--max-sessions-per-token', String(o.maxSessionsPerToken));
   for (const tool of o.allowTools || []) args.push('--allow-tool', tool);
   if (o.withAccessTool) args.push('--with-access-tool');
+  // The wrappers get a reduced environment (session.rs WRAPPER_ENV): the npx stand-in's own variables are passed by name.
+  args.push('--pass-env', ['AGENT_E2E_NPX_LOG', 'AGENT_E2E_NPX_MODULES', ...(o.passEnv || [])].join(','));
   const out = fs.openSync(logFile, 'a');
   const child = env.spawnTracked(spawn, bins.gateway, args, { env: gwEnv, cwd: dir, stdio: ['ignore', out, out] });
   fs.closeSync(out);

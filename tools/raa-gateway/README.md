@@ -55,6 +55,7 @@ idle_timeout = 900
 max_sessions_per_token = 1
 allowed_origins = ["https://claude.ai"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
+pass_env = ["HTTPS_PROXY"]       # extra variables for the wrappers (see below)
 
 [backoff]
 after = 5            # wrong tokens before a client must wait (0 disables)
@@ -73,7 +74,10 @@ command line; a name without `SERVER:` belongs to the default server.
 
 - `playwright`: navigation, snapshots, input, tabs, dialogs, screenshots and
   `passless_request_access`. Not `browser_evaluate`, `browser_run_code`, file upload, network or
-  console inspection.
+  console inspection. Arguments that name a file on the gateway host (`filename` of
+  `browser_take_screenshot`, `browser_snapshot` and the other tools that save or load a file,
+  `paths` of `browser_file_upload` and `browser_drop`) are refused and hidden from the tool
+  schemas, whatever the allowlist.
 - `chrome-devtools`: `list_pages`, `new_page`, `select_page`, `close_page`, `navigate_page`,
   `wait_for`, `take_snapshot`, `take_screenshot`, `click`, `hover`, `drag`, `fill`, `fill_form`,
   `type_text`, `press_key`, `handle_dialog`, `resize_page`. Left out: `evaluate_script` (arbitrary
@@ -92,6 +96,23 @@ Navigation URLs (`browser_navigate.url`, `browser_tabs.url`, `navigate_page.url`
 hex or short IPv4, trailing dots, case, user info). Refused calls get -32602 and an audit
 `refusal` with outcome `url_refused`. The check sees only the URL in the call: a redirect, or a
 DNS name that resolves to a local address, is not caught; block those in the browser policy.
+
+## Wrapper processes
+
+Each session's wrapper runs in a fresh `raa-session-*` directory (mode 0700) in the gateway's
+temp dir, removed with its contents when the session ends. A Playwright MCP server started by
+the wrapper inherits it and writes its output (`.playwright-mcp/`) there, so sessions do not
+see each other's files. A profile whose sessions run as another Unix user runs its MCP server
+inside the daemon's principal session instead, and chrome-devtools-mcp always does; this
+directory does not apply to them.
+
+The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, `LOGNAME`,
+`LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_{CONFIG,DATA,STATE,CACHE}_HOME`,
+`PASSLESS_CONFIG`, `PASSLESS_AGENT_RUNTIME_DIR`, `PASSLESS_LOG_LEVEL`, `PASSLESS_LOG_STYLE`,
+`PLAYWRIGHT_BROWSERS_PATH`, `CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS` and
+`CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS` when set, the variables named by `pass_env`
+(`--pass-env NAME`, `RAA_GATEWAY_PASS_ENV`, comma-separated), and
+`PASSLESS_AGENT_EXTERNAL_PRINCIPAL`, which only the gateway sets.
 
 ## HTTP behaviour
 

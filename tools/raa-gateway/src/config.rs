@@ -10,6 +10,7 @@
 use crate::allowlist::{Allowlists, McpServer};
 use crate::backoff::{BackoffConfig, IpNet, TrustedProxies};
 use crate::server::normalize_origin;
+use crate::session::check_pass_env;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -48,6 +49,9 @@ pub struct Settings {
     pub allowed_origins: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxies: Option<Vec<IpNet>>,
+    /// Environment variables passed to wrappers besides the built-in list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_env: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BackoffSettings::is_empty")]
     pub backoff: BackoffSettings,
     /// Tool allowlist per server name; a listed server's default list is replaced.
@@ -101,6 +105,7 @@ pub struct Resolved {
     pub shutdown_grace: Duration,
     pub allowed_origins: Vec<String>,
     pub trusted_proxies: TrustedProxies,
+    pub pass_env: Vec<String>,
     pub backoff: BackoffConfig,
     pub allowlists: Allowlists,
 }
@@ -155,6 +160,7 @@ impl Settings {
             shutdown_grace: self.shutdown_grace.or(lower.shutdown_grace),
             allowed_origins: self.allowed_origins.or(lower.allowed_origins),
             trusted_proxies: self.trusted_proxies.or(lower.trusted_proxies),
+            pass_env: self.pass_env.or(lower.pass_env),
             backoff: self.backoff.merge(lower.backoff),
             allowlist,
         }
@@ -187,6 +193,7 @@ impl Settings {
             shutdown_grace: self.shutdown_grace.or(Some(DEFAULT_SHUTDOWN_GRACE)),
             allowed_origins: self.allowed_origins.or(Some(Vec::new())),
             trusted_proxies: self.trusted_proxies.or(Some(Vec::new())),
+            pass_env: self.pass_env.or(Some(Vec::new())),
             backoff: self.backoff.merge(BackoffSettings {
                 after: Some(defaults.after),
                 initial_ms: Some(defaults.initial.as_millis() as u64),
@@ -218,6 +225,10 @@ impl Settings {
             .iter()
             .map(|origin| normalize_origin(origin))
             .collect::<Result<Vec<_>, _>>()?;
+        let pass_env = settings.pass_env.unwrap_or_default();
+        for name in &pass_env {
+            check_pass_env(name)?;
+        }
         let backoff = settings.backoff;
         let defaults = BackoffConfig::default();
         let backoff = BackoffConfig {
@@ -267,6 +278,7 @@ impl Settings {
             ),
             allowed_origins,
             trusted_proxies: TrustedProxies::new(settings.trusted_proxies.unwrap_or_default()),
+            pass_env,
             backoff,
             allowlists: Allowlists::new(overrides),
         })
@@ -324,6 +336,7 @@ audit_log = "/var/log/raa/audit.jsonl"
 shutdown_grace = 3
 allowed_origins = ["https://Claude.ai/"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
+pass_env = ["HTTPS_PROXY"]
 
 [backoff]
 after = 3
@@ -353,6 +366,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert!(resolved.with_access_tool);
         assert_eq!(resolved.shutdown_grace, Duration::from_secs(3));
         assert_eq!(resolved.allowed_origins, ["https://claude.ai"]);
+        assert_eq!(resolved.pass_env, ["HTTPS_PROXY"]);
         assert_eq!(resolved.backoff.after, 3);
         assert_eq!(resolved.backoff.initial, Duration::from_millis(500));
         assert_eq!(resolved.backoff.max, Duration::from_secs(300));
@@ -407,6 +421,11 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
             ("[allowlist]\nfirefox = []", "unknown server"),
             ("[allowlist]\nplaywright = [\"\"]", "invalid tool"),
             ("[backoff]\ninitial_ms = 0", "initial_ms"),
+            ("pass_env = [\"A=B\"]", "pass_env"),
+            (
+                "pass_env = [\"PASSLESS_AGENT_EXTERNAL_PRINCIPAL\"]",
+                "set by the gateway",
+            ),
             ("[backoff]\ninitial_ms = 5000\nmax_secs = 1", "max_secs"),
         ] {
             let error = with_tokens(text).unwrap_err();
@@ -479,6 +498,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.audit_log, None);
         assert!(resolved.allowed_origins.is_empty());
         assert!(resolved.trusted_proxies.is_empty());
+        assert!(resolved.pass_env.is_empty());
         assert_eq!(resolved.backoff, BackoffConfig::default());
         assert_eq!(resolved.allowlists, Allowlists::default());
     }

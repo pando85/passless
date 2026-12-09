@@ -62,7 +62,7 @@ impl McpServer {
     /// Arguments refused on allowed tools: `(tool, argument)`.
     pub fn denied_arguments(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Playwright => &[],
+            Self::Playwright => PLAYWRIGHT_DENIED_ARGUMENTS,
             Self::ChromeDevtools => CHROME_DEVTOOLS_DENIED_ARGUMENTS,
         }
     }
@@ -139,6 +139,28 @@ pub const CHROME_DEVTOOLS_DENIED_ARGUMENTS: &[(&str, &str)] = &[
     ("navigate_page", "initScript"),
     ("take_snapshot", "filePath"),
     ("take_screenshot", "filePath"),
+];
+
+/// Playwright MCP arguments that name a file on the gateway host (Playwright MCP 0.0.7x): written
+/// to (`filename` of a screenshot, snapshot, PDF, trace or listing, instead of returning it) or
+/// read from (`paths` of an upload or a drop, `filename` of code or storage state to load).
+/// Refused on every tool, so that they stay refused when an operator allows the tool; only the
+/// screenshot and snapshot tools are in the default list.
+pub const PLAYWRIGHT_DENIED_ARGUMENTS: &[(&str, &str)] = &[
+    ("browser_take_screenshot", "filename"),
+    ("browser_snapshot", "filename"),
+    ("browser_console_messages", "filename"),
+    ("browser_network_requests", "filename"),
+    ("browser_network_request", "filename"),
+    ("browser_evaluate", "filename"),
+    ("browser_find", "filename"),
+    ("browser_pdf_save", "filename"),
+    ("browser_start_video", "filename"),
+    ("browser_storage_state", "filename"),
+    ("browser_set_storage_state", "filename"),
+    ("browser_run_code_unsafe", "filename"),
+    ("browser_file_upload", "paths"),
+    ("browser_drop", "paths"),
 ];
 
 /// Playwright MCP arguments that open a URL (`browser_tabs` with `action: "new"`).
@@ -510,6 +532,61 @@ mod tests {
         // Everything else is untouched, including pagination.
         assert_eq!(response["result"]["nextCursor"], "page-2");
         assert_eq!(response["id"], 2);
+    }
+
+    #[test]
+    fn playwright_file_arguments_are_refused_and_hidden() {
+        let list = Allowlist::default();
+        // The default list's tools with a file argument.
+        for (tool, argument) in [
+            ("browser_take_screenshot", "filename"),
+            ("browser_snapshot", "filename"),
+        ] {
+            assert!(list.allows(tool), "{tool}");
+            let refusal = list
+                .check_call(Some(
+                    &json!({ "name": tool, "arguments": { argument: "x" } }),
+                ))
+                .unwrap_err();
+            assert_eq!(refusal.outcome, "refused");
+            assert!(refusal.message.contains(argument), "{}", refusal.message);
+            assert!(
+                list.check_call(Some(
+                    &json!({ "name": tool, "arguments": { "type": "png" } })
+                ))
+                .is_ok()
+            );
+        }
+        // An operator who allows a tool with a file argument still cannot use the argument.
+        let list = Allowlist::for_server(
+            McpServer::Playwright,
+            Some(vec![
+                "browser_file_upload".into(),
+                "browser_pdf_save".into(),
+            ]),
+        );
+        for (tool, argument) in [
+            ("browser_file_upload", "paths"),
+            ("browser_pdf_save", "filename"),
+        ] {
+            assert!(
+                list.check_call(Some(
+                    &json!({ "name": tool, "arguments": { argument: [] } })
+                ))
+                .is_err(),
+                "{tool}"
+            );
+        }
+        let mut response = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [
+            { "name": "browser_file_upload", "inputSchema": { "type": "object",
+                "properties": { "paths": {} } } },
+            { "name": "browser_pdf_save", "inputSchema": { "type": "object",
+                "properties": { "filename": {} } } },
+        ]}});
+        assert_eq!(list.filter_tools_list(&mut response), 0);
+        for tool in response["result"]["tools"].as_array().unwrap() {
+            assert_eq!(tool["inputSchema"]["properties"], json!({}), "{tool}");
+        }
     }
 
     #[test]

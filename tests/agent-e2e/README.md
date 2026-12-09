@@ -225,6 +225,9 @@ external principal in the wrapper's environment, and a passkey sign-in with navi
 E2E-77 (RAA V1 security review): navigation URLs naming the gateway host (every spelling of loopback, `localhost`,
 link-local) or another scheme than http(s) are refused (-32602, audit `url_refused`) and never reach Playwright MCP or a
 loopback listener.
+E2E-78 (RAA V1 security review): Playwright file arguments (`filename` of screenshots and snapshots) are refused and hidden;
+each wrapper and its Playwright MCP server run in a private `raa-session-*` directory removed with the session, with the
+gateway's environment reduced to its allowlist.
 
 ## Expected failures
 

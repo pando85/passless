@@ -86,6 +86,10 @@ fn fake_mcp_child() {
                         "pid": std::process::id(),
                         "argv": argv,
                         "principal": principal,
+                        "cwd": std::env::current_dir().ok(),
+                        "env": std::env::vars_os()
+                            .map(|(name, _)| name.to_string_lossy().into_owned())
+                            .collect::<Vec<_>>(),
                     },
                 }}));
             }
@@ -132,6 +136,7 @@ struct Options {
     idle_timeout: Duration,
     max_sessions_per_token: usize,
     with_access_tool: bool,
+    pass_env: Vec<String>,
     server: McpServer,
     allowlists: Allowlists,
     allowed_origins: Vec<String>,
@@ -145,6 +150,7 @@ impl Default for Options {
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
             with_access_tool: false,
+            pass_env: Vec::new(),
             server: McpServer::Playwright,
             allowlists: Allowlists::default(),
             allowed_origins: Vec::new(),
@@ -206,6 +212,7 @@ impl Gateway {
             wrapper: Wrapper {
                 program: write_fake_wrapper(dir.path()),
                 with_access_tool: options.with_access_tool,
+                pass_env: options.pass_env,
             },
             server: options.server,
             idle_timeout: options.idle_timeout,
@@ -737,6 +744,70 @@ async fn delete_ends_the_wrapper() {
             .any(|line| { line["event"] == "session_end" && line["outcome"] == "deleted" })
     );
     gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrapper_runs_in_a_private_directory_with_a_reduced_environment() {
+    // `cargo test` runs this binary with CARGO_* variables: none reaches the wrapper unless
+    // passed by name.
+    assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+    let gateway = Gateway::start(Options {
+        max_sessions_per_token: 2,
+        pass_env: vec!["CARGO_PKG_NAME".into()],
+        ..Options::default()
+    })
+    .await;
+    let (first, _, info) = gateway.initialize(&gateway.alice).await;
+    let (second, pid, other) = gateway.initialize(&gateway.alice).await;
+
+    let env: Vec<&str> = info["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let script_env = ["RAA_FAKE_MCP", "RAA_FAKE_ARGV", "PWD", "SHLVL", "_"];
+    for name in &env {
+        assert!(
+            raa_gateway::session::WRAPPER_ENV.contains(name)
+                || name.starts_with("LC_")
+                || *name == "PASSLESS_AGENT_EXTERNAL_PRINCIPAL"
+                || *name == "CARGO_PKG_NAME"
+                || script_env.contains(name),
+            "{name} reached the wrapper: {env:?}"
+        );
+    }
+    assert!(env.contains(&"CARGO_PKG_NAME"), "{env:?}");
+    assert!(env.contains(&"PATH"), "{env:?}");
+
+    let dir = PathBuf::from(info["cwd"].as_str().expect("cwd"));
+    let other_dir = PathBuf::from(other["cwd"].as_str().expect("cwd"));
+    assert_ne!(dir, other_dir, "one directory per session");
+    for dir in [&dir, &other_dir] {
+        let name = dir.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("raa-session-"), "{}", dir.display());
+        let meta = std::fs::metadata(dir).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "{}",
+            dir.display()
+        );
+    }
+    std::fs::write(dir.join("left-behind"), "x").unwrap();
+    let deleted = gateway
+        .request("DELETE", Some(&gateway.alice), Some(&first), None)
+        .await;
+    assert_eq!(deleted.status, 204);
+    assert!(!dir.exists(), "removed with its session, files included");
+    assert!(other_dir.exists(), "another session's directory stays");
+
+    // Ending the gateway ends the other session and removes its directory.
+    gateway.stop().await;
+    assert!(wait_gone(pid, Duration::from_secs(5)).await);
+    assert!(!other_dir.exists());
+    let _ = second;
 }
 
 #[tokio::test(flavor = "multi_thread")]
