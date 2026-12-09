@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 #
 # Remote Agent Authentication (RAA) proof of concept: `passless --agents-only`, `raa-gateway`,
-# Playwright's Chromium and a pinned `@playwright/mcp` in one image. See README.md.
+# Playwright's Chromium and a pinned `@playwright/mcp` in one image, with the `local` or the `pass`
+# (password store over git) backend. See README.md.
 #
 # Build from the repository root:
 #   docker build -f contrib/raa/Dockerfile -t passless-raa .
@@ -38,10 +39,12 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 COPY --from=node-deps /opt/raa/node_modules /opt/raa/node_modules
 
 # Playwright's Chromium (Chrome for Testing) and its system libraries, not chrome-headless-shell
-# (it loads no extensions). Then npm, npx and corepack go: the only `npx` left is the shim, which
-# runs the preinstalled @playwright/mcp and nothing else.
+# (it loads no extensions). gpg, gpg-agent, git and ssh serve the `pass` backend (RAA_BACKEND=pass).
+# Then npm, npx and corepack go: the only `npx` left is the shim, which runs the preinstalled
+# @playwright/mcp and nothing else.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libudev1 tini \
+        gpg gpg-agent git openssh-client \
     && node /opt/raa/node_modules/playwright/cli.js install --with-deps --no-shell chromium \
     && ln -s "$(ls -d /opt/ms-playwright/chromium-*/chrome-linux*/chrome)" /usr/local/bin/chromium \
     && rm -rf /var/lib/apt/lists/* /root/.npm /tmp/* \
@@ -67,7 +70,10 @@ ENV PASSLESS_CONFIG=/etc/passless/config.toml \
     HOME=/data \
     RAA_GATEWAY_TOKENS=/data/tokens.toml \
     RAA_GATEWAY_LISTEN=0.0.0.0:8080 \
-    RAA_GATEWAY_AUDIT_LOG=/data/gateway-audit.jsonl
+    RAA_GATEWAY_AUDIT_LOG=/data/gateway-audit.jsonl \
+    GNUPGHOME=/data/gnupg \
+    GIT_TERMINAL_PROMPT=0 \
+    GIT_SSH_COMMAND="ssh -F /dev/null -i /data/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/data/ssh/known_hosts -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10"
 
 USER passless
 WORKDIR /data

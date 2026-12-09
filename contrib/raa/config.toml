@@ -3,6 +3,8 @@
 #   docker run --rm -v ./config.toml:/etc/passless/config.toml:ro passless-raa passless config check
 # Reference: docs/agents/configuration.md and docs/agents/rules.md.
 
+# The container's RAA_BACKEND overrides the backend: `local` (below) or `pass`, your password store
+# cloned to /data/password-store (README.md, "Your password store").
 backend_type = "local"
 agents_only = true
 # Debug logging is on by default; every agent decision is also in the audit log under /data.
