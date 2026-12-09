@@ -2,7 +2,7 @@
 #
 # Remote Agent Authentication (RAA): `passless --agents-only`, `raa-gateway`, Playwright's Chromium
 # and the pinned browser MCP servers (`@playwright/mcp`, `chrome-devtools-mcp`) in one image, with
-# the `local` or the `pass` (password store over git) backend. See README.md.
+# the `local` or the `pass` (password store over git) backend. See README.md and docs/raa/.
 #
 # Build from the repository root:
 #   docker build -f contrib/raa/Dockerfile -t passless-raa .
@@ -71,7 +71,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* /var/cache/debconf/*-old /var/log/apt /var/log/dpkg.log \
     && useradd --uid 10001 --user-group --home-dir /data --no-create-home --shell /usr/sbin/nologin passless \
     && install -d -o passless -g passless -m 0700 /data /run/passless \
-    && install -d -m 0755 /etc/passless
+    && install -d -m 0755 /etc/passless /etc/raa-gateway
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1 \
@@ -91,16 +91,18 @@ RUN ln -s "$(ls -d /opt/ms-playwright/chromium-*/chrome-linux*/chrome)" /usr/loc
 COPY --chmod=0755 contrib/raa/npx /usr/local/bin/npx
 COPY --chmod=0755 contrib/raa/entrypoint.sh /usr/local/bin/raa-entrypoint
 COPY --chmod=0644 contrib/raa/config.toml /etc/passless/
+COPY --chmod=0644 contrib/raa/gateway.toml /etc/raa-gateway/config.toml
 COPY --from=build /out/passless /out/sign-proxy /out/raa-gateway /usr/local/bin/
 
-# XDG_RUNTIME_DIR holds the daemon's sockets and the browser runtime root.
+# XDG_RUNTIME_DIR holds the daemon's sockets and the browser runtime root. The gateway's settings
+# are in RAA_GATEWAY_CONFIG (gateway.toml), except the token file: `raa-gateway token` reads only
+# RAA_GATEWAY_TOKENS, so the server takes it from there too.
 ENV PASSLESS_CONFIG=/etc/passless/config.toml \
     XDG_RUNTIME_DIR=/run/passless \
     XDG_STATE_HOME=/data/state \
     HOME=/data \
+    RAA_GATEWAY_CONFIG=/etc/raa-gateway/config.toml \
     RAA_GATEWAY_TOKENS=/data/tokens.toml \
-    RAA_GATEWAY_LISTEN=0.0.0.0:8080 \
-    RAA_GATEWAY_AUDIT_LOG=/data/gateway-audit.jsonl \
     GNUPGHOME=/data/gnupg \
     GIT_TERMINAL_PROMPT=0 \
     GIT_SSH_COMMAND="ssh -F /dev/null -i /data/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/data/ssh/known_hosts -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10"
@@ -121,6 +123,6 @@ LABEL org.opencontainers.image.title="passless-raa" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.source="https://github.com/pando85/passless" \
       org.opencontainers.image.url="https://github.com/pando85/passless/tree/master/contrib/raa" \
-      org.opencontainers.image.documentation="https://github.com/pando85/passless/blob/master/contrib/raa/README.md" \
+      org.opencontainers.image.documentation="https://github.com/pando85/passless/blob/master/docs/raa/README.md" \
       org.opencontainers.image.licenses="GPL-3.0" \
       org.opencontainers.image.vendor="passless"

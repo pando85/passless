@@ -4,7 +4,10 @@
 #
 # RAA_BACKEND selects the credential store: `local` (/data/fido2) or `pass` (your password store,
 # cloned from RAA_PASS_GIT_URL into /data/password-store and kept in sync by passless). Unset, the
-# daemon configuration decides (the shipped one is `local`). See README.md.
+# daemon configuration decides (the shipped one is `local`). See README.md and docs/raa/.
+#
+# The gateway reads RAA_GATEWAY_CONFIG (the image's /etc/raa-gateway/config.toml, from gateway.toml)
+# and RAA_GATEWAY_* variables, which win over the file. It is checked before anything starts.
 #
 # Any arguments are run instead (e.g. `docker run ... passless-raa passless config check`).
 set -euo pipefail
@@ -89,7 +92,7 @@ setup_gpg() {
 
 # Clone on the first start, pull on later ones. pull.rebase=false with -X theirs (branch
 # mergeOptions): when this clone and another one changed the same passkey file, the merge keeps
-# the remote's version instead of stopping (README.md, "Concurrent use").
+# the remote's version instead of stopping (docs/raa/security.md, "pass backend").
 setup_store() {
 	local url=$1 store=$2
 	if [ ! -d "$store/.git" ]; then
@@ -182,6 +185,9 @@ setup_pass() {
 	check_store_key "$store" "$store/$path"
 	export PASSLESS_BACKEND_TYPE=pass PASSLESS_PASS_STORE_PATH=$store PASSLESS_PASS_PATH=$path
 }
+
+# Fail before the daemon starts on a missing or invalid gateway configuration.
+raa-gateway serve --print-config >/dev/null || die "invalid raa-gateway configuration (RAA_GATEWAY_CONFIG=${RAA_GATEWAY_CONFIG:-unset}, RAA_GATEWAY_* variables): see the message above"
 
 mkdir -p /data/agent-audit /data/agent-state
 case ${RAA_BACKEND:-} in
