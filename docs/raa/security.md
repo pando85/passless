@@ -66,10 +66,19 @@ Three layers close this:
 - **The daemon** no longer starts the browser with `--remote-allow-origins=*`, so a WebSocket a
   web page opens to the DevTools port is refused; CDP clients, which send no `Origin`, still
   connect.
-- **The gateway** filters the URLs of navigation tools.
+- **The gateway** refuses navigation tool calls (`browser_navigate`, `browser_tabs`,
+  `navigate_page`, `new_page`) whose URL is not `http` or `https` or names a local address, in any
+  spelling ([raa-gateway](../../tools/raa-gateway/README.md#servers-and-allowlists)). It sees only
+  the URL in the call: a page that redirects to `http://127.0.0.1:<port>/` gets past it, and the
+  policy stops that.
 
-`contrib/raa/smoke.sh` tries each of these URLs through the gateway, with Playwright and with
-chrome-devtools, and fails if one loads.
+Do not set `browser_cdp_port` in the RAA profile. Unset, every browser picks a random loopback
+port, so a page does not know where the endpoint is (a fixed one would be in this documentation),
+and concurrent sessions, each with its own browser, do not collide: the daemon refuses a fixed
+port with more than one session per profile.
+
+`contrib/raa/smoke.sh` tries each of these URLs, with Playwright and with chrome-devtools, both
+directly and through a redirect from an allowed page, and fails if one loads.
 
 Two exceptions keep the browser usable. `chrome://omnibox-popup.top-chrome` is allowed: headless
 Chromium loads it as a page, and blocking it stalls clicks. `DeveloperToolsAvailability: 2` is not

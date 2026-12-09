@@ -62,12 +62,14 @@ Chromium and the same passkey rules; they differ in tools.
 
 Script evaluation, network and console inspection and file access are not available on either
 ([allowlists](../../tools/raa-gateway/README.md#servers-and-allowlists)). A refused tool returns an
-error and an audit `refusal`.
+error and an audit `refusal`. So does a navigation to a URL that is not `http` or `https`, or
+names the container itself (`localhost`, `127.0.0.1`): JSON-RPC error -32602.
 
 ## Sessions
 
 - A token has one live session at a time by default (`max_sessions_per_token`); a second
-  `initialize` gets 429 until the first ends. Give each concurrent client its own token.
+  `initialize` gets 429 until the first ends. Give each concurrent client its own token. All
+  tokens together have at most `max_sessions` (8 in the image's `gateway.toml`); over it, 503.
 - A session ends on `DELETE`, after `idle_timeout` seconds without a request (default 900), on
   revocation of its token, or on a restart. Its next request then gets 404, and the client must
   initialize again.
@@ -83,6 +85,7 @@ error and an audit `refusal`.
 | 404 | the session ended: initialize again |
 | 429 | too many wrong tokens from this address (`Retry-After`), or too many sessions for the token |
 | 502 | the browser server did not start: see `docker compose logs raa` |
+| 503 | `max_sessions` live sessions already, from all tokens: retry later |
 
 A passkey refused by policy is not an HTTP error: the page's WebAuthn call fails, and the daemon
 audit records a `policy.deny` with its reason.

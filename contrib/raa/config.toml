@@ -29,6 +29,8 @@ browser_path = "/usr/local/bin/chromium"
 mode = "same-user"
 principal_user = "passless"
 browser_cdp_expose = "port"
+# Leave browser_cdp_port unset: each browser then gets a random loopback port, which a page
+# does not know (docs/raa/security.md, "The browser's own endpoints").
 max_session_ttl = 3600
 max_operations = 32
 # Chromium's sandbox needs unprivileged user namespaces, which Docker's default seccomp profile
