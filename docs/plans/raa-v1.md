@@ -94,3 +94,23 @@ V1-A ─▶ V1-B ─────────────┐
 V1-C ─────────────────────┼─▶ V1-F ─▶ V1-G ─▶ release
 V1-D ─▶ V1-E ─────────────┘
 ```
+
+## Status
+
+V1-A to V1-F are implemented on `feat/raa-v1`. V1-G gate results:
+
+| Check | Result |
+|---|---|
+| Lints, workspace tests | clean; 2940 passed |
+| Agent E2E (`make test-agent-e2e`) | PASS=75, incl. E2E-72 (external principal), E2E-75 (chrome-devtools), E2E-76..79 (security regressions) |
+| `contrib/raa/smoke.sh`, `smoke-pass.sh`, `smoke-compose.sh` | pass, incl. 120 browser-escape checks (direct and through redirects) |
+| Security review | 1 critical (agent reaching the loopback CDP port through the browser), 1 high (Playwright `filename` writes under `/data`), 1 medium, 6 low: all fixed or documented in [RAA security](../raa/security.md) |
+| Claude Code | `initialize` and `tools/list` over HTTP verified; tool calls through a real client still manual |
+
+Open before tagging:
+
+- ADR 0015 acceptance.
+- First tag run of the image publishing jobs (push by digest, manifest, attestations, signature) and an arm64 smoke run, including the Chromium policy path of the arm64 browser.
+- Manual client matrix (Claude Code tool calls, Cursor, opencode).
+
+Known V1 limitations: the browser runs as the daemon's UID; a DNS name resolving to loopback is not blocked by URL; `pass` concurrency races documented in `contrib/raa/README.md`.
