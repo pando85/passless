@@ -3,6 +3,10 @@
   extends: [
     'config:recommended',
   ],
+  // Only for contrib/raa/package.json: see the packageRules.
+  lockFileMaintenance: {
+    enabled: true,
+  },
   'pre-commit': {
     enabled: true,
     commitMessagePrefix: 'pre-commit: ',
@@ -59,6 +63,42 @@
         'soft-fido2',
         'soft-fido2-*',
       ],
+    },
+    {
+      // RAA image (contrib/raa): base images pinned by digest, so a rebuilt tag is an update too;
+      // digest updates of all of them in one PR. RUNTIME_IMAGE must stay the Debian release of
+      // NODE_IMAGE (the runtime copies the node binary).
+      matchManagers: [
+        'dockerfile',
+      ],
+      matchFileNames: [
+        'contrib/raa/Dockerfile',
+      ],
+      pinDigests: true,
+      groupName: 'RAA base images',
+    },
+    {
+      // RAA image: the preinstalled MCP servers, exact versions with a lock file that is refreshed
+      // too. @playwright/mcp pins playwright-core, and the image installs the Chromium revision of
+      // that playwright-core: bumping @playwright/mcp updates the browser as well. The PR's RAA
+      // image job builds the image and runs contrib/raa/smoke.sh.
+      matchManagers: [
+        'npm',
+      ],
+      matchFileNames: [
+        'contrib/raa/package.json',
+      ],
+      rangeStrategy: 'pin',
+    },
+    {
+      // Lock file maintenance (enabled above) is for the RAA image only.
+      matchUpdateTypes: [
+        'lockFileMaintenance',
+      ],
+      matchFileNames: [
+        '!contrib/raa/**',
+      ],
+      enabled: false,
     },
   ],
 }
