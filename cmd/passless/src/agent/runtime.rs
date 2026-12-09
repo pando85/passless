@@ -18,14 +18,14 @@ use passless_core::agent::protocol::{
 };
 use passless_core::agent::{
     AgentConfig, AgentMode, AgentProfileConfig, BrowserLeaseId, BrowserScope, DaemonStatus,
-    GrantId, PrincipalSessionId, ProfileId,
+    ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId, SessionEndReason,
 };
 use passless_core::config::SecurityConfig;
 
 use super::audit::AuditGate;
 use super::audit_events::{
-    BackendKind, DaemonStartBuilder, DaemonStopBuilder, FailReason, ProfileCreateBuilder,
-    ProfileFailBuilder, RevokeReason, StopReason,
+    BackendKind, DaemonStartBuilder, DaemonStopBuilder, FailReason, PrincipalExitBuilder,
+    PrincipalLaunchBuilder, ProfileCreateBuilder, ProfileFailBuilder, RevokeReason, StopReason,
 };
 use super::backend::CredentialBackendHandle;
 use super::browser::{BrowserConfig, BrowserProcessManager, Clock, SystemClock};
@@ -154,6 +154,17 @@ fn build_escalation_service(
         cooldown: agent_config.escalation_cooldown(),
         epoch: policy_runtime,
     })
+}
+
+/// A finished process's exit code, or the signal that ended it.
+fn exit_parts(exit_status: Option<std::process::ExitStatus>) -> (Option<i32>, Option<i32>) {
+    match exit_status {
+        Some(status) => match status.code() {
+            Some(code) => (Some(code), None),
+            None => (None, status.signal()),
+        },
+        None => (None, None),
+    }
 }
 
 fn granted_rules_error(error: super::granted_rules::GrantStoreError) -> ProtocolError {
@@ -286,9 +297,12 @@ fn close_lease_audited(
     reason: RevokeReason,
 ) {
     sign_registry.revoke_by_lease(lease_id.as_str());
+    let external_principal = browser_mgr.external_principal(lease_id);
     if browser_mgr.revoke(lease_id).is_ok() {
         let _ = audit_gate.record(
-            super::audit_events::BrowserLeaseRevokeBuilder::new(lease_id.clone(), reason).build(),
+            super::audit_events::BrowserLeaseRevokeBuilder::new(lease_id.clone(), reason)
+                .build()
+                .attributed_to(external_principal.as_ref()),
         );
     }
     let _ = browser_mgr.terminate(lease_id);
@@ -302,6 +316,7 @@ fn finish_lease_audited(
     browser_mgr: &mut BrowserProcessManager,
     lease_id: &BrowserLeaseId,
 ) {
+    let external_principal = browser_mgr.external_principal(lease_id);
     let quarantine = match browser_mgr.cleanup(lease_id) {
         Ok(super::browser::CleanupSafety::Clean) => None,
         Ok(super::browser::CleanupSafety::Quarantined { .. }) => {
@@ -316,12 +331,16 @@ fn finish_lease_audited(
             return;
         }
     };
-    let _ = audit_gate
-        .record(super::audit_events::BrowserLeaseCleanupBuilder::new(lease_id.clone()).build());
+    let _ = audit_gate.record(
+        super::audit_events::BrowserLeaseCleanupBuilder::new(lease_id.clone())
+            .build()
+            .attributed_to(external_principal.as_ref()),
+    );
     if let Some(reason) = quarantine {
         let _ = audit_gate.record(
             super::audit_events::BrowserLeaseQuarantineBuilder::new(lease_id.clone(), reason)
-                .build(),
+                .build()
+                .attributed_to(external_principal.as_ref()),
         );
     }
     browser_mgr.remove(lease_id);
@@ -354,7 +373,8 @@ fn retire_dead_lease_audited(
             super::audit_events::BrowserLeaseExpireBuilder::new(lease_id.clone()).build()
         }
     };
-    let _ = audit_gate.record(event);
+    let _ =
+        audit_gate.record(event.attributed_to(browser_mgr.external_principal(lease_id).as_ref()));
     finish_lease_audited(audit_gate, browser_mgr, lease_id);
 }
 
@@ -364,11 +384,13 @@ fn audit_lease_launch(
     lease_id: &BrowserLeaseId,
     profile_id: &ProfileId,
     cdp_expose: passless_core::agent::config::CdpExposeMode,
+    external_principal: Option<&ExternalPrincipal>,
 ) {
     let _ = audit_gate.record(
         super::audit_events::BrowserLeaseLaunchBuilder::new(lease_id.clone(), profile_id.clone())
             .with_cdp_expose(cdp_expose.to_string())
-            .build(),
+            .build()
+            .attributed_to(external_principal),
     );
 }
 
@@ -925,6 +947,9 @@ pub struct ManagedPrincipalSession {
     pub created_at: Instant,
     pub deadline: Instant,
     pub client_pid: i32,
+    /// Who the admin client asserted is behind the session (`LaunchPrincipal`'s
+    /// `external_principal`): every audit record of the session carries it.
+    pub external_principal: Option<ExternalPrincipal>,
 }
 
 impl std::fmt::Debug for ManagedPrincipalSession {
@@ -937,6 +962,7 @@ impl std::fmt::Debug for ManagedPrincipalSession {
             .field("created_at", &self.created_at)
             .field("deadline", &self.deadline)
             .field("client_pid", &self.client_pid)
+            .field("external_principal", &self.external_principal)
             .finish()
     }
 }
@@ -2018,8 +2044,15 @@ impl AgentRuntime {
         lease_id: &BrowserLeaseId,
         profile_id: &ProfileId,
         config: &BrowserConfig,
+        external_principal: Option<&ExternalPrincipal>,
     ) {
-        audit_lease_launch(&self.audit_gate, lease_id, profile_id, config.cdp_expose);
+        audit_lease_launch(
+            &self.audit_gate,
+            lease_id,
+            profile_id,
+            config.cdp_expose,
+            external_principal,
+        );
     }
 
     fn revoke_sign_context_for_lease(&self, lease_id: &BrowserLeaseId) {
@@ -2162,6 +2195,7 @@ impl AgentRuntime {
         &self,
         profile_id: &ProfileId,
         command: &[String],
+        external_principal: Option<&ExternalPrincipal>,
         cred: &PeerCred,
         ctx: &super::ipc::AdminRequestContext,
     ) -> Result<AdminResponse, ProtocolError> {
@@ -2295,6 +2329,21 @@ impl AgentRuntime {
             },
         );
 
+        // The launch is on the record before the session exists: if it cannot be, the process
+        // goes again (dropping its session kills it) and the launch fails.
+        let launch =
+            PrincipalLaunchBuilder::new(&session_id, profile_id.clone(), session.identity.uid)
+                .build()
+                .attributed_to(external_principal);
+        if let Err(e) = self.audit_gate.record(launch) {
+            drop(session);
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                format!("audit record for the principal launch failed: {}", e),
+                RecommendedAction::Abort,
+            ));
+        }
+
         sessions.push(ManagedPrincipalSession {
             session_id: session_id.clone(),
             profile_id: profile_id.clone(),
@@ -2303,12 +2352,19 @@ impl AgentRuntime {
             created_at: now,
             deadline,
             client_pid: cred.pid,
+            external_principal: external_principal.cloned(),
         });
 
-        info!(
-            "Launched principal session {} for profile {} (pid {})",
-            session_id, profile_id, pid
-        );
+        match external_principal {
+            Some(external) => info!(
+                "Launched principal session {} for profile {} (pid {}) for {}",
+                session_id, profile_id, pid, external
+            ),
+            None => info!(
+                "Launched principal session {} for profile {} (pid {})",
+                session_id, profile_id, pid
+            ),
+        }
 
         Ok(AdminResponse::PrincipalLaunched(
             PrincipalLaunchedResponse {
@@ -2364,6 +2420,7 @@ impl AgentRuntime {
                 exit_status,
                 passless_core::agent::SessionEndReason::Terminated,
             );
+            self.audit_principal_exit(&managed, exit_status, SessionEndReason::Terminated);
         }
 
         Ok(AdminResponse::PrincipalTerminated)
@@ -2405,6 +2462,11 @@ impl AgentRuntime {
                                 &managed.session_id,
                                 Some(status),
                                 passless_core::agent::SessionEndReason::Exited,
+                            );
+                            self.audit_principal_exit(
+                                &managed,
+                                Some(status),
+                                SessionEndReason::Exited,
                             );
                             return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
                                 running: false,
@@ -2535,12 +2597,58 @@ impl AgentRuntime {
             let exit_status = taken.session.child.try_wait().ok().flatten();
             let session_id = taken.session_id.clone();
             self.record_session_end(&session_id, exit_status, reason);
+            let external_principal = taken.external_principal.clone();
             // Now the process may go (dropping the session kills it).
             drop(taken);
 
             if let Some(profile) = self.profiles.get(&profile_id) {
                 self.cleanup_browser_for_session(profile, &session_id);
             }
+            self.record_principal_exit(
+                &session_id,
+                &profile_id,
+                external_principal.as_ref(),
+                exit_status,
+                reason,
+            );
+        }
+    }
+
+    /// The `principal.exit` record of `managed`, written once, when the session has left
+    /// `managed_sessions` and its browsers are cleaned up. Takes only the audit gate.
+    fn audit_principal_exit(
+        &self,
+        managed: &ManagedPrincipalSession,
+        exit_status: Option<std::process::ExitStatus>,
+        reason: SessionEndReason,
+    ) {
+        self.record_principal_exit(
+            &managed.session_id,
+            &managed.profile_id,
+            managed.external_principal.as_ref(),
+            exit_status,
+            reason,
+        );
+    }
+
+    fn record_principal_exit(
+        &self,
+        session_id: &PrincipalSessionId,
+        profile_id: &ProfileId,
+        external_principal: Option<&ExternalPrincipal>,
+        exit_status: Option<std::process::ExitStatus>,
+        reason: SessionEndReason,
+    ) {
+        let (exit_code, signal) = exit_parts(exit_status);
+        let event = PrincipalExitBuilder::new(session_id, profile_id.clone(), reason.into())
+            .status(exit_code, signal)
+            .build()
+            .attributed_to(external_principal);
+        if let Err(e) = self.audit_gate.record(event) {
+            warn!(
+                "principal session {}: principal.exit could not be audited: {}",
+                session_id, e
+            );
         }
     }
 
@@ -2552,13 +2660,7 @@ impl AgentRuntime {
         exit_status: Option<std::process::ExitStatus>,
         reason: passless_core::agent::SessionEndReason,
     ) {
-        let (exit_code, signal) = match exit_status {
-            Some(status) => match status.code() {
-                Some(code) => (Some(code), None),
-                None => (None, status.signal()),
-            },
-            None => (None, None),
-        };
+        let (exit_code, signal) = exit_parts(exit_status);
         let mut completed_map = self.completed_sessions.lock().unwrap();
         Self::prune_completed_before_insert(&mut completed_map);
         completed_map.insert(
@@ -2632,6 +2734,7 @@ impl AgentRuntime {
                 if let Some(profile) = self.profiles.get(profile_id) {
                     self.cleanup_browser_for_session(profile, &managed.session_id);
                 }
+                self.audit_principal_exit(&managed, None, SessionEndReason::DaemonShutdown);
                 drop(managed.session);
             }
         }
@@ -2740,6 +2843,7 @@ impl AgentRuntime {
         &self,
         profile_id: &ProfileId,
         session_id: &PrincipalSessionId,
+        external_principal: Option<&ExternalPrincipal>,
         request_json: &str,
         timeout_ms: u32,
         profile: &ProfileRuntime,
@@ -2785,7 +2889,8 @@ impl AgentRuntime {
                         &cdp_method,
                         super::audit_events::BrowserControlOutcome::Denied,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 return Err(refused);
             }
@@ -2798,7 +2903,8 @@ impl AgentRuntime {
                 &cdp_method,
                 super::audit_events::BrowserControlOutcome::Requested,
             )
-            .build(),
+            .build()
+            .attributed_to(external_principal),
         );
 
         if pre_audit.is_err() {
@@ -2831,7 +2937,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 return Err(ProtocolError::new(
                     ErrorCode::Forbidden,
@@ -2849,7 +2956,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthorized,
@@ -2878,7 +2986,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Ok(PrincipalResponse::BrowserControl {
                     messages: cdp_result.messages,
@@ -2893,7 +3002,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Err(ProtocolError::new(
                     ErrorCode::Internal,
@@ -2910,7 +3020,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Err(ProtocolError::new(
                     ErrorCode::Forbidden,
@@ -2929,7 +3040,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Err(ProtocolError::new(
                     ErrorCode::Forbidden,
@@ -2946,7 +3058,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Err(ProtocolError::new(
                     ErrorCode::Internal,
@@ -3231,6 +3344,7 @@ impl AgentRuntime {
                     None,
                     passless_core::agent::SessionEndReason::ProfileDisabled,
                 );
+                self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
                 drop(managed.session);
             }
         }
@@ -3954,6 +4068,7 @@ impl AgentRuntime {
                     pid: managed.session.child.id(),
                     created_at,
                     expires_at,
+                    external_principal: managed.external_principal.clone(),
                 });
             }
         }
@@ -3997,6 +4112,7 @@ impl AgentRuntime {
                         pid: managed.session.child.id(),
                         created_at,
                         expires_at,
+                        external_principal: managed.external_principal.clone(),
                     },
                 ));
             }
@@ -4033,7 +4149,8 @@ impl AgentRuntime {
                     session_id.clone(),
                     profile_id.clone(),
                 )
-                .build();
+                .build()
+                .attributed_to(managed.external_principal.as_ref());
                 let _ = self.audit_gate.record(revoke_event);
 
                 // Recorded before the process is killed, so its end always has a reason.
@@ -4046,6 +4163,7 @@ impl AgentRuntime {
                 if let Some(profile) = self.profiles.get(profile_id) {
                     self.cleanup_browser_for_session(profile, session_id);
                 }
+                self.audit_principal_exit(&managed, None, SessionEndReason::Revoked);
 
                 drop(managed.session);
                 return Ok(AdminResponse::SessionRevoked);
@@ -4287,7 +4405,7 @@ impl AgentRuntime {
                 ));
             }
         };
-        self.audit_launch(&lease_id, profile_id, &config);
+        self.audit_launch(&lease_id, profile_id, &config, None);
 
         // The registration bearer lives and dies with the browser lease.
         if let Err(e) = self
@@ -4398,6 +4516,7 @@ impl AgentRuntime {
                     .as_ref()
                     .map(|ttl| ttl.as_secs())
                     .unwrap_or(300),
+                external_principal: None,
             };
             let grant_request = self
                 .policy_runtime
@@ -4536,7 +4655,14 @@ impl AdminHandler for AgentRuntime {
             AdminRequest::LaunchPrincipal {
                 profile_id,
                 command,
-            } => self.handle_launch_principal(profile_id, command, cred, ctx),
+                external_principal,
+            } => self.handle_launch_principal(
+                profile_id,
+                command,
+                external_principal.as_ref(),
+                cred,
+                ctx,
+            ),
             AdminRequest::TerminatePrincipal { profile_id } => {
                 self.handle_terminate_principal(profile_id)
             }
@@ -4756,6 +4882,7 @@ impl PrincipalHandler for AgentRuntime {
                 &profile_id,
                 &managed.session_id,
                 &managed.process_digest,
+                managed.external_principal.as_ref(),
                 start_url.as_deref(),
                 *headed,
                 *direct_cdp,
@@ -4767,6 +4894,7 @@ impl PrincipalHandler for AgentRuntime {
             } => self.handle_browser_control(
                 &profile_id,
                 &managed.session_id,
+                managed.external_principal.as_ref(),
                 request_json,
                 *timeout_ms,
                 profile,
@@ -4780,6 +4908,7 @@ impl PrincipalHandler for AgentRuntime {
                 let requester = pre_request::Requester {
                     session_id: managed.session_id.clone(),
                     deadline: managed.deadline,
+                    external_principal: managed.external_principal.clone(),
                 };
                 drop(sessions);
                 self.handle_request_access(
@@ -5111,6 +5240,7 @@ mod tests {
                     rp_ids: vec!["example.com".to_string()],
                     credentials: Vec::new(),
                     requested_ttl_secs: 3600,
+                    external_principal: None,
                 },
                 true,
             )
@@ -5895,7 +6025,7 @@ register = "deny"
         let profile = ProfileId::new("test-profile").unwrap();
         let lease_id = BrowserLeaseId::new();
 
-        audit_lease_launch(&audit_gate, &lease_id, &profile, CdpExposeMode::Pipe);
+        audit_lease_launch(&audit_gate, &lease_id, &profile, CdpExposeMode::Pipe, None);
 
         let launches = lease_records(&audit_dir, "browser_lease.launch");
         assert_eq!(launches.len(), 1, "{launches:?}");

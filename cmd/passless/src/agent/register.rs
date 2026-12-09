@@ -2690,6 +2690,7 @@ mod tests {
                     rp_ids: vec!["example.com".to_string()],
                     credentials: vec![],
                     requested_ttl_secs: 60,
+                    external_principal: None,
                 },
                 true,
             )
@@ -3523,6 +3524,7 @@ mod tests {
                         rp_ids: vec!["example.com".to_string()],
                         credentials: vec![],
                         requested_ttl_secs: 60,
+                        external_principal: None,
                     },
                     true,
                 )
@@ -3558,6 +3560,7 @@ mod tests {
                     wildcard_registration_prompts_per_day: profile
                         .wildcard_registration_prompts_per_day,
                     store_counter: None,
+                    external_principal: None,
                 },
                 pending_for: std::time::Duration::from_secs(600),
                 session_remaining: std::time::Duration::from_secs(3600),

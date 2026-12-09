@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use super::ids::{CredentialRef, GrantId, PrincipalSessionId, ProfileId};
+use super::ids::{CredentialRef, ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId};
 
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
@@ -383,6 +383,12 @@ pub enum AdminRequest {
     LaunchPrincipal {
         profile_id: ProfileId,
         command: Vec<String>,
+        /// The identity the launching administrative client asserts for the session (a remote
+        /// gateway's token, `token:<id>`): recorded on the session and in its audit records.
+        /// Absent from the frame when unset, so a launch without it is unchanged on the wire; a
+        /// daemon that predates the field refuses a launch that sets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_principal: Option<ExternalPrincipal>,
     },
     TerminatePrincipal {
         profile_id: ProfileId,
@@ -939,6 +945,9 @@ pub struct SessionInfo {
     pub pid: u32,
     pub created_at: u64,
     pub expires_at: u64,
+    /// The identity the launching administrative client asserted (`LaunchPrincipal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_principal: Option<ExternalPrincipal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1440,7 +1449,17 @@ impl Validate for AdminRequest {
             Self::RevokeGrantedRule { rp_id, .. } => {
                 check_str(rp_id, "rp_id", MAX_RP_ID_LEN, &mut errors);
             }
-            Self::LaunchPrincipal { command, .. } => {
+            Self::LaunchPrincipal {
+                command,
+                external_principal,
+                ..
+            } => {
+                // Deserializing already checked it; a value built in-process is checked again.
+                if let Some(external) = external_principal
+                    && let Err(e) = ExternalPrincipal::new(external.as_str())
+                {
+                    errors.push(format!("launch_principal: external_principal: {e}"));
+                }
                 if command.is_empty() {
                     errors.push("launch_principal: command must not be empty".into());
                 }
@@ -3108,6 +3127,7 @@ mod tests {
             AdminRequest::LaunchPrincipal {
                 profile_id: ProfileId::new("test").unwrap(),
                 command: vec!["/usr/bin/passless".into(), "--principal".into()],
+                external_principal: None,
             },
         ));
         assert_eq!(json_roundtrip(&frame), frame);
@@ -3152,6 +3172,7 @@ mod tests {
         let req = AdminRequest::LaunchPrincipal {
             profile_id: ProfileId::new("test").unwrap(),
             command: vec![],
+            external_principal: None,
         };
         let errs = req.validate().unwrap_err();
         assert!(
@@ -3166,6 +3187,7 @@ mod tests {
         let req = AdminRequest::LaunchPrincipal {
             profile_id: ProfileId::new("test").unwrap(),
             command: vec!["/bin/true\0evil".into()],
+            external_principal: None,
         };
         let errs = req.validate().unwrap_err();
         assert!(errs.0.iter().any(|e| e.contains("null")));
@@ -3178,6 +3200,7 @@ mod tests {
             command: (0..MAX_ARGV_COUNT + 1)
                 .map(|i| format!("arg{}", i))
                 .collect(),
+            external_principal: None,
         };
         let errs = req.validate().unwrap_err();
         assert!(errs.0.iter().any(|e| e.contains("maximum arg count")));
@@ -3188,8 +3211,112 @@ mod tests {
         let req = AdminRequest::LaunchPrincipal {
             profile_id: ProfileId::new("test").unwrap(),
             command: vec!["/usr/bin/passless".into(), "--flag".into()],
+            external_principal: None,
         };
         assert!(req.validate().is_ok());
+    }
+
+    /// `external_principal` is optional on the wire: a request without it parses (an older
+    /// gateway or CLI), one with it round-trips, and `None` is not serialized at all.
+    #[test]
+    fn launch_principal_external_principal_is_wire_compatible() {
+        let legacy: AdminRequest = serde_json::from_str(
+            r#"{"launch_principal":{"profile_id":"p","command":["/bin/true"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy,
+            AdminRequest::LaunchPrincipal {
+                profile_id: ProfileId::new("p").unwrap(),
+                command: vec!["/bin/true".into()],
+                external_principal: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"launch_principal":{"profile_id":"p","command":["/bin/true"]}}"#
+        );
+
+        let asserted = AdminRequest::LaunchPrincipal {
+            profile_id: ProfileId::new("p").unwrap(),
+            command: vec!["/bin/true".into()],
+            external_principal: Some("token:laptop".parse().unwrap()),
+        };
+        let json = serde_json::to_string(&asserted).unwrap();
+        assert_eq!(
+            json,
+            r#"{"launch_principal":{"profile_id":"p","command":["/bin/true"],"external_principal":"token:laptop"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AdminRequest>(&json).unwrap(),
+            asserted
+        );
+        assert!(asserted.validate().is_ok());
+    }
+
+    /// A malformed label is refused when the frame is parsed, before any handler sees it.
+    #[test]
+    fn launch_principal_rejects_a_malformed_external_principal() {
+        for bad in [
+            r#""""#,
+            r#""laptop""#,
+            r#""token:""#,
+            r#"":laptop""#,
+            r#""token:a b""#,
+            r#""token:""#,
+            r#""token:café""#,
+            "42",
+        ] {
+            let json = format!(
+                r#"{{"launch_principal":{{"profile_id":"p","command":["/bin/true"],"external_principal":{bad}}}}}"#
+            );
+            assert!(
+                serde_json::from_str::<AdminRequest>(&json).is_err(),
+                "accepted {bad}"
+            );
+        }
+        let too_long = format!("token:{}", "a".repeat(128));
+        let json = format!(
+            r#"{{"launch_principal":{{"profile_id":"p","command":["/bin/true"],"external_principal":"{too_long}"}}}}"#
+        );
+        assert!(serde_json::from_str::<AdminRequest>(&json).is_err());
+    }
+
+    /// Asserting an external identity is an administrative act: no principal request carries
+    /// the field, so a principal frame that tries is refused as an unknown field.
+    #[test]
+    fn principal_requests_cannot_carry_an_external_principal() {
+        for bad in [
+            r#"{"ensure_browser":{"external_principal":"token:x"}}"#,
+            r#"{"request_access":{"rp_id":"example.org","action":"authenticate","external_principal":"token:x"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PrincipalRequest>(bad).is_err(),
+                "accepted {bad}"
+            );
+        }
+    }
+
+    /// `SessionInfo` reports the label when present and stays byte-identical without it.
+    #[test]
+    fn session_info_external_principal_is_optional() {
+        let mut info = SessionInfo {
+            session_id: PrincipalSessionId::new(),
+            profile_id: "p".into(),
+            pid: 1,
+            created_at: 2,
+            expires_at: 3,
+            external_principal: None,
+        };
+        assert!(
+            !serde_json::to_string(&info)
+                .unwrap()
+                .contains("external_principal")
+        );
+        info.external_principal = Some("token:laptop".parse().unwrap());
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(json.contains(r#""external_principal":"token:laptop""#));
+        assert_eq!(serde_json::from_str::<SessionInfo>(&json).unwrap(), info);
     }
 
     #[test]

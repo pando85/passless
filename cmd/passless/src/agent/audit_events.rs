@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use passless_core::agent::{
-    BrowserLeaseId, CredentialRef, GrantId, IntentId, PrincipalSessionId, ProfileId,
+    BrowserLeaseId, CredentialRef, ExternalPrincipal, GrantId, IntentId, PrincipalSessionId,
+    ProfileId, SessionEndReason,
 };
 
 use super::grant::{CeremonyId, GrantRequestId};
@@ -36,9 +37,15 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 ///   and `pre_request_not_enabled`.
 /// - 6 (ADR 0015, agents-only daemon): `policy.deny` gains `headless`, the refusal of a `request`
 ///   resolution by a daemon that runs agents-only and so has no human to ask.
+/// - 7 (ADR 0015, remote agents): every record attributable to a principal session launched with
+///   an external principal (`LaunchPrincipal.external_principal`, the token a remote gateway
+///   authenticated) carries it as `external_principal`, next to `v` and `ts`; the key is absent
+///   otherwise. `principal.launch` and `principal.exit` are written for every principal session,
+///   keyed by `principal_session_id_hash`; `principal.exit` gives why the session ended and how
+///   its process exited.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 6;
+pub const AUDIT_SCHEMA_VERSION: u32 = 7;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -241,7 +248,26 @@ const SECTION_12_OTHER_RECORD_FIELDS: &[(&str, &[&str])] = &[
     ("browser_lease.expire", &["lease_id"]),
     ("browser_lease.crash", &["lease_id", "exit_code"]),
     ("browser_lease.cleanup", &["lease_id"]),
+    (
+        "principal.launch",
+        &["principal_session_id_hash", "profile_id", "uid"],
+    ),
+    (
+        "principal.exit",
+        &[
+            "principal_session_id_hash",
+            "profile_id",
+            "reason",
+            "exit_code",
+            "signal",
+        ],
+    ),
 ];
+
+/// The envelope fields a record of any kind may carry besides `v`, `ts` and `kind`: the external
+/// principal of the session it is attributed to (schema 7), absent when there is none.
+#[cfg(test)]
+const ENVELOPE_OPTIONAL_FIELDS: &[&str] = &["external_principal"];
 
 // The closed-schema tests apply these deny lists to every constructible event.
 #[cfg(test)]
@@ -298,6 +324,11 @@ impl std::error::Error for AuditBuildError {}
 pub struct AuditEvent {
     v: u32,
     ts: u64,
+    /// The identity the administrative client asserted when it launched the principal session
+    /// this record belongs to (schema 7; a remote gateway's `token:<id>`). Absent when the record
+    /// belongs to no such session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_principal: Option<ExternalPrincipal>,
     #[serde(flatten)]
     payload: AuditPayload,
 }
@@ -308,20 +339,35 @@ impl AuditEvent {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        Self::with_timestamp(payload, ts)
+    }
+
+    fn with_timestamp(payload: AuditPayload, ts: u64) -> Self {
+        // An operation record carries the external principal of its bearer session in its
+        // operation fields, so every record built from them (the reservation, its terminal
+        // record, a coalesced refusal) is attributed alike.
+        let external_principal = payload
+            .operation()
+            .and_then(|op| op.external_principal.clone());
         Self {
             v: AUDIT_SCHEMA_VERSION,
             ts,
+            external_principal,
             payload,
         }
     }
 
-    #[cfg(test)]
-    fn with_timestamp(payload: AuditPayload, ts: u64) -> Self {
-        Self {
-            v: AUDIT_SCHEMA_VERSION,
-            ts,
-            payload,
+    /// Attribute this record to the external principal of its principal session, if it has one.
+    pub fn attributed_to(mut self, external_principal: Option<&ExternalPrincipal>) -> Self {
+        if let Some(external) = external_principal {
+            self.external_principal = Some(external.clone());
         }
+        self
+    }
+
+    /// The external principal this record is attributed to.
+    pub fn external_principal(&self) -> Option<&ExternalPrincipal> {
+        self.external_principal.as_ref()
     }
 
     pub fn schema_version(&self) -> u32 {
@@ -377,7 +423,9 @@ impl AuditEvent {
                     (*meta.op).clone(),
                     Some(PolicyDenyReason::Abandoned),
                 )
-                .build(),
+                .build()
+                // A reservation read back from the log keeps its attribution in the envelope.
+                .attributed_to(self.external_principal.as_ref()),
             ),
             _ => None,
         }
@@ -586,6 +634,16 @@ pub enum AuditPayload {
 }
 
 impl AuditPayload {
+    /// The operation fields of an operation record.
+    fn operation(&self) -> Option<&OperationRecord> {
+        match self {
+            Self::PolicyAllow(meta) => Some(&meta.op),
+            Self::PolicyDeny(meta) | Self::PolicyReplayServed(meta) => Some(&meta.op),
+            Self::OperationTerminal(meta) => Some(&meta.op),
+            _ => None,
+        }
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::DaemonStart(_) => "daemon.start",
@@ -725,13 +783,41 @@ pub enum DenyReason {
     RateLimited,
 }
 
+/// Why a principal session ended (`principal.exit`), as `SessionEnd` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExitReason {
-    Normal,
-    Signal,
-    Crash,
-    Evicted,
+    /// The session's process exited by itself.
+    Exited,
+    /// `TerminatePrincipal`.
+    Terminated,
+    /// `RevokeSession` (`agent-admin principals revoke`).
+    Revoked,
+    /// Its `max_session_ttl` ran out.
+    Expired,
+    /// Its profile was disabled.
+    ProfileDisabled,
+    /// The client that launched it is gone.
+    ClientGone,
+    /// The daemon shut down.
+    DaemonShutdown,
+}
+
+impl From<SessionEndReason> for ExitReason {
+    fn from(reason: SessionEndReason) -> Self {
+        match reason {
+            SessionEndReason::Exited => Self::Exited,
+            SessionEndReason::Terminated => Self::Terminated,
+            SessionEndReason::Revoked => Self::Revoked,
+            SessionEndReason::Expired => Self::Expired,
+            SessionEndReason::ProfileDisabled => Self::ProfileDisabled,
+            SessionEndReason::ClientGone => Self::ClientGone,
+            SessionEndReason::DaemonShutdown => Self::DaemonShutdown,
+            // Only a newer daemon's answer decodes to `Unknown`; this daemon never ends a
+            // session with it.
+            SessionEndReason::Unknown => Self::Exited,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -874,10 +960,13 @@ pub struct EndpointFailMeta {
     reason: FailReason,
 }
 
+/// A principal session was launched (schema 7: written for every session). The session is named
+/// by [`principal_session_id_hash`], never by its ID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrincipalLaunchMeta {
-    session_id: PrincipalSessionId,
+    principal_session_id_hash: String,
     profile_id: ProfileId,
+    /// The UID the session's process runs as.
     uid: u32,
 }
 
@@ -888,11 +977,18 @@ pub struct PrincipalDenyMeta {
     reason: DenyReason,
 }
 
+/// A principal session ended (schema 7: written once for every session).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrincipalExitMeta {
-    session_id: PrincipalSessionId,
+    principal_session_id_hash: String,
     profile_id: ProfileId,
     reason: ExitReason,
+    /// The exit code of the session's process, if it exited and was reaped.
+    #[serde(default)]
+    exit_code: Option<i32>,
+    /// The signal that ended the session's process, if one did.
+    #[serde(default)]
+    signal: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1241,6 +1337,10 @@ pub struct OperationRecord {
     result: Option<OperationResult>,
     #[serde(default)]
     failure_class: Option<PolicyDenyReason>,
+    /// The external principal of the bearer session's principal session. Not an operation field:
+    /// a record built from these fields carries it in its envelope ([`AuditEvent`]).
+    #[serde(skip)]
+    external_principal: Option<ExternalPrincipal>,
 }
 
 impl OperationRecord {
@@ -1271,7 +1371,14 @@ impl OperationRecord {
             counter_after: None,
             result: None,
             failure_class: None,
+            external_principal: None,
         }
+    }
+
+    /// Attribute the records built from these fields to an external principal (schema 7).
+    pub fn external_principal(mut self, external_principal: Option<ExternalPrincipal>) -> Self {
+        self.external_principal = external_principal;
+        self
     }
 
     /// The request's origin, top origin (null on the proxy path) and cross-origin flag.
@@ -1767,6 +1874,9 @@ pub struct PreApprovalMeta {
     /// The permitting rule: `exact` or `*`.
     rule: String,
     principal_session_id_hash: String,
+    /// Lifted onto the record's envelope (schema version 7), never written here.
+    #[serde(skip)]
+    external_principal: Option<ExternalPrincipal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1806,7 +1916,14 @@ impl PreApprovalMeta {
             rp_id: rp_id.to_string(),
             rule: rule.as_str().to_string(),
             principal_session_id_hash: principal_session_id_hash(principal),
+            external_principal: None,
         }
+    }
+
+    /// Attribute the records of this pre-approval to the external principal of its session.
+    pub fn attributed_to(mut self, external_principal: Option<&ExternalPrincipal>) -> Self {
+        self.external_principal = external_principal.cloned();
+        self
     }
 
     pub fn issued(&self, ttl_secs: u64) -> AuditEvent {
@@ -1814,6 +1931,7 @@ impl PreApprovalMeta {
             pre_approval: self.clone(),
             ttl_secs,
         }))
+        .attributed_to(self.external_principal.as_ref())
     }
 
     pub fn consumed(&self, request_id: &str) -> AuditEvent {
@@ -1821,6 +1939,7 @@ impl PreApprovalMeta {
             pre_approval: self.clone(),
             request_id: request_id.to_string(),
         }))
+        .attributed_to(self.external_principal.as_ref())
     }
 
     pub fn expired(&self, reason: PreApprovalExpireReason) -> AuditEvent {
@@ -1828,6 +1947,7 @@ impl PreApprovalMeta {
             pre_approval: self.clone(),
             reason,
         }))
+        .attributed_to(self.external_principal.as_ref())
     }
 }
 
@@ -2149,15 +2269,15 @@ impl ProfileFailBuilder {
 }
 
 pub struct PrincipalLaunchBuilder {
-    session_id: PrincipalSessionId,
+    principal_session_id_hash: String,
     profile_id: ProfileId,
     uid: u32,
 }
 
 impl PrincipalLaunchBuilder {
-    pub fn new(session_id: PrincipalSessionId, profile_id: ProfileId, uid: u32) -> Self {
+    pub fn new(session_id: &PrincipalSessionId, profile_id: ProfileId, uid: u32) -> Self {
         Self {
-            session_id,
+            principal_session_id_hash: principal_session_id_hash(session_id),
             profile_id,
             uid,
         }
@@ -2165,7 +2285,7 @@ impl PrincipalLaunchBuilder {
 
     pub fn build(self) -> AuditEvent {
         AuditEvent::new(AuditPayload::PrincipalLaunch(PrincipalLaunchMeta {
-            session_id: self.session_id,
+            principal_session_id_hash: self.principal_session_id_hash,
             profile_id: self.profile_id,
             uid: self.uid,
         }))
@@ -2197,25 +2317,38 @@ impl PrincipalDenyBuilder {
 }
 
 pub struct PrincipalExitBuilder {
-    session_id: PrincipalSessionId,
+    principal_session_id_hash: String,
     profile_id: ProfileId,
     reason: ExitReason,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
 }
 
 impl PrincipalExitBuilder {
-    pub fn new(session_id: PrincipalSessionId, profile_id: ProfileId, reason: ExitReason) -> Self {
+    pub fn new(session_id: &PrincipalSessionId, profile_id: ProfileId, reason: ExitReason) -> Self {
         Self {
-            session_id,
+            principal_session_id_hash: principal_session_id_hash(session_id),
             profile_id,
             reason,
+            exit_code: None,
+            signal: None,
         }
+    }
+
+    /// How the session's process exited, when it was reaped.
+    pub fn status(mut self, exit_code: Option<i32>, signal: Option<i32>) -> Self {
+        self.exit_code = exit_code;
+        self.signal = signal;
+        self
     }
 
     pub fn build(self) -> AuditEvent {
         AuditEvent::new(AuditPayload::PrincipalExit(PrincipalExitMeta {
-            session_id: self.session_id,
+            principal_session_id_hash: self.principal_session_id_hash,
             profile_id: self.profile_id,
             reason: self.reason,
+            exit_code: self.exit_code,
+            signal: self.signal,
         }))
     }
 }
@@ -3273,6 +3406,8 @@ pub struct EscalationAuditContext {
     pub principal: Option<PrincipalSessionId>,
     /// The sanitized agent note of a pre-request; written on `escalation.requested` only.
     pub agent_note: Option<String>,
+    /// The external principal of that principal session (schema version 7), on every record.
+    pub external_principal: Option<ExternalPrincipal>,
 }
 
 impl EscalationAuditContext {
@@ -3296,6 +3431,7 @@ impl EscalationAuditContext {
             source: RequestSource::Ceremony,
             principal: None,
             agent_note: None,
+            external_principal: None,
         }
     }
 
@@ -3325,6 +3461,7 @@ impl EscalationAuditContext {
             rule: self.rule_name(),
             requester: self.requester(true),
         }))
+        .attributed_to(self.external_principal.as_ref())
     }
 
     pub fn approved(&self, latency_ms: u64) -> AuditEvent {
@@ -3338,6 +3475,7 @@ impl EscalationAuditContext {
             requester: self.requester(false),
             latency_ms,
         }))
+        .attributed_to(self.external_principal.as_ref())
     }
 
     pub fn denied(&self, cause: EscalationDenyCause) -> AuditEvent {
@@ -3351,6 +3489,7 @@ impl EscalationAuditContext {
             requester: self.requester(false),
             cause,
         }))
+        .attributed_to(self.external_principal.as_ref())
     }
 
     pub fn expired(&self, reason: EscalationExpireReason) -> AuditEvent {
@@ -3364,6 +3503,7 @@ impl EscalationAuditContext {
             requester: self.requester(false),
             reason,
         }))
+        .attributed_to(self.external_principal.as_ref())
     }
 
     pub fn revoked(&self, reason: EscalationRevokeReason) -> AuditEvent {
@@ -3377,6 +3517,7 @@ impl EscalationAuditContext {
             requester: self.requester(false),
             reason,
         }))
+        .attributed_to(self.external_principal.as_ref())
     }
 }
 
@@ -3713,9 +3854,11 @@ mod tests {
             historic_endpoint_event("endpoint.create", &pid),
             historic_endpoint_event("endpoint.destroy", &pid),
             historic_endpoint_event("endpoint.fail", &pid),
-            PrincipalLaunchBuilder::new(sid.clone(), pid.clone(), 1000).build(),
+            PrincipalLaunchBuilder::new(&sid, pid.clone(), 1000).build(),
             PrincipalDenyBuilder::new(sid.clone(), pid.clone(), DenyReason::PolicyDenied).build(),
-            PrincipalExitBuilder::new(sid.clone(), pid.clone(), ExitReason::Normal).build(),
+            PrincipalExitBuilder::new(&sid, pid.clone(), ExitReason::Exited)
+                .status(Some(0), None)
+                .build(),
             BrowserLeaseLaunchBuilder::new(lid.clone(), pid.clone())
                 .with_cdp_expose("pipe".to_string())
                 .build(),
@@ -3957,7 +4100,10 @@ mod tests {
         json.as_object()
             .unwrap()
             .keys()
-            .filter(|key| !matches!(key.as_str(), "v" | "ts" | "kind"))
+            .filter(|key| {
+                !matches!(key.as_str(), "v" | "ts" | "kind")
+                    && !ENVELOPE_OPTIONAL_FIELDS.contains(&key.as_str())
+            })
             .cloned()
             .collect()
     }
@@ -3965,9 +4111,99 @@ mod tests {
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
         assert_eq!(
-            AUDIT_SCHEMA_VERSION, 6,
-            "`policy.deny` gained the reason `headless` (ADR 0015, agents-only daemon)"
+            AUDIT_SCHEMA_VERSION, 7,
+            "records carry `external_principal`, and `principal.launch` and `principal.exit` are \
+             written for every principal session (ADR 0015, remote agents)"
         );
+    }
+
+    fn external() -> ExternalPrincipal {
+        ExternalPrincipal::new("token:laptop").unwrap()
+    }
+
+    #[test]
+    fn test_external_principal_is_an_envelope_field_absent_when_unset() {
+        for event in all_test_events() {
+            let plain = serde_json::to_value(&event).unwrap();
+            assert!(
+                plain.get("external_principal").is_none(),
+                "{} carries an external principal nobody asserted",
+                event.kind_name()
+            );
+            let attributed = event.clone().attributed_to(Some(&external()));
+            let json = serde_json::to_value(&attributed).unwrap();
+            assert_eq!(
+                json["external_principal"],
+                "token:laptop",
+                "{}",
+                event.kind_name()
+            );
+            assert_eq!(
+                envelope_free_keys(&json),
+                envelope_free_keys(&plain),
+                "{}: the attribution must not change the record's own fields",
+                event.kind_name()
+            );
+            assert_no_forbidden_keys(&json, event.kind_name());
+            assert_no_forbidden_substrings(&json, event.kind_name());
+            // Read back, it keeps the attribution.
+            let read: AuditEvent = serde_json::from_value(json).unwrap();
+            assert_eq!(read.external_principal(), Some(&external()));
+            // `None` leaves a record as it is.
+            assert!(event.attributed_to(None).external_principal().is_none());
+        }
+    }
+
+    #[test]
+    fn test_operation_records_carry_the_external_principal_of_their_fields() {
+        let pid = test_profile_id();
+        let op = OperationRecord::new(pid.clone(), AuditAction::Authenticate, "example.com")
+            .session(Some("hash".into()), Some("req-1".into()))
+            .external_principal(Some(external()));
+        let allow = PolicyAllowBuilder::new(pid.clone(), AuditAction::Authenticate, "example.com")
+            .operation(op.clone())
+            .build();
+        let deny = PolicyDenyBuilder::new(
+            pid.clone(),
+            AuditAction::Authenticate,
+            "example.com",
+            PolicyDenyReason::DefaultDeny,
+        )
+        .operation(op.clone())
+        .build();
+        let terminal = OperationTerminalBuilder::new(op, None).build();
+        for event in [&allow, &deny, &terminal] {
+            assert_eq!(event.external_principal(), Some(&external()));
+        }
+        // A reservation read back after a crash closes with the same attribution.
+        let line = serde_json::to_string(&allow).unwrap();
+        let read: AuditEvent = serde_json::from_str(&line).unwrap();
+        let abandoned = read.abandoned_terminal().unwrap();
+        assert_eq!(abandoned.kind_name(), "operation.terminal");
+        assert_eq!(abandoned.external_principal(), Some(&external()));
+    }
+
+    #[test]
+    fn test_principal_launch_and_exit_name_the_session_by_its_hash() {
+        let pid = test_profile_id();
+        let sid = test_session_id();
+        let launch =
+            serde_json::to_value(PrincipalLaunchBuilder::new(&sid, pid.clone(), 1000).build())
+                .unwrap();
+        let exit = serde_json::to_value(
+            PrincipalExitBuilder::new(&sid, pid, SessionEndReason::Revoked.into())
+                .status(None, Some(15))
+                .build(),
+        )
+        .unwrap();
+        let hash = principal_session_id_hash(&sid);
+        for record in [&launch, &exit] {
+            assert_eq!(record["principal_session_id_hash"], hash.as_str());
+            assert!(!record.to_string().contains(sid.as_str()));
+        }
+        assert_eq!(exit["reason"], "revoked");
+        assert_eq!(exit["signal"], 15);
+        assert!(exit["exit_code"].is_null());
     }
 
     #[test]
@@ -4384,8 +4620,8 @@ mod tests {
             "\"policy_denied\""
         );
         assert_eq!(
-            serde_json::to_string(&ExitReason::Normal).unwrap(),
-            "\"normal\""
+            serde_json::to_string(&ExitReason::ProfileDisabled).unwrap(),
+            "\"profile_disabled\""
         );
         assert_eq!(
             serde_json::to_string(&RevokeReason::AdminRevoked).unwrap(),
@@ -4427,7 +4663,7 @@ mod tests {
             serde_json::to_string(&StopReason::GracefulShutdown).unwrap(),
             serde_json::to_string(&FailReason::Timeout).unwrap(),
             serde_json::to_string(&DenyReason::RateLimited).unwrap(),
-            serde_json::to_string(&ExitReason::Crash).unwrap(),
+            serde_json::to_string(&ExitReason::DaemonShutdown).unwrap(),
             serde_json::to_string(&RevokeReason::PolicyReload).unwrap(),
             serde_json::to_string(&QuarantineReason::ManifestTampered).unwrap(),
             serde_json::to_string(&CeremonyFailReason::ConsumedTwice).unwrap(),

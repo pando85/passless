@@ -36,8 +36,8 @@ use passless_core::agent::protocol::{
     PrincipalResponse, ProtocolError, RecommendedAction,
 };
 use passless_core::agent::{
-    AgentMode, BrowserScope, PreRequestAction, PrincipalSessionId, ProfileId, RuleAction,
-    RuleIdentity,
+    AgentMode, BrowserScope, ExternalPrincipal, PreRequestAction, PrincipalSessionId, ProfileId,
+    RuleAction, RuleIdentity,
 };
 
 use super::{AgentRuntime, ProfileRuntime};
@@ -149,6 +149,8 @@ pub(super) struct Requester {
     pub session_id: PrincipalSessionId,
     /// The principal session's own deadline: a pre-approval never outlives it.
     pub deadline: Instant,
+    /// The principal session's external principal (audit schema 7).
+    pub external_principal: Option<ExternalPrincipal>,
 }
 
 /// The arguments of one `RequestAccess`.
@@ -389,7 +391,7 @@ impl AgentRuntime {
             self.audit_pre_request_refusal(
                 profile_id,
                 profile,
-                &requester.session_id,
+                &requester,
                 action,
                 "unknown",
                 None,
@@ -423,7 +425,7 @@ impl AgentRuntime {
             self.audit_pre_request_refusal(
                 profile_id,
                 profile,
-                &requester.session_id,
+                &requester,
                 action,
                 rp_id,
                 Some(&matched.rule),
@@ -511,6 +513,7 @@ impl AgentRuntime {
             wildcard_registration_prompts_per_day: escalation_profile
                 .wildcard_registration_prompts_per_day,
             store_counter,
+            external_principal: requester.external_principal.clone(),
         };
         let key = escalation_request.key();
         // `handle_principal` released the session's slot before this call, so the session may
@@ -559,7 +562,7 @@ impl AgentRuntime {
             self.audit_pre_request_refusal(
                 profile_id,
                 profile,
-                &requester.session_id,
+                &requester,
                 action,
                 rp_id,
                 Some(&matched.rule),
@@ -614,12 +617,13 @@ impl AgentRuntime {
         &self,
         profile_id: &ProfileId,
         profile: &ProfileRuntime,
-        session: &PrincipalSessionId,
+        requester: &Requester,
         action: &GrantAction,
         rp_id: &str,
         rule: Option<&RuleIdentity>,
         reason: PolicyDenyReason,
     ) {
+        let session = &requester.session_id;
         let deployment = profile.audit_deployment();
         let rule = match rule {
             Some(RuleIdentity::Exact(_)) => Some("exact".to_string()),
@@ -639,7 +643,8 @@ impl AgentRuntime {
                 self.policy_runtime.revocation_epoch(),
                 self.policy_runtime.grant_epoch(),
             )
-            .matched(rule, None);
+            .matched(rule, None)
+            .external_principal(requester.external_principal.clone());
         let key = RefusalKey::new(audit_action(action), rp_id, reason);
         // Refusals before the escalation service's liveness check (steps 1 to 4) can race the
         // session's end; its ledger is then dropped again.

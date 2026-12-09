@@ -844,6 +844,9 @@ fn dispatch_admin_principals(output: OutputFormat, action: &AdminPrincipalsActio
                         println!("pid: {}", info.pid);
                         println!("created_at: {}", info.created_at);
                         println!("expires_at: {}", info.expires_at);
+                        if let Some(external) = &info.external_principal {
+                            println!("external_principal: {}", external);
+                        }
                         Ok(())
                     }
                 },
@@ -862,7 +865,16 @@ fn dispatch_admin_principals(output: OutputFormat, action: &AdminPrincipalsActio
                     OutputFormat::Plain => {
                         println!("total: {}", list.total);
                         for s in &list.sessions {
-                            println!("  {} profile={} pid={}", s.session_id, s.profile_id, s.pid);
+                            match &s.external_principal {
+                                Some(external) => println!(
+                                    "  {} profile={} pid={} external_principal={}",
+                                    s.session_id, s.profile_id, s.pid, external
+                                ),
+                                None => println!(
+                                    "  {} profile={} pid={}",
+                                    s.session_id, s.profile_id, s.pid
+                                ),
+                            }
                         }
                         Ok(())
                     }

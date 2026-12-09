@@ -60,7 +60,8 @@ use passless_core::agent::protocol::{
     RecommendedAction,
 };
 use passless_core::agent::{
-    PrincipalRequest, PrincipalResponse, PrincipalSessionId, ProfileId, SessionEndReason,
+    ExternalPrincipal, PrincipalRequest, PrincipalResponse, PrincipalSessionId, ProfileId,
+    SessionEndReason,
 };
 use passless_core::{Error, Result};
 
@@ -798,6 +799,9 @@ fn session_ended() -> EnsureError {
 pub(crate) struct AdminDaemon {
     profile: ProfileId,
     argv: Vec<String>,
+    /// The remote identity the wrapper asserts for its sessions: every launch carries it,
+    /// relaunches after a daemon restart included.
+    external_principal: Option<ExternalPrincipal>,
     /// The agent runtime directory; `None` resolves it on every call, as every client does.
     base: Option<PathBuf>,
 }
@@ -832,9 +836,8 @@ impl Daemon for AdminDaemon {
         let response = client.launch_principal_with_stdio(
             &self.profile,
             self.argv.clone(),
-            theirs.as_raw_fd(),
-            theirs.as_raw_fd(),
-            libc::STDERR_FILENO,
+            self.external_principal.as_ref(),
+            [theirs.as_raw_fd(), theirs.as_raw_fd(), libc::STDERR_FILENO],
         );
         // Only the broker holds the other end now: its exit is this link's EOF.
         drop(theirs);
@@ -1085,11 +1088,13 @@ pub(super) fn run_playwright(
     url: Option<&str>,
     command: &[PathBuf],
     with_access_tool: bool,
+    external_principal: Option<&ExternalPrincipal>,
 ) -> Result<Option<()>> {
     let executable = super::playwright_mcp::check_command(command)?;
     let daemon = AdminDaemon {
         profile: ProfileId::new(profile).map_err(|e| Error::Other(e.to_string()))?,
         argv: broker_argv(&broker_executable()?, profile, url),
+        external_principal: external_principal.cloned(),
         base: None,
     };
     let keeper = match SessionKeeper::start(daemon, LOST_GRACE) {
@@ -1888,6 +1893,7 @@ mod tests {
         let mut daemon = AdminDaemon {
             profile: ProfileId::new("agent").unwrap(),
             argv: broker_argv(Path::new("/usr/bin/passless"), "agent", None),
+            external_principal: None,
             base: Some(dir.path().to_path_buf()),
         };
         let started = Instant::now();
@@ -1895,6 +1901,93 @@ mod tests {
         assert_eq!(daemon.probe(), Probe::Down);
         assert!(!daemon.revoke(&PrincipalSessionId::new()));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Records the external principal of every `LaunchPrincipal` and answers it as launched; the
+    /// broker never says hello (the stdio ends close with the context), so each launch fails
+    /// after the request reached the daemon.
+    struct RecordingAdmin(Arc<Mutex<Vec<Option<ExternalPrincipal>>>>);
+
+    impl crate::agent::ipc::AdminHandler for RecordingAdmin {
+        fn handle_admin(
+            &self,
+            request: &AdminRequest,
+            _cred: &passless_core::agent::PeerCred,
+            _ctx: &crate::agent::ipc::AdminRequestContext,
+        ) -> std::result::Result<AdminResponse, ProtocolError> {
+            match request {
+                AdminRequest::LaunchPrincipal {
+                    profile_id,
+                    external_principal,
+                    ..
+                } => {
+                    lock(&self.0).push(external_principal.clone());
+                    Ok(AdminResponse::PrincipalLaunched(
+                        passless_core::agent::protocol::PrincipalLaunchedResponse {
+                            session_id: PrincipalSessionId::new(),
+                            pid: 1,
+                            profile_id: profile_id.to_string(),
+                        },
+                    ))
+                }
+                AdminRequest::RevokeSession { .. } => Ok(AdminResponse::SessionRevoked),
+                _ => Ok(AdminResponse::Pong),
+            }
+        }
+    }
+
+    /// Every launch the wrapper makes, the relaunch after a lost session included, asserts the
+    /// same external principal over the real admin socket.
+    #[test]
+    fn every_launch_carries_the_external_principal() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::agent::ipc::{IpcServer, RuntimeDir};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let runtime_dir = RuntimeDir::create(dir.path(), uid, gid, &BTreeMap::new()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let server = IpcServer::bind(
+            runtime_dir,
+            BTreeMap::new(),
+            cancel.clone(),
+            PathBuf::from("/proc"),
+        )
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handler = RecordingAdmin(seen.clone());
+        let serving = std::thread::spawn(move || {
+            loop {
+                match server.accept_admin_connection() {
+                    Ok(Some(fd)) => {
+                        let _ = server.handle_one_admin(fd, &handler);
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                    Err(_) => return,
+                }
+            }
+        });
+
+        let label: ExternalPrincipal = "token:laptop".parse().unwrap();
+        let mut daemon = AdminDaemon {
+            profile: ProfileId::new("agent").unwrap(),
+            argv: broker_argv(Path::new("/usr/bin/passless"), "agent", None),
+            external_principal: Some(label.clone()),
+            base: Some(dir.path().to_path_buf()),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                daemon.launch(),
+                Err(LaunchError::Refused { fatal: false, .. })
+            ));
+        }
+        daemon.external_principal = None;
+        assert!(daemon.launch().is_err());
+        cancel.store(true, Ordering::Release);
+        serving.join().unwrap();
+        assert_eq!(*lock(&seen), [Some(label.clone()), Some(label), None]);
     }
 
     #[test]

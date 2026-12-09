@@ -1092,6 +1092,14 @@ principal session that asked, or that owns the page's browser; never the session
 refusal. The audit export labels `agent_note` as agent-supplied (`agent_supplied` in the JSON rows and
 the CSV column), without changing the records or the chain.
 
+*Amendment (schema version 7, external principals; ADR 0015).* Every record that belongs to a
+principal session launched with an `external_principal` (asserted by the administrative client,
+such as a remote access gateway's `token:<token_id>`) carries it as an envelope field next to `v`
+and `ts`; the field is absent otherwise. New kinds `principal.launch` (`principal_session_id_hash`,
+`profile_id`, `uid`) and `principal.exit` (the same, plus `reason`, `exit_code`, `signal`) are
+written for every principal session; a session whose `principal.launch` cannot be written is not
+started. (Version 6 added the `headless` deny reason of an agents-only daemon.)
+
 **Coalesced refusals** (final security review M2). Every record is fsynced, and a page can loop a
 refused request, so refusals are coalesced per `(session, RP ID, action, reason)` rather than
 written one for one. The first 16 of a key in a 60 second window are written in full, as above.

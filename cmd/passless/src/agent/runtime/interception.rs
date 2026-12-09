@@ -144,13 +144,15 @@ impl AgentRuntime {
                 );
                 InterceptionAuditState::Attached
             };
+            let external_principal = browser_manager.external_principal(&transition.lease_id);
             let _ = self.audit_gate.record(
                 BrowserLeaseInterceptionBuilder::new(
                     transition.lease_id,
                     transition.profile_id,
                     state,
                 )
-                .build(),
+                .build()
+                .attributed_to(external_principal.as_ref()),
             );
         }
     }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use passless_core::agent::ExternalPrincipal;
 use passless_core::agent::protocol::{BrowserStatusResponse, PrincipalRequest, PrincipalResponse};
 use passless_core::{Error, McpAdapter, McpAdapterKind, McpConfigTarget, OutputFormat, Result};
 
@@ -336,12 +337,17 @@ pub fn dispatch_browser(profile: Option<&str>, flags: &BrowserFlags) -> Result<(
 
 /// Re-run this executable with `args` in a new principal session of `profile`, standard streams
 /// shared, quietly.
-fn relaunch(output: OutputFormat, profile: &str, args: Vec<String>) -> Result<()> {
+fn relaunch(
+    output: OutputFormat,
+    profile: &str,
+    args: Vec<String>,
+    external_principal: Option<&ExternalPrincipal>,
+) -> Result<()> {
     let exe = std::env::current_exe()
         .map_err(|e| Error::Other(format!("failed to resolve the passless executable: {e}")))?;
     let mut command = vec![exe];
     command.extend(args.into_iter().map(PathBuf::from));
-    super::agent::run_in_principal_session(output, profile, &command, true)
+    super::agent::run_in_principal_session(output, profile, &command, true, external_principal)
 }
 
 /// `npx` must be an executable regular file that nobody but its owner can write: the adapter runs
@@ -610,13 +616,14 @@ pub fn dispatch_mcp(
         ));
     };
     let profile = &resolve_profile(profile)?;
-    let (kind, package, npx, url, extra, with_access_tool) = match adapter {
+    let (kind, package, npx, url, extra, with_access_tool, external_principal) = match adapter {
         McpAdapter::Playwright {
             package,
             npx,
             url,
             extra,
             with_access_tool,
+            external_principal,
             ..
         } => (
             McpAdapterKind::Playwright,
@@ -625,12 +632,14 @@ pub fn dispatch_mcp(
             url,
             extra,
             *with_access_tool,
+            external_principal.as_ref(),
         ),
         McpAdapter::ChromeDevtools {
             package,
             npx,
             url,
             extra,
+            external_principal,
             ..
         } => (
             McpAdapterKind::ChromeDevtools,
@@ -639,6 +648,7 @@ pub fn dispatch_mcp(
             url,
             extra,
             false,
+            external_principal.as_ref(),
         ),
         McpAdapter::Install { .. } => unreachable!("handled above"),
     };
@@ -657,6 +667,7 @@ pub fn dispatch_mcp(
                 url.as_deref(),
                 &command,
                 with_access_tool,
+                external_principal,
             )? {
                 return Ok(());
             }
@@ -683,7 +694,9 @@ pub fn dispatch_mcp(
             args.push("--".to_string());
             args.extend(extra.iter().cloned());
         }
-        return relaunch(output, profile, args);
+        // The relaunched server runs inside the session, which already carries the external
+        // principal: it is asserted once, here, on the launch.
+        return relaunch(output, profile, args, external_principal);
     }
     let npx = resolve_npx(npx.as_deref())?;
     match kind {

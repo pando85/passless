@@ -1656,6 +1656,15 @@ pub enum AgentCommand {
         /// Absolute command path and arguments
         #[arg(last = true, required = true)]
         command: Vec<std::path::PathBuf>,
+        /// The remote identity behind this session, as `<scheme>:<value>` (such as
+        /// `token:laptop`): the daemon records it on every audit record of the session. Set by a
+        /// gateway that serves remote agents; the flag wins over the environment variable
+        #[arg(
+            long,
+            value_name = "SCHEME:VALUE",
+            env = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL"
+        )]
+        external_principal: Option<crate::agent::ExternalPrincipal>,
     },
 }
 
@@ -1683,6 +1692,15 @@ pub enum McpAdapter {
         /// the audit log only and is never shown to the human.
         #[arg(long)]
         with_access_tool: bool,
+        /// The remote identity behind this session, as `<scheme>:<value>` (such as
+        /// `token:laptop`): the daemon records it on every audit record of the session. Set by a
+        /// gateway that serves remote agents; the flag wins over the environment variable
+        #[arg(
+            long,
+            value_name = "SCHEME:VALUE",
+            env = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL"
+        )]
+        external_principal: Option<crate::agent::ExternalPrincipal>,
         /// Print a ready-to-paste MCP server entry for a client instead of running the server
         #[arg(long, value_enum, value_name = "CLIENT")]
         print_config: Option<McpConfigTarget>,
@@ -1705,6 +1723,15 @@ pub enum McpAdapter {
         /// Open this URL once interception is attached
         #[arg(long, value_name = "URL")]
         url: Option<String>,
+        /// The remote identity behind this session, as `<scheme>:<value>` (such as
+        /// `token:laptop`): the daemon records it on every audit record of the session. Set by a
+        /// gateway that serves remote agents; the flag wins over the environment variable
+        #[arg(
+            long,
+            value_name = "SCHEME:VALUE",
+            env = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL"
+        )]
+        external_principal: Option<crate::agent::ExternalPrincipal>,
         /// Print a ready-to-paste MCP server entry for a client instead of running the server
         #[arg(long, value_enum, value_name = "CLIENT")]
         print_config: Option<McpConfigTarget>,
@@ -2535,13 +2562,108 @@ mod tests {
         .unwrap();
         match args.command {
             Some(Commands::Agent {
-                action: AgentCommand::Run { profile, command },
+                action:
+                    AgentCommand::Run {
+                        profile, command, ..
+                    },
                 ..
             }) => {
                 assert_eq!(profile, "myprofile");
                 assert_eq!(command.len(), 2);
             }
             _ => panic!("expected Agent Run command"),
+        }
+    }
+
+    /// `--external-principal` parses into a validated label on the MCP adapters and `agent run`;
+    /// a malformed one is refused at parse time.
+    #[cfg(feature = "agent")]
+    #[test]
+    fn test_agent_external_principal_flag_parses_and_validates() {
+        let parse = |argv: &[&str]| Args::try_parse_from(argv.iter().copied());
+        let args = parse(&[
+            "passless",
+            "agent",
+            "mcp",
+            "playwright",
+            "--external-principal",
+            "token:laptop",
+        ])
+        .unwrap();
+        match args.command {
+            Some(Commands::Agent {
+                action:
+                    AgentCommand::Mcp {
+                        adapter:
+                            Some(McpAdapter::Playwright {
+                                external_principal, ..
+                            }),
+                        ..
+                    },
+                ..
+            }) => assert_eq!(
+                external_principal.as_ref().map(|e| e.as_str()),
+                Some("token:laptop")
+            ),
+            other => panic!("expected agent mcp playwright, got {other:?}"),
+        }
+        let args = parse(&[
+            "passless",
+            "agent",
+            "mcp",
+            "chrome-devtools",
+            "--external-principal",
+            "token:ci",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Commands::Agent {
+                action: AgentCommand::Mcp {
+                    adapter: Some(McpAdapter::ChromeDevtools {
+                        external_principal: Some(_),
+                        ..
+                    }),
+                    ..
+                },
+                ..
+            })
+        ));
+        let args = parse(&[
+            "passless",
+            "agent",
+            "run",
+            "--profile",
+            "p",
+            "--external-principal",
+            "token:x",
+            "--",
+            "/bin/true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Commands::Agent {
+                action: AgentCommand::Run {
+                    external_principal: Some(_),
+                    ..
+                },
+                ..
+            })
+        ));
+        for bad in ["laptop", "token:", ":x", "token:a b"] {
+            assert!(
+                parse(&[
+                    "passless",
+                    "agent",
+                    "mcp",
+                    "playwright",
+                    "--external-principal",
+                    bad,
+                ])
+                .is_err(),
+                "{bad:?} is refused"
+            );
         }
     }
 

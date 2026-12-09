@@ -99,6 +99,7 @@ fn oversized_message_is_rejected_by_encode() {
     let action = AdminRequest::LaunchPrincipal {
         profile_id: valid_profile_id(),
         command: vec![big_string],
+        external_principal: None,
     };
     let frame = RequestFrame::Admin(AdminRequestFrame::new(1, action));
     let result = SeqpacketCodec::encode(&frame);
@@ -159,6 +160,7 @@ fn admin_validate_launch_principal_empty_command() {
     let req = AdminRequest::LaunchPrincipal {
         profile_id: valid_profile_id(),
         command: vec![],
+        external_principal: None,
     };
     let errors = req.validate().unwrap_err();
     assert!(!errors.is_empty());
@@ -175,6 +177,7 @@ fn admin_validate_launch_principal_null_in_argv() {
     let req = AdminRequest::LaunchPrincipal {
         profile_id: valid_profile_id(),
         command: vec!["/bin/true".into(), "arg\0with\0nulls".into()],
+        external_principal: None,
     };
     let errors = req.validate().unwrap_err();
     assert!(errors.0.iter().any(|e| e.contains("null bytes")));

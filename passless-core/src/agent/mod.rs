@@ -11,8 +11,8 @@ pub use config::{
     PolicyAction, PreRequestAction, RuleAction, validate_rp_id,
 };
 pub use ids::{
-    BrowserLeaseId, CredentialRef, GrantId, IdError, IntentId, PolicyGenerationId,
-    PrincipalSessionId, ProfileId,
+    BrowserLeaseId, CredentialRef, ExternalPrincipal, GrantId, IdError, IntentId,
+    PolicyGenerationId, PrincipalSessionId, ProfileId,
 };
 pub use policy::{Policy, PolicyDigest, PolicyError, PolicyParams};
 pub use protocol::{
