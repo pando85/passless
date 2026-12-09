@@ -122,6 +122,20 @@ method, tool and outcome. Never the token, never tool arguments or results.
 
 R1–R6 are scenarios in `tests/agent-e2e`. A manual demo runs the container with a real MCP client.
 
+## Status
+
+Complete. R1 is E2E-67, R2–R3 E2E-68, R4 E2E-69, R5 E2E-70, R6 E2E-71; R7 is the existing CI
+subset. `contrib/raa/smoke.sh` runs R2, R4, R5 and R6 against the container image (agents-only
+daemon, no UHID, no D-Bus, Chromium sandbox enabled through `contrib/raa/seccomp.json`).
+
+Known gaps, to address before the MVP:
+
+- The daemon audit has no principal launch or exit record for sessions opened by the MCP wrapper;
+  session end is visible only through the browser lease records.
+- The gateway's audit is separate from the daemon's; token IDs do not reach daemon records.
+- The container image is about 1 GB, mostly Chromium and its system libraries.
+- TLS through a reverse proxy is documented, not tested.
+
 ## Not in the POC
 
 `identity = "remote"` in the daemon, OIDC, pipe mode, the session broker, remote approvals and
