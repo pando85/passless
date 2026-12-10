@@ -4,13 +4,13 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use passless_core::agent::ProfileId;
 use passless_core::agent::protocol::{
     AdminRequest, AdminRequestFrame, AdminResponse, AdminResponseFrame, CodecError,
     PrincipalCapabilityProof, PrincipalRequest, PrincipalRequestFrame, PrincipalResponse,
     PrincipalResponseFrame, ProtocolError, ProtocolVersion, RequestFrame, ResponseFrame, Role,
     SeqpacketCodec, Validate,
 };
+use passless_core::agent::{ExternalPrincipal, ProfileId};
 
 use super::launcher::{self, SessionCapability};
 
@@ -454,17 +454,20 @@ impl AdminClient {
         extract_admin_response(response)
     }
 
+    /// Launch a principal session of `profile_id` running `command` on the given stdin, stdout
+    /// and stderr. `external_principal` is the identity this administrative client asserts for
+    /// the session (a remote gateway's token); the daemon records it.
     pub fn launch_principal_with_stdio(
         &mut self,
         profile_id: &ProfileId,
         command: Vec<String>,
-        stdin_fd: std::os::unix::io::RawFd,
-        stdout_fd: std::os::unix::io::RawFd,
-        stderr_fd: std::os::unix::io::RawFd,
+        external_principal: Option<&ExternalPrincipal>,
+        [stdin_fd, stdout_fd, stderr_fd]: [std::os::unix::io::RawFd; 3],
     ) -> Result<AdminResponse, ClientError> {
         let action = AdminRequest::LaunchPrincipal {
             profile_id: profile_id.clone(),
             command,
+            external_principal: external_principal.cloned(),
         };
         action
             .validate()

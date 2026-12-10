@@ -175,6 +175,10 @@ result after key use, `PASSLESS_E2E_OMIT_AGENT_EXTENSION` drops the generated ex
 `PASSLESS_E2E_SKIP_CDP_PORT_PROBE` skips the pre-launch probe of a fixed `browser_cdp_port`, so that E2E-56 meets the ownership
 check after the launch (profile key `cdpPort` sets the fixed port).
 
+E2E-76 (port mode) checks that the managed browser runs without `--remote-allow-origins`: a WebSocket upgrade with no
+`Origin` (CDP clients) is accepted, one with a page origin is refused, and pages on another loopback port or at the RP
+cannot open the browser endpoint.
+
 ## Agents-only daemon (ADR 0015, RAA W1)
 
 `ctx.stack({ agentsOnly: true, ... })` starts the daemon with `--agents-only`: no UHID device, so `stack.daemon.hidraw` is null,
@@ -206,13 +210,27 @@ core flows on every browser, headed and headless.
 ## Remote MCP gateway (RAA POC)
 
 E2E-68 to 71 run `tools/raa-gateway` (`docs/plans/raa-poc.md`) in front of the real `passless agent mcp playwright`, port
-mode only. `stack.gateway({ tokens, idleTimeout, allowTools, withAccessTool })` (`lib/gateway.js`) creates the tokens with
+mode only. `stack.gateway({ tokens, server, idleTimeout, allowTools, withAccessTool })` (`lib/gateway.js`) creates the tokens with
 `raa-gateway token create` and starts `serve` on `127.0.0.1:0` with the daemon's hermetic environment and `bin/npx` first on
-`PATH`; its token file is in `work/`, its audit and log in `logs/`. `gw.client(token)` is an HTTP MCP client.
+`PATH`; its token file is in `work/`, its audit and log in `logs/`. The gateway labels each wrapper it spawns with
+`PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<id>`. `gw.client(token)` is an HTTP MCP client.
 E2E-68: 401 without a valid token, sessions bound to their token (404), revocation ends the live session; E2E-69: tool
 allowlist (hidden, refused, audited, never forwarded); E2E-70: register and sign in at `/login` using navigate, type, click
-and snapshot only; E2E-71: `DELETE /mcp` and the idle timeout end the wrapper, principal session and browser. All are in the
-CI subset (5 to 10 s each).
+and snapshot only; E2E-71: `DELETE /mcp` and the idle timeout end the wrapper, principal session and browser; E2E-72 (RAA
+V1): two tokens, one session each, and the daemon audit attributes `principal.launch`, the lease, the signatures and
+`principal.exit` of each session to its own `token:<id>`; E2E-72/unlabelled runs `agent mcp playwright` over stdio without a
+label: launch and exit are audited, no record is attributed. All are in the CI subset (5 to 10 s each). E2E-75 (local, like E2E-36) runs `serve --server chrome-devtools` in front of the real
+`passless agent mcp chrome-devtools`: the filtered tool list, `evaluate_script` and `navigate_page.initScript` refused, the
+external principal in the wrapper's environment, and a passkey sign-in with navigate, snapshot, fill and click only.
+E2E-77 (RAA V1 security review): navigation URLs naming the gateway host (every spelling of loopback, `localhost`,
+link-local) or another scheme than http(s) are refused (-32602, audit `url_refused`) and never reach Playwright MCP or a
+loopback listener.
+E2E-78 (RAA V1 security review): Playwright file arguments (`filename` of screenshots and snapshots) are refused and hidden;
+each wrapper and its Playwright MCP server run in a private `raa-session-*` directory removed with the session, with the
+gateway's environment reduced to its allowlist.
+E2E-79 (RAA V1 security review): against the real Playwright MCP, requests other than ping, tools/list and tools/call
+get -32601, other notifications than `notifications/initialized` are dropped, client responses get 400, each audited as a
+refusal; an `initialize` advertising roots, sampling and elicitation still opens a working session.
 
 ## Expected failures
 

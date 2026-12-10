@@ -1,16 +1,39 @@
-# RAA container (proof of concept)
+# RAA container
 
 One image that lets a remote MCP client (an agent somewhere else) drive a headless browser that can
 use passkeys: `passless --agents-only` (no UHID, no human authenticator), `raa-gateway` on port
-8080, Playwright's Chromium and a pinned `@playwright/mcp`. Nothing is downloaded at runtime.
+8080, Playwright's Chromium, and pinned `@playwright/mcp` and `chrome-devtools-mcp`. Nothing is
+downloaded at runtime.
 
-## Build and run
+To deploy it with TLS, follow the [RAA guide](../../docs/raa/README.md), which uses
+[compose.yaml](compose.yaml) with Caddy. This page is the image's reference.
 
-From the repository root:
+## Image
+
+Releases publish `ghcr.io/pando85/passless-raa` for linux/amd64 and linux/arm64, tagged
+`<version>`, `<major>.<minor>` and `latest`, with SBOM and provenance attestations and a keyless
+cosign signature:
+
+```bash
+cosign verify ghcr.io/pando85/passless-raa:latest \
+  --certificate-identity-regexp '^https://github\.com/pando85/passless/\.github/workflows/rust\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Or build it from the repository root:
 
 ```bash
 docker build -f contrib/raa/Dockerfile -t passless-raa .
+```
 
+The Chromium revision is the one `@playwright/mcp` pins (through `playwright-core`), so it changes
+only when Renovate bumps `@playwright/mcp` in `package.json`. Renovate also refreshes the lock file,
+the base image digests and the Caddy digest of the compose files; every such PR runs the smoke
+tests.
+
+## Run
+
+```bash
 docker run -d --name raa \
   --security-opt seccomp=contrib/raa/seccomp.json \
   --security-opt no-new-privileges --cap-drop ALL \
@@ -24,66 +47,73 @@ docker run -d --name raa \
 
 - `seccomp.json` is Docker's default profile plus `clone`, `unshare` and `chroot`, which Chromium's
   sandbox needs to create its user namespace. Without it the browser does not start ("No usable
-  sandbox"). The image never uses `--no-sandbox`.
+  sandbox"). The image never uses `--no-sandbox`. Hosts that restrict unprivileged user namespaces
+  need them allowed ([deploy](../../docs/raa/deploy.md#requirements)).
 - `--shm-size`: Docker's default `/dev/shm` is 64 MB, which is tight for Chromium.
-- `/data` holds the passkeys (`fido2/`), gateway tokens, and both audit logs. Keep it on a volume.
+- `/data` holds the passkeys (`fido2/`, or the `password-store/` clone), gateway tokens, and both
+  audit logs. Keep it on a volume.
 - The default memlock limit (8 MiB) is enough. If the log warns about mlock, add
   `--ulimit memlock=-1`.
+- The gateway speaks plain HTTP: publish it only on loopback, behind a TLS reverse proxy.
+- Any command given after the image runs instead of the services, e.g. `passless config check`.
 
-Start from [config.toml](config.toml). As shipped it has no rules, so no passkey can be used.
-Validate your copy with:
+## Configuration
 
-```bash
-docker run --rm -v "$PWD/my-config.toml:/etc/passless/config.toml:ro" passless-raa passless config check
-```
+- [config.toml](config.toml), the daemon's (`/etc/passless/config.toml`, or `PASSLESS_CONFIG`):
+  the `remote` profile, with no rules as shipped, so no passkey can be used. Check your copy with
+  `docker run --rm -v "$PWD/my-config.toml:/etc/passless/config.toml:ro" passless-raa passless config check`.
+- [gateway.toml](gateway.toml), the gateway's (`/etc/raa-gateway/config.toml`, or
+  `RAA_GATEWAY_CONFIG`): listen address, audit log, default server, idle timeout, sessions per
+  token, `allowed_origins`, `trusted_proxies`, back-off and allowlists. An `RAA_GATEWAY_*` variable
+  wins over the file (`docker run -e RAA_GATEWAY_IDLE_TIMEOUT=300 ...`). The entrypoint checks it
+  before starting; `raa-gateway serve --print-config` shows the result.
 
-## Tokens
+- [chromium-policy.json](chromium-policy.json), a managed Chromium policy
+  (`/etc/opt/chrome_for_testing/policies/managed/`, root-owned): the browser cannot open loopback,
+  `file://`, `chrome://`, `devtools://` or `view-source:` URLs
+  ([why](../../docs/raa/security.md#the-browsers-own-endpoints)).
 
-```bash
-docker exec raa raa-gateway token create --id laptop --profile remote   # prints the token once
-docker exec raa raa-gateway token list
-docker exec raa raa-gateway token revoke --id laptop
-```
+Tokens: `docker exec raa raa-gateway token create --id laptop --profile remote` (prints it once),
+`token list`, `token revoke --id laptop`. They are in `/data/tokens.toml` (`RAA_GATEWAY_TOKENS`).
 
-## MCP client (Claude Code)
+## Variables
 
-```bash
-claude mcp add --transport http passless https://raa.example.org/mcp \
-  --header "Authorization: Bearer $RAA_TOKEN"
-```
+| Variable | Default | |
+| --- | --- | --- |
+| `RAA_BACKEND` | the daemon configuration's (`local`) | `local` or `pass` |
+| `RAA_PASS_GIT_URL` | | the store's repository: `user@host:path`, `ssh://`, `file://` or a path; HTTPS is refused |
+| `RAA_PASS_SSH_KEY_FILE` | `/run/secrets/raa_pass_ssh_key` | SSH deploy key, without a passphrase |
+| `RAA_PASS_KNOWN_HOSTS_FILE` | `/run/secrets/raa_pass_known_hosts` | the git server's host keys |
+| `RAA_PASS_GPG_KEY_FILE` | `/run/secrets/raa_pass_gpg_key` | the exported passkeys subkey |
+| `RAA_PASS_GPG_PASSPHRASE_FILE` | `/run/secrets/raa_pass_gpg_passphrase` if present | its passphrase |
+| `RAA_PASS_GIT_USER_NAME`, `_EMAIL` | `passless RAA`, `passless-raa@localhost` | author of the container's commits |
+| `PASSLESS_PASS_PATH` | `fido2` | the passkeys' directory in the store |
+| `RAA_GATEWAY_CONFIG` | `/etc/raa-gateway/config.toml` | gateway configuration file |
+| `RAA_GATEWAY_TOKENS` | `/data/tokens.toml` | token file, for `serve` and `token` |
 
-The gateway lists only allowlisted Playwright tools. `browser_evaluate`, `browser_run_code` and other
-script or file tools are not available.
+With `RAA_BACKEND=pass`, each start rebuilds `/data/gnupg` from the key and copies the SSH files to
+`/data/ssh`; the first start clones into `/data/password-store`, later ones pull. The files must be
+readable by UID 10001. Preparing the key and the store, and the caveats of sharing it with your
+machine: [deploy](../../docs/raa/deploy.md#your-password-store-pass-backend) and
+[security](../../docs/raa/security.md#pass-backend).
 
-## TLS
-
-The gateway speaks plain HTTP. Publish it only on loopback and put a TLS reverse proxy in front,
-for example Caddy: `reverse_proxy 127.0.0.1:8080`. The bearer token travels in every request.
-
-## Security notes
-
-- **The container is the trust boundary.** The profile is `same-user`, so the browser, Playwright
-  MCP and the daemon share one UID. Rules, session limits and the audit log restrict the agent; a
-  process boundary does not. Anyone with a token can use every passkey its profile's rules allow.
-  Anyone with the `/data` volume has all the keys.
-- **No `/dev/uhid` and no D-Bus.** The host sees no security key, and nothing in the container can
-  sign for a host browser. Chromium logs harmless D-Bus connection errors.
-- **CDP stays inside.** `browser_cdp_expose = "port"` binds the DevTools port to 127.0.0.1 in the
-  container's network namespace. Do not publish it.
-- **No bubblewrap.** The daemon logs that native-path containment is not required: the container has
-  no hidraw devices the browser could open.
-- **`npx` is a shim.** It runs the preinstalled `@playwright/mcp` and refuses any other package.
-  `npm` is removed.
-
-## Smoke test
+## Smoke tests
 
 ```bash
-contrib/raa/smoke.sh
+contrib/raa/smoke.sh           # local backend
+contrib/raa/smoke-pass.sh      # pass backend: git over SSH, two containers taking turns
+contrib/raa/smoke-compose.sh   # compose.yaml behind Caddy, both backends
 ```
 
-This needs docker, node and openssl. The script builds the image and starts it next to a test
-relying party (`https://rp-a.test`, from `tests/agent-e2e`), then creates a token. Through the
-gateway, using allowlisted tools only, it creates a passkey and signs in, and the relying party
-confirms that both ceremonies verified. `SMOKE_SKIP_BUILD=1` reuses existing images.
+They need docker, node and openssl (`smoke-compose.sh` also curl and docker compose). Each builds
+the images, starts a test relying party (`https://rp-a.test`, from `tests/agent-e2e`) and, through
+the gateway with allowlisted tools only, creates a passkey and signs in; the relying party confirms
+that both ceremonies verified. `smoke.sh` then tries the browser's DevTools port, local files and
+`chrome://` pages with Playwright and chrome-devtools, directly and through a redirect from the
+relying party, and fails if one loads. `smoke-pass.sh` also checks that the entrypoint refuses bad
+inputs.
+`smoke-compose.sh` goes through Caddy over HTTPS (`raa.localhost`, Caddy's own CA): redirects, 401,
+403 for a foreign `Origin`, the client address in the gateway audit, a chrome-devtools token, and
+the token labels in the daemon audit. `SMOKE_SKIP_BUILD=1` reuses existing images.
 
 More: [agent docs](../../docs/agents/README.md), [raa-gateway](../../tools/raa-gateway/README.md).

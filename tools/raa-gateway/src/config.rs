@@ -1,0 +1,557 @@
+//! `serve` settings: command-line flags, `RAA_GATEWAY_*` environment variables, a TOML file
+//! (`--config`) and defaults, in that order of precedence.
+//!
+//! Every option is one [`Settings`] field. Flags and environment variables are merged by clap into
+//! one `Settings`; [`Settings::merge`] lays it over the file's, field by field (for `backoff` and
+//! `allowlist`, key by key), and [`Settings::with_defaults`] fills the rest. Relative `tokens` and
+//! `audit_log` paths in a file are relative to the file; so is `passless` if it has a `/` (a bare
+//! name is looked up in `PATH`).
+
+use crate::allowlist::{Allowlists, McpServer};
+use crate::backoff::{BackoffConfig, IpNet, TrustedProxies};
+use crate::server::normalize_origin;
+use crate::session::check_pass_env;
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+pub const DEFAULT_IDLE_TIMEOUT: u64 = 900;
+pub const DEFAULT_SHUTDOWN_GRACE: u64 = 5;
+pub const DEFAULT_MAX_SESSIONS: usize = 32;
+
+/// All `serve` options, each optional until defaults are applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen: Option<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passless: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<McpServer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sessions_per_token: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with_access_tool: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_log: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shutdown_grace: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_origins: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_proxies: Option<Vec<IpNet>>,
+    /// Environment variables passed to wrappers besides the built-in list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_env: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BackoffSettings::is_empty")]
+    pub backoff: BackoffSettings,
+    /// Tool allowlist per server name; a listed server's default list is replaced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allowlist: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackoffSettings {
+    /// Wrong tokens from one client before it must wait; 0 disables the back-off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<u32>,
+    /// First wait, in milliseconds; doubles with each further failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_ms: Option<u64>,
+    /// Longest wait, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_secs: Option<u64>,
+    /// Seconds after its last failure a client is forgotten.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_secs: Option<u64>,
+}
+
+impl BackoffSettings {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn merge(self, lower: Self) -> Self {
+        Self {
+            after: self.after.or(lower.after),
+            initial_ms: self.initial_ms.or(lower.initial_ms),
+            max_secs: self.max_secs.or(lower.max_secs),
+            window_secs: self.window_secs.or(lower.window_secs),
+        }
+    }
+}
+
+/// The resolved settings `serve` runs with.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub tokens: PathBuf,
+    pub listen: SocketAddr,
+    pub passless: PathBuf,
+    pub server: McpServer,
+    pub idle_timeout: Duration,
+    pub max_sessions_per_token: usize,
+    pub max_sessions: usize,
+    pub with_access_tool: bool,
+    pub audit_log: Option<PathBuf>,
+    pub shutdown_grace: Duration,
+    pub allowed_origins: Vec<String>,
+    pub trusted_proxies: TrustedProxies,
+    pub pass_env: Vec<String>,
+    pub backoff: BackoffConfig,
+    pub allowlists: Allowlists,
+}
+
+impl Settings {
+    /// Read a config file, resolving its relative paths against its directory.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let settings = Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        Ok(settings.relative_to(base))
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    fn relative_to(mut self, base: &Path) -> Self {
+        let join = |path: PathBuf| {
+            if path.is_relative() {
+                base.join(path)
+            } else {
+                path
+            }
+        };
+        self.tokens = self.tokens.map(join);
+        self.audit_log = self.audit_log.map(join);
+        self.passless = self.passless.map(|program| {
+            if program.components().count() > 1 {
+                join(program)
+            } else {
+                program
+            }
+        });
+        self
+    }
+
+    /// `self` where set, else `lower`.
+    pub fn merge(self, lower: Self) -> Self {
+        let mut allowlist = lower.allowlist;
+        allowlist.extend(self.allowlist);
+        Self {
+            tokens: self.tokens.or(lower.tokens),
+            listen: self.listen.or(lower.listen),
+            passless: self.passless.or(lower.passless),
+            server: self.server.or(lower.server),
+            idle_timeout: self.idle_timeout.or(lower.idle_timeout),
+            max_sessions_per_token: self.max_sessions_per_token.or(lower.max_sessions_per_token),
+            max_sessions: self.max_sessions.or(lower.max_sessions),
+            with_access_tool: self.with_access_tool.or(lower.with_access_tool),
+            audit_log: self.audit_log.or(lower.audit_log),
+            shutdown_grace: self.shutdown_grace.or(lower.shutdown_grace),
+            allowed_origins: self.allowed_origins.or(lower.allowed_origins),
+            trusted_proxies: self.trusted_proxies.or(lower.trusted_proxies),
+            pass_env: self.pass_env.or(lower.pass_env),
+            backoff: self.backoff.merge(lower.backoff),
+            allowlist,
+        }
+    }
+
+    /// Every unset option at its default (the allowlist of every server included), so that
+    /// printing the result shows exactly what `serve` would run with. `tokens` and `audit_log`
+    /// have no default.
+    pub fn with_defaults(self) -> Self {
+        let defaults = BackoffConfig::default();
+        let mut allowlist = self.allowlist;
+        for server in McpServer::ALL {
+            allowlist
+                .entry(server.as_str().to_string())
+                .or_insert_with(|| {
+                    server
+                        .default_tools()
+                        .iter()
+                        .map(|tool| tool.to_string())
+                        .collect()
+                });
+        }
+        Self {
+            listen: self.listen.or(DEFAULT_LISTEN.parse().ok()),
+            passless: self.passless.or(Some(PathBuf::from("passless"))),
+            server: self.server.or(Some(McpServer::default())),
+            idle_timeout: self.idle_timeout.or(Some(DEFAULT_IDLE_TIMEOUT)),
+            max_sessions_per_token: self.max_sessions_per_token.or(Some(1)),
+            max_sessions: self.max_sessions.or(Some(DEFAULT_MAX_SESSIONS)),
+            with_access_tool: self.with_access_tool.or(Some(false)),
+            shutdown_grace: self.shutdown_grace.or(Some(DEFAULT_SHUTDOWN_GRACE)),
+            allowed_origins: self.allowed_origins.or(Some(Vec::new())),
+            trusted_proxies: self.trusted_proxies.or(Some(Vec::new())),
+            pass_env: self.pass_env.or(Some(Vec::new())),
+            backoff: self.backoff.merge(BackoffSettings {
+                after: Some(defaults.after),
+                initial_ms: Some(defaults.initial.as_millis() as u64),
+                max_secs: Some(defaults.max.as_secs()),
+                window_secs: Some(defaults.window.as_secs()),
+            }),
+            allowlist,
+            ..self
+        }
+    }
+
+    /// Validate and convert (after [`Self::with_defaults`]).
+    pub fn resolve(self) -> Result<Resolved, String> {
+        let settings = self.with_defaults();
+        let tokens = settings
+            .tokens
+            .ok_or("a token file is required (--tokens, RAA_GATEWAY_TOKENS or `tokens` in the config file)")?;
+        let idle_timeout = settings.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT);
+        if idle_timeout == 0 {
+            return Err("idle_timeout must be at least 1".to_string());
+        }
+        let max_sessions_per_token = settings.max_sessions_per_token.unwrap_or(1);
+        if max_sessions_per_token == 0 {
+            return Err("max_sessions_per_token must be at least 1".to_string());
+        }
+        let max_sessions = settings.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
+        if max_sessions == 0 {
+            return Err("max_sessions must be at least 1".to_string());
+        }
+        let allowed_origins = settings
+            .allowed_origins
+            .unwrap_or_default()
+            .iter()
+            .map(|origin| normalize_origin(origin))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pass_env = settings.pass_env.unwrap_or_default();
+        for name in &pass_env {
+            check_pass_env(name)?;
+        }
+        let backoff = settings.backoff;
+        let defaults = BackoffConfig::default();
+        let backoff = BackoffConfig {
+            after: backoff.after.unwrap_or(defaults.after),
+            initial: Duration::from_millis(
+                backoff
+                    .initial_ms
+                    .unwrap_or(defaults.initial.as_millis() as u64),
+            ),
+            max: Duration::from_secs(backoff.max_secs.unwrap_or(defaults.max.as_secs())),
+            window: Duration::from_secs(backoff.window_secs.unwrap_or(defaults.window.as_secs())),
+            capacity: defaults.capacity,
+        };
+        if backoff.after > 0 && (backoff.initial.is_zero() || backoff.max < backoff.initial) {
+            return Err(
+                "backoff: initial_ms must be at least 1 and max_secs at least initial_ms".into(),
+            );
+        }
+        let mut overrides = BTreeMap::new();
+        for (name, tools) in settings.allowlist {
+            let server = McpServer::parse(&name).ok_or_else(|| {
+                format!(
+                    "allowlist: unknown server '{name}' (expected {})",
+                    server_names()
+                )
+            })?;
+            if let Some(tool) = tools.iter().find(|tool| tool.trim().is_empty()) {
+                return Err(format!("allowlist.{name}: invalid tool name '{tool}'"));
+            }
+            overrides.insert(server, tools);
+        }
+        Ok(Resolved {
+            tokens,
+            listen: settings
+                .listen
+                .unwrap_or_else(|| DEFAULT_LISTEN.parse().expect("valid default")),
+            passless: settings
+                .passless
+                .unwrap_or_else(|| PathBuf::from("passless")),
+            server: settings.server.unwrap_or_default(),
+            idle_timeout: Duration::from_secs(idle_timeout),
+            max_sessions_per_token,
+            max_sessions,
+            with_access_tool: settings.with_access_tool.unwrap_or(false),
+            audit_log: settings.audit_log,
+            shutdown_grace: Duration::from_secs(
+                settings.shutdown_grace.unwrap_or(DEFAULT_SHUTDOWN_GRACE),
+            ),
+            allowed_origins,
+            trusted_proxies: TrustedProxies::new(settings.trusted_proxies.unwrap_or_default()),
+            pass_env,
+            backoff,
+            allowlists: Allowlists::new(overrides),
+        })
+    }
+}
+
+/// `--allow-tool [SERVER:]NAME` values as per-server lists; an unqualified name belongs to
+/// `default_server`.
+pub fn allow_tool_flags(
+    flags: &[String],
+    default_server: McpServer,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for flag in flags {
+        let (server, tool) = match flag.split_once(':') {
+            Some((server, tool)) => (
+                McpServer::parse(server).ok_or_else(|| {
+                    format!(
+                        "--allow-tool {flag}: unknown server '{server}' (expected {})",
+                        server_names()
+                    )
+                })?,
+                tool,
+            ),
+            None => (default_server, flag.as_str()),
+        };
+        if tool.trim().is_empty() {
+            return Err(format!("--allow-tool {flag}: empty tool name"));
+        }
+        lists
+            .entry(server.as_str().to_string())
+            .or_default()
+            .push(tool.to_string());
+    }
+    Ok(lists)
+}
+
+fn server_names() -> String {
+    McpServer::ALL.map(McpServer::as_str).join(" or ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = r#"
+tokens = "tokens.toml"
+listen = "0.0.0.0:9000"
+passless = "bin/passless"
+server = "chrome-devtools"
+idle_timeout = 60
+max_sessions_per_token = 2
+max_sessions = 8
+with_access_tool = true
+audit_log = "/var/log/raa/audit.jsonl"
+shutdown_grace = 3
+allowed_origins = ["https://Claude.ai/"]
+trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
+pass_env = ["HTTPS_PROXY"]
+
+[backoff]
+after = 3
+initial_ms = 500
+
+[allowlist]
+chrome-devtools = ["navigate_page", "take_snapshot"]
+"#;
+
+    #[test]
+    fn parses_a_file_and_resolves_paths_against_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.toml");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.tokens, Some(dir.path().join("tokens.toml")));
+        assert_eq!(settings.passless, Some(dir.path().join("bin/passless")));
+        assert_eq!(
+            settings.audit_log,
+            Some(PathBuf::from("/var/log/raa/audit.jsonl"))
+        );
+        let resolved = settings.resolve().unwrap();
+        assert_eq!(resolved.listen, "0.0.0.0:9000".parse().unwrap());
+        assert_eq!(resolved.server, McpServer::ChromeDevtools);
+        assert_eq!(resolved.idle_timeout, Duration::from_secs(60));
+        assert_eq!(resolved.max_sessions_per_token, 2);
+        assert_eq!(resolved.max_sessions, 8);
+        assert!(resolved.with_access_tool);
+        assert_eq!(resolved.shutdown_grace, Duration::from_secs(3));
+        assert_eq!(resolved.allowed_origins, ["https://claude.ai"]);
+        assert_eq!(resolved.pass_env, ["HTTPS_PROXY"]);
+        assert_eq!(resolved.backoff.after, 3);
+        assert_eq!(resolved.backoff.initial, Duration::from_millis(500));
+        assert_eq!(resolved.backoff.max, Duration::from_secs(300));
+        assert_eq!(
+            resolved
+                .allowlists
+                .get(McpServer::ChromeDevtools)
+                .tools()
+                .collect::<Vec<_>>(),
+            ["navigate_page", "take_snapshot"]
+        );
+        // Unlisted servers keep their default.
+        assert!(
+            resolved
+                .allowlists
+                .get(McpServer::Playwright)
+                .allows("browser_navigate")
+        );
+
+        // A bare program name is looked up in PATH, not next to the file.
+        let bare = Settings::parse("passless = \"passless\"")
+            .unwrap()
+            .relative_to(dir.path());
+        assert_eq!(bare.passless, Some(PathBuf::from("passless")));
+    }
+
+    #[test]
+    fn rejects_unknown_and_invalid_settings() {
+        for (text, expected) in [
+            ("tokenz = \"x\"", "unknown field"),
+            ("[backoff]\nafterr = 1", "unknown field"),
+            ("server = \"firefox\"", "unknown variant"),
+            ("listen = \"localhost\"", "invalid socket address"),
+            ("trusted_proxies = [\"10.0.0.0/40\"]", "invalid address"),
+        ] {
+            let error = Settings::parse(text).unwrap_err();
+            assert!(error.contains(expected), "{text}: {error}");
+        }
+        let with_tokens = |text: &str| {
+            Settings::parse(text)
+                .unwrap()
+                .merge(Settings {
+                    tokens: Some("t".into()),
+                    ..Settings::default()
+                })
+                .resolve()
+        };
+        for (text, expected) in [
+            ("idle_timeout = 0", "idle_timeout"),
+            ("max_sessions_per_token = 0", "max_sessions_per_token"),
+            ("max_sessions = 0", "max_sessions must"),
+            ("allowed_origins = [\"claude.ai\"]", "invalid origin"),
+            ("[allowlist]\nfirefox = []", "unknown server"),
+            ("[allowlist]\nplaywright = [\"\"]", "invalid tool"),
+            ("[backoff]\ninitial_ms = 0", "initial_ms"),
+            ("pass_env = [\"A=B\"]", "pass_env"),
+            (
+                "pass_env = [\"PASSLESS_AGENT_EXTERNAL_PRINCIPAL\"]",
+                "set by the gateway",
+            ),
+            ("[backoff]\ninitial_ms = 5000\nmax_secs = 1", "max_secs"),
+        ] {
+            let error = with_tokens(text).unwrap_err();
+            assert!(error.contains(expected), "{text}: {error}");
+        }
+        // The back-off can be turned off.
+        assert_eq!(
+            with_tokens("[backoff]\nafter = 0\ninitial_ms = 0")
+                .unwrap()
+                .backoff
+                .after,
+            0
+        );
+        let error = Settings::default().resolve().unwrap_err();
+        assert!(error.contains("token file is required"), "{error}");
+    }
+
+    #[test]
+    fn higher_layers_win_field_by_field() {
+        let file = Settings::parse(EXAMPLE).unwrap();
+        let flags = Settings {
+            idle_timeout: Some(5),
+            with_access_tool: Some(false),
+            backoff: BackoffSettings {
+                max_secs: Some(10),
+                ..BackoffSettings::default()
+            },
+            allowlist: BTreeMap::from([("playwright".to_string(), vec!["browser_click".into()])]),
+            ..Settings::default()
+        };
+        let merged = flags.merge(file).resolve().unwrap();
+        assert_eq!(merged.idle_timeout, Duration::from_secs(5));
+        assert!(!merged.with_access_tool);
+        assert_eq!(merged.max_sessions_per_token, 2, "from the file");
+        assert_eq!(merged.backoff.after, 3, "from the file");
+        assert_eq!(merged.backoff.max, Duration::from_secs(10));
+        assert_eq!(
+            merged
+                .allowlists
+                .get(McpServer::Playwright)
+                .tools()
+                .collect::<Vec<_>>(),
+            ["browser_click"]
+        );
+        assert_eq!(
+            merged
+                .allowlists
+                .get(McpServer::ChromeDevtools)
+                .tools()
+                .count(),
+            2,
+            "the file's chrome-devtools list stays"
+        );
+    }
+
+    #[test]
+    fn defaults() {
+        let resolved = Settings {
+            tokens: Some("t".into()),
+            ..Settings::default()
+        }
+        .resolve()
+        .unwrap();
+        assert_eq!(resolved.listen, DEFAULT_LISTEN.parse().unwrap());
+        assert_eq!(resolved.passless, PathBuf::from("passless"));
+        assert_eq!(resolved.server, McpServer::Playwright);
+        assert_eq!(resolved.idle_timeout, Duration::from_secs(900));
+        assert_eq!(resolved.max_sessions_per_token, 1);
+        assert_eq!(resolved.max_sessions, 32);
+        assert!(!resolved.with_access_tool);
+        assert_eq!(resolved.audit_log, None);
+        assert!(resolved.allowed_origins.is_empty());
+        assert!(resolved.trusted_proxies.is_empty());
+        assert!(resolved.pass_env.is_empty());
+        assert_eq!(resolved.backoff, BackoffConfig::default());
+        assert_eq!(resolved.allowlists, Allowlists::default());
+    }
+
+    #[test]
+    fn printed_defaults_are_a_valid_config_file() {
+        let full = Settings {
+            tokens: Some("/data/tokens.toml".into()),
+            ..Settings::default()
+        }
+        .with_defaults();
+        let text = toml::to_string(&full).unwrap();
+        assert!(text.contains("[allowlist]"), "{text}");
+        assert!(text.contains("chrome-devtools = ["), "{text}");
+        assert_eq!(Settings::parse(&text).unwrap(), full);
+    }
+
+    #[test]
+    fn allow_tool_flags_are_per_server() {
+        let lists = allow_tool_flags(
+            &[
+                "browser_click".into(),
+                "chrome-devtools:navigate_page".into(),
+                "playwright:browser_type".into(),
+            ],
+            McpServer::Playwright,
+        )
+        .unwrap();
+        assert_eq!(lists["playwright"], ["browser_click", "browser_type"]);
+        assert_eq!(lists["chrome-devtools"], ["navigate_page"]);
+        let lists = allow_tool_flags(&["navigate_page".into()], McpServer::ChromeDevtools).unwrap();
+        assert_eq!(lists["chrome-devtools"], ["navigate_page"]);
+        assert!(allow_tool_flags(&["firefox:x".into()], McpServer::Playwright).is_err());
+        assert!(allow_tool_flags(&["playwright:".into()], McpServer::Playwright).is_err());
+        assert!(
+            allow_tool_flags(&[], McpServer::Playwright)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

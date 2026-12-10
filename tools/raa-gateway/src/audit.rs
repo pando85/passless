@@ -18,6 +18,8 @@ pub enum Event {
     Request,
     Refusal,
     AuthFailure,
+    /// A client was told to wait (HTTP 429) after repeated authentication failures.
+    AuthBackoff,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -29,6 +31,22 @@ pub struct Record<'a> {
     pub method: Option<&'a str>,
     pub tool: Option<&'a str>,
     pub outcome: &'a str,
+    #[serde(flatten)]
+    pub extra: Extra<'a>,
+}
+
+/// Fields only some events carry; absent ones are omitted.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Extra<'a> {
+    /// The client address the back-off is keyed on (authentication events).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<&'a str>,
+    /// The browser MCP server of the session (session start).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<&'a str>,
+    /// Seconds the client must wait (back-off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 }
 
 enum Sink {
@@ -68,6 +86,28 @@ impl Audit {
         tool: Option<&str>,
         outcome: &str,
     ) {
+        self.log_with(
+            event,
+            token_id,
+            session_id,
+            method,
+            tool,
+            outcome,
+            Extra::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_with(
+        &self,
+        event: Event,
+        token_id: Option<&str>,
+        session_id: Option<&str>,
+        method: Option<&str>,
+        tool: Option<&str>,
+        outcome: &str,
+        extra: Extra<'_>,
+    ) {
         let record = Record {
             time: rfc3339(SystemTime::now()),
             event,
@@ -76,6 +116,7 @@ impl Audit {
             method,
             tool,
             outcome,
+            extra,
         };
         let Ok(mut line) = serde_json::to_vec(&record) else {
             return;
@@ -164,13 +205,31 @@ mod tests {
             "refused",
         );
         audit.log(Event::AuthFailure, None, None, None, None, "unauthorized");
+        audit.log_with(
+            Event::AuthBackoff,
+            None,
+            None,
+            None,
+            None,
+            "too_many_failures",
+            Extra {
+                client: Some("192.0.2.7"),
+                retry_after_secs: Some(4),
+                ..Extra::default()
+            },
+        );
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<serde_json::Value> = text
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].get("client").is_none());
+        assert!(lines[0].get("retry_after_secs").is_none());
+        assert_eq!(lines[2]["event"], "auth_backoff");
+        assert_eq!(lines[2]["client"], "192.0.2.7");
+        assert_eq!(lines[2]["retry_after_secs"], 4);
         assert_eq!(lines[0]["event"], "refusal");
         assert_eq!(lines[0]["token_id"], "agent");
         assert_eq!(lines[0]["tool"], "browser_evaluate");

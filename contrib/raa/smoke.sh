@@ -132,6 +132,15 @@ RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" \
 	RP_STATE_URL="https://127.0.0.1:$rp_port/api/state" \
 	node "$here/smoke/drive.js"
 
+# The browser's own endpoints and the container's files stay out of reach (Chromium policy).
+say "escape attempts through the gateway (Playwright)"
+RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_CONTAINER="$raa" \
+	RP_ORIGIN="https://$rp_id" node "$here/smoke/escape.js"
+say "escape attempts through the gateway (chrome-devtools)"
+devtools_token=$(docker exec "$raa" raa-gateway token create --id smoke-devtools --profile remote --server chrome-devtools)
+RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$devtools_token" RAA_CONTAINER="$raa" \
+	RP_ORIGIN="https://$rp_id" node "$here/smoke/escape.js"
+
 say "audit"
 docker exec "$raa" cat /data/gateway-audit.jsonl
 docker exec "$raa" passless agent-admin audit verify 2>&1 | tail -n 3 || true

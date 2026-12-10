@@ -8,6 +8,11 @@ The initial scope is intentionally narrow and pure-Rust:
   request validation, and validated frame round-tripping.
 - `agent_request_validation` feeds arbitrary JSON into admin requests, principal requests, and
   browser registration requests, then exercises their validation and validated round-tripping.
+- `raa_gateway_jsonrpc` checks `raa-gateway`'s line framing of wrapper output against a reference
+  split (the first two input bytes pick the line limit and read-buffer size), then runs every
+  framed JSON message through each server's tool allowlist: filtered `tools/list` results hold
+  only allowed tools without refused arguments, and an accepted `tools/call` names an allowed tool
+  with no refused argument.
 
 The security objective is broader than crash resistance: accepted input must have one stable
 interpretation across decode, validation, serialization, and decode again.
@@ -28,6 +33,7 @@ From the repository root:
 ```console
 cargo +nightly fuzz run agent_protocol_decode -- -max_total_time=60
 cargo +nightly fuzz run agent_request_validation -- -max_total_time=60
+cargo +nightly fuzz run raa_gateway_jsonrpc -- -max_total_time=60
 ```
 
 Or run the bounded smoke campaign used by CI:

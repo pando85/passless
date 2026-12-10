@@ -94,7 +94,9 @@ use std::time::{Duration, Instant};
 use log::{debug, info, warn};
 use rand::RngCore;
 
-use passless_core::agent::{AgentMode, CredentialRef, PrincipalSessionId, ProfileId};
+use passless_core::agent::{
+    AgentMode, CredentialRef, ExternalPrincipal, PrincipalSessionId, ProfileId,
+};
 
 use super::audit::AuditGate;
 use super::audit_events::{
@@ -247,6 +249,9 @@ pub struct EscalationRequest {
     /// pre-register escalation is adoptable, and a pre-approval consumable, only by ceremonies
     /// of this principal session.
     pub principal: Option<PrincipalSessionId>,
+    /// The external principal of that principal session (audit schema 7): every
+    /// `escalation.*`, `pre_approval.*` and escalation `granted_rule.add` record carries it.
+    pub external_principal: Option<ExternalPrincipal>,
     /// A pre-request's agent note, already sanitized and bounded: written to
     /// `escalation.requested` only, never shown in a prompt.
     pub agent_note: Option<String>,
@@ -305,6 +310,7 @@ impl EscalationRequest {
             source: self.source,
             principal: self.principal.clone(),
             agent_note: self.agent_note.clone(),
+            external_principal: self.external_principal.clone(),
         }
     }
 
@@ -407,6 +413,8 @@ pub struct RegistrationApproval {
     source: RequestSource,
     /// The principal session the approval is bound to, when known (always for a pre-request).
     principal: Option<PrincipalSessionId>,
+    /// The external principal of that principal session, for the audit.
+    external_principal: Option<ExternalPrincipal>,
     /// The RP's revocation generation when the escalation was raised: the grant is persisted
     /// only if no `grants revoke` or `grants clear` happened since (review M-c).
     revoke_token: Option<RevokeToken>,
@@ -494,6 +502,7 @@ impl RegistrationApproval {
             source: self.source,
             principal: self.principal.clone(),
             agent_note: None,
+            external_principal: self.external_principal.clone(),
         }
     }
 }
@@ -522,6 +531,7 @@ impl PreApprovalToken {
             self.approval.rule,
             &self.principal,
         )
+        .attributed_to(self.approval.external_principal.as_ref())
     }
 
     /// Why the token can no longer be used at `now` under `epoch`, if it cannot.
@@ -925,7 +935,7 @@ pub struct EscalationDeps {
 #[derive(Debug)]
 enum EntryOutcome {
     Approved,
-    Registration(Option<RegistrationApproval>),
+    Registration(Option<Box<RegistrationApproval>>),
     Denied {
         cause: EscalationDenyCause,
         reason: Option<PolicyDenyReason>,
@@ -1661,7 +1671,7 @@ impl Inner {
                     Some(approval) => {
                         let expires_at = later(now, PRE_APPROVAL_TTL).min(record.session_ends);
                         let token = PreApprovalToken {
-                            approval,
+                            approval: *approval,
                             principal: key.0.clone(),
                             revocation_epoch: epoch,
                             expires_at,
@@ -2518,7 +2528,7 @@ impl EscalationService {
                 .is_wildcard_registration()
                 .then(|| self.lock().reserve_wildcard(&request.profile));
             return Settled {
-                outcome: EntryOutcome::Registration(Some(RegistrationApproval {
+                outcome: EntryOutcome::Registration(Some(Box::new(RegistrationApproval {
                     escalation_id: escalation_id.clone(),
                     profile: request.profile.clone(),
                     rp_id: request.rp_id.clone(),
@@ -2529,7 +2539,8 @@ impl EscalationService {
                     principal: request.principal.clone(),
                     revoke_token,
                     reservation,
-                })),
+                    external_principal: request.external_principal.clone(),
+                }))),
                 audit: None,
                 grant_written: false,
             };
@@ -2545,7 +2556,8 @@ impl EscalationService {
             escalation_id.as_str(),
             request.rule,
         )
-        .build();
+        .build()
+        .attributed_to(request.external_principal.as_ref());
         if let Err(e) = self.audit.record(added) {
             warn!(
                 "escalation {}: granted_rule.add could not be audited, denying: {}",
@@ -2895,7 +2907,8 @@ impl EscalationService {
             approval.rule,
         )
         .credential_ref(Some(credential_ref.clone()))
-        .build();
+        .build()
+        .attributed_to(approval.external_principal.as_ref());
         if let Err(e) = self.audit.record(added) {
             warn!(
                 "escalation {}: granted_rule.add could not be audited, no grant persisted: {}",
@@ -3564,7 +3577,7 @@ impl Waiter {
                 source,
             },
             EntryOutcome::Registration(token) => match token.take() {
-                Some(approval) => EscalationOutcome::RegistrationApproved(approval),
+                Some(approval) => EscalationOutcome::RegistrationApproved(*approval),
                 // Registration escalations are not joinable; the token was the creator's.
                 None => EscalationOutcome::Denied {
                     escalation_id,
@@ -4152,6 +4165,7 @@ mod tests {
             max_wildcard_registrations: 4,
             wildcard_registration_prompts_per_day: 3,
             store_counter: None,
+            external_principal: None,
         }
     }
 

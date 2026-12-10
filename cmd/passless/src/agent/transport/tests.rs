@@ -121,6 +121,7 @@ impl Fixture {
                 rp_ids: vec![RP_ID.to_string()],
                 credentials: vec![],
                 requested_ttl_secs: 300,
+                external_principal: None,
             })
             .unwrap();
         let grant_id = policy_runtime

@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-09
 - **Decision owners:** Passless maintainers
-- **Implementation status:** Roadmap only
+- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented for V1; see [RAA V1](../plans/raa-v1.md)
 
 ## Context
 
@@ -52,7 +52,8 @@ flowchart TD
 - **Authentication engine:** reuse the existing WebAuthn bridge and delegation
   engine; later add protected password and TOTP login.
 - **Principal authenticator:** maps a network credential to a profile and a
-  principal session (see [Remote principal identity](#remote-principal-identity)).
+  principal session. It lives in the gateway, not in the daemon (see
+  [Remote principal identity](#remote-principal-identity)).
 - **MCP gateway:** Passless hosts browser-controlling MCP servers server-side
   and fronts them with an authenticated HTTP endpoint (see
   [MCP gateway](#mcp-gateway)).
@@ -67,19 +68,40 @@ flowchart TD
 ### Remote principal identity
 
 Locally the kernel identifies the principal. Remotely the only proof is a
-credential presented in the request, so remote mode adds a new identity mode,
-`identity = "remote"`, alongside ADR 0014's modes. This deliberately relaxes the
-ADR 0014 §3 rule that a capability alone is insufficient; it is acceptable only
-because the deployment unit is an isolated instance whose container is the
-trust boundary (see [Deployment model](#deployment-model)).
+credential presented in the request. **The gateway authenticates; the daemon
+authorizes and records.** The gateway checks the credential and then launches
+the principal session over the daemon's administrative interface, as any local
+administrative client does, asserting the remote identity as an *external
+principal*: a bounded label such as `token:<token_id>`
+(`LaunchPrincipal { profile_id, command, external_principal }`). The daemon's
+own principal checks (ADR 0014 §3) are unchanged: the session it launches is a
+local process with a launcher capability, so the ADR 0014 §3 rule that a
+capability alone is insufficient still holds.
 
-Authentication is behind one interface so mechanisms can be added without
-changing session, lease or policy handling:
+- Only the administrative interface can set the external principal, and only at
+  launch; no principal request carries it, so an agent can neither set nor
+  change it.
+- The daemon records it as asserted. It is the administrative client's word,
+  trusted as far as the administrative socket is (the daemon user), which is
+  acceptable because the deployment unit is an isolated instance whose container
+  is the trust boundary (see [Deployment model](#deployment-model)).
+- Every audit record of the session carries it (audit schema 7), from
+  `principal.launch` through leases, escalations and signatures to
+  `principal.exit`, so one token can be followed from the gateway's audit
+  through the daemon's.
+- An earlier draft planned a daemon identity mode, `identity = "remote"`, with a
+  `PrincipalAuthenticator` in the daemon. It is dropped: the daemon would have
+  had to accept network credentials and relax ADR 0014 §3, and the gateway has
+  to authenticate requests anyway to route them.
+
+Authentication is behind one interface in the gateway so mechanisms can be
+added without changing session, lease or policy handling in the daemon:
 
 ```text
-HTTP request ─▶ PrincipalAuthenticator ─▶ (profile, principal_id) ─▶ principal session ─▶ policy
-                 ├─ StaticToken   (MVP)
-                 └─ OidcJwt       (target)
+HTTP request ─▶ gateway: PrincipalAuthenticator ─▶ (profile, principal_id)
+                 ├─ StaticToken   (MVP)               │
+                 └─ OidcJwt       (target)            ▼
+              daemon: LaunchPrincipal{profile, external_principal} ─▶ principal session ─▶ policy
 ```
 
 **MVP: static bearer tokens issued by Passless.**
@@ -208,7 +230,7 @@ only with negative tests for cross-user access.
 | Phase | Scope | Acceptance milestone |
 | --- | --- | --- |
 | 1. Headless mode | Agents-only daemon: no UHID device, no D-Bus; escalation fails closed. | Existing agent E2E scenarios pass without UHID and without a notification server. |
-| 2. Remote identity | `identity = "remote"`, `PrincipalAuthenticator` with static tokens, token administration and audit. | A token maps to the right profile; missing, wrong and revoked tokens are refused. |
+| 2. Remote identity | Gateway `PrincipalAuthenticator` with static tokens, token administration and audit; the gateway asserts the token as the session's external principal over the administrative interface. | A token maps to the right profile; missing, wrong and revoked tokens are refused; the daemon audit names the token on every record of its sessions. |
 | 3. MCP gateway | Host Playwright MCP over HTTP behind the gateway, with a tool allowlist; container packaging. | **MVP:** a remote MCP client signs in with an existing passkey; policy and audit apply. |
 | 4. OIDC | `OidcJwt` authenticator: JWKS, issuer, audience, expiry, claim mapping. | Remote agents authenticate with short-lived IdP tokens. |
 | 5. Session broker | Extract session state in pipe mode; scoped leases, expiry, revocation and renewal. | Authorized session reuse and rejection of expired or unauthorized leases. |

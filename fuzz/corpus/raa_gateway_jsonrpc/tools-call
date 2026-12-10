@@ -1,0 +1,3 @@
+~#{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"navigate_page","arguments":{"type":"url","url":"https://rp.example","initScript":"x()"}}}
+{"name":"browser_navigate","arguments":{"url":"https://rp.example"}}
+{"name":"browser_evaluate","arguments":{"function":"() => 1"}}

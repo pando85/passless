@@ -1,0 +1,4 @@
+~#{"name":"browser_navigate","arguments":{"url":"http://0x7f.1:9222/json"}}
+{"name":"browser_tabs","arguments":{"action":"new","url":"localhost:3000"}}
+{"name":"new_page","arguments":{"url":"http://[::ffff:127.0.0.1]/"}}
+{"name":"navigate_page","arguments":{"type":"url","url":"https://rp.example/login"}}

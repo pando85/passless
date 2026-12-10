@@ -18,7 +18,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use passless_core::agent::config::{CdpExposeMode, LOCALHOST_RP_ID};
-use passless_core::agent::{AgentRpRule, BrowserLeaseId, ProfileId, RuleAction, rule_for_host};
+use passless_core::agent::{
+    AgentRpRule, BrowserLeaseId, ExternalPrincipal, ProfileId, RuleAction, rule_for_host,
+};
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -768,6 +770,9 @@ pub struct BrowserLease {
     deferred_start_url: Option<String>,
     /// The interception state of a lease launched with the agent extension.
     interception: Option<LeaseInterception>,
+    /// The external principal of the principal session that launched the lease: every
+    /// `browser_lease.*` record of the lease carries it (audit schema 7).
+    external_principal: Option<ExternalPrincipal>,
 }
 
 /// What the manager tracks about a lease's WebAuthn interception (plan D6 layer 1). The readiness
@@ -1396,6 +1401,7 @@ impl BrowserProcessManager {
                 degraded_reported: false,
                 endpoint_file_owner: (config.target_uid, config.target_gid),
             }),
+            external_principal: None,
         };
 
         if let Some(mut consumed) = consumed_pipes {
@@ -1672,6 +1678,24 @@ impl BrowserProcessManager {
 
     pub fn remove(&mut self, lease_id: &BrowserLeaseId) -> Option<BrowserLease> {
         self.leases.remove(lease_id)
+    }
+
+    /// Attribute `lease_id` to the external principal of the session that launched it.
+    pub fn set_external_principal(
+        &mut self,
+        lease_id: &BrowserLeaseId,
+        external_principal: Option<&ExternalPrincipal>,
+    ) {
+        if let Some(lease) = self.leases.get_mut(lease_id) {
+            lease.external_principal = external_principal.cloned();
+        }
+    }
+
+    /// The external principal `lease_id` is attributed to, if any.
+    pub fn external_principal(&self, lease_id: &BrowserLeaseId) -> Option<ExternalPrincipal> {
+        self.leases
+            .get(lease_id)
+            .and_then(|lease| lease.external_principal.clone())
     }
 
     pub fn lease_cdp_endpoint(&self, lease_id: &BrowserLeaseId) -> Option<Option<String>> {
@@ -3038,8 +3062,12 @@ fn build_browser_command_inner(
         }
         CdpExposeMode::Port => {
             cmd.arg(format!("--remote-debugging-port={}", config.cdp_port));
+            // No `--remote-allow-origins`: CDP clients (Playwright, chrome-devtools-mcp, the
+            // daemon's `/json/version`) send no `Origin` and are accepted without it, while a
+            // WebSocket from a web page carries the page's origin and Chromium rejects it unless
+            // the page is served from the endpoint's own host and port. `*` would let any page
+            // the browser loads drive the browser through this endpoint.
             cmd.arg("--remote-debugging-address=127.0.0.1");
-            cmd.arg("--remote-allow-origins=*");
         }
     }
 
@@ -8100,7 +8128,7 @@ mod tests {
             args.iter()
                 .any(|a| a == "--remote-debugging-address=127.0.0.1")
         );
-        assert!(args.iter().any(|a| a == "--remote-allow-origins=*"));
+        assert!(!args.iter().any(|a| a.starts_with("--remote-allow-origins")));
         assert!(!args.iter().any(|a| a == "--remote-debugging-pipe"));
     }
 

@@ -1,20 +1,27 @@
-//! One MCP session: a wrapper process (`passless agent mcp playwright --profile P`) spoken to over
+//! One MCP session: a wrapper process (`passless agent mcp <server> --profile P`) spoken to over
 //! newline-delimited JSON-RPC on its stdio.
 //!
 //! Requests are serialized: one is in flight at a time, and lines are read until the response
 //! with the same `id`. Other server messages are not forwarded: notifications are dropped, and
 //! requests (the client cannot answer them without a stream) are answered by the gateway.
+//!
+//! Each wrapper runs in a fresh private directory (mode 0700, removed when the session ends) with
+//! an environment reduced to [`WRAPPER_ENV`] and the operator's `pass_env` names.
 
-use crate::allowlist::error_response;
+use crate::allowlist::{McpServer, error_response};
 use crate::token::Principal;
 
+use std::ffi::{OsStr, OsString};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
@@ -24,24 +31,95 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 /// JSON-RPC "method not found", for server requests the gateway cannot relay.
 const METHOD_NOT_FOUND: i64 = -32601;
 
+/// Environment variable through which the wrapper learns the external principal it launches its
+/// principal sessions for (RAA V1-A). Older wrappers ignore it.
+pub const EXTERNAL_PRINCIPAL_ENV: &str = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL";
+
+/// The gateway's environment variables a wrapper gets (when set), besides `LC_*` and the
+/// operator's `pass_env`: what `passless agent mcp` needs to find its configuration, the daemon,
+/// npx and the browser MCP server. Anything else (the gateway's own settings, credentials of
+/// the backend, `PLAYWRIGHT_MCP_*` options that would reconfigure Playwright MCP) is not passed.
+pub const WRAPPER_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "PASSLESS_CONFIG",
+    "PASSLESS_AGENT_RUNTIME_DIR",
+    "PASSLESS_LOG_LEVEL",
+    "PASSLESS_LOG_STYLE",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS",
+    "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS",
+];
+/// Prefix of further variables a wrapper gets (locale categories).
+const WRAPPER_ENV_PREFIX: &str = "LC_";
+
+/// Check a `pass_env` name: a non-empty variable name other than the external principal, which
+/// the gateway alone sets.
+pub fn check_pass_env(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains(['=', '\0']) {
+        return Err(format!("pass_env: invalid variable name '{name}'"));
+    }
+    if name == EXTERNAL_PRINCIPAL_ENV {
+        return Err(format!("pass_env: {name} is set by the gateway"));
+    }
+    Ok(())
+}
+
 /// How to start a wrapper.
 #[derive(Debug, Clone)]
 pub struct Wrapper {
     /// The `passless` executable (overridable, e.g. for tests).
     pub program: PathBuf,
+    /// Adds `passless_request_access` (Playwright only: `agent mcp chrome-devtools` has no such
+    /// option).
     pub with_access_tool: bool,
+    /// Further environment variables passed to the wrapper when the gateway has them.
+    pub pass_env: Vec<String>,
 }
 
 impl Wrapper {
-    pub fn args(&self, profile: &str) -> Vec<String> {
-        let mut args = ["agent", "mcp", "playwright", "--profile", profile]
+    /// The wrapper's environment out of the gateway's `vars`: [`WRAPPER_ENV`], `LC_*` and
+    /// `pass_env` (the external principal is added by [`Session::spawn`]).
+    pub fn environment(
+        &self,
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Vec<(OsString, OsString)> {
+        let passed = |name: &OsStr| {
+            name.to_str().is_some_and(|name| {
+                name != EXTERNAL_PRINCIPAL_ENV
+                    && (WRAPPER_ENV.contains(&name)
+                        || name.starts_with(WRAPPER_ENV_PREFIX)
+                        || self.pass_env.iter().any(|passed| passed == name))
+            })
+        };
+        vars.into_iter().filter(|(name, _)| passed(name)).collect()
+    }
+
+    pub fn args(&self, server: McpServer, profile: &str) -> Vec<String> {
+        let mut args = ["agent", "mcp", server.as_str(), "--profile", profile]
             .map(String::from)
             .to_vec();
-        if self.with_access_tool {
+        if self.with_access_tool && server == McpServer::Playwright {
             args.push("--with-access-tool".to_string());
         }
         args
     }
+}
+
+/// The external principal the gateway asserts for a token: `token:<token_id>`.
+pub fn external_principal(token_id: &str) -> String {
+    format!("token:{token_id}")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,7 +137,13 @@ struct Reader {
 pub struct Session {
     pub id: String,
     pub principal: Principal,
+    /// The browser MCP server the wrapper runs.
+    pub server: McpServer,
+    /// The protocol version the wrapper answered `initialize` with.
+    protocol_version: OnceLock<String>,
     pid: Option<u32>,
+    /// The wrapper's working directory, removed when the session ends.
+    workdir: StdMutex<Option<TempDir>>,
     max_line: usize,
     /// Held for the whole of a request: serializes requests and owns the wrapper's stdout.
     turn: Mutex<Reader>,
@@ -70,15 +154,34 @@ pub struct Session {
 }
 
 impl Session {
-    /// Start the wrapper. Its stderr goes to the gateway's stderr; its environment is inherited.
+    /// Start the wrapper in a fresh private directory. Its stderr goes to the gateway's stderr;
+    /// its environment is [`Wrapper::environment`] plus the external principal of the token.
+    ///
+    /// The directory confines the files a same-user Playwright MCP server writes (it inherits the
+    /// wrapper's working directory and writes its output under it): one session cannot read
+    /// another's, and none survive the session. No `--output-dir` is passed: the wrapper's
+    /// command line is `passless agent mcp`'s, and a server that runs as another Unix user (inside
+    /// the principal session) could not write to a 0700 directory of the gateway's user anyway.
     pub fn spawn(
         id: String,
         principal: Principal,
+        server: McpServer,
         wrapper: &Wrapper,
         max_line: usize,
     ) -> std::io::Result<Self> {
+        let workdir = tempfile::Builder::new()
+            .prefix("raa-session-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
         let mut child = Command::new(&wrapper.program)
-            .args(wrapper.args(&principal.profile))
+            .args(wrapper.args(server, &principal.profile))
+            .current_dir(workdir.path())
+            .env_clear()
+            .envs(wrapper.environment(std::env::vars_os()))
+            .env(
+                EXTERNAL_PRINCIPAL_ENV,
+                external_principal(&principal.token_id),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -95,7 +198,10 @@ impl Session {
         Ok(Self {
             id,
             principal,
+            server,
+            protocol_version: OnceLock::new(),
             pid: child.id(),
+            workdir: StdMutex::new(Some(workdir)),
             max_line,
             turn: Mutex::new(Reader {
                 stdout: BufReader::new(stdout),
@@ -109,6 +215,41 @@ impl Session {
 
     pub fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// The wrapper's working directory, until the session ends.
+    pub fn workdir(&self) -> Option<PathBuf> {
+        self.workdir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|dir| dir.path().to_path_buf())
+    }
+
+    /// Remove the wrapper's working directory (once it has exited).
+    fn remove_workdir(&self) {
+        let dir = self
+            .workdir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(dir) = dir
+            && let Err(e) = dir.close()
+        {
+            log::warn!(
+                "session {}: cannot remove its working directory: {e}",
+                short(&self.id)
+            );
+        }
+    }
+
+    /// Record the protocol version the wrapper negotiated (the first call wins).
+    pub fn set_protocol_version(&self, version: &str) {
+        let _ = self.protocol_version.set(version.to_string());
+    }
+
+    pub fn protocol_version(&self) -> Option<&str> {
+        self.protocol_version.get().map(String::as_str)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -242,8 +383,13 @@ impl Session {
     }
 
     /// End the wrapper: close its stdin, wait `grace`, then SIGTERM and finally SIGKILL its
-    /// process group.
+    /// process group; then remove its working directory.
     pub async fn shutdown(&self, grace: Duration) {
+        self.end(grace).await;
+        self.remove_workdir();
+    }
+
+    async fn end(&self, grace: Duration) {
         self.closed.store(true, Ordering::SeqCst);
         match tokio::time::timeout(grace, self.stdin.lock()).await {
             Ok(mut stdin) => drop(stdin.take()),
@@ -346,6 +492,39 @@ pub fn default_program() -> &'static Path {
     Path::new("passless")
 }
 
+/// One line of wrapper output, as the bridge frames it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    /// A complete line, without its newline.
+    Line(Vec<u8>),
+    /// A line over the size bound, discarded.
+    Oversize,
+}
+
+/// Frame `input` exactly as the bridge reads a wrapper's stdout, with a read buffer of
+/// `capacity` bytes and lines bounded by `max` bytes. For fuzzing and tests.
+pub fn frames(input: &[u8], max: usize, capacity: usize) -> Vec<Frame> {
+    let mut reader = BufReader::with_capacity(capacity.max(1), input);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut out = Vec::new();
+    loop {
+        let mut buf = Vec::new();
+        let line = {
+            let mut read = std::pin::pin!(read_line(&mut reader, &mut buf, max));
+            match std::future::Future::poll(read.as_mut(), &mut cx) {
+                std::task::Poll::Ready(line) => line,
+                // Reading a slice never waits.
+                std::task::Poll::Pending => unreachable!("reading a slice never waits"),
+            }
+        };
+        match line {
+            Line::Eof => return out,
+            Line::Oversize => out.push(Frame::Oversize),
+            Line::Complete => out.push(Frame::Line(buf)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,22 +560,109 @@ mod tests {
     }
 
     #[test]
+    fn frames_like_the_bridge() {
+        assert_eq!(
+            frames(b"{\"a\":1}\nthis line is too long\nok\nlast", 8, 3),
+            vec![
+                Frame::Line(b"{\"a\":1}".to_vec()),
+                Frame::Oversize,
+                Frame::Line(b"ok".to_vec()),
+                Frame::Line(b"last".to_vec()),
+            ]
+        );
+        assert_eq!(
+            frames(b"\n\n", 8, 0),
+            vec![Frame::Line(vec![]), Frame::Line(vec![])]
+        );
+        assert!(frames(b"", 8, 1).is_empty());
+    }
+
+    #[test]
     fn wrapper_arguments() {
         let wrapper = Wrapper {
             program: default_program().to_path_buf(),
             with_access_tool: false,
+            pass_env: Vec::new(),
         };
         assert_eq!(
-            wrapper.args("remote"),
+            wrapper.args(McpServer::Playwright, "remote"),
             ["agent", "mcp", "playwright", "--profile", "remote"]
+        );
+        assert_eq!(
+            wrapper.args(McpServer::ChromeDevtools, "remote"),
+            ["agent", "mcp", "chrome-devtools", "--profile", "remote"]
         );
         let wrapper = Wrapper {
             with_access_tool: true,
             ..wrapper
         };
         assert_eq!(
-            wrapper.args("remote").last().map(String::as_str),
+            wrapper
+                .args(McpServer::Playwright, "remote")
+                .last()
+                .map(String::as_str),
             Some("--with-access-tool")
         );
+        // `agent mcp chrome-devtools` has no access tool option.
+        assert_eq!(
+            wrapper.args(McpServer::ChromeDevtools, "remote"),
+            ["agent", "mcp", "chrome-devtools", "--profile", "remote"]
+        );
+        assert_eq!(external_principal("agent1"), "token:agent1");
+    }
+
+    #[test]
+    fn wrapper_environment_is_an_allowlist() {
+        let vars = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/data"),
+            ("LC_TIME", "C"),
+            ("PASSLESS_CONFIG", "/etc/passless/config.toml"),
+            ("XDG_RUNTIME_DIR", "/run/passless"),
+            ("RAA_GATEWAY_TOKENS", "/data/tokens.toml"),
+            ("GNUPGHOME", "/data/gnupg"),
+            ("PASSLESS_PASS_STORE_PATH", "/data/store"),
+            ("PLAYWRIGHT_MCP_ALLOW_UNRESTRICTED_FILE_ACCESS", "1"),
+            ("HTTPS_PROXY", "http://proxy:3128"),
+            (EXTERNAL_PRINCIPAL_ENV, "token:forged"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let names = |wrapper: &Wrapper| {
+            wrapper
+                .environment(vars.clone())
+                .into_iter()
+                .map(|(name, _)| name.into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut wrapper = Wrapper {
+            program: default_program().to_path_buf(),
+            with_access_tool: false,
+            pass_env: Vec::new(),
+        };
+        assert_eq!(
+            names(&wrapper),
+            [
+                "PATH",
+                "HOME",
+                "LC_TIME",
+                "PASSLESS_CONFIG",
+                "XDG_RUNTIME_DIR"
+            ]
+        );
+        wrapper.pass_env = vec!["HTTPS_PROXY".into(), EXTERNAL_PRINCIPAL_ENV.into()];
+        assert_eq!(
+            names(&wrapper).last().map(String::as_str),
+            Some("HTTPS_PROXY")
+        );
+        assert!(
+            !names(&wrapper)
+                .iter()
+                .any(|name| name == EXTERNAL_PRINCIPAL_ENV)
+        );
+
+        assert!(check_pass_env("HTTPS_PROXY").is_ok());
+        for bad in ["", "A=B", "A\0", EXTERNAL_PRINCIPAL_ENV] {
+            assert!(check_pass_env(bad).is_err(), "{bad:?}");
+        }
     }
 }

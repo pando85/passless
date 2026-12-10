@@ -27,7 +27,9 @@ use rand::RngCore;
 
 use passless_core::agent::config::{ANY_RP_ID, CredentialSelection};
 use passless_core::agent::protocol::ProtocolError;
-use passless_core::agent::{AgentMode, CredentialRef, MatchedRule, ProfileId, RuleIdentity};
+use passless_core::agent::{
+    AgentMode, CredentialRef, ExternalPrincipal, MatchedRule, ProfileId, RuleIdentity,
+};
 
 use super::audit::{AuditError, AuditGate};
 use super::audit_events::{
@@ -161,6 +163,8 @@ pub(crate) struct CeremonyAudit {
     policy_runtime: Arc<PolicyRuntime>,
     deployment: AuditDeployment,
     session_id_hash: String,
+    /// The external principal of the bearer's principal session (audit schema 7).
+    external_principal: Option<ExternalPrincipal>,
     request_id: String,
     profile_id: ProfileId,
     action: AuditAction,
@@ -185,6 +189,7 @@ impl CeremonyAudit {
             policy_runtime: policy_runtime.clone(),
             deployment: deployment.clone(),
             session_id_hash: session.audit_id_hash(),
+            external_principal: session.external_principal().cloned(),
             request_id: format!("req-{}", hex::encode(id)),
             profile_id: profile_id.clone(),
             action,
@@ -289,6 +294,7 @@ impl CeremonyAudit {
             .credential_scope(state.credential_scope)
             .approval_source(state.approval_source)
             .counters(state.counter_before, state.counter_after)
+            .external_principal(self.external_principal.clone())
     }
 
     fn snapshot(target: &AuditTarget) -> Reservation {

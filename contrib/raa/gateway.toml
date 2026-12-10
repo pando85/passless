@@ -1,0 +1,64 @@
+# raa-gateway configuration of the RAA container (`raa-gateway serve`), installed as
+# /etc/raa-gateway/config.toml. Mount your own over it, or point RAA_GATEWAY_CONFIG elsewhere.
+# Per option, a `raa-gateway serve` flag wins over an RAA_GATEWAY_* environment variable, which
+# wins over this file. Print what the gateway would run with:
+#   docker exec raa raa-gateway serve --print-config
+# Reference: tools/raa-gateway/README.md.
+
+# Plain HTTP inside the container: publish it only to a TLS reverse proxy (compose.yaml: Caddy).
+listen = "0.0.0.0:8080"
+
+# Token hashes: `tokens` is set by the image's RAA_GATEWAY_TOKENS=/data/tokens.toml, which the
+# `raa-gateway token` commands read too, so that they and the server use the same file. Change
+# that variable, not this line.
+# tokens = "/data/tokens.toml"
+
+# The gateway's audit log (JSON lines, appended): who (token ID), which session, which tool,
+# the outcome, and the client address of authentication failures.
+audit_log = "/data/gateway-audit.jsonl"
+
+# Browser MCP server of the tokens that do not name one (`token create --server`):
+# "playwright" (@playwright/mcp) or "chrome-devtools" (chrome-devtools-mcp).
+server = "playwright"
+
+# Seconds without a request after which a session (and its browser) is ended.
+idle_timeout = 900
+
+# Live sessions per token. Each session is one browser; the profile's max_concurrent_sessions
+# (passless config) applies too.
+max_sessions_per_token = 1
+
+# Live sessions of all tokens together (over it: 503). Each is a Chromium of a few hundred MB in
+# this container; the gateway's default is 32.
+max_sessions = 8
+
+# Environment of the MCP server wrappers: the gateway clears it and passes a fixed list (PATH,
+# HOME, LANG, LC_*, TZ, XDG_*, PASSLESS_*, PLAYWRIGHT_BROWSERS_PATH, CHROME_DEVTOOLS_MCP_*, ...;
+# tools/raa-gateway/README.md, "Wrapper processes"), which is all the image needs. Name extra
+# variables here. The browser is the daemon's and does not get them.
+pass_env = []
+# pass_env = ["HTTPS_PROXY", "NO_PROXY"]
+
+# Browser origins allowed to call the gateway. Requests without `Origin` (Claude Code and other
+# non-browser MCP clients) are accepted; a request with any other Origin gets 403.
+allowed_origins = []
+# allowed_origins = ["https://claude.ai"]
+
+# Reverse proxies whose X-Forwarded-For is believed, for the authentication back-off and the
+# client address in the audit log. Without one, every client behind the proxy is the proxy's
+# address and shares one back-off. compose.yaml sets RAA_GATEWAY_TRUSTED_PROXIES to its Caddy's
+# fixed address instead. Trust only the proxy itself, never a network clients can come from.
+trusted_proxies = []
+# trusted_proxies = ["172.30.80.10"]
+
+# Back-off on wrong bearer tokens, per client address (defaults shown).
+# [backoff]
+# after = 5
+# initial_ms = 1000
+# max_secs = 300
+# window_secs = 900
+
+# Tool allowlists: each server has a default list (tools/raa-gateway/README.md, "Servers and
+# allowlists"). A list here replaces that server's default; leave them out to keep the defaults.
+# [allowlist]
+# chrome-devtools = ["list_pages", "navigate_page", "take_snapshot", "click", "fill"]

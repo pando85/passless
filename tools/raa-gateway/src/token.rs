@@ -5,6 +5,8 @@
 //! replaced atomically on every change. The server reads it again on each authentication, so a
 //! revoked token stops working without a restart.
 
+use crate::allowlist::McpServer;
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -57,6 +59,9 @@ pub struct TokenEntry {
     pub profile: String,
     /// RFC 3339 UTC creation time.
     pub created: String,
+    /// The browser MCP server of this token's sessions; the gateway's `server` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<McpServer>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +75,8 @@ pub struct TokenFile {
 pub struct Principal {
     pub token_id: String,
     pub profile: String,
+    /// The token's own server, if it names one.
+    pub server: Option<McpServer>,
     /// The stored digest; a session is bound to the ID and this digest, so re-creating a token
     /// with the same ID does not inherit the old token's sessions.
     pub sha256: String,
@@ -133,6 +140,17 @@ impl TokenFile {
         profile: &str,
         created: String,
     ) -> Result<String, TokenError> {
+        self.create_for(id, profile, None, created)
+    }
+
+    /// Add a token for `profile` whose sessions run `server` (the gateway's default when `None`).
+    pub fn create_for(
+        &mut self,
+        id: &str,
+        profile: &str,
+        server: Option<McpServer>,
+        created: String,
+    ) -> Result<String, TokenError> {
         validate_name("token id", id)?;
         validate_name("profile", profile)?;
         if self.tokens.iter().any(|entry| entry.id == id) {
@@ -144,6 +162,7 @@ impl TokenFile {
             sha256: hex::encode(digest(&token)),
             profile: profile.to_string(),
             created,
+            server,
         });
         Ok(token)
     }
@@ -175,6 +194,7 @@ impl TokenFile {
         found.map(|entry| Principal {
             token_id: entry.id.clone(),
             profile: entry.profile.clone(),
+            server: entry.server,
             sha256: entry.sha256.clone(),
         })
     }
@@ -329,9 +349,39 @@ mod tests {
                 sha256: "zz".into(),
                 profile: "p".into(),
                 created: now(),
+                server: None,
             }],
         };
         assert!(file.verify("anything").is_none());
+    }
+
+    #[test]
+    fn tokens_may_name_a_server() {
+        let mut file = TokenFile::default();
+        let plain = file.create("plain", "remote", now()).unwrap();
+        let devtools = file
+            .create_for("dt", "remote", Some(McpServer::ChromeDevtools), now())
+            .unwrap();
+        assert_eq!(file.verify(&plain).unwrap().server, None);
+        assert_eq!(
+            file.verify(&devtools).unwrap().server,
+            Some(McpServer::ChromeDevtools)
+        );
+        let text = toml::to_string(&file).unwrap();
+        assert_eq!(
+            text.matches("server = \"chrome-devtools\"").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(TokenFile::parse(&text).unwrap(), file);
+        // Files written before `server` existed still load; unknown servers do not.
+        let old = format!(
+            "[[token]]\nid = \"x\"\nsha256 = \"{}\"\nprofile = \"p\"\ncreated = \"c\"\n",
+            "0".repeat(64)
+        );
+        assert_eq!(TokenFile::parse(&old).unwrap().tokens[0].server, None);
+        let unknown = old.replace("created", "server = \"firefox\"\ncreated");
+        assert!(TokenFile::parse(&unknown).is_err());
     }
 
     #[test]

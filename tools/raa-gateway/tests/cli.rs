@@ -82,3 +82,226 @@ fn serve_logs_the_bound_address_of_an_ephemeral_port() {
     let status = child.wait().unwrap();
     assert!(status.success(), "graceful exit on SIGTERM: {status:?}");
 }
+
+fn gateway() -> Command {
+    let mut command = Command::new(BIN);
+    // A clean environment: only what a test sets reaches the gateway.
+    for (key, _) in std::env::vars() {
+        if key.starts_with("RAA_GATEWAY_") {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+fn print_config(command: &mut Command) -> toml::Table {
+    let output = command.arg("--print-config").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    toml::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap()
+}
+
+/// Flags over `RAA_GATEWAY_*` over the config file over defaults, option by option.
+#[test]
+fn serve_settings_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gateway.toml");
+    std::fs::write(
+        &config,
+        r#"
+tokens = "tokens.toml"
+listen = "127.0.0.1:7001"
+idle_timeout = 111
+max_sessions_per_token = 3
+server = "chrome-devtools"
+with_access_tool = true
+allowed_origins = ["https://file.example"]
+
+[backoff]
+after = 9
+max_secs = 60
+
+[allowlist]
+chrome-devtools = ["navigate_page"]
+"#,
+    )
+    .unwrap();
+
+    // The file alone, with defaults for the rest.
+    let file = print_config(gateway().arg("serve").arg("--config").arg(&config));
+    assert_eq!(
+        file["tokens"].as_str(),
+        Some(dir.path().join("tokens.toml").to_str().unwrap())
+    );
+    assert_eq!(file["listen"].as_str(), Some("127.0.0.1:7001"));
+    assert_eq!(file["idle_timeout"].as_integer(), Some(111));
+    assert_eq!(file["server"].as_str(), Some("chrome-devtools"));
+    assert_eq!(file["passless"].as_str(), Some("passless"));
+    assert_eq!(file["max_sessions"].as_integer(), Some(32));
+    assert_eq!(file["backoff"]["after"].as_integer(), Some(9));
+    assert_eq!(file["backoff"]["initial_ms"].as_integer(), Some(1000));
+    assert_eq!(
+        file["allowlist"]["chrome-devtools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(file["allowlist"]["playwright"].as_array().unwrap().len() > 1);
+
+    // Environment over the file; flags over both.
+    let merged = print_config(
+        gateway()
+            .env("RAA_GATEWAY_CONFIG", &config)
+            .env("RAA_GATEWAY_LISTEN", "127.0.0.1:7002")
+            .env("RAA_GATEWAY_IDLE_TIMEOUT", "222")
+            .env("RAA_GATEWAY_WITH_ACCESS_TOOL", "false")
+            .env(
+                "RAA_GATEWAY_ALLOWED_ORIGINS",
+                "https://a.example,https://b.example",
+            )
+            .env("RAA_GATEWAY_AUTH_BACKOFF_AFTER", "4")
+            .env("RAA_GATEWAY_MAX_SESSIONS", "7")
+            .env(
+                "RAA_GATEWAY_ALLOW_TOOLS",
+                "take_snapshot,playwright:browser_click",
+            )
+            .args([
+                "serve",
+                "--idle-timeout",
+                "333",
+                "--auth-backoff-max-secs",
+                "30",
+            ]),
+    );
+    assert_eq!(merged["listen"].as_str(), Some("127.0.0.1:7002"));
+    assert_eq!(merged["idle_timeout"].as_integer(), Some(333));
+    assert_eq!(merged["max_sessions_per_token"].as_integer(), Some(3));
+    assert_eq!(merged["max_sessions"].as_integer(), Some(7));
+    assert_eq!(merged["with_access_tool"].as_bool(), Some(false));
+    assert_eq!(
+        merged["allowed_origins"],
+        toml::Value::try_from(["https://a.example", "https://b.example"]).unwrap()
+    );
+    assert_eq!(merged["backoff"]["after"].as_integer(), Some(4));
+    assert_eq!(merged["backoff"]["max_secs"].as_integer(), Some(30));
+    // Unqualified names belong to the default server (chrome-devtools, from the file).
+    assert_eq!(
+        merged["allowlist"]["chrome-devtools"],
+        toml::Value::try_from(["take_snapshot"]).unwrap()
+    );
+    assert_eq!(
+        merged["allowlist"]["playwright"],
+        toml::Value::try_from(["browser_click"]).unwrap()
+    );
+
+    // `--with-access-tool` alone means true and beats the environment.
+    let flag = print_config(
+        gateway()
+            .env("RAA_GATEWAY_WITH_ACCESS_TOOL", "false")
+            .args([
+                "serve",
+                "--tokens",
+                "/t",
+                "--with-access-tool",
+                "--server",
+                "playwright",
+            ]),
+    );
+    assert_eq!(flag["with_access_tool"].as_bool(), Some(true));
+    assert_eq!(flag["server"].as_str(), Some("playwright"));
+    assert_eq!(flag["listen"].as_str(), Some("127.0.0.1:8080"));
+
+    // The printed settings are themselves a valid config file.
+    let printed = dir.path().join("printed.toml");
+    std::fs::write(&printed, toml::to_string(&merged).unwrap()).unwrap();
+    let again = print_config(gateway().arg("serve").arg("--config").arg(&printed));
+    assert_eq!(again, merged);
+}
+
+#[test]
+fn serve_rejects_bad_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gateway.toml");
+    for (text, expected) in [
+        ("tokens = \"t\"\nbogus = 1\n", "unknown field"),
+        (
+            "tokens = \"t\"\nallowed_origins = [\"*\"]\n",
+            "invalid origin",
+        ),
+        (
+            "tokens = \"t\"\n[allowlist]\nfirefox = []\n",
+            "unknown server",
+        ),
+        ("idle_timeout = 5\n", "token file is required"),
+    ] {
+        std::fs::write(&config, text).unwrap();
+        let output = gateway()
+            .args(["serve", "--print-config", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{text}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{text}: {stderr}");
+    }
+    for args in [
+        &["--allow-tool", "firefox:x"][..],
+        &["--trusted-proxy", "10.0.0.0/99"][..],
+        &["--server", "firefox"][..],
+    ] {
+        let output = gateway()
+            .args(["serve", "--print-config", "--tokens", "t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+    }
+}
+
+#[test]
+fn tokens_can_name_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path().join("tokens.toml");
+    for args in [
+        &["--id", "pw", "--profile", "p"][..],
+        &[
+            "--id",
+            "cd",
+            "--profile",
+            "p",
+            "--server",
+            "chrome-devtools",
+        ][..],
+    ] {
+        let created = gateway()
+            .args(["token", "create", "--tokens"])
+            .arg(&tokens)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+    }
+    let refused = gateway()
+        .args(["token", "create", "--tokens"])
+        .arg(&tokens)
+        .args(["--id", "x", "--profile", "p", "--server", "firefox"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let listed = gateway()
+        .args(["token", "list", "--tokens"])
+        .arg(&tokens)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(listed.stdout).unwrap();
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert_eq!(rows.len(), 2, "{text}");
+    assert_eq!((rows[0][0], rows[0][1], rows[0][3]), ("pw", "p", "-"));
+    assert_eq!(
+        (rows[1][0], rows[1][1], rows[1][3]),
+        ("cd", "p", "chrome-devtools")
+    );
+}

@@ -91,6 +91,16 @@ tell your users:
   refused by an agents-only daemon). Nothing else changes; the default daemon never writes it. See
   [Agents-only daemon](operations.md#agents-only-daemon).
 
+## Upgrading to external principals
+
+- **The audit schema goes to version 7.** Records may carry the envelope field
+  `external_principal`, and principal sessions now write `principal.launch` and `principal.exit`.
+  See [External principal](audit.md#external-principal). A reader that rejects unknown record kinds
+  must accept the two new ones.
+- **`LaunchPrincipal` takes an optional `external_principal`.** Clients that do not send it are
+  unchanged. A daemon older than this release refuses a launch that sends it (unknown field), so
+  upgrade the daemon before a gateway that sets `PASSLESS_AGENT_EXTERNAL_PRINCIPAL`.
+
 ## From a plain Playwright MCP
 
 Before agent mode, an MCP client started its own browser (`npx @playwright/mcp`, `pnpm dlx

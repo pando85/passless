@@ -1527,6 +1527,7 @@ mod tests {
                     rp_ids: vec!["example.com".to_string()],
                     credentials: Vec::new(),
                     requested_ttl_secs: 60,
+                    external_principal: None,
                 },
                 true,
             )
@@ -1567,6 +1568,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: Vec::new(),
             requested_ttl_secs: ttl,
+            external_principal: None,
         };
         let request = runtime
             .admin_request_session_grant(params(3600), true)
@@ -1606,6 +1608,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: Vec::new(),
             requested_ttl_secs: 60,
+            external_principal: None,
         };
         let auth = super::super::identity::admin_authority();
         let r1 = runtime.admin_request_session_grant(params(), true).unwrap();
@@ -1636,6 +1639,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: Vec::new(),
             requested_ttl_secs: 60,
+            external_principal: None,
         };
         let auth = super::super::identity::admin_authority();
         let r1 = runtime.admin_request_session_grant(params(), true).unwrap();

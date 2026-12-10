@@ -1,0 +1,4 @@
+(%{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"browser_click"}]}}
+short
+
+{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"browser_navigate"},{"name":"browser_run_code"},"junk",{}]}}

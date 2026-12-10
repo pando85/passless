@@ -15,6 +15,10 @@ use std::cell::RefCell;
 pub enum LockLevel {
     /// `AgentRuntime::managed_sessions[profile]`, held across one principal request.
     ManagedSession = 5,
+    /// `AgentRuntime::completed_sessions` (how ended principal sessions ended). A leaf, taken
+    /// under a `managed_sessions` slot when a session ends, so that one critical section records
+    /// its end and removes it from the slot.
+    CompletedSessions = 6,
     /// `ProfileRuntime::lifecycle_lock` (browser launch is single-flight per profile).
     ProfileLifecycle = 10,
     /// The backend operation lock (in same-user mode this is the human authenticator's lock).
@@ -73,7 +77,8 @@ impl LockLevel {
     pub fn is_leaf(self) -> bool {
         matches!(
             self,
-            Self::Policy
+            Self::CompletedSessions
+                | Self::Policy
                 | Self::GrantedRulesView
                 | Self::TransportReadiness
                 | Self::TransportConnection

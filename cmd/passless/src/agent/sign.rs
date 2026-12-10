@@ -1238,6 +1238,7 @@ impl Escalation<'_> {
             max_wildcard_registrations: profile.max_wildcard_registrations,
             wildcard_registration_prompts_per_day: profile.wildcard_registration_prompts_per_day,
             store_counter: self.store_counter.clone(),
+            external_principal: self.session.external_principal().cloned(),
         };
         self.service
             .precheck(&request)
@@ -3425,6 +3426,7 @@ pub(crate) mod tests {
                         rp_ids: vec!["example.com".to_string()],
                         credentials: vec![cred_ref.clone()],
                         requested_ttl_secs: 300,
+                        external_principal: None,
                     })
                     .unwrap();
 
@@ -3551,6 +3553,7 @@ pub(crate) mod tests {
                         rp_ids: vec!["example.com".to_string()],
                         credentials: vec![],
                         requested_ttl_secs: 300,
+                        external_principal: None,
                     })
                     .unwrap();
                 f.policy_runtime
@@ -4159,6 +4162,7 @@ pub(crate) mod tests {
                             .collect()
                     },
                     requested_ttl_secs: 300,
+                    external_principal: None,
                 };
                 let request_id = if spec.dynamic_grant {
                     policy_runtime.admin_request_dynamic_grant(params).unwrap()

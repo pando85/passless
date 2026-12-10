@@ -42,7 +42,15 @@ const LOGIN_PAGE = `<!doctype html><meta charset="utf-8"><title>RAA smoke RP</ti
 
 const rp = new RpServer({ name: 'raa-smoke', host, tls: { key, cert } });
 const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
-  if (req.method === 'GET' && new URL(req.url, 'http://x').pathname === '/login') {
+  const url = new URL(req.url, 'http://x');
+  // An open redirect, for smoke/escape.js: the gateway checks only the URL it is given, so a
+  // redirect from an allowed page is how a page reaches what the gateway refuses (the browser
+  // policy's job).
+  if (req.method === 'GET' && url.pathname === '/redirect' && url.searchParams.get('to')) {
+    res.writeHead(302, { location: url.searchParams.get('to'), 'cache-control': 'no-store' });
+    return res.end();
+  }
+  if (req.method === 'GET' && url.pathname === '/login') {
     res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' });
     return res.end(LOGIN_PAGE);
   }

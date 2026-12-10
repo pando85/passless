@@ -1,0 +1,38 @@
+# The `pass` backend for compose.yaml: the container clones your password store from
+# RAA_PASS_GIT_URL into the raa-data volume and pushes its writes back. Guide: docs/raa/deploy.md.
+#
+#   COMPOSE_FILE=compose.yaml:compose.pass.yaml    (in .env)
+#
+# The secret files are bind-mounted as they are on the host, so the container's user (UID 10001)
+# must be able to read them: keep them in a directory only you can open (chmod 700 secrets) and
+# make the files themselves readable (chmod 444 secrets/*).
+
+services:
+  raa:
+    environment:
+      RAA_BACKEND: pass
+      RAA_PASS_GIT_URL: ${RAA_PASS_GIT_URL:?set RAA_PASS_GIT_URL to the SSH URL of your password store}
+      # The directory of the passkeys in the store, and the author of the container's commits.
+      PASSLESS_PASS_PATH: ${RAA_PASS_PATH:-fido2}
+      RAA_PASS_GIT_USER_NAME: ${RAA_PASS_GIT_USER_NAME:-passless RAA}
+      RAA_PASS_GIT_USER_EMAIL: ${RAA_PASS_GIT_USER_EMAIL:-passless-raa@localhost}
+    # Mounted at /run/secrets/<name>, where the entrypoint looks for them.
+    secrets:
+      - raa_pass_ssh_key
+      - raa_pass_known_hosts
+      - raa_pass_gpg_key
+      # Only if the GPG key has a passphrase (here and under `secrets:` below).
+      # - raa_pass_gpg_passphrase
+
+secrets:
+  # A deploy key with write access to the store's repository, without a passphrase.
+  raa_pass_ssh_key:
+    file: ${RAA_SECRETS_DIR:-./secrets}/ssh-key
+  # The git server's host keys (ssh-keyscan output, fingerprints checked).
+  raa_pass_known_hosts:
+    file: ${RAA_SECRETS_DIR:-./secrets}/known_hosts
+  # The exported secret subkey for the passkeys (gpg --export-secret-subkeys 'SUBKEY!').
+  raa_pass_gpg_key:
+    file: ${RAA_SECRETS_DIR:-./secrets}/gpg-key.asc
+  # raa_pass_gpg_passphrase:
+  #   file: ${RAA_SECRETS_DIR:-./secrets}/gpg-passphrase

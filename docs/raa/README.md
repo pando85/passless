@@ -1,0 +1,23 @@
+# Remote agent access (RAA)
+
+> **EXPERIMENTAL.** Like [agent mode](../agents/README.md), RAA is not yet validated for production
+> use.
+
+RAA lets an MCP client somewhere else (Claude Code on your laptop, an agent in CI) drive a headless
+browser that can sign in with passkeys. One container, `ghcr.io/pando85/passless-raa`, runs the
+agents-only Passless daemon, the managed Chromium, the MCP browser servers and `raa-gateway`, which
+authenticates clients with bearer tokens. Caddy terminates TLS in front of it.
+
+```text
+MCP client --HTTPS, bearer token--> Caddy --HTTP--> raa-gateway --> passless agent mcp --> Chromium
+                                                                    (one per session)      passless daemon
+```
+
+1. [Deploy](deploy.md): compose, DNS and TLS, the `pass` backend's secrets, upgrades, backups.
+2. [Clients](clients.md): Claude Code and other MCP clients, Playwright or chrome-devtools per token.
+3. [Security](security.md): the trust boundary, what a token grants, revocation, the audit trail,
+   known limitations.
+
+Reference: [the image](../../contrib/raa/README.md) (build, `docker run` flags, variables, smoke
+tests), [raa-gateway](../../tools/raa-gateway/README.md) (configuration, allowlists, HTTP
+behaviour), [agent rules](../agents/rules.md) and [ADR 0015](../decisions/0015-remote-agent-authentication.md).

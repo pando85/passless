@@ -3,6 +3,8 @@
 #   docker run --rm -v ./config.toml:/etc/passless/config.toml:ro passless-raa passless config check
 # Reference: docs/agents/configuration.md and docs/agents/rules.md.
 
+# The container's RAA_BACKEND overrides the backend: `local` (below) or `pass`, your password store
+# cloned to /data/password-store (docs/raa/deploy.md, "Your password store").
 backend_type = "local"
 agents_only = true
 # Debug logging is on by default; every agent decision is also in the audit log under /data.
@@ -21,12 +23,14 @@ browser_path = "/usr/local/bin/chromium"
 # Profiles allowed to create passkeys in the store above (needed by any `register = "allow"`).
 # acknowledge_same_user_registration = ["remote"]
 
-# The profile every gateway token of the README is bound to. The container is the trust boundary:
+# The profile the gateway tokens of docs/raa are bound to. The container is the trust boundary:
 # same-user mode and a loopback CDP port are acceptable inside it.
 [agents.profiles.remote]
 mode = "same-user"
 principal_user = "passless"
 browser_cdp_expose = "port"
+# Leave browser_cdp_port unset: each browser then gets a random loopback port, which a page
+# does not know (docs/raa/security.md, "The browser's own endpoints").
 max_session_ttl = 3600
 max_operations = 32
 # Chromium's sandbox needs unprivileged user namespaces, which Docker's default seccomp profile

@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 const PASS_GIT_SSH_AUTH_SOCK_ENV: &str = "PASSLESS_PASS_GIT_SSH_AUTH_SOCK";
 const SSH_AUTH_SOCK_ENV: &str = "SSH_AUTH_SOCK";
@@ -20,6 +21,11 @@ const SSH_AUTH_SOCK_ENV: &str = "SSH_AUTH_SOCK";
 const PASS_GIT_SYNC_HELPER_BIN: &str = "passless-git-sync";
 #[cfg(windows)]
 const PASS_GIT_SYNC_HELPER_BIN: &str = "passless-git-sync.exe";
+
+/// Minimum time between two pulls for reads outside an operation. One agent ceremony reads the
+/// store several times in a burst (candidate selection, then the chosen credential), and one pull
+/// serves the whole burst.
+const READ_PULL_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct PassGitSync {
@@ -48,6 +54,8 @@ struct SyncState {
     prepared: bool,
     dirty: bool,
     messages: Vec<String>,
+    /// When [`PassGitSync::prepare_for_read`] last pulled outside an operation.
+    last_read_pull: Option<Instant>,
 }
 
 impl PassGitSync {
@@ -61,6 +69,7 @@ impl PassGitSync {
                 prepared: false,
                 dirty: false,
                 messages: Vec::new(),
+                last_read_pull: None,
             })),
         }
     }
@@ -133,6 +142,37 @@ impl PassGitSync {
         }
         // Do not hammer a failing/slow remote repeatedly inside one operation.
         state.prepared = true;
+    }
+
+    /// Pull before a credential read, so the read sees what another clone pushed (a new passkey,
+    /// a sign counter). Inside an operation this is [`Self::prepare_if_needed`]: at most one pull
+    /// per operation. Outside one (the agent paths open none), at most one pull per
+    /// [`READ_PULL_MIN_INTERVAL`].
+    ///
+    /// Without it a long-running process reads its clone as of its own last write. After another
+    /// clone used the same passkey, it signs with a counter the relying party has already seen
+    /// (and rejects), and the pull that precedes its counter write brings the newer file in only
+    /// to overwrite it with the stale counter plus one.
+    pub fn prepare_for_read(&self) {
+        let mut state = self.lock_state();
+        if !state.enabled {
+            return;
+        }
+        if state.depth > 0 {
+            drop(state);
+            self.prepare_if_needed();
+            return;
+        }
+        if state
+            .last_read_pull
+            .is_some_and(|at| at.elapsed() < READ_PULL_MIN_INTERVAL)
+        {
+            return;
+        }
+        if let Err(error) = Self::prepare_store(&state.store_path) {
+            warn!("Failed to pull the password store before a read: {error}");
+        }
+        state.last_read_pull = Some(Instant::now());
     }
 
     /// Mark a synchronized file change. Local-only state must never call this.
@@ -526,81 +566,18 @@ mod tests {
 
     #[test]
     fn commit_only_mode_never_pushes_to_remote() {
-        const CHILD: &str = "PASSLESS_GIT_SYNC_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            // prs-lib executes the external git binary. Other unit tests temporarily
-            // replace the process-wide PATH, so exercise Git in a separate process.
-            let binary = std::env::current_exe().unwrap();
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let mut git_paths = vec![
-                PathBuf::from("/usr/local/bin"),
-                PathBuf::from("/usr/bin"),
-                PathBuf::from("/bin"),
-                PathBuf::from("/opt/homebrew/bin"),
-                PathBuf::from("/opt/local/bin"),
-            ];
-            git_paths.extend(std::env::split_paths(&path));
-            let output = Command::new(binary)
-                .arg("--exact")
-                .arg("storage::pass::sync::tests::commit_only_mode_never_pushes_to_remote")
-                .arg("--nocapture")
-                .env(CHILD, "1")
-                .env("PATH", std::env::join_paths(git_paths).unwrap())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env(
-                    "GIT_CONFIG_GLOBAL",
-                    if cfg!(windows) { "NUL" } else { "/dev/null" },
-                )
-                .env_remove(PASS_GIT_SSH_AUTH_SOCK_ENV)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "isolated commit-only Git test failed:\nstdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !test_support::in_isolated_git_process(
+            "storage::pass::sync::tests::commit_only_mode_never_pushes_to_remote",
+        ) {
             return;
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let store_path = temp.path().join("password-store");
-        let remote_path = temp.path().join("remote.git");
-        let repository = Repository::init(&store_path).unwrap();
-        let remote = Repository::init_bare(&remote_path).unwrap();
-        repository
-            .remote("origin", remote_path.to_str().unwrap())
-            .unwrap();
-        let mut config = repository.config().unwrap();
-        config.set_str("user.name", "Passless Test").unwrap();
-        config
-            .set_str("user.email", "passless@example.invalid")
-            .unwrap();
-
-        // Seed an actual remote branch. Checking an initially empty bare remote
-        // would not detect an accidental push to an unexpected branch.
-        fs::write(store_path.join(".gpg-id"), b"test@example.invalid\n").unwrap();
-        let mut index = repository.index().unwrap();
-        index.add_path(Path::new(".gpg-id")).unwrap();
-        index.write().unwrap();
-        let tree = repository.find_tree(index.write_tree().unwrap()).unwrap();
-        let signature = git2::Signature::now("Passless Test", "passless@example.invalid").unwrap();
-        let seed = repository
-            .commit(
-                Some("HEAD"),
-                &signature,
-                &signature,
-                "Initial store",
-                &tree,
-                &[],
-            )
-            .unwrap();
+        let (store_path, remote_path) = test_support::store_with_remote(temp.path());
+        let repository = Repository::open(&store_path).unwrap();
+        let remote = Repository::open_bare(&remote_path).unwrap();
+        let seed = repository.head().unwrap().target().unwrap();
         let branch = repository.head().unwrap().shorthand().unwrap().to_string();
-        repository
-            .find_remote("origin")
-            .unwrap()
-            .push(&[format!("refs/heads/{branch}:refs/heads/{branch}")], None)
-            .unwrap();
         let remote_ref = format!("refs/heads/{branch}");
         assert_eq!(
             remote.find_reference(&remote_ref).unwrap().target(),
@@ -625,6 +602,48 @@ mod tests {
             Some(seed),
             "commit-only mode must leave the remote branch unchanged"
         );
+    }
+
+    /// The agent paths read outside any operation. Each read burst must pull what another clone
+    /// pushed, or the next signature uses a stale counter; a burst shares one pull.
+    #[test]
+    fn a_read_outside_an_operation_pulls_at_most_once_per_interval() {
+        if !test_support::in_isolated_git_process(
+            "storage::pass::sync::tests::a_read_outside_an_operation_pulls_at_most_once_per_interval",
+        ) {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let (store_path, remote_path) = test_support::store_with_remote(temp.path());
+        let other = test_support::clone_of(&remote_path, &temp.path().join("other"));
+        let sync = PassGitSync::new(store_path.clone(), true, true);
+        let pulled = |name: &str| store_path.join("fido2/example.com").join(name).exists();
+
+        test_support::push_file(&other, "fido2/example.com/aa.gpg", b"first");
+        sync.prepare_for_read();
+        assert!(pulled("aa.gpg"), "a read outside an operation must pull");
+
+        test_support::push_file(&other, "fido2/example.com/bb.gpg", b"second");
+        sync.prepare_for_read();
+        assert!(
+            !pulled("bb.gpg"),
+            "a second read within the interval must not pull again"
+        );
+
+        // Inside an operation a read pulls once for the operation, whatever the interval.
+        sync.begin_operation();
+        sync.prepare_for_read();
+        assert!(pulled("bb.gpg"), "a read inside an operation must pull");
+        test_support::push_file(&other, "fido2/example.com/cc.gpg", b"third");
+        sync.prepare_for_read();
+        assert!(!pulled("cc.gpg"), "one pull per operation");
+        sync.end_operation();
+
+        // Once the interval has passed, the next read outside an operation pulls again.
+        sync.lock_state().last_read_pull = Instant::now().checked_sub(READ_PULL_MIN_INTERVAL);
+        sync.prepare_for_read();
+        assert!(pulled("cc.gpg"), "a read after the interval must pull");
     }
 
     #[test]
@@ -662,5 +681,137 @@ mod tests {
                 OsStr::new("Update credential"),
             ]
         );
+    }
+}
+
+/// Git fixtures for tests that run prs-lib's sync, which executes the external `git` binary.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::PASS_GIT_SSH_AUTH_SOCK_ENV;
+
+    use git2::{Repository, Signature};
+
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const CHILD: &str = "PASSLESS_GIT_SYNC_TEST_CHILD";
+
+    /// Other unit tests temporarily replace the process-wide PATH, and the user's Git
+    /// configuration must not apply, so a Git test runs again in a child process. Returns true in
+    /// that child, where the test body runs; in the parent it runs the child, asserts that it
+    /// passed, and returns false.
+    pub(crate) fn in_isolated_git_process(test: &str) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut git_paths = vec![
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/local/bin"),
+        ];
+        git_paths.extend(std::env::split_paths(&path));
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(test)
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .env("PATH", std::env::join_paths(git_paths).unwrap())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env_remove(PASS_GIT_SSH_AUTH_SOCK_ENV)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated Git test {test} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    fn set_identity(repository: &Repository) {
+        let mut config = repository.config().unwrap();
+        config.set_str("user.name", "Passless Test").unwrap();
+        config
+            .set_str("user.email", "passless@example.invalid")
+            .unwrap();
+    }
+
+    /// A store at `root/password-store` whose first commit (a `.gpg-id`) is pushed to a bare
+    /// remote at `root/remote.git`. Returns both paths.
+    pub(crate) fn store_with_remote(root: &Path) -> (PathBuf, PathBuf) {
+        let store_path = root.join("password-store");
+        let remote_path = root.join("remote.git");
+        let repository = Repository::init(&store_path).unwrap();
+        Repository::init_bare(&remote_path).unwrap();
+        repository
+            .remote("origin", remote_path.to_str().unwrap())
+            .unwrap();
+        set_identity(&repository);
+        // Seed an actual remote branch: an initially empty bare remote would not detect a push
+        // to an unexpected branch.
+        push_file(&repository, ".gpg-id", b"test@example.invalid\n");
+        // Track the remote branch, as a `git clone` of the store does.
+        let branch = repository.head().unwrap().shorthand().unwrap().to_string();
+        let mut config = repository.config().unwrap();
+        config
+            .set_str(&format!("branch.{branch}.remote"), "origin")
+            .unwrap();
+        config
+            .set_str(
+                &format!("branch.{branch}.merge"),
+                &format!("refs/heads/{branch}"),
+            )
+            .unwrap();
+        (store_path, remote_path)
+    }
+
+    /// A second clone of `remote`, as another machine's store.
+    pub(crate) fn clone_of(remote: &Path, path: &Path) -> Repository {
+        let repository = Repository::clone(remote.to_str().unwrap(), path).unwrap();
+        set_identity(&repository);
+        repository
+    }
+
+    /// Commit `contents` at `relative` in `repository` and push it.
+    pub(crate) fn push_file(repository: &Repository, relative: &str, contents: &[u8]) {
+        let path = repository.workdir().unwrap().join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        let mut index = repository.index().unwrap();
+        index.add_path(Path::new(relative)).unwrap();
+        index.write().unwrap();
+        let tree = repository.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = Signature::now("Passless Test", "passless@example.invalid").unwrap();
+        let parent = repository
+            .head()
+            .ok()
+            .and_then(|head| head.peel_to_commit().ok());
+        let parents: Vec<_> = parent.iter().collect();
+        repository
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                relative,
+                &tree,
+                &parents,
+            )
+            .unwrap();
+
+        let branch = repository.head().unwrap().shorthand().unwrap().to_string();
+        repository
+            .find_remote("origin")
+            .unwrap()
+            .push(&[format!("refs/heads/{branch}:refs/heads/{branch}")], None)
+            .unwrap();
     }
 }

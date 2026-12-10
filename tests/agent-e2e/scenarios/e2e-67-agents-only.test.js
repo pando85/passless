@@ -88,7 +88,7 @@ scenario({ id: 'E2E-67', exposeModes: ['port', 'pipe'], title: 'agents-only daem
   assert.equal(escalationEvents(audit).length, 0, 'no escalation was started');
   assert.equal(policyEvents(audit, 'policy.allow').filter(e => e.rp_id === 'rp-a.test').length, 2, 'register and authenticate allowed');
   const versions = [...new Set(auditEvents(audit).map(e => e.v))];
-  assert.deepEqual(versions, [6], `one schema version: ${versions}`);
+  assert.deepEqual(versions, [7], `one schema version: ${versions}`);
 });
 
 // Agents-only needs agent mode with at least one profile: without a profile the daemon refuses to start, naming the fix.

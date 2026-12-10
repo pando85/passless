@@ -3,6 +3,10 @@
   extends: [
     'config:recommended',
   ],
+  // Only for contrib/raa/package.json: see the packageRules.
+  lockFileMaintenance: {
+    enabled: true,
+  },
   'pre-commit': {
     enabled: true,
     commitMessagePrefix: 'pre-commit: ',
@@ -54,11 +58,74 @@
       enabled: true,
     },
     {
+      // GitHub Actions pinned by commit with a version comment (`uses: owner/action@<sha> # vX.Y.Z`,
+      // the jobs of rust.yml that can write packages or mint OIDC tokens): Renovate updates the
+      // digest and the comment together, under the version rules above. A new commit for the
+      // same version (a moved tag) is not automerged. pinDigests stays off, so actions referenced
+      // by tag elsewhere are left as they are.
+      matchManagers: [
+        'github-actions',
+      ],
+      matchUpdateTypes: [
+        'digest',
+      ],
+      automerge: false,
+    },
+    {
       groupName: 'soft-fido2',
       matchPackageNames: [
         'soft-fido2',
         'soft-fido2-*',
       ],
+    },
+    {
+      // RAA image (contrib/raa): base images pinned by digest, so a rebuilt tag is an update too;
+      // digest updates of all of them in one PR. RUNTIME_IMAGE must stay the Debian release of
+      // NODE_IMAGE (the runtime copies the node binary).
+      matchManagers: [
+        'dockerfile',
+      ],
+      matchFileNames: [
+        'contrib/raa/Dockerfile',
+      ],
+      pinDigests: true,
+      groupName: 'RAA base images',
+    },
+    {
+      // RAA compose deployment (contrib/raa/compose*.yaml): Caddy pinned by digest. The RAA image
+      // itself is `${RAA_IMAGE:-...}`, which Renovate skips: operators choose its tag. The PR's RAA
+      // image job runs contrib/raa/smoke-compose.sh with the new Caddy.
+      matchManagers: [
+        'docker-compose',
+      ],
+      matchFileNames: [
+        'contrib/raa/compose*.yaml',
+      ],
+      pinDigests: true,
+      groupName: 'RAA Caddy image',
+    },
+    {
+      // RAA image: the preinstalled MCP servers, exact versions with a lock file that is refreshed
+      // too. @playwright/mcp pins playwright-core, and the image installs the Chromium revision of
+      // that playwright-core: bumping @playwright/mcp updates the browser as well. The PR's RAA
+      // image job builds the image and runs contrib/raa/smoke.sh.
+      matchManagers: [
+        'npm',
+      ],
+      matchFileNames: [
+        'contrib/raa/package.json',
+      ],
+      rangeStrategy: 'pin',
+    },
+    {
+      // Lock file maintenance (enabled above) is for the RAA image only.
+      matchUpdateTypes: [
+        'lockFileMaintenance',
+      ],
+      matchFileNames: [
+        '!contrib/raa/**',
+      ],
+      enabled: false,
     },
   ],
 }

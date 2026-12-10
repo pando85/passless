@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use passless_core::agent::config::ANY_RP_ID;
 use passless_core::agent::{
-    CredentialRef, GrantId, PolicyDigest, PolicyGenerationId, PrincipalSessionId, ProfileId,
+    CredentialRef, ExternalPrincipal, GrantId, PolicyDigest, PolicyGenerationId,
+    PrincipalSessionId, ProfileId,
 };
 
 use super::audit::AuditGate;
@@ -294,6 +295,9 @@ pub struct GrantRequestParams {
     pub rp_ids: Vec<String>,
     pub credentials: Vec<CredentialRef>,
     pub requested_ttl_secs: u64,
+    /// The external principal of the requesting principal session: `grant.request` and
+    /// `grant.approve` carry it (audit schema 7).
+    pub external_principal: Option<ExternalPrincipal>,
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +313,7 @@ pub struct GrantRequest {
     pub allow_empty_credentials: bool,
     pub resolved: bool,
     pub resolved_grant_id: Option<GrantId>,
+    pub external_principal: Option<ExternalPrincipal>,
 }
 
 #[derive(Debug)]
@@ -554,6 +559,7 @@ impl GrantRegistry {
         let audit_rp_ids = params.rp_ids.clone();
         let audit_principal = params.principal_digest;
         let audit_ttl_secs = params.requested_ttl_secs;
+        let audit_external = params.external_principal.clone();
         let request = GrantRequest {
             profile_id: params.profile_id,
             session_id: params.session_id,
@@ -565,6 +571,7 @@ impl GrantRegistry {
             allow_empty_credentials,
             resolved: false,
             resolved_grant_id: None,
+            external_principal: params.external_principal,
         };
 
         self.pending_requests.insert(request_id.clone(), request);
@@ -577,7 +584,8 @@ impl GrantRegistry {
                 audit_rp_ids,
                 audit_ttl_secs,
             )
-            .build();
+            .build()
+            .attributed_to(audit_external.as_ref());
             let _ = sink.record(event);
         }
 
@@ -625,6 +633,7 @@ impl GrantRegistry {
         let profile_id = request.profile_id.clone();
         let audit_principal = request.principal_digest;
         let audit_rp_ids = request.rp_ids.clone();
+        let audit_external = request.external_principal.clone();
 
         let grant_id = GrantId::new();
         let grant = Grant {
@@ -656,7 +665,8 @@ impl GrantRegistry {
                 audit_rp_ids,
                 ttl,
             )
-            .build();
+            .build()
+            .attributed_to(audit_external.as_ref());
             let _ = sink.record(event);
         }
 
@@ -1158,6 +1168,7 @@ mod tests {
                 rp_ids,
                 credentials: creds,
                 requested_ttl_secs: ttl,
+                external_principal: None,
             })
             .unwrap();
         registry.approve_grant(&req_id, &authority).unwrap()
@@ -1357,6 +1368,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 999,
+            external_principal: None,
         });
         assert!(matches!(
             result,
@@ -1377,6 +1389,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 0,
+            external_principal: None,
         });
         assert!(matches!(result, Err(GrantError::TtlZero)));
     }
@@ -1488,6 +1501,7 @@ mod tests {
                 rp_ids: vec!["c.com".to_string()],
                 credentials: vec![test_cred(b"3")],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
         let authority = super::super::identity::admin_authority();
@@ -1726,6 +1740,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![cred.clone()],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
         let gid = registry.approve_grant(&req_id, &authority).unwrap();
@@ -1752,6 +1767,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![cred.clone()],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
         let gid2 = other_registry.approve_grant(&req_id2, &authority).unwrap();
@@ -1940,6 +1956,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: vec![test_cred(b"c2")],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
 
         assert!(matches!(result, Err(GrantError::ClockAmbiguity)));
@@ -1959,6 +1976,7 @@ mod tests {
             rp_ids: vec!["*.example.com".to_string()],
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
 
         assert!(matches!(result, Err(GrantError::WildcardRpId(_))));
@@ -1979,6 +1997,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![test_cred(b"c1")],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
 
@@ -2006,6 +2025,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![test_cred(b"c1")],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
 
@@ -2216,6 +2236,7 @@ mod tests {
             rp_ids: vec![],
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
         assert!(matches!(result, Err(GrantError::EmptyRpIdSet)));
     }
@@ -2233,6 +2254,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: vec![],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
         assert!(matches!(result, Err(GrantError::EmptyCredentialSet)));
     }
@@ -2284,6 +2306,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![test_cred(b"c1")],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
 
@@ -2321,6 +2344,7 @@ mod tests {
             rp_ids: rps,
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
         assert!(matches!(result, Err(GrantError::TooManyRpIds(_))));
     }
@@ -2464,6 +2488,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
 
