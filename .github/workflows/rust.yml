@@ -317,7 +317,7 @@ jobs:
 
   raa-image:
     name: RAA image (linux/amd64, smoke tests)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - name: Checkout sources
@@ -455,7 +455,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     needs: raa-image-build
     name: RAA image (tags and signature)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
