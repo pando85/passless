@@ -2,7 +2,7 @@
 # Test relying party for contrib/raa/smoke.sh: the agent E2E harness RP (tests/agent-e2e) in a
 # container. Build from the repository root:
 #   docker build -f contrib/raa/smoke/rp.Dockerfile -t passless-raa-smoke-rp .
-ARG NODE_IMAGE=node:24-bookworm-slim
+ARG NODE_IMAGE=node:26-bookworm-slim
 FROM ${NODE_IMAGE}
 WORKDIR /rp
 COPY tests/agent-e2e/package.json tests/agent-e2e/package-lock.json ./
