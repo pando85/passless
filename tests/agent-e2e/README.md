@@ -35,7 +35,7 @@ Chromium's own namespace sandbox abort (exit 134) when the browser runs under bw
 | `AGENT_E2E_TIMEOUT` | overall limit in whole seconds (default 900 ci, 14400 full); exit 124 when it fires, whole run group stopped (TERM, then KILL after 20 s) |
 | `AGENT_E2E_OFFLINE=1` | never download browsers (a missing browser is a SKIP, i.e. a failure unless allowed) |
 | `AGENT_E2E_KEEP=1` | keep the temp root; `AGENT_E2E_DEBUG=1` extra logging |
-| `AGENT_E2E_PASSLESS_BIN`, `AGENT_E2E_NOTIFY_DOUBLE_BIN`, `AGENT_E2E_NO_BUILD=1` | use prebuilt binaries |
+| `AGENT_E2E_PASSLESS_BIN`, `AGENT_E2E_NOTIFY_DOUBLE_BIN`, `AGENT_E2E_GATEWAY_BIN`, `AGENT_E2E_NO_BUILD=1` | use prebuilt binaries (all three, or none) |
 
 Failure artifacts (daemon log, audit, config, RP state) are kept in `target/agent-e2e-artifacts/`.
 
@@ -77,7 +77,7 @@ Chrome for Testing are downloaded once into `target/agent-e2e-cache/` (never int
 - `lib/env.js` hermetic env and guards; `lib/daemon.js` config + daemon + product browser launch;
   `lib/browser.js` discovery and matrix; `lib/rp-server.js` + `pages/` test RP; `lib/tls.js` test CA and
   `rp-a.test` ... `rp-j.test` / `evil.test` via `--host-resolver-rules`; `lib/notify-double.js` (Rust tool in
-  `tools/notify-double`); `lib/escalation.js` (helpers of the P7 escalation scenarios, and the pre-request prompt text); `lib/agent-session.js` (`passless agent request-access` outside and inside a principal session); `lib/mcp-client.js` minimal MCP client; `lib/scenario.js` matrix, CI tags and xfail.
+  `tools/notify-double`); `lib/escalation.js` (helpers of the P7 escalation scenarios, and the pre-request prompt text); `lib/agent-session.js` (`passless agent request-access` outside and inside a principal session); `lib/mcp-client.js` minimal MCP clients (stdio, and Streamable HTTP for the gateway); `lib/gateway.js` `raa-gateway` in front of the wrapper; `lib/scenario.js` matrix, CI tags and xfail.
 - `scenarios/e2e-NN-*.test.js` follow the catalogue in `docs/plans/agent-delegation-implementation.md`.
 - `lib/helpers.js`: `extensionEndpoint` (bearer, socket and build version from the extension worker), `FramedClient`
   (the daemon's wire protocol v2: `hello`, `request`, `abort`), proxy-shaped request bodies, and the daemon log patterns
@@ -154,10 +154,10 @@ read from the daemon's source) and `SIGN_IN_SUMMARY`.
 
 | ID | What it proves |
 |---|---|
-| E2E-63 | `request-access` for `authenticate`: approved (a fresh principal session), the prompt is daemon-derived text with `Origin: none yet` and `Requested by: the agent in advance`, a hostile `--note` is in no notification and, sanitized, in the audit, a grant with `source = pre_request` and no origin (store version 2) that signs in with no further prompt; denied, then a page's ceremony and a new request hit the cooldown without a prompt; `already_allowed`, `not_requestable` (deny rule, no rule) and `not_enabled` without a prompt; in the agent's own session `pending` (`--wait 0`), the same call again with no second prompt, `rate_limited` for a second site while one is pending, and `approved` when polled; `--register` outside a session is an error; `grants list` shows `SOURCE` and `-` in the table and the JSON |
+| E2E-63 | `request-access` for `authenticate`: approved (a fresh principal session), the prompt is daemon-derived text with `Origin: none yet` and `Requested by: the agent in advance`, a hostile `--note` is in no notification and, sanitized, in the audit, a grant with `source = pre_request` and no origin (store version 2) that signs in with no further prompt; denied, then a page's ceremony and a new request hit the cooldown without a prompt; `already_allowed`, `not_requestable` (deny rule, no rule) and `not_enabled` without a prompt; in the agent's own session `pending` (`--wait 0`), the same call again with no second prompt, `rate_limited` for a second site while one is pending, and `approved` when polled; `--register` outside a session is an error; `grants list` shows `SOURCE` and `-` in the table, and `null` for the origin in the JSON |
 | E2E-64 | `request-access --register`: a one-use token (at most the session's remaining TTL) consumed by the next registration of the session's browser, with no second prompt, and a third registration prompts again; another principal session of the profile is `not_requestable`; a pending request is adopted by the page's registration (one prompt, no token); a token ends with its principal session (`session_end`), also at a short profile's session limit |
 | E2E-65 | `agent mcp playwright --with-access-tool` (port only): without the flag the tool is absent; with it `tools/list` is Playwright's tools in their order plus `passless_request_access`, the definition is the ADR's, a call before any browser exists returns `approved` with `expires_in_secs`, `isError` is false for `not_requestable` and true with a `ProtocolError` for a malformed call, Playwright's own tools and the registration through the browser work (the token is consumed by the broker session's browser), the flag is not passed to the server, and the tool fails fast while the daemon is down and works again on the same stdio session after a restart |
-| E2E-66 | Audit schema 5: every record is version 5; `approval_source` (`null` on a grant, `pre_request` for a joined pre-request and a consumed token, `ceremony` for a page-raised escalation, repeated by the terminal record); escalation `source`, `principal_session_id_hash` and `origin: null`; `agent_note` sanitized and on one `requested` record only; `pre_approval.issued`, `consumed` (with the request) and `expired` with `session_end`, `policy_reload`, `lease_revoked` and `grant_revoked` (each triggered for real); the three new `policy.deny` reasons; no note in any prompt; the audit export labels `agent_note` (JSON `agent_supplied`, CSV column) |
+| E2E-66 | Audit schema 5: every record carries one version, 5 or later; `approval_source` (`null` on a grant, `pre_request` for a joined pre-request and a consumed token, `ceremony` for a page-raised escalation, repeated by the terminal record); escalation `source`, `principal_session_id_hash` and `origin: null`; `agent_note` sanitized and on one `requested` record only; `pre_approval.issued`, `consumed` (with the request) and `expired` with `session_end`, `policy_reload`, `lease_revoked` and `grant_revoked` (each triggered for real); the three new `policy.deny` reasons; no note in any prompt; the audit export labels `agent_note` (JSON `agent_supplied`, CSV column) |
 
 `ttl` (10 minutes) is not run end to end: a token capped by a short principal session ends with the session and is recorded as
 `session_end` (E2E-64); the core unit tests cover `ttl`.
@@ -174,6 +174,20 @@ result after key use, `PASSLESS_E2E_OMIT_AGENT_EXTENSION` drops the generated ex
 `PASSLESS_E2E_DISABLE_BWRAP` makes the launcher treat bwrap as unavailable (E2E-46/refused);
 `PASSLESS_E2E_SKIP_CDP_PORT_PROBE` skips the pre-launch probe of a fixed `browser_cdp_port`, so that E2E-56 meets the ownership
 check after the launch (profile key `cdpPort` sets the fixed port).
+
+E2E-76 (port mode) checks that the managed browser runs without `--remote-allow-origins`: a WebSocket upgrade with no
+`Origin` (CDP clients) is accepted, one with a page origin is refused, and pages on another loopback port or at the RP
+cannot open the browser endpoint.
+
+## Agents-only daemon (ADR 0015, RAA W1)
+
+`ctx.stack({ agentsOnly: true, ... })` starts the daemon with `--agents-only`: no UHID device, so `stack.daemon.hidraw` is null,
+`stack.seedHuman` cannot be used (register through an `allow` rule instead) and `stack.daemon.humanHidrawAppeared()` says
+whether a human node appeared anyway.
+
+| ID | What it proves |
+|---|---|
+| E2E-67 | `--agents-only`: no human hidraw node; `allow` registers and signs in (same-user store), `deny` is NotAllowedError; a `request` rule's sign-in and registration are NotAllowedError at once and `request-access` is `unavailable`, all three audited `policy.deny` `headless` with no escalation record and no notification (the double would approve); audit schema 6. E2E-67/refused: agents-only without a profile refuses to start, naming `[agents.profiles.<name>]` |
 
 ## Agent-browser easy path (P10b)
 
@@ -192,6 +206,31 @@ E2E-38 (browser-use) and E2E-39 (agent-browser) are local and optional: without 
 fails a run (`AGENT_E2E_AGENT_BROWSER`, `AGENT_E2E_BROWSER_USE_PYTHON` name the tools). E2E-42 needs `dunst` and a display (headed
 variants under Xvfb). E2E-40 is the matrix itself: `AGENT_E2E_MATRIX=full tests/agent-e2e/run.sh E2E-01 E2E-23 E2E-34` runs the
 core flows on every browser, headed and headless.
+
+## Remote MCP gateway (RAA POC)
+
+E2E-68 to 71 run `tools/raa-gateway` (`docs/plans/raa-poc.md`) in front of the real `passless agent mcp playwright`, port
+mode only. `stack.gateway({ tokens, server, idleTimeout, allowTools, withAccessTool })` (`lib/gateway.js`) creates the tokens with
+`raa-gateway token create` and starts `serve` on `127.0.0.1:0` with the daemon's hermetic environment and `bin/npx` first on
+`PATH`; its token file is in `work/`, its audit and log in `logs/`. The gateway labels each wrapper it spawns with
+`PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<id>`. `gw.client(token)` is an HTTP MCP client.
+E2E-68: 401 without a valid token, sessions bound to their token (404), revocation ends the live session; E2E-69: tool
+allowlist (hidden, refused, audited, never forwarded); E2E-70: register and sign in at `/login` using navigate, type, click
+and snapshot only; E2E-71: `DELETE /mcp` and the idle timeout end the wrapper, principal session and browser; E2E-72 (RAA
+V1): two tokens, one session each, and the daemon audit attributes `principal.launch`, the lease, the signatures and
+`principal.exit` of each session to its own `token:<id>`; E2E-72/unlabelled runs `agent mcp playwright` over stdio without a
+label: launch and exit are audited, no record is attributed. All are in the CI subset (5 to 10 s each). E2E-75 (local, like E2E-36) runs `serve --server chrome-devtools` in front of the real
+`passless agent mcp chrome-devtools`: the filtered tool list, `evaluate_script` and `navigate_page.initScript` refused, the
+external principal in the wrapper's environment, and a passkey sign-in with navigate, snapshot, fill and click only.
+E2E-77 (RAA V1 security review): navigation URLs naming the gateway host (every spelling of loopback, `localhost`,
+link-local) or another scheme than http(s) are refused (-32602, audit `url_refused`) and never reach Playwright MCP or a
+loopback listener.
+E2E-78 (RAA V1 security review): Playwright file arguments (`filename` of screenshots and snapshots) are refused and hidden;
+each wrapper and its Playwright MCP server run in a private `raa-session-*` directory removed with the session, with the
+gateway's environment reduced to its allowlist.
+E2E-79 (RAA V1 security review): against the real Playwright MCP, requests other than ping, tools/list and tools/call
+get -32601, other notifications than `notifications/initialized` are dropped, client responses get 400, each audited as a
+refusal; an `initialize` advertising roots, sampling and elicitation still opens a working session.
 
 ## Expected failures
 

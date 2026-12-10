@@ -18,19 +18,20 @@ use passless_core::agent::protocol::{
 };
 use passless_core::agent::{
     AgentConfig, AgentMode, AgentProfileConfig, BrowserLeaseId, BrowserScope, DaemonStatus,
-    GrantId, PrincipalSessionId, ProfileId,
+    ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId, SessionEndReason,
 };
 use passless_core::config::SecurityConfig;
 
 use super::audit::AuditGate;
 use super::audit_events::{
-    BackendKind, DaemonStartBuilder, DaemonStopBuilder, FailReason, ProfileCreateBuilder,
-    ProfileFailBuilder, RevokeReason, StopReason,
+    BackendKind, DaemonStartBuilder, DaemonStopBuilder, FailReason, PrincipalExitBuilder,
+    PrincipalLaunchBuilder, ProfileCreateBuilder, ProfileFailBuilder, RevokeReason, StopReason,
 };
 use super::backend::CredentialBackendHandle;
 use super::browser::{BrowserConfig, BrowserProcessManager, Clock, SystemClock};
 use super::escalation::{
-    EscalationDeps, EscalationService, Prompter, StoreGrantWriter, UnavailablePrompter,
+    EscalationDeps, EscalationService, HeadlessPrompter, Prompter, StoreGrantWriter,
+    UnavailablePrompter,
 };
 use super::granted_rules::GrantedRulesStore;
 use super::ipc::{AdminHandler, IpcServer, PrincipalHandler, ProfileAccess, RuntimeDir};
@@ -72,6 +73,9 @@ pub struct RuntimeStartParams<'a> {
     pub config_source: Option<AgentConfigSource>,
     /// `PASSLESS_INTERACTION_MODE=automatic` is in force for the human path (R19).
     pub human_path_automatic: bool,
+    /// The daemon runs agents-only (ADR 0015): no human authenticator and no one to ask, so every
+    /// escalation is refused with `headless`.
+    pub agents_only: bool,
 }
 
 /// The configuration file a policy reload re-reads and validates (ADR 0014 section 6.4).
@@ -115,22 +119,29 @@ fn open_granted_rules(agent_config: &AgentConfig) -> GrantedRulesStore {
 /// The escalation coordinator (ADR 0014 section 8): prompts go to `agents.notify_user` through
 /// the privilege-dropping prompt child. A daemon that cannot reach any session bus
 /// (`escalation_unavailable_reason`) refuses every escalation with `escalation_unavailable`
-/// without prompting.
+/// without prompting. An agents-only daemon (ADR 0015) refuses every escalation with `headless`
+/// and never resolves a session bus.
 fn build_escalation_service(
     agent_config: &AgentConfig,
     daemon_uid: u32,
+    agents_only: bool,
     audit_gate: Arc<AuditGate>,
     granted_rules: Arc<GrantedRulesStore>,
     policy_runtime: Arc<PolicyRuntime>,
 ) -> Arc<EscalationService> {
-    let prompter: Arc<dyn Prompter> = match agent_config.escalation_unavailable_reason(daemon_uid) {
-        Some(reason) => {
-            warn!("agent escalation unavailable: {}", reason);
-            Arc::new(UnavailablePrompter::new(reason))
+    let prompter: Arc<dyn Prompter> = if agents_only {
+        info!("agents-only mode: `request` rules are refused (headless) without a prompt");
+        Arc::new(HeadlessPrompter)
+    } else {
+        match agent_config.escalation_unavailable_reason(daemon_uid) {
+            Some(reason) => {
+                warn!("agent escalation unavailable: {}", reason);
+                Arc::new(UnavailablePrompter::new(reason))
+            }
+            None => Arc::new(NotificationPrompter::new(Arc::new(ProcessSpawner::new(
+                agent_config.notify_user.clone(),
+            )))),
         }
-        None => Arc::new(NotificationPrompter::new(Arc::new(ProcessSpawner::new(
-            agent_config.notify_user.clone(),
-        )))),
     };
     EscalationService::new(EscalationDeps {
         audit: audit_gate,
@@ -143,6 +154,17 @@ fn build_escalation_service(
         cooldown: agent_config.escalation_cooldown(),
         epoch: policy_runtime,
     })
+}
+
+/// A finished process's exit code, or the signal that ended it.
+fn exit_parts(exit_status: Option<std::process::ExitStatus>) -> (Option<i32>, Option<i32>) {
+    match exit_status {
+        Some(status) => match status.code() {
+            Some(code) => (Some(code), None),
+            None => (None, status.signal()),
+        },
+        None => (None, None),
+    }
 }
 
 fn granted_rules_error(error: super::granted_rules::GrantStoreError) -> ProtocolError {
@@ -244,6 +266,24 @@ fn close_leases_by_id(
     }
 }
 
+/// Revoke the session grants of a closed lease and return the principal sessions they belonged
+/// to, so the caller can drop those sessions' pre-approvals. A grant the registries no longer
+/// hold (a policy reload replaced them) or that already expired is ignored: the slot is free
+/// either way. Takes the policy-grants lock (70) per call, never nested.
+fn revoke_grants_of_closed_lease(
+    policy_runtime: &PolicyRuntime,
+    grants: &[GrantId],
+) -> Vec<PrincipalSessionId> {
+    let mut principals = Vec::new();
+    for grant_id in grants {
+        if let Some(principal) = policy_runtime.grant_principal_session(grant_id) {
+            principals.push(principal);
+        }
+        let _ = policy_runtime.revoke_grant_by_id(grant_id);
+    }
+    principals
+}
+
 /// Revoke, terminate and clean up one lease and audit it (ADR 0014 section 12):
 /// `browser_lease.revoke` with `reason`, then `browser_lease.cleanup` (and `quarantine` when the
 /// cleanup found a problem). A lease that is already gone writes nothing, so each teardown is
@@ -257,9 +297,12 @@ fn close_lease_audited(
     reason: RevokeReason,
 ) {
     sign_registry.revoke_by_lease(lease_id.as_str());
+    let external_principal = browser_mgr.external_principal(lease_id);
     if browser_mgr.revoke(lease_id).is_ok() {
         let _ = audit_gate.record(
-            super::audit_events::BrowserLeaseRevokeBuilder::new(lease_id.clone(), reason).build(),
+            super::audit_events::BrowserLeaseRevokeBuilder::new(lease_id.clone(), reason)
+                .build()
+                .attributed_to(external_principal.as_ref()),
         );
     }
     let _ = browser_mgr.terminate(lease_id);
@@ -273,6 +316,7 @@ fn finish_lease_audited(
     browser_mgr: &mut BrowserProcessManager,
     lease_id: &BrowserLeaseId,
 ) {
+    let external_principal = browser_mgr.external_principal(lease_id);
     let quarantine = match browser_mgr.cleanup(lease_id) {
         Ok(super::browser::CleanupSafety::Clean) => None,
         Ok(super::browser::CleanupSafety::Quarantined { .. }) => {
@@ -287,12 +331,16 @@ fn finish_lease_audited(
             return;
         }
     };
-    let _ = audit_gate
-        .record(super::audit_events::BrowserLeaseCleanupBuilder::new(lease_id.clone()).build());
+    let _ = audit_gate.record(
+        super::audit_events::BrowserLeaseCleanupBuilder::new(lease_id.clone())
+            .build()
+            .attributed_to(external_principal.as_ref()),
+    );
     if let Some(reason) = quarantine {
         let _ = audit_gate.record(
             super::audit_events::BrowserLeaseQuarantineBuilder::new(lease_id.clone(), reason)
-                .build(),
+                .build()
+                .attributed_to(external_principal.as_ref()),
         );
     }
     browser_mgr.remove(lease_id);
@@ -325,7 +373,8 @@ fn retire_dead_lease_audited(
             super::audit_events::BrowserLeaseExpireBuilder::new(lease_id.clone()).build()
         }
     };
-    let _ = audit_gate.record(event);
+    let _ =
+        audit_gate.record(event.attributed_to(browser_mgr.external_principal(lease_id).as_ref()));
     finish_lease_audited(audit_gate, browser_mgr, lease_id);
 }
 
@@ -335,11 +384,13 @@ fn audit_lease_launch(
     lease_id: &BrowserLeaseId,
     profile_id: &ProfileId,
     cdp_expose: passless_core::agent::config::CdpExposeMode,
+    external_principal: Option<&ExternalPrincipal>,
 ) {
     let _ = audit_gate.record(
         super::audit_events::BrowserLeaseLaunchBuilder::new(lease_id.clone(), profile_id.clone())
             .with_cdp_expose(cdp_expose.to_string())
-            .build(),
+            .build()
+            .attributed_to(external_principal),
     );
 }
 
@@ -896,6 +947,9 @@ pub struct ManagedPrincipalSession {
     pub created_at: Instant,
     pub deadline: Instant,
     pub client_pid: i32,
+    /// Who the admin client asserted is behind the session (`LaunchPrincipal`'s
+    /// `external_principal`): every audit record of the session carries it.
+    pub external_principal: Option<ExternalPrincipal>,
 }
 
 impl std::fmt::Debug for ManagedPrincipalSession {
@@ -908,8 +962,17 @@ impl std::fmt::Debug for ManagedPrincipalSession {
             .field("created_at", &self.created_at)
             .field("deadline", &self.deadline)
             .field("client_pid", &self.client_pid)
+            .field("external_principal", &self.external_principal)
             .finish()
     }
+}
+
+/// A principal session taken out of its slot by the reaper, its end already recorded.
+struct EndedSession {
+    profile_id: ProfileId,
+    managed: ManagedPrincipalSession,
+    exit_status: Option<std::process::ExitStatus>,
+    reason: SessionEndReason,
 }
 
 pub struct CompletedSession {
@@ -970,6 +1033,7 @@ impl AgentRuntime {
         shutdown: Arc<AtomicBool>,
         config_source: Option<AgentConfigSource>,
         human_path_automatic: bool,
+        agents_only: bool,
     ) -> Result<Arc<Self>, RuntimeError> {
         Self::start_with_factories(RuntimeStartParams {
             human_storage,
@@ -982,6 +1046,7 @@ impl AgentRuntime {
             shutdown,
             config_source,
             human_path_automatic,
+            agents_only,
         })
     }
 
@@ -997,6 +1062,7 @@ impl AgentRuntime {
             shutdown,
             config_source,
             human_path_automatic,
+            agents_only,
         } = params;
         // R19 (ADR 0014 section 7): with the human path approving its own prompts, a request
         // that reached the native path would be signed silently. Refused before anything starts;
@@ -1042,6 +1108,7 @@ impl AgentRuntime {
         let escalation = build_escalation_service(
             agent_config,
             daemon_uid,
+            agents_only,
             audit_gate.clone(),
             granted_rules.clone(),
             policy_runtime.clone(),
@@ -1311,16 +1378,16 @@ impl AgentRuntime {
 
         let sign_registry = Arc::new(SignContextRegistry::new());
         {
-            // A revoked lease drops the pre-approvals of the principal session its grant belongs
-            // to (ADR 0014 amendment section 2.3). Called with no registry lock held: policy
-            // grants (70), then the escalation mutex (80) and the audit gate (90).
+            // A closed lease frees its session grants' cap slots at once (a dead browser must
+            // not hold signing authority or a `max_concurrent_grants` slot until its TTL), and
+            // drops the pre-approvals of the principal sessions they belonged to (ADR 0014
+            // amendment section 2.3). Called with no registry lock held: policy grants (70),
+            // then the escalation mutex (80) and the audit gate (90).
             let policy_runtime = policy_runtime.clone();
             let escalation = escalation.clone();
             sign_registry.set_lease_observer(Box::new(move |grants| {
-                for grant_id in grants {
-                    if let Some(principal) = policy_runtime.grant_principal_session(grant_id) {
-                        escalation.lease_revoked(&principal);
-                    }
+                for principal in revoke_grants_of_closed_lease(&policy_runtime, grants) {
+                    escalation.lease_revoked(&principal);
                 }
             }));
         }
@@ -1985,8 +2052,15 @@ impl AgentRuntime {
         lease_id: &BrowserLeaseId,
         profile_id: &ProfileId,
         config: &BrowserConfig,
+        external_principal: Option<&ExternalPrincipal>,
     ) {
-        audit_lease_launch(&self.audit_gate, lease_id, profile_id, config.cdp_expose);
+        audit_lease_launch(
+            &self.audit_gate,
+            lease_id,
+            profile_id,
+            config.cdp_expose,
+            external_principal,
+        );
     }
 
     fn revoke_sign_context_for_lease(&self, lease_id: &BrowserLeaseId) {
@@ -2129,6 +2203,7 @@ impl AgentRuntime {
         &self,
         profile_id: &ProfileId,
         command: &[String],
+        external_principal: Option<&ExternalPrincipal>,
         cred: &PeerCred,
         ctx: &super::ipc::AdminRequestContext,
     ) -> Result<AdminResponse, ProtocolError> {
@@ -2262,6 +2337,21 @@ impl AgentRuntime {
             },
         );
 
+        // The launch is on the record before the session exists: if it cannot be, the process
+        // goes again (dropping its session kills it) and the launch fails.
+        let launch =
+            PrincipalLaunchBuilder::new(&session_id, profile_id.clone(), session.identity.uid)
+                .build()
+                .attributed_to(external_principal);
+        if let Err(e) = self.audit_gate.record(launch) {
+            drop(session);
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                format!("audit record for the principal launch failed: {}", e),
+                RecommendedAction::Abort,
+            ));
+        }
+
         sessions.push(ManagedPrincipalSession {
             session_id: session_id.clone(),
             profile_id: profile_id.clone(),
@@ -2270,12 +2360,19 @@ impl AgentRuntime {
             created_at: now,
             deadline,
             client_pid: cred.pid,
+            external_principal: external_principal.cloned(),
         });
 
-        info!(
-            "Launched principal session {} for profile {} (pid {})",
-            session_id, profile_id, pid
-        );
+        match external_principal {
+            Some(external) => info!(
+                "Launched principal session {} for profile {} (pid {}) for {}",
+                session_id, profile_id, pid, external
+            ),
+            None => info!(
+                "Launched principal session {} for profile {} (pid {})",
+                session_id, profile_id, pid
+            ),
+        }
 
         Ok(AdminResponse::PrincipalLaunched(
             PrincipalLaunchedResponse {
@@ -2306,7 +2403,12 @@ impl AgentRuntime {
                 RecommendedAction::FixRequest,
             ));
         }
-        let terminating = std::mem::take(&mut *sessions);
+        // Recorded before the processes are stopped, so their ends always have a reason.
+        let terminating = Self::end_all_sessions_in_slot(
+            &self.completed_sessions,
+            &mut sessions,
+            SessionEndReason::Terminated,
+        );
         drop(sessions);
 
         for mut managed in terminating {
@@ -2319,18 +2421,13 @@ impl AgentRuntime {
             if let Some(profile) = self.profiles.get(profile_id) {
                 self.cleanup_browser_for_session(profile, &managed.session_id);
             }
-            // Recorded before the process is stopped, so its end always has a reason.
-            self.record_session_end(
-                &managed.session_id,
-                None,
-                passless_core::agent::SessionEndReason::Terminated,
-            );
             let exit_status = managed.session.terminate(TERMINATE_TIMEOUT);
             self.record_session_end(
                 &managed.session_id,
                 exit_status,
                 passless_core::agent::SessionEndReason::Terminated,
             );
+            self.audit_principal_exit(&managed, exit_status, SessionEndReason::Terminated);
         }
 
         Ok(AdminResponse::PrincipalTerminated)
@@ -2358,20 +2455,22 @@ impl AgentRuntime {
                     found = true;
                     match sessions[pos].session.child.try_wait() {
                         Ok(Some(status)) => {
-                            let managed = sessions.remove(pos);
+                            let managed = Self::end_session_in_slot(
+                                &self.completed_sessions,
+                                &mut sessions,
+                                pos,
+                                Some(status),
+                                SessionEndReason::Exited,
+                            );
                             drop(sessions);
-                            let (exit_code, signal) = if let Some(code) = status.code() {
-                                (Some(code), None)
-                            } else {
-                                (None, status.signal())
-                            };
+                            let (exit_code, signal) = exit_parts(Some(status));
                             if let Some(profile) = self.profiles.get(profile_id) {
                                 self.cleanup_browser_for_session(profile, session_id);
                             }
-                            self.record_session_end(
-                                &managed.session_id,
+                            self.audit_principal_exit(
+                                &managed,
                                 Some(status),
-                                passless_core::agent::SessionEndReason::Exited,
+                                SessionEndReason::Exited,
                             );
                             return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
                                 running: false,
@@ -2393,7 +2492,10 @@ impl AgentRuntime {
             }
 
             if !found {
-                let mut completed_map = self.completed_sessions.lock().unwrap();
+                let mut completed_map = super::lock_order::lock(
+                    &self.completed_sessions,
+                    super::lock_order::LockLevel::CompletedSessions,
+                );
                 if let Some(completed) = completed_map.remove(&session_id.to_string()) {
                     return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
                         running: false,
@@ -2452,14 +2554,47 @@ impl AgentRuntime {
     }
 
     fn reap_expired_sessions(&self) {
-        use passless_core::agent::SessionEndReason;
+        let ended = Self::take_ended_sessions(
+            &self.managed_sessions,
+            &self.completed_sessions,
+            Instant::now(),
+        );
+        for EndedSession {
+            profile_id,
+            managed,
+            exit_status,
+            reason,
+        } in ended
+        {
+            let session_id = managed.session_id.clone();
+            let external_principal = managed.external_principal.clone();
+            // Now the process may go (dropping the session kills it).
+            drop(managed);
 
-        let now = Instant::now();
-        // The sessions stay alive (their processes unkilled) until their end is recorded, so a
-        // client that sees the process go can always ask why (`SessionEnd`).
-        let mut to_reap: Vec<(ProfileId, ManagedPrincipalSession, SessionEndReason)> = Vec::new();
+            if let Some(profile) = self.profiles.get(&profile_id) {
+                self.cleanup_browser_for_session(profile, &session_id);
+            }
+            self.record_principal_exit(
+                &session_id,
+                &profile_id,
+                external_principal.as_ref(),
+                exit_status,
+                reason,
+            );
+        }
+    }
 
-        for (profile_id, session_slot) in &self.managed_sessions {
+    /// Take the exited, expired and orphaned sessions out of their slots, each one's end recorded
+    /// by [`Self::end_session_in_slot`]. The sessions stay alive (their processes unkilled) until
+    /// the caller drops them, so a client that sees the process go can always ask why
+    /// (`SessionEnd`).
+    fn take_ended_sessions(
+        managed_sessions: &BTreeMap<ProfileId, Mutex<Vec<ManagedPrincipalSession>>>,
+        completed_sessions: &Mutex<BTreeMap<String, CompletedSession>>,
+        now: Instant,
+    ) -> Vec<EndedSession> {
+        let mut ended = Vec::new();
+        for (profile_id, session_slot) in managed_sessions {
             let mut sessions =
                 super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
             let mut index = 0;
@@ -2491,23 +2626,97 @@ impl AgentRuntime {
                 };
 
                 if let Some(reason) = reason {
-                    to_reap.push((profile_id.clone(), sessions.remove(index), reason));
+                    let exit_status = sessions[index].session.child.try_wait().ok().flatten();
+                    let managed = Self::end_session_in_slot(
+                        completed_sessions,
+                        &mut sessions,
+                        index,
+                        exit_status,
+                        reason,
+                    );
+                    ended.push(EndedSession {
+                        profile_id: profile_id.clone(),
+                        managed,
+                        exit_status,
+                        reason,
+                    });
                 } else {
                     index += 1;
                 }
             }
         }
+        ended
+    }
 
-        for (profile_id, mut taken, reason) in to_reap {
-            let exit_status = taken.session.child.try_wait().ok().flatten();
-            let session_id = taken.session_id.clone();
-            self.record_session_end(&session_id, exit_status, reason);
-            // Now the process may go (dropping the session kills it).
-            drop(taken);
+    /// Take the session at `pos` out of its slot `sessions` (whose lock the caller holds), its end
+    /// recorded first in the same critical section. `WaitPrincipal` and `SessionEnd` look in the
+    /// slot and then among the ended sessions, so a session is always in one or the other: a
+    /// session that left its slot before its end was recorded was briefly in neither, and a
+    /// launcher waiting on it got `not_found` for a principal that had simply exited.
+    fn end_session_in_slot(
+        completed_sessions: &Mutex<BTreeMap<String, CompletedSession>>,
+        sessions: &mut Vec<ManagedPrincipalSession>,
+        pos: usize,
+        exit_status: Option<std::process::ExitStatus>,
+        reason: SessionEndReason,
+    ) -> ManagedPrincipalSession {
+        Self::record_end(
+            completed_sessions,
+            &sessions[pos].session_id,
+            exit_status,
+            reason,
+        );
+        sessions.remove(pos)
+    }
 
-            if let Some(profile) = self.profiles.get(&profile_id) {
-                self.cleanup_browser_for_session(profile, &session_id);
-            }
+    /// Every session of the slot `sessions` (whose lock the caller holds), each one's end recorded
+    /// with `reason` and no exit status yet ([`Self::end_session_in_slot`]).
+    fn end_all_sessions_in_slot(
+        completed_sessions: &Mutex<BTreeMap<String, CompletedSession>>,
+        sessions: &mut Vec<ManagedPrincipalSession>,
+        reason: SessionEndReason,
+    ) -> Vec<ManagedPrincipalSession> {
+        for managed in sessions.iter() {
+            Self::record_end(completed_sessions, &managed.session_id, None, reason);
+        }
+        std::mem::take(sessions)
+    }
+
+    /// The `principal.exit` record of `managed`, written once, when the session has left
+    /// `managed_sessions` and its browsers are cleaned up. Takes only the audit gate.
+    fn audit_principal_exit(
+        &self,
+        managed: &ManagedPrincipalSession,
+        exit_status: Option<std::process::ExitStatus>,
+        reason: SessionEndReason,
+    ) {
+        self.record_principal_exit(
+            &managed.session_id,
+            &managed.profile_id,
+            managed.external_principal.as_ref(),
+            exit_status,
+            reason,
+        );
+    }
+
+    fn record_principal_exit(
+        &self,
+        session_id: &PrincipalSessionId,
+        profile_id: &ProfileId,
+        external_principal: Option<&ExternalPrincipal>,
+        exit_status: Option<std::process::ExitStatus>,
+        reason: SessionEndReason,
+    ) {
+        let (exit_code, signal) = exit_parts(exit_status);
+        let event = PrincipalExitBuilder::new(session_id, profile_id.clone(), reason.into())
+            .status(exit_code, signal)
+            .build()
+            .attributed_to(external_principal);
+        if let Err(e) = self.audit_gate.record(event) {
+            warn!(
+                "principal session {}: principal.exit could not be audited: {}",
+                session_id, e
+            );
         }
     }
 
@@ -2517,16 +2726,22 @@ impl AgentRuntime {
         &self,
         session_id: &PrincipalSessionId,
         exit_status: Option<std::process::ExitStatus>,
-        reason: passless_core::agent::SessionEndReason,
+        reason: SessionEndReason,
     ) {
-        let (exit_code, signal) = match exit_status {
-            Some(status) => match status.code() {
-                Some(code) => (Some(code), None),
-                None => (None, status.signal()),
-            },
-            None => (None, None),
-        };
-        let mut completed_map = self.completed_sessions.lock().unwrap();
+        Self::record_end(&self.completed_sessions, session_id, exit_status, reason);
+    }
+
+    fn record_end(
+        completed_sessions: &Mutex<BTreeMap<String, CompletedSession>>,
+        session_id: &PrincipalSessionId,
+        exit_status: Option<std::process::ExitStatus>,
+        reason: SessionEndReason,
+    ) {
+        let (exit_code, signal) = exit_parts(exit_status);
+        let mut completed_map = super::lock_order::lock(
+            completed_sessions,
+            super::lock_order::LockLevel::CompletedSessions,
+        );
         Self::prune_completed_before_insert(&mut completed_map);
         completed_map.insert(
             session_id.to_string(),
@@ -2559,7 +2774,10 @@ impl AgentRuntime {
                 ));
             }
         }
-        let completed_map = self.completed_sessions.lock().unwrap();
+        let completed_map = super::lock_order::lock(
+            &self.completed_sessions,
+            super::lock_order::LockLevel::CompletedSessions,
+        );
         match completed_map.get(&session_id.to_string()) {
             Some(completed) => Ok(AdminResponse::SessionEnd(
                 passless_core::agent::SessionEndResponse {
@@ -2576,29 +2794,32 @@ impl AgentRuntime {
     }
 
     fn prune_completed_sessions(&self) {
-        let mut completed_map = self.completed_sessions.lock().unwrap();
+        let mut completed_map = super::lock_order::lock(
+            &self.completed_sessions,
+            super::lock_order::LockLevel::CompletedSessions,
+        );
         Self::prune_completed_before_insert(&mut completed_map);
     }
 
     fn shutdown_all_sessions(&self) {
         for (profile_id, session_slot) in &self.managed_sessions {
-            let ending: Vec<ManagedPrincipalSession> =
-                super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession)
-                    .drain(..)
-                    .collect();
+            let ending = Self::end_all_sessions_in_slot(
+                &self.completed_sessions,
+                &mut super::lock_order::lock(
+                    session_slot,
+                    super::lock_order::LockLevel::ManagedSession,
+                ),
+                SessionEndReason::DaemonShutdown,
+            );
             for managed in ending {
                 info!(
                     "Shutting down principal session {} for profile {}",
                     managed.session_id, profile_id
                 );
-                self.record_session_end(
-                    &managed.session_id,
-                    None,
-                    passless_core::agent::SessionEndReason::DaemonShutdown,
-                );
                 if let Some(profile) = self.profiles.get(profile_id) {
                     self.cleanup_browser_for_session(profile, &managed.session_id);
                 }
+                self.audit_principal_exit(&managed, None, SessionEndReason::DaemonShutdown);
                 drop(managed.session);
             }
         }
@@ -2707,6 +2928,7 @@ impl AgentRuntime {
         &self,
         profile_id: &ProfileId,
         session_id: &PrincipalSessionId,
+        external_principal: Option<&ExternalPrincipal>,
         request_json: &str,
         timeout_ms: u32,
         profile: &ProfileRuntime,
@@ -2752,7 +2974,8 @@ impl AgentRuntime {
                         &cdp_method,
                         super::audit_events::BrowserControlOutcome::Denied,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 return Err(refused);
             }
@@ -2765,7 +2988,8 @@ impl AgentRuntime {
                 &cdp_method,
                 super::audit_events::BrowserControlOutcome::Requested,
             )
-            .build(),
+            .build()
+            .attributed_to(external_principal),
         );
 
         if pre_audit.is_err() {
@@ -2798,7 +3022,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 return Err(ProtocolError::new(
                     ErrorCode::Forbidden,
@@ -2816,7 +3041,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthorized,
@@ -2845,7 +3071,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Ok(PrincipalResponse::BrowserControl {
                     messages: cdp_result.messages,
@@ -2860,7 +3087,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Err(ProtocolError::new(
                     ErrorCode::Internal,
@@ -2877,7 +3105,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Err(ProtocolError::new(
                     ErrorCode::Forbidden,
@@ -2896,7 +3125,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Err(ProtocolError::new(
                     ErrorCode::Forbidden,
@@ -2913,7 +3143,8 @@ impl AgentRuntime {
                         &cdp_method,
                         outcome,
                     )
-                    .build(),
+                    .build()
+                    .attributed_to(external_principal),
                 );
                 Err(ProtocolError::new(
                     ErrorCode::Internal,
@@ -3112,6 +3343,10 @@ impl AgentRuntime {
                     profile_config,
                     grants.as_deref(),
                     store_view,
+                    Some(
+                        self.escalation
+                            .wildcard_registration_prompts_used(profile_id),
+                    ),
                 ));
             }
         }
@@ -3177,10 +3412,15 @@ impl AgentRuntime {
         self.cleanup_all_browsers_for_profile(profile, RevokeReason::AdminRevoked);
 
         if let Some(session_slot) = self.managed_sessions.get(profile_id) {
-            let ending: Vec<ManagedPrincipalSession> =
-                super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession)
-                    .drain(..)
-                    .collect();
+            // Recorded before the processes are killed, so their ends always have a reason.
+            let ending = Self::end_all_sessions_in_slot(
+                &self.completed_sessions,
+                &mut super::lock_order::lock(
+                    session_slot,
+                    super::lock_order::LockLevel::ManagedSession,
+                ),
+                SessionEndReason::ProfileDisabled,
+            );
             for managed in ending {
                 info!(
                     "Disabling profile '{}' terminates session {} (pid {})",
@@ -3188,12 +3428,7 @@ impl AgentRuntime {
                     managed.session_id,
                     managed.session.child.id()
                 );
-                // Recorded before the process is killed, so its end always has a reason.
-                self.record_session_end(
-                    &managed.session_id,
-                    None,
-                    passless_core::agent::SessionEndReason::ProfileDisabled,
-                );
+                self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
                 drop(managed.session);
             }
         }
@@ -3917,6 +4152,7 @@ impl AgentRuntime {
                     pid: managed.session.child.id(),
                     created_at,
                     expires_at,
+                    external_principal: managed.external_principal.clone(),
                 });
             }
         }
@@ -3960,6 +4196,7 @@ impl AgentRuntime {
                         pid: managed.session.child.id(),
                         created_at,
                         expires_at,
+                        external_principal: managed.external_principal.clone(),
                     },
                 ));
             }
@@ -3983,7 +4220,14 @@ impl AgentRuntime {
                 .iter()
                 .position(|managed| managed.session_id == *session_id)
             {
-                let managed = sessions.remove(pos);
+                // Recorded before the process is killed, so its end always has a reason.
+                let managed = Self::end_session_in_slot(
+                    &self.completed_sessions,
+                    &mut sessions,
+                    pos,
+                    None,
+                    SessionEndReason::Revoked,
+                );
                 drop(sessions);
                 info!(
                     "Revoking session {} for profile {} (pid {})",
@@ -3996,19 +4240,14 @@ impl AgentRuntime {
                     session_id.clone(),
                     profile_id.clone(),
                 )
-                .build();
+                .build()
+                .attributed_to(managed.external_principal.as_ref());
                 let _ = self.audit_gate.record(revoke_event);
-
-                // Recorded before the process is killed, so its end always has a reason.
-                self.record_session_end(
-                    session_id,
-                    None,
-                    passless_core::agent::SessionEndReason::Revoked,
-                );
 
                 if let Some(profile) = self.profiles.get(profile_id) {
                     self.cleanup_browser_for_session(profile, session_id);
                 }
+                self.audit_principal_exit(&managed, None, SessionEndReason::Revoked);
 
                 drop(managed.session);
                 return Ok(AdminResponse::SessionRevoked);
@@ -4250,7 +4489,7 @@ impl AgentRuntime {
                 ));
             }
         };
-        self.audit_launch(&lease_id, profile_id, &config);
+        self.audit_launch(&lease_id, profile_id, &config, None);
 
         // The registration bearer lives and dies with the browser lease.
         if let Err(e) = self
@@ -4361,6 +4600,7 @@ impl AgentRuntime {
                     .as_ref()
                     .map(|ttl| ttl.as_secs())
                     .unwrap_or(300),
+                external_principal: None,
             };
             let grant_request = self
                 .policy_runtime
@@ -4499,7 +4739,14 @@ impl AdminHandler for AgentRuntime {
             AdminRequest::LaunchPrincipal {
                 profile_id,
                 command,
-            } => self.handle_launch_principal(profile_id, command, cred, ctx),
+                external_principal,
+            } => self.handle_launch_principal(
+                profile_id,
+                command,
+                external_principal.as_ref(),
+                cred,
+                ctx,
+            ),
             AdminRequest::TerminatePrincipal { profile_id } => {
                 self.handle_terminate_principal(profile_id)
             }
@@ -4719,6 +4966,7 @@ impl PrincipalHandler for AgentRuntime {
                 &profile_id,
                 &managed.session_id,
                 &managed.process_digest,
+                managed.external_principal.as_ref(),
                 start_url.as_deref(),
                 *headed,
                 *direct_cdp,
@@ -4730,6 +4978,7 @@ impl PrincipalHandler for AgentRuntime {
             } => self.handle_browser_control(
                 &profile_id,
                 &managed.session_id,
+                managed.external_principal.as_ref(),
                 request_json,
                 *timeout_ms,
                 profile,
@@ -4743,6 +4992,7 @@ impl PrincipalHandler for AgentRuntime {
                 let requester = pre_request::Requester {
                     session_id: managed.session_id.clone(),
                     deadline: managed.deadline,
+                    external_principal: managed.external_principal.clone(),
                 };
                 drop(sessions);
                 self.handle_request_access(
@@ -5056,6 +5306,42 @@ mod tests {
     }
 
     // --- P5: reload re-reads and validates the configuration file (ADR 0014 section 6.4) ---
+
+    /// Closing a browser lease revokes its session grant at once (a dead browser must not hold
+    /// signing authority or a `max_concurrent_grants` slot until its TTL) and reports the
+    /// principal session so its pre-approvals can be dropped.
+    #[test]
+    fn closing_a_lease_revokes_its_grant_and_frees_the_slot() {
+        let (_dir, _source, _config, runtime) = reload_fixture();
+        let pid = ProfileId::new("coding").unwrap();
+        let session = PrincipalSessionId::new();
+        let request = runtime
+            .admin_request_session_grant(
+                crate::agent::grant::GrantRequestParams {
+                    profile_id: pid.clone(),
+                    session_id: session.clone(),
+                    principal_digest: [7u8; 32],
+                    rp_ids: vec!["example.com".to_string()],
+                    credentials: Vec::new(),
+                    requested_ttl_secs: 3600,
+                    external_principal: None,
+                },
+                true,
+            )
+            .unwrap();
+        let grant_id = runtime
+            .admin_approve_grant(&request, &crate::agent::identity::admin_authority())
+            .unwrap();
+        assert_eq!(runtime.active_grant_count_for_profile(&pid), 1);
+
+        let principals = revoke_grants_of_closed_lease(&runtime, std::slice::from_ref(&grant_id));
+        assert_eq!(principals, vec![session]);
+        assert_eq!(runtime.active_grant_count_for_profile(&pid), 0);
+
+        // A second close is harmless: the slot stays free.
+        let _ = revoke_grants_of_closed_lease(&runtime, std::slice::from_ref(&grant_id));
+        assert_eq!(runtime.active_grant_count_for_profile(&pid), 0);
+    }
 
     fn write_agent_config(path: &std::path::Path, audit: &std::path::Path, extra: &str) {
         std::fs::write(
@@ -5823,7 +6109,7 @@ register = "deny"
         let profile = ProfileId::new("test-profile").unwrap();
         let lease_id = BrowserLeaseId::new();
 
-        audit_lease_launch(&audit_gate, &lease_id, &profile, CdpExposeMode::Pipe);
+        audit_lease_launch(&audit_gate, &lease_id, &profile, CdpExposeMode::Pipe, None);
 
         let launches = lease_records(&audit_dir, "browser_lease.launch");
         assert_eq!(launches.len(), 1, "{launches:?}");
@@ -5925,5 +6211,96 @@ register = "deny"
         assert_eq!(lease_records(&audit_dir, "browser_lease.cleanup").len(), 1);
         assert!(manager.snapshot(&lease_id).is_none(), "the lease is gone");
         assert!(manager.check_expired().is_empty(), "an expiry is seen once");
+    }
+
+    /// A principal session that has already exited (`true`), as the runtime holds it.
+    fn exited_managed_session(profile: &ProfileId) -> ManagedPrincipalSession {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let pid = child.id() as i32;
+        let now = Instant::now();
+        ManagedPrincipalSession {
+            session_id: PrincipalSessionId::new(),
+            profile_id: profile.clone(),
+            session: super::super::launcher::PrincipalSession {
+                child,
+                capability: super::super::launcher::SessionCapability::generate(),
+                identity: super::super::launcher::PeerIdentity::new(
+                    unsafe { libc::getuid() },
+                    unsafe { libc::getgid() },
+                    pid,
+                    0,
+                    String::new(),
+                    super::super::launcher::NamespaceInodes::new(0, 0, 0),
+                ),
+                pidfd: None,
+                proc_root: PathBuf::from("/proc"),
+            },
+            process_digest: super::super::identity::ProcessIdentityDigest::compute(0, 0, 0, &[]),
+            created_at: now,
+            deadline: now + Duration::from_secs(3600),
+            client_pid: std::process::id() as i32,
+            external_principal: None,
+        }
+    }
+
+    /// CI flake of E2E-67: the launcher of a principal that exited at once got `not_found` from
+    /// `WaitPrincipal`, because the reaper took the session out of its slot and recorded its end
+    /// only after releasing the slot. Here the reaper finds the end table held: whatever it does
+    /// until it can record the end, the session must still be in its slot (it holds the slot
+    /// meanwhile), never in neither place.
+    #[test]
+    fn a_reaped_session_stays_in_its_slot_until_its_end_is_recorded() {
+        let profile = ProfileId::new("coding").unwrap();
+        let managed = exited_managed_session(&profile);
+        let session_id = managed.session_id.clone();
+        let slots = BTreeMap::from([(profile.clone(), Mutex::new(vec![managed]))]);
+        let completed = Mutex::new(BTreeMap::new());
+
+        let ended = std::thread::scope(|scope| {
+            let held = completed.lock().unwrap();
+            let reaper = scope
+                .spawn(|| AgentRuntime::take_ended_sessions(&slots, &completed, Instant::now()));
+
+            let slot = &slots[&profile];
+            let in_slot = |sessions: &Vec<ManagedPrincipalSession>| {
+                sessions.iter().any(|m| m.session_id == session_id)
+            };
+            // Until the reaper has the slot, then for a while after: the session never leaves it
+            // while its end cannot be recorded.
+            let started = Instant::now();
+            let mut reaper_since: Option<Instant> = None;
+            loop {
+                match slot.try_lock() {
+                    Ok(sessions) => assert!(
+                        in_slot(&sessions),
+                        "the session left its slot before its end was recorded"
+                    ),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let since = *reaper_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(100) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => panic!("{e}"),
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the reaper never took the slot"
+                );
+                std::thread::yield_now();
+            }
+            drop(held);
+            reaper.join().unwrap()
+        });
+
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].managed.session_id, session_id);
+        assert_eq!(ended[0].reason, SessionEndReason::Exited);
+        assert!(slots[&profile].lock().unwrap().is_empty());
+        let completed = completed.lock().unwrap();
+        let end = &completed[&session_id.to_string()];
+        assert_eq!(end.reason, SessionEndReason::Exited);
+        assert_eq!((end.exit_code, end.signal), (Some(0), None));
     }
 }

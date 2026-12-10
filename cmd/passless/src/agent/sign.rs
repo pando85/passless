@@ -1124,6 +1124,12 @@ pub(crate) fn escalation_refusal_error(
             "escalation is unavailable: policy requires approval and no prompt can be shown",
             RecommendedAction::FixRequest,
         ),
+        EscalationRefusal::Headless => ProtocolError::new(
+            ErrorCode::Forbidden,
+            "escalation is unavailable: the daemon runs agents-only, so a `request` rule fails \
+             closed; the operator must configure an `allow` rule",
+            RecommendedAction::FixRequest,
+        ),
         _ => ProtocolError::new(
             ErrorCode::Forbidden,
             format!(
@@ -1232,6 +1238,7 @@ impl Escalation<'_> {
             max_wildcard_registrations: profile.max_wildcard_registrations,
             wildcard_registration_prompts_per_day: profile.wildcard_registration_prompts_per_day,
             store_counter: self.store_counter.clone(),
+            external_principal: self.session.external_principal().cloned(),
         };
         self.service
             .precheck(&request)
@@ -3303,6 +3310,7 @@ pub(crate) mod tests {
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: selection,
                 mode: AgentMode::SameUser,
@@ -3418,6 +3426,7 @@ pub(crate) mod tests {
                         rp_ids: vec!["example.com".to_string()],
                         credentials: vec![cred_ref.clone()],
                         requested_ttl_secs: 300,
+                        external_principal: None,
                     })
                     .unwrap();
 
@@ -3432,6 +3441,8 @@ pub(crate) mod tests {
                     check_mlock: false,
                     disable_core_dumps: false,
                     constant_signature_counter: constant_counter,
+                    enable_p384: false,
+                    enable_ml_dsa: false,
                     enable_credential_backup: false,
                     always_uv: false,
                     user_verification_registration: false,
@@ -3542,6 +3553,7 @@ pub(crate) mod tests {
                         rp_ids: vec!["example.com".to_string()],
                         credentials: vec![],
                         requested_ttl_secs: 300,
+                        external_principal: None,
                     })
                     .unwrap();
                 f.policy_runtime
@@ -4101,6 +4113,8 @@ pub(crate) mod tests {
                     check_mlock: false,
                     disable_core_dumps: false,
                     constant_signature_counter: true,
+                    enable_p384: false,
+                    enable_ml_dsa: false,
                     enable_credential_backup: false,
                     // The RP-facing UV knobs must not matter under `allow`.
                     always_uv: false,
@@ -4148,6 +4162,7 @@ pub(crate) mod tests {
                             .collect()
                     },
                     requested_ttl_secs: 300,
+                    external_principal: None,
                 };
                 let request_id = if spec.dynamic_grant {
                     policy_runtime.admin_request_dynamic_grant(params).unwrap()
@@ -4575,6 +4590,32 @@ pub(crate) mod tests {
                     "policy.deny".to_string(),
                     Some("escalation_unavailable".into())
                 )]
+            );
+        }
+
+        // Agents-only (ADR 0015): `request` fails closed as `headless`, audited, nothing signed.
+        #[test]
+        fn request_rule_in_agents_only_mode_denies_as_headless_and_signs_nothing() {
+            let mut f =
+                AuditTestFixture::new(vec![request_rule("example.com")], vec!["example.com"]);
+            f.escalation = test_support::headless_service(f.audit_gate.clone());
+            let err = f
+                .make_handler()
+                .sign(&f.make_ctx(), &f.make_req())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Forbidden);
+            assert!(err.message.contains("agents-only"), "{}", err.message);
+            assert_eq!(f.key_provider.sign_calls(), 0, "no signature");
+            assert_eq!(
+                f.policy_records(),
+                vec![("policy.deny".to_string(), Some("headless".into()))]
+            );
+            let events = read_audit_events(&f.audit_dir);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e["kind"].as_str().unwrap_or("").starts_with("escalation.")),
+                "no escalation record: {events:?}"
             );
         }
 

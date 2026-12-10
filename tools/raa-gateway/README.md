@@ -1,0 +1,159 @@
+# raa-gateway
+
+Authenticated MCP (Streamable HTTP) endpoint for remote agents. Each MCP session runs one
+`passless agent mcp <server> --profile P` process, chosen by the caller's bearer token, with
+`PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<token id>` in its environment. Tool calls are filtered
+by an allowlist and audited. See
+[ADR 0015](../../docs/decisions/0015-remote-agent-authentication.md) and the
+[RAA proof of concept plan](../../docs/plans/raa-poc.md).
+
+The release tarballs and both AUR packages (`passless`, `passless-bin`) install `raa-gateway` next
+to `passless`. From source: `cargo install --path tools/raa-gateway`. For a ready container
+behind TLS, see the [RAA deployment guide](../../docs/raa/README.md).
+
+```bash
+# Create a token for the `remote` profile (printed once; only its SHA-256 is stored)
+raa-gateway token create --tokens tokens.toml --id agent1 --profile remote
+# A token that runs chrome-devtools-mcp instead of the gateway's default server
+raa-gateway token create --tokens tokens.toml --id agent2 --profile remote --server chrome-devtools
+
+# Serve on 127.0.0.1:8080; put a TLS reverse proxy in front of it
+raa-gateway serve --tokens tokens.toml --audit-log audit.jsonl
+
+# Revoke: takes effect immediately, live sessions of the token end
+raa-gateway token revoke --tokens tokens.toml --id agent1
+```
+
+MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "passless": {
+      "type": "http",
+      "url": "https://gateway.example/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+## Configuration
+
+Every `serve` option can be set in a TOML file (`--config FILE` or `RAA_GATEWAY_CONFIG`), in an
+`RAA_GATEWAY_*` environment variable, or as a flag. Precedence, per option: flag, then
+environment, then file, then default. Relative `tokens` and `audit_log` paths in the file are
+relative to the file. `raa-gateway serve --print-config` prints the resolved settings, defaults
+included, and exits; `serve --help` lists the flags and their variables.
+
+```toml
+tokens = "tokens.toml"
+audit_log = "/var/log/raa-gateway/audit.jsonl"
+listen = "127.0.0.1:8080"
+server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
+idle_timeout = 900
+max_sessions_per_token = 1       # over it: 429
+max_sessions = 32                # all tokens together; over it: 503
+allowed_origins = ["https://claude.ai"]
+trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
+pass_env = ["HTTPS_PROXY"]       # extra variables for the wrappers (see below)
+
+[backoff]
+after = 5            # wrong tokens before a client must wait (0 disables)
+initial_ms = 1000    # first wait, doubled per further failure
+max_secs = 300
+window_secs = 900    # failures are forgotten this long after the last one
+
+[allowlist]          # replaces a server's default list
+chrome-devtools = ["list_pages", "navigate_page", "take_snapshot", "click", "fill"]
+```
+
+`--allow-tool [SERVER:]NAME` (`RAA_GATEWAY_ALLOW_TOOLS`, comma-separated) does the same from the
+command line; a name without `SERVER:` belongs to the default server.
+
+## Servers and allowlists
+
+- `playwright`: navigation, snapshots, input, tabs, dialogs, screenshots and
+  `passless_request_access`. Not `browser_evaluate`, `browser_run_code`, file upload, network or
+  console inspection. Arguments that name a file on the gateway host (`filename` of
+  `browser_take_screenshot`, `browser_snapshot` and the other tools that save or load a file,
+  `paths` of `browser_file_upload` and `browser_drop`) are refused and hidden from the tool
+  schemas, whatever the allowlist.
+- `chrome-devtools`: `list_pages`, `new_page`, `select_page`, `close_page`, `navigate_page`,
+  `wait_for`, `take_snapshot`, `take_screenshot`, `click`, `hover`, `drag`, `fill`, `fill_form`,
+  `type_text`, `press_key`, `handle_dialog`, `resize_page`. Left out: `evaluate_script` (arbitrary
+  script), network and console tools (they show request headers, cookies and page data),
+  `upload_file` (reads files on the gateway host), performance traces, heap snapshots,
+  screencasts and Lighthouse (page internals, files written on the host), CSS inspection, and
+  `emulate` (sets arbitrary request headers). On allowed tools, `navigate_page.initScript`
+  (script evaluation by another name) and `filePath` of `take_snapshot` and `take_screenshot`
+  (writes on the gateway host) are refused and hidden from the tool schemas, whatever the
+  allowlist.
+
+Navigation URLs (`browser_navigate.url`, `browser_tabs.url`, `navigate_page.url`,
+`new_page.url`) must be `http` or `https` and must not name the gateway host: loopback
+(`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`,
+`fe80::/10`), IPv4-mapped forms of those, `localhost` and `*.localhost`, in any spelling (numeric,
+hex or short IPv4, trailing dots, case, user info). Refused calls get -32602 and an audit
+`refusal` with outcome `url_refused`. The check sees only the URL in the call: a redirect, or a
+DNS name that resolves to a local address, is not caught; block those in the browser policy.
+
+## Wrapper processes
+
+Each session's wrapper runs in a fresh `raa-session-*` directory (mode 0700) in the gateway's
+temp dir, removed with its contents when the session ends. A Playwright MCP server started by
+the wrapper inherits it and writes its output (`.playwright-mcp/`) there, so sessions do not
+see each other's files. A profile whose sessions run as another Unix user runs its MCP server
+inside the daemon's principal session instead, and chrome-devtools-mcp always does; this
+directory does not apply to them.
+
+The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, `LOGNAME`,
+`LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_{CONFIG,DATA,STATE,CACHE}_HOME`,
+`PASSLESS_CONFIG`, `PASSLESS_AGENT_RUNTIME_DIR`, `PASSLESS_LOG_LEVEL`, `PASSLESS_LOG_STYLE`,
+`PLAYWRIGHT_BROWSERS_PATH`, `CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS` and
+`CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS` when set, the variables named by `pass_env`
+(`--pass-env NAME`, `RAA_GATEWAY_PASS_ENV`, comma-separated), and
+`PASSLESS_AGENT_EXTERNAL_PRINCIPAL`, which only the gateway sets.
+
+## HTTP behaviour
+
+- `Origin`: a request carrying one must match `allowed_origins` exactly (scheme, host, port), or
+  it gets 403 before authentication. Requests without `Origin` (non-browser clients) are accepted.
+- `MCP-Protocol-Version`: accepted values are `2025-03-26`, `2025-06-18`, `2025-11-25` and the
+  version the session negotiated in `initialize`; anything else gets 400. A request without the
+  header is treated as `2025-03-26`, as the specification says.
+- `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
+- Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the
+  server; any other request gets -32601 (a second `initialize`, -32600). Only
+  `notifications/initialized` is forwarded; other notifications get 202 and are dropped. A message
+  without a method (a response to a server request) gets 400. Each is audited as a `refusal`
+  (`method_not_allowed`, `already_initialized`, `notification_dropped`, `no_method`). The client
+  capabilities `roots`, `sampling` and `elicitation` are removed from `initialize`.
+- Authentication back-off: after `after` wrong bearer tokens from one client address, the client
+  waits `initial_ms`, doubled per further failure up to `max_secs`; while it waits every request
+  gets 429 with `Retry-After`, without its token being checked. The check, the token comparison
+  and the failure count are one atomic step, so concurrent requests get no extra guesses. Missing
+  or non-Bearer credentials do not count. IPv6 clients are grouped by /64. `X-Forwarded-For` is used only when the
+  connection comes from a `trusted_proxies` address (the rightmost untrusted address is the
+  client). At most 4096 clients are tracked; when full, the stalest entry is dropped first. The
+  audit log records `auth_failure` (with `client`) and `auth_backoff` (`blocked` when a wait
+  starts, `throttled` on its first refused request).
+
+## Client compatibility
+
+Claude Code 2.1.340, HTTP transport (checked against a stand-in wrapper, not a browser):
+`claude mcp add --transport http passless https://gateway.example/mcp --header "Authorization: Bearer <token>"`
+then `claude mcp list` reports it connected. It sends no `Origin`, negotiates `2025-11-25`, and
+sends `initialize`, `notifications/initialized` and `tools/list`.
+
+To check a client against a real deployment:
+
+1. Add the gateway with the client's HTTP transport and the bearer header; it should connect and
+   list only the allowlisted tools.
+2. Ask it to open a page and take a snapshot; the gateway audit shows `tools/call` requests with
+   outcome `ok`.
+3. Ask it for a tool outside the allowlist (`browser_evaluate`, `evaluate_script`); it should get
+   an error, and the audit a `refusal`.
+4. Use a wrong token: the client reports 401; after `backoff.after` attempts, 429.
+5. Remove the server or quit the client; the session ends on `DELETE` or after `idle_timeout`
+   (audit `session_end`).

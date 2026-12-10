@@ -104,7 +104,8 @@ useful when a workflow genuinely needs to authenticate through WebAuthn.
 To let an agent sign in through Playwright MCP, follow the [agent quick start](docs/agents/quick-start.md).
 See the [agent-mode overview](docs/agents/README.md) for configuration and threat-model guidance,
 and read the [agent security model](docs/agents/security.md) before enabling autonomous
-authentication.
+authentication. For agents on other machines, deploy the
+[remote agent access container](docs/raa/README.md).
 
 ## Android
 
@@ -397,3 +398,8 @@ and work normally while the authenticator is running.
 A big thank you to the [PassKeeZ](https://github.com/Zig-Sec/PassKeeZ) project for being such a
 great source of inspiration. Their work on a FIDO2 / Passkey-compatible Linux authenticator gave
 this project both motivation and direction.
+
+## Cryptographic audit
+
+Inspect the configured human store and get security recommendations with `passless crypto audit`.
+See [the crypto audit guide](docs/security/crypto-audit.md) for explicit credential inspection, privacy boundaries, and safe passkey replacement.

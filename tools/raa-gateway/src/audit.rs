@@ -1,0 +1,241 @@
+//! Audit log: one JSON object per line. Records who (token ID), which session, what (method and
+//! tool) and the outcome. Never the token, tool arguments or results.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    SessionStart,
+    SessionEnd,
+    Request,
+    Refusal,
+    AuthFailure,
+    /// A client was told to wait (HTTP 429) after repeated authentication failures.
+    AuthBackoff,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Record<'a> {
+    pub time: String,
+    pub event: Event,
+    pub token_id: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub method: Option<&'a str>,
+    pub tool: Option<&'a str>,
+    pub outcome: &'a str,
+    #[serde(flatten)]
+    pub extra: Extra<'a>,
+}
+
+/// Fields only some events carry; absent ones are omitted.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Extra<'a> {
+    /// The client address the back-off is keyed on (authentication events).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<&'a str>,
+    /// The browser MCP server of the session (session start).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<&'a str>,
+    /// Seconds the client must wait (back-off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+}
+
+enum Sink {
+    Stderr,
+    File(File),
+}
+
+pub struct Audit {
+    sink: Mutex<Sink>,
+}
+
+impl Audit {
+    pub fn stderr() -> Self {
+        Self {
+            sink: Mutex::new(Sink::Stderr),
+        }
+    }
+
+    /// Append to `path`, created with mode 0600 if missing.
+    pub fn file(path: &Path) -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(Self {
+            sink: Mutex::new(Sink::File(file)),
+        })
+    }
+
+    pub fn log(
+        &self,
+        event: Event,
+        token_id: Option<&str>,
+        session_id: Option<&str>,
+        method: Option<&str>,
+        tool: Option<&str>,
+        outcome: &str,
+    ) {
+        self.log_with(
+            event,
+            token_id,
+            session_id,
+            method,
+            tool,
+            outcome,
+            Extra::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_with(
+        &self,
+        event: Event,
+        token_id: Option<&str>,
+        session_id: Option<&str>,
+        method: Option<&str>,
+        tool: Option<&str>,
+        outcome: &str,
+        extra: Extra<'_>,
+    ) {
+        let record = Record {
+            time: rfc3339(SystemTime::now()),
+            event,
+            token_id,
+            session_id,
+            method,
+            tool,
+            outcome,
+            extra,
+        };
+        let Ok(mut line) = serde_json::to_vec(&record) else {
+            return;
+        };
+        line.push(b'\n');
+        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        let result = match &mut *sink {
+            Sink::Stderr => std::io::stderr().write_all(&line),
+            Sink::File(file) => file.write_all(&line),
+        };
+        if let Err(e) = result {
+            log::error!("cannot write the audit log: {e}");
+        }
+    }
+}
+
+/// RFC 3339 UTC time with millisecond precision, e.g. `2026-12-09T10:11:12.345Z`.
+pub fn rfc3339(time: SystemTime) -> String {
+    let since = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = since.as_secs();
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        since.subsec_millis()
+    )
+}
+
+/// RFC 3339 UTC time in whole seconds, for token creation times.
+pub fn rfc3339_seconds(time: SystemTime) -> String {
+    let full = rfc3339(time);
+    format!("{}Z", &full[..19])
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (H. Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    #[test]
+    fn formats_rfc3339() {
+        let at = |secs: u64, millis: u64| {
+            rfc3339(SystemTime::UNIX_EPOCH + Duration::from_millis(secs * 1000 + millis))
+        };
+        assert_eq!(at(0, 0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(at(951_782_400, 5), "2000-02-29T00:00:00.005Z");
+        assert_eq!(at(1_796_799_599, 999), "2026-12-09T06:59:59.999Z");
+        assert_eq!(
+            rfc3339_seconds(SystemTime::UNIX_EPOCH + Duration::from_secs(4_102_444_800)),
+            "2100-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn writes_json_lines_to_a_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = Audit::file(&path).unwrap();
+        audit.log(
+            Event::Refusal,
+            Some("agent"),
+            Some("sid"),
+            Some("tools/call"),
+            Some("browser_evaluate"),
+            "refused",
+        );
+        audit.log(Event::AuthFailure, None, None, None, None, "unauthorized");
+        audit.log_with(
+            Event::AuthBackoff,
+            None,
+            None,
+            None,
+            None,
+            "too_many_failures",
+            Extra {
+                client: Some("192.0.2.7"),
+                retry_after_secs: Some(4),
+                ..Extra::default()
+            },
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].get("client").is_none());
+        assert!(lines[0].get("retry_after_secs").is_none());
+        assert_eq!(lines[2]["event"], "auth_backoff");
+        assert_eq!(lines[2]["client"], "192.0.2.7");
+        assert_eq!(lines[2]["retry_after_secs"], 4);
+        assert_eq!(lines[0]["event"], "refusal");
+        assert_eq!(lines[0]["token_id"], "agent");
+        assert_eq!(lines[0]["tool"], "browser_evaluate");
+        assert_eq!(lines[0]["outcome"], "refused");
+        assert_eq!(lines[1]["event"], "auth_failure");
+        assert!(lines[1]["token_id"].is_null());
+        assert!(lines[1]["time"].as_str().unwrap().ends_with('Z'));
+    }
+}

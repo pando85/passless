@@ -1,0 +1,57 @@
+#!/bin/sh
+# `npx` of the RAA image. `passless agent mcp playwright` runs `npx --yes @playwright/mcp <args>`
+# and `passless agent mcp chrome-devtools` runs `npx --yes chrome-devtools-mcp <args>`; here these
+# run the copies preinstalled in /opt/raa/node_modules (pinned by package-lock.json), so nothing is
+# fetched at runtime. Any other package, or another version of these two, is refused: the image
+# has no npm.
+set -eu
+
+modules=/opt/raa/node_modules
+
+refuse() {
+	echo "npx (RAA image): $*" >&2
+	exit 127
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--) shift; break ;;
+	-*) shift ;; # npx's own flags (--yes, -y, ...)
+	*) break ;;
+	esac
+done
+
+spec=${1:-}
+[ $# -gt 0 ] && shift
+
+# <name>[@<version>], where a scoped name starts with `@`.
+case "$spec" in
+@*/*@*) name=${spec%@*} want=${spec##*@} ;;
+@*) name=$spec want= ;;
+*@*) name=${spec%%@*} want=${spec#*@} ;;
+*) name=$spec want= ;;
+esac
+
+# The package and the name of its executable (package.json `bin`).
+case "$name" in
+@playwright/mcp) bin=playwright-mcp ;;
+chrome-devtools-mcp) bin=chrome-devtools-mcp ;;
+*) refuse "only @playwright/mcp and chrome-devtools-mcp are installed, refusing '$spec'" ;;
+esac
+
+# The installed version and the absolute path of its executable, one per line.
+info=$(node -e '
+	const path = require("node:path");
+	const [dir, bin] = process.argv.slice(1);
+	const pkg = require(path.join(dir, "package.json"));
+	const rel = typeof pkg.bin === "string" ? pkg.bin : pkg.bin[bin];
+	console.log(pkg.version + "\n" + path.resolve(dir, rel));
+' "$modules/$name" "$bin")
+version=${info%%
+*}
+script=${info#*
+}
+
+[ -z "$want" ] || [ "$want" = "$version" ] \
+	|| refuse "only $name@$version is installed, refusing '$spec'"
+exec node "$script" "$@"

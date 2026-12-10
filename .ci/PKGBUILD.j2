@@ -70,6 +70,7 @@ package() {
     install -Dm0755 -t "$pkgdir/usr/bin/" "target/release/passless-git-sync"
     install -Dm0755 -t "$pkgdir/usr/bin/" "target/release/sign-proxy"
     install -Dm0755 -t "$pkgdir/usr/bin/" "target/release/agent-prompt-probe"
+    install -Dm0755 -t "$pkgdir/usr/bin/" "target/release/raa-gateway"
 
     # Install shell completions. Cargo >= 1.100 uses build/<pkg>/<hash>/out, older versions build/<pkg>-<hash>/out.
     local _completion_dir

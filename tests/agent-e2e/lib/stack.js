@@ -15,6 +15,7 @@ const { variantArgs, connect, waitForExtensionWorker, launchPlain } = require('.
 const { startAdapter, startPrincipalShell } = require('./adapters');
 const { openPipe, serveLines } = require('./pipe-driver');
 const { sessionRunner, ownedSessionScript } = require('./agent-session');
+const { startGateway } = require('./gateway');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -41,10 +42,11 @@ async function waitForPage(context, url, timeoutMs = 15000) {
  * @param {string} [o.browserScope]            `browser_scope` of every profile (default "profile")
  * @param {boolean} [o.noBrowserCommand]       profiles get no `browser_command`: the daemon picks the browser (`agents.browser_path`)
  * @param {object} [o.daemonEnv]
+ * @param {boolean} [o.agentsOnly]             start the daemon with `--agents-only` (no UHID device, no seedHuman)
  */
 async function createStack(label, variant, o) {
   const env = createEnv(label);
-  const stack = { env, variant, rp: {}, browsers: [], adapters: [], pipeAgents: [], failed: false };
+  const stack = { env, variant, rp: {}, browsers: [], adapters: [], pipeAgents: [], gateways: [], failed: false };
   try {
     const tls = Object.values(o.rps || {}).some(r => r.host && r.host !== 'localhost') ? ensureTestTls() : null;
     for (const [key, spec] of Object.entries(o.rps || {})) {
@@ -61,6 +63,7 @@ async function createStack(label, variant, o) {
       agents: o.agents,
       browserScope: o.browserScope,
       noBrowserCommand: o.noBrowserCommand,
+      agentsOnly: o.agentsOnly,
       browserExe: variant.browser.exe,
       browserArgs: [...variantArgs(variant), ...rpBrowserArgs(rpList)],
       // The principal sessions the daemon starts inherit its environment: the npx shim logs here.
@@ -111,6 +114,17 @@ async function createStack(label, variant, o) {
     const a = startAdapter(stack, kind, opts);
     stack.adapters.push(a);
     return a;
+  };
+
+  /**
+   * Start `raa-gateway serve` in front of `passless agent mcp playwright` (lib/gateway.js): an ephemeral loopback port, a
+   * token file and an audit log in the temp root, the daemon's CLI environment for every wrapper. Stopped with the stack,
+   * before the daemon.
+   */
+  stack.gateway = async opts => {
+    const gw = await startGateway(stack, opts);
+    stack.gateways.push(gw);
+    return gw;
   };
 
   /** The attach mode (CDP exposure) of `profile`: its own `cdpExpose`, else the run's. */
@@ -238,6 +252,8 @@ async function createStack(label, variant, o) {
 
 async function closeStack(stack, failed) {
   stack.failed = stack.failed || failed;
+  for (const g of stack.gateways || []) { try { await g.stop(); } catch { /* gone */ } }
+  stack.gateways = [];
   for (const a of stack.adapters || []) { try { a.close(); } catch { /* gone */ } }
   stack.adapters = [];
   for (const b of stack.browsers || []) { try { await b.browser.close(); } catch { /* gone */ } }

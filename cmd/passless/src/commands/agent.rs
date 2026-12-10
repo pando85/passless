@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use passless_core::agent::ExternalPrincipal;
 use passless_core::agent::protocol::{
     AUTHORITY_SCOPE_DISCOVERED, AUTHORITY_SCOPE_PINNED, AccessRequestState, AccessRequestStatus,
     AuthorityCredentialScope, AuthorityRisk, GrantAction, PrincipalCredentialSummary,
@@ -52,7 +53,8 @@ fn parse_credential_ref(s: &str) -> Result<CredentialRef> {
 
 fn connect_principal(profile: &str) -> Result<PrincipalClient> {
     let base = resolve_runtime_base().map_err(client_error_to_result)?;
-    PrincipalClient::connect_launched(&base, profile).map_err(client_error_to_result)
+    PrincipalClient::connect_launched(&base, profile)
+        .map_err(|e| Error::Other(e.describe_for(profile)))
 }
 
 fn connect_admin() -> Result<AdminClient> {
@@ -75,7 +77,8 @@ pub fn dispatch(profile: Option<&str>, output: OutputFormat, action: &AgentComma
         AgentCommand::Run {
             profile: run_profile,
             command,
-        } => dispatch_run(output, run_profile, command),
+            external_principal,
+        } => dispatch_run(output, run_profile, command, external_principal.as_ref()),
         AgentCommand::McpSessionBroker {
             profile: broker_profile,
             url,
@@ -201,7 +204,7 @@ fn dispatch_request_access(
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
-            run_in_principal_session(output, profile, &command, true)
+            run_in_principal_session(output, profile, &command, true, None)
         }
         Err(e) => Err(client_error_to_result(e)),
     }
@@ -326,7 +329,7 @@ fn dispatch_playwright_mcp(
             }
             wrapper_command.push(PathBuf::from("--"));
             wrapper_command.extend(command.iter().cloned());
-            dispatch_run(output, profile, &wrapper_command)
+            dispatch_run(output, profile, &wrapper_command, None)
         }
     }
 }
@@ -708,17 +711,25 @@ fn read_cdp_request_file(path: &Path) -> Result<String> {
     Ok(content)
 }
 
-fn dispatch_run(output: OutputFormat, profile: &str, command: &[PathBuf]) -> Result<()> {
-    run_in_principal_session(output, profile, command, false)
+fn dispatch_run(
+    output: OutputFormat,
+    profile: &str,
+    command: &[PathBuf],
+    external_principal: Option<&ExternalPrincipal>,
+) -> Result<()> {
+    run_in_principal_session(output, profile, command, false, external_principal)
 }
 
 /// Start `command` in a new principal session of `profile` (or exec it directly when this
 /// process already is one) and wait for it. `quiet` suppresses the session notice on stderr.
+/// `external_principal` is asserted for a new session (a gateway's remote identity); a process
+/// that already is a principal session keeps the one it was launched with.
 pub(super) fn run_in_principal_session(
     output: OutputFormat,
     profile: &str,
     command: &[PathBuf],
     quiet: bool,
+    external_principal: Option<&ExternalPrincipal>,
 ) -> Result<()> {
     let control_fd = crate::agent::launcher::CONTROL_FD;
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -742,7 +753,12 @@ pub(super) fn run_in_principal_session(
     let profile_id = parse_profile_id(profile)?;
 
     let resp = client
-        .launch_principal_with_stdio(&profile_id, argv, stdin_fd, stdout_fd, stderr_fd)
+        .launch_principal_with_stdio(
+            &profile_id,
+            argv,
+            external_principal,
+            [stdin_fd, stdout_fd, stderr_fd],
+        )
         .map_err(client_error_to_result)?;
 
     match resp {

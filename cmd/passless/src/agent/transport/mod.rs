@@ -597,7 +597,8 @@ impl Shared {
             );
             let event = TransportPeerRefusedBuilder::new(entry.profile_id().clone(), expected_uid)
                 .peer_uid(peer_uid)
-                .build();
+                .build()
+                .attributed_to(entry.session().external_principal());
             if let Err(e) = entry.audit_gate().record(event) {
                 warn!("agent sign transport: peer refusal audit failed: {}", e);
             }
@@ -683,7 +684,8 @@ impl Shared {
                     state.build_version.as_deref(),
                     state.relay_version.as_deref(),
                 )
-                .build();
+                .build()
+                .attributed_to(entry.session().external_principal());
         if let Err(e) = entry.audit_gate().record(event) {
             warn!("agent sign transport: version skew audit failed: {}", e);
         }

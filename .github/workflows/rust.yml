@@ -8,6 +8,10 @@ on:
   pull_request:
     branches: [master]
 
+# Jobs that need more ask for it.
+permissions:
+  contents: read
+
 jobs:
   fmt:
     name: Rustfmt
@@ -231,6 +235,8 @@ jobs:
           - {target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm}
     name: Release ${{ matrix.job.target }} (${{ matrix.job.os }})
     runs-on: ${{ matrix.job.os }}
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
 
@@ -308,3 +314,212 @@ jobs:
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  raa-image:
+    name: RAA image (linux/amd64, smoke tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Allow unprivileged user namespaces (Chromium sandbox in the container)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build the image (not pushed)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: contrib/raa/Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            REVISION=${{ github.sha }}
+          tags: passless-raa:smoke
+          load: true
+          push: false
+          cache-from: type=gha,scope=raa-linux-amd64
+          cache-to: type=gha,scope=raa-linux-amd64,mode=max
+
+      - name: Build the smoke test sidecars
+        run: |
+          docker build -q -f contrib/raa/smoke/rp.Dockerfile -t passless-raa-smoke-rp:smoke .
+          docker build -q -t passless-raa-smoke-git:smoke - < contrib/raa/smoke/git-ssh.Dockerfile
+
+      - name: Smoke test (local backend)
+        env:
+          SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke.sh
+
+      - name: Smoke test (pass backend over git and SSH)
+        env:
+          SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke-pass.sh
+
+      - name: Smoke test (compose.yaml behind Caddy, both backends)
+        env:
+          SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke-compose.sh
+
+      - name: Show AppArmor denials
+        if: failure()
+        run: sudo dmesg 2>/dev/null | grep -i 'apparmor=.*DENIED' | tail -n 40 || true
+
+  # Release: one image per platform on a native runner, pushed by digest, then one multi-platform
+  # index with the version tags, signed by digest (keyless: GitHub OIDC, Sigstore).
+  # The jobs that can write packages or mint OIDC tokens use actions pinned by commit
+  # (Renovate keeps the digests and the version comments current).
+  raa-image-build:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [fmt, clippy, agent-validation, agent-e2e, agent-fuzz, build, raa-image]
+    strategy:
+      fail-fast: true
+      matrix:
+        job:
+          - {platform: linux/amd64, arch: linux-amd64, os: ubuntu-24.04}
+          - {platform: linux/arm64, arch: linux-arm64, os: ubuntu-24.04-arm}
+    name: RAA image ${{ matrix.job.platform }}
+    runs-on: ${{ matrix.job.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/pando85/passless-raa
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+          labels: |
+            org.opencontainers.image.title=passless-raa
+            org.opencontainers.image.description=Remote Agent Authentication: passkeys for remote AI agents through an authenticated MCP gateway (passless, raa-gateway, Chromium)
+            org.opencontainers.image.licenses=GPL-3.0
+            org.opencontainers.image.documentation=https://github.com/pando85/passless/blob/master/docs/raa/README.md
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: contrib/raa/Dockerfile
+          platforms: ${{ matrix.job.platform }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=raa-${{ matrix.job.arch }}
+          sbom: true
+          provenance: mode=max
+
+      - name: Export the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - name: Upload the digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: raa-digest-${{ matrix.job.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  raa-image-publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: raa-image-build
+    name: RAA image (tags and signature)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      IMAGE: ghcr.io/pando85/passless-raa
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: raa-digest-*
+          merge-multiple: true
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ env.IMAGE }}
+          # <version>, <major>.<minor> and latest; a pre-release gets only <version>.
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          flavor: |
+            latest=auto
+          annotations: |
+            org.opencontainers.image.title=passless-raa
+            org.opencontainers.image.description=Remote Agent Authentication: passkeys for remote AI agents through an authenticated MCP gateway (passless, raa-gateway, Chromium)
+            org.opencontainers.image.licenses=GPL-3.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the multi-platform index
+        id: index
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          args=()
+          while IFS= read -r tag; do args+=(--tag "$tag"); done \
+            < <(jq -r '.tags[]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          while IFS= read -r annotation; do args+=(--annotation "$annotation"); done \
+            < <(jq -r '.annotations[]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          docker buildx imagetools inspect "$IMAGE@$digest"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the index (keyless)
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"

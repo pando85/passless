@@ -333,6 +333,7 @@ const KNOWN_CLASSES: &[&str] = &[
     "session_ended",
     "runtime_root_invalid",
     "launch_failed",
+    "grant_limit",
     "refused",
     "unavailable",
 ];
@@ -363,6 +364,13 @@ fn hint_for(class: &str) -> &'static str {
             "the daemon could not start the browser: see the passless daemon's log \
              (journalctl --user -u passless) and run `passless doctor --agents`"
         }
+        "grant_limit" => {
+            "this profile is at its concurrent browser-grant limit (max_concurrent_grants): \
+             every slot is held by a live browser session. Close a browser you are not using, \
+             or list and revoke stale sessions with `passless agent-admin sessions list` and \
+             `passless agent-admin sessions revoke <id> --confirm`; to run more browsers at once, \
+             raise max_concurrent_grants on the profile"
+        }
         _ => "see the passless daemon's log (journalctl --user -u passless)",
     }
 }
@@ -381,6 +389,8 @@ fn classify_ensure_error(error: &str) -> (&'static str, &'static str) {
     let has = |needle: &str| error.contains(needle);
     let class = if has("no agent socket") || has("daemon is not running") {
         "daemon_unreachable"
+    } else if has("max concurrent grants exceeded") {
+        "grant_limit"
     } else if has("invalid runtime root") {
         "runtime_root_invalid"
     } else if has("failed to launch browser") {
@@ -796,6 +806,13 @@ mod tests {
         assert_eq!(
             class("protocol error: failed to launch browser: failed to spawn browser: x"),
             "launch_failed"
+        );
+        assert_eq!(
+            class(
+                "protocol error: [internal] failed to activate browser authentication grant: \
+                 max concurrent grants exceeded (limit: 5)"
+            ),
+            "grant_limit"
         );
         assert_eq!(class("policy denied"), "refused");
         assert_eq!(

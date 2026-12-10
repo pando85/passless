@@ -5,7 +5,9 @@ use passless_core::agent::config::CdpExposeMode;
 use passless_core::agent::protocol::{
     BrowserStatusResponse, ErrorCode, PrincipalResponse, ProtocolError, RecommendedAction,
 };
-use passless_core::agent::{BrowserLeaseId, BrowserScope, PrincipalSessionId, ProfileId};
+use passless_core::agent::{
+    BrowserLeaseId, BrowserScope, ExternalPrincipal, PrincipalSessionId, ProfileId,
+};
 
 use super::{ActiveBrowserLease, AgentRuntime, ProfileRuntime, SharedBrowserLease, gates};
 use crate::agent::audit_events::RevokeReason;
@@ -42,6 +44,7 @@ impl AgentRuntime {
         profile_id: &ProfileId,
         session_id: &PrincipalSessionId,
         process_digest: &ProcessIdentityDigest,
+        external_principal: Option<&ExternalPrincipal>,
         start_url: Option<&str>,
         headed: bool,
         direct_cdp: bool,
@@ -254,6 +257,7 @@ impl AgentRuntime {
         let session =
             self.new_bearer_session(profile_id, *process_digest.as_bytes(), profile_config);
         session.bind_browser_uid(config.target_uid);
+        session.bind_external_principal(external_principal);
         let registration_ctx =
             crate::agent::register::RegisterContext::new(profile_id.clone(), session.clone());
         let registration_handler = Arc::new(crate::agent::register::RegisterHandler {
@@ -299,7 +303,8 @@ impl AgentRuntime {
                 ));
             }
         };
-        self.audit_launch(&lease_id, profile_id, &config);
+        browser_manager.set_external_principal(&lease_id, external_principal);
+        self.audit_launch(&lease_id, profile_id, &config, external_principal);
 
         let result = self.finish_principal_browser_launch(
             profile_id,
@@ -417,6 +422,7 @@ impl AgentRuntime {
                     .as_ref()
                     .map(|ttl| ttl.as_secs())
                     .unwrap_or(300),
+                external_principal: session.external_principal().cloned(),
             };
             // The session grant is bounded by `max_session_ttl`, not `max_grant_ttl` (defect B5).
             let request_id = self

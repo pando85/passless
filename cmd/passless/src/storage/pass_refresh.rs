@@ -120,6 +120,13 @@ impl PassStorageAdapter {
         Ok(())
     }
 
+    /// Before a read: pull (see [`PassGitSync::prepare_for_read`]), then reload the index when
+    /// the repository changed.
+    fn prepare_for_read(&mut self) -> Result<()> {
+        self.sync.prepare_for_read();
+        self.refresh_if_repository_changed()
+    }
+
     fn refresh_if_repository_changed(&mut self) -> Result<()> {
         let generation = repository_generation(&self.store_path, &self.path);
         if generation != self.indexed_generation {
@@ -184,8 +191,7 @@ impl CredentialStorage for PassStorageAdapter {
         &mut self,
         filter: CredentialFilter,
     ) -> soft_fido2::Result<soft_fido2::Credential> {
-        self.refresh_if_repository_changed()
-            .map_err(soft_fido2::Error::from)?;
+        self.prepare_for_read().map_err(soft_fido2::Error::from)?;
         self.inner.read_first(filter)
     }
 
@@ -196,8 +202,7 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn read(&mut self, id: &[u8]) -> soft_fido2::Result<soft_fido2::Credential> {
-        self.refresh_if_repository_changed()
-            .map_err(soft_fido2::Error::from)?;
+        self.prepare_for_read().map_err(soft_fido2::Error::from)?;
         self.inner.read(id)
     }
 
@@ -250,8 +255,7 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn list_relying_parties(&mut self) -> soft_fido2::Result<Vec<RelyingPartyMetadata>> {
-        self.refresh_if_repository_changed()
-            .map_err(soft_fido2::Error::from)?;
+        self.prepare_for_read().map_err(soft_fido2::Error::from)?;
         self.inner.list_relying_parties()
     }
 
@@ -444,6 +448,44 @@ mod tests {
 
         let boxed: Box<dyn CredentialStorage> = Box::new(adapter);
         assert_eq!(boxed.count_for_rp("example.com"), Some(2));
+    }
+
+    /// A long-running process (the RAA container, the host daemon) must read what another clone
+    /// pushed after it started: a new passkey, or a counter that its next signature must exceed.
+    #[test]
+    fn a_read_pulls_what_another_clone_pushed() {
+        use crate::storage::pass::sync::test_support;
+
+        if !test_support::in_isolated_git_process(
+            "storage::pass_refresh::tests::a_read_pulls_what_another_clone_pushed",
+        ) {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let (store_path, remote_path) = test_support::store_with_remote(temp.path());
+        let other = test_support::clone_of(&remote_path, &temp.path().join("other"));
+        let mut adapter = PassStorageAdapter::new_with_options_and_git_sync(
+            store_path.clone(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(adapter.indexed_credentials(), Some(Vec::new()));
+
+        // Pushed after the adapter started (and pulled once). The file is not a real GPG
+        // message, so the read itself fails; what matters is what it pulled and indexed.
+        test_support::push_file(&other, "fido2/example.com/aa.gpg", b"not gpg");
+        let _ = adapter.read(&[0xaa]);
+
+        assert!(store_path.join("fido2/example.com/aa.gpg").exists());
+        assert_eq!(
+            adapter.indexed_credentials(),
+            Some(vec![("example.com".to_string(), vec![0xaa])])
+        );
     }
 
     #[test]

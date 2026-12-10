@@ -1,0 +1,88 @@
+# RAA behind Caddy, which terminates TLS. Guide: docs/raa/deploy.md.
+#
+#   cp env.example .env      # set RAA_DOMAIN (and the image version)
+#   docker compose up -d
+#   docker compose exec raa raa-gateway token create --id laptop --profile remote
+#
+# This file runs the `local` backend (passkeys in the raa-data volume). For your password store
+# over git, add compose.pass.yaml: COMPOSE_FILE=compose.yaml:compose.pass.yaml in .env.
+#
+# Only Caddy publishes ports. The gateway is plain HTTP on the `raa` network and believes the
+# X-Forwarded-For of Caddy's fixed address only.
+
+name: raa
+
+services:
+  raa:
+    image: ${RAA_IMAGE:-ghcr.io/pando85/passless-raa:latest}
+    restart: unless-stopped
+    environment:
+      RAA_BACKEND: local
+      # Caddy (below): the gateway believes its X-Forwarded-For. A flag or variable wins over
+      # gateway.toml.
+      RAA_GATEWAY_TRUSTED_PROXIES: ${RAA_PROXY_IP:-172.30.80.10}
+    volumes:
+      - raa-data:/data
+      # Your passless configuration (profile and rules): start from the image's, config.toml.
+      - ./config.toml:/etc/passless/config.toml:ro
+      # Your gateway configuration: start from the image's, gateway.toml.
+      - ./gateway.toml:/etc/raa-gateway/config.toml:ro
+    # The run flags of contrib/raa/README.md. Chromium's sandbox needs unprivileged user namespaces:
+    # seccomp.json allows the system calls (Docker's default profile does not), and on hosts that
+    # restrict them (Ubuntu 23.10 and later: kernel.apparmor_restrict_unprivileged_userns=1) the
+    # browser does not start ("No usable sandbox") until the host allows them (docs/raa/deploy.md).
+    security_opt:
+      - seccomp=./seccomp.json
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run/passless:uid=10001,gid=10001,mode=0700
+    shm_size: 256m
+    networks:
+      - raa
+
+  caddy:
+    image: caddy:2.11.9@sha256:05d7be1eb161002c57802c6e55758fb833decec4de0ad085a91306d42c7dba41
+    restart: unless-stopped
+    environment:
+      RAA_DOMAIN: ${RAA_DOMAIN:?set RAA_DOMAIN to the DNS name of the gateway}
+    ports:
+      # [ADDRESS:]PORT on the host. 80 serves the ACME HTTP challenge and redirects to HTTPS.
+      - ${RAA_HTTP_PORT:-80}:80
+      - ${RAA_HTTPS_PORT:-443}:443
+      - ${RAA_HTTPS_PORT:-443}:443/udp
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates and ACME account keys: keep this volume.
+      - caddy-data:/data
+      - caddy-config:/config
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: true
+    tmpfs:
+      - /tmp
+    networks:
+      raa:
+        ipv4_address: ${RAA_PROXY_IP:-172.30.80.10}
+    depends_on:
+      - raa
+
+networks:
+  raa:
+    ipam:
+      config:
+        # Change both if this subnet is taken on your host: RAA_PROXY_IP must be inside it.
+        - subnet: ${RAA_SUBNET:-172.30.80.0/24}
+
+volumes:
+  # Passkeys (or the password-store clone), tokens and both audit logs: back it up.
+  raa-data:
+  caddy-data:
+  caddy-config:

@@ -392,7 +392,7 @@ impl PolicyRuntime {
 
         let max_grant_ttl_secs = config.max_grant_ttl.map(|d| d.as_secs()).unwrap_or(300);
         let max_session_ttl_secs = config.max_session_ttl.map(|d| d.as_secs()).unwrap_or(3600);
-        let max_concurrent_grants: u64 = 5;
+        let max_concurrent_grants: u64 = u64::from(config.max_concurrent_grants);
 
         let storage_backend = config
             .storage
@@ -622,14 +622,16 @@ impl PolicyRuntime {
         &self,
         profile_filter: Option<&ProfileId>,
     ) -> Vec<super::grant::GrantSnapshot> {
-        let grants = self.lock_grants();
+        let mut grants = self.lock_grants();
         let mut result = Vec::new();
-        for (key, registry) in grants.iter() {
+        for (key, registry) in grants.iter_mut() {
             if let Some(filter) = profile_filter
                 && key != filter.as_str()
             {
                 continue;
             }
+            // Report the state in force: an expired grant is expired even without a sign.
+            let _ = registry.check_expired();
             result.extend(registry.list_all_snapshots());
         }
         result
@@ -721,10 +723,13 @@ impl PolicyRuntime {
     }
 
     pub fn active_grant_count_for_profile(&self, profile_id: &ProfileId) -> u32 {
-        let grants = self.lock_grants();
+        let mut grants = self.lock_grants();
         grants
-            .get(profile_id.as_str())
-            .map(|r| r.active_count() as u32)
+            .get_mut(profile_id.as_str())
+            .map(|r| {
+                let _ = r.check_expired();
+                r.active_count() as u32
+            })
             .unwrap_or(0)
     }
 
@@ -833,9 +838,12 @@ impl PolicyRuntime {
         authority: &AdminAuthority,
     ) -> Result<passless_core::agent::GrantId, GrantError> {
         let mut grants_map = self.lock_grants();
+        // Route the approval to the registry that owns the request and propagate its real
+        // error. Trying every registry and reporting only "not found" masked the grant-cap
+        // refusal as `PendingRequestNotFound`, which read as a daemon bug instead of a limit.
         for grants in grants_map.values_mut() {
-            if let Ok(gid) = grants.approve_grant(request_id, authority) {
-                return Ok(gid);
+            if grants.owns_pending_request(request_id) {
+                return grants.approve_grant(request_id, authority);
             }
         }
         Err(GrantError::PendingRequestNotFound(request_id.clone()))
@@ -930,6 +938,10 @@ mod tests {
                 }),
             }
         }
+
+        fn advance(&self, by: Duration) {
+            self.inner.lock().unwrap().offset += by;
+        }
     }
 
     impl Clock for MockClock {
@@ -962,6 +974,7 @@ mod tests {
                 max_granted_rules: 64,
                 max_operations: 64,
                 max_concurrent_sessions: 1,
+                max_concurrent_grants: 5,
                 browser_scope: BrowserScope::Session,
                 credential_selection: CredentialSelection::Single,
                 mode: AgentMode::Isolated,
@@ -1514,6 +1527,7 @@ mod tests {
                     rp_ids: vec!["example.com".to_string()],
                     credentials: Vec::new(),
                     requested_ttl_secs: 60,
+                    external_principal: None,
                 },
                 true,
             )
@@ -1554,6 +1568,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: Vec::new(),
             requested_ttl_secs: ttl,
+            external_principal: None,
         };
         let request = runtime
             .admin_request_session_grant(params(3600), true)
@@ -1572,6 +1587,89 @@ mod tests {
             runtime.admin_request_dynamic_grant(params(301)),
             Err(GrantError::TtlExceedsProfileMax { max: 300, .. })
         ));
+    }
+
+    /// The cap refusal reaches the caller as `MaxConcurrentGrantsExceeded`, not masked as
+    /// `PendingRequestNotFound` (which read as a daemon bug rather than a limit).
+    #[test]
+    fn test_admin_approve_surfaces_the_grant_cap_not_pending_not_found() {
+        let mut config = make_isolated_config("cap", vec!["example.com"], false);
+        config
+            .profiles
+            .get_mut("cap")
+            .unwrap()
+            .max_concurrent_grants = 1;
+        let (runtime, _clock) = make_runtime(&config);
+        let pid = ProfileId::new("cap").unwrap();
+        let params = || GrantRequestParams {
+            profile_id: pid.clone(),
+            session_id: PrincipalSessionId::new(),
+            principal_digest: [0u8; 32],
+            rp_ids: vec!["example.com".to_string()],
+            credentials: Vec::new(),
+            requested_ttl_secs: 60,
+            external_principal: None,
+        };
+        let auth = super::super::identity::admin_authority();
+        let r1 = runtime.admin_request_session_grant(params(), true).unwrap();
+        runtime.admin_approve_grant(&r1, &auth).unwrap();
+
+        let r2 = runtime.admin_request_session_grant(params(), true).unwrap();
+        assert!(matches!(
+            runtime.admin_approve_grant(&r2, &auth),
+            Err(GrantError::MaxConcurrentGrantsExceeded { limit: 1 })
+        ));
+    }
+
+    /// An expired grant frees its cap slot on the next approval, even with no sign ceremony.
+    #[test]
+    fn test_expired_session_grant_frees_its_cap_slot() {
+        let mut config = make_isolated_config("expire", vec!["example.com"], false);
+        config
+            .profiles
+            .get_mut("expire")
+            .unwrap()
+            .max_concurrent_grants = 1;
+        let (runtime, clock) = make_runtime(&config);
+        let pid = ProfileId::new("expire").unwrap();
+        let params = || GrantRequestParams {
+            profile_id: pid.clone(),
+            session_id: PrincipalSessionId::new(),
+            principal_digest: [0u8; 32],
+            rp_ids: vec!["example.com".to_string()],
+            credentials: Vec::new(),
+            requested_ttl_secs: 60,
+            external_principal: None,
+        };
+        let auth = super::super::identity::admin_authority();
+        let r1 = runtime.admin_request_session_grant(params(), true).unwrap();
+        runtime.admin_approve_grant(&r1, &auth).unwrap();
+        assert_eq!(runtime.active_grant_count_for_profile(&pid), 1);
+
+        clock.advance(Duration::from_secs(61));
+        // The read path reports the grant expired and the slot free.
+        assert_eq!(runtime.active_grant_count_for_profile(&pid), 0);
+
+        // A new launch is approved rather than refused at the cap.
+        let r2 = runtime.admin_request_session_grant(params(), true).unwrap();
+        runtime.admin_approve_grant(&r2, &auth).unwrap();
+        assert_eq!(runtime.active_grant_count_for_profile(&pid), 1);
+    }
+
+    /// The profile's `max_concurrent_grants` reaches the compiled policy snapshot.
+    #[test]
+    fn test_max_concurrent_grants_config_override_is_honored() {
+        let mut config = make_isolated_config("ovr", vec!["example.com"], false);
+        config
+            .profiles
+            .get_mut("ovr")
+            .unwrap()
+            .max_concurrent_grants = 3;
+        let (runtime, _clock) = make_runtime(&config);
+        let pid = ProfileId::new("ovr").unwrap();
+        let generation = runtime.current_generation();
+        let snapshot = generation.find_snapshot(&pid).unwrap();
+        assert_eq!(snapshot.max_concurrent_grants, 3);
     }
 
     #[test]

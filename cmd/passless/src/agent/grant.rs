@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use passless_core::agent::config::ANY_RP_ID;
 use passless_core::agent::{
-    CredentialRef, GrantId, PolicyDigest, PolicyGenerationId, PrincipalSessionId, ProfileId,
+    CredentialRef, ExternalPrincipal, GrantId, PolicyDigest, PolicyGenerationId,
+    PrincipalSessionId, ProfileId,
 };
 
 use super::audit::AuditGate;
@@ -294,6 +295,9 @@ pub struct GrantRequestParams {
     pub rp_ids: Vec<String>,
     pub credentials: Vec<CredentialRef>,
     pub requested_ttl_secs: u64,
+    /// The external principal of the requesting principal session: `grant.request` and
+    /// `grant.approve` carry it (audit schema 7).
+    pub external_principal: Option<ExternalPrincipal>,
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +313,7 @@ pub struct GrantRequest {
     pub allow_empty_credentials: bool,
     pub resolved: bool,
     pub resolved_grant_id: Option<GrantId>,
+    pub external_principal: Option<ExternalPrincipal>,
 }
 
 #[derive(Debug)]
@@ -554,6 +559,7 @@ impl GrantRegistry {
         let audit_rp_ids = params.rp_ids.clone();
         let audit_principal = params.principal_digest;
         let audit_ttl_secs = params.requested_ttl_secs;
+        let audit_external = params.external_principal.clone();
         let request = GrantRequest {
             profile_id: params.profile_id,
             session_id: params.session_id,
@@ -565,6 +571,7 @@ impl GrantRegistry {
             allow_empty_credentials,
             resolved: false,
             resolved_grant_id: None,
+            external_principal: params.external_principal,
         };
 
         self.pending_requests.insert(request_id.clone(), request);
@@ -577,7 +584,8 @@ impl GrantRegistry {
                 audit_rp_ids,
                 audit_ttl_secs,
             )
-            .build();
+            .build()
+            .attributed_to(audit_external.as_ref());
             let _ = sink.record(event);
         }
 
@@ -590,6 +598,9 @@ impl GrantRegistry {
         _authority: &AdminAuthority,
     ) -> Result<GrantId, GrantError> {
         self.check_clock()?;
+        // Expired grants must not hold cap slots: without a sign ceremony nothing else sweeps
+        // them, and a profile whose browsers all went idle would refuse new launches at the cap.
+        let _ = self.check_expired();
 
         let request = self
             .pending_requests
@@ -622,6 +633,7 @@ impl GrantRegistry {
         let profile_id = request.profile_id.clone();
         let audit_principal = request.principal_digest;
         let audit_rp_ids = request.rp_ids.clone();
+        let audit_external = request.external_principal.clone();
 
         let grant_id = GrantId::new();
         let grant = Grant {
@@ -653,11 +665,18 @@ impl GrantRegistry {
                 audit_rp_ids,
                 ttl,
             )
-            .build();
+            .build()
+            .attributed_to(audit_external.as_ref());
             let _ = sink.record(event);
         }
 
         Ok(grant_id)
+    }
+
+    /// Whether this registry holds the pending request (resolved or not). Lets a caller route
+    /// an approval to the owning registry and propagate its real error instead of masking it.
+    pub fn owns_pending_request(&self, request_id: &GrantRequestId) -> bool {
+        self.pending_requests.contains_key(request_id)
     }
 
     pub fn resolved_grant_id(&self, request_id: &GrantRequestId) -> Option<GrantId> {
@@ -1149,6 +1168,7 @@ mod tests {
                 rp_ids,
                 credentials: creds,
                 requested_ttl_secs: ttl,
+                external_principal: None,
             })
             .unwrap();
         registry.approve_grant(&req_id, &authority).unwrap()
@@ -1348,6 +1368,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 999,
+            external_principal: None,
         });
         assert!(matches!(
             result,
@@ -1368,6 +1389,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 0,
+            external_principal: None,
         });
         assert!(matches!(result, Err(GrantError::TtlZero)));
     }
@@ -1394,6 +1416,99 @@ mod tests {
             registry.show_grant(&gid).unwrap().state,
             GrantState::Expired
         );
+    }
+
+    /// A profile whose browsers all went idle (no sign ceremony to sweep expiry) must still be
+    /// able to launch a new browser: approval sweeps expired grants before counting the cap.
+    #[test]
+    fn test_expired_grants_free_their_cap_slot() {
+        let clock = test_clock();
+        let mut registry = GrantRegistry::new(
+            clock.clone(),
+            test_policy_gen(),
+            test_policy_digest(),
+            300,
+            test_actions(),
+            2,
+            None,
+        );
+        let session = test_session_id();
+        let _g1 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["a.com".to_string()],
+            vec![test_cred(b"1")],
+            10,
+        );
+        let _g2 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["b.com".to_string()],
+            vec![test_cred(b"2")],
+            10,
+        );
+        assert_eq!(registry.active_count(), 2);
+
+        // Both grants expire; nothing else sweeps them without a sign ceremony.
+        clock.advance(Duration::from_secs(11));
+
+        // The new launch is not refused at the cap: approval expires the stale grants first.
+        let g3 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["c.com".to_string()],
+            vec![test_cred(b"3")],
+            60,
+        );
+        assert_eq!(registry.show_grant(&g3).unwrap().state, GrantState::Active);
+        assert_eq!(registry.active_count(), 1);
+    }
+
+    /// With every slot held by a live grant, approval refuses with the real cap error.
+    #[test]
+    fn test_cap_refusal_when_all_grants_active() {
+        let clock = test_clock();
+        let mut registry = GrantRegistry::new(
+            clock.clone(),
+            test_policy_gen(),
+            test_policy_digest(),
+            300,
+            test_actions(),
+            2,
+            None,
+        );
+        let session = test_session_id();
+        let _g1 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["a.com".to_string()],
+            vec![test_cred(b"1")],
+            60,
+        );
+        let _g2 = request_and_approve(
+            &mut registry,
+            &session,
+            vec!["b.com".to_string()],
+            vec![test_cred(b"2")],
+            60,
+        );
+
+        let req = registry
+            .request_grant(GrantRequestParams {
+                profile_id: test_profile_id(),
+                session_id: session.clone(),
+                principal_digest: test_digest(1000),
+                rp_ids: vec!["c.com".to_string()],
+                credentials: vec![test_cred(b"3")],
+                requested_ttl_secs: 60,
+                external_principal: None,
+            })
+            .unwrap();
+        let authority = super::super::identity::admin_authority();
+        assert!(matches!(
+            registry.approve_grant(&req, &authority),
+            Err(GrantError::MaxConcurrentGrantsExceeded { limit: 2 })
+        ));
     }
 
     #[test]
@@ -1625,6 +1740,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![cred.clone()],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
         let gid = registry.approve_grant(&req_id, &authority).unwrap();
@@ -1651,6 +1767,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![cred.clone()],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
         let gid2 = other_registry.approve_grant(&req_id2, &authority).unwrap();
@@ -1839,6 +1956,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: vec![test_cred(b"c2")],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
 
         assert!(matches!(result, Err(GrantError::ClockAmbiguity)));
@@ -1858,6 +1976,7 @@ mod tests {
             rp_ids: vec!["*.example.com".to_string()],
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
 
         assert!(matches!(result, Err(GrantError::WildcardRpId(_))));
@@ -1878,6 +1997,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![test_cred(b"c1")],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
 
@@ -1905,6 +2025,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![test_cred(b"c1")],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
 
@@ -2115,6 +2236,7 @@ mod tests {
             rp_ids: vec![],
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
         assert!(matches!(result, Err(GrantError::EmptyRpIdSet)));
     }
@@ -2132,6 +2254,7 @@ mod tests {
             rp_ids: vec!["example.com".to_string()],
             credentials: vec![],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
         assert!(matches!(result, Err(GrantError::EmptyCredentialSet)));
     }
@@ -2183,6 +2306,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![test_cred(b"c1")],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
 
@@ -2220,6 +2344,7 @@ mod tests {
             rp_ids: rps,
             credentials: vec![test_cred(b"c1")],
             requested_ttl_secs: 60,
+            external_principal: None,
         });
         assert!(matches!(result, Err(GrantError::TooManyRpIds(_))));
     }
@@ -2363,6 +2488,7 @@ mod tests {
                 rp_ids: vec!["example.com".to_string()],
                 credentials: vec![],
                 requested_ttl_secs: 60,
+                external_principal: None,
             })
             .unwrap();
 

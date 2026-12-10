@@ -1,0 +1,22 @@
+name: Software credential pass storage interoperability
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  p384-pass:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y gnupg pass libudev-dev
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo metadata --locked --format-version 1 > /dev/null
+      - run: bash tests/crypto/p384-pass-roundtrip.sh
+      - run: cargo test -p passless-rs --locked --features experimental-ml-dsa --lib ml_dsa
+      - run: cargo test -p passless-rs --locked --features agent,experimental-ml-dsa --bin passless ml_dsa_registration_policy_and_signature

@@ -86,6 +86,7 @@ test-agent-e2e-full:	## run the full agent E2E matrix (all scenarios, all browse
 test-agent-fuzz-smoke:	## run bounded agent protocol fuzz smoke tests (requires cargo-fuzz + nightly)
 	cargo +nightly fuzz run agent_protocol_decode -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 	cargo +nightly fuzz run agent_request_validation -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
+	cargo +nightly fuzz run raa_gateway_jsonrpc -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 
 .PHONY: update-changelog
 update-changelog:	## automatically update changelog based on commits
@@ -96,7 +97,7 @@ release:	## generate vendor.tar.gz, $(PKG_BASE_NAME).tar.gz, and completions
 	cargo vendor
 	tar -czf vendor.tar.gz vendor
 	cargo build --frozen --release --all-features --target ${CARGO_TARGET}
-	tar -czf $(PKG_BASE_NAME).tar.gz -C $(CARGO_TARGET_DIR)/$(CARGO_TARGET)/release passless passless-git-sync sign-proxy agent-prompt-probe
+	tar -czf $(PKG_BASE_NAME).tar.gz -C $(CARGO_TARGET_DIR)/$(CARGO_TARGET)/release passless passless-git-sync sign-proxy agent-prompt-probe raa-gateway
 	@# Create completions tarball. Cargo >= 1.100 places build script output in build/<pkg>/<hash>/out,
 	@# older versions in build/<pkg>-<hash>/out, so match both and pick the newest. Fail if missing.
 	@COMPLETION_DIR=$$(find $(CARGO_TARGET_DIR)/$(CARGO_TARGET)/release/build -type d -path '*/passless-rs*/out/completions' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-); \
@@ -116,7 +117,7 @@ release:	## generate vendor.tar.gz, $(PKG_BASE_NAME).tar.gz, and completions
 	tar -czf passless-completions-$(PROJECT_VERSION).tar.gz -C completions-tmp .; \
 	rm -rf completions-tmp; \
 	echo "Created completions tarball from $$COMPLETION_DIR: passless-completions-$(PROJECT_VERSION).tar.gz"
-	@echo Released binaries in $(CARGO_TARGET_DIR)/$(CARGO_TARGET)/release/: passless, passless-git-sync, sign-proxy, agent-prompt-probe
+	@echo Released binaries in $(CARGO_TARGET_DIR)/$(CARGO_TARGET)/release/: passless, passless-git-sync, sign-proxy, agent-prompt-probe, raa-gateway
 
 .PHONY: update-version
 update-version: ## update version from VERSION file in all Cargo.toml manifests

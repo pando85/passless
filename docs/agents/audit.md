@@ -34,9 +34,32 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 5; readers accept every version
+Every record carries its schema version as `v`. This is version 7; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
-and the wildcard registration reasons, version 5 the pre-request fields below.
+and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
+`headless` deny reason, version 7 `external_principal` and the `principal.launch` and
+`principal.exit` records.
+
+## External principal
+
+A principal session can carry an external principal: a label for a remote identity that the
+administrative client asserted when it launched the session (`LaunchPrincipal`). A remote access
+gateway sets it to `token:<token_id>` through `PASSLESS_AGENT_EXTERNAL_PRINCIPAL` (or
+`--external-principal`) on `passless agent mcp playwright|chrome-devtools`, and every launch of the
+wrapper, a relaunch included, asserts it. A label is 1 to 128 bytes of printable ASCII without spaces
+and starts with a scheme and a `:`. Only the administrative interface accepts it; a principal
+request that names one is refused as malformed.
+
+Every record that belongs to such a session carries the label as the envelope field
+`external_principal`, next to `v` and `ts`: its operation records, escalations, pre-approvals,
+session grants, granted rules from its approvals, its browser lease records, interception records
+and transport refusals, and its `principal.launch` and `principal.exit`. The field is absent from a
+record that belongs to no session, or to a session launched without a label. The daemon records the
+label as asserted: it is the gateway's word, authenticated only as far as the administrative socket
+is (the daemon user). A browser shared across sessions (`browser_scope = "profile"`) keeps the label
+of the session that launched it.
+
+`passless agent-admin principals list` and `show` print the label of each session.
 
 ## Operation records
 
@@ -69,7 +92,9 @@ prompt are `wildcard_registration_cap` (the profile holds `max_wildcard_registra
 profile-wide cooldown). The reasons of a refused pre-request (see [Asking in advance](rules.md#asking-in-advance))
 are `not_requestable` (the live rules do not resolve the action at the site to `request`, or this session
 does not own the browser), `pre_request_rate_limited` (the session has a request pending or asked too
-often) and `pre_request_not_enabled` (the profile does not list the action in `pre_request_actions`). A page can loop a
+often) and `pre_request_not_enabled` (the profile does not list the action in `pre_request_actions`).
+`headless` is a `request` (a ceremony or a pre-request) refused by an agents-only daemon, which has no
+human to ask and shows no prompt (see [Agents-only daemon](operations.md#agents-only-daemon)). A page can loop a
 refused request, so refusals are coalesced per session, RP, action and reason: the first 16 in a
 60 second window are written in full, and the rest are counted. The count is written as one
 `policy.deny` with `suppressed` set to the number of refusals it stands for (its `origin` fields are
@@ -101,6 +126,11 @@ either a record or part of a count. `suppressed` is null on every other record.
   agent is told `unavailable`. A registration that only replays an earlier one (same challenge) does not
   spend a token.
 - Granted rules: `granted_rule.add` and `granted_rule.revoke`.
+- Principal sessions (schema 7): `principal.launch` (`principal_session_id_hash`, `profile_id`, the
+  `uid` it runs as) when a session starts, and `principal.exit` once when it ends, with `reason`
+  (`exited`, `terminated`, `revoked`, `expired`, `profile_disabled`, `client_gone` or
+  `daemon_shutdown`), `exit_code` and `signal` (null when not known). A session whose
+  `principal.launch` cannot be written is not started.
 - Browser sessions: `grant.request` and `grant.approve` (profile, principal, RP scope, TTL), and
   browser lease creation, expiry, revocation, exit and cleanup.
 - Daemon: start, stop, degraded state and recovery, including the human backend kind.

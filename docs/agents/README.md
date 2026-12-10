@@ -34,6 +34,8 @@ application-level authorization proxy.
 - [ADR 0014](../decisions/0014-agent-delegation.md): the design and its security invariants.
 - [Password broker roadmap](../plans/agent-password-broker-roadmap.md): proposal for policy-gated
   agent use of traditional `pass` passwords (not implemented).
+- [Remote agent access](../raa/README.md): the container, `raa-gateway` and Caddy, for MCP clients on
+  other machines.
 
 ## Two identity modes
 

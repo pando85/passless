@@ -1,6 +1,7 @@
 'use strict';
 // Locate or build the binaries under test.
-//   AGENT_E2E_PASSLESS_BIN / AGENT_E2E_NOTIFY_DOUBLE_BIN  use these paths as-is (no build)
+//   AGENT_E2E_PASSLESS_BIN / AGENT_E2E_NOTIFY_DOUBLE_BIN / AGENT_E2E_GATEWAY_BIN
+//                                                          use these paths as-is (no build when all three are set)
 //   AGENT_E2E_NO_BUILD=1                                   fail instead of building
 // Otherwise `cargo build` runs once with `--features agent` into a dedicated target dir
 // (<repo>/target/agent-e2e-bin), so concurrent builds with other feature sets cannot replace the
@@ -22,12 +23,14 @@ function ensureBuilt() {
     signProxy: process.env.AGENT_E2E_PASSLESS_BIN
       ? path.join(path.dirname(process.env.AGENT_E2E_PASSLESS_BIN), 'sign-proxy') : path.join(dir, 'sign-proxy'),
     notifyDouble: process.env.AGENT_E2E_NOTIFY_DOUBLE_BIN || path.join(dir, 'notify-double'),
+    // tools/raa-gateway: the remote MCP gateway in front of `passless agent mcp playwright` (E2E-68 to 71).
+    gateway: process.env.AGENT_E2E_GATEWAY_BIN || path.join(dir, 'raa-gateway'),
   };
-  const explicit = process.env.AGENT_E2E_PASSLESS_BIN && process.env.AGENT_E2E_NOTIFY_DOUBLE_BIN;
+  const explicit = process.env.AGENT_E2E_PASSLESS_BIN && process.env.AGENT_E2E_NOTIFY_DOUBLE_BIN && process.env.AGENT_E2E_GATEWAY_BIN;
   if (!explicit && process.env.AGENT_E2E_NO_BUILD !== '1') {
     const env = { ...process.env, CARGO_TARGET_DIR: BIN_TARGET_DIR };
     // Two invocations: `--features agent` must not be applied to (or unify with) other packages.
-    for (const args of [['-p', 'passless-rs', '--features', 'agent', '--bin', 'passless', '--bin', 'sign-proxy'], ['-p', 'notify-double']]) {
+    for (const args of [['-p', 'passless-rs', '--features', 'agent', '--bin', 'passless', '--bin', 'sign-proxy'], ['-p', 'notify-double', '-p', 'raa-gateway']]) {
       const r = spawnSync('cargo', ['build', '-q', ...args], { cwd: REPO_ROOT, stdio: 'inherit', env });
       if (r.status !== 0) throw new Error(`cargo build ${args.join(' ')} failed (exit ${r.status})`);
     }
@@ -46,4 +49,5 @@ if (require.main === module) {
   // Machine-readable for run.sh: KEY=value lines.
   console.log(`AGENT_E2E_PASSLESS_BIN=${b.passless}`);
   console.log(`AGENT_E2E_NOTIFY_DOUBLE_BIN=${b.notifyDouble}`);
+  console.log(`AGENT_E2E_GATEWAY_BIN=${b.gateway}`);
 }

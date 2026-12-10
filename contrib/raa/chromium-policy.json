@@ -1,0 +1,26 @@
+{
+  "URLBlocklist": [
+    "127.0.0.1",
+    "localhost",
+    "[::1]",
+    "[::ffff:7f00:1]",
+    "0.0.0.0",
+    "[::]",
+    "file://*",
+    "chrome://*",
+    "chrome-untrusted://*",
+    "chrome-search://*",
+    "devtools://*",
+    "view-source:*",
+    "chrome-extension://*"
+  ],
+  "URLAllowlist": [
+    "chrome-extension://lfbahamapdlbimlffmhiomfdemnjhjkc",
+    "chrome://omnibox-popup.top-chrome"
+  ],
+  "AllowFileSelectionDialogs": false,
+  "DefaultFileSystemReadGuardSetting": 2,
+  "DefaultFileSystemWriteGuardSetting": 2,
+  "PrintingEnabled": false,
+  "DownloadRestrictions": 3
+}

@@ -1,0 +1,349 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::SystemTime;
+
+use clap::builder::BoolishValueParser;
+use clap::{Args, Parser, Subcommand};
+use raa_gateway::allowlist::McpServer;
+use raa_gateway::audit::{Audit, rfc3339_seconds};
+use raa_gateway::backoff::IpNet;
+use raa_gateway::config::{BackoffSettings, Settings, allow_tool_flags};
+use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
+use raa_gateway::session::Wrapper;
+use raa_gateway::token::TokenFile;
+
+/// Authenticated MCP gateway: bridges MCP Streamable HTTP to `passless agent mcp <server>`.
+#[derive(Debug, Parser)]
+#[command(name = "raa-gateway", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Manage bearer tokens.
+    #[command(subcommand)]
+    Token(TokenCommand),
+    /// Serve MCP over HTTP.
+    Serve(Box<ServeArgs>),
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenCommand {
+    /// Create a token bound to a profile and print it (it is shown only once).
+    Create {
+        #[arg(long, env = "RAA_GATEWAY_TOKENS")]
+        tokens: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        profile: String,
+        /// The browser MCP server of this token's sessions (default: the gateway's `server`).
+        #[arg(long, value_enum)]
+        server: Option<McpServer>,
+    },
+    /// Revoke a token; its live sessions end on their next request.
+    Revoke {
+        #[arg(long, env = "RAA_GATEWAY_TOKENS")]
+        tokens: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// List tokens: ID, profile, creation time and server (`-`: the gateway's default).
+    List {
+        #[arg(long, env = "RAA_GATEWAY_TOKENS")]
+        tokens: PathBuf,
+    },
+}
+
+/// `serve` options. Each overrides its environment variable, which overrides the config file,
+/// which overrides the default.
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// Config file (TOML) with any of the options below; see the README.
+    #[arg(long, env = "RAA_GATEWAY_CONFIG")]
+    config: Option<PathBuf>,
+    /// Print the resolved settings as a config file and exit.
+    #[arg(long)]
+    print_config: bool,
+    /// Token file (TOML, mode 0600). Required.
+    #[arg(long, env = "RAA_GATEWAY_TOKENS")]
+    tokens: Option<PathBuf>,
+    /// Address to listen on [default: 127.0.0.1:8080]. TLS is terminated by a reverse proxy in
+    /// front of the gateway.
+    #[arg(long, env = "RAA_GATEWAY_LISTEN")]
+    listen: Option<SocketAddr>,
+    /// The passless executable each session runs as `agent mcp <server> --profile P`
+    /// [default: passless].
+    #[arg(long, env = "RAA_GATEWAY_PASSLESS")]
+    passless: Option<PathBuf>,
+    /// Browser MCP server of tokens that do not name one [default: playwright].
+    #[arg(long, env = "RAA_GATEWAY_SERVER", value_enum)]
+    server: Option<McpServer>,
+    /// Seconds without a request after which a session is ended [default: 900].
+    #[arg(long, env = "RAA_GATEWAY_IDLE_TIMEOUT")]
+    idle_timeout: Option<u64>,
+    /// Live sessions allowed per token [default: 1].
+    #[arg(long, env = "RAA_GATEWAY_MAX_SESSIONS_PER_TOKEN")]
+    max_sessions_per_token: Option<usize>,
+    /// Live sessions allowed on the gateway, all tokens together [default: 32].
+    #[arg(long, env = "RAA_GATEWAY_MAX_SESSIONS")]
+    max_sessions: Option<usize>,
+    /// Allowed tool (repeatable); replaces the default allowlist of SERVER (the default server
+    /// when not given).
+    #[arg(
+        long = "allow-tool",
+        value_name = "[SERVER:]NAME",
+        env = "RAA_GATEWAY_ALLOW_TOOLS",
+        value_delimiter = ','
+    )]
+    allow_tools: Vec<String>,
+    /// Run Playwright wrappers with `--with-access-tool` (adds `passless_request_access`)
+    /// [default: false].
+    #[arg(
+        long,
+        env = "RAA_GATEWAY_WITH_ACCESS_TOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = BoolishValueParser::new()
+    )]
+    with_access_tool: Option<bool>,
+    /// Audit log file (JSON lines, appended). Standard error when absent.
+    #[arg(long, env = "RAA_GATEWAY_AUDIT_LOG")]
+    audit_log: Option<PathBuf>,
+    /// Accepted `Origin` header value (repeatable). Requests without `Origin` are accepted;
+    /// requests with any other origin get 403.
+    #[arg(
+        long = "allow-origin",
+        value_name = "ORIGIN",
+        env = "RAA_GATEWAY_ALLOWED_ORIGINS",
+        value_delimiter = ','
+    )]
+    allowed_origins: Vec<String>,
+    /// Proxy whose `X-Forwarded-For` is believed (repeatable): an address or a network.
+    #[arg(
+        long = "trusted-proxy",
+        value_name = "ADDRESS[/PREFIX]",
+        env = "RAA_GATEWAY_TRUSTED_PROXIES",
+        value_delimiter = ','
+    )]
+    trusted_proxies: Vec<IpNet>,
+    /// Environment variable passed to the wrappers (repeatable), besides PATH, HOME, the locale,
+    /// XDG_* and the PASSLESS_* / browser variables they need; the rest of the gateway's
+    /// environment is not.
+    #[arg(
+        long = "pass-env",
+        value_name = "NAME",
+        env = "RAA_GATEWAY_PASS_ENV",
+        value_delimiter = ','
+    )]
+    pass_env: Vec<String>,
+    /// Wrong tokens from one client before it must wait; 0 disables the back-off [default: 5].
+    #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_AFTER")]
+    auth_backoff_after: Option<u32>,
+    /// First wait in milliseconds, doubled after each further failure [default: 1000].
+    #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_INITIAL_MS")]
+    auth_backoff_initial_ms: Option<u64>,
+    /// Longest wait in seconds [default: 300].
+    #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_MAX_SECS")]
+    auth_backoff_max_secs: Option<u64>,
+    /// Seconds after its last failure a client's failures are forgotten [default: 900].
+    #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_WINDOW_SECS")]
+    auth_backoff_window_secs: Option<u64>,
+    /// Seconds a wrapper has to exit after its stdin is closed, before it is killed.
+    #[arg(long, env = "RAA_GATEWAY_SHUTDOWN_GRACE", hide = true)]
+    shutdown_grace: Option<u64>,
+}
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("raa-gateway: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Command::Token(TokenCommand::Create {
+            tokens,
+            id,
+            profile,
+            server,
+        }) => {
+            let mut file = TokenFile::load(&tokens).map_err(|e| e.to_string())?;
+            let token = file
+                .create_for(&id, &profile, server, rfc3339_seconds(SystemTime::now()))
+                .map_err(|e| e.to_string())?;
+            file.store(&tokens).map_err(|e| e.to_string())?;
+            println!("{token}");
+            Ok(())
+        }
+        Command::Token(TokenCommand::Revoke { tokens, id }) => {
+            let mut file = TokenFile::load(&tokens).map_err(|e| e.to_string())?;
+            file.revoke(&id).map_err(|e| e.to_string())?;
+            file.store(&tokens).map_err(|e| e.to_string())
+        }
+        Command::Token(TokenCommand::List { tokens }) => {
+            let file = TokenFile::load(&tokens).map_err(|e| e.to_string())?;
+            for entry in file.tokens {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    entry.id,
+                    entry.profile,
+                    entry.created,
+                    entry.server.map_or("-", McpServer::as_str)
+                );
+            }
+            Ok(())
+        }
+        Command::Serve(args) => serve_command(*args),
+    }
+}
+
+/// Flags and environment over the config file.
+fn settings(args: &ServeArgs) -> Result<Settings, String> {
+    let file = match &args.config {
+        Some(path) => Settings::load(path)?,
+        None => Settings::default(),
+    };
+    // Unqualified `--allow-tool` names belong to the default server, wherever that is set.
+    let default_server = args.server.or(file.server).unwrap_or_default();
+    let allowlist: BTreeMap<String, Vec<String>> =
+        allow_tool_flags(&args.allow_tools, default_server)?;
+    let flags = Settings {
+        tokens: args.tokens.clone(),
+        listen: args.listen,
+        passless: args.passless.clone(),
+        server: args.server,
+        idle_timeout: args.idle_timeout,
+        max_sessions_per_token: args.max_sessions_per_token,
+        max_sessions: args.max_sessions,
+        with_access_tool: args.with_access_tool,
+        audit_log: args.audit_log.clone(),
+        shutdown_grace: args.shutdown_grace,
+        allowed_origins: (!args.allowed_origins.is_empty()).then(|| args.allowed_origins.clone()),
+        trusted_proxies: (!args.trusted_proxies.is_empty()).then(|| args.trusted_proxies.clone()),
+        pass_env: (!args.pass_env.is_empty()).then(|| args.pass_env.clone()),
+        backoff: BackoffSettings {
+            after: args.auth_backoff_after,
+            initial_ms: args.auth_backoff_initial_ms,
+            max_secs: args.auth_backoff_max_secs,
+            window_secs: args.auth_backoff_window_secs,
+        },
+        allowlist,
+    };
+    Ok(flags.merge(file))
+}
+
+fn serve_command(args: ServeArgs) -> Result<(), String> {
+    let settings = settings(&args)?;
+    if args.print_config {
+        // Validate first: never print settings `serve` would refuse.
+        settings.clone().resolve()?;
+        let text = toml::to_string(&settings.with_defaults()).map_err(|e| e.to_string())?;
+        print!("{text}");
+        return Ok(());
+    }
+    let resolved = settings.resolve()?;
+    // Fail early on an unreadable or invalid token file.
+    let tokens = TokenFile::load(&resolved.tokens).map_err(|e| e.to_string())?;
+    if tokens.tokens.is_empty() {
+        log::warn!(
+            "{} has no tokens: every request is refused until `raa-gateway token create`",
+            resolved.tokens.display()
+        );
+    }
+    warn_if_open(&resolved.tokens);
+    let audit = match &resolved.audit_log {
+        Some(path) => Audit::file(path)
+            .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?,
+        None => Audit::stderr(),
+    };
+    log::info!("default server: {}", resolved.server);
+    for server in McpServer::ALL {
+        log::info!(
+            "allowed tools ({server}): {}",
+            resolved
+                .allowlists
+                .get(server)
+                .tools()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if resolved.with_access_tool && resolved.server != McpServer::Playwright {
+        log::info!("with_access_tool applies to Playwright sessions only");
+    }
+    let listen = resolved.listen;
+    let config = ServeConfig {
+        tokens: resolved.tokens,
+        wrapper: Wrapper {
+            program: resolved.passless,
+            with_access_tool: resolved.with_access_tool,
+            pass_env: resolved.pass_env,
+        },
+        server: resolved.server,
+        idle_timeout: resolved.idle_timeout,
+        max_sessions_per_token: resolved.max_sessions_per_token,
+        max_sessions: resolved.max_sessions,
+        allowlists: resolved.allowlists,
+        allowed_origins: resolved.allowed_origins,
+        trusted_proxies: resolved.trusted_proxies,
+        backoff: resolved.backoff,
+        shutdown_grace: resolved.shutdown_grace,
+        max_line: DEFAULT_MAX_LINE,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+        // The bound address, not the requested one: `--listen 127.0.0.1:0` picks a free port.
+        let local = listener.local_addr().unwrap_or(listen);
+        log::info!("listening on http://{local}/mcp");
+        serve(config, audit, listener, shutdown_signal())
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Ctrl+C or SIGTERM.
+async fn shutdown_signal() {
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
+    log::info!("shutting down");
+}
+
+fn warn_if_open(path: &Path) {
+    if let Ok(metadata) = std::fs::metadata(path)
+        && metadata.mode() & 0o077 != 0
+    {
+        log::warn!(
+            "{} is accessible by other users (mode {:o}); expected 0600",
+            path.display(),
+            metadata.mode() & 0o777
+        );
+    }
+}

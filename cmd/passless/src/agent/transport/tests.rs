@@ -121,6 +121,7 @@ impl Fixture {
                 rp_ids: vec![RP_ID.to_string()],
                 credentials: vec![],
                 requested_ttl_secs: 300,
+                external_principal: None,
             })
             .unwrap();
         let grant_id = policy_runtime
@@ -147,6 +148,8 @@ impl Fixture {
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: true,
+            enable_p384: false,
+            enable_ml_dsa: false,
             enable_credential_backup: false,
             always_uv: false,
             user_verification_registration: false,

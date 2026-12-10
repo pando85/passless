@@ -94,7 +94,9 @@ use std::time::{Duration, Instant};
 use log::{debug, info, warn};
 use rand::RngCore;
 
-use passless_core::agent::{AgentMode, CredentialRef, PrincipalSessionId, ProfileId};
+use passless_core::agent::{
+    AgentMode, CredentialRef, ExternalPrincipal, PrincipalSessionId, ProfileId,
+};
 
 use super::audit::AuditGate;
 use super::audit_events::{
@@ -247,6 +249,9 @@ pub struct EscalationRequest {
     /// pre-register escalation is adoptable, and a pre-approval consumable, only by ceremonies
     /// of this principal session.
     pub principal: Option<PrincipalSessionId>,
+    /// The external principal of that principal session (audit schema 7): every
+    /// `escalation.*`, `pre_approval.*` and escalation `granted_rule.add` record carries it.
+    pub external_principal: Option<ExternalPrincipal>,
     /// A pre-request's agent note, already sanitized and bounded: written to
     /// `escalation.requested` only, never shown in a prompt.
     pub agent_note: Option<String>,
@@ -305,6 +310,7 @@ impl EscalationRequest {
             source: self.source,
             principal: self.principal.clone(),
             agent_note: self.agent_note.clone(),
+            external_principal: self.external_principal.clone(),
         }
     }
 
@@ -338,6 +344,9 @@ impl EscalationRequest {
 pub enum EscalationRefusal {
     /// No prompt can be shown (no bus, or the server is rejected).
     Unavailable,
+    /// The daemon runs agents-only (ADR 0015): there is no human to ask, so a `request`
+    /// resolution fails closed before any other check and before any session bus access.
+    Headless,
     /// The key is in its cooldown.
     Cooldown,
     /// The profile's queue is full.
@@ -370,6 +379,7 @@ impl EscalationRefusal {
     pub fn deny_reason(self) -> PolicyDenyReason {
         match self {
             Self::Unavailable => PolicyDenyReason::EscalationUnavailable,
+            Self::Headless => PolicyDenyReason::Headless,
             Self::Cooldown => PolicyDenyReason::EscalationCooldown,
             Self::QueueFull => PolicyDenyReason::EscalationQueueFull,
             Self::WaiterCap => PolicyDenyReason::EscalationWaiterCap,
@@ -403,6 +413,8 @@ pub struct RegistrationApproval {
     source: RequestSource,
     /// The principal session the approval is bound to, when known (always for a pre-request).
     principal: Option<PrincipalSessionId>,
+    /// The external principal of that principal session, for the audit.
+    external_principal: Option<ExternalPrincipal>,
     /// The RP's revocation generation when the escalation was raised: the grant is persisted
     /// only if no `grants revoke` or `grants clear` happened since (review M-c).
     revoke_token: Option<RevokeToken>,
@@ -490,6 +502,7 @@ impl RegistrationApproval {
             source: self.source,
             principal: self.principal.clone(),
             agent_note: None,
+            external_principal: self.external_principal.clone(),
         }
     }
 }
@@ -518,6 +531,7 @@ impl PreApprovalToken {
             self.approval.rule,
             &self.principal,
         )
+        .attributed_to(self.approval.external_principal.as_ref())
     }
 
     /// Why the token can no longer be used at `now` under `epoch`, if it cannot.
@@ -724,6 +738,11 @@ pub trait PromptSink: Send + Sync {
 /// Shows and withdraws escalation prompts (the notification driver in `prompt.rs`, or a fake).
 /// Never called with the escalation mutex held.
 pub trait Prompter: Send + Sync {
+    /// The daemon runs agents-only (ADR 0015): every escalation is refused with
+    /// [`EscalationRefusal::Headless`] before [`Self::available`] is asked.
+    fn headless(&self) -> bool {
+        false
+    }
     /// Whether a prompt can be shown for `profile` at all (a session bus can be resolved).
     fn available(&self, profile: &ProfileId) -> Result<(), String>;
     /// Show the prompt; report through `sink`.
@@ -862,6 +881,32 @@ impl Prompter for UnavailablePrompter {
     fn withdraw(&self, _ticket: &PromptTicket) {}
 }
 
+/// The [`Prompter`] of an agents-only daemon (ADR 0015): no human is there to ask. The coordinator
+/// refuses every `request` resolution with `headless` before it reads the grant store or asks
+/// [`Prompter::available`], so this prompter never touches a session bus.
+pub struct HeadlessPrompter;
+
+impl Prompter for HeadlessPrompter {
+    fn headless(&self) -> bool {
+        true
+    }
+
+    fn available(&self, _profile: &ProfileId) -> Result<(), String> {
+        Err("the daemon runs agents-only".to_string())
+    }
+
+    fn show(&self, ticket: PromptTicket, _fields: PromptFields, sink: Weak<dyn PromptSink>) {
+        if let Some(sink) = sink.upgrade() {
+            sink.prompt_event(
+                &ticket,
+                PromptEvent::Failed("the daemon runs agents-only".to_string()),
+            );
+        }
+    }
+
+    fn withdraw(&self, _ticket: &PromptTicket) {}
+}
+
 /// Suspends and resumes the ceremony's capacity permit around the wait (`capacity.rs`
 /// `RequestPermit`). `resume` is called exactly once after every `suspend`, also on unwinding.
 pub trait ParkHook {
@@ -890,7 +935,7 @@ pub struct EscalationDeps {
 #[derive(Debug)]
 enum EntryOutcome {
     Approved,
-    Registration(Option<RegistrationApproval>),
+    Registration(Option<Box<RegistrationApproval>>),
     Denied {
         cause: EscalationDenyCause,
         reason: Option<PolicyDenyReason>,
@@ -1553,6 +1598,13 @@ impl Inner {
             }
             let request = entry.request.clone();
             let profile = request.profile.clone();
+            if was_prompting && departure == Departure::Timeout {
+                info!(
+                    "escalation {}: the prompt reached its timeout without an answer; withdrawing it \
+                     and denying the request",
+                    entry.id
+                );
+            }
             info!(
                 "escalation {}: last waiter left ({:?}); {}",
                 entry.id,
@@ -1619,7 +1671,7 @@ impl Inner {
                     Some(approval) => {
                         let expires_at = later(now, PRE_APPROVAL_TTL).min(record.session_ends);
                         let token = PreApprovalToken {
-                            approval,
+                            approval: *approval,
                             principal: key.0.clone(),
                             revocation_epoch: epoch,
                             expires_at,
@@ -1933,6 +1985,16 @@ impl EscalationService {
         }
     }
 
+    /// An agents-only daemon has no human to ask (ADR 0015): the first check of every admission,
+    /// before the cooldown, the grant store and the prompter's bus check.
+    fn refuse_headless(&self) -> Result<(), EscalationRefusal> {
+        if self.prompter.headless() {
+            Err(EscalationRefusal::Headless)
+        } else {
+            Ok(())
+        }
+    }
+
     /// The checks made without the mutex (the wildcard ones take it briefly): the wildcard
     /// registration limits first (amendment section 2.3 order), then the grant store and prompt
     /// availability. Returns the profile's stored wildcard registration grants, which admission
@@ -1992,6 +2054,7 @@ impl EscalationService {
     /// grant cap and store, bus, queue, waiter caps and a pending registration duplicate. Changes
     /// nothing; [`Self::join_or_create`] repeats every check atomically.
     pub fn precheck(&self, request: &EscalationRequest) -> Result<(), EscalationRefusal> {
+        self.refuse_headless()?;
         let key = request.key();
         if self.lock().in_cooldown(&key, self.clock.now()) {
             return Err(EscalationRefusal::Cooldown);
@@ -2032,6 +2095,7 @@ impl EscalationService {
         request: EscalationRequest,
         attach: Attach,
     ) -> Result<Entered, EscalationRefusal> {
+        self.refuse_headless()?;
         let key = request.key();
         if self.lock().in_cooldown(&key, self.clock.now()) {
             return Err(EscalationRefusal::Cooldown);
@@ -2464,7 +2528,7 @@ impl EscalationService {
                 .is_wildcard_registration()
                 .then(|| self.lock().reserve_wildcard(&request.profile));
             return Settled {
-                outcome: EntryOutcome::Registration(Some(RegistrationApproval {
+                outcome: EntryOutcome::Registration(Some(Box::new(RegistrationApproval {
                     escalation_id: escalation_id.clone(),
                     profile: request.profile.clone(),
                     rp_id: request.rp_id.clone(),
@@ -2475,7 +2539,8 @@ impl EscalationService {
                     principal: request.principal.clone(),
                     revoke_token,
                     reservation,
-                })),
+                    external_principal: request.external_principal.clone(),
+                }))),
                 audit: None,
                 grant_written: false,
             };
@@ -2491,7 +2556,8 @@ impl EscalationService {
             escalation_id.as_str(),
             request.rule,
         )
-        .build();
+        .build()
+        .attributed_to(request.external_principal.as_ref());
         if let Err(e) = self.audit.record(added) {
             warn!(
                 "escalation {}: granted_rule.add could not be audited, denying: {}",
@@ -2841,7 +2907,8 @@ impl EscalationService {
             approval.rule,
         )
         .credential_ref(Some(credential_ref.clone()))
-        .build();
+        .build()
+        .attributed_to(approval.external_principal.as_ref());
         if let Err(e) = self.audit.record(added) {
             warn!(
                 "escalation {}: granted_rule.add could not be audited, no grant persisted: {}",
@@ -2948,6 +3015,9 @@ impl EscalationService {
         };
         if request.source != RequestSource::PreRequest || request.origin.is_some() {
             return PreRequestState::Refused(EscalationRefusal::Unavailable);
+        }
+        if let Err(refusal) = self.refuse_headless() {
+            return PreRequestState::Refused(refusal);
         }
         self.sweep_pre_requests();
         let key = request.key();
@@ -3344,6 +3414,20 @@ impl EscalationService {
             .map_or(0, |slot| slot.queue.len())
     }
 
+    /// How many of `profile`'s `wildcard_registration_prompts_per_day` are in use now: the
+    /// wildcard registration prompts shown in the rolling 24 hours plus the queued ones that will
+    /// show one, as the admission check counts them. Read-only for the caller (it only prunes the
+    /// expired timestamps); an approval that was lost with its session still counts, because the
+    /// slot is never refunded.
+    pub fn wildcard_registration_prompts_used(&self, profile: &ProfileId) -> usize {
+        let now = self.clock.now();
+        let mut inner = self.lock();
+        let (_, unshown) = inner.live_wildcard_registrations(profile);
+        inner
+            .wildcard_prompts_shown(profile, now)
+            .saturating_add(unshown)
+    }
+
     /// Whether `key` is in its cooldown now.
     pub fn in_cooldown(&self, key: &EscalationKey) -> bool {
         let now = self.clock.now();
@@ -3493,7 +3577,7 @@ impl Waiter {
                 source,
             },
             EntryOutcome::Registration(token) => match token.take() {
-                Some(approval) => EscalationOutcome::RegistrationApproved(approval),
+                Some(approval) => EscalationOutcome::RegistrationApproved(*approval),
                 // Registration escalations are not joinable; the token was the creator's.
                 None => EscalationOutcome::Denied {
                     escalation_id,
@@ -3736,6 +3820,19 @@ pub(crate) mod test_support {
             audit,
             grants: Arc::new(NoGrants),
             prompter: Arc::new(UnavailablePrompter::new("no session bus in this test")),
+            clock: Arc::new(SystemClock::new()),
+            cooldown: Duration::from_secs(600),
+            epoch: Arc::new(FixedEpoch::default()),
+        })
+    }
+
+    /// The coordinator of an agents-only daemon (ADR 0015): every escalation is refused with
+    /// `headless`.
+    pub fn headless_service(audit: Arc<AuditGate>) -> Arc<EscalationService> {
+        EscalationService::new(EscalationDeps {
+            audit,
+            grants: Arc::new(NoGrants),
+            prompter: Arc::new(HeadlessPrompter),
             clock: Arc::new(SystemClock::new()),
             cooldown: Duration::from_secs(600),
             epoch: Arc::new(FixedEpoch::default()),
@@ -4068,6 +4165,7 @@ mod tests {
             max_wildcard_registrations: 4,
             wildcard_registration_prompts_per_day: 3,
             store_counter: None,
+            external_principal: None,
         }
     }
 
@@ -5931,6 +6029,43 @@ mod tests {
         assert!(h.service.precheck(&limited("c.example", 1)).is_ok());
     }
 
+    /// The live count `agent-admin profile check` shows: prompts shown in the window (an approval
+    /// that ends unused still counts) plus the queued ones, per profile, rolling off with the
+    /// window.
+    #[test]
+    fn wildcard_registration_prompts_used_counts_shown_and_queued_prompts_per_profile() {
+        let h = harness();
+        let p = profile("p");
+        assert_eq!(h.service.wildcard_registration_prompts_used(&p), 0);
+        let parked = park(
+            h.service
+                .join_or_create(wildcard_register("p", "a.example", 1))
+                .unwrap(),
+        );
+        h.clock.advance(Duration::from_secs(5));
+        h.service
+            .prompt_event(&h.prompter.last_shown(), PromptEvent::Approved);
+        assert!(matches!(
+            parked.join().unwrap(),
+            EscalationOutcome::RegistrationApproved(_)
+        ));
+        // The approval is never used (its session ends): the slot stays spent.
+        assert_eq!(h.service.wildcard_registration_prompts_used(&p), 1);
+        assert_eq!(
+            h.service.wildcard_registration_prompts_used(&profile("q")),
+            0
+        );
+        // Exact-rule registration prompts do not count.
+        let _exact = h
+            .service
+            .join_or_create(register("p", "b.example", 2))
+            .unwrap();
+        assert_eq!(h.service.wildcard_registration_prompts_used(&p), 1);
+        // The window rolls.
+        h.clock.advance(WILDCARD_PROMPT_WINDOW);
+        assert_eq!(h.service.wildcard_registration_prompts_used(&p), 0);
+    }
+
     #[test]
     fn queued_wildcard_registrations_count_against_the_daily_limit() {
         let h = harness();
@@ -6141,6 +6276,125 @@ mod tests {
                 profile: profile(profile_name),
                 ..self.clone()
             }
+        }
+    }
+
+    /// ADR 0015: an agents-only daemon refuses every escalation with `headless`, before the
+    /// cooldown, the grant store and any prompter (session bus) access.
+    mod headless {
+        use super::*;
+
+        /// Headless, and fails the test if the coordinator ever asks it for a bus or a prompt.
+        struct NoBusPrompter;
+
+        impl Prompter for NoBusPrompter {
+            fn headless(&self) -> bool {
+                true
+            }
+
+            fn available(&self, _profile: &ProfileId) -> Result<(), String> {
+                panic!("an agents-only daemon must not resolve a session bus");
+            }
+
+            fn show(
+                &self,
+                _ticket: PromptTicket,
+                _fields: PromptFields,
+                _sink: Weak<dyn PromptSink>,
+            ) {
+                panic!("an agents-only daemon must not show a prompt");
+            }
+
+            fn withdraw(&self, _ticket: &PromptTicket) {
+                panic!("an agents-only daemon has no prompt to withdraw");
+            }
+        }
+
+        fn headless_harness() -> (Arc<EscalationService>, Arc<FakeAudit>, Arc<FakeGrants>) {
+            let audit = Arc::new(FakeAudit::default());
+            let grants = Arc::new(FakeGrants::default());
+            // An unavailable grant store would refuse first if the headless check did not.
+            grants.unavailable.store(true, Ordering::SeqCst);
+            let service = EscalationService::new(EscalationDeps {
+                audit: audit.clone(),
+                grants: grants.clone(),
+                prompter: Arc::new(NoBusPrompter),
+                clock: Arc::new(ManualClock(AtomicU64::new(1_000))),
+                cooldown: COOLDOWN,
+                epoch: Arc::new(test_support::FixedEpoch::default()),
+            });
+            (service, audit, grants)
+        }
+
+        fn principal() -> PrincipalSessionId {
+            "ab".repeat(32).parse().unwrap()
+        }
+
+        #[test]
+        fn headless_prompter_reports_headless_and_never_a_bus() {
+            assert!(HeadlessPrompter.headless());
+            assert!(HeadlessPrompter.available(&profile("p")).is_err());
+            assert!(!UnavailablePrompter::new("no bus").headless());
+        }
+
+        #[test]
+        fn headless_refusal_is_audited_as_the_headless_policy_deny_reason() {
+            assert_eq!(
+                EscalationRefusal::Headless.deny_reason(),
+                PolicyDenyReason::Headless
+            );
+            assert_eq!(
+                serde_json::to_value(EscalationRefusal::Headless.deny_reason()).unwrap(),
+                "headless"
+            );
+        }
+
+        #[test]
+        fn ceremony_escalation_is_refused_headless_before_bus_and_grant_store() {
+            let (service, audit, grants) = headless_harness();
+            assert_eq!(
+                service.precheck(&request("p", "example.com", 1)),
+                Err(EscalationRefusal::Headless)
+            );
+            assert_eq!(
+                service
+                    .join_or_create(request("p", "example.com", 1))
+                    .unwrap_err(),
+                EscalationRefusal::Headless
+            );
+            assert_eq!(
+                service
+                    .join_or_create(register("p", "example.com", 2))
+                    .unwrap_err(),
+                EscalationRefusal::Headless
+            );
+            // No escalation record (the caller audits the `policy.deny`) and no grant written.
+            assert!(audit.kinds().is_empty(), "{:?}", audit.kinds());
+            assert_eq!(grants.adds.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn pre_request_is_refused_headless_before_bus_and_rate_limit() {
+            let (service, audit, _grants) = headless_harness();
+            let who = principal();
+            for _ in 0..(MAX_PRE_REQUESTS_PER_WINDOW + 2) {
+                let state = service.pre_request(PreRequestParams {
+                    request: EscalationRequest {
+                        origin: None,
+                        session: WaiterSession::of_principal(&who),
+                        source: RequestSource::PreRequest,
+                        principal: Some(who.clone()),
+                        ..request("p", "example.com", 0)
+                    },
+                    pending_for: PRE_REQUEST_PENDING_LIMIT,
+                    session_remaining: Duration::from_secs(3600),
+                });
+                assert!(
+                    matches!(state, PreRequestState::Refused(EscalationRefusal::Headless)),
+                    "{state:?}"
+                );
+            }
+            assert!(audit.kinds().is_empty(), "{:?}", audit.kinds());
         }
     }
 

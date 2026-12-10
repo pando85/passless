@@ -71,7 +71,7 @@ tell your users:
   profile's grants (fail closed) and `passless doctor` reports it.** Before downgrading, run
   `agent-admin grants revoke` for each `pre_request` grant, or `grants clear --profile <p> --confirm`; the
   next write returns the file to version 1. `grants list` shows each grant's `SOURCE` and prints an empty
-  origin as `-`; the JSON has the same `source` and `origin` values.
+  origin as `-`; the JSON has the same `source` value and `null` for an absent `origin`.
 - **The agent protocol goes to 1.3** (`PrincipalRequest::RequestAccess`). An older client against the new
   daemon, or the reverse, negotiates down and simply lacks the command. The MCP wrapper's own link to its
   principal session is broker protocol 2: a wrapper started by an older `passless` refuses a new broker
@@ -84,6 +84,22 @@ tell your users:
   rows, a last `agent_supplied` column in the CSV). See [Audit](audit.md).
 - `passless agent-admin sessions list`, `show` and `revoke` work again (they ended in "unexpected
   response").
+
+## Upgrading to agents-only mode
+
+- **The audit schema goes to version 6.** `policy.deny` gains the reason `headless` (a `request`
+  refused by an agents-only daemon). Nothing else changes; the default daemon never writes it. See
+  [Agents-only daemon](operations.md#agents-only-daemon).
+
+## Upgrading to external principals
+
+- **The audit schema goes to version 7.** Records may carry the envelope field
+  `external_principal`, and principal sessions now write `principal.launch` and `principal.exit`.
+  See [External principal](audit.md#external-principal). A reader that rejects unknown record kinds
+  must accept the two new ones.
+- **`LaunchPrincipal` takes an optional `external_principal`.** Clients that do not send it are
+  unchanged. A daemon older than this release refuses a launch that sends it (unknown field), so
+  upgrade the daemon before a gateway that sets `PASSLESS_AGENT_EXTERNAL_PRINCIPAL`.
 
 ## From a plain Playwright MCP
 

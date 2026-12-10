@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use passless_core::agent::protocol::{
     ErrorCode, PrincipalResponse, ProtocolError, RecommendedAction, RegisterCredentialResponse,
 };
-use passless_core::agent::{GrantId, PrincipalSessionId, ProfileId};
+use passless_core::agent::{ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId};
 
 use super::escalation::ParkHook;
 use super::lock_order::{self, LockLevel};
@@ -394,6 +394,9 @@ pub struct AgentSession {
     /// admits a hello for this session only from a peer with this UID (`SO_PEERCRED`); unset means
     /// the daemon's own UID.
     browser_uid: OnceLock<u32>,
+    /// The external principal of the principal session this bearer serves (audit schema 7):
+    /// every operation record of the bearer carries it.
+    external_principal: OnceLock<ExternalPrincipal>,
     revoked: AtomicBool,
     state: Mutex<SessionState>,
     /// The replay entries this session keeps ([`MAX_REPLAY_ENTRIES`]; tests lower it).
@@ -430,6 +433,7 @@ impl AgentSession {
             expired_now: AtomicBool::new(false),
             grant_id: OnceLock::new(),
             browser_uid: OnceLock::new(),
+            external_principal: OnceLock::new(),
             revoked: AtomicBool::new(false),
             state: Mutex::new(SessionState::default()),
             replay_capacity: AtomicUsize::new(MAX_REPLAY_ENTRIES),
@@ -485,6 +489,19 @@ impl AgentSession {
     /// The UID the lease's browser runs as, if one was bound.
     pub fn browser_uid(&self) -> Option<u32> {
         self.browser_uid.get().copied()
+    }
+
+    /// Record the external principal of the principal session this bearer serves (once; a later
+    /// call changes nothing).
+    pub fn bind_external_principal(&self, external_principal: Option<&ExternalPrincipal>) {
+        if let Some(external) = external_principal {
+            let _ = self.external_principal.set(external.clone());
+        }
+    }
+
+    /// The external principal of the principal session this bearer serves, if it has one.
+    pub fn external_principal(&self) -> Option<&ExternalPrincipal> {
+        self.external_principal.get()
     }
 
     /// Bind the session grant that backs authentication for this bearer. Registration checks it

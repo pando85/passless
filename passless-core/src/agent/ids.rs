@@ -316,9 +316,133 @@ impl AsRef<[u8]> for CredentialRef {
     }
 }
 
+/// The longest external principal label, in bytes.
+pub const MAX_EXTERNAL_PRINCIPAL_LEN: usize = 128;
+
+/// An identity asserted by an administrative client for a principal session it launches, such as
+/// the token a remote gateway authenticated (`token:laptop`). The daemon does not authenticate it:
+/// it records it on the session and in every audit record of the session.
+///
+/// 1 to [`MAX_EXTERNAL_PRINCIPAL_LEN`] bytes of printable ASCII without spaces, with a non-empty
+/// scheme before the first `:` and a non-empty value after it.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ExternalPrincipal(String);
+
+impl ExternalPrincipal {
+    pub fn new(s: impl Into<String>) -> Result<Self, IdError> {
+        let s = s.into();
+        Self::validate(&s)?;
+        Ok(Self(s))
+    }
+
+    fn validate(s: &str) -> Result<(), IdError> {
+        const WHAT: &str = "external principal";
+        if s.is_empty() {
+            return Err(IdError::Empty(WHAT.to_string()));
+        }
+        if s.len() > MAX_EXTERNAL_PRINCIPAL_LEN {
+            return Err(IdError::TooLong(
+                WHAT.to_string(),
+                MAX_EXTERNAL_PRINCIPAL_LEN,
+            ));
+        }
+        if !s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return Err(IdError::InvalidFormat(format!(
+                "{WHAT} must be printable ASCII without spaces or control characters"
+            )));
+        }
+        match s.split_once(':') {
+            Some((scheme, value)) if !scheme.is_empty() && !value.is_empty() => Ok(()),
+            _ => Err(IdError::InvalidFormat(format!(
+                "{WHAT} must be `<scheme>:<value>`, such as `token:laptop`"
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ExternalPrincipal {
+    type Error = IdError;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::new(s)
+    }
+}
+
+impl From<ExternalPrincipal> for String {
+    fn from(p: ExternalPrincipal) -> Self {
+        p.0
+    }
+}
+
+impl fmt::Display for ExternalPrincipal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for ExternalPrincipal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ExternalPrincipal").field(&self.0).finish()
+    }
+}
+
+impl FromStr for ExternalPrincipal {
+    type Err = IdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_principal_accepts_a_scheme_and_a_value() {
+        for ok in [
+            "token:laptop",
+            "a:b",
+            "oidc:https://issuer/sub",
+            "token:a:b",
+        ] {
+            assert_eq!(ExternalPrincipal::new(ok).unwrap().as_str(), ok);
+        }
+        let longest = format!("t:{}", "x".repeat(MAX_EXTERNAL_PRINCIPAL_LEN - 2));
+        assert!(ExternalPrincipal::new(longest).is_ok());
+    }
+
+    #[test]
+    fn external_principal_rejects_malformed_labels() {
+        let too_long = format!("t:{}", "x".repeat(MAX_EXTERNAL_PRINCIPAL_LEN - 1));
+        for bad in [
+            "",
+            "laptop",
+            ":laptop",
+            "token:",
+            ":",
+            "token: laptop",
+            "token:lap\ttop",
+            "token:caf\u{e9}",
+            "token:a\nb",
+            "token:a\u{7f}",
+            too_long.as_str(),
+        ] {
+            assert!(ExternalPrincipal::new(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn external_principal_validates_when_deserialized() {
+        let ok: ExternalPrincipal = serde_json::from_str("\"token:laptop\"").unwrap();
+        assert_eq!(serde_json::to_string(&ok).unwrap(), "\"token:laptop\"");
+        assert!(serde_json::from_str::<ExternalPrincipal>("\"laptop\"").is_err());
+    }
 
     #[test]
     fn test_principal_session_id_creation() {

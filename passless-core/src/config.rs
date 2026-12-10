@@ -186,6 +186,33 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub constant_signature_counter: bool,
 
+    /// Allow ES384 and ESP384 for new software credentials, in addition to
+    /// the existing algorithms. Does not change the RP preference order,
+    /// existing credentials or TPM support. P-384 is not post-quantum.
+    #[arg(
+        long = "enable-p384",
+        env = "PASSLESS_ENABLE_P384",
+        action = ArgAction::Set,
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    #[serde(default)]
+    pub enable_p384: bool,
+
+    /// Experimental ML-DSA-44/65 registration; requires an ML-DSA-enabled build.
+    /// Existing authentication is unaffected. Not enabled by default.
+    #[arg(
+        long = "enable-ml-dsa",
+        env = "PASSLESS_ENABLE_ML_DSA",
+        action = ArgAction::Set,
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    #[serde(default)]
+    pub enable_ml_dsa: bool,
+
     /// Enable Passless encrypted credential backup/restore vendor commands.
     ///
     /// Also sets the WebAuthn backup-eligibility (BE) flag assigned to newly
@@ -451,6 +478,20 @@ pub struct AppConfig {
     #[default(true)]
     #[serde(default)]
     pub verbose: bool,
+
+    /// Run only the agent runtime: no UHID device and no human authenticator; `request` rules are refused (requires [agents] enabled with a profile)
+    #[arg(
+        long = "agents-only",
+        env = "PASSLESS_AGENTS_ONLY",
+        action = ArgAction::Set,
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    #[default(false)]
+    #[serde(default)]
+    pub agents_only: bool,
 
     /// Pass backend configuration
     #[clap_serde]
@@ -730,7 +771,43 @@ impl AppConfig {
             let human_path = self.backend().ok().map(|b| b.state_path());
             self.agents.validate(human_path.as_deref())?;
         }
-        Ok(())
+        self.validate_agents_only()
+    }
+
+    /// `agents_only` runs nothing but the agent runtime, so it needs agent mode with at least one
+    /// profile (ADR 0015).
+    fn validate_agents_only(&self) -> crate::error::Result<()> {
+        if !self.agents_only {
+            return Ok(());
+        }
+        #[cfg(feature = "agent")]
+        {
+            if !self.agents.enabled {
+                return Err(Error::Config(
+                    "agents_only (--agents-only, PASSLESS_AGENTS_ONLY) requires agent mode: set \
+                     `enabled = true` under [agents] and configure at least one \
+                     [agents.profiles.<name>], or turn agents_only off"
+                        .to_string(),
+                ));
+            }
+            if self.agents.profiles.is_empty() {
+                return Err(Error::Config(
+                    "agents_only (--agents-only, PASSLESS_AGENTS_ONLY) requires at least one agent \
+                     profile: add an [agents.profiles.<name>] table with its rules, or turn \
+                     agents_only off"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "agent"))]
+        {
+            Err(Error::Config(
+                "agents_only (--agents-only, PASSLESS_AGENTS_ONLY) requires a passless build with \
+                 the `agent` feature; turn agents_only off"
+                    .to_string(),
+            ))
+        }
     }
 }
 
@@ -787,6 +864,11 @@ impl std::fmt::Display for OutputFormat {
 /// Subcommands for passless
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
+    /// Audit local credential cryptography without modifying the store
+    Crypto {
+        #[command(subcommand)]
+        action: CryptoAction,
+    },
     /// Configuration management commands
     Config {
         #[command(subcommand)]
@@ -1277,6 +1359,23 @@ pub enum AgentSkillScope {
     Project,
 }
 
+/// Local cryptographic inventory commands
+#[derive(Subcommand, Debug, Clone)]
+pub enum CryptoAction {
+    /// Inspect storage protection and optionally credential signature algorithms
+    Audit {
+        /// Explicitly allow reading/decrypting credential contents (may prompt for GPG unlock)
+        #[arg(long)]
+        inspect_credentials: bool,
+        /// Include relying-party domains in the report (sensitive metadata)
+        #[arg(long)]
+        by_rp: bool,
+        /// Output format: plain or json
+        #[arg(short = 'o', long, default_value = "plain")]
+        output: OutputFormat,
+    },
+}
+
 /// Client actions for FIDO2 authenticator management
 #[derive(Subcommand, Debug, Clone)]
 pub enum ClientAction {
@@ -1557,6 +1656,15 @@ pub enum AgentCommand {
         /// Absolute command path and arguments
         #[arg(last = true, required = true)]
         command: Vec<std::path::PathBuf>,
+        /// The remote identity behind this session, as `<scheme>:<value>` (such as
+        /// `token:laptop`): the daemon records it on every audit record of the session. Set by a
+        /// gateway that serves remote agents; the flag wins over the environment variable
+        #[arg(
+            long,
+            value_name = "SCHEME:VALUE",
+            env = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL"
+        )]
+        external_principal: Option<crate::agent::ExternalPrincipal>,
     },
 }
 
@@ -1584,6 +1692,15 @@ pub enum McpAdapter {
         /// the audit log only and is never shown to the human.
         #[arg(long)]
         with_access_tool: bool,
+        /// The remote identity behind this session, as `<scheme>:<value>` (such as
+        /// `token:laptop`): the daemon records it on every audit record of the session. Set by a
+        /// gateway that serves remote agents; the flag wins over the environment variable
+        #[arg(
+            long,
+            value_name = "SCHEME:VALUE",
+            env = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL"
+        )]
+        external_principal: Option<crate::agent::ExternalPrincipal>,
         /// Print a ready-to-paste MCP server entry for a client instead of running the server
         #[arg(long, value_enum, value_name = "CLIENT")]
         print_config: Option<McpConfigTarget>,
@@ -1606,6 +1723,15 @@ pub enum McpAdapter {
         /// Open this URL once interception is attached
         #[arg(long, value_name = "URL")]
         url: Option<String>,
+        /// The remote identity behind this session, as `<scheme>:<value>` (such as
+        /// `token:laptop`): the daemon records it on every audit record of the session. Set by a
+        /// gateway that serves remote agents; the flag wins over the environment variable
+        #[arg(
+            long,
+            value_name = "SCHEME:VALUE",
+            env = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL"
+        )]
+        external_principal: Option<crate::agent::ExternalPrincipal>,
         /// Print a ready-to-paste MCP server entry for a client instead of running the server
         #[arg(long, value_enum, value_name = "CLIENT")]
         print_config: Option<McpConfigTarget>,
@@ -2436,13 +2562,108 @@ mod tests {
         .unwrap();
         match args.command {
             Some(Commands::Agent {
-                action: AgentCommand::Run { profile, command },
+                action:
+                    AgentCommand::Run {
+                        profile, command, ..
+                    },
                 ..
             }) => {
                 assert_eq!(profile, "myprofile");
                 assert_eq!(command.len(), 2);
             }
             _ => panic!("expected Agent Run command"),
+        }
+    }
+
+    /// `--external-principal` parses into a validated label on the MCP adapters and `agent run`;
+    /// a malformed one is refused at parse time.
+    #[cfg(feature = "agent")]
+    #[test]
+    fn test_agent_external_principal_flag_parses_and_validates() {
+        let parse = |argv: &[&str]| Args::try_parse_from(argv.iter().copied());
+        let args = parse(&[
+            "passless",
+            "agent",
+            "mcp",
+            "playwright",
+            "--external-principal",
+            "token:laptop",
+        ])
+        .unwrap();
+        match args.command {
+            Some(Commands::Agent {
+                action:
+                    AgentCommand::Mcp {
+                        adapter:
+                            Some(McpAdapter::Playwright {
+                                external_principal, ..
+                            }),
+                        ..
+                    },
+                ..
+            }) => assert_eq!(
+                external_principal.as_ref().map(|e| e.as_str()),
+                Some("token:laptop")
+            ),
+            other => panic!("expected agent mcp playwright, got {other:?}"),
+        }
+        let args = parse(&[
+            "passless",
+            "agent",
+            "mcp",
+            "chrome-devtools",
+            "--external-principal",
+            "token:ci",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Commands::Agent {
+                action: AgentCommand::Mcp {
+                    adapter: Some(McpAdapter::ChromeDevtools {
+                        external_principal: Some(_),
+                        ..
+                    }),
+                    ..
+                },
+                ..
+            })
+        ));
+        let args = parse(&[
+            "passless",
+            "agent",
+            "run",
+            "--profile",
+            "p",
+            "--external-principal",
+            "token:x",
+            "--",
+            "/bin/true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Commands::Agent {
+                action: AgentCommand::Run {
+                    external_principal: Some(_),
+                    ..
+                },
+                ..
+            })
+        ));
+        for bad in ["laptop", "token:", ":x", "token:a b"] {
+            assert!(
+                parse(&[
+                    "passless",
+                    "agent",
+                    "mcp",
+                    "playwright",
+                    "--external-principal",
+                    bad,
+                ])
+                .is_err(),
+                "{bad:?} is refused"
+            );
         }
     }
 
@@ -2696,5 +2917,124 @@ mod tests {
             "Option::None field 'audit_path' should be commented out, got:\n{}",
             toml_output
         );
+    }
+
+    #[test]
+    fn test_agents_only_defaults_to_off() {
+        let mut default_args = Args::try_parse_from(["passless"]).unwrap();
+        let config = AppConfig::from(&mut default_args.config);
+        assert!(!config.agents_only);
+        config.validate_agents_only().expect("off needs no agents");
+    }
+
+    #[test]
+    fn test_agents_only_cli_flag_parses() {
+        for (argv, expected) in [
+            (vec!["passless", "--agents-only"], true),
+            (vec!["passless", "--agents-only=true"], true),
+            (vec!["passless", "--agents-only=1"], true),
+            (vec!["passless", "--agents-only=false"], false),
+            (vec!["passless", "--agents-only=0"], false),
+        ] {
+            let mut args = Args::try_parse_from(argv.clone()).unwrap();
+            assert_eq!(args.config.agents_only, Some(expected), "{argv:?}");
+            let config = AppConfig::from(&mut args.config);
+            assert_eq!(config.agents_only, expected, "{argv:?}");
+        }
+    }
+
+    /// The config file sets `agents_only`; the CLI wins over it.
+    #[test]
+    fn test_agents_only_from_config_file_and_cli_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "agents_only = true\n").unwrap();
+        let path = config_path.to_str().unwrap();
+
+        let mut args = Args::try_parse_from(["passless", "-c", path]).unwrap();
+        assert!(AppConfig::load(&mut args).unwrap().agents_only);
+
+        let mut args =
+            Args::try_parse_from(["passless", "-c", path, "--agents-only=false"]).unwrap();
+        assert!(!AppConfig::load(&mut args).unwrap().agents_only);
+
+        std::fs::write(&config_path, "agents_only = false\n").unwrap();
+        let mut args = Args::try_parse_from(["passless", "-c", path, "--agents-only"]).unwrap();
+        assert!(AppConfig::load(&mut args).unwrap().agents_only);
+    }
+
+    #[test]
+    fn test_config_print_contains_top_level_agents_only() {
+        let mut default_args = Args::try_parse_from(["passless"]).unwrap();
+        let config = AppConfig::from(&mut default_args.config);
+        let table: toml::Table = config.to_toml_with_comments().parse().unwrap();
+        assert_eq!(
+            table.get("agents_only"),
+            Some(&toml::Value::Boolean(false)),
+            "agents_only is a top-level key, not inside a section"
+        );
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn test_agents_only_requires_enabled_agents_with_a_profile() {
+        let mut default_args = Args::try_parse_from(["passless"]).unwrap();
+        let mut config = AppConfig::from(&mut default_args.config);
+        config.agents_only = true;
+
+        // Agents disabled: refused, naming the setting to change.
+        config.agents.enabled = false;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("agents_only"), "{err}");
+        assert!(err.contains("enabled = true"), "{err}");
+
+        // Enabled without a profile: refused, naming the missing table.
+        config.agents.enabled = true;
+        assert!(config.agents.profiles.is_empty());
+        let err = config.validate_agents_only().unwrap_err().to_string();
+        assert!(err.contains("[agents.profiles.<name>]"), "{err}");
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn test_agents_only_accepts_enabled_agents_with_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+agents_only = true
+
+[agents]
+enabled = false
+
+[agents.profiles.coding]
+mode = "same-user"
+principal_user = "alice"
+
+[[agents.profiles.coding.rules]]
+rp_id = "example.com"
+authenticate = "allow"
+"#,
+        )
+        .unwrap();
+        let mut args =
+            Args::try_parse_from(["passless", "-c", config_path.to_str().unwrap()]).unwrap();
+        let mut config = AppConfig::load(&mut args).unwrap();
+        assert!(config.agents_only);
+        assert!(config.validate_agents_only().is_err(), "agents disabled");
+        config.agents.enabled = true;
+        config
+            .validate_agents_only()
+            .expect("agents enabled with a profile");
+    }
+
+    #[cfg(not(feature = "agent"))]
+    #[test]
+    fn test_agents_only_is_refused_without_the_agent_feature() {
+        let mut default_args = Args::try_parse_from(["passless", "--agents-only"]).unwrap();
+        let config = AppConfig::from(&mut default_args.config);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("`agent` feature"), "{err}");
     }
 }

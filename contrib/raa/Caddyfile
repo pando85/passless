@@ -1,0 +1,18 @@
+# Caddy in front of raa-gateway (compose.yaml): HTTPS for RAA_DOMAIN with a certificate from
+# Let's Encrypt or ZeroSSL (automatic HTTPS: the name must resolve to this host, and ports 80 and
+# 443 must be reachable for the ACME challenges). `localhost`, `*.localhost` and `*.internal` names
+# get a certificate from Caddy's own CA instead (`tls internal`). Guide: docs/raa/deploy.md.
+{
+	# The ACME account e-mail, for notices about your certificates (optional).
+	# email you@example.org
+}
+
+{$RAA_DOMAIN} {
+	# Everything goes to the gateway (/mcp, /healthz). It sees Caddy's fixed address and believes
+	# its X-Forwarded-For (RAA_GATEWAY_TRUSTED_PROXIES in compose.yaml). Caddy sets that header to
+	# the client's address and drops one the client sent.
+	reverse_proxy raa:8080 {
+		# Stream responses (MCP over HTTP may answer with server-sent events) without buffering.
+		flush_interval -1
+	}
+}

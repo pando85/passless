@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 serde = "1"
 serde_json = "1"
 passless-core = { path = "../passless-core", features = ["agent"] }
+raa-gateway = { path = "../tools/raa-gateway" }
 
 [[bin]]
 name = "agent_protocol_decode"
@@ -23,6 +24,13 @@ bench = false
 [[bin]]
 name = "agent_request_validation"
 path = "fuzz_targets/agent_request_validation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raa_gateway_jsonrpc"
+path = "fuzz_targets/raa_gateway_jsonrpc.rs"
 test = false
 doc = false
 bench = false
