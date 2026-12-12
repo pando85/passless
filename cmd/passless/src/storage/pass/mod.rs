@@ -1069,6 +1069,110 @@ mod tests {
         }
     }
 
+    // Run only in the isolated RFC 9980 CI keyring, never with a user's keys.
+    #[test]
+    #[ignore = "requires an isolated GnuPG RFC 9980 test keyring"]
+    fn rfc9980_pass_backend_roundtrip() {
+        use soft_fido2::{CredentialKeyProvider, SoftwareCredentialKeyProvider};
+
+        let recipient = std::env::var("PASSLESS_RFC9980_TEST_RECIPIENT")
+            .expect("run via the RFC 9980 interoperability script");
+        let home = std::env::var("GNUPGHOME").expect("isolated GNUPGHOME");
+        assert!(Path::new(&home).join("passless-rfc9980-test").is_file());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let scope = root.join("fido2");
+        fs::create_dir_all(&scope).unwrap();
+        write_gpg_id(&scope, &format!("{recipient}\n"));
+
+        let original = soft_fido2::Credential {
+            id: vec![0x42; 32],
+            rp: soft_fido2_ctap::types::RelyingParty {
+                id: "example.com".into(),
+                name: None,
+            },
+            user: soft_fido2_ctap::types::User {
+                id: vec![1],
+                name: Some("test".into()),
+                display_name: None,
+            },
+            sign_count: 7,
+            alg: -7,
+            key: SoftwareCredentialKeyProvider.generate(-7).unwrap().key,
+            created: 0,
+            discoverable: true,
+            backup_state: soft_fido2::CredentialBackupState::NotEligible,
+            extensions: soft_fido2::Extensions::default(),
+        };
+        let bytes = Zeroizing::new(Credential::from_soft_fido2(&original).to_bytes().unwrap());
+        let mut writer = create_adapter(root);
+        writer.write_credential_bytes(&original, &bytes).unwrap();
+        let rp_id = validate_rp_id_for_storage("example.com").unwrap();
+        let target = get_credential_path(&scope, &rp_id, &original.id, "gpg");
+
+        // Verify the actual recipient packet, not just the keyring capability.
+        let output = Command::new("gpg")
+            .args(["--batch", "--list-only", "--list-packets"])
+            .arg(&target)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "packet inspection failed");
+        let packets = String::from_utf8_lossy(&output.stdout);
+        let recipients: Vec<_> = packets
+            .lines()
+            .filter(|line| line.starts_with(":pubkey enc packet:"))
+            .collect();
+        let mut failures = Vec::new();
+        if recipients.len() != 1 || !recipients[0].contains("algo 35,") {
+            failures.push(format!("unexpected recipient packets: {recipients:?}"));
+        }
+        for backend in [GpgBackend::GnupgBin, GpgBackend::Gpgme] {
+            let mut reader = create_adapter(root);
+            reader.gpg_backend = backend;
+            reader.indexes = load_credential_paths(&scope, "gpg").unwrap();
+            match reader.read(&original.id) {
+                Ok(restored) => {
+                    let restored_bytes =
+                        Zeroizing::new(Credential::from_soft_fido2(&restored).to_bytes().unwrap());
+                    if restored_bytes.as_slice() != bytes.as_slice() {
+                        failures.push(format!("{backend}: credential mismatch"));
+                    }
+                }
+                Err(error) => failures.push(format!("{backend}: {error:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GnuPG RFC 9980 test keyring and vectors"]
+    fn rfc9980_pass_backend_published_vectors() {
+        let home = std::env::var("GNUPGHOME").expect("isolated GNUPGHOME");
+        assert!(Path::new(&home).join("passless-rfc9980-test").is_file());
+        let fixtures =
+            PathBuf::from(std::env::var("PASSLESS_RFC9980_TEST_FIXTURES").expect("RFC fixtures"));
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = create_adapter(dir.path());
+        let mut failures = Vec::new();
+        for name in ["rfc-seipdv1.asc", "rfc-seipdv2.asc"] {
+            let ciphertext = fs::read(fixtures.join(name)).unwrap();
+            let expected = fs::read(fixtures.join(format!("{name}.out"))).unwrap();
+            match decrypt_with_gnupg_binary(Path::new("gpg"), &ciphertext, None) {
+                Ok(result) if result.plaintext.as_slice() == expected.as_slice() => {}
+                Ok(_) => failures.push(format!("{name}: gnupg-bin plaintext mismatch")),
+                Err(error) => failures.push(format!("{name}: gnupg-bin: {error:?}")),
+            }
+            let mut context = adapter.create_crypto_context().unwrap();
+            match context.decrypt(Ciphertext::from(ciphertext)) {
+                Ok(result) if result.unsecure_ref() == expected.as_slice() => {}
+                Ok(_) => failures.push(format!("{name}: prs-lib plaintext mismatch")),
+                Err(error) => failures.push(format!("{name}: prs-lib: {error:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
     #[test]
     #[ignore = "requires a disposable GnuPG keyring; run via tests/crypto/p384-pass-roundtrip.sh"]
     fn p384_pass_backend_roundtrip() {
