@@ -247,9 +247,12 @@ same password-store directory used by the extension if you do not use the defaul
 `PASSLESS_PASS_AVAILABILITY=coffin`.
 
 - `standard` (default): unchanged behavior, no availability filesystem probes.
-- `tomb` (alias `mounted`): the configured store root must be an exact mount
-  point visible in the daemon's Linux mount namespace. Mount/unmount changes
-  invalidate the cached state; a Git repository is not required.
+- `tomb`: the configured store root must be an exact Tomb device-mapper mount
+  point visible in the daemon's Linux mount namespace. Ordinary bind mounts and
+  unrelated encrypted volumes are not mistaken for an open tomb.
+- `mounted`: generic exact-mount-point availability for other managed
+  filesystems, without requiring the Tomb device name. Both policies detect
+  mount identity changes and do not require a Git repository.
 - `coffin`: the extension's `.coffin` directory is treated as unavailable
   throughout opening and closing; `.coffin/coffin.tar.gpg` indicates a closed
   vault. This is compatible with the standard pass-coffin 1.2.x layout.
