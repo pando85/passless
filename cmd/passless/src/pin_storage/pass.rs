@@ -44,6 +44,7 @@ pub struct PassPinStorage {
     last_config: RwLock<Option<SerializablePinConfig>>,
     /// Last synced config state for conflict detection
     last_synced: RwLock<Option<SyncedConfig>>,
+    availability_epoch: RwLock<Option<u64>>,
 }
 
 impl PassPinStorage {
@@ -66,11 +67,46 @@ impl PassPinStorage {
             sync,
             last_config: RwLock::new(None),
             last_synced: RwLock::new(None),
+            availability_epoch: RwLock::new(None),
         };
         storage
             .sync
             .ensure_local_only_path(&storage.get_retries_path());
         storage
+    }
+
+    /// Reject access before consulting a cached PIN configuration. The
+    /// coordinator also observes changes from credential and Git operations.
+    fn check_availability(&self) -> std::result::Result<(), soft_fido2::StatusCode> {
+        if !self.sync.is_managed() {
+            return Ok(());
+        }
+        let epoch = self.sync.availability_epoch();
+        let mut previous = self
+            .availability_epoch
+            .write()
+            .map_err(|_| soft_fido2::StatusCode::Other)?;
+        if epoch.as_ref().ok().copied() != *previous || epoch.is_err() {
+            *self
+                .last_config
+                .write()
+                .map_err(|_| soft_fido2::StatusCode::Other)? = None;
+            *self
+                .last_synced
+                .write()
+                .map_err(|_| soft_fido2::StatusCode::Other)? = None;
+            *previous = None;
+            let current = epoch.map_err(|_| soft_fido2::StatusCode::Other)?;
+            // A missing recipient policy must not look like a fresh PIN store.
+            gpg_id::find_nearest_gpg_id_for_dir(
+                &self.store_path,
+                &self.store_path.join(&self.fido2_path),
+            )
+            .map_err(|_| soft_fido2::StatusCode::Other)?
+            .ok_or(soft_fido2::StatusCode::Other)?;
+            *previous = Some(current);
+        }
+        Ok(())
     }
 
     fn get_config_path(&self) -> PathBuf {
@@ -108,6 +144,7 @@ impl PassPinStorage {
     }
 
     fn load_config(&self) -> std::result::Result<SerializablePinConfig, soft_fido2::StatusCode> {
+        self.check_availability()?;
         debug!("Loading PIN config from pass store");
 
         let path = self.get_config_path();
@@ -140,6 +177,7 @@ impl PassPinStorage {
     }
 
     fn load_retries(&self) -> std::result::Result<SerializablePinRetries, soft_fido2::StatusCode> {
+        self.check_availability()?;
         debug!("Loading PIN retries from pass store");
 
         let local_path = self.get_retries_path();
@@ -180,8 +218,10 @@ impl PassPinStorage {
         &self,
         config: &SerializablePinConfig,
     ) -> std::result::Result<(), soft_fido2::StatusCode> {
+        self.check_availability()?;
         debug!("Saving PIN config to pass store");
         self.sync.prepare_if_needed();
+        self.check_availability()?;
 
         let bytes = config.to_json_bytes()?;
 
@@ -225,6 +265,7 @@ impl PassPinStorage {
         &self,
         retries: &SerializablePinRetries,
     ) -> std::result::Result<(), soft_fido2::StatusCode> {
+        self.check_availability()?;
         debug!("Saving PIN retries to pass store (local only, no sync)");
 
         let bytes = retries.to_json_bytes()?;
@@ -363,6 +404,7 @@ impl PassPinStorage {
 
 impl PinStorage for PassPinStorage {
     fn is_pin_configured(&self) -> std::result::Result<bool, soft_fido2::StatusCode> {
+        self.check_availability()?;
         let cached = self.last_config.read().map_err(|e| {
             warn!("Failed to acquire config lock: {:?}", e);
             soft_fido2::StatusCode::Other
@@ -377,6 +419,7 @@ impl PinStorage for PassPinStorage {
     }
 
     fn load_pin_state(&self) -> std::result::Result<soft_fido2::PinState, soft_fido2::StatusCode> {
+        self.check_availability()?;
         self.sync.prepare_if_needed();
 
         let config = self.load_config()?;
@@ -405,6 +448,7 @@ impl PinStorage for PassPinStorage {
         &self,
         state: &soft_fido2::PinState,
     ) -> std::result::Result<(), soft_fido2::StatusCode> {
+        self.check_availability()?;
         let new_config = SerializablePinConfig::from(state);
         let new_retries = SerializablePinRetries::from(state);
 
@@ -490,6 +534,42 @@ mod tests {
             credential_wrapping_generation: 0,
             modified_at: Some(1),
         }
+    }
+
+    #[test]
+    fn locked_coffin_rejects_cached_pin_configuration() {
+        use crate::storage::pass::availability::AvailabilityPolicy;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join(".gpg-id"), "recipient").unwrap();
+        std::fs::create_dir(root.join(".coffin")).unwrap();
+        let marker = root.join(".coffin/coffin.tar.gpg");
+        let sync = PassGitSync::new_with_availability(
+            root.to_path_buf(),
+            false,
+            false,
+            AvailabilityPolicy::Coffin,
+        );
+        let storage = PassPinStorage::new_with_sync(
+            root.to_path_buf(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            sync,
+        );
+        storage.check_availability().unwrap();
+        *storage.last_config.write().unwrap() = Some(config());
+        assert!(storage.is_pin_configured().unwrap());
+
+        std::fs::write(&marker, "archive").unwrap();
+        assert!(storage.is_pin_configured().is_err());
+        assert!(storage.last_config.read().unwrap().is_none());
+        assert!(storage.load_pin_state().is_err());
+        assert!(storage.save_pin_state(&soft_fido2::PinState::new()).is_err());
+        assert!(!root.join("fido2").exists());
+
+        std::fs::remove_file(marker).unwrap();
+        assert!(!storage.is_pin_configured().unwrap());
     }
 
     #[test]
