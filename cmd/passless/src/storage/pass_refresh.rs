@@ -431,11 +431,11 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn cleanup_expired_cache(&mut self) {
-        if let Err(error) = self.refresh_availability() {
-            debug!("Managed password store not ready during maintenance: {error}");
-            return;
-        }
         if let Err(error) = self.refresh_if_repository_changed() {
+            if self.sync.is_managed() && self.availability_epoch.is_none() {
+                debug!("Managed password store not ready during maintenance: {error}");
+                return;
+            }
             warn!(
                 "Failed to refresh pass credential index after repository change: {}",
                 error
@@ -564,15 +564,18 @@ mod tests {
         fs::create_dir_all(root.join("fido2/example.com")).unwrap();
         fs::write(root.join("fido2/example.com/aa.gpg"), "not gpg").unwrap();
         fs::remove_file(&marker).unwrap();
+        fs::remove_dir(root.join(".coffin")).unwrap();
         adapter.cleanup_expired_cache();
         assert_eq!(adapter.count_for_rp("example.com"), Some(1));
 
+        fs::create_dir(root.join(".coffin")).unwrap();
         fs::write(&marker, "archive").unwrap();
         assert!(adapter.read_next().is_err());
         assert!(adapter.availability_epoch.is_none());
         assert_eq!(adapter.indexed_credentials(), None);
 
         fs::remove_file(&marker).unwrap();
+        fs::remove_dir(root.join(".coffin")).unwrap();
         adapter.cleanup_expired_cache();
         assert_eq!(adapter.count_for_rp("example.com"), Some(1));
     }
