@@ -200,6 +200,22 @@ impl PassStorageAdapter {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_test_cache(&mut self, credential: soft_fido2::Credential) {
+        let path = get_credential_path(
+            &self.get_fido2_path(),
+            &validate_rp_id_for_storage(&credential.rp.id).unwrap(),
+            &credential.id,
+            "gpg",
+        );
+        self.cache.insert(path, credential);
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cache_is_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
     /// Get the FIDO path within the password store
     fn get_fido2_path(&self) -> PathBuf {
         self.store_path.join(&self.path)
