@@ -95,11 +95,8 @@ impl PassStorageAdapter {
                 git_auto_push,
                 policy,
             );
-            let inner = InnerPassStorageAdapter::empty(
-                store_path.clone(),
-                path.clone(),
-                gpg_backend,
-            );
+            let inner =
+                InnerPassStorageAdapter::empty(store_path.clone(), path.clone(), gpg_backend);
             let mut adapter = Self {
                 inner,
                 store_path,
@@ -113,7 +110,14 @@ impl PassStorageAdapter {
                 sync,
                 availability_epoch: None,
             };
-            adapter.sync.ensure_local_exclude_pattern(TEMP_FILE_EXCLUDE_PATTERN);
+            adapter
+                .sync
+                .ensure_local_exclude_pattern(TEMP_FILE_EXCLUDE_PATTERN);
+            if policy == AvailabilityPolicy::Coffin {
+                // Even if an external close races with a Git operation, never
+                // stage the encrypted archive into the credential repository.
+                adapter.sync.ensure_local_exclude_pattern(".coffin/");
+            }
             // Locked or unavailable stores must not prevent daemon startup.
             // Reopening is retried at the next operation or maintenance tick.
             if let Err(error) = adapter.refresh_availability() {
@@ -250,13 +254,13 @@ impl PassStorageAdapter {
     fn refresh_if_repository_changed(&mut self) -> Result<()> {
         self.refresh_availability()?;
         let generation = repository_generation(&self.store_path, &self.path);
-        if generation != self.indexed_generation {
-            if let Err(error) = self.reload_from_repository(generation) {
-                if self.sync.is_managed() {
-                    self.invalidate_managed_state();
-                }
-                return Err(error);
+        if generation != self.indexed_generation
+            && let Err(error) = self.reload_from_repository(generation)
+        {
+            if self.sync.is_managed() {
+                self.invalidate_managed_state();
             }
+            return Err(error);
         }
         Ok(())
     }
@@ -581,11 +585,8 @@ mod tests {
 
         fs::write(root.join(".gpg-id"), "recipient").unwrap();
         fs::create_dir_all(root.join("fido2/example.com")).unwrap();
-        let credential = crate::credential_protection::test_support::test_credential(
-            0xaa,
-            "example.com",
-            None,
-        );
+        let credential =
+            crate::credential_protection::test_support::test_credential(0xaa, "example.com", None);
         let file = root
             .join("fido2/example.com")
             .join(format!("{}.gpg", hex::encode(&credential.id)));
@@ -650,11 +651,8 @@ mod tests {
         // An underlying recipient policy must not make an unmounted tomb ready.
         fs::write(root.join(".gpg-id"), "underlying").unwrap();
         fs::write(source.join(".gpg-id"), "recipient").unwrap();
-        let credential = crate::credential_protection::test_support::test_credential(
-            0xaa,
-            "example.com",
-            None,
-        );
+        let credential =
+            crate::credential_protection::test_support::test_credential(0xaa, "example.com", None);
         let rp = source.join("fido2/example.com");
         fs::create_dir_all(&rp).unwrap();
         fs::write(
@@ -703,11 +701,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(".gpg-id"), "recipient").unwrap();
-        let credential = crate::credential_protection::test_support::test_credential(
-            0xaa,
-            "example.com",
-            None,
-        );
+        let credential =
+            crate::credential_protection::test_support::test_credential(0xaa, "example.com", None);
         let rp = root.join("fido2/example.com");
         fs::create_dir_all(&rp).unwrap();
         fs::write(
