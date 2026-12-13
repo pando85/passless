@@ -728,13 +728,14 @@ fn run() -> Result<()> {
                     gpg_backend,
                 } => {
                     let gpg_backend = gpg_backend.parse::<storage::pass::GpgBackend>()?;
-                    let storage = PassStorageAdapter::new_with_options_and_git_sync(
+                    let storage = PassStorageAdapter::new_with_availability(
                         store_path.clone().into(),
                         path.clone().into(),
                         gpg_backend,
                         allow_storage_creation,
                         pass_git_sync,
                         pass_git_auto_push,
+                        config.pass.availability.parse()?,
                     )?;
                     let pass_sync = storage.sync_handle();
                     let boxed: Box<dyn CredentialStorage> = Box::new(storage);
@@ -939,13 +940,14 @@ fn run() -> Result<()> {
                 gpg_backend,
             } => {
                 let gpg_backend = gpg_backend.parse::<storage::pass::GpgBackend>()?;
-                let storage = PassStorageAdapter::new_with_options_and_git_sync(
+                let storage = PassStorageAdapter::new_with_availability(
                     store_path.clone().into(),
                     path.clone().into(),
                     gpg_backend,
                     allow_storage_creation,
                     pass_git_sync,
                     pass_git_auto_push,
+                    config.pass.availability.parse()?,
                 )?;
                 let pass_sync = storage.sync_handle();
                 let pin_storage = PassPinStorage::new_with_sync(
