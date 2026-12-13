@@ -117,10 +117,7 @@ impl SyncState {
         };
         if self.policy != AvailabilityPolicy::Standard
             && (!self.store_path.join(".git").exists()
-                || Repository::open(&self.store_path)
-                    .ok()
-                    .and_then(|repo| repo.workdir().map(Path::to_path_buf))
-                    .is_none())
+                || !Repository::open(&self.store_path).is_ok_and(|repo| repo.workdir().is_some()))
         {
             // Git is optional. Do not discover an unrelated parent repository.
             self.excludes_epoch = None;
