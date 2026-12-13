@@ -80,8 +80,16 @@ impl SyncState {
             let same_coffin_root = matches!(
                 (self.availability, observed),
                 (
-                    Some(Availability::CoffinReady { device: a, inode: b, .. }),
-                    Availability::CoffinReady { device: c, inode: d, .. }
+                    Some(Availability::CoffinReady {
+                        device: a,
+                        inode: b,
+                        ..
+                    }),
+                    Availability::CoffinReady {
+                        device: c,
+                        inode: d,
+                        ..
+                    }
                 ) if a == c && b == d
             );
             self.availability = Some(observed);
@@ -107,7 +115,13 @@ impl SyncState {
         let Ok(epoch) = self.observe_availability() else {
             return false;
         };
-        if self.policy != AvailabilityPolicy::Standard && !self.store_path.join(".git").exists() {
+        if self.policy != AvailabilityPolicy::Standard
+            && (!self.store_path.join(".git").exists()
+                || Repository::open(&self.store_path)
+                    .ok()
+                    .and_then(|repo| repo.workdir().map(Path::to_path_buf))
+                    .is_none())
+        {
             // Git is optional. Do not discover an unrelated parent repository.
             self.excludes_epoch = None;
             return false;
