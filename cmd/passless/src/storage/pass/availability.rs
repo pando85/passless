@@ -75,11 +75,7 @@ impl AvailabilityPolicy {
                     Err(error) => return Err(error),
                 };
                 let mountinfo = fs::read("/proc/self/mountinfo")?;
-                match mount_id(
-                    &mountinfo,
-                    root.as_os_str().as_bytes(),
-                    self == Self::Tomb,
-                )? {
+                match mount_id(&mountinfo, root.as_os_str().as_bytes(), self == Self::Tomb)? {
                     Some(id) => Ok(Availability::Mounted(id)),
                     None => Ok(Availability::Locked),
                 }
