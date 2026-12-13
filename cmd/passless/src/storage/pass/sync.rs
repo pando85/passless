@@ -7,8 +7,8 @@
 
 use super::availability::{Availability, AvailabilityPolicy};
 use git2::Repository;
-use passless_core::error::Error;
 use log::{debug, warn};
+use passless_core::error::Error;
 use prs_lib::Store;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -77,13 +77,24 @@ impl SyncState {
             Availability::Unavailable
         });
         if self.availability != Some(observed) {
+            let same_coffin_root = matches!(
+                (self.availability, observed),
+                (
+                    Some(Availability::CoffinReady { device: a, inode: b, .. }),
+                    Availability::CoffinReady { device: c, inode: d, .. }
+                ) if a == c && b == d
+            );
             self.availability = Some(observed);
             self.availability_epoch = self.availability_epoch.wrapping_add(1);
             self.prepared = false;
             self.last_read_pull = None;
-            // Do not finalize an operation against a different vault generation.
-            self.dirty = false;
-            self.messages.clear();
+            // A root directory's ctime can also change when our own write
+            // creates a new scope. Preserve pending commits in that case.
+            // A detected closure or changed mount must never be finalized.
+            if !same_coffin_root {
+                self.dirty = false;
+                self.messages.clear();
+            }
         }
         if observed.is_ready() {
             Ok(self.availability_epoch)
