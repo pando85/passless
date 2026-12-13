@@ -1,0 +1,188 @@
+//! Read-only availability probes for externally managed password stores.
+//!
+//! Availability is independent of recipient-policy initialization. An open
+//! store can be uninitialized, and a closed coffin can retain its .gpg-id.
+//! No probe executes extensions, reads credentials or changes the store.
+
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+/// Explicit, per-store policy. The default does no filesystem I/O.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AvailabilityPolicy {
+    #[default]
+    Standard,
+    Coffin,
+    Mounted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Ready,
+    /// The mount ID can also be used to invalidate state on remount.
+    Mounted(u64),
+    Locked,
+    Unavailable,
+}
+
+impl AvailabilityPolicy {
+    /// An I/O error is not evidence that the store is ready. Callers must fail
+    /// closed on errors rather than treating them as initialization requests.
+    pub fn probe(self, root: &Path) -> io::Result<Availability> {
+        match self {
+            Self::Standard => Ok(Availability::Ready),
+            Self::Coffin => probe_coffin(root),
+            Self::Mounted => {
+                let root = match fs::canonicalize(root) {
+                    Ok(root) => root,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Ok(Availability::Unavailable);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mountinfo = fs::read("/proc/self/mountinfo")?;
+                match mount_id(&mountinfo, root.as_os_str().as_bytes())? {
+                    Some(id) => Ok(Availability::Mounted(id)),
+                    None => Ok(Availability::Locked),
+                }
+            }
+        }
+    }
+}
+
+fn probe_coffin(root: &Path) -> io::Result<Availability> {
+    // pass-coffin 1.2.x retains .gpg-id and removes the archive only after
+    // extraction. Treat the archive as a lock even if files are visible.
+    let marker = root.join(".coffin/coffin.tar.gpg");
+    match fs::symlink_metadata(marker) {
+        Ok(_) => return Ok(Availability::Locked),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    match fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => Ok(Availability::Ready),
+        Ok(_) => Ok(Availability::Unavailable),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Availability::Unavailable),
+        Err(error) => Err(error),
+    }
+}
+
+/// Look for an exact mount point, not just a filesystem containing the store.
+/// mountinfo encodes space, tab, newline and backslash using octal escapes.
+/// Reject ambiguous stacked mounts instead of choosing an arbitrary identity.
+fn mount_id(mountinfo: &[u8], root: &[u8]) -> io::Result<Option<u64>> {
+    let mut matched = None;
+    for line in mountinfo.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(|byte| *byte == b' ');
+        let id = fields.next().ok_or_else(invalid_mountinfo)?;
+        let point = fields.nth(3).ok_or_else(invalid_mountinfo)?;
+        if decode_mount_point(point)? != root {
+            continue;
+        }
+        let id = std::str::from_utf8(id)
+            .ok()
+            .and_then(|id| id.parse::<u64>().ok())
+            .ok_or_else(invalid_mountinfo)?;
+        if matched.replace(id).is_some() {
+            return Err(invalid_mountinfo());
+        }
+    }
+    Ok(matched)
+}
+
+fn invalid_mountinfo() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid or ambiguous mountinfo")
+}
+
+fn decode_mount_point(mut input: &[u8]) -> io::Result<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(input.len());
+    while let Some((&first, rest)) = input.split_first() {
+        if first != b'\\' {
+            decoded.push(first);
+            input = rest;
+            continue;
+        }
+        let escape = rest.get(..3).ok_or_else(invalid_mountinfo)?;
+        decoded.push(match escape {
+            b"040" => b' ',
+            b"011" => b'\t',
+            b"012" => b'\n',
+            b"134" => b'\\',
+            _ => return Err(invalid_mountinfo()),
+        });
+        input = &rest[3..];
+    }
+    Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_policy_does_not_require_a_directory_or_git() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            AvailabilityPolicy::Standard
+                .probe(&temp.path().join("missing"))
+                .unwrap(),
+            Availability::Ready
+        );
+    }
+
+    #[test]
+    fn coffin_archive_overrides_visible_recipient_policy_and_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(".gpg-id"), "recipient").unwrap();
+        fs::create_dir(root.join("fido2")).unwrap();
+        fs::create_dir(root.join(".coffin")).unwrap();
+        let marker = root.join(".coffin/coffin.tar.gpg");
+
+        assert_eq!(AvailabilityPolicy::Coffin.probe(root).unwrap(), Availability::Ready);
+        fs::write(&marker, "archive").unwrap();
+        assert_eq!(AvailabilityPolicy::Coffin.probe(root).unwrap(), Availability::Locked);
+        fs::remove_file(marker).unwrap();
+        assert_eq!(AvailabilityPolicy::Coffin.probe(root).unwrap(), Availability::Ready);
+    }
+
+    #[test]
+    fn missing_coffin_root_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            AvailabilityPolicy::Coffin
+                .probe(&temp.path().join("missing"))
+                .unwrap(),
+            Availability::Unavailable
+        );
+    }
+
+    #[test]
+    fn mount_probe_requires_exact_point_and_decodes_escaped_paths() {
+        let info = b"10 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                     42 10 253:0 / /home/user/my\\040vault rw - ext4 /dev/mapper/tomb rw\n";
+        assert_eq!(mount_id(info, b"/home/user/my vault").unwrap(), Some(42));
+        assert_eq!(mount_id(info, b"/home/user/my vault/fido2").unwrap(), None);
+        assert_eq!(mount_id(info, b"/home/user").unwrap(), None);
+    }
+
+    #[test]
+    fn changed_mount_id_can_invalidate_cached_state() {
+        let old = b"42 10 253:0 / /vault rw - ext4 /dev/mapper/tomb rw\n";
+        let new = b"43 10 253:0 / /vault rw - ext4 /dev/mapper/tomb rw\n";
+        assert_ne!(mount_id(old, b"/vault").unwrap(), mount_id(new, b"/vault").unwrap());
+    }
+
+    #[test]
+    fn ambiguous_mounts_fail_closed() {
+        let info = b"42 10 253:0 / /vault rw - ext4 /dev/mapper/tomb rw\n\
+                     43 42 253:1 / /vault rw - ext4 /dev/mapper/other rw\n";
+        assert!(mount_id(info, b"/vault").is_err());
+    }
+}
