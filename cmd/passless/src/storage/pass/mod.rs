@@ -155,16 +155,14 @@ impl PassStorageAdapter {
         gpg_backend: GpgBackend,
     ) -> Result<Self> {
         if gpg_id::find_nearest_gpg_id_for_dir(&store_path, &store_path.join(&path))?.is_none() {
-            return Err(Error::Storage("Password store has no effective GPG policy".into()));
+            return Err(Error::Storage(
+                "Password store has no effective GPG policy".into(),
+            ));
         }
         Self::load_existing(store_path, path, gpg_backend)
     }
 
-    fn load_existing(
-        store_path: PathBuf,
-        path: PathBuf,
-        gpg_backend: GpgBackend,
-    ) -> Result<Self> {
+    fn load_existing(store_path: PathBuf, path: PathBuf, gpg_backend: GpgBackend) -> Result<Self> {
         if !store_path.exists() {
             return Err(Error::Storage(format!(
                 "Password store path does not exist: {:?}",
