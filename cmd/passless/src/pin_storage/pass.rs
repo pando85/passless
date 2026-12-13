@@ -12,6 +12,7 @@ use passless_core::error::{Error, Result};
 
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use zeroize::Zeroize;
 
 use log::{debug, info, warn};
 use prs_lib::crypto::IsContext;
@@ -87,14 +88,22 @@ impl PassPinStorage {
             .write()
             .map_err(|_| soft_fido2::StatusCode::Other)?;
         if epoch.as_ref().ok().copied() != *previous || epoch.is_err() {
-            *self
+            if let Some(mut config) = self
                 .last_config
                 .write()
-                .map_err(|_| soft_fido2::StatusCode::Other)? = None;
-            *self
+                .map_err(|_| soft_fido2::StatusCode::Other)?
+                .take()
+            {
+                config.pin_hash.zeroize();
+            }
+            if let Some(mut config) = self
                 .last_synced
                 .write()
-                .map_err(|_| soft_fido2::StatusCode::Other)? = None;
+                .map_err(|_| soft_fido2::StatusCode::Other)?
+                .take()
+            {
+                config.pin_hash.zeroize();
+            }
             *previous = None;
             let current = epoch.map_err(|_| soft_fido2::StatusCode::Other)?;
             // A missing recipient policy must not look like a fresh PIN store.
@@ -403,6 +412,10 @@ impl PassPinStorage {
 }
 
 impl PinStorage for PassPinStorage {
+    fn cleanup_cache(&self) {
+        let _ = self.check_availability();
+    }
+
     fn is_pin_configured(&self) -> std::result::Result<bool, soft_fido2::StatusCode> {
         self.check_availability()?;
         let cached = self.last_config.read().map_err(|e| {
@@ -562,8 +575,9 @@ mod tests {
 
         std::fs::create_dir(root.join(".coffin")).unwrap();
         std::fs::write(&marker, "archive").unwrap();
-        assert!(storage.is_pin_configured().is_err());
+        storage.cleanup_cache();
         assert!(storage.last_config.read().unwrap().is_none());
+        assert!(storage.is_pin_configured().is_err());
         assert!(storage.load_pin_state().is_err());
         assert!(storage.save_pin_state(&soft_fido2::PinState::new()).is_err());
         assert!(!root.join("fido2").exists());
