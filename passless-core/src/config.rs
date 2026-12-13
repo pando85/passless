@@ -777,6 +777,17 @@ impl AppConfig {
     /// Validate the configuration
     pub fn validate(&self) -> crate::error::Result<()> {
         self.pin.validate()?;
+        if self.backend_type == "pass"
+            && !matches!(
+                self.pass.availability.as_str(),
+                "standard" | "coffin" | "tomb" | "mounted"
+            )
+        {
+            return Err(Error::Config(format!(
+                "Invalid pass availability policy '{}'; expected standard, coffin, or tomb",
+                self.pass.availability
+            )));
+        }
         #[cfg(feature = "agent")]
         {
             let human_path = self.backend().ok().map(|b| b.state_path());
