@@ -565,6 +565,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_sync_defers_local_excludes_until_vault_is_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = Repository::init(root).unwrap();
+        let exclude = repo.path().join("info/exclude");
+        let before = fs::read(&exclude).unwrap_or_default();
+        fs::create_dir(root.join(".coffin")).unwrap();
+        let archive = root.join(".coffin/coffin.tar.gpg");
+        fs::write(&archive, "archive").unwrap();
+
+        let sync = PassGitSync::new_with_availability(
+            root.to_path_buf(),
+            true,
+            false,
+            AvailabilityPolicy::Coffin,
+        );
+        let pattern = "managed-vault-regression";
+        sync.ensure_local_exclude_pattern(pattern);
+        sync.prepare_startup();
+        sync.begin_operation();
+        sync.mark_dirty("Must not commit a closed vault");
+        sync.end_operation();
+        assert_eq!(fs::read(&exclude).unwrap_or_default(), before);
+        assert!(repo.head().is_err());
+
+        fs::remove_file(archive).unwrap();
+        fs::remove_dir(root.join(".coffin")).unwrap();
+        // No network access: apply only the previously registered excludes.
+        assert!(sync.lock_state().ready_for_git());
+        assert!(fs::read_to_string(exclude).unwrap().contains(pattern));
+    }
+
+    #[test]
     fn nested_operations_do_not_finalize_inner_boundary() {
         let temp = tempfile::tempdir().unwrap();
         let sync = PassGitSync::new(temp.path().to_path_buf(), true, true);
