@@ -107,6 +107,11 @@ impl SyncState {
         let Ok(epoch) = self.observe_availability() else {
             return false;
         };
+        if self.policy != AvailabilityPolicy::Standard && !self.store_path.join(".git").exists() {
+            // Git is optional. Do not discover an unrelated parent repository.
+            self.excludes_epoch = None;
+            return false;
+        }
         if self.policy != AvailabilityPolicy::Standard && self.excludes_epoch != Some(epoch) {
             for path in &self.local_only_paths {
                 PassGitSync::exclude_local_path(&self.store_path, path);
@@ -223,7 +228,7 @@ impl PassGitSync {
     /// Pull at most once for the active operation.
     pub fn prepare_if_needed(&self) {
         let mut state = self.lock_state();
-        if !state.enabled || state.depth == 0 || state.prepared || !state.ready_for_git() {
+        if !state.enabled || state.depth == 0 || !state.ready_for_git() || state.prepared {
             return;
         }
 
@@ -341,7 +346,9 @@ impl PassGitSync {
             state.ready_for_git();
             return;
         }
-        Self::exclude_local_path(&state.store_path, path);
+        let store_path = state.store_path.clone();
+        drop(state);
+        Self::exclude_local_path(&store_path, path);
     }
 
     fn exclude_local_path(store_path: &Path, path: &Path) {
@@ -379,7 +386,9 @@ impl PassGitSync {
             state.ready_for_git();
             return;
         }
-        Self::exclude_pattern(&state.store_path, pattern);
+        let store_path = state.store_path.clone();
+        drop(state);
+        Self::exclude_pattern(&store_path, pattern);
     }
 
     fn exclude_pattern(store_path: &Path, pattern: &str) {
