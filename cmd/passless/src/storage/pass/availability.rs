@@ -7,6 +7,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Explicit, per-store policy. The default does no filesystem I/O.
@@ -21,10 +22,39 @@ pub enum AvailabilityPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Availability {
     Ready,
+    /// The root directory changes when a coffin is created or removed.
+    /// Track its identity to catch a close/open between two observations.
+    CoffinReady {
+        device: u64,
+        inode: u64,
+        changed: i64,
+        changed_ns: i64,
+    },
     /// The mount ID can also be used to invalidate state on remount.
     Mounted(u64),
     Locked,
     Unavailable,
+}
+
+impl std::str::FromStr for AvailabilityPolicy {
+    type Err = passless_core::error::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "standard" => Ok(Self::Standard),
+            "coffin" => Ok(Self::Coffin),
+            "tomb" | "mounted" => Ok(Self::Mounted),
+            _ => Err(passless_core::error::Error::Config(format!(
+                "Unknown pass availability policy '{value}'; expected standard, coffin, or tomb"
+            ))),
+        }
+    }
+}
+
+impl Availability {
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::Ready | Self::CoffinReady { .. } | Self::Mounted(_))
+    }
 }
 
 impl AvailabilityPolicy {
@@ -63,7 +93,12 @@ fn probe_coffin(root: &Path) -> io::Result<Availability> {
     }
 
     match fs::metadata(root) {
-        Ok(metadata) if metadata.is_dir() => Ok(Availability::Ready),
+        Ok(metadata) if metadata.is_dir() => Ok(Availability::CoffinReady {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: metadata.ctime(),
+            changed_ns: metadata.ctime_nsec(),
+        }),
         Ok(_) => Ok(Availability::Unavailable),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Availability::Unavailable),
         Err(error) => Err(error),
@@ -145,20 +180,14 @@ mod tests {
         fs::create_dir(root.join(".coffin")).unwrap();
         let marker = root.join(".coffin/coffin.tar.gpg");
 
-        assert_eq!(
-            AvailabilityPolicy::Coffin.probe(root).unwrap(),
-            Availability::Ready
-        );
+        assert!(AvailabilityPolicy::Coffin.probe(root).unwrap().is_ready());
         fs::write(&marker, "archive").unwrap();
         assert_eq!(
             AvailabilityPolicy::Coffin.probe(root).unwrap(),
             Availability::Locked
         );
         fs::remove_file(marker).unwrap();
-        assert_eq!(
-            AvailabilityPolicy::Coffin.probe(root).unwrap(),
-            Availability::Ready
-        );
+        assert!(AvailabilityPolicy::Coffin.probe(root).unwrap().is_ready());
     }
 
     #[test]
