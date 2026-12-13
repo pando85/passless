@@ -543,7 +543,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::write(root.join(".gpg-id"), "recipient").unwrap();
-        std::fs::create_dir(root.join(".coffin")).unwrap();
         let marker = root.join(".coffin/coffin.tar.gpg");
         let sync = PassGitSync::new_with_availability(
             root.to_path_buf(),
@@ -561,6 +560,7 @@ mod tests {
         *storage.last_config.write().unwrap() = Some(config());
         assert!(storage.is_pin_configured().unwrap());
 
+        std::fs::create_dir(root.join(".coffin")).unwrap();
         std::fs::write(&marker, "archive").unwrap();
         assert!(storage.is_pin_configured().is_err());
         assert!(storage.last_config.read().unwrap().is_none());
@@ -569,6 +569,7 @@ mod tests {
         assert!(!root.join("fido2").exists());
 
         std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(root.join(".coffin")).unwrap();
         assert!(!storage.is_pin_configured().unwrap());
     }
 
