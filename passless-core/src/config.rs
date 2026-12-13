@@ -118,6 +118,17 @@ pub struct PassBackendConfig {
     #[serde(default)]
     #[default(true)]
     pub git_auto_push: bool,
+
+    /// Availability policy: standard (default), coffin, or tomb (mounted store).
+    #[arg(
+        long = "pass-availability",
+        env = "PASSLESS_PASS_AVAILABILITY",
+        value_name = "POLICY",
+        value_parser = ["standard", "coffin", "tomb", "mounted"]
+    )]
+    #[serde(default)]
+    #[default("standard".to_string())]
+    pub availability: String,
 }
 
 /// Compute default TPM storage path
