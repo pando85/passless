@@ -207,9 +207,10 @@ impl PassStorageAdapter {
 
     fn metadata_available(&self) -> bool {
         !self.sync.is_managed()
-            || self.sync.availability_epoch().is_ok_and(|epoch| {
-                self.availability_epoch == Some(epoch)
-            })
+            || self
+                .sync
+                .availability_epoch()
+                .is_ok_and(|epoch| self.availability_epoch == Some(epoch))
     }
 
     fn reload_from_repository(&mut self, generation: RepositoryGeneration) -> Result<()> {
@@ -430,6 +431,10 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn cleanup_expired_cache(&mut self) {
+        if let Err(error) = self.refresh_availability() {
+            debug!("Managed password store not ready during maintenance: {error}");
+            return;
+        }
         if let Err(error) = self.refresh_if_repository_changed() {
             warn!(
                 "Failed to refresh pass credential index after repository change: {}",
