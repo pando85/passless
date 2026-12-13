@@ -275,12 +275,23 @@ impl PassStorageAdapter {
         self.indexed_generation = repository_generation(&self.store_path, &self.path);
     }
 
+    fn finish_read<T>(&mut self, result: soft_fido2::Result<T>) -> soft_fido2::Result<T> {
+        if self.sync.is_managed() && !self.metadata_available() {
+            self.invalidate_managed_state();
+            return Err(soft_fido2::Error::Other);
+        }
+        result
+    }
+
     fn current_credential_count(&self) -> usize {
         if !self.metadata_available() {
             return 0;
         }
         self.sync.prepare_if_needed();
         let generation = repository_generation(&self.store_path, &self.path);
+        if !self.metadata_available() {
+            return 0;
+        }
         if generation == self.indexed_generation {
             return self.inner.count_credentials();
         }
@@ -292,7 +303,11 @@ impl PassStorageAdapter {
                     "Failed to count credentials from changed repository state: {}",
                     error
                 );
-                self.inner.count_credentials()
+                if self.sync.is_managed() {
+                    0
+                } else {
+                    self.inner.count_credentials()
+                }
             })
     }
 
@@ -329,19 +344,22 @@ impl CredentialStorage for PassStorageAdapter {
         filter: CredentialFilter,
     ) -> soft_fido2::Result<soft_fido2::Credential> {
         self.prepare_for_read().map_err(soft_fido2::Error::from)?;
-        self.inner.read_first(filter)
+        let result = self.inner.read_first(filter);
+        self.finish_read(result)
     }
 
     fn read_next(&mut self) -> soft_fido2::Result<soft_fido2::Credential> {
         // Keep an in-progress iteration stable. The next read_first call will
         // reconcile any repository change that happened during this iteration.
         self.refresh_availability().map_err(soft_fido2::Error::from)?;
-        self.inner.read_next()
+        let result = self.inner.read_next();
+        self.finish_read(result)
     }
 
     fn read(&mut self, id: &[u8]) -> soft_fido2::Result<soft_fido2::Credential> {
         self.prepare_for_read().map_err(soft_fido2::Error::from)?;
-        self.inner.read(id)
+        let result = self.inner.read(id);
+        self.finish_read(result)
     }
 
     fn write(&mut self, cred: soft_fido2::CredentialRef) -> soft_fido2::Result<()> {
@@ -395,7 +413,8 @@ impl CredentialStorage for PassStorageAdapter {
 
     fn list_relying_parties(&mut self) -> soft_fido2::Result<Vec<RelyingPartyMetadata>> {
         self.prepare_for_read().map_err(soft_fido2::Error::from)?;
-        self.inner.list_relying_parties()
+        let result = self.inner.list_relying_parties();
+        self.finish_read(result)
     }
 
     fn count_credentials(&self) -> usize {
@@ -673,6 +692,41 @@ mod tests {
         adapter.cleanup_expired_cache();
         assert_eq!(adapter.count_for_rp("example.com"), Some(1));
         assert!(adapter.inner.test_cache_is_empty());
+    }
+
+    #[test]
+    fn standard_store_preserves_cache_hits_without_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(".gpg-id"), "recipient").unwrap();
+        let credential = crate::credential_protection::test_support::test_credential(
+            0xaa,
+            "example.com",
+            None,
+        );
+        let rp = root.join("fido2/example.com");
+        fs::create_dir_all(&rp).unwrap();
+        fs::write(
+            rp.join(format!("{}.gpg", hex::encode(&credential.id))),
+            "not gpg",
+        )
+        .unwrap();
+        // An unrelated .coffin directory must not affect ordinary stores.
+        fs::create_dir(root.join(".coffin")).unwrap();
+        let mut adapter = PassStorageAdapter::new_with_options_and_git_sync(
+            root.to_path_buf(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        adapter.inner.seed_test_cache(credential.clone());
+        assert_eq!(adapter.read(&credential.id).unwrap().id, credential.id);
+        assert_eq!(adapter.read(&credential.id).unwrap().id, credential.id);
+        assert!(!adapter.inner.test_cache_is_empty());
+        assert!(!root.join(".git").exists());
     }
 
     #[test]
