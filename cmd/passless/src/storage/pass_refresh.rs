@@ -562,15 +562,28 @@ mod tests {
 
         fs::write(root.join(".gpg-id"), "recipient").unwrap();
         fs::create_dir_all(root.join("fido2/example.com")).unwrap();
-        fs::write(root.join("fido2/example.com/aa.gpg"), "not gpg").unwrap();
+        let credential = crate::credential_protection::test_support::test_credential(
+            0xaa,
+            "example.com",
+            None,
+        );
+        let file = root
+            .join("fido2/example.com")
+            .join(format!("{}.gpg", hex::encode(&credential.id)));
+        fs::write(file, "not gpg").unwrap();
         fs::remove_file(&marker).unwrap();
         fs::remove_dir(root.join(".coffin")).unwrap();
         adapter.cleanup_expired_cache();
         assert_eq!(adapter.count_for_rp("example.com"), Some(1));
+        adapter.inner.seed_test_cache(credential.clone());
+        assert_eq!(adapter.read(&credential.id).unwrap().id, credential.id);
+        assert!(!adapter.inner.test_cache_is_empty());
 
         fs::create_dir(root.join(".coffin")).unwrap();
         fs::write(&marker, "archive").unwrap();
+        assert!(adapter.read(&credential.id).is_err());
         assert!(adapter.read_next().is_err());
+        assert!(adapter.inner.test_cache_is_empty());
         assert!(adapter.availability_epoch.is_none());
         assert_eq!(adapter.indexed_credentials(), None);
 
@@ -578,6 +591,88 @@ mod tests {
         fs::remove_dir(root.join(".coffin")).unwrap();
         adapter.cleanup_expired_cache();
         assert_eq!(adapter.count_for_rp("example.com"), Some(1));
+        assert!(adapter.inner.test_cache_is_empty());
+    }
+
+    // Exercise the real kernel mount table, not a mocked availability probe.
+    // CI runs this separately with passwordless sudo on an ephemeral runner.
+    #[test]
+    #[ignore = "requires sudo mount/umount in an isolated CI runner"]
+    fn tomb_bind_mount_lifecycle() {
+        use std::process::Command;
+
+        struct MountGuard(PathBuf);
+        impl Drop for MountGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("sudo")
+                    .args(["-n", "umount"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let mount = |source: &Path, target: &Path| {
+            assert!(
+                Command::new("sudo")
+                    .args(["-n", "mount", "--bind"])
+                    .arg(source)
+                    .arg(target)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            MountGuard(target.to_path_buf())
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let source = temp.path().join("backing");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&source).unwrap();
+        // An underlying recipient policy must not make an unmounted tomb ready.
+        fs::write(root.join(".gpg-id"), "underlying").unwrap();
+        fs::write(source.join(".gpg-id"), "recipient").unwrap();
+        let credential = crate::credential_protection::test_support::test_credential(
+            0xaa,
+            "example.com",
+            None,
+        );
+        let rp = source.join("fido2/example.com");
+        fs::create_dir_all(&rp).unwrap();
+        fs::write(
+            rp.join(format!("{}.gpg", hex::encode(&credential.id))),
+            "not gpg",
+        )
+        .unwrap();
+
+        let mut adapter = PassStorageAdapter::new_with_availability(
+            root.clone(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            false,
+            false,
+            false,
+            AvailabilityPolicy::Mounted,
+        )
+        .unwrap();
+        assert!(adapter.availability_epoch.is_none());
+        assert!(adapter.read(&credential.id).is_err());
+        assert!(!root.join("fido2").exists());
+
+        let guard = mount(&source, &root);
+        adapter.cleanup_expired_cache();
+        assert_eq!(adapter.count_for_rp("example.com"), Some(1));
+        adapter.inner.seed_test_cache(credential.clone());
+        assert_eq!(adapter.read(&credential.id).unwrap().id, credential.id);
+
+        drop(guard);
+        assert!(adapter.read(&credential.id).is_err());
+        assert!(adapter.inner.test_cache_is_empty());
+        assert!(adapter.availability_epoch.is_none());
+
+        let _guard = mount(&source, &root);
+        adapter.cleanup_expired_cache();
+        assert_eq!(adapter.count_for_rp("example.com"), Some(1));
+        assert!(adapter.inner.test_cache_is_empty());
     }
 
     #[test]
