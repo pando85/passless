@@ -678,6 +678,10 @@ mod tests {
         assert!(!root.join("fido2").exists());
 
         let guard = mount(&source, &root);
+        assert_eq!(
+            AvailabilityPolicy::Tomb.probe(&root).unwrap(),
+            crate::storage::pass::availability::Availability::Locked
+        );
         adapter.cleanup_expired_cache();
         assert_eq!(adapter.count_for_rp("example.com"), Some(1));
         adapter.inner.seed_test_cache(credential.clone());
