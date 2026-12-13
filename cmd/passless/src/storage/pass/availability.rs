@@ -145,11 +145,20 @@ mod tests {
         fs::create_dir(root.join(".coffin")).unwrap();
         let marker = root.join(".coffin/coffin.tar.gpg");
 
-        assert_eq!(AvailabilityPolicy::Coffin.probe(root).unwrap(), Availability::Ready);
+        assert_eq!(
+            AvailabilityPolicy::Coffin.probe(root).unwrap(),
+            Availability::Ready
+        );
         fs::write(&marker, "archive").unwrap();
-        assert_eq!(AvailabilityPolicy::Coffin.probe(root).unwrap(), Availability::Locked);
+        assert_eq!(
+            AvailabilityPolicy::Coffin.probe(root).unwrap(),
+            Availability::Locked
+        );
         fs::remove_file(marker).unwrap();
-        assert_eq!(AvailabilityPolicy::Coffin.probe(root).unwrap(), Availability::Ready);
+        assert_eq!(
+            AvailabilityPolicy::Coffin.probe(root).unwrap(),
+            Availability::Ready
+        );
     }
 
     #[test]
@@ -157,6 +166,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         assert_eq!(
             AvailabilityPolicy::Coffin
+                .probe(&temp.path().join("missing"))
+                .unwrap(),
+            Availability::Unavailable
+        );
+    }
+
+    #[test]
+    fn missing_managed_mount_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            AvailabilityPolicy::Mounted
                 .probe(&temp.path().join("missing"))
                 .unwrap(),
             Availability::Unavailable
@@ -176,7 +196,10 @@ mod tests {
     fn changed_mount_id_can_invalidate_cached_state() {
         let old = b"42 10 253:0 / /vault rw - ext4 /dev/mapper/tomb rw\n";
         let new = b"43 10 253:0 / /vault rw - ext4 /dev/mapper/tomb rw\n";
-        assert_ne!(mount_id(old, b"/vault").unwrap(), mount_id(new, b"/vault").unwrap());
+        assert_ne!(
+            mount_id(old, b"/vault").unwrap(),
+            mount_id(new, b"/vault").unwrap()
+        );
     }
 
     #[test]
