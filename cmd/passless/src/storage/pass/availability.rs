@@ -299,6 +299,104 @@ mod tests {
         assert_eq!(mount_id(other, b"/vault", true).unwrap(), None);
     }
 
+    // Use an ephemeral dm-crypt mapper to verify the kernel reports the
+    // identity expected by the strict Tomb policy. No real secrets are used.
+    #[test]
+    #[ignore = "requires cryptsetup and passwordless sudo on an isolated Linux runner"]
+    fn tomb_dm_crypt_mount_lifecycle() {
+        use std::process::Command;
+
+        struct MapperGuard {
+            name: String,
+            mount: std::path::PathBuf,
+        }
+
+        impl Drop for MapperGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("sudo")
+                    .args(["-n", "umount"])
+                    .arg(&self.mount)
+                    .status();
+                let _ = Command::new("sudo")
+                    .args(["-n", "cryptsetup", "close", &self.name])
+                    .status();
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let image = temp.path().join("vault.img");
+        let key = temp.path().join("test-key");
+        let root = temp.path().join("vault");
+        fs::File::create(&image)
+            .unwrap()
+            .set_len(64 * 1024 * 1024)
+            .unwrap();
+        fs::write(&key, [0x42; 32]).unwrap();
+        fs::create_dir(&root).unwrap();
+
+        let name = format!("tomb.passless-ci.{}", std::process::id());
+        let mapper = format!("/dev/mapper/{name}");
+        let open = |format: bool| {
+            assert!(
+                Command::new("sudo")
+                    .args([
+                        "-n",
+                        "cryptsetup",
+                        "open",
+                        "--type",
+                        "plain",
+                        "--cipher",
+                        "aes-xts-plain64",
+                        "--key-size",
+                        "256",
+                        "--key-file",
+                    ])
+                    .arg(&key)
+                    .arg(&image)
+                    .arg(&name)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let guard = MapperGuard {
+                name: name.clone(),
+                mount: root.clone(),
+            };
+            if format {
+                assert!(
+                    Command::new("sudo")
+                        .args(["-n", "mkfs.ext4", "-q", &mapper])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            assert!(
+                Command::new("sudo")
+                    .args(["-n", "mount", &mapper])
+                    .arg(&root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            guard
+        };
+
+        assert_eq!(
+            AvailabilityPolicy::Tomb.probe(&root).unwrap(),
+            Availability::Locked
+        );
+        let guard = open(true);
+        assert!(AvailabilityPolicy::Tomb.probe(&root).unwrap().is_ready());
+        drop(guard);
+        assert_eq!(
+            AvailabilityPolicy::Tomb.probe(&root).unwrap(),
+            Availability::Locked
+        );
+        let _guard = open(false);
+        assert!(AvailabilityPolicy::Tomb.probe(&root).unwrap().is_ready());
+    }
+
     #[test]
     fn ambiguous_mounts_fail_closed() {
         let info = b"42 10 253:0 / /vault rw - ext4 /dev/mapper/tomb rw\n\
