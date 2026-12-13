@@ -85,9 +85,20 @@ impl AvailabilityPolicy {
 fn probe_coffin(root: &Path) -> io::Result<Availability> {
     // pass-coffin 1.2.x retains .gpg-id and removes the archive only after
     // extraction. Treat the archive as a lock even if files are visible.
-    let marker = root.join(".coffin/coffin.tar.gpg");
-    match fs::symlink_metadata(marker) {
-        Ok(_) => return Ok(Availability::Locked),
+    let coffin = root.join(".coffin");
+    match fs::symlink_metadata(&coffin) {
+        Ok(_) => {
+            // The extension creates this directory before encryption and
+            // removes it after extraction. An incomplete transition must
+            // not look like an open store.
+            return match fs::symlink_metadata(coffin.join("coffin.tar.gpg")) {
+                Ok(_) => Ok(Availability::Locked),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    Ok(Availability::Unavailable)
+                }
+                Err(error) => Err(error),
+            };
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -177,16 +188,26 @@ mod tests {
         let root = temp.path();
         fs::write(root.join(".gpg-id"), "recipient").unwrap();
         fs::create_dir(root.join("fido2")).unwrap();
-        fs::create_dir(root.join(".coffin")).unwrap();
-        let marker = root.join(".coffin/coffin.tar.gpg");
+        let coffin = root.join(".coffin");
+        let marker = coffin.join("coffin.tar.gpg");
 
         assert!(AvailabilityPolicy::Coffin.probe(root).unwrap().is_ready());
+        fs::create_dir(&coffin).unwrap();
+        assert_eq!(
+            AvailabilityPolicy::Coffin.probe(root).unwrap(),
+            Availability::Unavailable
+        );
         fs::write(&marker, "archive").unwrap();
         assert_eq!(
             AvailabilityPolicy::Coffin.probe(root).unwrap(),
             Availability::Locked
         );
         fs::remove_file(marker).unwrap();
+        assert_eq!(
+            AvailabilityPolicy::Coffin.probe(root).unwrap(),
+            Availability::Unavailable
+        );
+        fs::remove_dir(coffin).unwrap();
         assert!(AvailabilityPolicy::Coffin.probe(root).unwrap().is_ready());
     }
 
