@@ -119,7 +119,7 @@ pub struct PassBackendConfig {
     #[default(true)]
     pub git_auto_push: bool,
 
-    /// Availability policy: standard (default), coffin, or tomb (mounted store).
+    /// Availability policy: standard (default), coffin, tomb, or mounted.
     #[arg(
         long = "pass-availability",
         env = "PASSLESS_PASS_AVAILABILITY",
@@ -784,7 +784,7 @@ impl AppConfig {
             )
         {
             return Err(Error::Config(format!(
-                "Invalid pass availability policy '{}'; expected standard, coffin, or tomb",
+                "Invalid pass availability policy '{}'; expected standard, coffin, tomb, or mounted",
                 self.pass.availability
             )));
         }
