@@ -1742,6 +1742,10 @@ impl<
         Ok(())
     }
 
+    pub fn pin_storage_handle(&self) -> Option<Arc<Mutex<P>>> {
+        self.pin_storage.clone()
+    }
+
     /// Get storage information
     pub fn storage_info(&self) -> String {
         let storage = lock_shared_storage(&self.storage);
