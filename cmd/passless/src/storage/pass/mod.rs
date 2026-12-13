@@ -1,5 +1,8 @@
 //! Pass (password-store) storage adapter
 
+// The probe is introduced separately from lifecycle wiring in this draft.
+#[cfg(test)]
+mod availability;
 pub mod gpg_id;
 pub mod init;
 pub mod sync;
