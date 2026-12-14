@@ -25,6 +25,10 @@ pub enum Availability {
     Ready,
     /// The root directory changes when a coffin is created or removed.
     /// Track its identity to catch a close/open between two observations.
+    /// The change time also moves for any other top-level entry change (for
+    /// example `pass insert` at the root or a pull adding a folder). That only
+    /// costs a reindex, and Git sync keeps pending commits when the inode is
+    /// unchanged. Missing a close/open would leave stale credentials cached.
     CoffinReady {
         device: u64,
         inode: u64,

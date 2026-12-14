@@ -7,7 +7,7 @@
 
 use super::availability::{Availability, AvailabilityPolicy};
 use git2::Repository;
-use log::{debug, warn};
+use log::{debug, info, warn};
 use passless_core::error::Error;
 use prs_lib::Store;
 use std::ffi::{OsStr, OsString};
@@ -65,6 +65,8 @@ struct SyncState {
     local_only_paths: Vec<PathBuf>,
     exclude_patterns: Vec<String>,
     excludes_epoch: Option<u64>,
+    /// Whether the last availability probe failed, to warn once per failure period.
+    probe_failed: bool,
 }
 
 impl SyncState {
@@ -72,11 +74,40 @@ impl SyncState {
         if self.policy == AvailabilityPolicy::Standard {
             return Ok(0);
         }
-        let observed = self.policy.probe(&self.store_path).unwrap_or_else(|error| {
-            debug!("Password store availability probe failed: {error}");
-            Availability::Unavailable
-        });
+        let observed = match self.policy.probe(&self.store_path) {
+            Ok(observed) => {
+                self.probe_failed = false;
+                observed
+            }
+            Err(error) => {
+                // Usually a sandbox hiding /proc/self/mountinfo or the store.
+                // Fail closed, but make the cause visible in the normal log.
+                if self.probe_failed {
+                    debug!("Password store availability probe failed: {error}");
+                } else {
+                    warn!(
+                        "Password store availability probe failed for {:?}: {error}",
+                        self.store_path
+                    );
+                }
+                self.probe_failed = true;
+                Availability::Unavailable
+            }
+        };
         if self.availability != Some(observed) {
+            let was_ready = self.availability.map(Availability::is_ready);
+            if was_ready != Some(observed.is_ready()) {
+                if observed.is_ready() {
+                    info!("Password store at {:?} is available", self.store_path);
+                } else {
+                    info!(
+                        "Password store at {:?} is not available ({observed:?}); refusing access",
+                        self.store_path
+                    );
+                }
+            } else {
+                debug!("Password store identity changed: {observed:?}");
+            }
             let same_coffin_root = matches!(
                 (self.availability, observed),
                 (
@@ -164,6 +195,7 @@ impl PassGitSync {
                 local_only_paths: Vec::new(),
                 exclude_patterns: Vec::new(),
                 excludes_epoch: None,
+                probe_failed: false,
             })),
         }
     }
