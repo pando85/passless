@@ -216,7 +216,7 @@ jobs:
         run: |
           sudo apt-get install -y cryptsetup-bin e2fsprogs
           sudo modprobe dm_crypt
-          cargo test -p passless-rs --bin passless tomb_bind_mount_lifecycle -- --ignored
+          cargo test -p passless-rs --bin passless mounted_bind_mount_lifecycle -- --ignored
           cargo test -p passless-rs --bin passless tomb_dm_crypt_mount_lifecycle -- --ignored
 
       - name: Extract crate information
