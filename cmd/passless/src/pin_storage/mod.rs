@@ -299,6 +299,9 @@ pub trait PinStorage: Send + Sync {
     fn is_pin_configured(&self) -> Result<bool, StatusCode> {
         Ok(self.load_pin_state()?.pin_hash.is_some())
     }
+
+    /// Discard cached state when externally managed storage is unavailable.
+    fn cleanup_cache(&self) {}
 }
 
 /// No-op PIN storage implementation
@@ -323,5 +326,9 @@ impl PinStorage for Box<dyn PinStorage> {
 
     fn is_pin_configured(&self) -> Result<bool, StatusCode> {
         (**self).is_pin_configured()
+    }
+
+    fn cleanup_cache(&self) {
+        (**self).cleanup_cache();
     }
 }

@@ -211,6 +211,14 @@ jobs:
         shell: bash
         run: cargo test --verbose
 
+      - name: Test managed vault mount lifecycle
+        if: matrix.job.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get install -y cryptsetup-bin e2fsprogs
+          sudo modprobe dm_crypt
+          cargo test -p passless-rs --bin passless mounted_bind_mount_lifecycle -- --ignored
+          cargo test -p passless-rs --bin passless tomb_dm_crypt_mount_lifecycle -- --ignored
+
       - name: Extract crate information
         shell: bash
         run: |

@@ -118,6 +118,17 @@ pub struct PassBackendConfig {
     #[serde(default)]
     #[default(true)]
     pub git_auto_push: bool,
+
+    /// Availability policy: standard (default), coffin, tomb, or mounted.
+    #[arg(
+        long = "pass-availability",
+        env = "PASSLESS_PASS_AVAILABILITY",
+        value_name = "POLICY",
+        value_parser = ["standard", "coffin", "tomb", "mounted"]
+    )]
+    #[serde(default)]
+    #[default("standard".to_string())]
+    pub availability: String,
 }
 
 /// Compute default TPM storage path
@@ -766,6 +777,17 @@ impl AppConfig {
     /// Validate the configuration
     pub fn validate(&self) -> crate::error::Result<()> {
         self.pin.validate()?;
+        if self.backend_type == "pass"
+            && !matches!(
+                self.pass.availability.as_str(),
+                "standard" | "coffin" | "tomb" | "mounted"
+            )
+        {
+            return Err(Error::Config(format!(
+                "Invalid pass availability policy '{}'; expected standard, coffin, tomb, or mounted",
+                self.pass.availability
+            )));
+        }
         #[cfg(feature = "agent")]
         {
             let human_path = self.backend().ok().map(|b| b.state_path());

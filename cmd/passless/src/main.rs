@@ -302,6 +302,7 @@ fn run_with_service_inner<
     info!("Press Ctrl+C to stop");
 
     let service_ref = service.storage.clone();
+    let pin_ref = service.pin_storage_handle();
 
     let handler = match operation_lock {
         Some(lock) => ServiceHandler::with_operation_lock(service, lock),
@@ -319,6 +320,9 @@ fn run_with_service_inner<
         shutdown.clone(),
         Box::new(move || {
             storage::lock_shared_storage(&service_ref).cleanup_expired_cache();
+            if let Some(pin) = &pin_ref {
+                pin_storage::lock_pin_storage(pin).cleanup_cache();
+            }
         }),
     );
 
@@ -365,12 +369,18 @@ fn wait_agents_only<
         std::thread::sleep(std::time::Duration::from_millis(50));
         if last_cleanup.elapsed() >= cleanup_interval {
             storage::lock_shared_storage(&service.storage).cleanup_expired_cache();
+            if let Some(pin) = service.pin_storage_handle() {
+                pin_storage::lock_pin_storage(&pin).cleanup_cache();
+            }
             last_cleanup = std::time::Instant::now();
         }
     }
 
     info!("Shutdown signal received, cleaning up...");
     storage::lock_shared_storage(&service.storage).cleanup_expired_cache();
+    if let Some(pin) = service.pin_storage_handle() {
+        pin_storage::lock_pin_storage(&pin).cleanup_cache();
+    }
     info!("Agents-only daemon stopped");
     Ok(())
 }
@@ -728,13 +738,14 @@ fn run() -> Result<()> {
                     gpg_backend,
                 } => {
                     let gpg_backend = gpg_backend.parse::<storage::pass::GpgBackend>()?;
-                    let storage = PassStorageAdapter::new_with_options_and_git_sync(
+                    let storage = PassStorageAdapter::new_with_availability(
                         store_path.clone().into(),
                         path.clone().into(),
                         gpg_backend,
                         allow_storage_creation,
                         pass_git_sync,
                         pass_git_auto_push,
+                        config.pass.availability.parse()?,
                     )?;
                     let pass_sync = storage.sync_handle();
                     let boxed: Box<dyn CredentialStorage> = Box::new(storage);
@@ -939,13 +950,14 @@ fn run() -> Result<()> {
                 gpg_backend,
             } => {
                 let gpg_backend = gpg_backend.parse::<storage::pass::GpgBackend>()?;
-                let storage = PassStorageAdapter::new_with_options_and_git_sync(
+                let storage = PassStorageAdapter::new_with_availability(
                     store_path.clone().into(),
                     path.clone().into(),
                     gpg_backend,
                     allow_storage_creation,
                     pass_git_sync,
                     pass_git_auto_push,
+                    config.pass.availability.parse()?,
                 )?;
                 let pass_sync = storage.sync_handle();
                 let pin_storage = PassPinStorage::new_with_sync(

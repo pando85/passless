@@ -1,4 +1,6 @@
+use crate::notification::show_info_notification;
 use crate::storage::index::load_credential_paths;
+use crate::storage::pass::availability::AvailabilityPolicy;
 use crate::storage::pass::sync::PassGitSync;
 use crate::storage::pass::{
     GpgBackend, PassStorageAdapter as InnerPassStorageAdapter, TEMP_FILE_EXCLUDE_PATTERN,
@@ -35,9 +37,13 @@ pub struct PassStorageAdapter {
     store_path: PathBuf,
     path: PathBuf,
     gpg_backend: GpgBackend,
-    allow_create_without_prompt: bool,
     indexed_generation: RepositoryGeneration,
     sync: PassGitSync,
+    availability_epoch: Option<u64>,
+    /// Set after the user was told the store is unavailable, until it is usable again.
+    unavailable_notified: bool,
+    /// Set after a failed index refresh was logged at warn level, until one succeeds.
+    refresh_failure_logged: bool,
 }
 
 impl PassStorageAdapter {
@@ -66,6 +72,65 @@ impl PassStorageAdapter {
         git_sync: bool,
         git_auto_push: bool,
     ) -> Result<Self> {
+        Self::new_with_availability(
+            store_path,
+            path,
+            gpg_backend,
+            allow_create_without_prompt,
+            git_sync,
+            git_auto_push,
+            AvailabilityPolicy::Standard,
+        )
+    }
+
+    pub fn new_with_availability(
+        store_path: PathBuf,
+        path: PathBuf,
+        gpg_backend: GpgBackend,
+        allow_create_without_prompt: bool,
+        git_sync: bool,
+        git_auto_push: bool,
+        policy: AvailabilityPolicy,
+    ) -> Result<Self> {
+        if policy != AvailabilityPolicy::Standard {
+            let sync = PassGitSync::new_with_availability(
+                store_path.clone(),
+                git_sync,
+                git_auto_push,
+                policy,
+            );
+            let inner =
+                InnerPassStorageAdapter::empty(store_path.clone(), path.clone(), gpg_backend);
+            let mut adapter = Self {
+                inner,
+                store_path,
+                path,
+                gpg_backend,
+                indexed_generation: RepositoryGeneration {
+                    head: None,
+                    credential_tree_stamp: 0,
+                },
+                sync,
+                availability_epoch: None,
+                unavailable_notified: false,
+                refresh_failure_logged: false,
+            };
+            adapter
+                .sync
+                .ensure_local_exclude_pattern(TEMP_FILE_EXCLUDE_PATTERN);
+            if policy == AvailabilityPolicy::Coffin {
+                // Even if an external close races with a Git operation, never
+                // stage the encrypted archive into the credential repository.
+                adapter.sync.ensure_local_exclude_pattern(".coffin/");
+            }
+            // Locked or unavailable stores must not prevent daemon startup.
+            // Reopening is retried at the next operation or maintenance tick.
+            if let Err(error) = adapter.refresh_availability() {
+                debug!("Managed password store not ready at startup: {error}");
+            }
+            return Ok(adapter);
+        }
+
         let inner = InnerPassStorageAdapter::new_with_options(
             store_path.clone(),
             path.clone(),
@@ -80,9 +145,11 @@ impl PassStorageAdapter {
             store_path,
             path,
             gpg_backend,
-            allow_create_without_prompt,
             indexed_generation,
             sync,
+            availability_epoch: Some(0),
+            unavailable_notified: false,
+            refresh_failure_logged: false,
         };
 
         // Never let a Git-sync `git add .` stage a temporary file a crash left behind.
@@ -102,19 +169,98 @@ impl PassStorageAdapter {
         self.sync.clone()
     }
 
+    /// Drop the credential index, iteration state and decrypted cache.
+    fn drop_loaded_state(&mut self) {
+        self.inner = InnerPassStorageAdapter::empty(
+            self.store_path.clone(),
+            self.path.clone(),
+            self.gpg_backend,
+        );
+    }
+
+    fn invalidate_managed_state(&mut self) {
+        if self.availability_epoch.take().is_some() {
+            self.drop_loaded_state();
+        }
+    }
+
+    /// Availability check for operations a user is waiting on. Unlike the
+    /// maintenance path, tell the user once per closed period why it failed.
+    fn require_available(&mut self) -> soft_fido2::Result<()> {
+        match self.refresh_availability() {
+            Ok(()) => {
+                self.unavailable_notified = false;
+                Ok(())
+            }
+            Err(error) => {
+                if !self.unavailable_notified {
+                    self.unavailable_notified = true;
+                    warn!("Refusing credential access: {error}");
+                    notify_store_unavailable(&self.store_path);
+                }
+                Err(soft_fido2::Error::from(error))
+            }
+        }
+    }
+
+    fn refresh_availability(&mut self) -> Result<()> {
+        if !self.sync.is_managed() {
+            return Ok(());
+        }
+        let epoch = match self.sync.availability_epoch() {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                self.invalidate_managed_state();
+                return Err(error);
+            }
+        };
+        if self.availability_epoch == Some(epoch) {
+            return Ok(());
+        }
+
+        self.invalidate_managed_state();
+        // Pull before indexing a reopened store. Never run the initialization
+        // flow for an externally managed store.
+        self.sync.prepare_startup();
+        let inner = InnerPassStorageAdapter::open_existing(
+            self.store_path.clone(),
+            self.path.clone(),
+            self.gpg_backend,
+        )?;
+        let generation = repository_generation(&self.store_path, &self.path);
+        if self.sync.availability_epoch()? != epoch {
+            return Err(passless_core::error::Error::Storage(
+                "Password store changed while reopening".into(),
+            ));
+        }
+        self.inner = inner;
+        self.indexed_generation = generation;
+        self.availability_epoch = Some(epoch);
+        Ok(())
+    }
+
+    fn metadata_available(&self) -> bool {
+        !self.sync.is_managed()
+            || self
+                .sync
+                .availability_epoch()
+                .is_ok_and(|epoch| self.availability_epoch == Some(epoch))
+    }
+
     fn reload_from_repository(&mut self, generation: RepositoryGeneration) -> Result<()> {
         debug!(
             "Reloading pass credential index after repository change: {:?} -> {:?}",
             self.indexed_generation, generation
         );
 
-        let inner = InnerPassStorageAdapter::new_with_options(
+        // Initialization only runs at startup. A store that loses its recipient
+        // policy later (for example a closed pass-tomb) must not prompt again on
+        // every maintenance tick.
+        self.inner = InnerPassStorageAdapter::open_existing(
             self.store_path.clone(),
             self.path.clone(),
             self.gpg_backend,
-            self.allow_create_without_prompt,
         )?;
-        self.inner = inner;
         // The constructor may pull newer remote state, so sample again after it returns.
         self.indexed_generation = repository_generation(&self.store_path, &self.path);
         Ok(())
@@ -123,30 +269,59 @@ impl PassStorageAdapter {
     /// Before a read: pull (see [`PassGitSync::prepare_for_read`]), then reload the index when
     /// the repository changed.
     fn prepare_for_read(&mut self) -> Result<()> {
+        self.refresh_availability()?;
         self.sync.prepare_for_read();
         self.refresh_if_repository_changed()
     }
 
     fn refresh_if_repository_changed(&mut self) -> Result<()> {
+        self.refresh_availability()?;
         let generation = repository_generation(&self.store_path, &self.path);
-        if generation != self.indexed_generation {
-            self.reload_from_repository(generation)?;
+        if generation != self.indexed_generation
+            && let Err(error) = self.reload_from_repository(generation)
+        {
+            // Never keep serving cached credentials from a store that vanished.
+            if self.sync.is_managed() {
+                self.invalidate_managed_state();
+            } else {
+                self.drop_loaded_state();
+            }
+            return Err(error);
         }
         Ok(())
     }
 
     fn prepare_for_access(&mut self) -> Result<()> {
+        self.refresh_availability()?;
         self.sync.prepare_if_needed();
         self.refresh_if_repository_changed()
     }
 
     fn record_current_generation(&mut self) {
+        if !self.metadata_available() {
+            self.invalidate_managed_state();
+            return;
+        }
         self.indexed_generation = repository_generation(&self.store_path, &self.path);
     }
 
+    fn finish_read<T>(&mut self, result: soft_fido2::Result<T>) -> soft_fido2::Result<T> {
+        if self.sync.is_managed() && !self.metadata_available() {
+            self.invalidate_managed_state();
+            return Err(soft_fido2::Error::Other);
+        }
+        result
+    }
+
     fn current_credential_count(&self) -> usize {
+        if !self.metadata_available() {
+            return 0;
+        }
         self.sync.prepare_if_needed();
         let generation = repository_generation(&self.store_path, &self.path);
+        if !self.metadata_available() {
+            return 0;
+        }
         if generation == self.indexed_generation {
             return self.inner.count_credentials();
         }
@@ -158,7 +333,11 @@ impl PassStorageAdapter {
                     "Failed to count credentials from changed repository state: {}",
                     error
                 );
-                self.inner.count_credentials()
+                if self.sync.is_managed() {
+                    0
+                } else {
+                    self.inner.count_credentials()
+                }
             })
     }
 
@@ -169,6 +348,9 @@ impl PassStorageAdapter {
     // Read by the agent registration path only.
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     fn current_count_for_rp(&self, rp_id: &str) -> Option<usize> {
+        if !self.metadata_available() {
+            return None;
+        }
         let generation = repository_generation(&self.store_path, &self.path);
         if generation == self.indexed_generation {
             return self.inner.count_for_rp(rp_id);
@@ -191,22 +373,29 @@ impl CredentialStorage for PassStorageAdapter {
         &mut self,
         filter: CredentialFilter,
     ) -> soft_fido2::Result<soft_fido2::Credential> {
+        self.require_available()?;
         self.prepare_for_read().map_err(soft_fido2::Error::from)?;
-        self.inner.read_first(filter)
+        let result = self.inner.read_first(filter);
+        self.finish_read(result)
     }
 
     fn read_next(&mut self) -> soft_fido2::Result<soft_fido2::Credential> {
         // Keep an in-progress iteration stable. The next read_first call will
         // reconcile any repository change that happened during this iteration.
-        self.inner.read_next()
+        self.require_available()?;
+        let result = self.inner.read_next();
+        self.finish_read(result)
     }
 
     fn read(&mut self, id: &[u8]) -> soft_fido2::Result<soft_fido2::Credential> {
+        self.require_available()?;
         self.prepare_for_read().map_err(soft_fido2::Error::from)?;
-        self.inner.read(id)
+        let result = self.inner.read(id);
+        self.finish_read(result)
     }
 
     fn write(&mut self, cred: soft_fido2::CredentialRef) -> soft_fido2::Result<()> {
+        self.require_available()?;
         // The guard ends the implicit operation on every exit, a panic included.
         let implicit = self.sync.implicit_operation();
         if let Err(error) = self.prepare_for_access() {
@@ -226,6 +415,7 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn delete(&mut self, id: &[u8]) -> soft_fido2::Result<()> {
+        self.require_available()?;
         let implicit = self.sync.implicit_operation();
         if let Err(error) = self.prepare_for_access() {
             return Err(soft_fido2::Error::from(error));
@@ -244,6 +434,7 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn begin_operation(&mut self) -> soft_fido2::Result<()> {
+        self.require_available()?;
         self.sync.begin_operation();
         Ok(())
     }
@@ -255,8 +446,10 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn list_relying_parties(&mut self) -> soft_fido2::Result<Vec<RelyingPartyMetadata>> {
+        self.require_available()?;
         self.prepare_for_read().map_err(soft_fido2::Error::from)?;
-        self.inner.list_relying_parties()
+        let result = self.inner.list_relying_parties();
+        self.finish_read(result)
     }
 
     fn count_credentials(&self) -> usize {
@@ -268,6 +461,9 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
+        if !self.metadata_available() {
+            return None;
+        }
         let generation = repository_generation(&self.store_path, &self.path);
         if generation == self.indexed_generation {
             return self.inner.indexed_credentials();
@@ -289,13 +485,41 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn cleanup_expired_cache(&mut self) {
-        if let Err(error) = self.refresh_if_repository_changed() {
-            warn!(
-                "Failed to refresh pass credential index after repository change: {}",
-                error
-            );
+        match self.refresh_if_repository_changed() {
+            Ok(()) => self.refresh_failure_logged = false,
+            Err(error) => {
+                if self.sync.is_managed() && self.availability_epoch.is_none() {
+                    debug!("Managed password store not ready during maintenance: {error}");
+                    return;
+                }
+                // Maintenance retries every few seconds: warn once per failure period.
+                if self.refresh_failure_logged {
+                    debug!("Failed to refresh pass credential index: {error}");
+                } else {
+                    self.refresh_failure_logged = true;
+                    warn!(
+                        "Failed to refresh pass credential index after repository change: {}",
+                        error
+                    );
+                }
+            }
         }
         self.inner.cleanup_expired_cache();
+    }
+}
+
+fn notify_store_unavailable(store_path: &Path) {
+    // Unit tests exercise closed stores without a desktop session.
+    if cfg!(test) {
+        return;
+    }
+    let message = format!(
+        "Passless cannot use the password store at:\n{}\n\nIt is closed or unavailable. \
+         Open it (for example with `pass open`) and try again.",
+        store_path.display()
+    );
+    if let Err(error) = show_info_notification("Password Store Unavailable", &message) {
+        debug!("{error}");
     }
 }
 
@@ -358,6 +582,32 @@ mod tests {
     use git2::Signature;
     use std::fs;
 
+    // This module is compiled in both the library and daemon test targets.
+    // Keep the fixture local rather than depending on a daemon-only module.
+    fn cached_test_credential() -> soft_fido2::Credential {
+        use soft_fido2_ctap::{CredentialKey, SecBytes};
+
+        soft_fido2::Credential {
+            id: vec![0xaa; 32],
+            rp: soft_fido2::RelyingParty {
+                id: "example.com".to_string(),
+                name: None,
+            },
+            user: soft_fido2::User {
+                id: vec![1],
+                name: None,
+                display_name: None,
+            },
+            sign_count: 0,
+            alg: -7,
+            key: CredentialKey::software(SecBytes::from_slice(&[0x42; 32])),
+            created: 1_700_000_000,
+            discoverable: true,
+            backup_state: soft_fido2::CredentialBackupState::NotEligible,
+            extensions: soft_fido2::Extensions::default(),
+        }
+    }
+
     fn commit_file(repository: &Repository, relative_path: &Path, contents: &[u8]) -> Oid {
         let workdir = repository.workdir().unwrap();
         let path = workdir.join(relative_path);
@@ -390,6 +640,206 @@ mod tests {
                 &parent_refs,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn coffin_starts_locked_and_recovers_without_git_or_initialization() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".coffin")).unwrap();
+        let marker = root.join(".coffin/coffin.tar.gpg");
+        fs::write(&marker, "archive").unwrap();
+
+        let mut adapter = PassStorageAdapter::new_with_availability(
+            root.to_path_buf(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            false,
+            false,
+            false,
+            AvailabilityPolicy::Coffin,
+        )
+        .unwrap();
+        assert!(adapter.availability_epoch.is_none());
+        assert!(adapter.read(&[0xaa]).is_err());
+        assert!(!root.join("fido2").exists());
+
+        fs::write(root.join(".gpg-id"), "recipient").unwrap();
+        fs::create_dir_all(root.join("fido2/example.com")).unwrap();
+        let credential = cached_test_credential();
+        let file = root
+            .join("fido2/example.com")
+            .join(format!("{}.gpg", hex::encode(&credential.id)));
+        fs::write(file, "not gpg").unwrap();
+        fs::remove_file(&marker).unwrap();
+        fs::remove_dir(root.join(".coffin")).unwrap();
+        adapter.cleanup_expired_cache();
+        assert_eq!(adapter.count_for_rp("example.com"), Some(1));
+        adapter.inner.seed_test_cache(credential.clone());
+        assert_eq!(adapter.read(&credential.id).unwrap().id, credential.id);
+        assert!(!adapter.inner.test_cache_is_empty());
+
+        fs::create_dir(root.join(".coffin")).unwrap();
+        fs::write(&marker, "archive").unwrap();
+        assert!(adapter.read(&credential.id).is_err());
+        assert!(adapter.read_next().is_err());
+        assert!(adapter.inner.test_cache_is_empty());
+        assert!(adapter.availability_epoch.is_none());
+        assert_eq!(adapter.indexed_credentials(), None);
+
+        fs::remove_file(&marker).unwrap();
+        fs::remove_dir(root.join(".coffin")).unwrap();
+        adapter.cleanup_expired_cache();
+        assert_eq!(adapter.count_for_rp("example.com"), Some(1));
+        assert!(adapter.inner.test_cache_is_empty());
+    }
+
+    // Exercise the real kernel mount table, not a mocked availability probe.
+    // CI runs this separately with passwordless sudo on an ephemeral runner.
+    #[test]
+    #[ignore = "requires sudo mount/umount in an isolated CI runner"]
+    fn mounted_bind_mount_lifecycle() {
+        use std::process::Command;
+
+        struct MountGuard(PathBuf);
+        impl Drop for MountGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("sudo")
+                    .args(["-n", "umount"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let mount = |source: &Path, target: &Path| {
+            assert!(
+                Command::new("sudo")
+                    .args(["-n", "mount", "--bind"])
+                    .arg(source)
+                    .arg(target)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            MountGuard(target.to_path_buf())
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let source = temp.path().join("backing");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&source).unwrap();
+        // An underlying recipient policy must not make an unmounted tomb ready.
+        fs::write(root.join(".gpg-id"), "underlying").unwrap();
+        fs::write(source.join(".gpg-id"), "recipient").unwrap();
+        let credential = cached_test_credential();
+        let rp = source.join("fido2/example.com");
+        fs::create_dir_all(&rp).unwrap();
+        fs::write(
+            rp.join(format!("{}.gpg", hex::encode(&credential.id))),
+            "not gpg",
+        )
+        .unwrap();
+
+        let mut adapter = PassStorageAdapter::new_with_availability(
+            root.clone(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            false,
+            false,
+            false,
+            AvailabilityPolicy::Mounted,
+        )
+        .unwrap();
+        assert!(adapter.availability_epoch.is_none());
+        assert!(adapter.read(&credential.id).is_err());
+        assert!(!root.join("fido2").exists());
+
+        let guard = mount(&source, &root);
+        assert_eq!(
+            AvailabilityPolicy::Tomb.probe(&root).unwrap(),
+            crate::storage::pass::availability::Availability::Locked
+        );
+        adapter.cleanup_expired_cache();
+        assert_eq!(adapter.count_for_rp("example.com"), Some(1));
+        adapter.inner.seed_test_cache(credential.clone());
+        assert_eq!(adapter.read(&credential.id).unwrap().id, credential.id);
+
+        drop(guard);
+        assert!(adapter.read(&credential.id).is_err());
+        assert!(adapter.inner.test_cache_is_empty());
+        assert!(adapter.availability_epoch.is_none());
+
+        let _guard = mount(&source, &root);
+        adapter.cleanup_expired_cache();
+        assert_eq!(adapter.count_for_rp("example.com"), Some(1));
+        assert!(adapter.inner.test_cache_is_empty());
+    }
+
+    #[test]
+    fn standard_store_drops_cache_without_prompting_when_store_disappears() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(".gpg-id"), "recipient").unwrap();
+        let credential = cached_test_credential();
+        let rp = root.join("fido2/example.com");
+        fs::create_dir_all(&rp).unwrap();
+        fs::write(
+            rp.join(format!("{}.gpg", hex::encode(&credential.id))),
+            "not gpg",
+        )
+        .unwrap();
+        let mut adapter = PassStorageAdapter::new_with_options_and_git_sync(
+            root.to_path_buf(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        adapter.inner.seed_test_cache(credential.clone());
+
+        // A closed pass-tomb leaves an empty mount point behind.
+        fs::remove_dir_all(root.join("fido2")).unwrap();
+        fs::remove_file(root.join(".gpg-id")).unwrap();
+        adapter.cleanup_expired_cache();
+        adapter.cleanup_expired_cache();
+
+        assert!(adapter.inner.test_cache_is_empty());
+        assert!(adapter.read(&credential.id).is_err());
+        assert!(!root.join(".gpg-id").exists());
+        assert!(!root.join("fido2").exists());
+    }
+
+    #[test]
+    fn standard_store_preserves_cache_hits_without_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(".gpg-id"), "recipient").unwrap();
+        let credential = cached_test_credential();
+        let rp = root.join("fido2/example.com");
+        fs::create_dir_all(&rp).unwrap();
+        fs::write(
+            rp.join(format!("{}.gpg", hex::encode(&credential.id))),
+            "not gpg",
+        )
+        .unwrap();
+        // An unrelated .coffin directory must not affect ordinary stores.
+        fs::create_dir(root.join(".coffin")).unwrap();
+        let mut adapter = PassStorageAdapter::new_with_options_and_git_sync(
+            root.to_path_buf(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        adapter.inner.seed_test_cache(credential.clone());
+        assert_eq!(adapter.read(&credential.id).unwrap().id, credential.id);
+        assert_eq!(adapter.read(&credential.id).unwrap().id, credential.id);
+        assert!(!adapter.inner.test_cache_is_empty());
+        assert!(!root.join(".git").exists());
     }
 
     #[test]
