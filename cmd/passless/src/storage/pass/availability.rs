@@ -55,7 +55,10 @@ impl std::str::FromStr for AvailabilityPolicy {
 
 impl Availability {
     pub fn is_ready(self) -> bool {
-        matches!(self, Self::Ready | Self::CoffinReady { .. } | Self::Mounted(_))
+        matches!(
+            self,
+            Self::Ready | Self::CoffinReady { .. } | Self::Mounted(_)
+        )
     }
 }
 
@@ -272,8 +275,14 @@ mod tests {
     fn mount_probe_requires_exact_point_and_decodes_escaped_paths() {
         let info = b"10 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
                      42 10 253:0 / /home/user/my\\040vault rw - ext4 /dev/mapper/tomb rw\n";
-        assert_eq!(mount_id(info, b"/home/user/my vault", false).unwrap(), Some(42));
-        assert_eq!(mount_id(info, b"/home/user/my vault/fido2", false).unwrap(), None);
+        assert_eq!(
+            mount_id(info, b"/home/user/my vault", false).unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            mount_id(info, b"/home/user/my vault/fido2", false).unwrap(),
+            None
+        );
         assert_eq!(mount_id(info, b"/home/user", false).unwrap(), None);
     }
 

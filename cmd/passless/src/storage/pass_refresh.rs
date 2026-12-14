@@ -355,7 +355,8 @@ impl CredentialStorage for PassStorageAdapter {
     fn read_next(&mut self) -> soft_fido2::Result<soft_fido2::Credential> {
         // Keep an in-progress iteration stable. The next read_first call will
         // reconcile any repository change that happened during this iteration.
-        self.refresh_availability().map_err(soft_fido2::Error::from)?;
+        self.refresh_availability()
+            .map_err(soft_fido2::Error::from)?;
         let result = self.inner.read_next();
         self.finish_read(result)
     }
@@ -404,7 +405,8 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     fn begin_operation(&mut self) -> soft_fido2::Result<()> {
-        self.refresh_availability().map_err(soft_fido2::Error::from)?;
+        self.refresh_availability()
+            .map_err(soft_fido2::Error::from)?;
         self.sync.begin_operation();
         Ok(())
     }
@@ -527,6 +529,32 @@ mod tests {
     use git2::Signature;
     use std::fs;
 
+    // This module is compiled in both the library and daemon test targets.
+    // Keep the fixture local rather than depending on a daemon-only module.
+    fn cached_test_credential() -> soft_fido2::Credential {
+        use soft_fido2_ctap::{CredentialKey, SecBytes};
+
+        soft_fido2::Credential {
+            id: vec![0xaa; 32],
+            rp: soft_fido2::RelyingParty {
+                id: "example.com".to_string(),
+                name: None,
+            },
+            user: soft_fido2::User {
+                id: vec![1],
+                name: None,
+                display_name: None,
+            },
+            sign_count: 0,
+            alg: -7,
+            key: CredentialKey::software(SecBytes::from_slice(&[0x42; 32])),
+            created: 1_700_000_000,
+            discoverable: true,
+            backup_state: soft_fido2::CredentialBackupState::NotEligible,
+            extensions: soft_fido2::Extensions::default(),
+        }
+    }
+
     fn commit_file(repository: &Repository, relative_path: &Path, contents: &[u8]) -> Oid {
         let workdir = repository.workdir().unwrap();
         let path = workdir.join(relative_path);
@@ -585,8 +613,7 @@ mod tests {
 
         fs::write(root.join(".gpg-id"), "recipient").unwrap();
         fs::create_dir_all(root.join("fido2/example.com")).unwrap();
-        let credential =
-            crate::credential_protection::test_support::test_credential(0xaa, "example.com", None);
+        let credential = cached_test_credential();
         let file = root
             .join("fido2/example.com")
             .join(format!("{}.gpg", hex::encode(&credential.id)));
@@ -651,8 +678,7 @@ mod tests {
         // An underlying recipient policy must not make an unmounted tomb ready.
         fs::write(root.join(".gpg-id"), "underlying").unwrap();
         fs::write(source.join(".gpg-id"), "recipient").unwrap();
-        let credential =
-            crate::credential_protection::test_support::test_credential(0xaa, "example.com", None);
+        let credential = cached_test_credential();
         let rp = source.join("fido2/example.com");
         fs::create_dir_all(&rp).unwrap();
         fs::write(
@@ -701,8 +727,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(".gpg-id"), "recipient").unwrap();
-        let credential =
-            crate::credential_protection::test_support::test_credential(0xaa, "example.com", None);
+        let credential = cached_test_credential();
         let rp = root.join("fido2/example.com");
         fs::create_dir_all(&rp).unwrap();
         fs::write(

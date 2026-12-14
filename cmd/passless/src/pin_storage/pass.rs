@@ -579,7 +579,11 @@ mod tests {
         assert!(storage.last_config.read().unwrap().is_none());
         assert!(storage.is_pin_configured().is_err());
         assert!(storage.load_pin_state().is_err());
-        assert!(storage.save_pin_state(&soft_fido2::PinState::new()).is_err());
+        assert!(
+            storage
+                .save_pin_state(&soft_fido2::PinState::new())
+                .is_err()
+        );
         assert!(!root.join("fido2").exists());
 
         std::fs::remove_file(marker).unwrap();

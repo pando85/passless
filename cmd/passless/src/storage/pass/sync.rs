@@ -350,7 +350,11 @@ impl PassGitSync {
     pub fn ensure_local_only_path(&self, path: &Path) {
         let mut state = self.lock_state();
         if self.is_managed() {
-            if !state.local_only_paths.iter().any(|existing| existing == path) {
+            if !state
+                .local_only_paths
+                .iter()
+                .any(|existing| existing == path)
+            {
                 state.local_only_paths.push(path.to_path_buf());
                 state.excludes_epoch = None;
             }
@@ -390,7 +394,11 @@ impl PassGitSync {
     pub fn ensure_local_exclude_pattern(&self, pattern: &str) {
         let mut state = self.lock_state();
         if self.is_managed() {
-            if !state.exclude_patterns.iter().any(|existing| existing == pattern) {
+            if !state
+                .exclude_patterns
+                .iter()
+                .any(|existing| existing == pattern)
+            {
                 state.exclude_patterns.push(pattern.to_string());
                 state.excludes_epoch = None;
             }
