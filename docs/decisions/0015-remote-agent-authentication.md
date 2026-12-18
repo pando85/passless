@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-09
 - **Decision owners:** Passless maintainers
-- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented for V1; see [RAA V1](../plans/raa-v1.md)
+- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented for V1; see [RAA V1](../plans/raa-v1.md). Phase 4 and process separation are planned in [RAA V2](../plans/raa-v2.md)
 
 ## Context
 
@@ -21,9 +21,10 @@ Three properties of the current implementation shape this proposal:
   launcher capability plus peer credentials, process ancestry, namespace and
   cgroup checks, and states that a copied capability outside that boundary is
   insufficient. A remote agent has no OS relationship with the daemon.
-- **The agent runtime depends on the desktop.** It starts only after the UHID
-  device is created (`main.rs`), and escalations are approved only through the
-  D-Bus notification server (ADR 0014 §8).
+- **The agent runtime depended on the desktop.** It started only after the
+  UHID device was created, and escalations are approved only through the D-Bus
+  notification server (ADR 0014 §8). V1 adds `--agents-only`, which runs it
+  without either.
 - **The agent can already read browser state in port mode.** With
   `browser_cdp_expose = "port"` the agent holds CDP and can read every cookie;
   only in pipe mode does the daemon alone hold CDP.
@@ -72,7 +73,8 @@ credential presented in the request. **The gateway authenticates; the daemon
 authorizes and records.** The gateway checks the credential and then launches
 the principal session over the daemon's administrative interface, as any local
 administrative client does, asserting the remote identity as an *external
-principal*: a bounded label such as `token:<token_id>`
+principal*. In V1 the gateway spawns `passless agent mcp` with the label in its
+environment and that wrapper sends the launch request: a bounded label such as `token:<token_id>`
 (`LaunchPrincipal { profile_id, command, external_principal }`). The daemon's
 own principal checks (ADR 0014 §3) are unchanged: the session it launches is a
 local process with a launcher capability, so the ADR 0014 §3 rule that a
@@ -95,7 +97,9 @@ capability alone is insufficient still holds.
   to authenticate requests anyway to route them.
 
 Authentication is behind one interface in the gateway so mechanisms can be
-added without changing session, lease or policy handling in the daemon:
+added without changing session, lease or policy handling in the daemon. V1
+checks static tokens inline; V2 extracts the interface
+([V2-A](../plans/raa-v2.md#v2-a-principal-authenticator-and-workload-identity)):
 
 ```text
 HTTP request ─▶ gateway: PrincipalAuthenticator ─▶ (profile, principal_id)
@@ -108,7 +112,7 @@ HTTP request ─▶ gateway: PrincipalAuthenticator ─▶ (profile, principal_i
 
 ```text
 operator                     Passless                              remote agent
-   │ passless agent token create  │                                     │
+   │ raa-gateway token create     │                                     │
    │   --profile coding ─────────▶│ stores sha256(token) → profile      │
    │◀──────── token (shown once) ─│                                     │
    │──── configures token in the agent's MCP client ───────────────────▶│
@@ -116,9 +120,13 @@ operator                     Passless                              remote agent
    │                              │ hash, look up → profile → session   │
 ```
 
-- Tokens are random (256 bits), shown once, stored only as hashes, bound to
-  one profile, listed and revoked through the administrative interface, and
-  accepted only over TLS (a reverse proxy may terminate it).
+- Tokens are random (256 bits), shown once, stored only as hashes in a file
+  the gateway reads on every request, bound to one profile and one browser
+  server, and listed and revoked with `raa-gateway token`. In Kubernetes the
+  file is a Secret mounted read-only and revocation is a Secret update.
+- The gateway itself serves plain HTTP. TLS is terminated in front of it (Caddy
+  in compose, an Ingress in Kubernetes); in-cluster traffic relies on a mesh or
+  network policy until the gateway terminates TLS itself (V2).
 - Every token use is audited with its token ID, never the token.
 - Accepted risk: a copied token impersonates the agent until revoked.
 
@@ -135,6 +143,9 @@ k8s SA, CI OIDC)                   │                                 │
 
 - Short-lived tokens bound to a workload replace long-lived secrets, and a
   platform such as Forkline can provision agents dynamically.
+- The first issuer is the Kubernetes service-account issuer: agents are pods in
+  the same cluster and present projected tokens with the RAA's audience,
+  validated against the cluster's JWKS.
 - Claims map to a **user** (credential owner) and a **profile** (authority).
   This separation is the basis for multi-user support (see
   [Multi-user target](#multi-user-target)).
@@ -213,6 +224,14 @@ The container is the trust boundary that replaces ADR 0014's OS-level
 principal checks. Such an instance runs agents-only: no UHID device and no
 desktop dependencies.
 
+The target platform is Kubernetes, through a Helm chart: one pod per user, one
+replica (gateway sessions are in memory and the `pass` store is pushed from one
+place), tokens and `pass` inputs from Secrets, policy from a ConfigMap. The
+deployment is the isolation: its passkeys are not meant to be used from a host
+at the same time, so remote profiles stay `same-user`. In V1 every process of
+the pod shares one UID; V2 separates the browser into its own container and UID
+([V2-B](../plans/raa-v2.md#v2-b-process-separation)).
+
 ### Multi-user target
 
 The end state is one deployment serving several users, with OIDC identities:
@@ -232,13 +251,15 @@ only with negative tests for cross-user access.
 | 1. Headless mode | Agents-only daemon: no UHID device, no D-Bus; escalation fails closed. | Existing agent E2E scenarios pass without UHID and without a notification server. |
 | 2. Remote identity | Gateway `PrincipalAuthenticator` with static tokens, token administration and audit; the gateway asserts the token as the session's external principal over the administrative interface. | A token maps to the right profile; missing, wrong and revoked tokens are refused; the daemon audit names the token on every record of its sessions. |
 | 3. MCP gateway | Host Playwright MCP over HTTP behind the gateway, with a tool allowlist; container packaging. | **MVP:** a remote MCP client signs in with an existing passkey; policy and audit apply. |
-| 4. OIDC | `OidcJwt` authenticator: JWKS, issuer, audience, expiry, claim mapping. | Remote agents authenticate with short-lived IdP tokens. |
+| 4. OIDC | `OidcJwt` authenticator: JWKS, issuer, audience, expiry, claim mapping; Kubernetes service-account tokens first. | Agent pods authenticate with projected service-account tokens. |
 | 5. Session broker | Extract session state in pipe mode; scoped leases, expiry, revocation and renewal. | Authorized session reuse and rejection of expired or unauthorized leases. |
 | 6. Password and TOTP | Credential providers and policy for passwords and TOTP; broker-controlled login context; Password Store interoperability. | Authorized password and TOTP login without exposing secrets to the agent. |
 | 7. Consumers and platform | Firecrawl proof of concept and adapter, remote approvals, management API, dynamic provisioning, deployment examples. | A platform such as Forkline provisions instances and approves escalations remotely. |
 | 8. Multi-user | Per-user isolation in one deployment, quotas, external storage. | Cross-user access is refused in negative and end-to-end tests. |
 
-Phases 1–3 form the remote passkey MVP.
+Phases 1–3 form the remote passkey MVP (V1). V2 delivers phase 4 with the
+hardening phase 5 depends on: pipe-mode CDP behind a filtering relay, the
+browser in its own UID and network namespace.
 
 ## Security and scope
 
