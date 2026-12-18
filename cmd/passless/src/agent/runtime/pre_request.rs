@@ -38,7 +38,8 @@
 //! `allow` (or a granted `request`), after the human approves a prompt naming the account
 //! otherwise. Through the `*` rule a prompt is always shown, even when the site is allowed or
 //! granted already, because only a human's approval naming the account may pick one of several
-//! passkeys there.
+//! passkeys there. At such a site the prompt only confirms the account ("Allow this session"):
+//! approving it writes no granted rule ([`confirms_account_only`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -219,6 +220,17 @@ pub(crate) fn resolve_account<'a>(
         (Some(_), more) => Err(AccountMiss::Ambiguous(more + 1)),
         (None, _) => Err(AccountMiss::None),
     }
+}
+
+/// Whether a sign-in pre-request's prompt only confirms the account it names: a site allowed
+/// already (by its rule or a grant) through `*`, where only a human's approval naming the account
+/// may choose one. Approving it writes no granted rule. A site that needs the human's approval
+/// for the sign-in itself (`request`) escalates as before, and an exact `allow` needs no prompt.
+pub(crate) fn confirms_account_only(
+    matched: &passless_core::agent::MatchedRule,
+    names_account: bool,
+) -> bool {
+    names_account && matched.action == RuleAction::Allow && matched.rule == RuleIdentity::Wildcard
 }
 
 /// Why `ListCredentials { rp_id }` lists nothing.
@@ -590,10 +602,12 @@ impl AgentRuntime {
                 message,
             ))
         };
+        // Through `*`, only a human's approval naming the account may pick one: prompt even when
+        // the site is allowed or granted already. That prompt only confirms the account: the
+        // sign-in needs no grant, so none is written (see `confirms_account_only`).
+        let confirms_account_only = confirms_account_only(&matched, account.is_some());
         let rule = match (matched.action, &matched.rule) {
-            // Through `*`, only a human's approval naming the account may pick one: prompt even
-            // when the site is allowed or granted already.
-            (RuleAction::Allow, RuleIdentity::Wildcard) if account.is_some() => {
+            (RuleAction::Allow, RuleIdentity::Wildcard) if confirms_account_only => {
                 PermittingRule::Wildcard
             }
             (RuleAction::Allow, _) => {
@@ -703,6 +717,7 @@ impl AgentRuntime {
             store_counter,
             external_principal: requester.external_principal.clone(),
             account: chosen.clone(),
+            confirms_account_only,
         };
         let key = escalation_request.key();
         // `handle_principal` released the session's slot before this call, so the session may
@@ -1284,6 +1299,31 @@ mod tests {
                 may_list_accounts(false, &site),
                 Err(ListRefusal::NotEnabled)
             );
+        }
+    }
+
+    /// Review finding 2: through `*`, naming an account at a site allowed already (by the rule or
+    /// a grant) only confirms the account; where the sign-in itself needs approval it escalates
+    /// (and grants) as before.
+    #[test]
+    fn only_an_allowed_wildcard_site_confirms_the_account_alone() {
+        let exact = || RuleIdentity::Exact(RP.to_string());
+        let allowed = matched(RuleIdentity::Wildcard, RuleAction::Allow);
+        assert!(confirms_account_only(&allowed, true));
+        assert!(!confirms_account_only(&allowed, false));
+        let granted = passless_core::agent::MatchedRule {
+            configured: RuleAction::Request,
+            granted: true,
+            ..matched(RuleIdentity::Wildcard, RuleAction::Allow)
+        };
+        assert!(confirms_account_only(&granted, true));
+        for site in [
+            matched(RuleIdentity::Wildcard, RuleAction::Request),
+            matched(exact(), RuleAction::Allow),
+            matched(exact(), RuleAction::Request),
+            matched(RuleIdentity::Wildcard, RuleAction::Deny),
+        ] {
+            assert!(!confirms_account_only(&site, true), "{site:?}");
         }
     }
 

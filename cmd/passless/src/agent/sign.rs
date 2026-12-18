@@ -1247,6 +1247,7 @@ impl Escalation<'_> {
             external_principal: self.session.external_principal().cloned(),
             // A ceremony never names an account: the page chose the request.
             account: None,
+            confirms_account_only: false,
         };
         self.service
             .precheck(&request)

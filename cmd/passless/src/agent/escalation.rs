@@ -293,6 +293,11 @@ pub struct EscalationRequest {
     pub store_counter: Option<Arc<dyn StoreCounter>>,
     /// A sign-in pre-request's chosen account: part of the key, and named in the prompt.
     pub account: Option<AccountChoice>,
+    /// The sign-in is allowed already (through `*`, by its rule or a grant): approving only
+    /// confirms `account` for the requester's session. No granted rule is written, so the grant
+    /// cap and store do not gate it, and the prompt offers "Allow this session", not "Allow
+    /// always". `false` for every ceremony and every other pre-request.
+    pub confirms_account_only: bool,
 }
 
 /// Counts the passkeys a store holds for an RP, from metadata alone (never decrypting). Asked
@@ -351,6 +356,9 @@ impl EscalationRequest {
             mode: self.mode.to_string(),
             principal_user: self.principal_user.clone(),
             verb: match self.action {
+                CeremonyAction::Authenticate if self.confirms_account_only => {
+                    PromptVerb::ConfirmAccount
+                }
                 CeremonyAction::Authenticate => PromptVerb::Authenticate,
                 CeremonyAction::Register => PromptVerb::Register,
             },
@@ -2067,7 +2075,9 @@ impl EscalationService {
             self.lock()
                 .check_wildcard_registration(request, stored, now)?;
         }
+        // An account confirmation writes no grant: the store and its cap do not gate it.
         match capacity {
+            _ if request.confirms_account_only => {}
             GrantCapacity::Unavailable => return Err(EscalationRefusal::GrantsUnavailable),
             GrantCapacity::Available { used, .. } if used >= request.max_granted_rules => {
                 return Err(EscalationRefusal::GrantCapReached);
@@ -2575,6 +2585,31 @@ impl EscalationService {
                     reservation,
                     external_principal: request.external_principal.clone(),
                 }))),
+                audit: None,
+                grant_written: false,
+            };
+        }
+
+        // An account confirmation: the site is allowed already, so the approval only confirms the
+        // account (the caller records it for the session) and no grant is written.
+        if request.confirms_account_only {
+            if !self.is_deciding(guard.serial) {
+                info!(
+                    "escalation {}: cancelled while deciding; the account is not confirmed",
+                    escalation_id
+                );
+                return Settled {
+                    outcome: EntryOutcome::Revoked,
+                    audit: None,
+                    grant_written: false,
+                };
+            }
+            info!(
+                "escalation {}: account confirmed for {}/{}; no grant is written",
+                escalation_id, request.profile, request.rp_id
+            );
+            return Settled {
+                outcome: EntryOutcome::Approved,
                 audit: None,
                 grant_written: false,
             };
@@ -4199,6 +4234,7 @@ mod tests {
             principal_user: "agent".to_string(),
             max_granted_rules: 64,
             account: None,
+            confirms_account_only: false,
             max_wildcard_registrations: 4,
             wildcard_registration_prompts_per_day: 3,
             store_counter: None,
@@ -6620,6 +6656,108 @@ mod tests {
                 .unwrap();
             assert!(!ceremony.joined());
             assert_eq!(h.audit.count("escalation.requested"), 3);
+        }
+
+        /// A `*` pre-request naming an account at a site allowed already: approving it only
+        /// confirms the account.
+        fn confirm_as(
+            rp_id: &str,
+            who: &PrincipalSessionId,
+            tag: u8,
+            label: &str,
+        ) -> EscalationRequest {
+            EscalationRequest {
+                rule: PermittingRule::Wildcard,
+                account: Some(AccountChoice {
+                    credential_ref: CredentialRef::with_default_domain(&[tag; 32]),
+                    label: label.to_string(),
+                }),
+                confirms_account_only: true,
+                ..pre(CeremonyAction::Authenticate, rp_id, who)
+            }
+        }
+
+        /// Review finding 2: an approved account confirmation writes no granted rule (nor audits
+        /// one), and its prompt offers "Allow this session", never "Allow always".
+        #[test]
+        fn an_approved_account_confirmation_writes_no_grant() {
+            let h = harness();
+            let a = principal(1);
+            assert_eq!(
+                h.service
+                    .pre_request(params(confirm_as("a.example", &a, 2, "bob"))),
+                PreRequestState::Pending
+            );
+            let fields = h.prompter.shown.lock().unwrap()[0].1.clone();
+            assert_eq!(fields.verb, PromptVerb::ConfirmAccount);
+            assert_eq!(fields.account.as_deref(), Some("bob"));
+            let (_, body) = render_prompt(&fields).unwrap();
+            assert!(body.contains("sign in with a passkey as bob"), "{body}");
+            assert!(!body.contains("Allow always"), "{body}");
+
+            approve_last(&h);
+            assert_eq!(h.grants.adds.load(Ordering::SeqCst), 0);
+            assert!(h.grants.rules.lock().unwrap().is_empty());
+            assert_eq!(h.audit.count("escalation.approved"), 1);
+            assert_eq!(h.audit.count("granted_rule.add"), 0);
+            let mut key = key(CeremonyAction::Authenticate, "a.example");
+            key.account = Some(CredentialRef::with_default_domain(&[2; 32]));
+            assert_eq!(
+                h.service.wait_pre_request(&a, &key, far(), &|| true),
+                PreRequestState::Approved
+            );
+        }
+
+        /// Review finding 2: a full (or unreadable) grant store does not block choosing an account
+        /// where the sign-in is allowed already; it still blocks an escalation that would grant.
+        #[test]
+        fn a_full_grant_store_does_not_block_an_account_confirmation() {
+            let h = harness();
+            for n in 0..3 {
+                h.grants
+                    .rules
+                    .lock()
+                    .unwrap()
+                    .push(wildcard_grant(&format!("{n}.example")));
+            }
+            let capped = |request: EscalationRequest| EscalationRequest {
+                max_granted_rules: 3,
+                ..request
+            };
+            let a = principal(1);
+            // A sign-in that needs a grant is refused at the cap...
+            let granting = EscalationRequest {
+                confirms_account_only: false,
+                ..confirm_as("a.example", &a, 2, "bob")
+            };
+            assert_eq!(
+                h.service.precheck(&capped(granting)),
+                Err(EscalationRefusal::GrantCapReached)
+            );
+            // ...an account confirmation is prompted and approved, and the store is unchanged.
+            assert_eq!(
+                h.service
+                    .pre_request(params(capped(confirm_as("a.example", &a, 2, "bob")))),
+                PreRequestState::Pending
+            );
+            approve_last(&h);
+            let mut key = key(CeremonyAction::Authenticate, "a.example");
+            key.account = Some(CredentialRef::with_default_domain(&[2; 32]));
+            assert_eq!(
+                h.service.wait_pre_request(&a, &key, far(), &|| true),
+                PreRequestState::Approved
+            );
+            assert_eq!(h.grants.rules.lock().unwrap().len(), 3);
+            assert_eq!(h.grants.adds.load(Ordering::SeqCst), 0);
+
+            // An unreadable store does not block it either.
+            h.grants.unavailable.store(true, Ordering::SeqCst);
+            let b = principal(2);
+            assert_eq!(
+                h.service
+                    .pre_request(params(confirm_as("b.example", &b, 3, "alice"))),
+                PreRequestState::Pending
+            );
         }
 
         #[test]

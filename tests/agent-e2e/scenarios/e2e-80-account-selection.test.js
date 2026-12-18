@@ -1,6 +1,6 @@
 'use strict';
 const { scenario, assert } = require('../lib/scenario');
-const { policyEvents, denyReasons, escalationEvents, assertVerifiedAssertion } = require('../lib/helpers');
+const { policyEvents, denyReasons, escalationEvents, grantedRuleEvents, assertVerifiedAssertion } = require('../lib/helpers');
 const { toolText, evalJson } = require('../lib/adapters');
 const { SIGN_IN_SUMMARY } = require('../lib/escalation');
 
@@ -15,9 +15,10 @@ const { SIGN_IN_SUMMARY } = require('../lib/escalation');
 //     unknown   an account that is not one of the site's permitted passkeys is an error, and chooses nothing
 //     bob       `account: "bob"` answers already_allowed with no prompt; the sign-in is bob's
 //     alice     a second choice (by credential_ref) replaces the first: the sign-in is alice's
-//   wild (only `*` `allow`)
-//     bob       the same choice through `*` always asks the human, and the prompt names the account; once approved the
-//               sign-in is bob's
+//   wild (only `*` `allow`, max_granted_rules = 1)
+//     bob       the same choice through `*` always asks the human, and the prompt names the account; it only confirms the
+//               account ("Allow this session", nothing saved); once approved the sign-in is bob's and no grant exists
+//     alice     a second confirmation is not limited by max_granted_rules (no grant was written); the sign-in is alice's
 //   noopt (`*` `allow`, no pre_request_actions)
 //     list      refused (`forbidden`) everywhere: listing needs the same opt-in as choosing
 // Port-only: Playwright MCP needs a CDP endpoint.
@@ -34,7 +35,7 @@ const profiles = {
   wild: {
     mode: 'same-user',
     credential_selection: 'single',
-    extra: { pre_request_actions: ['authenticate'] },
+    extra: { pre_request_actions: ['authenticate'], max_granted_rules: 1 },
     rules: [rule('*', 'allow')],
   },
   noopt: {
@@ -134,11 +135,24 @@ scenario({ id: 'E2E-80', title: 'session account selection: list the accounts, c
   assert.equal(prompts().length, 1);
   assert.equal(prompts()[0].summary, SIGN_IN_SUMMARY);
   assert.ok(prompts()[0].body.split('\n').includes('Action: sign in with a passkey as bob'), prompts()[0].body);
+  // The site is allowed already: the prompt only confirms the account, and promises nothing permanent.
+  assert.deepEqual(prompts()[0].actions.filter((_, j) => j % 2 === 1), ['Allow this session', 'Deny'], JSON.stringify(prompts()[0].actions));
+  assert.match(prompts()[0].actions[0], /^allow_session:[0-9a-f]{32}$/);
+  assert.ok(!/Allow always|permanent/.test(prompts()[0].body), prompts()[0].body);
   const wildNav = await wild.client.callTool('browser_navigate', { url: `${rp.origin}/raw` }, 120000);
   assert.ok(!wildNav.isError, toolText(wildNav));
   assertVerifiedAssertion(rp, await signIn(wild), { username: 'bob' });
+  // A second choice is another confirmation: max_granted_rules = 1 would refuse it had the first written a grant.
+  const wildAlice = parse(await wild.client.callTool(ACCESS, { rp_id: 'rp-a.test', account: 'alice', wait_seconds: 30 }, 120000));
+  assert.equal(wildAlice.state, 'approved', JSON.stringify(wildAlice));
+  assert.equal(prompts().length, 2);
+  assertVerifiedAssertion(rp, await signIn(wild), { username: 'alice' });
+  const wildGrants = (await stack.daemon.adminJson('grants', 'list', '--profile', 'wild')).profiles;
+  assert.deepEqual(wildGrants.flatMap(p => p.rules), [], `no granted rule: ${JSON.stringify(wildGrants)}`);
   audit = await stack.daemon.audit();
-  assert.deepEqual(escalationEvents(audit, 'requested').map(e => [e.profile_id, e.rp_id, e.source]), [['wild', 'rp-a.test', 'pre_request']]);
+  assert.deepEqual(escalationEvents(audit, 'requested').map(e => [e.profile_id, e.rp_id, e.source]), [['wild', 'rp-a.test', 'pre_request'], ['wild', 'rp-a.test', 'pre_request']]);
+  assert.equal(escalationEvents(audit, 'approved').length, 2);
+  assert.deepEqual(grantedRuleEvents(audit, 'add'), [], 'an account confirmation audits no grant');
   wild.client.close();
 
   // ---- noopt: `*` allows the sign-in, but without `authenticate` in pre_request_actions nothing is listed.

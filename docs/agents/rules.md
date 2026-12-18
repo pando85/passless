@@ -31,7 +31,8 @@ A `request` rule raises an escalation when the agent makes a request:
    ID, origin and whether the approval is persistent. Nothing the page or the agent wrote is shown. (An
    agent can also ask before it navigates: [Asking in advance](#asking-in-advance).)
 2. The notification has two actions: **Allow always** and **Deny**. A registration prompt has
-   **Register once** and **Deny** instead (see [Registration](#registration)). Only a click on the
+   **Register once** and **Deny** instead (see [Registration](#registration)), and a prompt that only
+   confirms an account **Allow this session** and **Deny** (see [Choosing an account](#choosing-an-account)). Only a click on the
    real notification server counts; no API, CLI or extension message can approve.
 3. The web page's WebAuthn call stays pending while you decide. The wait lasts up to the page's own
    timeout (Chromium clamps it to between 3 minutes and 20 hours; 20 hours when the page sets none).
@@ -317,7 +318,10 @@ passless agent request-access linear.app --profile coding --account bob --json
   no prompt (`already_allowed`, the message names the account). Under `request` the prompt names the
   account (`Action: sign in with a passkey as bob`) and the choice is recorded once you approve. At a
   site that matches through `*` the prompt is shown every time an account is chosen, even when a grant
-  exists: a choice there counts only when you approved a prompt that named it.
+  exists: a choice there counts only when you approved a prompt that named it. When the site is allowed
+  already (`*` `allow`, or a grant), that prompt only confirms the account: its buttons are **Allow this
+  session** and **Deny**, approving it writes no granted rule, and `max_granted_rules` does not limit
+  it. Under `request` it is the usual **Allow always** prompt, which also grants the site.
 - **Effect.** The choice lives in the daemon's memory only, never in the granted rules. It only
   narrows: a sign-in at that site, after the pin and the page's `allowCredentials`, uses the chosen
   passkey if it is still a candidate, and is denied (`credential_not_match`) if it is not. It never
