@@ -76,9 +76,10 @@ older releases may be `755`. On the human (USB HID) authenticator, Passless show
 notification:
 
 - at startup, listing every such folder;
-- when a registration fails because of one, naming the site.
+- when a registration, or the sign-in counter update of an existing passkey, fails because of
+  one, naming the site.
 
-Both include the fix, `chmod 700 '<folder>'`. The startup check is also logged as a warning for
+Both include the fix, `chmod 700 '<folder>'`, with the path shell-quoted. The startup check is also logged as a warning for
 every backend, agent backends included; agent-only daemons show no notification.
 
 ## Supported notification servers

@@ -1,6 +1,6 @@
 use crate::storage::CredentialFilter;
 use crate::storage::rp_id::ValidatedRpId;
-use crate::util::bytes_to_hex;
+use crate::util::{bytes_to_hex, shell_quote};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -390,7 +390,7 @@ pub fn warn_insecure_rp_dirs(storage_dir: &Path) {
     }
     let paths: Vec<String> = insecure
         .iter()
-        .map(|(path, _)| format!("'{}'", path.display()))
+        .map(|(path, _)| shell_quote(&path.to_string_lossy()))
         .collect();
     warn!(
         "Fix {} credential director{} with: chmod 700 {}",
