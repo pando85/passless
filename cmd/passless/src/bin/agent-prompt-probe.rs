@@ -150,6 +150,7 @@ fn main() {
             PromptRule::Exact
         },
         store_count: args.store_count,
+        account: None,
     };
     let (summary, body) = match render_prompt(&fields) {
         Ok(text) => text,
@@ -246,6 +247,7 @@ mod tests {
             requested_in_advance: pre_request,
             rule: PromptRule::Exact,
             store_count: Some(0),
+            account: None,
         }
     }
 

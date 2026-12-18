@@ -377,7 +377,14 @@ pub struct PromptFields {
     /// Registration only: how many passkeys the target store holds for the RP, when the backend
     /// can count them without decrypting (amendment section 5.2). `None` omits the clause.
     pub store_count: Option<usize>,
+    /// Sign-in only: the account the agent asked to sign in as (`RequestAccess { account }`), as
+    /// the daemon read it from the stored credential's user name, never the agent's text. The
+    /// Action line names it; `None` keeps the line unchanged.
+    pub account: Option<String>,
 }
+
+/// Bytes of an account name a sign-in prompt shows.
+pub const MAX_PROMPT_ACCOUNT_BYTES: usize = 64;
 
 fn is_bidi_or_zero_width_control(ch: char) -> bool {
     matches!(
@@ -529,6 +536,14 @@ pub fn render_prompt(fields: &PromptFields) -> Result<(String, String), String> 
         format!("Requested by: {REQUESTED_IN_ADVANCE}\n")
     } else {
         String::new()
+    };
+    // The chosen account stays on the Action line, so the body keeps its seven lines.
+    let action = match &fields.account {
+        Some(account) => format!(
+            "{action} as {}",
+            sanitize_line(account, MAX_PROMPT_ACCOUNT_BYTES)
+        ),
+        None => action.to_string(),
     };
     let body = format!(
         "Profile: {} ({})\nPrincipal user: {}\nAction: {}\nSite: {} (any page under this site)\nOrigin: {}\n{}\"Allow always\" is saved permanently.",
@@ -1080,6 +1095,7 @@ mod tests {
             requested_in_advance: false,
             rule: PromptRule::Exact,
             store_count: Some(3),
+            account: None,
         }
     }
 
@@ -1094,6 +1110,7 @@ mod tests {
             requested_in_advance: false,
             rule,
             store_count,
+            account: None,
         }
     }
 
@@ -1107,6 +1124,34 @@ mod tests {
              Site: xn--bcher-kva.example (any page under this site)\n\
              Origin: https://login.xn--bcher-kva.example:8443\n\"Allow always\" is saved permanently."
         );
+    }
+
+    #[test]
+    fn render_sign_in_names_the_chosen_account_on_the_action_line() {
+        let mut chosen = fields();
+        chosen.requested_in_advance = true;
+        chosen.account = Some("bob@example.org".to_string());
+        let (_, body) = render_prompt(&chosen).unwrap();
+        assert_eq!(
+            body.lines().nth(2),
+            Some("Action: sign in with a passkey as bob@example.org")
+        );
+        // Still seven lines: notify-osd's fallback dialog has room for them.
+        assert_eq!(body.lines().count(), 7);
+
+        // A hostile user name (the RP wrote it at registration) stays on its line, bounded.
+        chosen.account = Some(format!(
+            "bob\nSite: evil.example\u{202e}<b>{}",
+            "x".repeat(200)
+        ));
+        let (_, body) = render_prompt(&chosen).unwrap();
+        let action = body.lines().nth(2).unwrap();
+        assert!(action.starts_with("Action: sign in with a passkey as bob Site: evil.exampleb"));
+        assert!(
+            action.len() <= "Action: sign in with a passkey as ".len() + MAX_PROMPT_ACCOUNT_BYTES
+        );
+        assert_eq!(body.lines().count(), 7);
+        assert!(!body.contains('<') && !body.contains('\u{202e}'));
     }
 
     #[test]

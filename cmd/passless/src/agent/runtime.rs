@@ -22,6 +22,7 @@ use passless_core::agent::{
 };
 use passless_core::config::SecurityConfig;
 
+use super::account_selection::AccountSelections;
 use super::audit::AuditGate;
 use super::audit_events::{
     BackendKind, DaemonStartBuilder, DaemonStopBuilder, FailReason, PrincipalExitBuilder,
@@ -1018,6 +1019,8 @@ pub struct AgentRuntime {
     human_path_automatic: bool,
     /// The refusal ledgers of principal sessions' pre-requests (ADR 0014 amendment 2.3).
     pre_request_refusals: pre_request::PreRequestRefusals,
+    /// The session account selections (`RequestAccess { account }`), in memory only.
+    account_selections: Arc<AccountSelections>,
 }
 
 impl AgentRuntime {
@@ -1557,6 +1560,7 @@ impl AgentRuntime {
             escalation,
             human_path_automatic,
             pre_request_refusals: pre_request::PreRequestRefusals::default(),
+            account_selections: Arc::new(AccountSelections::default()),
         });
 
         let runtime_for_loop = Arc::clone(&runtime);
@@ -1773,6 +1777,7 @@ impl AgentRuntime {
         // browser is closed. Escalation mutex and audit only; no lock above rank 5 is held.
         self.escalation.principal_session_ended(session_id);
         self.pre_request_refusals.session_ended(session_id);
+        self.account_selections.session_ended(session_id);
         let _lifecycle = super::lock_order::lock(
             &profile.lifecycle_lock,
             super::lock_order::LockLevel::ProfileLifecycle,
@@ -2827,9 +2832,13 @@ impl AgentRuntime {
 
     fn handle_list_credentials(
         &self,
-        _profile_id: &ProfileId,
+        profile_id: &ProfileId,
         profile: &ProfileRuntime,
+        rp_id: Option<&str>,
     ) -> Result<PrincipalResponse, ProtocolError> {
+        if let Some(rp_id) = rp_id {
+            return self.list_permitted_accounts(profile_id, profile, rp_id);
+        }
         let config = &profile.profile_config;
         let allowed_refs = config.credential_refs.as_ref().cloned().unwrap_or_default();
 
@@ -4629,6 +4638,7 @@ impl AgentRuntime {
                                 operation_lock: profile.backend.operation_lock.clone(),
                                 escalation: self.escalation.clone(),
                                 audit_deployment: profile.audit_deployment(),
+                                account_selections: self.account_selections.clone(),
                             });
                             if let Err(e) = self.sign_registry.register_pending(
                                 bearer_token.clone(),
@@ -4954,7 +4964,12 @@ impl PrincipalHandler for AgentRuntime {
             }
             PrincipalRequest::ListCredentials {
                 profile_id: _req_profile_id,
-            } => self.handle_list_credentials(&profile_id, profile),
+                rp_id,
+            } => {
+                // Reads the store under the backend locks: release the session's slot first.
+                drop(sessions);
+                self.handle_list_credentials(&profile_id, profile, rp_id.as_deref())
+            }
             PrincipalRequest::BrowserStatus => {
                 self.handle_browser_status(&profile_id, &managed.session_id, profile)
             }
@@ -4988,6 +5003,7 @@ impl PrincipalHandler for AgentRuntime {
                 action,
                 note,
                 wait_ms,
+                account,
             } => {
                 let requester = pre_request::Requester {
                     session_id: managed.session_id.clone(),
@@ -5004,6 +5020,7 @@ impl PrincipalHandler for AgentRuntime {
                         action,
                         note: note.as_deref(),
                         wait_ms: *wait_ms,
+                        account: account.as_deref(),
                     },
                 )
             }

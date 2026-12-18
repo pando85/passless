@@ -1848,6 +1848,7 @@ mod dbus_tests {
             requested_in_advance: false,
             rule: PromptRule::Exact,
             store_count: None,
+            account: None,
         }
     }
 
@@ -1862,6 +1863,7 @@ mod dbus_tests {
             requested_in_advance: false,
             rule: PromptRule::Wildcard,
             store_count: Some(1),
+            account: None,
         }
     }
 

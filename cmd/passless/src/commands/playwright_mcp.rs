@@ -90,6 +90,7 @@ impl AccessTool for SessionTool {
             action: call.action,
             note: call.note,
             wait_ms: Some(call.wait_ms),
+            account: None,
         }) {
             Ok(PrincipalResponse::AccessRequest(status)) => Ok(status),
             Ok(_) => Err(failed(

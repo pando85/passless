@@ -1663,6 +1663,15 @@ pub enum AgentCommand {
         /// Seconds to wait for the human's decision before answering `pending` (0 to 120)
         #[arg(long, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u32).range(0..=120))]
         wait: u32,
+        /// Sign in as this account: a user name or a credential reference listed by
+        /// `agent credential list --rp-id <RP_ID>`. Sign-ins at the site from this session's
+        /// browser then use that passkey (the last selection wins when the browser is shared)
+        #[arg(
+            long,
+            value_name = "USER_NAME|CREDENTIAL_REF",
+            conflicts_with = "register"
+        )]
+        account: Option<String>,
         /// Print the answer as one JSON object instead of text
         #[arg(long)]
         json: bool,
@@ -1839,7 +1848,12 @@ pub enum McpConfigTarget {
 #[derive(Subcommand, Debug, Clone)]
 pub enum AgentCredentialAction {
     /// List credentials for the profile
-    List,
+    List {
+        /// List the accounts a sign-in at this site may use (user names and credential
+        /// references), for `request-access --account`. Only sites with a non-deny rule.
+        #[arg(long, value_name = "RP_ID")]
+        rp_id: Option<String>,
+    },
     /// Show credential details
     Show {
         /// Credential reference (hex)
@@ -2180,6 +2194,7 @@ mod tests {
                     wait,
                     json,
                     fresh_session,
+                    ..
                 },
             ..
         }) = args.command
