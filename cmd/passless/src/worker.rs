@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 
 #[derive(Debug, Clone)]
 pub enum WorkerError {
@@ -207,7 +207,18 @@ fn run_loop<E: HidEndpoint, H: CommandHandler>(
                 debug!("Worker received packet from host");
                 let packet = Packet::from_bytes(buffer);
 
-                match ctaphid.process_packet(packet) {
+                // Keepalives tell the host that a slow request (user verification prompt,
+                // storage write, Git sync) is still being processed; without them Firefox
+                // gives up on the request after about two seconds.
+                let processed = ctaphid.process_packet_with_keepalive(packet, |keepalive| {
+                    endpoint
+                        .write_packet(keepalive.as_bytes())
+                        .inspect_err(|e| {
+                            warn!("Worker failed to write keepalive packet: {}", e);
+                        })
+                });
+
+                match processed {
                     Ok(response_packets) => {
                         let batch_len = response_packets.len();
                         if batch_len == 0 {
@@ -266,7 +277,7 @@ fn run_loop<E: HidEndpoint, H: CommandHandler>(
 mod tests {
     use super::*;
 
-    use soft_fido2_transport::{Cmd, Message};
+    use soft_fido2_transport::{Cmd, KeepaliveStatus, Message};
 
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -1032,5 +1043,86 @@ mod tests {
 
         let outbound = endpoint.outbound_packets();
         assert!(!outbound.is_empty(), "expected response packet");
+    }
+
+    /// Answers every command after `delay`, like a request waiting on user verification.
+    struct SlowHandler {
+        delay: Duration,
+        response: Vec<u8>,
+    }
+
+    impl CommandHandler for SlowHandler {
+        fn handle_command(
+            &mut self,
+            _cmd: Cmd,
+            _data: &[u8],
+        ) -> soft_fido2_transport::Result<Vec<u8>> {
+            std::thread::sleep(self.delay);
+            Ok(self.response.clone())
+        }
+    }
+
+    fn is_keepalive(packet: &[u8; 64]) -> bool {
+        Packet::from_bytes(*packet).cmd() == Some(Cmd::Keepalive)
+    }
+
+    fn run_slow_request(delay: Duration) -> Vec<[u8; 64]> {
+        let endpoint = FakeEndpoint::new();
+        endpoint.push_packet(&make_cbor_packet(0x0BADCAFE, &[0x01]));
+        let handler = SlowHandler {
+            delay,
+            response: vec![0x00, 0xA0],
+        };
+        let handle = spawn(
+            endpoint.clone(),
+            CtapHidHandler::new(handler).with_keepalive_interval(Duration::from_millis(20)),
+            WorkerConfig {
+                poll_interval: Duration::from_millis(1),
+                cache_cleanup_interval: Duration::from_secs(3600),
+            },
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|| {}),
+        );
+        std::thread::sleep(delay + Duration::from_millis(150));
+        handle.cancel();
+        assert!(matches!(handle.join(), WorkerOutcome::Clean));
+        endpoint.outbound_packets()
+    }
+
+    #[test]
+    fn slow_request_sends_keepalives_on_its_channel_before_the_response() {
+        let outbound = run_slow_request(Duration::from_millis(200));
+
+        let keepalives: Vec<_> = outbound.iter().filter(|p| is_keepalive(p)).collect();
+        assert!(
+            keepalives.len() >= 3,
+            "expected keepalives during a 200 ms request, got {}",
+            keepalives.len()
+        );
+        for keepalive in &keepalives {
+            assert_eq!(
+                Packet::from_bytes(**keepalive),
+                Packet::new_keepalive(0x0BADCAFE, KeepaliveStatus::Processing)
+            );
+        }
+
+        let first_response = outbound
+            .iter()
+            .position(|p| !is_keepalive(p))
+            .expect("a response follows the keepalives");
+        assert!(
+            outbound[first_response..].iter().all(|p| !is_keepalive(p)),
+            "no keepalive may follow the response"
+        );
+        let msg = extract_response_message(&outbound[first_response..]).expect("response");
+        assert_eq!(msg.cmd, Cmd::Cbor);
+        assert_eq!(msg.data, vec![0x00, 0xA0]);
+    }
+
+    #[test]
+    fn fast_request_sends_no_keepalive() {
+        let outbound = run_slow_request(Duration::ZERO);
+        assert!(!outbound.is_empty());
+        assert!(outbound.iter().all(|p| !is_keepalive(p)), "{outbound:?}");
     }
 }
