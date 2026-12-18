@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.30.0](https://github.com/pando85/passless/tree/v0.30.0) - 2026-12-18
+
+### Added
+
+- Let agents choose the account to sign in as at a site (#699) ([9f04eea](https://github.com/pando85/passless/commit/9f04eea86eb27abe89dcca31ba6cc0784e810d18))
+
+### Fixed
+
+- Report credential folders that block saving new passkeys (#694) ([e6f7efe](https://github.com/pando85/passless/commit/e6f7efe1a148afe04f616b51e9beef0d2a1a69e9))
+- Send CTAPHID keepalive while processing requests (#697) ([4d0c2f0](https://github.com/pando85/passless/commit/4d0c2f08e6652318f24f93d5e3095093e351fb3d))
+
+### Build
+
+- deps: Update Rust crate psl to v2.1.279 (#689) ([2707832](https://github.com/pando85/passless/commit/270783204507f370647eae437e7bc3f37a5629c4))
+- deps: Update dependency @simplewebauthn/server to v14.2.1 (#690) ([584baa0](https://github.com/pando85/passless/commit/584baa0b6bdf3f59f5732061ff5c76649b6e0472))
+- deps: Update Rust crate psl to v2.1.280 (#691) ([c27cbda](https://github.com/pando85/passless/commit/c27cbda087ce8651bfe8d79b32a6b5f7d8ffd8ff))
+- deps: Update dependency @playwright/mcp to v0.0.88 (#693) ([6d5606c](https://github.com/pando85/passless/commit/6d5606c1531e3990eb9b3de31572c3fea54b0754))
+- deps: Update Rust crate psl to v2.1.281 (#695) ([7e5fa18](https://github.com/pando85/passless/commit/7e5fa18a96db0bfa569d18e63a6f6fbb00fd7326))
+- deps: Update dependency chrome-devtools-mcp to v1.17.0 (#696) ([5c331f0](https://github.com/pando85/passless/commit/5c331f00f1a5fc2ba6dfc5e1dfeb79ae01bf596a))
+- deps: Update Rust crate zbus to v6.7.0 (#698) ([959b76a](https://github.com/pando85/passless/commit/959b76adcf3ddf761eb8a9480ee94b0c4cdedb87))
+
 ## [v0.29.0](https://github.com/pando85/passless/tree/v0.29.0) - 2026-12-14
 
 ### Added
