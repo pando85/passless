@@ -9,6 +9,7 @@ use crate::storage::credential::Credential;
 use crate::storage::index::{
     CredentialCache, CredentialIndexes, CredentialPathInfo, get_credential_path,
     load_credential_paths, update_indexes_on_delete, update_indexes_on_write,
+    warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
 use crate::storage::{CredentialFilter, CredentialStorage, RelyingPartyMetadata};
@@ -180,6 +181,7 @@ impl PassStorageAdapter {
         // Load indexes by scanning directory structure (no decryption!)
         adapter.indexes = load_credential_paths(&adapter.get_fido2_path(), "gpg")
             .map_err(|e| Error::Storage(format!("Failed to load credential paths: {}", e)))?;
+        warn_insecure_rp_dirs(&adapter.get_fido2_path());
 
         Ok(adapter)
     }
@@ -410,7 +412,7 @@ impl PassStorageAdapter {
         // Ensure parent directory exists with secure permissions
         if let Some(parent) = path.parent() {
             create_secure_dir_all(parent).map_err(|e| {
-                debug!("Failed to create directory: {}", e);
+                error!("Failed to create credential directory: {}", e);
                 Error::Storage(format!("Failed to create directory: {}", e))
             })?;
         }
@@ -1026,6 +1028,10 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
+    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
+        crate::storage::index::insecure_rp_dirs(&self.get_fido2_path())
+    }
+
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         Some(self.indexes.credentials())
     }

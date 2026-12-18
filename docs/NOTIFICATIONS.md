@@ -68,6 +68,19 @@ A registration prompt keeps its six lines, with `Origin: none yet` and `Requeste
 advance (no page is waiting), principal user alice`. The buttons, keys and nonces do not change. Nothing
 the agent wrote is shown: the `--note` of `passless agent request-access` goes to the audit log only.
 
+## Credential folders that cannot be written
+
+Passless refuses to save a credential into a per-site folder (for example
+`~/.password-store/fido2/example.com`) that group or other users can access. Folders created by
+older releases may be `755`. On the human (USB HID) authenticator, Passless shows an error
+notification:
+
+- at startup, listing every such folder;
+- when a registration fails because of one, naming the site.
+
+Both include the fix, `chmod 700 '<folder>'`. The startup check is also logged as a warning for
+every backend, agent backends included; agent-only daemons show no notification.
+
 ## Supported notification servers
 
 Agent `request` rules (escalation prompts) need a server that can show two distinct actions, **Allow
