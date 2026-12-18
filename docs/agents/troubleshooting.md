@@ -185,6 +185,13 @@ Every answer is a `state` ([Asking in advance](rules.md#asking-in-advance)); the
   that owns the browser. Run it from `passless agent run ...`, or use the MCP tool.
 - Without `--with-access-tool` the MCP tool does not exist: `agent mcp playwright` must be started with
   the flag (`agent mcp install --with-access-tool` writes it). The CLI works with or without.
+- `--account` / `account` is refused: it needs `authenticate` in `pre_request_actions` and a principal
+  session (`passless agent run`, or the MCP tool); an unknown name or a user name two passkeys share is
+  a `bad_request` that asks for a credential reference from `agent credential list --rp-id <site>` or
+  `passless_list_accounts`. Listing a site without a rule, or with `deny`, is `forbidden`.
+- A sign-in fails with `credential_not_match` after choosing an account: the page's `allowCredentials`
+  or a pin excludes it, or (with `browser_scope = "profile"`) another session chose a different account
+  for the site since; the last choice wins.
 - An `approved` `register` that the browser did not use within 10 minutes, or whose session ended, was
   dropped (`pre_approval.expired` in the audit); ask again. A second registration needs a second
   request. A lost approval still uses one of the profile's `wildcard_registration_prompts_per_day`

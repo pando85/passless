@@ -55,6 +55,13 @@ site's domain, such as `example.com`. Asking is optional and the operator may no
   A malformed call is the only error.
 - Do not ask for sites you do not need for the task, and do not ask again right after a `denied`.
 
+When the user has several accounts at a site, a sign-in fails until you say which one to use. List them
+with `passless_list_accounts` (`rp_id`), or `passless agent credential list --rp-id <rp_id>`, then call
+`passless_request_access` with `account` (or `--account`) set to the `user_name` or, when two accounts
+share a name, the `credential_ref`. Choose the account the user asked for; if you do not know which one,
+ask the user in the chat instead of guessing. The choice lasts for your session; the user's prompt, when
+there is one, names the account.
+
 ## What you will see
 
 - **Allowed** (rule `allow`): the site logs you in. This is the normal case for sites the operator trusts.
