@@ -18,6 +18,8 @@ const { SIGN_IN_SUMMARY } = require('../lib/escalation');
 //   wild (only `*` `allow`)
 //     bob       the same choice through `*` always asks the human, and the prompt names the account; once approved the
 //               sign-in is bob's
+//   noopt (`*` `allow`, no pre_request_actions)
+//     list      refused (`forbidden`) everywhere: listing needs the same opt-in as choosing
 // Port-only: Playwright MCP needs a CDP endpoint.
 const LIST = 'passless_list_accounts';
 const ACCESS = 'passless_request_access';
@@ -33,6 +35,11 @@ const profiles = {
     mode: 'same-user',
     credential_selection: 'single',
     extra: { pre_request_actions: ['authenticate'] },
+    rules: [rule('*', 'allow')],
+  },
+  noopt: {
+    mode: 'same-user',
+    credential_selection: 'single',
     rules: [rule('*', 'allow')],
   },
 };
@@ -132,4 +139,15 @@ scenario({ id: 'E2E-80', title: 'session account selection: list the accounts, c
   assertVerifiedAssertion(rp, await signIn(wild), { username: 'bob' });
   audit = await stack.daemon.audit();
   assert.deepEqual(escalationEvents(audit, 'requested').map(e => [e.profile_id, e.rp_id, e.source]), [['wild', 'rp-a.test', 'pre_request']]);
+  wild.client.close();
+
+  // ---- noopt: `*` allows the sign-in, but without `authenticate` in pre_request_actions nothing is listed.
+  const noopt = stack.adapter('playwright', { profile: 'noopt', flags: ['--with-access-tool'] });
+  await noopt.client.initialize();
+  const notListed = await noopt.client.callTool(LIST, { rp_id: 'rp-a.test' });
+  assert.equal(notListed.isError, true, toolText(notListed));
+  assert.equal(parse(notListed).code, 'forbidden', toolText(notListed));
+  assert.match(parse(notListed).message, /pre_request_actions/, toolText(notListed));
+  assert.ok(!/alice|bob/.test(toolText(notListed)), 'a refusal names no account');
+  noopt.client.close();
 });

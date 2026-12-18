@@ -30,8 +30,9 @@
 //! reference). This deliberately relaxes the rule above, for sites where the profile has a rule
 //! that is not `deny` only: the daemon resolves the name among the credentials that sign-in could
 //! use (the same candidate set as the sign path: pins, registration grants, `credential:<ref>`),
-//! and `ListCredentials { rp_id }` lists those credentials' user names. Outside that scope (no
-//! rule, or `deny`) nothing is resolved or listed. The answer and the prompt name the account by
+//! and `ListCredentials { rp_id }` lists those credentials' user names. Both need the profile's
+//! opt-in (`authenticate` in `pre_request_actions`). Outside that scope (no opt-in, no rule, or
+//! `deny`) nothing is resolved or listed. The answer and the prompt name the account by
 //! the stored user name, sanitized, never by the agent's text. The choice is recorded in
 //! [`crate::agent::account_selection`] once the sign-in is allowed: at once under an exact
 //! `allow` (or a granted `request`), after the human approves a prompt naming the account
@@ -218,6 +219,33 @@ pub(crate) fn resolve_account<'a>(
         (Some(_), more) => Err(AccountMiss::Ambiguous(more + 1)),
         (None, _) => Err(AccountMiss::None),
     }
+}
+
+/// Why `ListCredentials { rp_id }` lists nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListRefusal {
+    /// The profile has no `authenticate` in `pre_request_actions`: it may not choose an account,
+    /// so it may not learn which ones there are either.
+    NotEnabled,
+    /// No rule, or `deny`, applies to sign-ins at the site.
+    NoSignIn,
+}
+
+/// Whether a profile may list the accounts it could sign in as at a site, given whether it lists
+/// `authenticate` in `pre_request_actions` (`opted_in`, the same opt-in as choosing one, checked
+/// first as `RequestAccess` does) and how a sign-in there resolves (`matched`). Nothing is read
+/// from the store on a refusal.
+pub(crate) fn may_list_accounts(
+    opted_in: bool,
+    matched: &passless_core::agent::MatchedRule,
+) -> Result<(), ListRefusal> {
+    if !opted_in {
+        return Err(ListRefusal::NotEnabled);
+    }
+    if matched.rule == RuleIdentity::None || matched.action == RuleAction::Deny {
+        return Err(ListRefusal::NoSignIn);
+    }
+    Ok(())
 }
 
 /// How many hex digits of a credential reference tell apart accounts that share a user name.
@@ -868,8 +896,9 @@ impl AgentRuntime {
     }
 
     /// `PrincipalRequest::ListCredentials { rp_id }`: the accounts this profile may sign in as at
-    /// `rp_id`. Only for a site where the profile has a rule that is not `deny` (exact, or `*`
-    /// when it applies); this is where the "answers never reveal whether the user holds a
+    /// `rp_id`. Only for a profile that lists `authenticate` in `pre_request_actions` (the opt-in
+    /// to choosing an account), and only for a site where it has a rule that is not `deny` (exact,
+    /// or `*` when it applies); this is where the "answers never reveal whether the user holds a
     /// credential" rule is deliberately relaxed (see the module documentation). Called with no
     /// lock held.
     pub(super) fn list_permitted_accounts(
@@ -886,15 +915,25 @@ impl AgentRuntime {
             )
         })?;
         let rp_id = normalized.as_str();
+        let opted_in = self
+            .live_profile_config(profile)
+            .pre_request_allows(PreRequestAction::Authenticate);
         let matched = self
             .policy_runtime
             .resolve(profile_id, &GrantAction::Authenticate, rp_id);
-        if matched.rule == RuleIdentity::None || matched.action == RuleAction::Deny {
+        if let Err(refusal) = may_list_accounts(opted_in, &matched) {
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,
-                format!(
-                    "list_credentials: the policy does not let this profile sign in at {rp_id}"
-                ),
+                match refusal {
+                    ListRefusal::NotEnabled => format!(
+                        "list_credentials: the profile does not allow choosing an account; the \
+                         operator can list authenticate in pre_request_actions (asked for \
+                         {rp_id})"
+                    ),
+                    ListRefusal::NoSignIn => format!(
+                        "list_credentials: the policy does not let this profile sign in at {rp_id}"
+                    ),
+                },
                 RecommendedAction::Abort,
             ));
         }
@@ -1200,6 +1239,52 @@ mod tests {
             account_label(&unnamed, &unnamed[0]),
             unnamed[0].credential_ref.to_string()
         );
+    }
+
+    fn matched(rule: RuleIdentity, action: RuleAction) -> passless_core::agent::MatchedRule {
+        passless_core::agent::MatchedRule {
+            rule,
+            configured: action,
+            action,
+            granted: false,
+            selection: passless_core::agent::CredentialSelection::Single,
+        }
+    }
+
+    /// Review finding 1: listing a site's accounts needs the same opt-in as choosing one, checked
+    /// before the rule, so a `*` profile without it learns no user names anywhere.
+    #[test]
+    fn listing_accounts_needs_the_authenticate_pre_request_opt_in() {
+        let exact = || RuleIdentity::Exact(RP.to_string());
+        for (rule, action) in [
+            (RuleIdentity::Wildcard, RuleAction::Allow),
+            (exact(), RuleAction::Allow),
+            (exact(), RuleAction::Request),
+            (RuleIdentity::Wildcard, RuleAction::Request),
+        ] {
+            let site = matched(rule, action);
+            assert_eq!(
+                may_list_accounts(false, &site),
+                Err(ListRefusal::NotEnabled),
+                "{site:?}"
+            );
+            assert_eq!(may_list_accounts(true, &site), Ok(()), "{site:?}");
+        }
+        for site in [
+            matched(exact(), RuleAction::Deny),
+            matched(RuleIdentity::Wildcard, RuleAction::Deny),
+            matched(RuleIdentity::None, RuleAction::Deny),
+        ] {
+            assert_eq!(
+                may_list_accounts(true, &site),
+                Err(ListRefusal::NoSignIn),
+                "{site:?}"
+            );
+            assert_eq!(
+                may_list_accounts(false, &site),
+                Err(ListRefusal::NotEnabled)
+            );
+        }
     }
 
     #[test]

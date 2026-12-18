@@ -306,8 +306,9 @@ passless agent request-access linear.app --profile coding --account bob --json
 - **Listing.** `passless_list_accounts` (MCP, with `--with-access-tool`) and `agent credential list
   --rp-id` return the user names, display names and credential references of the passkeys this profile
   may sign in with at that site: the same candidates as a sign-in (pins and registration pins
-  included). It answers only for a site where a rule that is not `deny` applies (exact, or `*`), and is
-  refused (`forbidden`) elsewhere, without saying whether you hold a passkey there. This is the one
+  included). It answers only for a profile with `authenticate` in `pre_request_actions` and only for a
+  site where a rule that is not `deny` applies (exact, or `*`), and is refused (`forbidden`) otherwise,
+  without saying whether you hold a passkey there. This is the one
   place where the agent learns about your passkeys before a page asks; it never lists a site that a
   sign-in could not use.
 - **Choosing.** `--account` (MCP: `account`) takes a user name or a credential reference. It must name

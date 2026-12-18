@@ -188,7 +188,8 @@ Every answer is a `state` ([Asking in advance](rules.md#asking-in-advance)); the
 - `--account` / `account` is refused: it needs `authenticate` in `pre_request_actions` and a principal
   session (`passless agent run`, or the MCP tool); an unknown name or a user name two passkeys share is
   a `bad_request` that asks for a credential reference from `agent credential list --rp-id <site>` or
-  `passless_list_accounts`. Listing a site without a rule, or with `deny`, is `forbidden`.
+  `passless_list_accounts`. Listing is `forbidden` without `authenticate` in `pre_request_actions`, and
+  at a site without a rule or with `deny`.
 - A sign-in fails with `credential_not_match` after choosing an account: the page's `allowCredentials`
   or a pin excludes it, or (with `browser_scope = "profile"`) another session chose a different account
   for the site since; the last choice wins.
