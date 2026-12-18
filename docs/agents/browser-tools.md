@@ -234,7 +234,9 @@ browser only, and ends earlier when the wrapper exits, because the wrapper's own
 
 `passless_list_accounts` takes `rp_id` only. Its result is one text item holding
 `{"rp_id": ..., "accounts": [{"user_name", "display_name", "credential_ref"}]}`: the passkeys a sign-in
-at that site may use under this profile. Without `authenticate` in the profile's `pre_request_actions`,
+at that site may use under this profile. `user_name` is the name as the prompt shows it (one line, at
+most 64 bytes); when two passkeys would show the same name, each carries the start of its reference,
+as in `bob (0123456789ab)`, and `account` accepts it as listed. Without `authenticate` in the profile's `pre_request_actions`,
 or at a site with no rule or a `deny`, it is an error (`forbidden`) that says nothing about your
 passkeys there. An account chosen with `account` applies to
 the sign-ins of this wrapper's browser; with `browser_scope = "profile"` the browser is shared and the

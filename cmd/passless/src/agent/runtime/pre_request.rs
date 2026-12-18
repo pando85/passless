@@ -210,10 +210,12 @@ pub(crate) fn resolve_account<'a>(
     }
     let mut named = accounts
         .iter()
-        // The raw name, or the name as `ListCredentials { rp_id }` shows it.
+        // The raw name, its displayed form, or the label `ListCredentials { rp_id }` shows (the
+        // displayed form with the start of the reference when another account looks the same).
         .filter(|account| {
             account.user_name == wanted
                 || sanitize_line(&account.user_name, MAX_PROMPT_ACCOUNT_BYTES) == wanted
+                || account_label(accounts, account) == wanted
         });
     match (named.next(), named.count()) {
         (Some(account), 0) => Ok(account),
@@ -263,21 +265,22 @@ pub(crate) fn may_list_accounts(
 /// How many hex digits of a credential reference tell apart accounts that share a user name.
 const ACCOUNT_REF_PREFIX: usize = 12;
 
-/// An account's name in an answer or a prompt: its user name, with the start of its reference
-/// when another permitted account shares that name (so the human can tell which one is meant),
-/// or its reference alone when it has none. Bounded to [`MAX_PROMPT_ACCOUNT_BYTES`].
+/// An account's name in an answer or a prompt: its user name as displayed, with the start of its
+/// reference when another permitted account displays the same (so the human and the agent can
+/// tell which one is meant), or its reference alone when it has none. Names are compared as
+/// displayed ([`sanitize_line`] to [`MAX_PROMPT_ACCOUNT_BYTES`]), not raw: `bob` and `bob` with
+/// a zero-width space, or two long names that differ only past the cut, look the same.
+/// Bounded to [`MAX_PROMPT_ACCOUNT_BYTES`].
 pub(crate) fn account_label(accounts: &[PermittedAccount], account: &PermittedAccount) -> String {
     let reference = account.credential_ref.to_string();
+    let displayed = sanitize_line(&account.user_name, MAX_PROMPT_ACCOUNT_BYTES);
     let shared = accounts
         .iter()
-        .filter(|other| other.user_name == account.user_name)
+        .filter(|other| sanitize_line(&other.user_name, MAX_PROMPT_ACCOUNT_BYTES) == displayed)
         .count()
         > 1;
-    if !shared {
-        let name = sanitize_line(&account.user_name, MAX_PROMPT_ACCOUNT_BYTES);
-        if !name.is_empty() {
-            return name;
-        }
+    if !shared && !displayed.is_empty() {
+        return displayed;
     }
     let prefix = &reference[..ACCOUNT_REF_PREFIX.min(reference.len())];
     // The name, shortened to leave room for " (" + prefix + ")".
@@ -952,13 +955,15 @@ impl AgentRuntime {
                 RecommendedAction::Abort,
             ));
         }
-        let credentials: Vec<PrincipalCredentialSummary> = self
-            .permitted_accounts_for(profile_id, profile, rp_id, &matched)
-            .into_iter()
+        let accounts = self.permitted_accounts_for(profile_id, profile, rp_id, &matched);
+        // The user name as the prompt shows it: two accounts that would look the same carry the
+        // start of their reference, so the agent never sees two identical names.
+        let credentials: Vec<PrincipalCredentialSummary> = accounts
+            .iter()
             .map(|account| PrincipalCredentialSummary {
-                credential_ref: account.credential_ref,
+                credential_ref: account.credential_ref.clone(),
                 rp_id: rp_id.to_string(),
-                user_name: sanitize_line(&account.user_name, MAX_PROMPT_ACCOUNT_BYTES),
+                user_name: account_label(&accounts, account),
                 display_name: sanitize_line(&account.display_name, MAX_PROMPT_ACCOUNT_BYTES),
             })
             .collect();
@@ -1254,6 +1259,48 @@ mod tests {
             account_label(&unnamed, &unnamed[0]),
             unnamed[0].credential_ref.to_string()
         );
+    }
+
+    #[test]
+    fn accounts_that_look_the_same_get_distinct_labels() {
+        // A zero-width space is dropped from the displayed name: both would show as `bob`.
+        let lookalike = vec![account(1, "bob"), account(2, "bob\u{200b}")];
+        let labels: Vec<String> = lookalike
+            .iter()
+            .map(|a| account_label(&lookalike, a))
+            .collect();
+        for (label, account) in labels.iter().zip(&lookalike) {
+            let prefix = &account.credential_ref.to_string()[..ACCOUNT_REF_PREFIX];
+            assert_eq!(label, &format!("bob ({prefix})"));
+            // The label names that account alone; the bare name stays ambiguous.
+            assert!(std::ptr::eq(
+                resolve_account(&lookalike, label).unwrap(),
+                account
+            ));
+        }
+        assert_ne!(labels[0], labels[1]);
+        assert!(matches!(
+            resolve_account(&lookalike, "bob"),
+            Err(AccountMiss::Ambiguous(2))
+        ));
+
+        // Two long names that differ only past the displayed 64 bytes.
+        let common = "a".repeat(MAX_PROMPT_ACCOUNT_BYTES);
+        let long = vec![
+            account(3, &format!("{common}-one")),
+            account(4, &format!("{common}-two")),
+        ];
+        let labels: Vec<String> = long.iter().map(|a| account_label(&long, a)).collect();
+        assert_ne!(labels[0], labels[1]);
+        for (label, account) in labels.iter().zip(&long) {
+            assert!(label.len() <= MAX_PROMPT_ACCOUNT_BYTES, "{label}");
+            let prefix = &account.credential_ref.to_string()[..ACCOUNT_REF_PREFIX];
+            assert!(label.ends_with(&format!(" ({prefix})")), "{label}");
+            assert!(std::ptr::eq(
+                resolve_account(&long, label).unwrap(),
+                account
+            ));
+        }
     }
 
     fn matched(rule: RuleIdentity, action: RuleAction) -> passless_core::agent::MatchedRule {

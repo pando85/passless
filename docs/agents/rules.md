@@ -311,10 +311,13 @@ passless agent request-access linear.app --profile coding --account bob --json
   site where a rule that is not `deny` applies (exact, or `*`), and is refused (`forbidden`) otherwise,
   without saying whether you hold a passkey there. This is the one
   place where the agent learns about your passkeys before a page asks; it never lists a site that a
-  sign-in could not use.
+  sign-in could not use. A user name is listed as the prompt shows it (one line, at most 64 bytes);
+  two passkeys whose names would look the same (`bob`, and `bob` with an invisible character, or two
+  long names that differ only past the cut) are listed as `bob (0123456789ab)` with the start of each
+  reference.
 - **Choosing.** `--account` (MCP: `account`) takes a user name or a credential reference. It must name
-  exactly one of the listed passkeys; an unknown name, or a user name that two passkeys share, is an
-  error that asks for the credential reference. Under `allow` (or a grant) the choice is recorded with
+  exactly one of the listed passkeys (a listed `bob (0123456789ab)` works too); an unknown name, or a
+  user name that two passkeys share, is an error that asks for the credential reference. Under `allow` (or a grant) the choice is recorded with
   no prompt (`already_allowed`, the message names the account). Under `request` the prompt names the
   account (`Action: sign in with a passkey as bob`) and the choice is recorded once you approve. At a
   site that matches through `*` the prompt is shown every time an account is chosen, even when a grant
