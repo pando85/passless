@@ -1,0 +1,33 @@
+name: RFC 9980 interoperability
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rfc9980:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install upstream GnuPG repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://repos.gnupg.org/deb/gnupg/noble/gnupg-signing-key.gpg -o "$RUNNER_TEMP/gnupg-key"
+          fingerprint=$(gpg --batch --with-colons --show-keys "$RUNNER_TEMP/gnupg-key" | awk -F: '$1 == "fpr" { print $10 }')
+          test "$fingerprint" = 32097B719B3745D6E61DDA1B85C45AE3E1A2B355
+          sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/gnupg-keyring.gpg "$RUNNER_TEMP/gnupg-key"
+          sudo chmod 644 /usr/share/keyrings/gnupg-keyring.gpg
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/gnupg-keyring.gpg] https://repos.gnupg.org/deb/gnupg/noble/ noble main' | sudo tee /etc/apt/sources.list.d/gnupg-upstream.list
+          sudo apt-get update
+          sudo apt-get install -y -t noble gnupg2 pass libudev-dev
+          gpg --version
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Probe RFC 9980 interoperability
+        run: bash tests/crypto/rfc9980-interop.sh
