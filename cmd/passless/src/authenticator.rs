@@ -12,6 +12,7 @@ use crate::human_prompts::{PromptHandle, desktop_prompts, lock_prompts};
 use crate::notification::NotificationResult;
 use crate::pin_storage::{PinStorage, lock_pin_storage};
 use crate::storage::{CredentialFilter, CredentialStorage, lock_shared_storage};
+use crate::util::shell_quote;
 
 use passless_core::config::{PinConfig, PinEnforcement, SecurityConfig};
 
@@ -23,6 +24,7 @@ use soft_fido2::{
 };
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -320,6 +322,72 @@ impl<P: PinStorage + 'static> soft_fido2::PinStorageCallbacks for PinStorageWrap
         self.log_uv_retry_transition(old, clamped_state.uv_retries);
         Ok(())
     }
+}
+
+/// The notification for a credential write that failed because its relying-party directory
+/// grants group or other access. `None` when that directory is not the problem.
+///
+/// `is_new` is `Some(false)` when the credential already exists: soft-fido2 also writes on
+/// sign-in (signature counter) and on credential-management updates, and telling the user to
+/// register again there would only create a duplicate.
+fn write_blocked_message(
+    rp_id: &str,
+    is_new: Option<bool>,
+    insecure: &[(PathBuf, u32)],
+) -> Option<(String, String)> {
+    let (path, mode) = insecure
+        .iter()
+        .find(|(path, _)| path.file_name().is_some_and(|name| name == rp_id))?;
+    let fix = format!("chmod 700 {}", shell_quote(&path.to_string_lossy()));
+    let reason = format!(
+        "Its credential folder has insecure permissions {mode:o}, so Passless refuses to write \
+         to it"
+    );
+    Some(if is_new == Some(true) {
+        (
+            format!("Passkey for {rp_id} not saved"),
+            format!("{reason}.\nFix it, then register again:\n{fix}"),
+        )
+    } else {
+        (
+            format!("Passkey for {rp_id} can't be updated"),
+            format!("{reason}, and the request failed.\nFix it, then try again:\n{fix}"),
+        )
+    })
+}
+
+/// The startup notification listing relying-party directories new passkeys cannot be saved in.
+/// `None` when there are none.
+fn insecure_dirs_startup_message(insecure: &[(PathBuf, u32)]) -> Option<(String, String)> {
+    if insecure.is_empty() {
+        return None;
+    }
+    let sites: Vec<String> = insecure
+        .iter()
+        .map(|(path, _)| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let paths: Vec<String> = insecure
+        .iter()
+        .map(|(path, _)| shell_quote(&path.to_string_lossy()))
+        .collect();
+    let title = if insecure.len() == 1 {
+        format!("New passkeys can't be saved for {}", sites[0])
+    } else {
+        format!("New passkeys can't be saved for {} sites", insecure.len())
+    };
+    Some((
+        title,
+        format!(
+            "Credential folders readable by other users: {}.\nFix them with:\nchmod 700 {}",
+            sites.join(", "),
+            paths.join(" ")
+        ),
+    ))
 }
 
 /// Passless authenticator callbacks implementation
@@ -623,7 +691,21 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
 
         let mut storage = lock_shared_storage(&self.storage);
 
-        storage.write(*credential)?;
+        if let Err(e) = storage.write(*credential) {
+            let insecure = storage.insecure_credential_dirs();
+            // From the path index only: nothing is decrypted on this error path.
+            let is_new = storage.indexed_credentials().map(|credentials| {
+                !credentials
+                    .iter()
+                    .any(|(_, id)| id.as_slice() == credential.id)
+            });
+            drop(storage);
+            if let Some((title, body)) = write_blocked_message(credential.rp_id, is_new, &insecure)
+            {
+                lock_prompts(&self.prompts).storage_problem(&title, &body);
+            }
+            return Err(e);
+        }
         info!("Credential persisted successfully");
         Ok(())
     }
@@ -1744,6 +1826,16 @@ impl<
 
     pub fn pin_storage_handle(&self) -> Option<Arc<Mutex<P>>> {
         self.pin_storage.clone()
+    }
+
+    /// Tell the user, once, about credential directories new passkeys cannot be saved in.
+    ///
+    /// Human (UHID) path only: agent-only daemons do not call it.
+    pub fn notify_insecure_credential_dirs(&self) {
+        let insecure = lock_shared_storage(&self.storage).insecure_credential_dirs();
+        if let Some((title, body)) = insecure_dirs_startup_message(&insecure) {
+            lock_prompts(&self.prompts).storage_problem(&title, &body);
+        }
     }
 
     /// Get storage information
@@ -4544,6 +4636,205 @@ mod protected_credential_tests {
             retries
         );
         assert_eq!(stored(&storage, &enrolled.credential_id).sign_count, before);
+    }
+
+    /// Records the storage problems the human path reported to the user.
+    struct StorageProblems(Arc<Mutex<Vec<(String, String)>>>);
+
+    impl crate::human_prompts::HumanPrompts for StorageProblems {
+        fn user_presence(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: u32,
+        ) -> core::result::Result<NotificationResult, String> {
+            Ok(NotificationResult::Dismissed)
+        }
+
+        fn user_verification(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: u32,
+        ) -> core::result::Result<NotificationResult, String> {
+            Ok(NotificationResult::Dismissed)
+        }
+
+        fn confirm_credential_protection_lowering(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: u32,
+        ) -> core::result::Result<NotificationResult, String> {
+            Ok(NotificationResult::Dismissed)
+        }
+
+        fn interaction_is_automatic(&self) -> core::result::Result<bool, String> {
+            Ok(false)
+        }
+
+        fn storage_problem(&mut self, title: &str, body: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((title.to_string(), body.to_string()));
+        }
+    }
+
+    /// A relying-party directory other users can read, as older releases created them.
+    fn insecure_rp_dir(dir: &tempfile::TempDir, rp_id: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rp_dir = dir.path().join("credentials").join(rp_id);
+        std::fs::create_dir(&rp_dir).expect("create RP directory");
+        std::fs::set_permissions(&rp_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen RP directory");
+        rp_dir
+    }
+
+    #[test]
+    fn credential_blocked_by_an_insecure_rp_directory_is_reported_to_the_user() {
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let storage = local_storage(&dir);
+        let rp_dir = insecure_rp_dir(&dir, SSH_RP_ID);
+
+        let mut service = service_without_pin(&storage, false);
+        let problems = Arc::new(Mutex::new(Vec::new()));
+        service.set_prompts(StorageProblems(problems.clone()));
+        let _prompts = AutoAccept::install();
+        let response = respond(&mut service, &enroll_request(-7, None));
+
+        assert_ne!(
+            response.first(),
+            Some(&0),
+            "the credential must not be saved"
+        );
+        let problems = problems.lock().unwrap();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].0, format!("Passkey for {SSH_RP_ID} not saved"));
+        assert!(problems[0].1.contains("755"), "{}", problems[0].1);
+        assert!(
+            problems[0]
+                .1
+                .contains(&format!("chmod 700 '{}'", rp_dir.display())),
+            "{}",
+            problems[0].1
+        );
+    }
+
+    /// Sign-in writes the signature counter back: a blocked write there must not tell the user
+    /// to register again.
+    #[test]
+    fn sign_in_blocked_by_an_insecure_rp_directory_is_reported_as_an_update() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let storage = local_storage(&dir);
+        let enrolled = enroll_unprotected(&storage, -7);
+        let rp_dir = dir.path().join("credentials").join(SSH_RP_ID);
+        std::fs::set_permissions(&rp_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen RP directory");
+
+        let mut service = service_without_pin(&storage, false);
+        let problems = Arc::new(Mutex::new(Vec::new()));
+        service.set_prompts(StorageProblems(problems.clone()));
+        let _prompts = AutoAccept::install();
+        respond(
+            &mut service,
+            &ssh_sign_request(&enrolled.credential_id, true),
+        );
+
+        let problems = problems.lock().unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(
+            problems[0].0,
+            format!("Passkey for {SSH_RP_ID} can't be updated")
+        );
+        assert!(
+            !problems[0].1.contains("register again"),
+            "{}",
+            problems[0].1
+        );
+    }
+
+    #[test]
+    fn credential_saved_normally_reports_no_storage_problem() {
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let storage = local_storage(&dir);
+
+        let mut service = service_without_pin(&storage, false);
+        let problems = Arc::new(Mutex::new(Vec::new()));
+        service.set_prompts(StorageProblems(problems.clone()));
+        let _prompts = AutoAccept::install();
+        enroll(&mut service, -7, None);
+
+        assert!(problems.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn startup_check_reports_insecure_rp_directories_once() {
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let storage = local_storage(&dir);
+        let service = service_without_pin(&storage, false);
+        let problems = Arc::new(Mutex::new(Vec::new()));
+        service.set_prompts(StorageProblems(problems.clone()));
+
+        service.notify_insecure_credential_dirs();
+        assert!(problems.lock().unwrap().is_empty(), "nothing to report");
+
+        let first = insecure_rp_dir(&dir, "a.example");
+        let second = insecure_rp_dir(&dir, "b.example");
+        service.notify_insecure_credential_dirs();
+
+        let problems = problems.lock().unwrap();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].0, "New passkeys can't be saved for 2 sites");
+        assert!(
+            problems[0].1.contains(&format!(
+                "chmod 700 '{}' '{}'",
+                first.display(),
+                second.display()
+            )),
+            "{}",
+            problems[0].1
+        );
+    }
+
+    #[test]
+    fn write_blocked_message_ignores_other_rp_directories() {
+        let insecure = vec![(std::path::PathBuf::from("/s/example.org"), 0o755)];
+        assert!(write_blocked_message("example.com", Some(true), &insecure).is_none());
+        assert!(write_blocked_message("example.org", Some(true), &insecure).is_some());
+        assert!(insecure_dirs_startup_message(&[]).is_none());
+        assert_eq!(
+            insecure_dirs_startup_message(&insecure).unwrap().0,
+            "New passkeys can't be saved for example.org"
+        );
+    }
+
+    #[test]
+    fn write_blocked_message_does_not_ask_to_register_an_existing_credential_again() {
+        let insecure = vec![(std::path::PathBuf::from("/s/example.org"), 0o755)];
+        for is_new in [Some(false), None] {
+            let (title, body) = write_blocked_message("example.org", is_new, &insecure).unwrap();
+            assert_eq!(title, "Passkey for example.org can't be updated");
+            assert!(!body.contains("register again"), "{body}");
+            assert!(body.contains("try again"), "{body}");
+        }
+    }
+
+    #[test]
+    fn suggested_fix_commands_quote_hostile_rp_ids() {
+        let rp_id = "x'$(touch pwned);'";
+        let insecure = vec![(std::path::PathBuf::from("/s").join(rp_id), 0o755)];
+        let quoted = r"'/s/x'\''$(touch pwned);'\'''";
+
+        let (_, body) = write_blocked_message(rp_id, Some(true), &insecure).unwrap();
+        assert!(body.ends_with(&format!("chmod 700 {quoted}")), "{body}");
+        let (_, body) = insecure_dirs_startup_message(&insecure).unwrap();
+        assert!(body.ends_with(&format!("chmod 700 {quoted}")), "{body}");
     }
 
     #[test]

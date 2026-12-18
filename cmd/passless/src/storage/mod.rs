@@ -22,6 +22,7 @@ pub use tpm::TpmStorageAdapter;
 
 use soft_fido2::Result;
 
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use log::warn;
@@ -165,6 +166,15 @@ pub trait CredentialStorage: Send + Sync {
         None
     }
 
+    /// Relying-party directories that grant group or other access, with their modes.
+    ///
+    /// New credentials for those relying parties cannot be saved (see
+    /// [`index::insecure_rp_dirs`]). Must not decrypt or unseal anything. Backends that do not
+    /// keep one directory per relying party keep the default empty list.
+    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
+        Vec::new()
+    }
+
     /// Check if user verification should be disabled for this backend
     ///
     /// Some backends (like pass) don't support user verification.
@@ -239,6 +249,10 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         (**self).indexed_credentials()
+    }
+
+    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
+        (**self).insecure_credential_dirs()
     }
 
     fn disable_user_verification(&self) -> bool {

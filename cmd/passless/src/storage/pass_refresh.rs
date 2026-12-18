@@ -460,6 +460,10 @@ impl CredentialStorage for PassStorageAdapter {
         self.current_count_for_rp(rp_id)
     }
 
+    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
+        crate::storage::index::insecure_rp_dirs(&self.store_path.join(&self.path))
+    }
+
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         if !self.metadata_available() {
             return None;

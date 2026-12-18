@@ -5,7 +5,7 @@ pub mod init;
 use crate::storage::credential::Credential;
 use crate::storage::index::{
     CredentialIndexes, CredentialPathInfo, load_credential_paths, update_indexes_on_delete,
-    update_indexes_on_write,
+    update_indexes_on_write, warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
 use crate::storage::{CredentialFilter, CredentialStorage};
@@ -52,6 +52,7 @@ impl LocalStorageAdapter {
 
         let indexes =
             load_credential_paths(&storage_dir, "bin").map_err(|_| soft_fido2::Error::Other)?;
+        warn_insecure_rp_dirs(&storage_dir);
 
         debug!("Loaded {} credentials into indexes", indexes.id.len());
 
@@ -190,6 +191,10 @@ impl CredentialStorage for LocalStorageAdapter {
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
+    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
+        crate::storage::index::insecure_rp_dirs(&self.storage_dir)
+    }
+
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         Some(self.indexes.credentials())
     }

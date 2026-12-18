@@ -4,6 +4,12 @@ use std::io::{self, Write};
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 
+/// Quote `text` as a single POSIX shell word, so a command Passless suggests stays safe to paste
+/// whatever the text holds (RP IDs may contain quotes, `$` or `;`).
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }

@@ -296,6 +296,9 @@ fn run_with_service_inner<
         return wait_agents_only(service, shutdown);
     };
 
+    // The human authenticator is attached: tell the user about folders it cannot save into.
+    service.notify_insecure_credential_dirs();
+
     register_yubikey_credential_mgmt(&mut service);
 
     info!("Authenticator is running");

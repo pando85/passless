@@ -1,6 +1,6 @@
 use crate::storage::CredentialFilter;
 use crate::storage::rp_id::ValidatedRpId;
-use crate::util::bytes_to_hex;
+use crate::util::{bytes_to_hex, shell_quote};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -340,6 +340,66 @@ pub fn load_credential_paths(
     Ok(indexes)
 }
 
+/// Relying-party directories under `storage_dir` that the current user owns but that grant group
+/// or other access, with their modes.
+///
+/// `create_secure_dir_all` refuses to write into such a directory, so every new credential for
+/// that relying party fails to save, while existing ones still read fine. Directories created by
+/// older releases, or by tools running under a permissive umask, end up like this.
+pub fn insecure_rp_dirs(storage_dir: &Path) -> Vec<(PathBuf, u32)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(entries) = std::fs::read_dir(storage_dir) else {
+        return Vec::new();
+    };
+    let uid = unsafe { libc::getuid() };
+
+    let mut insecure: Vec<(PathBuf, u32)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with('.'))
+            {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            let mode = meta.mode() & 0o7777;
+            (meta.is_dir() && meta.uid() == uid && mode & 0o077 != 0).then_some((path, mode))
+        })
+        .collect();
+    insecure.sort();
+    insecure
+}
+
+/// Warn at startup about each relying-party directory that new credentials cannot be saved in.
+pub fn warn_insecure_rp_dirs(storage_dir: &Path) {
+    let insecure = insecure_rp_dirs(storage_dir);
+    if insecure.is_empty() {
+        return;
+    }
+    for (path, mode) in &insecure {
+        warn!(
+            "Credential directory {} has insecure permissions {:o}: new credentials for this site \
+             will fail to save",
+            path.display(),
+            mode
+        );
+    }
+    let paths: Vec<String> = insecure
+        .iter()
+        .map(|(path, _)| shell_quote(&path.to_string_lossy()))
+        .collect();
+    warn!(
+        "Fix {} credential director{} with: chmod 700 {}",
+        insecure.len(),
+        if insecure.len() == 1 { "y" } else { "ies" },
+        paths.join(" ")
+    );
+}
+
 pub fn update_indexes_on_write(indexes: &mut CredentialIndexes, path_info: CredentialPathInfo) {
     let cred_id = path_info.cred_id.clone();
     let rp_id = path_info.rp_id.clone();
@@ -470,5 +530,38 @@ mod tests {
         update_indexes_on_delete(&mut indexes, &[0x01, 0x02]);
         update_indexes_on_delete(&mut indexes, &[0xcc]);
         assert_eq!(indexes.count_for_rp("example.org"), 0);
+    }
+
+    #[test]
+    fn insecure_rp_dirs_reports_only_group_or_other_accessible_rp_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mode) in [
+            ("private.example", 0o700),
+            ("world.example", 0o755),
+            ("group.example", 0o750),
+            (".hidden", 0o755),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        // A file at the RP level is not a credential directory.
+        std::fs::write(dir.path().join("pin_retries.local.gpg"), b"").unwrap();
+
+        let insecure = insecure_rp_dirs(dir.path());
+
+        assert_eq!(
+            insecure,
+            vec![
+                (dir.path().join("group.example"), 0o750),
+                (dir.path().join("world.example"), 0o755),
+            ]
+        );
+    }
+
+    #[test]
+    fn insecure_rp_dirs_is_empty_for_a_missing_storage_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(insecure_rp_dirs(&dir.path().join("missing")).is_empty());
     }
 }
