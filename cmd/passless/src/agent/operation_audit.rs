@@ -245,6 +245,20 @@ impl CeremonyAudit {
         state.counter_before = counter_before;
     }
 
+    /// Record the credential the operation selected through a named selection (such as the
+    /// session's account choice) rather than the rule's `credential_selection`.
+    pub fn selected_as(
+        &self,
+        credential_ref: Option<CredentialRef>,
+        selection_rule: &str,
+        counter_before: Option<u32>,
+    ) {
+        let mut state = self.state.borrow_mut();
+        state.credential_ref = credential_ref;
+        state.selection_rule = Some(selection_rule.to_string());
+        state.counter_before = counter_before;
+    }
+
     /// Record where the candidate credentials come from (audit schema version 4).
     pub fn credential_scope(&self, scope: CredentialScope) {
         self.state.borrow_mut().credential_scope = Some(scope);

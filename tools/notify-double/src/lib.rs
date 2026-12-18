@@ -80,13 +80,18 @@ pub const APPROVE_ACTION: &str = "allow_always";
 /// The action key `approve` invokes on a registration prompt: Passless's "Register once"
 /// (ADR 0014 amendment section 5.1).
 pub const REGISTER_ONCE_ACTION: &str = "register_once";
+/// The action key `approve` invokes on an account confirmation: Passless's "Allow this session".
+pub const ALLOW_SESSION_ACTION: &str = "allow_session";
 
 /// The key `approve` emits for a notification with `actions`: its "Register once" key when it has
-/// one (a registration prompt), else its "Allow always" key ([`resolve_action_key`] for each).
+/// one (a registration prompt), its "Allow this session" key when it has one (an account
+/// confirmation), else its "Allow always" key ([`resolve_action_key`] for each).
 pub fn resolve_approve_key(actions: &[String]) -> String {
-    let register = resolve_action_key(REGISTER_ONCE_ACTION, actions);
-    if actions.iter().step_by(2).any(|key| *key == register) {
-        return register;
+    for approving in [REGISTER_ONCE_ACTION, ALLOW_SESSION_ACTION] {
+        let key = resolve_action_key(approving, actions);
+        if actions.iter().step_by(2).any(|k| *k == key) {
+            return key;
+        }
     }
     resolve_action_key(APPROVE_ACTION, actions)
 }
@@ -383,6 +388,16 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(resolve_approve_key(&sign_in), "allow_always:cd34");
+        let confirmation: Vec<String> = [
+            "allow_session:ef56",
+            "Allow this session",
+            "deny:ef56",
+            "Deny",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(resolve_approve_key(&confirmation), "allow_session:ef56");
         // Without either key it falls back to the bare sign-in key, as before.
         assert_eq!(resolve_approve_key(&[]), "allow_always");
         // `invoke=` still sends exactly the key asked for, also a mismatched one.

@@ -15,7 +15,8 @@ const MAX_CDP_TIMEOUT_MS: u32 = 30_000;
 const MAX_START_URL_LEN: usize = 2048;
 
 /// Minor 3 (ADR 0014 amendment section 2.3): `PrincipalRequest::RequestAccess`.
-pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 3 };
+/// Minor 4: `RequestAccess.account` and `ListCredentials.rp_id` (session account selection).
+pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 4 };
 
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_USER_NAME_LEN: usize = 256;
@@ -513,8 +514,14 @@ pub enum PrincipalRequest {
     Authority,
     Instructions,
     Doctor,
+    /// The accounts (credentials) this profile may sign in with. With `rp_id` the answer lists
+    /// the credentials a sign-in at that site could use, with their user names, and only when the
+    /// live policy has a non-deny rule for the site (exact, or the `*` rule); without it the
+    /// profile's pinned `credential_refs`.
     ListCredentials {
         profile_id: ProfileId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rp_id: Option<String>,
     },
     BrowserStatus,
     EnsureBrowser {
@@ -542,6 +549,11 @@ pub enum PrincipalRequest {
     /// `wait_ms` bounds how long this call waits for a decision (at most
     /// [`MAX_ACCESS_WAIT_MS`]); the request stays pending after it, and repeating the same call
     /// from the same principal session reports its state.
+    ///
+    /// `account` (`authenticate` only): a user name or a credential reference among the
+    /// credentials a sign-in at `rp_id` may use. Once the policy allows it (already, or after the
+    /// human approved a prompt that names the account), sign-ins at the site from this session's
+    /// browser use that credential. Under the `*` rule the human is always asked.
     RequestAccess {
         rp_id: String,
         action: GrantAction,
@@ -549,6 +561,8 @@ pub enum PrincipalRequest {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
 }
 
@@ -1515,7 +1529,11 @@ impl Validate for PrincipalRequest {
             | Self::Instructions
             | Self::Doctor
             | Self::BrowserStatus => {}
-            Self::ListCredentials { .. } => {}
+            Self::ListCredentials { rp_id, .. } => {
+                if let Some(rp_id) = rp_id {
+                    check_str(rp_id, "list_credentials: rp_id", MAX_RP_ID_LEN, &mut errors);
+                }
+            }
             Self::EnsureBrowser { start_url, .. } => {
                 if let Some(url) = start_url {
                     check_str(url, "start_url", MAX_START_URL_LEN, &mut errors);
@@ -1547,11 +1565,25 @@ impl Validate for PrincipalRequest {
             }
             Self::RequestAccess {
                 rp_id,
+                action,
                 note,
                 wait_ms,
-                ..
+                account,
             } => {
                 check_str(rp_id, "request_access: rp_id", MAX_RP_ID_LEN, &mut errors);
+                if let Some(account) = account {
+                    check_str(
+                        account,
+                        "request_access: account",
+                        MAX_USER_NAME_LEN,
+                        &mut errors,
+                    );
+                    if *action != GrantAction::Authenticate {
+                        errors.push(
+                            "request_access: account is only valid for authenticate".to_string(),
+                        );
+                    }
+                }
                 if let Some(note) = note
                     && note.len() > MAX_ACCESS_NOTE_WIRE_LEN
                 {
@@ -1996,7 +2028,7 @@ mod tests {
     #[test]
     fn version_current_is_1_2() {
         assert_eq!(CURRENT_VERSION.major, 1);
-        assert_eq!(CURRENT_VERSION.minor, 3);
+        assert_eq!(CURRENT_VERSION.minor, 4);
     }
 
     #[test]
@@ -2016,7 +2048,7 @@ mod tests {
     fn version_negotiate_higher_minor_clamped() {
         let offer = ProtocolVersion::new(1, 5);
         let negotiated = ProtocolVersion::negotiate(offer).unwrap();
-        assert_eq!(negotiated, ProtocolVersion::new(1, 3));
+        assert_eq!(negotiated, ProtocolVersion::new(1, 4));
     }
 
     #[test]
@@ -2036,7 +2068,7 @@ mod tests {
 
     #[test]
     fn version_display() {
-        assert_eq!(CURRENT_VERSION.to_string(), "1.3");
+        assert_eq!(CURRENT_VERSION.to_string(), "1.4");
         assert_eq!(ProtocolVersion::new(2, 3).to_string(), "2.3");
     }
 
@@ -3405,6 +3437,7 @@ mod tests {
             action: GrantAction::Register,
             note: Some("need to sign up".into()),
             wait_ms: Some(30_000),
+            account: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(
@@ -3427,8 +3460,17 @@ mod tests {
                 action: GrantAction::Authenticate,
                 note: None,
                 wait_ms: None,
+                account: None,
             }
         );
+        let with_account: PrincipalRequest = serde_json::from_str(
+            r#"{"request_access":{"rp_id":"example.org","action":"authenticate","account":"bob"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            with_account,
+            PrincipalRequest::RequestAccess { account: Some(ref a), .. } if a == "bob"
+        ));
         for bad in [
             r#"{"request_access":{"rp_id":"example.org","action":"authenticate","extra":1}}"#,
             r#"{"request_access":{"rp_id":"example.org","action":"sign"}}"#,
@@ -3449,6 +3491,7 @@ mod tests {
                 action: GrantAction::Authenticate,
                 note,
                 wait_ms,
+                account: None,
             }
         };
         assert!(request("example.org", None, None).validate().is_ok());
@@ -3478,6 +3521,66 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn request_access_account_is_bounded_and_for_sign_in_only() {
+        let request = |action: GrantAction, account: &str| PrincipalRequest::RequestAccess {
+            rp_id: "example.org".into(),
+            action,
+            note: None,
+            wait_ms: None,
+            account: Some(account.into()),
+        };
+        assert!(
+            request(GrantAction::Authenticate, "bob@example.org")
+                .validate()
+                .is_ok()
+        );
+        assert!(request(GrantAction::Authenticate, "").validate().is_err());
+        assert!(
+            request(GrantAction::Authenticate, "b\0b")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            request(
+                GrantAction::Authenticate,
+                &"b".repeat(MAX_USER_NAME_LEN + 1)
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(request(GrantAction::Register, "bob").validate().is_err());
+    }
+
+    #[test]
+    fn list_credentials_takes_an_optional_rp_id() {
+        let old: PrincipalRequest =
+            serde_json::from_str(r#"{"list_credentials":{"profile_id":"agent"}}"#).unwrap();
+        assert!(matches!(
+            old,
+            PrincipalRequest::ListCredentials { rp_id: None, .. }
+        ));
+        let request = PrincipalRequest::ListCredentials {
+            profile_id: ProfileId::new("agent").unwrap(),
+            rp_id: Some("example.org".into()),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            json,
+            r#"{"list_credentials":{"profile_id":"agent","rp_id":"example.org"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<PrincipalRequest>(&json).unwrap(),
+            request
+        );
+        assert!(request.validate().is_ok());
+        let bad = PrincipalRequest::ListCredentials {
+            profile_id: ProfileId::new("agent").unwrap(),
+            rp_id: Some(String::new()),
+        };
+        assert!(bad.validate().is_err());
     }
 
     #[test]

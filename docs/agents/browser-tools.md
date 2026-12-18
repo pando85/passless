@@ -60,7 +60,8 @@ inside the session, as that user, and exits with the daemon or when the session 
   it, or with a tag such as `@latest`, `npx` takes whatever the registry serves at that moment. `--npx <absolute path>` names `npx`; by default it is the first `npx` on `PATH`,
   which must not be writable by group or others.
 - `--url <URL>` opens a page once the extension is attached.
-- `--with-access-tool` adds the `passless_request_access` tool ([below](#asking-before-navigating)).
+- `--with-access-tool` adds the `passless_request_access` and `passless_list_accounts` tools
+  ([below](#asking-before-navigating)).
   `--print-config` prints it in the entry only when you pass it too.
 - The adapter hands the bootstrap bearer to Playwright MCP through an environment variable, never an
   argument.
@@ -209,8 +210,9 @@ The sessions share the profile's rules and granted rules; each has its own `max_
 
 A site that needs a passkey sign-in or registration normally raises your prompt only once the page
 calls WebAuthn, and the agent sees a call that hangs. With the opt-in `--with-access-tool`, the
-wrapper adds one tool, `passless_request_access`, with which the agent asks first; the profile must
-list the action in `pre_request_actions` ([Asking in advance](rules.md#asking-in-advance)).
+wrapper adds two tools: `passless_request_access`, with which the agent asks first, and
+`passless_list_accounts`, which tells it which accounts it may choose at a site. The profile must list
+the action in `pre_request_actions` ([Asking in advance](rules.md#asking-in-advance)).
 
 ```bash
 passless agent mcp playwright --profile coding --with-access-tool
@@ -220,7 +222,9 @@ passless agent mcp install --client claude-code --profile coding --with-access-t
 
 The tool takes `rp_id` (required), `action` (`authenticate`, the default, or `register`), `note`
 (at most 200 characters; recorded in the audit log only, never shown to you) and `wait_seconds` (0 to
-120, default 30). Its result is one text item holding the status object of the CLI's `--json`: `state`
+120, default 30) and, for `authenticate`, `account` (a user name or credential reference from
+`passless_list_accounts`, at most 256 characters; [Choosing an account](rules.md#choosing-an-account)).
+Its result is one text item holding the status object of the CLI's `--json`: `state`
 (`approved`, `pending`, `denied`, `already_allowed`, ...), `rp_id`, `action`, `expires_in_secs`,
 `retry_after_secs` and `message`. Every state is a normal result (`isError` false); `isError` is true
 only for a malformed call (the text is a `ProtocolError`) or a broken link to the daemon. `pending`
@@ -228,9 +232,19 @@ means call again later with the same arguments. Approval does not sign in: the a
 the site's normal WebAuthn flow afterwards. A `register` approval is valid once, for 10 minutes, in this
 browser only, and ends earlier when the wrapper exits, because the wrapper's own principal session owns the browser.
 
+`passless_list_accounts` takes `rp_id` only. Its result is one text item holding
+`{"rp_id": ..., "accounts": [{"user_name", "display_name", "credential_ref"}]}`: the passkeys a sign-in
+at that site may use under this profile. `user_name` is the name as the prompt shows it (one line, at
+most 64 bytes); when two passkeys would show the same name, each carries the start of its reference,
+as in `bob (0123456789ab)`, and `account` accepts it as listed. Without `authenticate` in the profile's `pre_request_actions`,
+or at a site with no rule or a `deny`, it is an error (`forbidden`) that says nothing about your
+passkeys there. An account chosen with `account` applies to
+the sign-ins of this wrapper's browser; with `browser_scope = "profile"` the browser is shared and the
+last choice for a site wins.
+
 With the flag the wrapper no longer hands its stdio to Playwright MCP but relays it: newline-delimited
 JSON-RPC passes in both directions unchanged, except that the first page of `tools/list` gets the extra
-tool and a `tools/call` for it is answered by the wrapper. The relay holds no capability or bearer and
+tools and a `tools/call` for either is answered by the wrapper. The relay holds no capability or bearer and
 asks the daemon through the same principal session that serves discovery. Without the flag nothing
 changes: the server inherits the stdio, and `tools/list` and every other message are as before.
 chrome-devtools-mcp has no such tool; an agent using it, or any agent with a shell, runs

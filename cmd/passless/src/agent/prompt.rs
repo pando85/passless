@@ -35,9 +35,9 @@ use passless_core::agent::ProfileId;
 use super::audit_events::EscalationDenyCause;
 use super::escalation::{PromptEvent, PromptSink, PromptTicket, Prompter};
 use super::escalation_prompt::{
-    ACTION_ALLOW_ALWAYS, ACTION_DENY, ACTION_REGISTER_ONCE, ChildEvent, ControlMessage,
-    DEFAULT_MIN_REVIEW_DELAY_MS, HIDDEN_ARG, MAX_LINE_BYTES, PromptFields, PromptRequest,
-    render_prompt,
+    ACTION_ALLOW_ALWAYS, ACTION_ALLOW_SESSION, ACTION_DENY, ACTION_REGISTER_ONCE, ChildEvent,
+    ControlMessage, DEFAULT_MIN_REVIEW_DELAY_MS, HIDDEN_ARG, MAX_LINE_BYTES, PromptFields,
+    PromptRequest, render_prompt,
 };
 use super::launcher::{
     DEFAULT_RLIMIT_AS, DEFAULT_RLIMIT_CORE, DEFAULT_RLIMIT_NOFILE, DEFAULT_RLIMIT_NPROC,
@@ -747,9 +747,10 @@ fn handle(
                             PromptEvent::Denied(EscalationDenyCause::EarlyApproval)
                         }
                     },
-                    // The approving action of the other kind of prompt: "Register once" never
-                    // approves a sign-in, "Allow always" never a registration.
-                    ACTION_ALLOW_ALWAYS | ACTION_REGISTER_ONCE => {
+                    // The approving action of another kind of prompt: "Register once" never
+                    // approves a sign-in, "Allow always" never a registration, and "Allow this
+                    // session" neither.
+                    ACTION_ALLOW_ALWAYS | ACTION_REGISTER_ONCE | ACTION_ALLOW_SESSION => {
                         warn!(
                             "prompt {}: decision '{}' does not belong to this prompt; denying",
                             slot.ticket.escalation_id, action
@@ -1848,6 +1849,7 @@ mod dbus_tests {
             requested_in_advance: false,
             rule: PromptRule::Exact,
             store_count: None,
+            account: None,
         }
     }
 
@@ -1862,6 +1864,7 @@ mod dbus_tests {
             requested_in_advance: false,
             rule: PromptRule::Wildcard,
             store_count: Some(1),
+            account: None,
         }
     }
 
@@ -2025,6 +2028,18 @@ mod dbus_tests {
             user_deny
         );
         assert_eq!(decide(ACTION_DENY, PromptVerb::Register), user_deny);
+        // An account confirmation is approved by "Allow this session" alone, and that key
+        // approves nothing else.
+        assert_eq!(
+            decide(ACTION_ALLOW_SESSION, PromptVerb::ConfirmAccount),
+            PromptEvent::Approved
+        );
+        for verb in [PromptVerb::Authenticate, PromptVerb::Register] {
+            assert_eq!(decide(ACTION_ALLOW_SESSION, verb), user_deny);
+        }
+        for decision in [ACTION_ALLOW_ALWAYS, ACTION_REGISTER_ONCE] {
+            assert_eq!(decide(decision, PromptVerb::ConfirmAccount), user_deny);
+        }
     }
 
     fn ticket(seq: u64) -> PromptTicket {

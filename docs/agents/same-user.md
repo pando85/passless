@@ -47,7 +47,12 @@ credential_selection = "credential:<credential-ref-hex>"
 ```
 
 `single` fails when more than one credential matches, which is the safest default when you have
-several accounts at a site.
+several accounts at a site. To let the agent sign in with one of them, enable `authenticate` in
+`pre_request_actions`: the agent lists the accounts at the site and chooses one with
+`request-access --account` (MCP: `passless_list_accounts`, then `passless_request_access` with
+`account`). The choice is kept in memory for the agent's session only and never widens the candidates;
+under a `request` rule, or through `*`, your prompt names the account
+([Choosing an account](rules.md#choosing-an-account)).
 
 `credential_refs` pins the sites that have an exact rule. It can be set together with a `*` rule, and
 it never applies to a site that matches through `*` (those discover the site's credentials). A pin

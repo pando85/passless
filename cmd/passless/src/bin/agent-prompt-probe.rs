@@ -4,7 +4,8 @@
 //! session bus in `DBUS_SESSION_BUS_ADDRESS` and prints one JSON line:
 //! `{"decision":"approved"|"denied"|"timeout"|"error","error_kind":…,"latency_class":…}`.
 //! `approved` is the prompt's own approving action: "Allow always" for `--action authenticate`,
-//! "Register once" for `--action register` (protocol version 2). A dismissal is a deny, like in
+//! "Register once" for `--action register`, "Allow this session" for `--action confirm-account`
+//! (protocol version 2). A dismissal is a deny, like in
 //! the daemon. After `--timeout` seconds without a decision the
 //! prompt is withdrawn (`CloseNotification`) and the decision is `timeout`.
 
@@ -131,6 +132,7 @@ fn main() {
     let verb = match args.action.as_str() {
         "register" => PromptVerb::Register,
         "authenticate" => PromptVerb::Authenticate,
+        "confirm-account" => PromptVerb::ConfirmAccount,
         other => {
             eprintln!("invalid action: {other}");
             finish("error", Some("internal_error"), start);
@@ -150,6 +152,7 @@ fn main() {
             PromptRule::Exact
         },
         store_count: args.store_count,
+        account: (verb == PromptVerb::ConfirmAccount).then(|| "probe".to_string()),
     };
     let (summary, body) = match render_prompt(&fields) {
         Ok(text) => text,
@@ -246,6 +249,7 @@ mod tests {
             requested_in_advance: pre_request,
             rule: PromptRule::Exact,
             store_count: Some(0),
+            account: None,
         }
     }
 

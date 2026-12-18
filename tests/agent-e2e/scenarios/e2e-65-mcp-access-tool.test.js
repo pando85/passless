@@ -7,7 +7,7 @@ const { assertVerifiedAssertion, escalationEvents, policyEvents, grantsStore } =
 const { toolText, evalJson, authenticateFn } = require('../lib/adapters');
 const { REGISTER_SUMMARY, preRequestRegistrationBody, humanStoreLine, SIGN_IN_SUMMARY, preRequestSignInBody } = require('../lib/escalation');
 
-// ADR 0014 amendment section 6: `passless agent mcp playwright --with-access-tool` relays the MCP stdio and adds one tool,
+// ADR 0014 amendment section 6: `passless agent mcp playwright --with-access-tool` relays the MCP stdio and adds two tools,
 // `passless_request_access`, answered by the wrapper's broker (the principal session that owns the browser). Without the flag
 // the tool is absent and Playwright MCP inherits the client's stdio as before.
 //
@@ -20,6 +20,7 @@ const { REGISTER_SUMMARY, preRequestRegistrationBody, humanStoreLine, SIGN_IN_SU
 //           same stdio session, in a new principal session
 // Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 section 4.3; the refusal is E2E-53).
 const TOOL = 'passless_request_access';
+const LIST_TOOL = 'passless_list_accounts';
 const profiles = {
   agent: {
     mode: 'same-user',
@@ -44,7 +45,7 @@ scenario({ id: 'E2E-65', title: 'agent mcp playwright --with-access-tool: the to
   await off.client.initialize();
   const offNames = (await off.client.listTools()).map(t => t.name);
   assert.ok(offNames.includes('browser_navigate') && offNames.includes('browser_evaluate'), offNames.join(', '));
-  assert.ok(!offNames.includes(TOOL), `the tool is opt-in: ${offNames.join(', ')}`);
+  assert.ok(!offNames.includes(TOOL) && !offNames.includes(LIST_TOOL), `the tools are opt-in: ${offNames.join(', ')}`);
   const refused = await off.client.callTool(TOOL, { rp_id: 'rp-a.test' }).then(r => r, e => ({ isError: true, text: e.message }));
   assert.ok(refused.isError || /not found|unknown/i.test(String(refused.text || '')), 'Playwright MCP does not know the tool');
   off.client.close();
@@ -56,8 +57,8 @@ scenario({ id: 'E2E-65', title: 'agent mcp playwright --with-access-tool: the to
   assert.ok(init.serverInfo, 'the relay passes the initialize exchange through');
   const tools = await mcp.client.listTools();
   const names = tools.map(t => t.name);
-  assert.deepEqual(names.filter(n => n !== TOOL), offNames, 'Playwright\'s own tools, in their own order, unchanged');
-  assert.equal(names[names.length - 1], TOOL, 'the tool is appended');
+  assert.deepEqual(names.filter(n => n !== TOOL && n !== LIST_TOOL), offNames, 'Playwright\'s own tools, in their own order, unchanged');
+  assert.deepEqual(names.slice(-2), [TOOL, LIST_TOOL], 'the tools are appended');
   const tool = tools.find(t => t.name === TOOL);
   assert.deepEqual(tool.inputSchema.required, ['rp_id']);
   assert.equal(tool.inputSchema.additionalProperties, false);

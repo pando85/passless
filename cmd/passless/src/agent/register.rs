@@ -3561,6 +3561,8 @@ mod tests {
                         .wildcard_registration_prompts_per_day,
                     store_counter: None,
                     external_principal: None,
+                    account: None,
+                    confirms_account_only: false,
                 },
                 pending_for: std::time::Duration::from_secs(600),
                 session_remaining: std::time::Duration::from_secs(3600),

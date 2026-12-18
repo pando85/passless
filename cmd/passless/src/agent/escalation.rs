@@ -200,6 +200,30 @@ pub struct EscalationKey {
     /// The normalized RP ID.
     pub rp_id: String,
     pub action: CeremonyAction,
+    /// The account a sign-in pre-request asked to sign in as (`RequestAccess { account }`):
+    /// a call for another account never joins or reports this one's escalation. `None` for every
+    /// ceremony and every other pre-request. Cooldowns and withdrawals ignore it
+    /// ([`Self::site`]): a deny for one account cools the whole site down.
+    pub account: Option<CredentialRef>,
+}
+
+impl EscalationKey {
+    /// The key without its account: what cooldowns and withdrawals count by.
+    pub fn site(&self) -> Self {
+        Self {
+            account: None,
+            ..self.clone()
+        }
+    }
+}
+
+/// The account a sign-in pre-request chose, resolved by the daemon among the credentials the
+/// sign-in could use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountChoice {
+    pub credential_ref: CredentialRef,
+    /// The stored credential's user name: what the prompt names (sanitized when rendered).
+    pub label: String,
 }
 
 /// The session a waiter belongs to (for the per-session waiter cap): a ceremony's bearer
@@ -267,6 +291,13 @@ pub struct EscalationRequest {
     /// shown (review L4), so a queued prompt shows the count of its own moment, not of the
     /// moment it was raised. The count goes to the human only, never to the agent.
     pub store_counter: Option<Arc<dyn StoreCounter>>,
+    /// A sign-in pre-request's chosen account: part of the key, and named in the prompt.
+    pub account: Option<AccountChoice>,
+    /// The sign-in is allowed already (through `*`, by its rule or a grant): approving only
+    /// confirms `account` for the requester's session. No granted rule is written, so the grant
+    /// cap and store do not gate it, and the prompt offers "Allow this session", not "Allow
+    /// always". `false` for every ceremony and every other pre-request.
+    pub confirms_account_only: bool,
 }
 
 /// Counts the passkeys a store holds for an RP, from metadata alone (never decrypting). Asked
@@ -288,6 +319,10 @@ impl EscalationRequest {
             profile: self.profile.clone(),
             rp_id: self.rp_id.clone(),
             action: self.action,
+            account: self
+                .account
+                .as_ref()
+                .map(|choice| choice.credential_ref.clone()),
         }
     }
 
@@ -321,6 +356,9 @@ impl EscalationRequest {
             mode: self.mode.to_string(),
             principal_user: self.principal_user.clone(),
             verb: match self.action {
+                CeremonyAction::Authenticate if self.confirms_account_only => {
+                    PromptVerb::ConfirmAccount
+                }
                 CeremonyAction::Authenticate => PromptVerb::Authenticate,
                 CeremonyAction::Register => PromptVerb::Register,
             },
@@ -335,6 +373,7 @@ impl EscalationRequest {
             },
             // Filled in when the prompt is shown, see `EscalationService::run`.
             store_count: None,
+            account: self.account.as_ref().map(|choice| choice.label.clone()),
         }
     }
 }
@@ -1092,6 +1131,7 @@ fn later(time: MonotonicTime, duration: Duration) -> MonotonicTime {
 
 impl Inner {
     fn in_cooldown(&mut self, key: &EscalationKey, now: MonotonicTime) -> bool {
+        let key = &key.site();
         match self.cooldown.get(key) {
             Some(until) if now < *until => true,
             Some(_) => {
@@ -1251,6 +1291,7 @@ impl Inner {
     }
 
     fn start_cooldown(&mut self, key: &EscalationKey, now: MonotonicTime, cooldown: Duration) {
+        let key = &key.site();
         self.withdrawals.remove(key);
         // Prune on every insert, so the map holds live cooldowns only. A live cooldown is never
         // evicted (review L1): an agent with a broad `request` rule could otherwise push out the
@@ -1309,6 +1350,7 @@ impl Inner {
         now: MonotonicTime,
         cooldown: Duration,
     ) -> bool {
+        let key = &key.site();
         let window = u64::try_from(WITHDRAWAL_WINDOW.as_millis()).unwrap_or(u64::MAX);
         // Prune on every insert, so the map holds keys with a withdrawal inside the window only,
         // then cap it.
@@ -2033,7 +2075,9 @@ impl EscalationService {
             self.lock()
                 .check_wildcard_registration(request, stored, now)?;
         }
+        // An account confirmation writes no grant: the store and its cap do not gate it.
         match capacity {
+            _ if request.confirms_account_only => {}
             GrantCapacity::Unavailable => return Err(EscalationRefusal::GrantsUnavailable),
             GrantCapacity::Available { used, .. } if used >= request.max_granted_rules => {
                 return Err(EscalationRefusal::GrantCapReached);
@@ -2541,6 +2585,31 @@ impl EscalationService {
                     reservation,
                     external_principal: request.external_principal.clone(),
                 }))),
+                audit: None,
+                grant_written: false,
+            };
+        }
+
+        // An account confirmation: the site is allowed already, so the approval only confirms the
+        // account (the caller records it for the session) and no grant is written.
+        if request.confirms_account_only {
+            if !self.is_deciding(guard.serial) {
+                info!(
+                    "escalation {}: cancelled while deciding; the account is not confirmed",
+                    escalation_id
+                );
+                return Settled {
+                    outcome: EntryOutcome::Revoked,
+                    audit: None,
+                    grant_written: false,
+                };
+            }
+            info!(
+                "escalation {}: account confirmed for {}/{}; no grant is written",
+                escalation_id, request.profile, request.rp_id
+            );
+            return Settled {
+                outcome: EntryOutcome::Approved,
                 audit: None,
                 grant_written: false,
             };
@@ -3110,6 +3179,7 @@ impl EscalationService {
                 profile: consumer.profile.clone(),
                 rp_id: consumer.rp_id.to_string(),
                 action: CeremonyAction::Register,
+                account: None,
             },
         );
         let inner = self.lock();
@@ -3140,6 +3210,7 @@ impl EscalationService {
                 profile: consumer.profile.clone(),
                 rp_id: consumer.rp_id.to_string(),
                 action: CeremonyAction::Register,
+                account: None,
             },
         );
         let token = {
@@ -4162,6 +4233,8 @@ mod tests {
             mode: AgentMode::Isolated,
             principal_user: "agent".to_string(),
             max_granted_rules: 64,
+            account: None,
+            confirms_account_only: false,
             max_wildcard_registrations: 4,
             wildcard_registration_prompts_per_day: 3,
             store_counter: None,
@@ -5342,6 +5415,7 @@ mod tests {
             profile: profile("p"),
             rp_id: format!("{index}.example"),
             action: CeremonyAction::Authenticate,
+            account: None,
         }
     }
 
@@ -5435,6 +5509,7 @@ mod tests {
             profile: profile(profile_name),
             rp_id: format!("{index}.example"),
             action: CeremonyAction::Authenticate,
+            account: None,
         }
     }
 
@@ -6457,6 +6532,7 @@ mod tests {
                 profile: profile("p"),
                 rp_id: rp_id.to_string(),
                 action,
+                account: None,
             }
         }
 
@@ -6535,6 +6611,152 @@ mod tests {
             assert!(
                 h.service.lock().entries.is_empty(),
                 "the entry is collected"
+            );
+        }
+
+        fn pre_auth_as(
+            h: &Harness,
+            rp_id: &str,
+            who: &PrincipalSessionId,
+            tag: u8,
+            label: &str,
+        ) -> PreRequestState {
+            h.service.pre_request(params(EscalationRequest {
+                account: Some(AccountChoice {
+                    credential_ref: CredentialRef::with_default_domain(&[tag; 32]),
+                    label: label.to_string(),
+                }),
+                ..pre(CeremonyAction::Authenticate, rp_id, who)
+            }))
+        }
+
+        #[test]
+        fn a_pre_request_for_an_account_names_it_and_is_its_own_request() {
+            let h = harness();
+            let a = principal(1);
+            assert_eq!(
+                pre_auth_as(&h, "a.example", &a, 2, "bob"),
+                PreRequestState::Pending
+            );
+            let fields = h.prompter.shown.lock().unwrap()[0].1.clone();
+            assert_eq!(fields.account.as_deref(), Some("bob"));
+            let (_, body) = render_prompt(&fields).unwrap();
+            assert!(body.contains("sign in with a passkey as bob"), "{body}");
+            // Another account is another request: it never rides on bob's approval.
+            assert_eq!(
+                pre_auth_as(&h, "a.example", &principal(2), 1, "alice"),
+                PreRequestState::Pending
+            );
+            // Its own escalation (prompts are shown one at a time, so it waits its turn).
+            assert_eq!(h.audit.count("escalation.requested"), 2);
+            // A ceremony without an account does not join either of them.
+            let ceremony = h
+                .service
+                .join_or_create(request("p", "a.example", 1))
+                .unwrap();
+            assert!(!ceremony.joined());
+            assert_eq!(h.audit.count("escalation.requested"), 3);
+        }
+
+        /// A `*` pre-request naming an account at a site allowed already: approving it only
+        /// confirms the account.
+        fn confirm_as(
+            rp_id: &str,
+            who: &PrincipalSessionId,
+            tag: u8,
+            label: &str,
+        ) -> EscalationRequest {
+            EscalationRequest {
+                rule: PermittingRule::Wildcard,
+                account: Some(AccountChoice {
+                    credential_ref: CredentialRef::with_default_domain(&[tag; 32]),
+                    label: label.to_string(),
+                }),
+                confirms_account_only: true,
+                ..pre(CeremonyAction::Authenticate, rp_id, who)
+            }
+        }
+
+        /// Review finding 2: an approved account confirmation writes no granted rule (nor audits
+        /// one), and its prompt offers "Allow this session", never "Allow always".
+        #[test]
+        fn an_approved_account_confirmation_writes_no_grant() {
+            let h = harness();
+            let a = principal(1);
+            assert_eq!(
+                h.service
+                    .pre_request(params(confirm_as("a.example", &a, 2, "bob"))),
+                PreRequestState::Pending
+            );
+            let fields = h.prompter.shown.lock().unwrap()[0].1.clone();
+            assert_eq!(fields.verb, PromptVerb::ConfirmAccount);
+            assert_eq!(fields.account.as_deref(), Some("bob"));
+            let (_, body) = render_prompt(&fields).unwrap();
+            assert!(body.contains("sign in with a passkey as bob"), "{body}");
+            assert!(!body.contains("Allow always"), "{body}");
+
+            approve_last(&h);
+            assert_eq!(h.grants.adds.load(Ordering::SeqCst), 0);
+            assert!(h.grants.rules.lock().unwrap().is_empty());
+            assert_eq!(h.audit.count("escalation.approved"), 1);
+            assert_eq!(h.audit.count("granted_rule.add"), 0);
+            let mut key = key(CeremonyAction::Authenticate, "a.example");
+            key.account = Some(CredentialRef::with_default_domain(&[2; 32]));
+            assert_eq!(
+                h.service.wait_pre_request(&a, &key, far(), &|| true),
+                PreRequestState::Approved
+            );
+        }
+
+        /// Review finding 2: a full (or unreadable) grant store does not block choosing an account
+        /// where the sign-in is allowed already; it still blocks an escalation that would grant.
+        #[test]
+        fn a_full_grant_store_does_not_block_an_account_confirmation() {
+            let h = harness();
+            for n in 0..3 {
+                h.grants
+                    .rules
+                    .lock()
+                    .unwrap()
+                    .push(wildcard_grant(&format!("{n}.example")));
+            }
+            let capped = |request: EscalationRequest| EscalationRequest {
+                max_granted_rules: 3,
+                ..request
+            };
+            let a = principal(1);
+            // A sign-in that needs a grant is refused at the cap...
+            let granting = EscalationRequest {
+                confirms_account_only: false,
+                ..confirm_as("a.example", &a, 2, "bob")
+            };
+            assert_eq!(
+                h.service.precheck(&capped(granting)),
+                Err(EscalationRefusal::GrantCapReached)
+            );
+            // ...an account confirmation is prompted and approved, and the store is unchanged.
+            assert_eq!(
+                h.service
+                    .pre_request(params(capped(confirm_as("a.example", &a, 2, "bob")))),
+                PreRequestState::Pending
+            );
+            approve_last(&h);
+            let mut key = key(CeremonyAction::Authenticate, "a.example");
+            key.account = Some(CredentialRef::with_default_domain(&[2; 32]));
+            assert_eq!(
+                h.service.wait_pre_request(&a, &key, far(), &|| true),
+                PreRequestState::Approved
+            );
+            assert_eq!(h.grants.rules.lock().unwrap().len(), 3);
+            assert_eq!(h.grants.adds.load(Ordering::SeqCst), 0);
+
+            // An unreadable store does not block it either.
+            h.grants.unavailable.store(true, Ordering::SeqCst);
+            let b = principal(2);
+            assert_eq!(
+                h.service
+                    .pre_request(params(confirm_as("b.example", &b, 3, "alice"))),
+                PreRequestState::Pending
             );
         }
 

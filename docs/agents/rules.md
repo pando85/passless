@@ -31,7 +31,8 @@ A `request` rule raises an escalation when the agent makes a request:
    ID, origin and whether the approval is persistent. Nothing the page or the agent wrote is shown. (An
    agent can also ask before it navigates: [Asking in advance](#asking-in-advance).)
 2. The notification has two actions: **Allow always** and **Deny**. A registration prompt has
-   **Register once** and **Deny** instead (see [Registration](#registration)). Only a click on the
+   **Register once** and **Deny** instead (see [Registration](#registration)), and a prompt that only
+   confirms an account **Allow this session** and **Deny** (see [Choosing an account](#choosing-an-account)). Only a click on the
    real notification server counts; no API, CLI or extension message can approve.
 3. The web page's WebAuthn call stays pending while you decide. The wait lasts up to the page's own
    timeout (Chromium clamps it to between 3 minutes and 20 hours; 20 hours when the page sets none).
@@ -292,6 +293,51 @@ acts as the session that launched it, so any of them can use that session's pre-
 **Same-UID caveat.** An agent that shares your Unix user can approve its own prompt (see above).
 Asking in advance is a usability and audit feature, not a security boundary, in that deployment.
 
+### Choosing an account
+
+When you hold several passkeys at a site (two accounts at `linear.app`), a sign-in under `single`
+fails because the daemon will not guess. A profile with `authenticate` in `pre_request_actions` lets the
+agent say which account it means:
+
+```bash
+passless agent credential list --profile coding --rp-id linear.app    # or passless_list_accounts
+passless agent request-access linear.app --profile coding --account bob --json
+```
+
+- **Listing.** `passless_list_accounts` (MCP, with `--with-access-tool`) and `agent credential list
+  --rp-id` return the user names, display names and credential references of the passkeys this profile
+  may sign in with at that site: the same candidates as a sign-in (pins and registration pins
+  included). It answers only for a profile with `authenticate` in `pre_request_actions` and only for a
+  site where a rule that is not `deny` applies (exact, or `*`), and is refused (`forbidden`) otherwise,
+  without saying whether you hold a passkey there. This is the one
+  place where the agent learns about your passkeys before a page asks; it never lists a site that a
+  sign-in could not use. A user name is listed as the prompt shows it (one line, at most 64 bytes);
+  two passkeys whose names would look the same (`bob`, and `bob` with an invisible character, or two
+  long names that differ only past the cut) are listed as `bob (0123456789ab)` with the start of each
+  reference.
+- **Choosing.** `--account` (MCP: `account`) takes a user name or a credential reference. It must name
+  exactly one of the listed passkeys (a listed `bob (0123456789ab)` works too); an unknown name, or a
+  user name that two passkeys share, is an error that asks for the credential reference. Under `allow` (or a grant) the choice is recorded with
+  no prompt (`already_allowed`, the message names the account). Under `request` the prompt names the
+  account (`Action: sign in with a passkey as bob`) and the choice is recorded once you approve. At a
+  site that matches through `*` the prompt is shown every time an account is chosen, even when a grant
+  exists: a choice there counts only when you approved a prompt that named it. When the site is allowed
+  already (`*` `allow`, or a grant), that prompt only confirms the account: its buttons are **Allow this
+  session** and **Deny**, approving it writes no granted rule, and `max_granted_rules` does not limit
+  it. Under `request` it is the usual **Allow always** prompt, which also grants the site.
+- **Effect.** The choice lives in the daemon's memory only, never in the granted rules. It only
+  narrows: a sign-in at that site, after the pin and the page's `allowCredentials`, uses the chosen
+  passkey if it is still a candidate, and is denied (`credential_not_match`) if it is not. It never
+  adds a passkey the rules exclude and never selects one when the page asked for another. The audit
+  records `selection_rule = "session-account"`. The page sees nothing new: a mismatch is the usual
+  `NotAllowedError`.
+- **Lifetime.** It ends with the principal session that made it (its end or its `max_session_ttl`), a
+  policy reload with a change, or a revocation (`grants revoke`, `grants clear`). With `browser_scope = "session"` it applies to that session's browser only. With
+  `browser_scope = "profile"` the browser is shared and so is the choice: the last choice for a site
+  wins for every session attached to the browser. Use `browser_scope = "session"` when two agents of one
+  profile must use different accounts at the same site.
+- A sign-in without a choice is unchanged: `single` with two candidates still fails.
+
 ## The wildcard rule
 
 ```toml
@@ -307,7 +353,8 @@ register = "deny"
 `rp_id = "*"` matches every site. It is only valid in a `same-user` profile listed in
 `acknowledge_global_same_user`. `register` is `deny` (the default) or `request` (see
 [Registration at unlisted sites](#registration-at-unlisted-sites)); `register = "allow"` is invalid.
-Selection is always `single`: when several accounts match, the request fails rather than choosing one.
+Selection is always `single`: when several accounts match, the request fails rather than choosing one,
+unless you approved a prompt that named the account ([Choosing an account](#choosing-an-account)).
 Every request still carries its concrete RP and origin and only that RP's credentials are considered.
 Exact rules win over `*`; a request that matches through `*` is audited as `rule = "*"`. `localhost` is
 never matched through the wildcard.
@@ -381,7 +428,9 @@ that matched:
 | `*` | either | every credential of the site, or only those the agent registered there when it has registered any |
 
 A pin (`credential:<ref>`) is applied next, then the site's `allowCredentials` list chooses within the
-set, and the selector (`single`, `newest`, ...) breaks any remaining tie. A credential created by an
+set, then an account the agent chose for the site ([Choosing an account](#choosing-an-account); it only
+narrows, and an empty result is a deny), and the selector (`single`, `newest`, ...) breaks any remaining
+tie. A credential created by an
 approved registration joins the candidates of its site. The audit records where the candidates came
 from as `credential_scope`: `pinned`, `discovered` or `registration_pinned`.
 

@@ -7,13 +7,13 @@ use std::sync::Arc;
 use passless_core::agent::protocol::{
     ErrorCode, PrincipalRequest, PrincipalResponse, ProtocolError, RecommendedAction,
 };
-use passless_core::agent::{AgentConfig, BrowserScope};
+use passless_core::agent::{AgentConfig, BrowserScope, ProfileId};
 use passless_core::{Error, Result};
 
 use crate::agent::cdp_bootstrap::CdpBootstrap;
 use crate::agent::client::{ClientError, PrincipalClient, resolve_runtime_base};
 
-use super::mcp_relay::{AccessCall, AccessTool, ToolResult};
+use super::mcp_relay::{AccessCall, AccessTool, AccountsResult, ToolResult};
 
 /// How often the adapters check that the browser they were given is still there.
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -90,10 +90,34 @@ impl AccessTool for SessionTool {
             action: call.action,
             note: call.note,
             wait_ms: Some(call.wait_ms),
+            account: call.account,
         }) {
             Ok(PrincipalResponse::AccessRequest(status)) => Ok(status),
             Ok(_) => Err(failed(
                 "agent returned an unexpected RequestAccess response".to_string(),
+            )),
+            Err(ClientError::Protocol(error)) => Err(error),
+            Err(e) => Err(failed(e.to_string())),
+        }
+    }
+
+    fn list_accounts(&self, rp_id: String) -> AccountsResult {
+        let failed = |message: String| {
+            ProtocolError::new(ErrorCode::Internal, message, RecommendedAction::Retry)
+        };
+        // The daemon answers for the session's own profile; the id only names it.
+        let profile_id = ProfileId::new(self.profile.as_str())
+            .map_err(|e| failed(format!("invalid profile: {e}")))?;
+        let base = resolve_runtime_base().map_err(|e| failed(e.to_string()))?;
+        let mut client = PrincipalClient::connect_launched(&base, &self.profile)
+            .map_err(|e| failed(e.to_string()))?;
+        match client.request(PrincipalRequest::ListCredentials {
+            profile_id,
+            rp_id: Some(rp_id),
+        }) {
+            Ok(PrincipalResponse::CredentialList(list)) => Ok(list),
+            Ok(_) => Err(failed(
+                "agent returned an unexpected ListCredentials response".to_string(),
             )),
             Err(ClientError::Protocol(error)) => Err(error),
             Err(e) => Err(failed(e.to_string())),
