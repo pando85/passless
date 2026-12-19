@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.30.1](https://github.com/pando85/passless/tree/v0.30.1) - 2026-12-19
+
+### Fixed
+
+- Record an approved account choice even when the agent stopped waiting (#703) ([c7347e9](https://github.com/pando85/passless/commit/c7347e91f056d68498882748449a4c24d8789aa1))
+
+### Build
+
+- deps: Update RAA base images (#692) ([fb107f0](https://github.com/pando85/passless/commit/fb107f046d9646234a8566c0d9e24a0dcdf5343a))
+- deps: Update caddy:2.11.9 Docker digest to ba5419d (#683) ([9158385](https://github.com/pando85/passless/commit/9158385daf45fa2444009b1694bcc249e897d010))
+- deps: Update dependency ubuntu to v26 (#679) ([5103699](https://github.com/pando85/passless/commit/51036996ee9c3f42e7d34d08ef6f5076c37c62db))
+
 ## [v0.30.0](https://github.com/pando85/passless/tree/v0.30.0) - 2026-12-18
 
 ### Added
