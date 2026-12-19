@@ -35,8 +35,8 @@
 //! `deny`) nothing is resolved or listed. The answer and the prompt name the account by
 //! the stored user name, sanitized, never by the agent's text. The choice is recorded in
 //! [`crate::agent::account_selection`] once the sign-in is allowed: at once under an exact
-//! `allow` (or a granted `request`), after the human approves a prompt naming the account
-//! otherwise. Through the `*` rule a prompt is always shown, even when the site is allowed or
+//! `allow` (or a granted `request`), when the human approves a prompt naming the account
+//! otherwise, whether or not this call still waits for the decision. Through the `*` rule a prompt is always shown, even when the site is allowed or
 //! granted already, because only a human's approval naming the account may pick one of several
 //! passkeys there. At such a site the prompt only confirms the account ("Allow this session"):
 //! approving it writes no granted rule ([`confirms_account_only`]).
@@ -59,7 +59,7 @@ use passless_core::agent::{
 };
 
 use super::{AgentRuntime, ProfileRuntime};
-use crate::agent::account_selection::{AccountSelection, SelectionScope};
+use crate::agent::account_selection::{AccountSelection, PendingSelection, SelectionScope};
 use crate::agent::audit_events::{
     AuditAction, OperationRecord, PolicyDenyBuilder, PolicyDenyReason,
 };
@@ -728,11 +728,25 @@ impl AgentRuntime {
         // refusal ledger is dropped too, as `cleanup_browser_for_session` would have done had it
         // run after this call. The slot is taken alone, with no lock held.
         let session_alive = || self.principal_session_alive(profile_id, &requester.session_id);
+        // The choice is recorded when the human approves, even if this call has stopped waiting
+        // by then: the agent then finds it in effect instead of asking again.
+        let on_approval = chosen.as_ref().map(|chosen| {
+            let (scope, selection) =
+                self.account_selection_for(profile, &requester, chosen, true, revocation_epoch);
+            PendingSelection::new(
+                self.account_selections.clone(),
+                profile_id.clone(),
+                scope,
+                rp_id,
+                selection,
+            )
+        });
         let mut state = self.escalation.pre_request_while(
             PreRequestParams {
                 request: escalation_request,
                 pending_for,
                 session_remaining,
+                on_approval,
             },
             &session_alive,
         );
@@ -784,22 +798,38 @@ impl AgentRuntime {
         if let Some(chosen) = chosen
             && state == PreRequestState::Approved
         {
-            // The human approved a prompt that named this account.
-            let label = chosen.label.clone();
-            self.record_account(
-                profile_id,
-                profile,
-                &requester,
-                rp_id,
-                chosen,
-                true,
-                revocation_epoch,
-            )?;
-            answer.message = format!(
-                "Sign-in approved for {rp_id} as {label}. Navigate there and use the site's normal \
-                 WebAuthn sign-in; it will not ask the human again.{}",
-                shared_browser_note(live_config.browser_scope)
-            );
+            // The human approved a prompt that named this account; the escalation service
+            // recorded the choice as it settled. Say so only if it is still in effect: the store
+            // may have been full, a newer choice may have replaced it, or a policy change may
+            // have dropped it since.
+            if !self.principal_session_alive(profile_id, &requester.session_id) {
+                self.account_selections.session_ended(&requester.session_id);
+            }
+            let in_effect = self
+                .account_selections
+                .lookup(
+                    profile_id,
+                    Some(&requester.session_id),
+                    rp_id,
+                    Instant::now(),
+                    self.policy_runtime.revocation_epoch(),
+                )
+                .is_some_and(|held| held.credential_ref == chosen.credential_ref);
+            let label = chosen.label;
+            answer.message = if in_effect {
+                format!(
+                    "Sign-in approved for {rp_id} as {label}. Navigate there and use the site's \
+                     normal WebAuthn sign-in; it will not ask the human again.{}",
+                    shared_browser_note(live_config.browser_scope)
+                )
+            } else {
+                format!(
+                    "The human approved signing in at {rp_id} as {label}, but that choice is no \
+                     longer in effect (another account was chosen since, the policy changed, or \
+                     too many choices are held). Ask again naming the account only if you still \
+                     need it."
+                )
+            };
         }
         respond(answer)
     }
@@ -863,6 +893,30 @@ impl AgentRuntime {
         permitted_accounts(&mut storage, &source, rp_id, &matched.selection)
     }
 
+    /// Where `chosen` applies (the requester's browser) and the selection to record there.
+    fn account_selection_for(
+        &self,
+        profile: &ProfileRuntime,
+        requester: &Requester,
+        chosen: &AccountChoice,
+        approved_by_prompt: bool,
+        revocation_epoch: u64,
+    ) -> (SelectionScope, AccountSelection) {
+        let scope = match self.live_profile_config(profile).browser_scope {
+            BrowserScope::Session => SelectionScope::Session(requester.session_id.clone()),
+            BrowserScope::Profile => SelectionScope::Profile,
+        };
+        let selection = AccountSelection {
+            credential_ref: chosen.credential_ref.clone(),
+            approved_by_prompt,
+            selected_by: requester.session_id.clone(),
+            expires_at: requester.deadline,
+            revocation_epoch,
+            chosen_at: Instant::now(),
+        };
+        (scope, selection)
+    }
+
     /// Record `chosen` as the account sign-ins at `rp_id` use in the requester's browser (see
     /// [`crate::agent::account_selection`]).
     #[allow(clippy::too_many_arguments)]
@@ -876,24 +930,15 @@ impl AgentRuntime {
         approved_by_prompt: bool,
         revocation_epoch: u64,
     ) -> Result<(), ProtocolError> {
-        let scope = match self.live_profile_config(profile).browser_scope {
-            BrowserScope::Session => SelectionScope::Session(requester.session_id.clone()),
-            BrowserScope::Profile => SelectionScope::Profile,
-        };
+        let (scope, selection) = self.account_selection_for(
+            profile,
+            requester,
+            &chosen,
+            approved_by_prompt,
+            revocation_epoch,
+        );
         self.account_selections
-            .record(
-                profile_id,
-                scope,
-                rp_id,
-                AccountSelection {
-                    credential_ref: chosen.credential_ref.clone(),
-                    approved_by_prompt,
-                    selected_by: requester.session_id.clone(),
-                    expires_at: requester.deadline,
-                    revocation_epoch,
-                },
-                Instant::now(),
-            )
+            .record(profile_id, scope, rp_id, selection, Instant::now())
             .map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Busy,
