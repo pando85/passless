@@ -319,7 +319,8 @@ passless agent request-access linear.app --profile coding --account bob --json
   exactly one of the listed passkeys (a listed `bob (0123456789ab)` works too); an unknown name, or a
   user name that two passkeys share, is an error that asks for the credential reference. Under `allow` (or a grant) the choice is recorded with
   no prompt (`already_allowed`, the message names the account). Under `request` the prompt names the
-  account (`Action: sign in with a passkey as bob`) and the choice is recorded once you approve. At a
+  account (`Action: sign in with a passkey as bob`) and the choice is recorded once you approve, even
+  when the agent stopped waiting for the answer before you decided. At a
   site that matches through `*` the prompt is shown every time an account is chosen, even when a grant
   exists: a choice there counts only when you approved a prompt that named it. When the site is allowed
   already (`*` `allow`, or a grant), that prompt only confirms the account: its buttons are **Allow this

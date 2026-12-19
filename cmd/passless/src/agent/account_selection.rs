@@ -19,9 +19,15 @@
 //! even under the profile scope) and with any revocation epoch change (a policy reload or a
 //! granted-rule revocation). The store is bounded; a full store refuses a new selection rather
 //! than evict one.
+//!
+//! A choice that needs the human's approval travels with its pre-request as a
+//! [`PendingSelection`] and is recorded when the human approves, whether or not the agent is
+//! still waiting for the answer: an approval that comes after the agent stopped waiting is not
+//! lost.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use passless_core::agent::{CredentialRef, PrincipalSessionId, ProfileId};
@@ -59,6 +65,17 @@ pub struct AccountSelection {
     pub expires_at: Instant,
     /// The revocation epoch the choice was made under.
     pub revocation_epoch: u64,
+    /// When the agent made the choice: the time of its request, also for a choice recorded later
+    /// when the human approves. A late approval never replaces a choice made after it.
+    pub chosen_at: Instant,
+}
+
+/// What [`AccountSelections::record_unless_superseded`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    Recorded,
+    /// A live selection chosen later is held for the key; it was kept.
+    Superseded,
 }
 
 /// Why a selection was not recorded.
@@ -66,6 +83,70 @@ pub struct AccountSelection {
 pub enum RecordError {
     /// [`MAX_SELECTIONS`] live selections are held.
     Full,
+}
+
+/// A selection to record once the human approves the prompt that names it. The escalation
+/// service records it when the pre-request that carries it settles as approved.
+#[derive(Clone)]
+pub struct PendingSelection {
+    store: Arc<AccountSelections>,
+    profile: ProfileId,
+    scope: SelectionScope,
+    rp_id: String,
+    selection: AccountSelection,
+}
+
+impl fmt::Debug for PendingSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSelection")
+            .field("profile", &self.profile)
+            .field("scope", &self.scope)
+            .field("rp_id", &self.rp_id)
+            .field("selection", &self.selection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingSelection {
+    pub fn new(
+        store: Arc<AccountSelections>,
+        profile: ProfileId,
+        scope: SelectionScope,
+        rp_id: &str,
+        selection: AccountSelection,
+    ) -> Self {
+        Self {
+            store,
+            profile,
+            scope,
+            rp_id: rp_id.to_string(),
+            selection,
+        }
+    }
+
+    pub fn profile(&self) -> &ProfileId {
+        &self.profile
+    }
+
+    pub fn rp_id(&self) -> &str {
+        &self.rp_id
+    }
+
+    pub fn credential_ref(&self) -> &CredentialRef {
+        &self.selection.credential_ref
+    }
+
+    /// Record the selection unless a live one chosen after it is held for the same site and
+    /// browser (see [`AccountSelections::record_unless_superseded`]).
+    pub fn record(&self, now: Instant) -> Result<Recorded, RecordError> {
+        self.store.record_unless_superseded(
+            &self.profile,
+            self.scope.clone(),
+            &self.rp_id,
+            self.selection.clone(),
+            now,
+        )
+    }
 }
 
 /// The daemon's account selections. A plain bookkeeping mutex: nothing else is locked under it.
@@ -88,12 +169,48 @@ impl AccountSelections {
         selection: AccountSelection,
         now: Instant,
     ) -> Result<(), RecordError> {
+        self.insert(profile, scope, rp_id, selection, now, false)
+            .map(|_| ())
+    }
+
+    /// Record `selection` like [`Self::record`], unless the live selection held for the same key
+    /// was chosen after it (`chosen_at`): an approval that arrives late never replaces a choice
+    /// the agent made since.
+    pub fn record_unless_superseded(
+        &self,
+        profile: &ProfileId,
+        scope: SelectionScope,
+        rp_id: &str,
+        selection: AccountSelection,
+        now: Instant,
+    ) -> Result<Recorded, RecordError> {
+        self.insert(profile, scope, rp_id, selection, now, true)
+    }
+
+    fn insert(
+        &self,
+        profile: &ProfileId,
+        scope: SelectionScope,
+        rp_id: &str,
+        selection: AccountSelection,
+        now: Instant,
+        unless_superseded: bool,
+    ) -> Result<Recorded, RecordError> {
         let key = Key {
             profile: profile.clone(),
             scope,
             rp_id: rp_id.to_string(),
         };
         let mut entries = self.lock();
+        if unless_superseded
+            && entries.get(&key).is_some_and(|held| {
+                now < held.expires_at
+                    && held.revocation_epoch == selection.revocation_epoch
+                    && held.chosen_at > selection.chosen_at
+            })
+        {
+            return Ok(Recorded::Superseded);
+        }
         if !entries.contains_key(&key) && entries.len() >= MAX_SELECTIONS {
             entries.retain(|_, entry| now < entry.expires_at);
             if entries.len() >= MAX_SELECTIONS {
@@ -101,7 +218,7 @@ impl AccountSelections {
             }
         }
         entries.insert(key, selection);
-        Ok(())
+        Ok(Recorded::Recorded)
     }
 
     /// The live selection that applies to a sign-in at `rp_id` by a browser of `profile`:
@@ -175,6 +292,7 @@ mod tests {
             selected_by: by.clone(),
             expires_at,
             revocation_epoch: 1,
+            chosen_at: expires_at - std::time::Duration::from_secs(3600),
         }
     }
 
@@ -325,6 +443,61 @@ mod tests {
             .unwrap();
         assert!(store.lookup(&profile(), Some(&me), RP, now, 2).is_none());
         assert!(store.lookup(&profile(), Some(&me), RP, now, 1).is_none());
+    }
+
+    #[test]
+    fn a_late_approval_never_replaces_a_newer_choice() {
+        let store = AccountSelections::default();
+        let now = Instant::now();
+        let me = PrincipalSessionId::new();
+        let later = now + Duration::from_secs(3600);
+        let chosen = |tag: &[u8], at: Instant| AccountSelection {
+            chosen_at: at,
+            ..selection(tag, &me, later)
+        };
+        // Asked as bob first, then as alice; alice is approved and recorded.
+        let bob = chosen(b"bob", now);
+        let alice = chosen(b"alice", now + Duration::from_secs(10));
+        store
+            .record(&profile(), SelectionScope::Profile, RP, alice, now)
+            .unwrap();
+        // Bob's prompt is approved afterwards: alice is kept.
+        assert_eq!(
+            store.record_unless_superseded(
+                &profile(),
+                SelectionScope::Profile,
+                RP,
+                bob.clone(),
+                now + Duration::from_secs(20),
+            ),
+            Ok(Recorded::Superseded)
+        );
+        let held = store.lookup(&profile(), None, RP, now, 1).unwrap();
+        assert_eq!(held.credential_ref, cref(b"alice"));
+        // A newer request does replace it.
+        let carol = chosen(b"carol", now + Duration::from_secs(30));
+        assert_eq!(
+            store.record_unless_superseded(
+                &profile(),
+                SelectionScope::Profile,
+                RP,
+                carol,
+                now + Duration::from_secs(40),
+            ),
+            Ok(Recorded::Recorded)
+        );
+        // A newer selection from another revocation epoch does not block an older one.
+        let stale_epoch = AccountSelection {
+            revocation_epoch: 0,
+            ..chosen(b"dave", now + Duration::from_secs(50))
+        };
+        store
+            .record(&profile(), SelectionScope::Profile, RP, stale_epoch, now)
+            .unwrap();
+        assert_eq!(
+            store.record_unless_superseded(&profile(), SelectionScope::Profile, RP, bob, now),
+            Ok(Recorded::Recorded)
+        );
     }
 
     #[test]

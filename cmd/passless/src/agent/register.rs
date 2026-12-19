@@ -3566,6 +3566,7 @@ mod tests {
                 },
                 pending_for: std::time::Duration::from_secs(600),
                 session_remaining: std::time::Duration::from_secs(3600),
+                on_approval: None,
             })
         }
 

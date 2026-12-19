@@ -98,6 +98,7 @@ use passless_core::agent::{
     AgentMode, CredentialRef, ExternalPrincipal, PrincipalSessionId, ProfileId,
 };
 
+use super::account_selection::{PendingSelection, Recorded};
 use super::audit::AuditGate;
 use super::audit_events::{
     AuditAction, AuditEvent, EscalationAuditContext, EscalationDenyCause, EscalationExpireReason,
@@ -644,6 +645,9 @@ pub struct PreRequestParams {
     pub pending_for: Duration,
     /// What is left of the principal session's lifetime: a pre-approval never outlives it.
     pub session_remaining: Duration,
+    /// A sign-in pre-request's account choice, recorded when the human approves: also when the
+    /// requester stopped waiting before the decision, so a late approval is not lost.
+    pub on_approval: Option<PendingSelection>,
 }
 
 /// Where a pre-request is.
@@ -680,6 +684,8 @@ struct PreRequestRecord {
     /// When it settled (unreported outcomes are dropped after [`PRE_REQUEST_WINDOW`]).
     settled_at: Option<MonotonicTime>,
     status: PreStatus,
+    /// The account choice to record if it settles as approved ([`PreRequestParams::on_approval`]).
+    on_approval: Option<PendingSelection>,
 }
 
 /// A pre-request's key: its principal session and its escalation key.
@@ -1121,6 +1127,32 @@ enum Effect {
     /// Show a prompt; a registration's count is taken just before it is rendered (review L4).
     Show(PromptTicket, PromptFields, Option<Arc<dyn StoreCounter>>),
     Withdraw(PromptTicket),
+}
+
+/// Record the account choice of an approved sign-in pre-request. A full store, or a newer choice
+/// for the same site, leaves it unrecorded; the requester's answer then says it is not in effect.
+fn record_approved_selection(pending: &PendingSelection) {
+    match pending.record(Instant::now()) {
+        Ok(Recorded::Recorded) => info!(
+            "agent account selection: profile={} rp={} credential={} prompt=true",
+            pending.profile(),
+            pending.rp_id(),
+            pending.credential_ref()
+        ),
+        Ok(Recorded::Superseded) => info!(
+            "agent account selection: profile={} rp={} credential={}: approved after a newer \
+             choice; the newer one is kept",
+            pending.profile(),
+            pending.rp_id(),
+            pending.credential_ref()
+        ),
+        Err(e) => warn!(
+            "agent account selection: profile={} rp={}: not recorded on approval ({:?})",
+            pending.profile(),
+            pending.rp_id(),
+            e
+        ),
+    }
 }
 
 fn later(time: MonotonicTime, duration: Duration) -> MonotonicTime {
@@ -1708,7 +1740,15 @@ impl Inner {
                 continue;
             };
             let state = match entry.outcome.as_mut() {
-                Some(EntryOutcome::Approved) => PreRequestState::Approved,
+                Some(EntryOutcome::Approved) => {
+                    // Recorded here, under the escalation lock, so a session end (which ends the
+                    // session's pre-requests before it forgets its selections) cannot slip in
+                    // between and leave a selection behind.
+                    if let Some(pending) = record.on_approval.take() {
+                        record_approved_selection(&pending);
+                    }
+                    PreRequestState::Approved
+                }
                 Some(EntryOutcome::Registration(slot)) => match slot.take() {
                     Some(approval) => {
                         let expires_at = later(now, PRE_APPROVAL_TTL).min(record.session_ends);
@@ -1958,6 +1998,7 @@ enum Attach {
     PreRequest {
         deadline: MonotonicTime,
         session_ends: MonotonicTime,
+        on_approval: Option<PendingSelection>,
     },
 }
 
@@ -2238,6 +2279,7 @@ impl EscalationService {
                 Attach::PreRequest {
                     deadline,
                     session_ends,
+                    on_approval,
                 },
                 Some(principal),
             ) = (&attach, &request.principal)
@@ -2251,6 +2293,7 @@ impl EscalationService {
                         session_ends: *session_ends,
                         settled_at: None,
                         status: PreStatus::Pending,
+                        on_approval: on_approval.clone(),
                     },
                 );
                 inner
@@ -3077,6 +3120,7 @@ impl EscalationService {
             request,
             pending_for,
             session_remaining,
+            on_approval,
         } = params;
         let Some(principal) = request.principal.clone() else {
             // A pre-request always names its principal session; fail closed.
@@ -3104,6 +3148,7 @@ impl EscalationService {
         let attach = Attach::PreRequest {
             deadline: later(now, pending_for.min(PRE_REQUEST_PENDING_LIMIT)),
             session_ends: later(now, session_remaining),
+            on_approval,
         };
         match self.enter(request, attach) {
             Ok(entered) => {
@@ -6463,6 +6508,7 @@ mod tests {
                     },
                     pending_for: PRE_REQUEST_PENDING_LIMIT,
                     session_remaining: Duration::from_secs(3600),
+                    on_approval: None,
                 });
                 assert!(
                     matches!(state, PreRequestState::Refused(EscalationRefusal::Headless)),
@@ -6502,6 +6548,7 @@ mod tests {
                 request,
                 pending_for: PRE_REQUEST_PENDING_LIMIT,
                 session_remaining: Duration::from_secs(3600),
+                on_approval: None,
             }
         }
 
@@ -6705,6 +6752,69 @@ mod tests {
             assert_eq!(
                 h.service.wait_pre_request(&a, &key, far(), &|| true),
                 PreRequestState::Approved
+            );
+        }
+
+        /// An approval that comes after the agent stopped waiting still records its account
+        /// choice: the agent finds it in effect instead of asking (and prompting) again. A
+        /// dismissed prompt records nothing.
+        #[test]
+        fn an_approved_account_is_recorded_without_the_agent_waiting() {
+            use crate::agent::account_selection::{
+                AccountSelection, AccountSelections, PendingSelection, SelectionScope,
+            };
+
+            let h = harness();
+            let store = Arc::new(AccountSelections::default());
+            let pending = |who: &PrincipalSessionId, rp_id: &str, tag: u8| {
+                PendingSelection::new(
+                    store.clone(),
+                    profile("p"),
+                    SelectionScope::Session(who.clone()),
+                    rp_id,
+                    AccountSelection {
+                        credential_ref: CredentialRef::with_default_domain(&[tag; 32]),
+                        approved_by_prompt: true,
+                        selected_by: who.clone(),
+                        expires_at: Instant::now() + Duration::from_secs(3600),
+                        revocation_epoch: 1,
+                        chosen_at: Instant::now(),
+                    },
+                )
+            };
+            let lookup = |who: &PrincipalSessionId, rp_id: &str| {
+                store.lookup(&profile("p"), Some(who), rp_id, Instant::now(), 1)
+            };
+
+            let a = principal(1);
+            let state = h.service.pre_request(PreRequestParams {
+                on_approval: Some(pending(&a, "a.example", 2)),
+                ..params(confirm_as("a.example", &a, 2, "bob"))
+            });
+            assert_eq!(state, PreRequestState::Pending);
+            assert!(lookup(&a, "a.example").is_none(), "nothing before approval");
+            // The agent is not waiting: nobody asks for the outcome.
+            approve_last(&h);
+            let selection = lookup(&a, "a.example").expect("recorded on approval");
+            assert_eq!(
+                selection.credential_ref,
+                CredentialRef::with_default_domain(&[2; 32])
+            );
+            assert!(selection.approved_by_prompt);
+
+            let b = principal(2);
+            let state = h.service.pre_request(PreRequestParams {
+                on_approval: Some(pending(&b, "b.example", 3)),
+                ..params(confirm_as("b.example", &b, 3, "alice"))
+            });
+            assert_eq!(state, PreRequestState::Pending);
+            h.service.prompt_event(
+                &h.prompter.last_shown(),
+                PromptEvent::Denied(EscalationDenyCause::Dismissed),
+            );
+            assert!(
+                lookup(&b, "b.example").is_none(),
+                "a dismissal records nothing"
             );
         }
 

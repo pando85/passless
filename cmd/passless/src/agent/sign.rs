@@ -5158,6 +5158,7 @@ pub(crate) mod tests {
                         selected_by: passless_core::agent::PrincipalSessionId::new(),
                         expires_at: now + lifetime,
                         revocation_epoch: f.policy_runtime.revocation_epoch(),
+                        chosen_at: now,
                     },
                     now,
                 )
