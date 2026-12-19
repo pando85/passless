@@ -11,10 +11,10 @@
 # Renovate. The Chromium revision is the one the locked `playwright-core` (a dependency of
 # `@playwright/mcp`) pins: bumping `@playwright/mcp` updates the browser too.
 
-ARG RUST_IMAGE=rust:1-bookworm@sha256:348bbd81d9ca743b08e1093f830fb4c0460cedbf34e99689bb8f68872a33efd8
-ARG NODE_IMAGE=node:26-bookworm-slim@sha256:7aca44a7e957ff8170d0ea1fcfdc4c5828cd31927abd829007d4e5b668ad207e
+ARG RUST_IMAGE=rust:1-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd
+ARG NODE_IMAGE=node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 # The Debian release of NODE_IMAGE: the runtime takes only the `node` binary from NODE_IMAGE.
-ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 # --- Rust: passless (with agent support), sign-proxy and raa-gateway --------------------------
 FROM ${RUST_IMAGE} AS build
