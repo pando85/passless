@@ -48,7 +48,7 @@ ctrlc = "3.4"
 signal-hook = "0.4"
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 hex = "0.4"
-shadow-rs = "2.0"
+shadow-rs = { version = "2.0", default-features = false, features = ["build"] }
 psl = "2"
 zbus = "6.0"
 futures-lite = "2"
