@@ -2140,6 +2140,8 @@ mod tests {
         };
 
         let security_config = SecurityConfig {
+            encryption_key_file: String::new(),
+            encryption_previous_key_file: String::new(),
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: false,

@@ -213,7 +213,7 @@ fn ensure_no_path_overlap(a: &Path, b: &Path) -> Result<()> {
 
 #[cfg(test)]
 pub fn create_storage_bundle(config: AgentStorageConfig) -> Result<AgentStorageBundle> {
-    create_storage_bundle_with_options(config, false)
+    create_storage_bundle_with_options(config, false, None)
 }
 
 /// Resolve the signing provider that belongs to an agent storage backend.
@@ -255,6 +255,7 @@ pub fn key_provider_for_config(
 pub fn create_storage_bundle_with_options(
     config: AgentStorageConfig,
     allow_create_without_prompt: bool,
+    cipher: Option<crate::storage::envelope::StoreCipher>,
 ) -> Result<AgentStorageBundle> {
     validate_profile_paths(&config)?;
 
@@ -266,16 +267,18 @@ pub fn create_storage_bundle_with_options(
             let cred_storage = crate::storage::LocalStorageAdapter::new_with_options(
                 path.clone(),
                 allow_create_without_prompt,
+                cipher.clone(),
             )
             .map_err(|e| {
                 Error::Storage(format!(
-                    "failed to create local credential storage at {}: {:?}",
+                    "failed to create local credential storage at {}: {}",
                     path.display(),
                     e
                 ))
             })?;
 
-            let pin_storage = crate::pin_storage::LocalPinStorage::new(pin_path.clone());
+            let pin_storage =
+                crate::pin_storage::LocalPinStorage::new(pin_path.clone()).with_cipher(cipher)?;
 
             Ok(AgentStorageBundle {
                 credential_storage: Arc::new(Mutex::new(Box::new(cred_storage))),

@@ -3577,6 +3577,8 @@ pub(crate) mod tests {
                 let key_provider = Arc::new(RecordingKeyProvider::new());
                 let operation_lock = Arc::new(Mutex::new(()));
                 let security_config = SecurityConfig {
+                    encryption_key_file: String::new(),
+                    encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
                     constant_signature_counter: constant_counter,
@@ -4251,6 +4253,8 @@ pub(crate) mod tests {
                 let key_provider = Arc::new(RecordingKeyProvider::new());
                 let operation_lock = Arc::new(Mutex::new(()));
                 let security_config = SecurityConfig {
+                    encryption_key_file: String::new(),
+                    encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
                     constant_signature_counter: true,

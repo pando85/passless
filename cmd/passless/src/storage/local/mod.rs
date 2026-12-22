@@ -3,6 +3,7 @@
 pub mod init;
 
 use crate::storage::credential::Credential;
+use crate::storage::envelope::{Record, StoreCipher, check_files, open_record, seal_record};
 use crate::storage::index::{
     CredentialIndexes, CredentialPathInfo, load_credential_paths, update_indexes_on_delete,
     update_indexes_on_write, warn_insecure_rp_dirs,
@@ -22,6 +23,8 @@ use zeroize::Zeroizing;
 
 pub struct LocalStorageAdapter {
     storage_dir: PathBuf,
+    /// Encrypts the files; without one they are plaintext.
+    cipher: Option<StoreCipher>,
     indexes: CredentialIndexes,
     iteration_index: usize,
     iteration_files: Vec<PathBuf>,
@@ -30,13 +33,14 @@ pub struct LocalStorageAdapter {
 impl LocalStorageAdapter {
     #[cfg(test)]
     pub fn new(storage_dir: PathBuf) -> Result<Self> {
-        Self::new_with_options(storage_dir, true)
+        Self::new_with_options(storage_dir, true, None).map_err(|_| soft_fido2::Error::Other)
     }
 
     pub fn new_with_options(
         storage_dir: PathBuf,
         allow_create_without_prompt: bool,
-    ) -> Result<Self> {
+        cipher: Option<StoreCipher>,
+    ) -> passless_core::error::Result<Self> {
         let allow_create_without_prompt = cfg!(debug_assertions) && allow_create_without_prompt;
         info!("Using local file system backend");
         info!("Storage path: {}", storage_dir.display());
@@ -47,17 +51,19 @@ impl LocalStorageAdapter {
             debug!("Storage path is relative: {}", storage_dir.display());
         }
 
-        self::init::ensure_initialized(&storage_dir, allow_create_without_prompt)
-            .map_err(|_| soft_fido2::Error::Other)?;
+        self::init::ensure_initialized(&storage_dir, allow_create_without_prompt)?;
 
-        let indexes =
-            load_credential_paths(&storage_dir, "bin").map_err(|_| soft_fido2::Error::Other)?;
+        let indexes = load_credential_paths(&storage_dir, "bin")
+            .map_err(|e| passless_core::Error::Storage(e.to_string()))?;
+        let paths = indexes.resolve_filter(&CredentialFilter::None, &storage_dir);
+        check_files(cipher.as_ref(), paths.iter().map(PathBuf::as_path))?;
         warn_insecure_rp_dirs(&storage_dir);
 
         debug!("Loaded {} credentials into indexes", indexes.id.len());
 
         Ok(Self {
             storage_dir,
+            cipher,
             indexes,
             iteration_index: 0,
             iteration_files: Vec::new(),
@@ -67,9 +73,19 @@ impl LocalStorageAdapter {
     fn load_credential_from_path(&self, path: &Path) -> Result<soft_fido2::Credential> {
         debug!("Loading credential");
         let mut file = fs::File::open(path).map_err(|_| soft_fido2::Error::DoesNotExist)?;
-        let mut contents = Vec::new();
+        let mut contents = Zeroizing::new(Vec::new());
         file.read_to_end(&mut contents)
             .map_err(|_| soft_fido2::Error::Other)?;
+        // The identity the file claims by its name, which the envelope has to confirm.
+        let named = CredentialPathInfo::from_path(path, "bin").ok_or(soft_fido2::Error::Other)?;
+        let record = Record::Credential {
+            rp_id: named.rp_id.as_str(),
+            id: &named.cred_id,
+        };
+        let contents = open_record(self.cipher.as_ref(), record, contents).map_err(|e| {
+            error!("Cannot open credential {}: {e}", path.display());
+            soft_fido2::Error::Other
+        })?;
 
         Credential::from_bytes(&contents).map(|cred| cred.to_soft_fido2())
     }
@@ -90,7 +106,14 @@ impl LocalStorageAdapter {
             soft_fido2::Error::Other
         })?;
 
-        let bytes = Zeroizing::new(our_cred.to_bytes()?);
+        let bytes = seal_record(
+            self.cipher.as_ref(),
+            Record::Credential {
+                rp_id: path_info.rp_id.as_str(),
+                id: &path_info.cred_id,
+            },
+            Zeroizing::new(our_cred.to_bytes()?),
+        );
 
         let filename = path
             .file_name()
@@ -201,7 +224,7 @@ impl CredentialStorage for LocalStorageAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     use std::os::unix::fs::PermissionsExt;
@@ -227,5 +250,108 @@ mod tests {
             CredentialStorage::count_for_rp(&boxed, "example.com"),
             Some(2)
         );
+    }
+
+    /// Credential ID `[id; 4]` of alice at example.com.
+    pub fn credential(id: u8) -> soft_fido2::Credential {
+        soft_fido2::Credential {
+            id: vec![id; 4],
+            rp: soft_fido2::RelyingParty {
+                id: "example.com".to_string(),
+                name: None,
+            },
+            user: soft_fido2::User {
+                id: vec![9; 16],
+                name: Some("alice".to_string()),
+                display_name: None,
+            },
+            sign_count: 0,
+            alg: -7,
+            key: soft_fido2_ctap::CredentialKey::software(soft_fido2_ctap::SecBytes::new(vec![
+                7;
+                32
+            ])),
+            created: 0,
+            discoverable: true,
+            backup_state: soft_fido2::CredentialBackupState::default(),
+            extensions: soft_fido2::Extensions::default(),
+        }
+    }
+
+    fn cipher(store: &str, key: u8) -> Option<StoreCipher> {
+        Some(StoreCipher::new(
+            crate::storage::envelope::tests::keyring(key, None),
+            store,
+        ))
+    }
+
+    fn open(dir: &Path, cipher: Option<StoreCipher>) -> passless_core::Result<LocalStorageAdapter> {
+        LocalStorageAdapter::new_with_options(dir.to_path_buf(), true, cipher)
+    }
+
+    #[test]
+    fn an_encrypted_store_round_trips_and_shows_no_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = credential(1);
+        let mut store = open(dir.path(), cipher("alice", 1)).unwrap();
+        store.save_credential(&original).unwrap();
+
+        let file = dir.path().join("example.com/01010101.bin");
+        let on_disk = fs::read(&file).unwrap();
+        assert!(crate::storage::envelope::is_envelope(&on_disk));
+        assert!(!on_disk.windows(5).any(|window| window == b"alice"));
+
+        let mut reopened = open(dir.path(), cipher("alice", 1)).unwrap();
+        let read = reopened.read(&original.id).unwrap();
+        assert_eq!(read.user.name, original.user.name);
+        assert!(read.key.material == original.key.material);
+
+        // Copied to another site or another person's store, it does not open.
+        let moved = dir.path().join("example.org");
+        fs::create_dir(&moved).unwrap();
+        fs::copy(&file, moved.join("01010101.bin")).unwrap();
+        fs::remove_file(&file).unwrap();
+        let mut other_site = open(dir.path(), cipher("alice", 1)).unwrap();
+        assert!(other_site.read(&original.id).is_err());
+        fs::rename(moved.join("01010101.bin"), &file).unwrap();
+        let mut bob = open(dir.path(), cipher("bob", 1)).unwrap();
+        assert!(bob.read(&original.id).is_err());
+    }
+
+    #[test]
+    fn a_store_and_its_key_must_match_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        open(dir.path(), None)
+            .unwrap()
+            .save_credential(&credential(1))
+            .unwrap();
+        let error = open(dir.path(), cipher("alice", 1)).err().unwrap();
+        assert!(error.to_string().contains("encrypt-store"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        open(dir.path(), cipher("alice", 1))
+            .unwrap()
+            .save_credential(&credential(1))
+            .unwrap();
+        for wrong in [None, cipher("alice", 2)] {
+            let error = open(dir.path(), wrong).err().unwrap();
+            assert!(error.to_string().contains("not configured"), "{error}");
+        }
+    }
+
+    /// `cargo test --release -- --ignored --nocapture read_latency`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn read_latency() {
+        for (name, cipher) in [("plaintext", None), ("encrypted", cipher("alice", 1))] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = open(dir.path(), cipher).unwrap();
+            store.save_credential(&credential(1)).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..10_000 {
+                store.read(&[1; 4]).unwrap();
+            }
+            println!("{name}: {:?} per read", start.elapsed() / 10_000);
+        }
     }
 }
