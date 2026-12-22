@@ -715,7 +715,9 @@ pub fn cdp_round_trip_shared(
     };
     let mut call = lock().cdp_begin(lease_id, request_json, timeout, true)?;
     let result = loop {
-        match lock().cdp_step(lease_id, &mut call, CDP_STEP_SLICE) {
+        // A statement of its own: in the `match` the guard would live on through the pause.
+        let step = lock().cdp_step(lease_id, &mut call, CDP_STEP_SLICE);
+        match step {
             Ok(Some(result)) => break Ok(result),
             Ok(None) => std::thread::sleep(CDP_STEP_GAP),
             Err(e) => break Err(e),
@@ -7280,6 +7282,33 @@ mod tests {
             "attached": false,
             "canAccessOpener": false,
         })
+    }
+
+    #[test]
+    fn test_shared_cdp_round_trip_releases_the_manager_during_its_pauses() {
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let (daemon_write, daemon_read, _fake_browser_read, _fake_browser_write) =
+            create_fake_cdp_pair();
+        let lease_id = inject_lease_with_fake_cdp(&mut mgr, daemon_write, daemon_read);
+        let manager = Arc::new(Mutex::new(mgr));
+        let waiting = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                let evaluate = make_cdp_request(7, "Runtime.evaluate");
+                cdp_round_trip_shared(&manager, &lease_id, &evaluate, Duration::from_secs(2))
+            })
+        };
+        // `try_lock` does not queue: it succeeds only while the manager is really free, which
+        // must last for a pause and not just for the instant between two steps.
+        let mut free = 0;
+        while !waiting.is_finished() {
+            if manager.try_lock().is_ok() {
+                free += 1;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        assert!(matches!(waiting.join().unwrap(), Err(CdpError::Timeout)));
+        assert!(free >= 20, "the manager was free only {free} times");
     }
 
     #[test]
