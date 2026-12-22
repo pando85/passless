@@ -16,6 +16,7 @@ const { startAdapter, startPrincipalShell } = require('./adapters');
 const { openPipe, serveLines } = require('./pipe-driver');
 const { sessionRunner, ownedSessionScript } = require('./agent-session');
 const { startGateway } = require('./gateway');
+const { startIdp, startVault } = require('./vault');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -39,6 +40,7 @@ async function waitForPage(context, url, timeoutMs = 15000) {
  * @param {object|false} [o.notify]            {script:[...]} or false to skip the double (the private bus then has no
  *                                             notification server: escalation is denied `escalation_unavailable`)
  * @param {object} [o.agents]                  raw `[agents]` keys, e.g. {escalation_cooldown: 2}
+ * @param {boolean} [o.vault]                  start a real Vault (`stack.vault`) and an identity provider (`stack.idp`), for profiles with `vaultStore`
  * @param {string} [o.browserScope]            `browser_scope` of every profile (default "profile")
  * @param {boolean} [o.noBrowserCommand]       profiles get no `browser_command`: the daemon picks the browser (`agents.browser_path`)
  * @param {object} [o.daemonEnv]
@@ -56,11 +58,17 @@ async function createStack(label, variant, o) {
     const rpList = Object.values(stack.rp);
     if (o.notify !== false) stack.notify = await startNotifyDouble(env, o.notify || {});
 
+    if (o.vault) {
+      stack.idp = await startIdp();
+      stack.vault = await startVault(env, stack.idp);
+    }
+
     stack.startDaemon = profiles => startDaemon(env, {
       profiles,
       expose: variant.expose || 'port',
       limits: o.limits,
       agents: o.agents,
+      vault: stack.vault && stack.vault.config,
       browserScope: o.browserScope,
       noBrowserCommand: o.noBrowserCommand,
       agentsOnly: o.agentsOnly,

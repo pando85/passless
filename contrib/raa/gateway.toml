@@ -57,6 +57,7 @@ trusted_proxies = []
 # issuer = "https://idp.example/oauth2/openid/mcp"
 # audiences = ["mcp"]
 # required_scopes = ["mcp_passless"]
+# unlock_store = true               # passkeys in Vault: docs/raa/vault.md
 # [[oidc.users]]
 # subject = "5f0c1a2e-..."
 # profile = "remote"

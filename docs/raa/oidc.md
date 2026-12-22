@@ -48,6 +48,8 @@ token again (signature, issuer, audience, lifetime, scope) and ignores headers s
    pin_path = "/data/alice/pin"
    ```
 
+   To keep each user's passkeys in HashiCorp Vault instead, see [Passkeys in Vault](vault.md).
+
 4. Restart the container.
 
 To find a user's subject, let them connect once: the refusal they see and the gateway's log name it.
@@ -88,6 +90,7 @@ Verified with agentgateway 1.7.0.
 | 403 | `insufficient_scope` | the user or the client did not get the required scope |
 | 403 | `unassigned_subject` | add the subject to `[[oidc.users]]` |
 | 503 | `issuer_unavailable` | the provider's keys cannot be fetched |
+| 502 | `unlock_failed` | the user's [Vault store](vault.md) did not open; the gateway's log has the reason |
 
 ## Security
 

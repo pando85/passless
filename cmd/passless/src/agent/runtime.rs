@@ -634,7 +634,14 @@ fn distinct_credential_count<'a>(
             continue;
         }
         seen.push(ptr);
-        total += crate::storage::lock_shared_storage(storage).count_credentials();
+        // A store waiting for the network is left out rather than waited for.
+        for _ in 0..20 {
+            if let Some(storage) = crate::storage::try_lock_shared_storage(storage) {
+                total += storage.count_credentials();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     u32::try_from(total).unwrap_or(u32::MAX)
 }
@@ -650,6 +657,7 @@ fn profile_backend(
     human_backend: &CredentialBackendHandle,
     agents_only: bool,
     keys: Option<&Arc<crate::storage::envelope::KeyRing>>,
+    vault: Option<&passless_core::agent::config::VaultConfig>,
 ) -> Result<CredentialBackendHandle, RuntimeError> {
     let storage_config = match (mode, storage) {
         (AgentMode::SameUser, None) => return Ok(human_backend.clone()),
@@ -666,6 +674,12 @@ fn profile_backend(
         }
         (_, Some(storage)) => storage,
     };
+    if matches!(
+        storage_config,
+        passless_core::agent::config::AgentStorageConfig::Vault {}
+    ) {
+        return vault_backend(profile_id, vault, keys);
+    }
     let cipher = keys.map(|keys| {
         crate::storage::envelope::StoreCipher::new(keys.clone(), profile_store_name(profile_id))
     });
@@ -685,6 +699,32 @@ fn profile_backend(
         bundle.credential_storage.clone(),
         bundle.pin_storage.clone(),
         key_provider,
+        Arc::new(Mutex::new(())),
+    ))
+}
+
+/// The user's folder in Vault: locked until `UnlockProfile`. Always encrypted before it leaves this
+/// process, so a key is required.
+fn vault_backend(
+    profile_id: &ProfileId,
+    vault: Option<&passless_core::agent::config::VaultConfig>,
+    keys: Option<&Arc<crate::storage::envelope::KeyRing>>,
+) -> Result<CredentialBackendHandle, RuntimeError> {
+    let refuse = |reason: String| RuntimeError::Config(format!("profile '{profile_id}': {reason}"));
+    let vault = vault.ok_or_else(|| refuse("storage.vault needs [agents.vault]".to_string()))?;
+    let keys = keys.ok_or_else(|| {
+        refuse(format!(
+            "storage.vault needs an encryption key: set {}",
+            crate::storage::envelope::KEY_ENV
+        ))
+    })?;
+    let storage = crate::storage::vault::VaultStorage::new(vault.clone(), keys.clone())
+        .map_err(|e| refuse(e.to_string()))?;
+    Ok(CredentialBackendHandle::profile_owned(
+        profile_id.clone(),
+        Arc::new(Mutex::new(Box::new(storage))),
+        Arc::new(Mutex::new(Box::new(crate::pin_storage::NoPinStorage))),
+        Arc::new(soft_fido2::SoftwareCredentialKeyProvider),
         Arc::new(Mutex::new(())),
     ))
 }
@@ -736,6 +776,7 @@ pub fn profile_backend_kind(
         Some(AgentStorageConfig::Pass { .. }) => BackendKind::Pass,
         #[cfg(feature = "tpm")]
         Some(AgentStorageConfig::Tpm { .. }) => BackendKind::Tpm,
+        Some(AgentStorageConfig::Vault {}) => BackendKind::Vault,
         None => human_backend_kind,
     }
 }
@@ -1547,6 +1588,7 @@ impl AgentRuntime {
                 &human_backend,
                 agents_only,
                 encryption_keys.as_ref(),
+                agent_config.vault.as_ref(),
             );
             let backend = match backend_result {
                 Ok(backend) => backend,
@@ -2032,8 +2074,12 @@ impl AgentRuntime {
     /// stay in memory until the next use. The daemon's own store is cleaned by the main loop.
     pub fn cleanup_profile_caches(&self) {
         for profile in self.profiles.values().filter(|p| !p.backend.is_human()) {
-            crate::storage::lock_shared_storage(&profile.backend.credential_storage)
-                .cleanup_expired_cache();
+            // A store in use, perhaps waiting for the network, must not delay the others.
+            if let Some(mut storage) =
+                crate::storage::try_lock_shared_storage(&profile.backend.credential_storage)
+            {
+                storage.cleanup_expired_cache();
+            }
             crate::pin_storage::lock_pin_storage(&profile.backend.pin_storage).cleanup_cache();
         }
     }
@@ -3443,6 +3489,47 @@ impl AgentRuntime {
         report
     }
 
+    /// The own store of `profile_id`, for [`Self::handle_unlock_profile`].
+    fn own_store(
+        &self,
+        profile_id: &ProfileId,
+    ) -> Result<&Arc<Mutex<Box<dyn CredentialStorage>>>, ProtocolError> {
+        self.profiles
+            .get(profile_id)
+            .filter(|profile| !profile.backend.is_human())
+            .map(|profile| &profile.backend.credential_storage)
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::NotFound,
+                    format!("profile '{profile_id}' does not exist or has no storage of its own"),
+                    RecommendedAction::FixRequest,
+                )
+            })
+    }
+
+    fn handle_unlock_profile(
+        &self,
+        profile_id: &ProfileId,
+        user_token: &str,
+    ) -> Result<AdminResponse, ProtocolError> {
+        let store = self.own_store(profile_id)?;
+        let credentials = crate::storage::lock_shared_storage(store)
+            .unlock(user_token)
+            .map_err(|e| {
+                warn!("profile '{profile_id}' was not unlocked: {e}");
+                ProtocolError::new(ErrorCode::Forbidden, e, RecommendedAction::FixRequest)
+            })?;
+        debug!("profile '{profile_id}' is unlocked");
+        Ok(AdminResponse::ProfileUnlocked {
+            credentials: u32::try_from(credentials).unwrap_or(u32::MAX),
+        })
+    }
+
+    fn handle_lock_profile(&self, profile_id: &ProfileId) -> Result<AdminResponse, ProtocolError> {
+        crate::storage::lock_shared_storage(self.own_store(profile_id)?).lock();
+        Ok(AdminResponse::ProfileLocked)
+    }
+
     fn handle_enableprofile(&self, profile_id: &ProfileId) -> Result<AdminResponse, ProtocolError> {
         let profile = self.profiles.get(profile_id).ok_or_else(|| {
             ProtocolError::new(
@@ -4839,6 +4926,11 @@ impl AdminHandler for AgentRuntime {
             AdminRequest::ListProfiles => self.handle_listprofiles(),
             AdminRequest::ShowProfile { profile_id } => self.handle_showprofile(profile_id),
             AdminRequest::ProfileStatus { profile_id } => self.handle_showprofile(profile_id),
+            AdminRequest::UnlockProfile {
+                profile_id,
+                user_token,
+            } => self.handle_unlock_profile(profile_id, user_token.expose()),
+            AdminRequest::LockProfile { profile_id } => self.handle_lock_profile(profile_id),
             AdminRequest::EnableProfile { profile_id } => self.handle_enableprofile(profile_id),
             AdminRequest::DisableProfile { profile_id } => self.handle_disableprofile(profile_id),
             AdminRequest::ShowPolicy { profile_id } => self.handle_show_policy(profile_id),
@@ -5325,6 +5417,7 @@ mod tests {
                 &human,
                 true,
                 None,
+                None,
             )
             .unwrap()
         };
@@ -5349,20 +5442,44 @@ mod tests {
         let id = ProfileId::new("alice").unwrap();
         let own = local_storage(dir.path(), "alice");
         for agents_only in [false, true] {
-            let shared = profile_backend(&id, AgentMode::SameUser, None, &human, agents_only, None)
-                .expect("same-user without storage is the human");
+            let shared = profile_backend(
+                &id,
+                AgentMode::SameUser,
+                None,
+                &human,
+                agents_only,
+                None,
+                None,
+            )
+            .expect("same-user without storage is the human");
             assert!(shared.is_human());
             assert!(Arc::ptr_eq(
                 &shared.credential_storage,
                 &human.credential_storage
             ));
             assert!(matches!(
-                profile_backend(&id, AgentMode::Isolated, None, &human, agents_only, None),
+                profile_backend(
+                    &id,
+                    AgentMode::Isolated,
+                    None,
+                    &human,
+                    agents_only,
+                    None,
+                    None
+                ),
                 Err(RuntimeError::Config(_))
             ));
         }
         assert!(matches!(
-            profile_backend(&id, AgentMode::SameUser, Some(&own), &human, false, None),
+            profile_backend(
+                &id,
+                AgentMode::SameUser,
+                Some(&own),
+                &human,
+                false,
+                None,
+                None
+            ),
             Err(RuntimeError::Config(_))
         ));
         assert!(

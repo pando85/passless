@@ -1972,6 +1972,7 @@ dependencies = [
  "tokio",
  "toml",
  "tss-esapi",
+ "ureq",
  "url",
  "zbus",
  "zeroize",

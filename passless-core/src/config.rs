@@ -1185,6 +1185,20 @@ pub enum AdminProfileAction {
         #[arg(value_name = "PROFILE")]
         profile: String,
     },
+    /// Open the profile's Vault store with its user's access token, read from standard input
+    ///
+    /// For a gateway in front of `storage.vault` profiles; lasts 15 minutes at most.
+    Unlock {
+        /// Profile identifier
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+    },
+    /// Lock the profile's Vault store again and revoke its Vault token
+    Lock {
+        /// Profile identifier
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+    },
     /// Disable a profile
     Disable {
         /// Profile identifier

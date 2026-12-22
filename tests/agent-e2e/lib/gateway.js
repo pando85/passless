@@ -45,6 +45,7 @@ const DEFAULT_TOOLS = PLAYWRIGHT_TOOLS;
  * @param {boolean} [o.withAccessTool]       `--with-access-tool`
  * @param {string[]} [o.passEnv]             further `--pass-env` names (the npx stand-in's variables are always passed)
  * @param {Array<{id:string,profile:string,server?:string}>} [o.tokens]  tokens created before the gateway starts; their values are in `gw.tokens[id]`
+ * @param {string} [o.config]                 text of a configuration file (`--config`), e.g. `[[oidc]]` tables
  */
 async function startGateway(stack, o = {}) {
   const { env } = stack;
@@ -61,6 +62,8 @@ async function startGateway(stack, o = {}) {
     RUST_LOG: 'info,raa_gateway=debug',
     RUST_LOG_STYLE: 'never',
   };
+  // As in the container: only the daemon gets the stores' key.
+  delete gwEnv.PASSLESS_ENCRYPTION_KEY;
   const tokenCli = (...args) => execFileSync(bins.gateway, ['token', ...args, '--tokens', tokensPath], { env: gwEnv, encoding: 'utf8', timeout: 30000 });
 
   const gw = {
@@ -119,6 +122,11 @@ async function startGateway(stack, o = {}) {
   for (const t of o.tokens || []) gw.createToken(t.id, t.profile, t.server);
 
   const args = ['serve', '--tokens', tokensPath, '--listen', '127.0.0.1:0', '--passless', stack.daemon.bin, '--audit-log', auditPath];
+  if (o.config) {
+    const config = path.join(dir, 'gateway.toml');
+    fs.writeFileSync(config, o.config, { mode: 0o600 });
+    args.push('--config', config);
+  }
   if (o.server) args.push('--server', o.server);
   if (o.idleTimeout !== undefined) args.push('--idle-timeout', String(o.idleTimeout));
   if (o.maxSessionsPerToken !== undefined) args.push('--max-sessions-per-token', String(o.maxSessionsPerToken));
