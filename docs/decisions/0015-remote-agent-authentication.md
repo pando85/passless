@@ -277,6 +277,8 @@ Phase numbers name the work; the order is the one of this table.
 | Now | 4a. OIDC behind an MCP gateway | Validate the forwarded access token: JWKS, issuer, audience, expiry, scope; listed subjects. | Two users connect through a real MCP gateway, each with their own profile; every invalid token is refused; a refresh keeps the browser. |
 | Now | 8a. Store per user | A credential store per `same-user` profile in agents-only mode. | Negative tests: no user can reach another's passkeys, sessions or grants through the gateway. |
 | Now | 7a. Signed-in scraping | `passless_scrape` through Firecrawl for listed sites. | The page text is returned; no cookie reaches the agent, a log or another host. |
+| Next | Encrypted stores and Vault (V1-N) | One envelope for `local` and Vault KV v2; Vault unlocked by the user's login. | A copied volume, or a user's token used directly against Vault, yields no passkey. |
+| Next | One-way sync (V1-O) | The user's client pushes chosen passkeys to the gateway. | A passkey made on a desktop signs in remotely; an agent's token can neither push nor read one. |
 | Next | Kubernetes chart (V1-H) | One pod: single-user, or multi-user listing its users. | Both modes install on kind and pass the smoke checks; the multi-user one passes the cross-user tests. |
 | Next | Process separation (V2-B, V2-C) | Pipe-mode CDP behind a filtering relay; a UID per user's browser; own network namespace. | From a browser's UID, every store, the administrative socket and other browsers are unreachable. |
 | Next | 4b. Identity without listed subjects | Claim and group rules, workload identity, RFC 9728 metadata, token exchange. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
@@ -286,7 +288,7 @@ Phase numbers name the work; the order is the one of this table.
 | Later | 6. Password and TOTP | Credential providers and policy for passwords and TOTP; broker-controlled login context; Password Store interoperability. | Authorized password and TOTP login without exposing secrets to the agent. |
 | Later | 7b. Platform | Remote approvals, management API, dynamic provisioning, further consumers. | A platform such as Forkline provisions instances and approves escalations remotely. |
 
-Phases 1–3 form the remote passkey MVP. V1 adds the "Now" rows and the chart; V2
+Phases 1–3 form the remote passkey MVP. V1 adds the "Now" rows, encrypted stores, sync and the chart; V2
 is the remaining "Next" rows. Cross-user negative tests are a release gate from V1
 on. 8c needs process separation first: it lets anyone the IdP accepts into the
 instance, and the daemon must learn to add profiles without a restart.

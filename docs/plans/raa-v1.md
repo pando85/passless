@@ -17,7 +17,9 @@ has the order of everything.
 | Identity | The gateway authenticates; the daemon authorizes and records. The gateway passes an external principal (`token:<id>` or `oidc:<issuer name>:<sub>`) when it launches a principal session. |
 | Behind an MCP gateway | The MCP gateway runs the OAuth flow with the client and forwards the caller's access token. `raa-gateway` validates that token again and never trusts identity headers. |
 | Several users | One profile and one credential store per user. They are separated by policy, not by process, so until [process separation](raa-v2.md#v2-b-process-separation) a multi-user instance is for users who trust each other. |
-| Existing passkeys | The container uses the `pass` backend with git sync against the user's password store. |
+| Existing passkeys | Single user: the `pass` backend with git sync, or `local`. Several users: each user's own Passless client pushes the passkeys they choose, one way ([V1-O](#v1-o-one-way-sync-from-the-client)). |
+| Multi-user storage | Vault KV v2, unlocked by each user's login ([V1-N](#v1-n-encrypted-stores-and-vault)). `pass` is not supported for several users: it would need a PGP key and a repository per user in the container. |
+| Encryption at rest | One envelope for `local` and Vault, under a key the operator gives to Passless. |
 | Distribution | Multi-arch OCI image on `ghcr.io`, with SBOM and signature; `raa-gateway` also in the release tarballs. |
 | Browser MCP servers | Playwright MCP and chrome-devtools-mcp, each with its own tool allowlist. |
 | Deployment | Kubernetes through a Helm chart: one instance, single-user or multi-user; one replica; tokens from a Secret. Agents run in the same cluster. |
@@ -216,6 +218,51 @@ the browser's session, for sites the operator lists. The agent never sees the se
 nothing and needs no session broker, which stays in phase 5. In a shared instance, whoever runs
 Firecrawl can see every user's sessions.
 
+## V1-N. Encrypted stores and Vault
+
+**Envelope.** Records are encrypted by Passless before they reach a backend, the same way for `local`
+and Vault.
+
+- Master key: 32 random bytes in a file (a Secret, or a systemd credential), never an environment
+  variable or a passphrase.
+- For each write, HKDF-SHA256 over the master key with a new 32-byte salt and the user as context gives
+  a one-time key for AES-256-GCM. No nonce can repeat under a key.
+- The format version, key ID, user, RP ID and credential ID are authenticated, so a record moved to
+  another user or site does not decrypt.
+- The key ID allows rotation: new writes use the current key, old ones stay readable until re-encrypted.
+- PIN state is encrypted too. File names and Vault paths still show the site and credential ID.
+- A command encrypts an existing `local` store. With a key configured, a plaintext record is refused.
+- Not covered: whoever can write to the store can delete records or restore old ones, and a compromised
+  Passless process has the key.
+
+**Vault backend.** The gateway hands the user's access token to the daemon at session start. The daemon
+logs in to Vault with it (JWT auth, role bound to audience and scope) and revokes the Vault token when
+the session ends.
+
+- One policy, templated on the token's subject, covers all users: nothing is provisioned per user.
+- The agent's client holds the same access token and could read the user's entries from Vault itself. It
+  gets envelopes it cannot open, so both the user's token and the master key are needed. The master key
+  must not be readable with a user's token.
+- Writes use check-and-set; deletion removes all versions.
+- Static tokens cannot unlock a user's Vault store.
+- E2E: a user cannot read another's entries; the user's token alone yields no passkey; access ends with
+  the session.
+
+## V1-O. One-way sync from the client
+
+`passless sync` on the user's machine reads their own store and pushes to an endpoint of the gateway.
+
+- Not an MCP tool: passkeys must not pass through a model, nor be replaceable by an agent. The endpoint
+  needs a scope of its own (`passless_sync`) that agents' tokens do not get. It accepts, lists by ID and
+  deletes; it never returns a passkey.
+- Only sites the user adds are sent. IDs are compared first, so an unchanged store is not decrypted.
+- Deleting a synced passkey deletes the copy. Passkeys registered on the server are left alone, and
+  registration by agents is off by default for synced users.
+- Prerequisite: a signature counter based on the clock, on both sides, since two copies of a counter
+  drift apart and a site may take the lower one for a clone.
+- First by hand, then after each change and on a timer.
+- TPM-bound passkeys cannot be sent. Stopping the sync does not undo a copy already sent.
+
 ## V1-J. Documentation and ADR
 
 - ADR 0015 amended to match V1 (token administration in the gateway, launch through the wrapper,
@@ -247,7 +294,8 @@ V1-A ─▶ V1-B ─────────────┐
 V1-C ─────────────────────┼─▶ V1-F ─┐
 V1-D ─▶ V1-E ─────────────┘         │
 V1-K, V1-L, V1-M ─┬───────▶ V1-H ───┼─▶ V1-J ─▶ V1-G ─▶ release
-V1-I ─────────────┘                 ┘
+V1-I ─────────────┘                 │
+V1-N ─▶ V1-O ───────────────────────┘
 ```
 
 ## Status
