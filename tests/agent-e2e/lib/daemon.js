@@ -82,8 +82,8 @@ function renderConfig(env, o) {
     else b.push('browser_cdp_expose = "port"', `browser_cdp_port = ${Number(p.cdpPort || 0)}`); // `cdpPort`: a fixed port (E2E-56)
     if (mode === 'isolated' || p.ownStore) {
       const base = path.join(env.dirs.work, 'iso', name);
-      fs.mkdirSync(path.join(base, 'credentials'), { recursive: true, mode: 0o700 });
-      fs.mkdirSync(path.join(base, 'pin'), { recursive: true, mode: 0o700 });
+      // The daemon creates a same-user profile's own store itself.
+      if (mode === 'isolated') for (const d of ['credentials', 'pin']) fs.mkdirSync(path.join(base, d), { recursive: true, mode: 0o700 });
       b.push('');
       b.push(`[agents.profiles.${name}.storage.local]`, `path = ${q(path.join(base, 'credentials'))}`, `pin_path = ${q(path.join(base, 'pin'))}`);
     }

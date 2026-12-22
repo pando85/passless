@@ -684,6 +684,36 @@ fn profile_backend(
     ))
 }
 
+/// Create the missing directories (0700) of a same-user profile's own local store, as the daemon
+/// does for its own backend: in a container they are on a volume that starts empty. Existing ones
+/// are left alone, for the startup diagnostics to check. An isolated profile's store and a password
+/// store are the operator's to set up.
+fn create_own_store(
+    profile_id: impl std::fmt::Display,
+    profile: &passless_core::agent::config::AgentProfileConfig,
+) -> Result<(), RuntimeError> {
+    use passless_core::agent::config::AgentStorageConfig;
+    use std::os::unix::fs::DirBuilderExt;
+    let (AgentMode::SameUser, Some(storage @ AgentStorageConfig::Local { .. })) =
+        (profile.mode, &profile.storage)
+    else {
+        return Ok(());
+    };
+    for (label, path) in storage.all_paths() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
+            .map_err(|e| {
+                RuntimeError::Storage(format!(
+                    "profile '{profile_id}': cannot create its {label} directory '{}': {e}",
+                    path.display()
+                ))
+            })?;
+    }
+    Ok(())
+}
+
 /// The storage kind a profile's operations use: its own storage's kind, or the human backend's for
 /// a profile without one ([`profile_backend`] gives it that backend, or refuses it).
 pub fn profile_backend_kind(
@@ -1230,6 +1260,7 @@ impl AgentRuntime {
                 agent_config.profiles.iter().zip(resolved_users.iter())
             {
                 let resolved = &resolved.1;
+                create_own_store(name, profile)?;
                 let mut storage_roots = Vec::new();
 
                 if let Some(ref storage) = profile.storage {
