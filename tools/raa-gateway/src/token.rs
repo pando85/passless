@@ -70,16 +70,36 @@ pub struct TokenFile {
     pub tokens: Vec<TokenEntry>,
 }
 
-/// The token that authenticated a request, as the server keeps it.
+/// Who authenticated a request, as the server keeps it. A session belongs to an equal principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
+    /// A static token's ID, or `oidc:<issuer name>:<subject>` (a token ID has no `:`).
     pub token_id: String,
     pub profile: String,
     /// The token's own server, if it names one.
     pub server: Option<McpServer>,
+    pub credential: Credential,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credential {
     /// The stored digest; a session is bound to the ID and this digest, so re-creating a token
     /// with the same ID does not inherit the old token's sessions.
-    pub sha256: String,
+    Token { sha256: String },
+    /// An identity provider's user. Not bound to one access token: a client refreshes it every few
+    /// minutes and keeps its session.
+    Oidc,
+}
+
+impl Principal {
+    /// The external principal the gateway asserts to the daemon: `token:<id>` or
+    /// `oidc:<issuer name>:<subject>`.
+    pub fn external(&self) -> String {
+        match self.credential {
+            Credential::Token { .. } => format!("token:{}", self.token_id),
+            Credential::Oidc => self.token_id.clone(),
+        }
+    }
 }
 
 impl TokenFile {
@@ -195,15 +215,21 @@ impl TokenFile {
             token_id: entry.id.clone(),
             profile: entry.profile.clone(),
             server: entry.server,
-            sha256: entry.sha256.clone(),
+            credential: Credential::Token {
+                sha256: entry.sha256.clone(),
+            },
         })
     }
 
-    /// Whether a token with this ID and digest is still present (not revoked or replaced).
-    pub fn contains(&self, token_id: &str, sha256: &str) -> bool {
-        self.tokens
-            .iter()
-            .any(|entry| entry.id == token_id && entry.sha256 == sha256)
+    /// Whether `principal` came from a static token that is gone (revoked or replaced).
+    pub fn revoked(&self, principal: &Principal) -> bool {
+        match &principal.credential {
+            Credential::Token { sha256 } => !self
+                .tokens
+                .iter()
+                .any(|entry| entry.id == principal.token_id && entry.sha256 == *sha256),
+            Credential::Oidc => false,
+        }
     }
 }
 
@@ -290,10 +316,11 @@ mod tests {
             file.create("agent1", "remote", now()),
             Err(TokenError::Duplicate(_))
         ));
-        assert!(file.contains("agent1", &principal.sha256));
+        assert_eq!(principal.external(), "token:agent1");
+        assert!(!file.revoked(&principal));
         file.revoke("agent1").unwrap();
         assert!(file.verify(&token).is_none());
-        assert!(!file.contains("agent1", &principal.sha256));
+        assert!(file.revoked(&principal));
         assert!(file.verify(&other).is_some());
         assert!(matches!(
             file.revoke("agent1"),
@@ -309,8 +336,8 @@ mod tests {
         file.revoke("agent").unwrap();
         let second = file.create("agent", "remote", now()).unwrap();
         assert!(file.verify(&first).is_none());
-        assert!(!file.contains(&old.token_id, &old.sha256));
-        assert_ne!(file.verify(&second).unwrap().sha256, old.sha256);
+        assert!(file.revoked(&old));
+        assert_ne!(file.verify(&second).unwrap(), old);
     }
 
     #[test]

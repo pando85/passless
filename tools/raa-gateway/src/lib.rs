@@ -1,8 +1,8 @@
 //! `raa-gateway`: an authenticated MCP Streamable HTTP endpoint for remote agents (ADR 0015).
 //!
 //! Each MCP session is one `passless agent mcp <server> --profile P` process (Playwright MCP or
-//! chrome-devtools-mcp), bridged over stdio. Bearer tokens select the profile and, optionally, the
-//! server; a per-server tool allowlist, an authentication back-off and an audit log apply to
+//! chrome-devtools-mcp), bridged over stdio. Static bearer tokens, or access tokens of an OIDC
+//! provider ([`oidc`]), select the profile and, optionally, the server; a per-server tool allowlist, an authentication back-off and an audit log apply to
 //! every request.
 
 pub mod allowlist;
@@ -10,6 +10,7 @@ pub mod audit;
 pub mod backoff;
 pub mod config;
 pub mod navigation;
+pub mod oidc;
 pub mod server;
 pub mod session;
 pub mod snapshot;

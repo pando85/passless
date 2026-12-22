@@ -117,11 +117,6 @@ impl Wrapper {
     }
 }
 
-/// The external principal the gateway asserts for a token: `token:<token_id>`.
-pub fn external_principal(token_id: &str) -> String {
-    format!("token:{token_id}")
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum BridgeError {
     /// The wrapper is gone (exited, closed its stdout or ended by the gateway).
@@ -178,10 +173,7 @@ impl Session {
             .current_dir(workdir.path())
             .env_clear()
             .envs(wrapper.environment(std::env::vars_os()))
-            .env(
-                EXTERNAL_PRINCIPAL_ENV,
-                external_principal(&principal.token_id),
-            )
+            .env(EXTERNAL_PRINCIPAL_ENV, principal.external())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -608,7 +600,6 @@ mod tests {
             wrapper.args(McpServer::ChromeDevtools, "remote"),
             ["agent", "mcp", "chrome-devtools", "--profile", "remote"]
         );
-        assert_eq!(external_principal("agent1"), "token:agent1");
     }
 
     #[test]

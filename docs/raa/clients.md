@@ -82,11 +82,11 @@ names the container itself (`localhost`, `127.0.0.1`): JSON-RPC error -32602.
 | Status | Meaning |
 | --- | --- |
 | 401 | no token, or a wrong or revoked one |
-| 403 | an `Origin` not in `allowed_origins` |
+| 403 | an `Origin` not in `allowed_origins`, or an OIDC user without the scope or a profile ([more](oidc.md#refusals)) |
 | 404 | the session ended: initialize again |
 | 429 | too many wrong tokens from this address (`Retry-After`), or the token's sessions are at the limit and all busy |
 | 502 | the browser server did not start: see `docker compose logs raa` |
-| 503 | `max_sessions` live sessions already, from all tokens: retry later |
+| 503 | `max_sessions` live sessions already, from all tokens, or the identity provider's keys cannot be fetched: retry later |
 
 A passkey refused by policy is not an HTTP error: the page's WebAuthn call fails, and the daemon
 audit records a `policy.deny` with its reason.
