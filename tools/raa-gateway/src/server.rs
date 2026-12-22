@@ -16,6 +16,7 @@ use crate::backoff::{
     Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
 };
 use crate::session::{BridgeError, Session, Wrapper, short};
+use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
 
 use std::collections::HashMap;
@@ -156,6 +157,7 @@ enum EndReason {
     Idle,
     Revoked,
     Exited,
+    Replaced,
     InitializeFailed,
     Shutdown,
 }
@@ -167,6 +169,7 @@ impl EndReason {
             Self::Idle => "idle_timeout",
             Self::Revoked => "token_revoked",
             Self::Exited => "wrapper_exited",
+            Self::Replaced => "replaced",
             Self::InitializeFailed => "initialize_failed",
             Self::Shutdown => "gateway_shutdown",
         }
@@ -217,17 +220,37 @@ impl Gateway {
     }
 
     /// Hold a place for a new session of `principal`, within both session limits.
-    fn reserve(&self, principal: &Principal) -> Result<Reservation<'_>, Response> {
+    ///
+    /// A token at its limit gives up its longest idle session, which the caller must end: a
+    /// client that exited without `DELETE` does not lock its token out until the idle timeout.
+    fn reserve(
+        &self,
+        principal: &Principal,
+    ) -> Result<(Reservation<'_>, Option<Arc<Session>>), Response> {
         let refusal = {
-            let sessions = self.lock_sessions();
+            let mut sessions = self.lock_sessions();
             let mut starting = self.lock_starting();
             let mine = sessions
                 .values()
                 .filter(|session| session.principal.token_id == principal.token_id)
                 .count()
                 + starting.get(&principal.token_id).copied().unwrap_or(0);
-            let all = sessions.len() + starting.values().sum::<usize>();
-            if mine >= self.config.max_sessions_per_token {
+            let full = mine >= self.config.max_sessions_per_token;
+            let replaced = full
+                .then(|| {
+                    sessions
+                        .values()
+                        .filter(|session| session.principal.token_id == principal.token_id)
+                        // Not one that is still initializing.
+                        .filter(|session| session.protocol_version().is_some())
+                        .filter_map(|session| Some((session.idle_for()?, session)))
+                        .max_by_key(|(idle, _)| *idle)
+                        .map(|(_, session)| session.id.clone())
+                })
+                .flatten();
+            let all =
+                sessions.len() + starting.values().sum::<usize>() - usize::from(replaced.is_some());
+            if full && replaced.is_none() {
                 (
                     "session_limit",
                     StatusCode::TOO_MANY_REQUESTS,
@@ -241,10 +264,14 @@ impl Gateway {
                 )
             } else {
                 *starting.entry(principal.token_id.clone()).or_default() += 1;
-                return Ok(Reservation {
+                let reservation = Reservation {
                     gateway: self,
                     token_id: principal.token_id.clone(),
-                });
+                };
+                let replaced = replaced.and_then(|id| sessions.remove(&id));
+                // Released before the reservation can be dropped, which locks `starting`.
+                drop(starting);
+                return Ok((reservation, replaced));
             }
         };
         let (outcome, status, message) = refusal;
@@ -470,10 +497,14 @@ impl Gateway {
     ) -> Response {
         strip_client_capabilities(&mut message);
         let session = {
-            let reservation = match self.reserve(&principal) {
-                Ok(reservation) => reservation,
+            let (reservation, replaced) = match self.reserve(&principal) {
+                Ok(reserved) => reserved,
                 Err(response) => return response,
             };
+            // Ended first: the daemon limits a profile's sessions too.
+            if let Some(replaced) = replaced {
+                self.end(&replaced, EndReason::Replaced).await;
+            }
             let id = new_session_id();
             // Spawned without the sessions lock: other sessions are served meanwhile.
             let spawned = Session::spawn(
@@ -844,6 +875,12 @@ async fn post_mcp(
 
     match gateway.forward(&session, message, id.clone()).await {
         Ok(mut response) => {
+            if method == "tools/call"
+                && session.server == McpServer::Playwright
+                && let Some(workdir) = session.workdir()
+            {
+                inline_snapshots(&mut response, &workdir);
+            }
             if method == "tools/list" {
                 let removed = allowlist.filter_tools_list(&mut response);
                 if removed > 0 {
