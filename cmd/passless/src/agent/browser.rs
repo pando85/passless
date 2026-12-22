@@ -681,28 +681,66 @@ pub struct CdpRoundTripResult {
     pub messages: Vec<String>,
 }
 
-/// A `browser-control` call that has written its request and is collecting the answer
+/// A `browser-control` call that waits for the browser
 /// ([`BrowserProcessManager::cdp_begin`], [`BrowserProcessManager::cdp_step`]).
 #[derive(Debug)]
 pub struct CdpCall {
+    /// The target lookup that must be answered before the request is forwarded.
+    lookup: Option<TargetLookup>,
     request_id: Option<serde_json::Number>,
     deadline: Instant,
     messages: Vec<String>,
     total_bytes: usize,
+    /// The call's own descriptor of the lease's CDP pipe, only ever polled: it stays valid, and
+    /// names the same pipe, when the lease is closed during the wait.
+    pipe: fs::File,
 }
 
-/// How long one [`cdp_round_trip_shared`] step holds the browser manager before it lets go.
-const CDP_STEP_SLICE: Duration = Duration::from_millis(50);
-/// The pause between two steps, so that a thread waiting for the manager gets it.
+/// The extension filter's question about a target that the agent's request names.
+#[derive(Debug)]
+struct TargetLookup {
+    id: u64,
+    target: String,
+    /// The targets still to look up afterwards.
+    rest: std::vec::IntoIter<String>,
+    /// The checked request, forwarded once no target is hostile.
+    request: serde_json::Value,
+}
+
+impl CdpCall {
+    /// Wait until the browser may have written something, for at most [`CDP_WAIT_SLICE`]. Needs
+    /// no lock.
+    fn wait(&self) {
+        std::thread::sleep(CDP_STEP_GAP);
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let mut poll_fd = libc::pollfd {
+            fd: self.pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Only a hint: the next step finds out what happened, a hangup or an error included.
+        unsafe { libc::poll(&mut poll_fd, 1, poll_timeout_ms(remaining)) };
+    }
+}
+
+/// `remaining` as a `poll` timeout, rounded up and at most [`CDP_WAIT_SLICE`].
+fn poll_timeout_ms(remaining: Duration) -> libc::c_int {
+    let millis = remaining.min(CDP_WAIT_SLICE).as_micros().div_ceil(1000);
+    libc::c_int::try_from(millis).unwrap_or(0)
+}
+
+/// How long a waiting call polls the pipe before it checks that its lease is still open.
+const CDP_WAIT_SLICE: Duration = Duration::from_millis(100);
+/// The pause between two steps, so that a browser that keeps writing does not keep the threads
+/// waiting for the manager from getting it.
 const CDP_STEP_GAP: Duration = Duration::from_millis(2);
 
 /// One `browser-control` round trip that does not hold the browser manager while it waits.
 ///
 /// The browser's answer can take as long as the agent's timeout (a `Runtime.evaluate` with
 /// `awaitPromise` waits for a WebAuthn ceremony), and that ceremony needs the manager to activate
-/// the lease after its first assertion. So the call takes the manager only for its steps (the
-/// request, then slices of at most [`CDP_STEP_SLICE`] reading the pipe) and releases it in
-/// between, as the runtime loop and every other launch, status and activation need it too. The
+/// the lease after its first assertion. So the call takes the manager only to write the request
+/// and to process what the browser wrote, and polls the pipe without it ([`CdpCall::wait`]). The
 /// lease's `cdp_busy` flag keeps a second call from reading the first one's answer meanwhile.
 pub fn cdp_round_trip_shared(
     manager: &std::sync::Mutex<BrowserProcessManager>,
@@ -715,11 +753,11 @@ pub fn cdp_round_trip_shared(
     };
     let mut call = lock().cdp_begin(lease_id, request_json, timeout, true)?;
     let result = loop {
-        // A statement of its own: in the `match` the guard would live on through the pause.
-        let step = lock().cdp_step(lease_id, &mut call, CDP_STEP_SLICE);
+        // A statement of its own: in the `match` the guard would live on through the wait.
+        let step = lock().cdp_step(lease_id, &mut call);
         match step {
             Ok(Some(result)) => break Ok(result),
-            Ok(None) => std::thread::sleep(CDP_STEP_GAP),
+            Ok(None) => call.wait(),
             Err(e) => break Err(e),
         }
     };
@@ -2085,9 +2123,9 @@ impl BrowserProcessManager {
     ) -> Result<CdpRoundTripResult, CdpError> {
         let mut call = self.cdp_begin(lease_id, request_json, timeout, from_agent)?;
         let result = loop {
-            match self.cdp_step(lease_id, &mut call, Duration::MAX) {
+            match self.cdp_step(lease_id, &mut call) {
                 Ok(Some(result)) => break Ok(result),
-                Ok(None) => {}
+                Ok(None) => call.wait(),
                 Err(e) => break Err(e),
             }
         };
@@ -2095,8 +2133,9 @@ impl BrowserProcessManager {
         result
     }
 
-    /// Check and write a CDP request and mark the lease busy; [`Self::cdp_step`] collects the
-    /// answer and [`Self::cdp_end`] must follow, whatever the outcome.
+    /// Check and write a CDP request (or the target lookup it needs first) and mark the lease
+    /// busy; [`Self::cdp_step`] collects the answer and [`Self::cdp_end`] must follow, whatever
+    /// the outcome.
     pub fn cdp_begin(
         &mut self,
         lease_id: &BrowserLeaseId,
@@ -2116,109 +2155,75 @@ impl BrowserProcessManager {
         if entry.state.is_terminal() {
             return Err(CdpError::BrowserExited);
         }
-        if entry.cdp.is_none() {
-            return Err(CdpError::NoCdpEndpoints);
-        }
+        let cdp = entry.cdp.as_ref().ok_or(CdpError::NoCdpEndpoints)?;
         if entry.cdp_busy {
             return Err(CdpError::Busy);
         }
+        let pipe = cdp
+            .from_browser
+            .try_clone()
+            .map_err(|e| CdpError::ReadFailed(e.to_string()))?;
 
         let deadline = Instant::now() + timeout;
 
         // What goes to the browser. For the agent it is the request the filter checked,
         // re-serialized: never the raw text, which another JSON parser could read differently
         // (duplicate keys, escapes; review M-b).
-        let forwarded = if from_agent {
+        let lookup = if from_agent {
             let request: serde_json::Value = serde_json::from_str(request_json)
                 .map_err(|e| CdpError::InvalidRequest(format!("invalid JSON: {}", e)))?;
-            let verdict = entry.cdp_filter.check_request(&request);
-            let lookups = match verdict {
+            let targets = match entry.cdp_filter.check_request(&request) {
                 RequestVerdict::Forward => Vec::new(),
                 RequestVerdict::Deny(reason) => return Err(CdpError::Denied(reason)),
                 RequestVerdict::LookupTargets(targets) => targets,
             };
-            for target in lookups {
-                let hostile = lookup_hostile_target(entry, &target, deadline)?;
-                // A target found to be hostile (the extension's or a browser-internal one) has
-                // its sessions detached now.
-                for command in entry.cdp_filter.take_commands() {
-                    write_cdp_frame(entry, &command)?;
-                }
-                if hostile {
-                    return Err(CdpError::Denied(TARGET_DENIED.to_string()));
-                }
-            }
-            entry.cdp_filter.note_forwarded(&request);
-            request.to_string()
+            look_up_or_forward(entry, targets.into_iter(), request)?
         } else {
-            request_json.to_string()
+            write_cdp_frame(entry, request_json)?;
+            None
         };
-
-        write_cdp_frame(entry, &forwarded)?;
         entry.cdp_busy = true;
 
         Ok(CdpCall {
-            request_id: extract_cdp_id(&forwarded),
+            lookup,
+            request_id: extract_cdp_id(request_json),
             deadline,
             messages: Vec::new(),
             total_bytes: 0,
+            pipe,
         })
     }
 
-    /// Read the answer of `call` for at most `slice` (and until its deadline). `Ok(None)`: not
-    /// answered yet. Everything the agent receives passes the extension filter.
+    /// Process what the browser wrote for `call`, without waiting: at most one read of the pipe.
+    /// `Ok(None)`: not answered yet. Everything the agent receives passes the extension filter.
     pub fn cdp_step(
         &mut self,
         lease_id: &BrowserLeaseId,
         call: &mut CdpCall,
-        slice: Duration,
     ) -> Result<Option<CdpRoundTripResult>, CdpError> {
+        // The lease was open when the call began: without it, or without its pipe, the browser
+        // was closed meanwhile.
         let entry = self
             .leases
             .get_mut(lease_id)
-            .ok_or(CdpError::LeaseNotFound)?;
-        if entry.state.is_terminal() {
-            return Err(CdpError::BrowserExited);
-        }
-        let step_deadline = Instant::now()
-            .checked_add(slice)
-            .map_or(call.deadline, |end| end.min(call.deadline));
+            .filter(|entry| !entry.state.is_terminal() && entry.cdp.is_some())
+            .ok_or(CdpError::BrowserExited)?;
 
-        loop {
-            let raw = match entry.cdp_buffer.pop_front() {
-                Some(buffered) => buffered,
-                None => match read_cdp_message(entry, step_deadline)? {
-                    Some(message) => message,
-                    None if Instant::now() >= call.deadline => return Err(CdpError::Timeout),
-                    None => return Ok(None),
-                },
-            };
-            let inbound = entry.cdp_filter.inbound(&raw);
-            for command in entry.cdp_filter.take_commands() {
-                write_cdp_frame(entry, &command)?;
-            }
-            let message = match inbound {
-                Inbound::Deliver(message) => message,
-                Inbound::Drop => continue,
-            };
-            if call.messages.len() >= CDP_MAX_RESPONSE_MESSAGES {
-                return Err(CdpError::TooManyMessages);
-            }
-            if call.total_bytes + message.len() > CDP_MAX_RESPONSE_TOTAL_BYTES {
-                return Err(CdpError::ResponseTooLarge);
-            }
-            let found_response = call
-                .request_id
-                .as_ref()
-                .is_some_and(|rid| cdp_message_has_id(&message, rid));
-            call.total_bytes += message.len();
-            call.messages.push(message);
-            if found_response {
-                return Ok(Some(CdpRoundTripResult {
-                    messages: std::mem::take(&mut call.messages),
-                }));
-            }
+        if let Some(result) = process_cdp_messages(entry, call)? {
+            return Ok(Some(result));
         }
+        read_cdp_pipe(entry)?;
+        if let Some(result) = process_cdp_messages(entry, call)? {
+            return Ok(Some(result));
+        }
+        if Instant::now() < call.deadline {
+            return Ok(None);
+        }
+        // An unanswered lookup fails closed: the request was not forwarded.
+        Err(match call.lookup {
+            Some(_) => CdpError::Denied("the target could not be checked in time".to_string()),
+            None => CdpError::Timeout,
+        })
     }
 
     /// Release the lease for the next call (also after a failed one).
@@ -4030,61 +4035,133 @@ fn write_cdp_frame(entry: &mut BrowserLease, json: &str) -> Result<(), CdpError>
         .map_err(|e| CdpError::WriteFailed(e.to_string()))
 }
 
-/// The next complete message from the browser's CDP pipe, or `None` once `deadline` passes.
-fn read_cdp_message(
-    entry: &mut BrowserLease,
-    deadline: Instant,
-) -> Result<Option<String>, CdpError> {
-    loop {
-        if let Some(nul_pos) = entry.cdp_read_buf.iter().position(|&b| b == 0) {
-            let mut message = entry.cdp_read_buf.drain(..=nul_pos).collect::<Vec<_>>();
-            message.pop();
-            if message.is_empty() {
-                continue;
-            }
-            return Ok(Some(String::from_utf8_lossy(&message).into_owned()));
-        }
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-
-        let cdp = entry.cdp.as_mut().ok_or(CdpError::NoCdpEndpoints)?;
-        let fd = cdp.from_browser.as_raw_fd();
-        set_nonblocking(fd, true);
-        let mut buf = vec![0u8; CDP_READ_BUF_SIZE];
-        let read = cdp.from_browser.read(&mut buf);
-        set_nonblocking(fd, false);
-        match read {
-            Ok(0) => return Err(CdpError::BrowserExited),
-            Ok(n) => entry
+/// Read once from the browser's CDP pipe into the lease's buffer, without blocking.
+fn read_cdp_pipe(entry: &mut BrowserLease) -> Result<(), CdpError> {
+    let cdp = entry.cdp.as_mut().ok_or(CdpError::NoCdpEndpoints)?;
+    let fd = cdp.from_browser.as_raw_fd();
+    let mut buf = vec![0u8; CDP_READ_BUF_SIZE];
+    set_nonblocking(fd, true);
+    let read = cdp.from_browser.read(&mut buf);
+    set_nonblocking(fd, false);
+    match read {
+        Ok(0) => Err(CdpError::BrowserExited),
+        Ok(n) => {
+            entry
                 .cdp_read_buf
-                .extend_from_slice(buf.get(..n).unwrap_or_default()),
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-            }
-            Err(e) => return Err(CdpError::ReadFailed(e.to_string())),
+                .extend_from_slice(buf.get(..n).unwrap_or_default());
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(e) => Err(CdpError::ReadFailed(e.to_string())),
+    }
+}
+
+/// The next complete message already read from the browser's CDP pipe.
+fn next_cdp_message(entry: &mut BrowserLease) -> Option<String> {
+    loop {
+        let nul_pos = entry.cdp_read_buf.iter().position(|&b| b == 0)?;
+        let mut message = entry.cdp_read_buf.drain(..=nul_pos).collect::<Vec<_>>();
+        message.pop();
+        if !message.is_empty() {
+            return Some(String::from_utf8_lossy(&message).into_owned());
         }
     }
 }
 
-/// Ask the browser what `target` is before an agent command that names it is forwarded; true when
-/// it is hostile (the extension's or a browser-internal target). Messages
-/// read meanwhile are kept for the agent (they pass the filter when delivered). Fails closed: a
-/// lookup without an answer by `deadline` refuses the command.
-fn lookup_hostile_target(
+/// Process the messages already read for `call`: the answers to its target lookups, then (once
+/// the request is forwarded) what the agent receives, up to the response.
+fn process_cdp_messages(
     entry: &mut BrowserLease,
-    target: &str,
-    deadline: Instant,
-) -> Result<bool, CdpError> {
-    let (lookup_id, command) = entry.cdp_filter.lookup_command(target);
-    write_cdp_frame(entry, &command)?;
-    loop {
-        let Some(raw) = read_cdp_message(entry, deadline)? else {
-            return Err(CdpError::Denied(
-                "the target could not be checked in time".to_string(),
-            ));
+    call: &mut CdpCall,
+) -> Result<Option<CdpRoundTripResult>, CdpError> {
+    while let Some(lookup) = call.lookup.take() {
+        match lookup_answer(entry, &lookup)? {
+            None => {
+                call.lookup = Some(lookup);
+                return Ok(None);
+            }
+            Some(hostile) => {
+                // A target found to be hostile (the extension's or a browser-internal one) has
+                // its sessions detached now.
+                write_filter_commands(entry)?;
+                if hostile {
+                    return Err(CdpError::Denied(TARGET_DENIED.to_string()));
+                }
+                call.lookup = look_up_or_forward(entry, lookup.rest, lookup.request)?;
+            }
+        }
+    }
+
+    while let Some(raw) = entry
+        .cdp_buffer
+        .pop_front()
+        .or_else(|| next_cdp_message(entry))
+    {
+        let inbound = entry.cdp_filter.inbound(&raw);
+        write_filter_commands(entry)?;
+        let message = match inbound {
+            Inbound::Deliver(message) => message,
+            Inbound::Drop => continue,
         };
+        if call.messages.len() >= CDP_MAX_RESPONSE_MESSAGES {
+            return Err(CdpError::TooManyMessages);
+        }
+        if call.total_bytes + message.len() > CDP_MAX_RESPONSE_TOTAL_BYTES {
+            return Err(CdpError::ResponseTooLarge);
+        }
+        let found_response = call
+            .request_id
+            .as_ref()
+            .is_some_and(|rid| cdp_message_has_id(&message, rid));
+        call.total_bytes += message.len();
+        call.messages.push(message);
+        if found_response {
+            return Ok(Some(CdpRoundTripResult {
+                messages: std::mem::take(&mut call.messages),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Write the commands the extension filter decided on (detaches).
+fn write_filter_commands(entry: &mut BrowserLease) -> Result<(), CdpError> {
+    for command in entry.cdp_filter.take_commands() {
+        write_cdp_frame(entry, &command)?;
+    }
+    Ok(())
+}
+
+/// Ask the browser what the next of `targets` is before `request`, an agent command that names
+/// it, is forwarded; with no target left, forward the request.
+fn look_up_or_forward(
+    entry: &mut BrowserLease,
+    mut targets: std::vec::IntoIter<String>,
+    request: serde_json::Value,
+) -> Result<Option<TargetLookup>, CdpError> {
+    let Some(target) = targets.next() else {
+        entry.cdp_filter.note_forwarded(&request);
+        write_cdp_frame(entry, &request.to_string())?;
+        return Ok(None);
+    };
+    let (id, command) = entry.cdp_filter.lookup_command(&target);
+    write_cdp_frame(entry, &command)?;
+    Ok(Some(TargetLookup {
+        id,
+        target,
+        rest: targets,
+        request,
+    }))
+}
+
+/// Look for the answer to `lookup` in what was read: true when the target is hostile (the
+/// extension's or a browser-internal target), `None` when it is not there yet. The other messages
+/// are kept for the agent (they pass the filter when delivered).
+fn lookup_answer(
+    entry: &mut BrowserLease,
+    lookup: &TargetLookup,
+) -> Result<Option<bool>, CdpError> {
+    while let Some(raw) = next_cdp_message(entry) {
         let id = serde_json::from_str::<serde_json::Value>(&raw)
             .ok()
             .and_then(|message| {
@@ -4092,8 +4169,9 @@ fn lookup_hostile_target(
                 Some((id, message))
             });
         match id {
-            Some((id, response)) if id == lookup_id => {
-                return Ok(entry.cdp_filter.lookup_result(target, &response));
+            Some((id, response)) if id == lookup.id => {
+                let hostile = entry.cdp_filter.lookup_result(&lookup.target, &response);
+                return Ok(Some(hostile));
             }
             // A stale answer to an earlier daemon command of the filter.
             Some((id, _)) if ExtensionCdpFilter::is_internal_id(id) => {}
@@ -4105,6 +4183,7 @@ fn lookup_hostile_target(
             }
         }
     }
+    Ok(None)
 }
 
 fn validate_cdp_request(json: &str) -> Result<(), CdpError> {
@@ -6839,9 +6918,10 @@ mod tests {
     fn create_fake_cdp_pair() -> (fs::File, fs::File, fs::File, fs::File) {
         let mut to_browser_fds: [RawFd; 2] = [-1, -1];
         let mut from_browser_fds: [RawFd; 2] = [-1, -1];
+        // Close-on-exec: a child of a concurrent test that inherited an end would hide a hangup.
         unsafe {
-            libc::pipe2(to_browser_fds.as_mut_ptr(), 0);
-            libc::pipe2(from_browser_fds.as_mut_ptr(), 0);
+            libc::pipe2(to_browser_fds.as_mut_ptr(), libc::O_CLOEXEC);
+            libc::pipe2(from_browser_fds.as_mut_ptr(), libc::O_CLOEXEC);
         }
         let daemon_write = unsafe { fs::File::from_raw_fd(to_browser_fds[1]) };
         let fake_browser_read = unsafe { fs::File::from_raw_fd(to_browser_fds[0]) };
@@ -7366,6 +7446,147 @@ mod tests {
                 .cdp_begin(&lease_id, &next, Duration::from_secs(1), true),
             Err(CdpError::Busy)
         ));
+    }
+
+    /// A lease and the fake browser's ends (read, write) of its CDP pipe.
+    type FakeBrowser = (BrowserLeaseId, fs::File, fs::File);
+
+    /// Launch `count` leases of one manager, each on a scripted CDP pipe.
+    fn shared_manager_with_fake_browsers(
+        count: usize,
+    ) -> (Arc<Mutex<BrowserProcessManager>>, Vec<FakeBrowser>) {
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let browsers = (0..count)
+            .map(|_| {
+                let (daemon_write, daemon_read, browser_read, browser_write) =
+                    create_fake_cdp_pair();
+                let lease_id = inject_lease_with_fake_cdp(&mut mgr, daemon_write, daemon_read);
+                (lease_id, browser_read, browser_write)
+            })
+            .collect();
+        (Arc::new(Mutex::new(mgr)), browsers)
+    }
+
+    fn spawn_shared_call(
+        manager: &Arc<Mutex<BrowserProcessManager>>,
+        lease_id: &BrowserLeaseId,
+        request: String,
+        timeout: Duration,
+    ) -> std::thread::JoinHandle<Result<CdpRoundTripResult, CdpError>> {
+        let (manager, lease_id) = (manager.clone(), lease_id.clone());
+        std::thread::spawn(move || cdp_round_trip_shared(&manager, &lease_id, &request, timeout))
+    }
+
+    fn attach_request() -> String {
+        make_cdp_request_with_params(
+            1,
+            "Target.attachToTarget",
+            r#"{"targetId":"PAGE","flatten":true}"#,
+        )
+    }
+
+    #[test]
+    fn test_shared_cdp_round_trips_of_several_leases_leave_the_manager_free() {
+        let (manager, mut browsers) = shared_manager_with_fake_browsers(4);
+        // Half of the calls wait for their answer, half for the lookup of the target they name.
+        let calls: Vec<_> = browsers
+            .iter_mut()
+            .enumerate()
+            .map(|(i, (lease_id, browser_read, _))| {
+                let request = if i % 2 == 0 {
+                    make_cdp_request(1, "Runtime.evaluate")
+                } else {
+                    attach_request()
+                };
+                let call = spawn_shared_call(&manager, lease_id, request, Duration::from_secs(2));
+                read_frames(browser_read, 1);
+                call
+            })
+            .collect();
+        let (mut free, mut tries) = (0, 0);
+        while !calls.iter().any(|call| call.is_finished()) {
+            tries += 1;
+            if manager.try_lock().is_ok() {
+                free += 1;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for (i, call) in calls.into_iter().enumerate() {
+            let result = call.join().unwrap();
+            if i % 2 == 0 {
+                assert!(matches!(result, Err(CdpError::Timeout)), "{result:?}");
+            } else {
+                assert!(matches!(result, Err(CdpError::Denied(_))), "{result:?}");
+            }
+        }
+        assert!(tries >= 20, "only {tries} tries");
+        assert!(free * 2 > tries, "free {free} of {tries} times");
+    }
+
+    #[test]
+    fn test_closing_the_lease_ends_a_waiting_shared_cdp_round_trip() {
+        for request in [make_cdp_request(1, "Runtime.evaluate"), attach_request()] {
+            let (manager, mut browsers) = shared_manager_with_fake_browsers(1);
+            let (lease_id, mut browser_read, mut browser_write) = browsers.remove(0);
+            let call = spawn_shared_call(&manager, &lease_id, request, Duration::from_secs(30));
+            read_frames(&mut browser_read, 1);
+            {
+                let mut mgr = manager.lock().unwrap();
+                mgr.revoke(&lease_id).unwrap();
+                mgr.terminate(&lease_id).unwrap();
+            }
+            // The fake browser keeps its end open, so no hangup wakes the call.
+            let closed = Instant::now();
+            let result = call.join().unwrap();
+            assert!(closed.elapsed() < Duration::from_secs(10));
+            assert!(matches!(result, Err(CdpError::BrowserExited)), "{result:?}");
+            // The call's own descriptor of the pipe is gone with it. (A concurrent test's child
+            // may hold a copy between its fork and its exec.)
+            let gone = Instant::now() + Duration::from_secs(10);
+            while browser_write.write_all(b"x").is_ok() {
+                assert!(Instant::now() < gone, "the pipe is still open");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn test_browser_hangup_ends_a_waiting_shared_cdp_round_trip() {
+        let (manager, mut browsers) = shared_manager_with_fake_browsers(1);
+        let (lease_id, mut browser_read, mut browser_write) = browsers.remove(0);
+        let evaluate = make_cdp_request(1, "Runtime.evaluate");
+        let call = spawn_shared_call(&manager, &lease_id, evaluate, Duration::from_secs(30));
+        read_frames(&mut browser_read, 1);
+        browser_write.write_all(b"{\"id\":1,").unwrap();
+        drop(browser_write);
+        let hangup = Instant::now();
+        let result = call.join().unwrap();
+        assert!(hangup.elapsed() < Duration::from_secs(10));
+        assert!(matches!(result, Err(CdpError::BrowserExited)), "{result:?}");
+    }
+
+    #[test]
+    fn test_cdp_call_waits_for_the_rest_of_a_partial_message() {
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let (daemon_write, daemon_read, _browser_read, mut browser_write) = create_fake_cdp_pair();
+        let lease_id = inject_lease_with_fake_cdp(&mut mgr, daemon_write, daemon_read);
+        let evaluate = make_cdp_request(1, "Runtime.evaluate");
+        let mut call = mgr
+            .cdp_begin(&lease_id, &evaluate, Duration::from_secs(30), true)
+            .unwrap();
+
+        browser_write.write_all(b"{\"id\":1,").unwrap();
+        assert!(mgr.cdp_step(&lease_id, &mut call).unwrap().is_none());
+        // The step took what there was, so the wait lasts its whole slice.
+        let start = Instant::now();
+        call.wait();
+        assert!(start.elapsed() >= CDP_WAIT_SLICE);
+
+        browser_write.write_all(b"\"result\":{}}\0").unwrap();
+        call.wait();
+        let result = mgr.cdp_step(&lease_id, &mut call).unwrap().unwrap();
+        mgr.cdp_end(&lease_id);
+        assert_eq!(result.messages, [r#"{"id":1,"result":{}}"#]);
     }
 
     #[test]
