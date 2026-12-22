@@ -265,16 +265,16 @@ impl Session {
         *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
+    /// How long since the last request, or `None` while one is in flight.
+    pub fn idle_for(&self) -> Option<Duration> {
+        let _turn = self.turn.try_lock().ok()?;
+        let last_used = self.last_used.lock().unwrap_or_else(|e| e.into_inner());
+        Some(last_used.elapsed())
+    }
+
     /// Idle: no request in flight and none for `timeout`.
     pub fn is_idle(&self, timeout: Duration) -> bool {
-        if self.turn.try_lock().is_err() {
-            return false;
-        }
-        self.last_used
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .elapsed()
-            >= timeout
+        self.idle_for().is_some_and(|idle| idle >= timeout)
     }
 
     /// Whether the wrapper has exited (without waiting).
