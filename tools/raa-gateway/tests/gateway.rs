@@ -823,25 +823,34 @@ async fn caps_sessions_per_token() {
         ..Options::default()
     })
     .await;
-    let (first, _, _) = gateway.initialize(&gateway.alice).await;
-    gateway.initialize(&gateway.alice).await;
-    let over = gateway
-        .post(Some(&gateway.alice), None, &initialize(1))
-        .await;
-    assert_eq!(over.status, 429);
+    let (first, first_pid, _) = gateway.initialize(&gateway.alice).await;
+    let (second, _, _) = gateway.initialize(&gateway.alice).await;
     // The cap is per token.
-    gateway.initialize(&gateway.bob).await;
-
-    let deleted = gateway
-        .request("DELETE", Some(&gateway.alice), Some(&first), None)
+    let (other, _, _) = gateway.initialize(&gateway.bob).await;
+    // The first is now the one used last.
+    let used = gateway
+        .post(Some(&gateway.alice), Some(&first), &tools_list(2))
         .await;
-    assert_eq!(deleted.status, 204);
-    gateway.initialize(&gateway.alice).await;
+    assert_eq!(used.status, 200);
+
+    let (third, _, _) = gateway.initialize(&gateway.alice).await;
+    for (token, session, status) in [
+        (&gateway.alice, &first, 200),
+        (&gateway.alice, &second, 404),
+        (&gateway.alice, &third, 200),
+        (&gateway.bob, &other, 200),
+    ] {
+        let reply = gateway
+            .post(Some(token), Some(session), &tools_list(3))
+            .await;
+        assert_eq!(reply.status, status);
+    }
+    assert!(!process_gone(first_pid));
     assert!(
         gateway
             .audit_lines()
             .iter()
-            .any(|line| line["outcome"] == "session_limit")
+            .any(|line| line["event"] == "session_end" && line["outcome"] == "replaced")
     );
     gateway.stop().await;
 }
@@ -854,17 +863,14 @@ async fn caps_sessions_on_the_gateway() {
         ..Options::default()
     })
     .await;
-    let (first, _, _) = gateway.initialize(&gateway.alice).await;
+    gateway.initialize(&gateway.alice).await;
     gateway.initialize(&gateway.alice).await;
     gateway.initialize(&gateway.bob).await;
     // Bob is under his own cap, the gateway is full.
     let over = gateway.post(Some(&gateway.bob), None, &initialize(1)).await;
     assert_eq!(over.status, 503, "{}", over.text());
-    // Alice is over both: the per-token cap answers.
-    let over = gateway
-        .post(Some(&gateway.alice), None, &initialize(1))
-        .await;
-    assert_eq!(over.status, 429);
+    // Alice is at her cap: a new session replaces one, so the full gateway takes it.
+    let (first, _, _) = gateway.initialize(&gateway.alice).await;
     let deleted = gateway
         .request("DELETE", Some(&gateway.alice), Some(&first), None)
         .await;
@@ -876,13 +882,7 @@ async fn caps_sessions_on_the_gateway() {
         .filter(|line| line["event"] == "refusal")
         .map(|line| (line["token_id"].clone(), line["outcome"].clone()))
         .collect();
-    assert_eq!(
-        outcomes,
-        [
-            (json!("bob"), json!("gateway_session_limit")),
-            (json!("alice"), json!("session_limit")),
-        ]
-    );
+    assert_eq!(outcomes, [(json!("bob"), json!("gateway_session_limit"))]);
     gateway.stop().await;
 }
 
