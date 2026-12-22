@@ -96,7 +96,8 @@ remote agent ─Bearer─▶ raa-gateway ─────────────
   signed like the image.
 - One `Deployment`, `replicas: 1`, strategy `Recreate`: gateway sessions are in memory, `/data` is
   `ReadWriteOnce`, and two pods would race on the `pass` git remote.
-- `/data` on a PVC. Inputs from Secrets (`existingSecret` values): the token file, and for `pass` the
+- `/data` on a PVC. Inputs from Secrets (`existingSecret` values): `PASSLESS_ENCRYPTION_KEY` as an
+  environment variable (required unless the backend is `pass`), the token file, and for `pass` the
   SSH deploy key, `known_hosts`, the GPG key and its passphrase, mounted where `entrypoint.sh` reads
   them. Mounted as directories, never with `subPath`, so updates reach the pod.
 - The daemon's `config.toml` (profiles and rules) and `gateway.toml` from ConfigMaps; a checksum
@@ -223,8 +224,9 @@ Firecrawl can see every user's sessions.
 **Envelope.** Records are encrypted by Passless before they reach a backend, the same way for `local`
 and Vault.
 
-- Master key: 32 random bytes in a file (a Secret, or a systemd credential), never an environment
-  variable or a passphrase.
+- Master key: 32 random bytes in `PASSLESS_ENCRYPTION_KEY`, which the container requires unless it uses
+  `pass`; a file on a desktop. Never a passphrase. Only the daemon gets the variable, and erases it from
+  its environment at startup.
 - For each write, HKDF-SHA256 over the master key with a new 32-byte salt and the user as context gives
   a one-time key for AES-256-GCM. No nonce can repeat under a key.
 - The format version, key ID, user, RP ID and credential ID are authenticated, so a record moved to
@@ -235,9 +237,15 @@ and Vault.
 - Not covered: whoever can write to the store can delete records or restore old ones, and a compromised
   Passless process has the key.
 
-**Vault backend.** The gateway hands the user's access token to the daemon at session start. The daemon
-logs in to Vault with it (JWT auth, role bound to audience and scope) and revokes the Vault token when
-the session ends.
+**Vault backend.** The gateway hands the user's access token to the daemon at session start and again
+every few minutes while they are active. The daemon logs in to Vault with it (JWT auth, role bound to
+audience and scope). The store locks, and its Vault token is revoked, when the user's last session ends or
+15 minutes after they were last active. Vault tokens are not renewed.
+
+- The encryption key is mandatory with Vault.
+- One secret per passkey, `<prefix>/<user>/<site>:<credential ID>`.
+- While a store is open, the names are cached for a minute and the ciphertext for five. A repeated sign-in
+  reads nothing from Vault, and private keys are decrypted per use only. `local` needs no such cache.
 
 - One policy, templated on the token's subject, covers all users: nothing is provisioned per user.
 - The agent's client holds the same access token and could read the user's entries from Vault itself. It
@@ -247,6 +255,9 @@ the session ends.
 - Static tokens cannot unlock a user's Vault store.
 - E2E: a user cannot read another's entries; the user's token alone yields no passkey; access ends with
   the session.
+
+Registration by agents stays optional: the server's purpose is signing in. It is denied unless a rule
+allows it for an exact site, and no user needs it once their passkeys are synced (V1-O).
 
 ## V1-O. One-way sync from the client
 
@@ -300,20 +311,21 @@ V1-N ─▶ V1-O ─────────────────────
 
 ## Status
 
-V1-A to V1-F are implemented and merged (#677). V1-K to V1-M are in progress. V1-H to V1-J are
-planned. V1-G gate results so far:
+V1-A to V1-F are implemented and merged (#677). V1-K to V1-N are implemented and in review: #713 (K),
+#714 (L), #715 (M), #717 and #718 (N). V1-H to V1-J and V1-O are planned. V1-G gate results so far:
 
 | Check | Result |
 |---|---|
 | Lints, workspace tests | clean; 2940 passed |
 | Agent E2E (`make test-agent-e2e`) | PASS=75, incl. E2E-72 (external principal), E2E-75 (chrome-devtools), E2E-76..79 (security regressions) |
 | `contrib/raa/smoke.sh`, `smoke-pass.sh`, `smoke-compose.sh` | pass, incl. 120 browser-escape checks (direct and through redirects) |
+| Multi-user with Vault (E2E-84) | pass with a real Vault and a stand-in identity provider: two users sign in with their own passkeys after a daemon restart |
 | Security review | 1 critical (agent reaching the loopback CDP port through the browser), 1 high (Playwright `filename` writes under `/data`), 1 medium, 6 low: all fixed or documented in [RAA security](../raa/security.md) |
 | Claude Code | `initialize` and `tools/list` over HTTP verified; tool calls through a real client still manual |
 
 Open before tagging:
 
-- V1-H to V1-M.
+- V1-H to V1-O.
 - ADR 0015 acceptance.
 - First tag run of the image publishing jobs (push by digest, manifest, attestations, signature) and an arm64 smoke run, including the Chromium policy path of the arm64 browser.
 - Manual client matrix (Claude Code tool calls, Cursor, opencode), plus an agent in the same cluster
