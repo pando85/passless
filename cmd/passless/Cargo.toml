@@ -79,7 +79,6 @@ cipher = { version = "0.5", optional = true }
 toml.workspace = true
 # The passless_scrape tool: CDP to the managed browser and the Firecrawl REST API.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
-ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
 
 [dev-dependencies]
 base64 = "0.23"
