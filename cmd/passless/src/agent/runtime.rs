@@ -649,6 +649,7 @@ fn profile_backend(
     storage: Option<&passless_core::agent::config::AgentStorageConfig>,
     human_backend: &CredentialBackendHandle,
     agents_only: bool,
+    keys: Option<&Arc<crate::storage::envelope::KeyRing>>,
 ) -> Result<CredentialBackendHandle, RuntimeError> {
     let storage_config = match (mode, storage) {
         (AgentMode::SameUser, None) => return Ok(human_backend.clone()),
@@ -665,11 +666,15 @@ fn profile_backend(
         }
         (_, Some(storage)) => storage,
     };
-    let bundle = create_storage_bundle_with_options(storage_config.clone(), true).map_err(|e| {
-        RuntimeError::Storage(format!(
-            "profile '{profile_id}': failed to create storage bundle: {e}"
-        ))
-    })?;
+    let cipher = keys.map(|keys| {
+        crate::storage::envelope::StoreCipher::new(keys.clone(), profile_store_name(profile_id))
+    });
+    let bundle =
+        create_storage_bundle_with_options(storage_config.clone(), true, cipher).map_err(|e| {
+            RuntimeError::Storage(format!(
+                "profile '{profile_id}': failed to create storage bundle: {e}"
+            ))
+        })?;
     let key_provider = key_provider_for_config(storage_config).map_err(|e| {
         RuntimeError::Storage(format!(
             "profile '{profile_id}': failed to resolve credential key provider: {e}"
@@ -682,6 +687,11 @@ fn profile_backend(
         key_provider,
         Arc::new(Mutex::new(())),
     ))
+}
+
+/// The name an agent profile's own store is encrypted under.
+pub fn profile_store_name(profile_id: &ProfileId) -> String {
+    format!("profile:{}", profile_id.as_str())
 }
 
 /// Create the missing directories (0700) of a same-user profile's own local store, as the daemon
@@ -1141,6 +1151,8 @@ impl AgentRuntime {
             human_path_automatic,
             agents_only,
         } = params;
+        let encryption_keys = crate::storage::envelope::KeyRing::load(&security_config)
+            .map_err(|e| RuntimeError::Config(e.to_string()))?;
         // R19 (ADR 0014 section 7): with the human path approving its own prompts, a request
         // that reached the native path would be signed silently. Refused before anything starts;
         // the human path stays available.
@@ -1534,6 +1546,7 @@ impl AgentRuntime {
                 profile.storage.as_ref(),
                 &human_backend,
                 agents_only,
+                encryption_keys.as_ref(),
             );
             let backend = match backend_result {
                 Ok(backend) => backend,
@@ -2012,6 +2025,16 @@ impl AgentRuntime {
         );
         for lease_id in leases {
             self.close_lease(&mut browser_mgr, &lease_id, reason);
+        }
+    }
+
+    /// Drop expired decrypted credentials from the stores the profiles own, which would otherwise
+    /// stay in memory until the next use. The daemon's own store is cleaned by the main loop.
+    pub fn cleanup_profile_caches(&self) {
+        for profile in self.profiles.values().filter(|p| !p.backend.is_human()) {
+            crate::storage::lock_shared_storage(&profile.backend.credential_storage)
+                .cleanup_expired_cache();
+            crate::pin_storage::lock_pin_storage(&profile.backend.pin_storage).cleanup_cache();
         }
     }
 
@@ -5281,7 +5304,7 @@ mod tests {
 
     fn human_handle(root: &std::path::Path) -> CredentialBackendHandle {
         let bundle =
-            create_storage_bundle_with_options(local_storage(root, "human"), true).unwrap();
+            create_storage_bundle_with_options(local_storage(root, "human"), true, None).unwrap();
         CredentialBackendHandle::human(
             bundle.credential_storage,
             bundle.pin_storage,
@@ -5301,6 +5324,7 @@ mod tests {
                 Some(&local_storage(dir.path(), name)),
                 &human,
                 true,
+                None,
             )
             .unwrap()
         };
@@ -5325,7 +5349,7 @@ mod tests {
         let id = ProfileId::new("alice").unwrap();
         let own = local_storage(dir.path(), "alice");
         for agents_only in [false, true] {
-            let shared = profile_backend(&id, AgentMode::SameUser, None, &human, agents_only)
+            let shared = profile_backend(&id, AgentMode::SameUser, None, &human, agents_only, None)
                 .expect("same-user without storage is the human");
             assert!(shared.is_human());
             assert!(Arc::ptr_eq(
@@ -5333,12 +5357,12 @@ mod tests {
                 &human.credential_storage
             ));
             assert!(matches!(
-                profile_backend(&id, AgentMode::Isolated, None, &human, agents_only),
+                profile_backend(&id, AgentMode::Isolated, None, &human, agents_only, None),
                 Err(RuntimeError::Config(_))
             ));
         }
         assert!(matches!(
-            profile_backend(&id, AgentMode::SameUser, Some(&own), &human, false),
+            profile_backend(&id, AgentMode::SameUser, Some(&own), &human, false, None),
             Err(RuntimeError::Config(_))
         ));
         assert!(

@@ -3,6 +3,7 @@
 //! This module provides storage backends for FIDO2 credentials.
 
 pub mod credential;
+pub mod envelope;
 pub mod index;
 pub mod local;
 pub mod pass;
@@ -48,7 +49,7 @@ use log::warn;
 ///   not used on the target). The index is memory built from the files, never the other way round.
 ///   A panic before the rename changes nothing; after it, at worst the index lacks the new
 ///   credential until the next start. The `pass` and `tpm` backends also cache decrypted
-///   credentials (the `local` backend has no cache): a panic after the rename can leave a cached
+///   credentials (`local` opens a file in microseconds, encrypted or not, and has no cache): a panic after the rename can leave a cached
 ///   copy of the previous contents until `CREDENTIAL_CACHE_TTL` expires. None of these corrupts
 ///   a credential or a key, or grants anything.
 /// - The `pass` Git-sync coordinator ends a one-call (implicit) operation from a drop guard, so a

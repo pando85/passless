@@ -85,7 +85,7 @@ fn signature_label(bytes: &[u8], rp: &str) -> &'static str {
 }
 
 // Read only regular files, never follow a final-component symlink or block on a FIFO.
-fn read_bounded(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
+fn open_regular(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -93,7 +93,7 @@ fn read_bounded(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    read_limited(file, MAX_FILE)
+    Ok(file)
 }
 
 fn read_limited(file: File, max: usize) -> std::io::Result<Zeroizing<Vec<u8>>> {
@@ -239,27 +239,41 @@ fn record_file(report: &mut Report, path: &Path, rp: &str, encrypted: bool) {
     } else {
         "local_plaintext"
     };
-    if encrypted || report.inspect_credentials {
-        match read_bounded(path) {
-            Ok(bytes) => {
-                if encrypted {
-                    storage = storage_hint(&bytes);
-                }
-                if report.inspect_credentials {
-                    signature = if encrypted {
-                        decrypt(&bytes).map_or("unreadable", |plain| signature_label(&plain, rp))
-                    } else if bytes.len() <= MAX_PLAINTEXT {
-                        signature_label(&bytes, rp)
-                    } else {
-                        "unreadable"
-                    };
-                }
+    // Without an explicit inspection only a local file's first bytes are read, never a plaintext key.
+    let max = if encrypted || report.inspect_credentials {
+        MAX_FILE
+    } else {
+        crate::storage::envelope::MAGIC.len()
+    };
+    match open_regular(path).and_then(|file| {
+        if max == MAX_FILE {
+            return read_limited(file, max);
+        }
+        let mut prefix = Zeroizing::new(Vec::new());
+        file.take(max as u64).read_to_end(&mut prefix)?;
+        Ok(prefix)
+    }) {
+        Ok(bytes) => {
+            if encrypted {
+                storage = storage_hint(&bytes);
+            } else if crate::storage::envelope::is_envelope(&bytes) {
+                // Not opened here: the audit does not load the encryption key.
+                storage = "local_encrypted";
             }
-            Err(_) => {
-                storage = "unreadable";
-                if report.inspect_credentials {
-                    signature = "unreadable";
-                }
+            if report.inspect_credentials && storage != "local_encrypted" {
+                signature = if encrypted {
+                    decrypt(&bytes).map_or("unreadable", |plain| signature_label(&plain, rp))
+                } else if bytes.len() <= MAX_PLAINTEXT {
+                    signature_label(&bytes, rp)
+                } else {
+                    "unreadable"
+                };
+            }
+        }
+        Err(_) => {
+            storage = "unreadable";
+            if report.inspect_credentials {
+                signature = "unreadable";
             }
         }
     }
@@ -363,8 +377,15 @@ fn guidance(report: &Report) -> Vec<&'static str> {
     if report.counts.signatures.contains_key("unknown_algorithm") {
         notes.push("[Check first] Unknown signature metadata found. Verify client compatibility and credential provenance before changing or deleting anything.");
     }
-    if report.backend == "local" {
-        notes.push("[Storage] Local credential files are not encrypted by Passless. Prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
+    let storage = |kind| report.counts.storage.contains_key(kind);
+    if report.backend == "local"
+        && storage("local_encrypted")
+        && !storage("local_plaintext")
+        && !storage("unreadable")
+    {
+        notes.push("[Storage] Local credential files are encrypted with encryption_key_file. Keep a copy of that key apart from the store and its backups.");
+    } else if report.backend == "local" {
+        notes.push("[Storage] Some local credential files are not encrypted by Passless, or could not be checked. Set encryption_key_file under [security], or prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
     } else {
         if report
             .counts

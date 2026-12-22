@@ -20,6 +20,9 @@ update its runtime cache; the audit also acquires a runtime lock. No private key
 public keys, account identifiers, credential IDs or paths are included in the
 report. RP names are opt-in and sensitive. Keep grouped reports local.
 
+Files of an [encrypted local store](../ENCRYPTED_LOCAL_STORE.md) are counted as `local_encrypted`; the
+audit does not open them, so their signature algorithms stay `not_inspected`.
+
 ## How to improve security
 
 Follow the recommendations in the report, in this order:
