@@ -1,22 +1,27 @@
 # RAA V1 release plan
 
 Turns the [proof of concept](raa-poc.md) into the first release of Remote Agent Authentication
-([ADR 0015](../decisions/0015-remote-agent-authentication.md)): one user per container, static
-tokens, passkeys only. The deployment target is Kubernetes; compose stays for single hosts.
+([ADR 0015](../decisions/0015-remote-agent-authentication.md)): static tokens or OIDC access tokens
+forwarded by an MCP gateway, one or several users per container, passkeys only. The deployment
+target is Kubernetes; compose stays for single hosts.
 
-**Out of V1:** OIDC, multi-user deployments, the session broker, password and TOTP login,
-Firecrawl, remote approvals, pipe-mode CDP. The next release is planned in [RAA V2](raa-v2.md).
+**Out of V1:** users that are not listed in the configuration, isolation between users by process,
+the session broker, password and TOTP login, remote approvals, pipe-mode CDP. The next release is
+planned in [RAA V2](raa-v2.md); the [ADR roadmap](../decisions/0015-remote-agent-authentication.md#high-level-roadmap)
+has the order of everything.
 
 ## Decisions
 
 | Topic | Decision |
 |---|---|
-| Identity | The gateway authenticates; the daemon authorizes and records. The gateway passes an external principal (the token ID) when it launches a principal session. |
+| Identity | The gateway authenticates; the daemon authorizes and records. The gateway passes an external principal (`token:<id>` or `oidc:<issuer name>:<sub>`) when it launches a principal session. |
+| Behind an MCP gateway | The MCP gateway runs the OAuth flow with the client and forwards the caller's access token. `raa-gateway` validates that token again and never trusts identity headers. |
+| Several users | One profile and one credential store per user. They are separated by policy, not by process: users who do not trust each other get one instance each. |
 | Existing passkeys | The container uses the `pass` backend with git sync against the user's password store. |
 | Distribution | Multi-arch OCI image on `ghcr.io`, with SBOM and signature; `raa-gateway` also in the release tarballs. |
 | Browser MCP servers | Playwright MCP and chrome-devtools-mcp, each with its own tool allowlist. |
-| Deployment | Kubernetes through a Helm chart: one instance per user, one replica, tokens from a Secret. Agents run in the same cluster. |
-| Credential isolation | The deployment is the isolation: its passkeys are not used from a host `passless` at the same time, so profiles stay `same-user` and no `isolated` profile is required. Sharing a store with a host remains possible with the races documented in [RAA security](../raa/security.md#pass-backend). |
+| Deployment | Kubernetes through a Helm chart: one instance per user by default, or one shared instance; one replica; tokens from a Secret. Agents run in the same cluster. |
+| Credential isolation | The deployment is the isolation: its passkeys are not used from a host `passless` at the same time, so profiles stay `same-user` (with their own store when there are several users) and no `isolated` profile is required. Sharing a store with a host remains possible with the races documented in [RAA security](../raa/security.md#pass-backend). |
 | Known limitation at the tag | The browser shares the daemon's UID. V1 is tagged as experimental with this documented; process separation is the first item of [RAA V2](raa-v2.md#v2-b-process-separation). |
 
 ```text
@@ -119,7 +124,19 @@ the mounted file). Revocation is an update of the Secret: it applies when the ku
 mount (about a minute), not on the next request as with `raa-gateway token revoke`. In-cluster
 traffic to the `Service` is plain HTTP; a service mesh or the `NetworkPolicy` above protects the
 token on the pod network until the gateway terminates TLS or validates short-lived tokens
-([V2-A](raa-v2.md#v2-a-principal-authenticator-and-workload-identity)).
+([V2-A](raa-v2.md#v2-a-identity-beyond-listed-subjects)).
+
+**Two modes, one chart.**
+
+- *One instance per user (default):* one Helm release per user, each with its own PVC, Secrets and
+  audit. The MCP gateway routes each user to their release. The only mode for users who do not trust
+  each other.
+- *Shared instance:* one release whose values list the users; each gets a profile, a store under
+  `/data` ([V1-L](#v1-l-one-store-per-user)) and an `[[oidc.users]]` entry. Memory is sized from
+  `max_sessions`, not from the number of users.
+
+Values cover the OIDC issuers, and the `NetworkPolicy` then lets the gateway fetch their JWKS and
+accepts ingress only from the MCP gateway.
 
 ## V1-I. Gateway fixes for clusters
 
@@ -137,19 +154,86 @@ token on the pod network until the gateway terminates TLS or validates short-liv
 - **Sessions per token.** The image and chart default `max_sessions_per_token` to 4, still bounded by
   `max_sessions`, so an agent with subagents is not refused with 429.
 
+## V1-K. OIDC behind an MCP gateway
+
+In progress on `feat/raa-oidc`.
+
+```text
+client ─OAuth─▶ MCP gateway ─Bearer <same access token>─▶ raa-gateway ─▶ profile of that user
+       ◀─ IdP ─┘ checks token, scope                      checks token again: signature (JWKS),
+                                                          issuer, audience, expiry, scope, subject
+```
+
+- `gateway.toml` lists issuers and their users; a subject that is not listed is refused:
+
+  ```toml
+  [[oidc]]
+  name = "idp"
+  issuer = "https://idp.example.com"
+  audiences = ["mcp-gateway"]
+  required_scopes = ["mcp_passless"]
+  # jwks_url: from the issuer's discovery document when absent
+
+  [[oidc.users]]
+  subject = "6f1c..."
+  profile = "alice"
+  server = "playwright"     # optional
+  ```
+
+- The external principal is `oidc:<name>:<sub>`, in both audits. The token is never logged.
+- A session belongs to its issuer and subject, so a client that refreshes its token keeps its
+  browser. Every request still needs a valid token.
+- Static tokens keep working next to it.
+- The MCP gateway must pass the caller's `Authorization` header through and keep sessions sticky
+  (`Mcp-Session-Id`).
+
+**Token replay.** MCP gateways often use one audience for all their backends, so any backend that
+receives a token could present it here. The scope required per MCP server is what stops that: a token
+issued for another server lacks `mcp_passless`. It does not help for tokens that hold every scope, as
+workload tokens often do: give agents tokens with only the scopes of the server they call, and forward
+tokens only to backends you trust. Removing the shared audience is
+[V2-A](raa-v2.md#v2-a-identity-beyond-listed-subjects).
+
+## V1-L. One store per user
+
+In progress on `feat/agent-profile-storage`.
+
+- `same-user` profiles may set `storage` in agents-only mode; roots must not overlap. With a desktop
+  daemon the rule stays as it is: `same-user` uses the human backend.
+- Rules, grants, session limits and operation budgets are already per profile. The daemon's audit is
+  one log, whose records name the profile and the external principal.
+- E2E: a passkey of one user cannot be listed, used or registered over from another user's profile.
+- Limit, documented in `docs/raa/security.md`: all users' stores, browsers and daemon sockets share one
+  UID, so a browser escape in one user's session reaches every user's passkeys until
+  [V2-B](raa-v2.md#v2-b-process-separation).
+
+## V1-M. Signed-in pages through Firecrawl
+
+Implemented on `feat/firecrawl-signed-in-scrape`: `passless_scrape` reads one page as Markdown with
+the browser's session, for sites the operator lists. The agent never sees the session. It stores
+nothing and needs no session broker, which stays in phase 5. In a shared instance, whoever runs
+Firecrawl can see every user's sessions.
+
 ## V1-J. Documentation and ADR
 
 - ADR 0015 amended to match V1 (token administration in the gateway, launch through the wrapper,
-  Kubernetes deployment, OIDC targeting service-account tokens); accepted at the release gate.
+  Kubernetes deployment, OIDC access tokens forwarded by an MCP gateway, a store per user); accepted
+  at the release gate.
 - `docs/raa/security.md`: with the shared UID, a browser escape reaches the daemon's administrative
   socket (it can launch principal sessions with any external principal) and, in compose, can rewrite
   `tokens.toml`; with the token file mounted read-only from a Secret it cannot mint tokens.
-- `docs/raa/clients.md`: agents in the same cluster.
+- `docs/raa/clients.md`: agents in the same cluster, and clients behind an MCP gateway.
 
 ## V1-G. Release gate
 
 - ADR 0015 accepted, threat model updated for V1.
 - Security review of all V1 changes.
+- OIDC negative tests: wrong issuer, audience, scope, signature or algorithm, expired token and
+  unlisted subject are refused.
+- Cross-user negative tests: with two users in one instance, neither can use the other's
+  `Mcp-Session-Id`, passkeys, browser session or grants, or read a page with the other's session.
+- End to end through a real MCP gateway: two users sign in as themselves, and a token refresh keeps
+  the browser.
 - Full agent E2E matrix, RAA smoke and compose tests pass; the chart installs on kind and passes the
   smoke checks.
 - Manual real-client matrix recorded.
@@ -159,13 +243,15 @@ token on the pod network until the gateway terminates TLS or validates short-liv
 ```text
 V1-A ─▶ V1-B ─────────────┐
 V1-C ─────────────────────┼─▶ V1-F ─┐
-V1-D ─▶ V1-E ─────────────┘         ├─▶ V1-J ─▶ V1-G ─▶ release
-V1-I ─────────────────────▶ V1-H ───┘
+V1-D ─▶ V1-E ─────────────┘         │
+V1-K, V1-L, V1-M ─┬───────▶ V1-H ───┼─▶ V1-J ─▶ V1-G ─▶ release
+V1-I ─────────────┘                 ┘
 ```
 
 ## Status
 
-V1-A to V1-F are implemented and merged (#677). V1-H to V1-J are planned. V1-G gate results so far:
+V1-A to V1-F are implemented and merged (#677). V1-K to V1-M are in progress. V1-H to V1-J are
+planned. V1-G gate results so far:
 
 | Check | Result |
 |---|---|
@@ -177,7 +263,7 @@ V1-A to V1-F are implemented and merged (#677). V1-H to V1-J are planned. V1-G g
 
 Open before tagging:
 
-- V1-H to V1-J.
+- V1-H to V1-M.
 - ADR 0015 acceptance.
 - First tag run of the image publishing jobs (push by digest, manifest, attestations, signature) and an arm64 smoke run, including the Chromium policy path of the arm64 browser.
 - Manual client matrix (Claude Code tool calls, Cursor, opencode), plus an agent in the same cluster
