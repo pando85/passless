@@ -108,9 +108,10 @@ machine: [deploy](../../docs/raa/deploy.md#your-password-store-pass-backend) and
 contrib/raa/smoke.sh           # local backend
 contrib/raa/smoke-pass.sh      # pass backend: git over SSH, two containers taking turns
 contrib/raa/smoke-compose.sh   # compose.yaml behind Caddy, both backends
+contrib/raa/smoke-oidc.sh      # users of Kanidm behind agentgateway, passkeys in Vault
 ```
 
-They need docker, node and openssl (`smoke-compose.sh` also curl and docker compose). Each builds
+They need docker, node and openssl (`smoke-compose.sh` and `smoke-oidc.sh` also curl, the first docker compose). Each builds
 the images, starts a test relying party (`https://rp-a.test`, from `tests/agent-e2e`) and, through
 the gateway with allowlisted tools only, creates a passkey and signs in; the relying party confirms
 that both ceremonies verified. `smoke.sh` then tries the browser's DevTools port, local files and
@@ -119,6 +120,9 @@ relying party, and fails if one loads. `smoke-pass.sh` also checks that the entr
 inputs.
 `smoke-compose.sh` goes through Caddy over HTTPS (`raa.localhost`, Caddy's own CA): redirects, 401,
 403 for a foreign `Origin`, the client address in the gateway audit, a chrome-devtools token, and
-the token labels in the daemon audit. `SMOKE_SKIP_BUILD=1` reuses existing images.
+the token labels in the daemon audit.
+`smoke-oidc.sh` logs two users in to Kanidm, checks that neither can use the other's passkeys or session
+and that a user without the scope is refused, then replaces the container and its volume and signs both
+in again. `SMOKE_SKIP_BUILD=1` reuses existing images.
 
 More: [agent docs](../../docs/agents/README.md), [raa-gateway](../../tools/raa-gateway/README.md).

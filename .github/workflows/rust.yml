@@ -376,6 +376,11 @@ jobs:
           SMOKE_SKIP_BUILD: 1
         run: contrib/raa/smoke-compose.sh
 
+      - name: Smoke test (users of Kanidm behind agentgateway, passkeys in Vault)
+        env:
+          SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke-oidc.sh
+
       - name: Show AppArmor denials
         if: failure()
         run: sudo dmesg 2>/dev/null | grep -i 'apparmor=.*DENIED' | tail -n 40 || true
