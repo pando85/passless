@@ -15,9 +15,6 @@
 # Any arguments are run instead (e.g. `docker run ... passless-raa passless config check`).
 set -euo pipefail
 
-# Compose sets it blank when .env does not, which the daemon refuses: for `pass` that is no key.
-[ -n "${PASSLESS_ENCRYPTION_KEY:-}" ] || unset PASSLESS_ENCRYPTION_KEY
-
 if [ $# -gt 0 ]; then
 	exec "$@"
 fi
@@ -208,6 +205,12 @@ esac
 
 if [ "${RAA_BACKEND:-}" != pass ] && [ -z "${PASSLESS_ENCRYPTION_KEY:-}" ]; then
 	die "PASSLESS_ENCRYPTION_KEY is not set: passkeys are stored encrypted with it. Create one with 'openssl rand -base64 32' and keep a copy: without it they are lost"
+fi
+
+# Compose sets it blank when .env does not, which the daemon refuses. Only for `pass`: elsewhere a
+# blank key is a missing one, not a choice to store passkeys unencrypted.
+if [ "${RAA_BACKEND:-}" = pass ] && [ -z "${PASSLESS_ENCRYPTION_KEY:-}" ]; then
+	unset PASSLESS_ENCRYPTION_KEY
 fi
 
 passless --agents-only &

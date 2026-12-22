@@ -213,6 +213,7 @@ pub async fn serve(
     for session in sessions {
         gateway.end(&session, EndReason::Shutdown).await;
     }
+    gateway.stores.stop(&gateway.config.wrapper).await;
     result
 }
 
@@ -377,27 +378,37 @@ impl Gateway {
     }
 
     /// Open the user's passkey store with the token of this request, if their provider is set to:
-    /// always for a `new_session`, else when it was opened a while ago.
+    /// always for a new session (`None`), else when it was opened a while ago.
     ///
     /// In its own task, so that a client that disconnects does not leave its state unknown.
     async fn open_store(
         self: &Arc<Self>,
         principal: &Principal,
         headers: &HeaderMap,
-        new_session: bool,
+        session: Option<&Arc<Session>>,
     ) -> bool {
         let Some(token) = bearer(headers).filter(|_| principal.unlocks_store()) else {
             return true;
         };
         let (gateway, principal, token) = (self.clone(), principal.clone(), token.to_string());
+        let session = session.cloned();
         let unlocked = tokio::spawn(async move {
             let unlocked = gateway
                 .stores
-                .unlock(&gateway.config.wrapper, &principal, &token, new_session)
+                .unlock(
+                    &gateway.config.wrapper,
+                    &principal,
+                    &token,
+                    session.is_none(),
+                )
                 .await;
             if let Err(e) = &unlocked {
                 let user = &principal.token_id;
                 log::error!("cannot open the passkey store of '{user}': {e}");
+            }
+            // Ended meanwhile, perhaps before this opened the store again.
+            if session.is_some_and(|session| session.is_closed()) {
+                gateway.close_store(&principal).await;
             }
             unlocked.is_ok()
         });
@@ -646,7 +657,7 @@ impl Gateway {
             if let Some(replaced) = replaced {
                 self.end(&replaced, EndReason::Replaced).await;
             }
-            if !self.open_store(&principal, headers, true).await {
+            if !self.open_store(&principal, headers, None).await {
                 drop(reservation);
                 self.close_store(&principal).await;
                 self.audit.log(
@@ -967,7 +978,9 @@ async fn post_mcp(
     };
     // Kept open while the user is active. A failure is logged; the store stays open until the last
     // unlock ends, and the session goes on.
-    gateway.open_store(&principal, &headers, false).await;
+    gateway
+        .open_store(&principal, &headers, Some(&session))
+        .await;
     let allowlist = gateway.config.allowlists.get(session.server);
     let refuse = |method: Option<&str>, outcome: &str| {
         gateway.audit.log(

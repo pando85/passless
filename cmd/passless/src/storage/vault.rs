@@ -40,8 +40,8 @@ use zeroize::Zeroizing;
 
 /// How long one unlock lasts at most; the Vault token's own TTL may end it earlier.
 pub const UNLOCK_TTL: Duration = Duration::from_secs(15 * 60);
-/// How long names and envelopes are cached. A sign-in also notices a deletion or a revocation at once,
-/// since it writes the counter.
+/// How long names and envelopes are cached. A sign-in that writes the counter also notices a deletion or
+/// a revocation at once; with `constant_signature_counter` nothing is written.
 pub const LIST_TTL: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SUBJECT_LEN: usize = 128;
@@ -247,7 +247,12 @@ impl VaultStorage {
     }
 
     fn store(&mut self, credential: &soft_fido2::Credential) -> Result<()> {
+        let known = self.names.contains_key(&credential.id);
         self.refresh_names()?;
+        // Deleted in Vault since it was read: an update must not create it again.
+        if known && !self.names.contains_key(&credential.id) {
+            return Err(VaultError::NotFound);
+        }
         let rp_id = validate_rp_id_for_storage(&credential.rp.id)
             .map_err(|e| VaultError::Invalid(e.to_string()))?;
         let id = &credential.id;
@@ -911,6 +916,7 @@ mod tests {
             .secrets
             .remove("alice/example.com:01010101");
         due(&mut store);
+        assert_eq!(store.store(&credential(1)), Err(VaultError::NotFound));
         assert_eq!(store.load(&[1; 4]).unwrap_err(), VaultError::NotFound);
         assert!(store.load(&[2; 4]).is_ok());
 

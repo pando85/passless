@@ -26,7 +26,7 @@ pub use tpm::TpmStorageAdapter;
 use soft_fido2::Result;
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use log::warn;
 
@@ -64,6 +64,19 @@ pub fn lock_shared_storage<S: ?Sized>(storage: &Mutex<S>) -> MutexGuard<'_, S> {
         storage.clear_poison();
         poisoned.into_inner()
     })
+}
+
+/// Like [`lock_shared_storage`], but `None` when the storage is in use.
+pub fn try_lock_shared_storage<S: ?Sized>(storage: &Mutex<S>) -> Option<MutexGuard<'_, S>> {
+    match storage.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(poisoned)) => {
+            warn!("credential storage lock was poisoned by a panicked thread; recovering");
+            storage.clear_poison();
+            Some(poisoned.into_inner())
+        }
+    }
 }
 
 /// Filter criteria for reading credentials

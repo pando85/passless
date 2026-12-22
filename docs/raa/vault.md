@@ -85,14 +85,14 @@ refuses static tokens for them.
 
 ## How it behaves
 
-- A store opens when its user starts a session, and locks when their last session ends or 15 minutes after
-  they were last active. Locking revokes the Vault token.
+- A store opens when its user starts a session, and locks when their last session ends, or 10 to 15
+  minutes after they were last active. Locking revokes the Vault token, which its `default` policy must allow.
 - While a store is open, the daemon keeps the list of passkeys and the encrypted passkeys for a minute.
   Within it, a sign-in reads nothing from Vault and only writes the signature counter. Private keys are
   decrypted for each use only.
 - A passkey deleted in Vault, or a Vault token revoked there, stops working at once: that write fails, and so
-  does the sign-in. A user disabled
-  at the identity provider loses their passkeys at most 15 minutes after their last access token expires.
+  does the sign-in. With `constant_signature_counter` nothing is written, and it can take a minute.
+- A user disabled at the identity provider loses their passkeys at most 15 minutes after their last access token expires.
 - If Vault does not answer, new sessions are refused (502, audit outcome `unlock_failed`; the reason is in the
   gateway's log).
 - Each passkey is one secret, `<prefix>/<user>/<site>:<credential ID>`. Vault's operators can see which sites a

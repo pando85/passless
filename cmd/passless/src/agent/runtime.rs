@@ -635,17 +635,13 @@ fn distinct_credential_count<'a>(
         }
         seen.push(ptr);
         // A store waiting for the network is left out rather than waited for.
-        let busy = || matches!(storage.try_lock(), Err(std::sync::TryLockError::WouldBlock));
-        if (0..20).all(|_| {
-            let busy = busy();
-            if busy {
-                std::thread::sleep(Duration::from_millis(5));
+        for _ in 0..20 {
+            if let Some(storage) = crate::storage::try_lock_shared_storage(storage) {
+                total += storage.count_credentials();
+                break;
             }
-            busy
-        }) {
-            continue;
+            std::thread::sleep(Duration::from_millis(5));
         }
-        total += crate::storage::lock_shared_storage(storage).count_credentials();
     }
     u32::try_from(total).unwrap_or(u32::MAX)
 }
@@ -2079,12 +2075,10 @@ impl AgentRuntime {
     pub fn cleanup_profile_caches(&self) {
         for profile in self.profiles.values().filter(|p| !p.backend.is_human()) {
             // A store in use, perhaps waiting for the network, must not delay the others.
-            if !matches!(
-                profile.backend.credential_storage.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ) {
-                crate::storage::lock_shared_storage(&profile.backend.credential_storage)
-                    .cleanup_expired_cache();
+            if let Some(mut storage) =
+                crate::storage::try_lock_shared_storage(&profile.backend.credential_storage)
+            {
+                storage.cleanup_expired_cache();
             }
             crate::pin_storage::lock_pin_storage(&profile.backend.pin_storage).cleanup_cache();
         }

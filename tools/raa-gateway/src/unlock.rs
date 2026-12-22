@@ -11,6 +11,7 @@ use crate::token::Principal;
 
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -28,8 +29,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Store {
     unlocked: Option<Instant>,
-    /// Set before the command starts: a failed one may have opened it.
-    maybe_open: bool,
+    /// The profile, set before the command starts: a failed one may have opened the store.
+    maybe_open: Option<String>,
     failed: Option<Instant>,
 }
 
@@ -39,6 +40,8 @@ pub struct Stores {
     /// A store's lock is held while its command runs: one user's unlock and lock never cross, and
     /// users do not wait for each other.
     stores: StdMutex<HashMap<String, Arc<Mutex<Store>>>>,
+    /// The gateway is stopping: nothing opens a store any more.
+    stopping: AtomicBool,
 }
 
 impl Stores {
@@ -61,6 +64,9 @@ impl Stores {
     ) -> Result<(), String> {
         let store = self.store(principal);
         let mut store = store.lock().await;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err("the gateway is stopping".to_string());
+        }
         let recent =
             |at: Option<Instant>, limit| at.is_some_and(|at: Instant| at.elapsed() < limit);
         if !new_session && recent(store.unlocked, UNLOCK_AGAIN) {
@@ -69,7 +75,7 @@ impl Stores {
         if recent(store.failed, RETRY) {
             return Err("the last attempt failed".to_string());
         }
-        store.maybe_open = true;
+        store.maybe_open = Some(principal.profile.clone());
         match run(wrapper, "unlock", &principal.profile, Some(token)).await {
             Ok(()) => {
                 store.unlocked = Some(Instant::now());
@@ -87,17 +93,33 @@ impl Stores {
     pub async fn lock(&self, wrapper: &Wrapper, principal: &Principal, in_use: impl Fn() -> bool) {
         let store = self.store(principal);
         let mut store = store.lock().await;
-        if in_use() || !store.maybe_open {
-            return;
+        if !in_use() {
+            close(wrapper, &principal.token_id, &mut store).await;
         }
-        store.unlocked = None;
-        store.maybe_open = false;
-        if let Err(e) = run(wrapper, "lock", &principal.profile, None).await {
-            log::warn!(
-                "the passkey store of '{}' could not be locked and locks by itself later: {e}",
-                principal.token_id
-            );
+    }
+
+    /// Lock every store, also those whose sessions are still ending or starting, and open no more.
+    pub async fn stop(&self, wrapper: &Wrapper) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let stores: Vec<_> = {
+            let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+            stores.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for (token_id, store) in stores {
+            close(wrapper, &token_id, &mut *store.lock().await).await;
         }
+    }
+}
+
+async fn close(wrapper: &Wrapper, token_id: &str, store: &mut Store) {
+    let Some(profile) = store.maybe_open.take() else {
+        return;
+    };
+    store.unlocked = None;
+    if let Err(e) = run(wrapper, "lock", &profile, None).await {
+        log::warn!(
+            "the passkey store of '{token_id}' could not be locked and locks by itself later: {e}"
+        );
     }
 }
 
@@ -135,4 +157,43 @@ async fn run(
     let error = String::from_utf8_lossy(&output.stderr);
     let error = error.trim().rsplit('\n').next().unwrap_or_default();
     Err(format!("{}: {error}", output.status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn stopping_locks_what_is_open_and_opens_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, log) = (dir.path().join("admin"), dir.path().join("log"));
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$3 $4\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let wrapper = Wrapper {
+            program,
+            with_access_tool: false,
+            pass_env: Vec::new(),
+        };
+        let alice = Principal {
+            token_id: "oidc:idp:alice-id".into(),
+            profile: "alice".into(),
+            server: None,
+            credential: crate::token::Credential::Oidc { unlock_store: true },
+        };
+        let stores = Stores::default();
+        stores.unlock(&wrapper, &alice, "t", true).await.unwrap();
+        stores.stop(&wrapper).await;
+        stores.stop(&wrapper).await;
+        assert!(stores.unlock(&wrapper, &alice, "t", true).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "unlock alice\nlock alice\n"
+        );
+    }
 }
