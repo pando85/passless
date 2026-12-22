@@ -39,7 +39,16 @@ token again (signature, issuer, audience, lifetime, scope) and ignores headers s
    profile = "bob"
    ```
 
-3. Restart the container.
+3. In `config.toml`, give each person's profile its own passkeys. Profiles without `storage` share the
+   daemon's, so one user could sign in with another's:
+
+   ```toml
+   [agents.profiles.alice.storage.local]
+   path = "/data/alice/fido2"
+   pin_path = "/data/alice/pin"
+   ```
+
+4. Restart the container.
 
 To find a user's subject, let them connect once: the refusal they see and the gateway's log name it.
 Being known to the identity provider gives no access until the subject is listed.
