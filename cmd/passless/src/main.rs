@@ -221,8 +221,14 @@ fn spawn_agent_runtime(
                 agents_only,
             ) {
                 Ok(runtime) => {
+                    let cleanup_interval = WorkerConfig::default().cache_cleanup_interval;
+                    let mut last_cleanup = std::time::Instant::now();
                     while !shutdown_for_runtime.load(Ordering::Relaxed) {
                         std::thread::sleep(std::time::Duration::from_millis(50));
+                        if last_cleanup.elapsed() >= cleanup_interval {
+                            runtime.cleanup_profile_caches();
+                            last_cleanup = std::time::Instant::now();
+                        }
                     }
                     runtime.shutdown();
                     Ok(())
@@ -408,11 +414,22 @@ fn main() {
         process::exit(agent::escalation_prompt::child_main());
     }
 
+    // SAFETY: nothing has started a thread yet.
+    unsafe { storage::envelope::take_env_keys() };
+
     // Run main logic and format errors cleanly
     if let Err(e) = run() {
         eprintln!("Error: {}", e.format_cli());
         process::exit(1);
     }
+}
+
+/// The cipher of the daemon's own `local` store, when a key is configured.
+fn daemon_store_cipher(
+    security: &passless_core::config::SecurityConfig,
+) -> Result<Option<storage::envelope::StoreCipher>> {
+    use storage::envelope::{DAEMON_STORE, KeyRing, StoreCipher};
+    Ok(KeyRing::load(security)?.map(|keys| StoreCipher::new(keys, DAEMON_STORE)))
 }
 
 fn run() -> Result<()> {
@@ -447,6 +464,14 @@ fn run() -> Result<()> {
     {
         let options = (*inspect_credentials, *by_rp, *output);
         return commands::crypto::audit(&mut args, options.0, options.1, options.2);
+    }
+
+    if let Some(Commands::Crypto {
+        action: passless_core::config::CryptoAction::EncryptStore { dry_run },
+    }) = &args.command
+    {
+        let dry_run = *dry_run;
+        return commands::encrypt_store::run(&mut args, dry_run);
     }
 
     // Handle subcommands first
@@ -702,13 +727,16 @@ fn run() -> Result<()> {
 
             match backend {
                 BackendConfig::Local { path } => {
+                    let cipher = daemon_store_cipher(&security_config)?;
                     let storage = LocalStorageAdapter::new_with_options(
                         path.clone().into(),
                         allow_storage_creation,
+                        cipher.clone(),
                     )?;
                     let boxed: Box<dyn CredentialStorage> = Box::new(storage);
                     let shared_storage = Arc::new(Mutex::new(boxed));
-                    let pin_storage_inner = LocalPinStorage::new(path.into());
+                    let pin_storage_inner =
+                        LocalPinStorage::new(path.into()).with_cipher(cipher)?;
                     let boxed_pin: Box<dyn crate::pin_storage::PinStorage> =
                         Box::new(pin_storage_inner);
                     let pin_storage = Arc::new(Mutex::new(boxed_pin));
@@ -933,11 +961,13 @@ fn run() -> Result<()> {
 
         match backend {
             BackendConfig::Local { path } => {
+                let cipher = daemon_store_cipher(&security_config)?;
                 let storage = LocalStorageAdapter::new_with_options(
                     path.clone().into(),
                     allow_storage_creation,
+                    cipher.clone(),
                 )?;
-                let pin_storage = LocalPinStorage::new(path.into());
+                let pin_storage = LocalPinStorage::new(path.into()).with_cipher(cipher)?;
                 let pin_storage = Arc::new(Mutex::new(pin_storage));
                 let service = AuthenticatorService::with_pin_storage(
                     storage,

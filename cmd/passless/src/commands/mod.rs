@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod custom;
 #[cfg(feature = "agent")]
 pub mod doctor;
+pub mod encrypt_store;
 #[cfg(feature = "agent")]
 pub mod firecrawl;
 #[cfg(feature = "agent")]

@@ -146,7 +146,8 @@ rp_id = "example.com"
 authenticate = "allow"
 ```
 
-- The daemon creates the directories of a `local` store when they are missing.
+- The daemon creates the directories of a `local` store when they are missing. Its files are plaintext
+  unless `encryption_key_file` is set: see [Encrypted local stores](../ENCRYPTED_LOCAL_STORE.md).
 - Registration, sign-in and account listing use only the profile's store. The rules are the same as for
   isolated profiles: roots must not overlap, and every backend works. A profile without `storage` still
   uses the daemon's backend, so give every person's profile one.

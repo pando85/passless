@@ -247,6 +247,27 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub enable_credential_backup: bool,
 
+    /// File with the 32-byte master key that encrypts `local` stores and their PIN state; empty: not encrypted.
+    /// Create it with `openssl rand -out FILE 32` and back it up apart from the store.
+    #[arg(
+        long = "encryption-key-file",
+        env = "PASSLESS_ENCRYPTION_KEY_FILE",
+        value_name = "FILE"
+    )]
+    #[serde(default)]
+    #[default(String::new())]
+    pub encryption_key_file: String,
+
+    /// The master key before a rotation: still opens records, no longer writes them.
+    #[arg(
+        long = "encryption-previous-key-file",
+        env = "PASSLESS_ENCRYPTION_PREVIOUS_KEY_FILE",
+        value_name = "FILE"
+    )]
+    #[serde(default)]
+    #[default(String::new())]
+    pub encryption_previous_key_file: String,
+
     /// Always require user verification for all operations
     /// - When PIN is set + pin.enforcement="required": requires PIN
     /// - When PIN is set + pin.enforcement="optional": depends on context
@@ -1398,6 +1419,13 @@ pub enum CryptoAction {
         /// Output format: plain or json
         #[arg(short = 'o', long, default_value = "plain")]
         output: OutputFormat,
+    },
+    /// Encrypt the configured `local` stores with `encryption_key_file`, or re-encrypt them after a
+    /// key rotation; stop Passless first
+    EncryptStore {
+        /// Report what would change, without writing
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 

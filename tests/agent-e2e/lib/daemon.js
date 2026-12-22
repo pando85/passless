@@ -297,6 +297,10 @@ async function startDaemon(env, o) {
       const dir = path.join(env.dirs.work, 'iso', profile, 'credentials');
       return walkFiles(dir).filter(f => f.endsWith('.bin')).map(f => path.relative(dir, f));
     },
+    /** The same files as absolute paths. */
+    profileStorePaths(profile) {
+      return walkFiles(path.join(env.dirs.work, 'iso', profile, 'credentials')).filter(f => f.endsWith('.bin'));
+    },
     /**
      * Stop the daemon. SIGTERM (the default, what `systemctl stop` sends) ends it at once; SIGINT runs its graceful
      * shutdown (leases closed and audited, `daemon.stop` recorded).
