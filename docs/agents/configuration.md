@@ -143,7 +143,7 @@ authenticate = "allow"
 - **This separates passkeys by policy, not by process.** All profiles run under the daemon's Unix user
   and share the files, the administrative socket and the audit log. Whoever gets code execution as that
   user, through one person's browser for example, reaches everyone's passkeys. The container is the
-  boundary: for people who do not trust each other, run one instance each.
+  boundary: share an instance only between people who trust each other.
 - `agent-admin credential delete` works on isolated profiles only. `credential list` shows the operator
   every profile's passkeys.
 
