@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.31.0](https://github.com/pando85/passless/tree/v0.31.0) - 2026-12-22
+
+### Breaking changes
+
+- The `passless-raa` container needs `PASSLESS_ENCRYPTION_KEY`, except with `RAA_BACKEND=pass`. Create
+  one with `openssl rand -base64 32` and keep a copy apart from the volume: without it the passkeys are
+  lost.
+- An existing `raa-data` volume must be encrypted once, with the key set and the container stopped:
+  `docker compose run --rm --no-deps raa passless crypto encrypt-store`. Back the volume up first
+  ([upgrading](https://github.com/pando85/passless/blob/v0.31.0/docs/raa/deploy.md)).
+
+The desktop authenticator is unchanged: encryption is optional there.
+
+### Added
+
+- Let same-user agent profiles have their own storage in agents-only daemons (#714) ([85b2745](https://github.com/pando85/passless/commit/85b27452fe396c1efda4228b0e00859a2cd112b1))
+- Accept OIDC access tokens in raa-gateway (#713) ([72ee95f](https://github.com/pando85/passless/commit/72ee95f06df45590f7b30c34ea00eaad17f15aaf))
+- Encrypt local stores and their PIN state (#717) ([ec53ee9](https://github.com/pando85/passless/commit/ec53ee9e91ca01ec4bd2171879392335f70d136b))
+- Keep each OIDC user's passkeys in Vault (#718) ([11aef64](https://github.com/pando85/passless/commit/11aef64930ade28e89d4485ae226fbdd4cd9ba4e))
+
+### Fixed
+
+- Keep raa-gateway sessions usable for remote clients (#712) ([a7b74bc](https://github.com/pando85/passless/commit/a7b74bc6320d09828821d01191fbbe2937ad637d))
+
+### Build
+
+- deps: Update Rust crate zbus to v6.8.0 (#705) ([d43a2f8](https://github.com/pando85/passless/commit/d43a2f8cd086a5eefa1fa9e34e43d0d82f6e375e))
+- deps: Update Rust crate libc to v0.2.192 (#706) ([86a88b0](https://github.com/pando85/passless/commit/86a88b016af51804089f2371bd224c1cafcee56f))
+- deps: Update Rust crate psl to v2.1.282 (#707) ([04cb06e](https://github.com/pando85/passless/commit/04cb06e5a70b1955e0d5ddb1f027c3ec8c8ec118))
+- deps: Update Rust crate notify-rust to v4.19.1 (#708) ([1624005](https://github.com/pando85/passless/commit/1624005632983ed8f93fa9971ebb01a5c74e9d0a))
+- deps: Update Rust crate tokio to v1.55.0 (#710) ([0eea846](https://github.com/pando85/passless/commit/0eea8464dafb1039e79e1a84f233566445c56b75))
+- deps: Update Rust crate git2 to 0.22 (#709) ([8a294fd](https://github.com/pando85/passless/commit/8a294fdeef4ce10f83db63b8d7f6617ed794176f))
+- deps: Update Rust crate cipher to v0.5.3 (#711) ([6d4231a](https://github.com/pando85/passless/commit/6d4231a781c68dcba953eaf92605126d983c8e8d))
+
 ## [v0.30.1](https://github.com/pando85/passless/tree/v0.30.1) - 2026-12-19
 
 ### Fixed
