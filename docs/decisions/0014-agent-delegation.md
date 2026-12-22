@@ -1223,6 +1223,8 @@ shared-UID case.
 1. Agent support is disabled by default.
 2. Every profile has exactly one identity mode.
 3. Same-user mode uses the existing human backend handle; it never reopens the human storage path.
+   In an agents-only daemon (ADR 0015), which has no human authenticator, a same-user profile may have
+   its own `storage`; invariants 3 and 19 then name that store instead.
 4. Isolated mode cannot obtain the human backend handle.
 5. Storage, key provider, verification provider and operation lock are selected as one backend
    unit.

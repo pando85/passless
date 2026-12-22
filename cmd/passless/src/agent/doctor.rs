@@ -590,8 +590,8 @@ pub fn build_profile_diagnostic_report(
         },
     });
 
-    // Only an isolated profile has a store of its own to hold a PIN; a same-user profile uses the
-    // human backend, and agent ceremonies carry no PIN. Its absence is not a failure there.
+    // An isolated profile always has a store of its own to hold a PIN; a same-user profile normally
+    // uses the human backend, and agent ceremonies carry no PIN. Its absence is not a failure there.
     let pin_storage_required = mode == AgentMode::Isolated;
     checks.push(DoctorCheck {
         name: "pin_storage".into(),
@@ -601,7 +601,7 @@ pub fn build_profile_diagnostic_report(
         } else if pin_storage_required {
             "PIN storage is not available".into()
         } else {
-            "not used: a same-user profile has no PIN store of its own (agent ceremonies carry no PIN)"
+            "not used: this same-user profile has no PIN store of its own (agent ceremonies carry no PIN)"
                 .into()
         },
     });
