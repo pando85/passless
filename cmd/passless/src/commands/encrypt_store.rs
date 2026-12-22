@@ -10,7 +10,7 @@ use crate::storage::envelope::{
     DAEMON_STORE, KeyRing, OpenError, Record, StoreCipher, is_envelope,
 };
 use crate::storage::index::{CredentialPathInfo, load_credential_paths};
-use crate::util::atomic_write_in_dir;
+use crate::util::{atomic_write_in_dir, remove_interrupted_writes};
 
 use passless_core::config::{AppConfig, Args, BackendConfig};
 use passless_core::error::{Error, Result};
@@ -70,7 +70,8 @@ pub fn run(args: &mut Args, dry_run: bool) -> Result<()> {
     }
     if failed > 0 {
         return Err(Error::Storage(format!(
-            "{failed} file(s) were left unchanged"
+            "{failed} file(s) were left unchanged. Passless does not start while one of them is not \
+             encrypted: restore it from a backup, or move it out of the store"
         )));
     }
     if !dry_run {
@@ -115,6 +116,22 @@ fn encrypt(store: &Store, keys: &Arc<KeyRing>, dry_run: bool) -> Result<Outcome>
         .map_err(|e| Error::Storage(e.to_string()))?;
     let mut paths = indexes.resolve_filter(&CredentialFilter::None, &store.credentials);
     paths.sort();
+    if !dry_run {
+        // They can hold unencrypted keys.
+        let sites = fs::read_dir(&store.credentials)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path());
+        for dir in sites.chain([store.credentials.clone()]) {
+            if !dir.exists() {
+                continue;
+            }
+            remove_interrupted_writes(&dir)
+                .map_err(|e| Error::Storage(format!("{}: {e}", dir.display())))?;
+        }
+    }
     for path in paths {
         let Some(named) = CredentialPathInfo::from_path(&path, "bin") else {
             continue;
@@ -216,6 +233,9 @@ mod tests {
         let impostor = root.join("example.com/ffff.bin");
         fs::write(&impostor, &plaintext).unwrap();
 
+        let interrupted = root.join("example.com/.tmp.1.01010101.bin");
+        fs::write(&interrupted, &plaintext).unwrap();
+
         let store = Store {
             name: DAEMON_STORE.to_string(),
             credentials: root.clone(),
@@ -232,6 +252,7 @@ mod tests {
 
         let first = encrypt(&store, &keyring(1, None), false).unwrap();
         assert_eq!((first.changed, first.failed.len()), (2, 1));
+        assert!(!interrupted.exists());
         assert_eq!(fs::read(&impostor).unwrap(), plaintext);
         fs::remove_file(&impostor).unwrap();
         let again = encrypt(&store, &keyring(1, None), false).unwrap();

@@ -377,10 +377,15 @@ fn guidance(report: &Report) -> Vec<&'static str> {
     if report.counts.signatures.contains_key("unknown_algorithm") {
         notes.push("[Check first] Unknown signature metadata found. Verify client compatibility and credential provenance before changing or deleting anything.");
     }
-    if report.backend == "local" && !report.counts.storage.contains_key("local_plaintext") {
+    let storage = |kind| report.counts.storage.contains_key(kind);
+    if report.backend == "local"
+        && storage("local_encrypted")
+        && !storage("local_plaintext")
+        && !storage("unreadable")
+    {
         notes.push("[Storage] Local credential files are encrypted with encryption_key_file. Keep a copy of that key apart from the store and its backups.");
     } else if report.backend == "local" {
-        notes.push("[Storage] Local credential files are not encrypted by Passless. Set encryption_key_file under [security], or prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
+        notes.push("[Storage] Some local credential files are not encrypted by Passless, or could not be checked. Set encryption_key_file under [security], or prefer the pass backend with a protected OpenPGP key; use full-disk encryption and secure backups.");
     } else {
         if report
             .counts

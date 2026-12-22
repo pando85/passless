@@ -78,15 +78,18 @@ impl LocalPinStorage {
             Zeroizing::new(state.to_json_bytes()?.to_vec()),
         );
 
-        let mut file = create_secure_file(&self.path).map_err(|e| {
-            warn!("Failed to create PIN state file: {}", e);
-            StatusCode::Other
-        })?;
-
-        file.write_all(&bytes).map_err(|e| {
-            warn!("Failed to write PIN state file: {}", e);
-            StatusCode::Other
-        })?;
+        // Replaced as a whole: a full disk or a power loss must not leave half a file.
+        let new = self.path.with_extension("json.new");
+        create_secure_file(&new)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&new, &self.path))
+            .map_err(|e| {
+                warn!("Failed to write PIN state file: {}", e);
+                StatusCode::Other
+            })?;
 
         debug!("PIN state saved successfully");
         Ok(())
