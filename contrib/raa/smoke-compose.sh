@@ -347,6 +347,7 @@ secrets:
 EOF
 	export RAA_PASS_GIT_URL=ssh://git@git.test/srv/store.git RAA_SECRETS_DIR=$secrets \
 		RAA_PASS_GIT_USER_NAME=raa-compose
+	export PASSLESS_ENCRYPTION_KEY= # as compose sets it when .env has none
 	start_stack "$run_id-pass" "$here/compose.yaml" "$here/compose.pass.yaml" \
 		"$work/compose.smoke.yaml" "$work/compose.smoke-pass.yaml"
 	dc logs raa 2>&1 | grep -E 'raa-entrypoint' || true
