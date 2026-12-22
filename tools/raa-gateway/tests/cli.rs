@@ -323,3 +323,26 @@ fn tokens_can_name_a_server() {
         ("cd", "p", "chrome-devtools")
     );
 }
+
+#[test]
+fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gateway.toml");
+    let text = "tokens = \"t\"\n[[oidc]]\nname = \"idp\"\nissuer = \"https://idp.example\"\n\
+                audiences = [\"mcp\"]\nrequired_scopes = [\"s\"]\n\
+                [[oidc.users]]\nsubject = \"a\"\nprofile = \"alice\"\n";
+    std::fs::write(&config, text).unwrap();
+    let printed = print_config(gateway().arg("serve").arg("--config").arg(&config));
+    assert_eq!(
+        printed["oidc"][0]["users"][0]["profile"].as_str(),
+        Some("alice")
+    );
+    std::fs::write(&config, text.replace("https:", "http:")).unwrap();
+    let output = gateway()
+        .args(["serve", "--print-config", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be an https URL"));
+}
