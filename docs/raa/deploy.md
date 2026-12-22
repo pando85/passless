@@ -183,5 +183,4 @@ docker compose up -d
 docker compose exec raa passless agent-admin audit verify
 ```
 
-The backup contains the passkeys of the `local` backend unencrypted: store it like the passkeys
-themselves. `caddy-data` needs no backup; Caddy obtains a new certificate.
+The passkeys in it are encrypted: keep `PASSLESS_ENCRYPTION_KEY` elsewhere, and never lose it. `caddy-data` needs no backup; Caddy obtains a new certificate.

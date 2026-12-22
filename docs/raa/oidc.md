@@ -80,7 +80,7 @@ backends:
       statefulMode: stateful
 ```
 
-Verified with agentgateway 1.7.0.
+`contrib/raa/smoke-oidc.sh` tests this setup with agentgateway 1.7.0 and Kanidm 1.12.4.
 
 ## Refusals
 
