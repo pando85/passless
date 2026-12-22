@@ -28,6 +28,7 @@ The desktop authenticator is unchanged: encryption is optional there.
 ### Fixed
 
 - Keep raa-gateway sessions usable for remote clients (#712) ([a7b74bc](https://github.com/pando85/passless/commit/a7b74bc6320d09828821d01191fbbe2937ad637d))
+- Let a sign-in proceed while an agent waits for the page (#720) ([251ff19](https://github.com/pando85/passless/commit/251ff19c4a76ac5b7e3115919de77081e4033619))
 
 ### Build
 
