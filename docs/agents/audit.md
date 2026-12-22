@@ -44,7 +44,7 @@ and the wildcard registration reasons, version 5 the pre-request fields below, v
 
 A principal session can carry an external principal: a label for a remote identity that the
 administrative client asserted when it launched the session (`LaunchPrincipal`). A remote access
-gateway sets it to `token:<token_id>` through `PASSLESS_AGENT_EXTERNAL_PRINCIPAL` (or
+gateway sets it to `token:<token_id>` or `oidc:<issuer name>:<subject>` through `PASSLESS_AGENT_EXTERNAL_PRINCIPAL` (or
 `--external-principal`) on `passless agent mcp playwright|chrome-devtools`, and every launch of the
 wrapper, a relaunch included, asserts it. A label is 1 to 128 bytes of printable ASCII without spaces
 and starts with a scheme and a `:`. Only the administrative interface accepts it; a principal

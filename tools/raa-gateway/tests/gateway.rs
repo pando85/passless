@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::TokenFile;
@@ -163,6 +164,7 @@ struct Options {
     allowed_origins: Vec<String>,
     trusted_proxies: TrustedProxies,
     backoff: BackoffConfig,
+    oidc: Oidc,
 }
 
 impl Default for Options {
@@ -178,6 +180,7 @@ impl Default for Options {
             allowed_origins: Vec::new(),
             trusted_proxies: TrustedProxies::default(),
             backoff: BackoffConfig::default(),
+            oidc: Oidc::default(),
         }
     }
 }
@@ -231,6 +234,7 @@ impl Gateway {
 
         let config = ServeConfig {
             tokens: tokens.clone(),
+            oidc: options.oidc,
             wrapper: Wrapper {
                 program: write_fake_wrapper(dir.path()),
                 with_access_tool: options.with_access_tool,
@@ -823,25 +827,34 @@ async fn caps_sessions_per_token() {
         ..Options::default()
     })
     .await;
-    let (first, _, _) = gateway.initialize(&gateway.alice).await;
-    gateway.initialize(&gateway.alice).await;
-    let over = gateway
-        .post(Some(&gateway.alice), None, &initialize(1))
-        .await;
-    assert_eq!(over.status, 429);
+    let (first, first_pid, _) = gateway.initialize(&gateway.alice).await;
+    let (second, _, _) = gateway.initialize(&gateway.alice).await;
     // The cap is per token.
-    gateway.initialize(&gateway.bob).await;
-
-    let deleted = gateway
-        .request("DELETE", Some(&gateway.alice), Some(&first), None)
+    let (other, _, _) = gateway.initialize(&gateway.bob).await;
+    // The first is now the one used last.
+    let used = gateway
+        .post(Some(&gateway.alice), Some(&first), &tools_list(2))
         .await;
-    assert_eq!(deleted.status, 204);
-    gateway.initialize(&gateway.alice).await;
+    assert_eq!(used.status, 200);
+
+    let (third, _, _) = gateway.initialize(&gateway.alice).await;
+    for (token, session, status) in [
+        (&gateway.alice, &first, 200),
+        (&gateway.alice, &second, 404),
+        (&gateway.alice, &third, 200),
+        (&gateway.bob, &other, 200),
+    ] {
+        let reply = gateway
+            .post(Some(token), Some(session), &tools_list(3))
+            .await;
+        assert_eq!(reply.status, status);
+    }
+    assert!(!process_gone(first_pid));
     assert!(
         gateway
             .audit_lines()
             .iter()
-            .any(|line| line["outcome"] == "session_limit")
+            .any(|line| line["event"] == "session_end" && line["outcome"] == "replaced")
     );
     gateway.stop().await;
 }
@@ -854,17 +867,14 @@ async fn caps_sessions_on_the_gateway() {
         ..Options::default()
     })
     .await;
-    let (first, _, _) = gateway.initialize(&gateway.alice).await;
+    gateway.initialize(&gateway.alice).await;
     gateway.initialize(&gateway.alice).await;
     gateway.initialize(&gateway.bob).await;
     // Bob is under his own cap, the gateway is full.
     let over = gateway.post(Some(&gateway.bob), None, &initialize(1)).await;
     assert_eq!(over.status, 503, "{}", over.text());
-    // Alice is over both: the per-token cap answers.
-    let over = gateway
-        .post(Some(&gateway.alice), None, &initialize(1))
-        .await;
-    assert_eq!(over.status, 429);
+    // Alice is at her cap: a new session replaces one, so the full gateway takes it.
+    let (first, _, _) = gateway.initialize(&gateway.alice).await;
     let deleted = gateway
         .request("DELETE", Some(&gateway.alice), Some(&first), None)
         .await;
@@ -876,13 +886,7 @@ async fn caps_sessions_on_the_gateway() {
         .filter(|line| line["event"] == "refusal")
         .map(|line| (line["token_id"].clone(), line["outcome"].clone()))
         .collect();
-    assert_eq!(
-        outcomes,
-        [
-            (json!("bob"), json!("gateway_session_limit")),
-            (json!("alice"), json!("session_limit")),
-        ]
-    );
+    assert_eq!(outcomes, [(json!("bob"), json!("gateway_session_limit"))]);
     gateway.stop().await;
 }
 
@@ -1654,5 +1658,366 @@ async fn backoff_follows_forwarded_for_from_trusted_proxies() {
     assert!(audit.iter().any(|line| line["event"] == "auth_backoff"
         && line["outcome"] == "blocked"
         && line["client"] == "203.0.113.7"));
+    gateway.stop().await;
+}
+
+/// An identity provider on loopback: discovery and one signing key, replaced by `rotate`.
+struct Idp {
+    issuer: String,
+    key: std::sync::Mutex<(String, p256::SecretKey)>,
+    fetches: std::sync::atomic::AtomicUsize,
+}
+
+fn new_key() -> p256::SecretKey {
+    use rand::RngCore;
+    loop {
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        if let Ok(key) = p256::SecretKey::from_slice(&bytes) {
+            return key;
+        }
+    }
+}
+
+impl Idp {
+    async fn start() -> Arc<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp = Arc::new(Self {
+            issuer: format!("http://{}/idp", listener.local_addr().unwrap()),
+            key: std::sync::Mutex::new(("key-1".into(), new_key())),
+            fetches: Default::default(),
+        });
+        let served = idp.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let n = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                let body = if request.contains("/.well-known/openid-configuration") {
+                    json!({ "issuer": served.issuer, "jwks_uri": format!("{}/keys", served.issuer) })
+                } else {
+                    served
+                        .fetches
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    json!({ "keys": [{ "kty": "unknown" }, served.jwk()] })
+                }
+                .to_string();
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        idp
+    }
+
+    fn jwk(&self) -> Value {
+        use base64::Engine;
+        let (kid, key) = &*self.key.lock().unwrap();
+        let point = key.public_key().to_sec1_bytes();
+        let text = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        json!({ "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": kid,
+            "x": text(&point[1..33]), "y": text(&point[33..65]) })
+    }
+
+    fn oidc(&self) -> Oidc {
+        let user = |subject: &str, profile: &str| UserSettings {
+            subject: subject.into(),
+            profile: profile.into(),
+            server: None,
+        };
+        Oidc::new(vec![IssuerSettings {
+            name: "idp".into(),
+            issuer: self.issuer.clone(),
+            audiences: vec!["mcp-gateway".into()],
+            required_scopes: vec!["mcp_passless".into()],
+            jwks_url: None,
+            users: vec![user("alice-id", "alice"), user("bob-id", "bob")],
+        }])
+        .unwrap()
+    }
+
+    /// A valid access token of `subject` with `changes` laid over its claims (null removes one).
+    fn token(&self, subject: &str, changes: Value) -> String {
+        let (kid, key) = &*self.key.lock().unwrap();
+        self.sign(kid, key, subject, changes)
+    }
+
+    fn sign(&self, kid: &str, key: &p256::SecretKey, subject: &str, changes: Value) -> String {
+        use p256::pkcs8::EncodePrivateKey;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = json!({ "iss": self.issuer, "sub": subject, "aud": "mcp-gateway",
+            "iat": now, "nbf": now, "exp": now + 900, "scope": "mcp_passless",
+            "jti": rand::random::<u64>().to_string() });
+        for (name, value) in changes.as_object().into_iter().flatten() {
+            if value.is_null() {
+                claims.as_object_mut().unwrap().remove(name);
+            } else {
+                claims[name] = value.clone();
+            }
+        }
+        let header = jsonwebtoken::Header {
+            kid: Some(kid.into()),
+            ..jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256)
+        };
+        let der = key.to_pkcs8_der().unwrap();
+        jsonwebtoken::encode(
+            &header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_ec_der(der.as_bytes()),
+        )
+        .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn access_tokens_select_the_users_profile_and_keep_the_session() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        ..Options::default()
+    })
+    .await;
+    let (alice, _, info) = gateway.initialize(&idp.token("alice-id", json!({}))).await;
+    assert_eq!(info["argv"], "agent mcp playwright --profile alice");
+    assert_eq!(info["principal"], "oidc:idp:alice-id");
+    let (bob, _, info) = gateway.initialize(&idp.token("bob-id", json!({}))).await;
+    assert_eq!(info["argv"], "agent mcp playwright --profile bob");
+
+    // A refreshed token continues the session; another user's does not reach it.
+    let refreshed = idp.token("alice-id", json!({}));
+    let list = |token: String, session: String| {
+        let gateway = &gateway;
+        async move {
+            gateway
+                .post(Some(&token), Some(&session), &tools_list(2))
+                .await
+                .status
+        }
+    };
+    assert_eq!(list(refreshed.clone(), alice.clone()).await, 200);
+    assert_eq!(list(refreshed, bob.clone()).await, 404);
+    let stolen = idp.token("bob-id", json!({}));
+    assert_eq!(list(stolen.clone(), alice.clone()).await, 404);
+    let deleted = gateway
+        .request("DELETE", Some(&stolen), Some(&alice), None)
+        .await;
+    assert_eq!(deleted.status, 404);
+    // Nor do static tokens, which keep working beside it.
+    assert_eq!(list(gateway.alice.clone(), alice.clone()).await, 404);
+    gateway.initialize(&gateway.alice).await;
+    assert_eq!(
+        list(idp.token("alice-id", json!({})), alice).await,
+        200,
+        "the owner's session is unaffected"
+    );
+    let audit = std::fs::read_to_string(&gateway.audit).unwrap();
+    assert!(audit.contains("\"token_id\":\"oidc:idp:alice-id\""));
+    assert_eq!(idp.fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_access_tokens_not_meant_for_it() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        // One wrong static token locks a client out; access tokens must not count.
+        backoff: BackoffConfig {
+            after: 1,
+            initial: Duration::from_secs(60),
+            max: Duration::from_secs(60),
+            ..BackoffConfig::default()
+        },
+        ..Options::default()
+    })
+    .await;
+    let good = idp.token("alice-id", json!({}));
+    let parts: Vec<&str> = good.split('.').collect();
+    use base64::Engine;
+    let b64 =
+        |value: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string());
+    let hmac = jsonwebtoken::encode(
+        &jsonwebtoken::Header {
+            kid: Some("key-1".into()),
+            ..jsonwebtoken::Header::default()
+        },
+        &json!({ "iss": idp.issuer, "sub": "alice-id", "aud": "mcp-gateway",
+            "exp": 4_000_000_000u64, "scope": "mcp_passless" }),
+        &jsonwebtoken::EncodingKey::from_secret(idp.jwk()["x"].as_str().unwrap().as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    let cases = [
+        (
+            idp.token("alice-id", json!({ "exp": 1_000_000 })),
+            401,
+            "expired_token",
+        ),
+        (
+            idp.token("alice-id", json!({ "exp": null })),
+            401,
+            "missing_claim",
+        ),
+        (
+            idp.token("alice-id", json!({ "nbf": 4_000_000_000u64 })),
+            401,
+            "token_not_yet_valid",
+        ),
+        (
+            idp.token("alice-id", json!({ "aud": "grafana" })),
+            401,
+            "wrong_audience",
+        ),
+        (
+            idp.token("alice-id", json!({ "aud": null })),
+            401,
+            "missing_claim",
+        ),
+        (
+            idp.token("alice-id", json!({ "iss": "https://other.example" })),
+            401,
+            "unknown_issuer",
+        ),
+        (
+            idp.sign("key-1", &new_key(), "alice-id", json!({})),
+            401,
+            "bad_signature",
+        ),
+        (
+            idp.sign("key-9", &new_key(), "alice-id", json!({})),
+            401,
+            "unknown_key",
+        ),
+        (
+            format!(
+                "{}.{}.{}",
+                parts[0],
+                b64(json!({ "iss": idp.issuer, "sub": "bob-id",
+            "aud": "mcp-gateway", "exp": 4_000_000_000u64, "scope": "mcp_passless" })),
+                parts[2]
+            ),
+            401,
+            "bad_signature",
+        ),
+        (
+            format!("{}.{}.", b64(json!({ "alg": "none" })), parts[1]),
+            401,
+            "malformed_token",
+        ),
+        (hmac, 401, "algorithm_not_allowed"),
+        // Another backend behind the same MCP gateway replays the token it received.
+        (
+            idp.token("alice-id", json!({ "scope": "mcp_grafana mcp_passless_x" })),
+            403,
+            "insufficient_scope",
+        ),
+        (
+            idp.token("alice-id", json!({ "scope": null })),
+            403,
+            "insufficient_scope",
+        ),
+        (
+            idp.token("mallory-id", json!({})),
+            403,
+            "unassigned_subject",
+        ),
+        // An identity asserted beside the token is never read.
+        (
+            idp.token(
+                "mallory-id",
+                json!({ "preferred_username": "alice", "profile": "alice" }),
+            ),
+            403,
+            "unassigned_subject",
+        ),
+    ];
+    for (token, status, outcome) in &cases {
+        let reply = gateway
+            .request_with(
+                "POST",
+                Some(token),
+                None,
+                Some(&initialize(1)),
+                &["X-Forwarded-User: alice-id", "X-Forwarded-For: 192.0.2.7"],
+            )
+            .await;
+        assert_eq!(reply.status, *status, "{outcome}: {}", reply.text());
+        let audit = std::fs::read_to_string(&gateway.audit).unwrap();
+        let last: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"], "auth_failure", "{outcome}");
+        assert_eq!(last["outcome"], *outcome);
+        assert!(!audit.contains(token.as_str()), "the token is never logged");
+    }
+    let unassigned = gateway
+        .post(
+            Some(&idp.token("mallory-id", json!({}))),
+            None,
+            &initialize(1),
+        )
+        .await;
+    assert!(unassigned.text().contains("'mallory-id'"));
+    gateway.initialize(&good).await;
+
+    // A client locked out for wrong static tokens does not lock out the users behind it.
+    assert_eq!(
+        gateway
+            .post(Some("wrong"), None, &initialize(1))
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        gateway
+            .post(Some("wrong"), None, &initialize(1))
+            .await
+            .status,
+        429
+    );
+    gateway.initialize(&idp.token("bob-id", json!({}))).await;
+    // Unknown key IDs did not make it fetch the keys each time.
+    assert_eq!(idp.fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_identity_provider_fails_closed() {
+    let idp = Idp::start().await;
+    let token = idp.token("alice-id", json!({}));
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let gateway = Gateway::start(Options {
+        oidc: Oidc::new(vec![IssuerSettings {
+            name: "idp".into(),
+            issuer: idp.issuer.clone(),
+            audiences: vec!["mcp-gateway".into()],
+            required_scopes: Vec::new(),
+            jwks_url: Some(format!("http://127.0.0.1:{port}/keys")),
+            users: Vec::new(),
+        }])
+        .unwrap(),
+        ..Options::default()
+    })
+    .await;
+    assert_eq!(
+        gateway
+            .post(Some(&token), None, &initialize(1))
+            .await
+            .status,
+        503
+    );
+    // Static tokens do not depend on it.
+    gateway.initialize(&gateway.alice).await;
     gateway.stop().await;
 }

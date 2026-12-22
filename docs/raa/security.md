@@ -36,7 +36,8 @@ A token is a bearer secret bound to one profile and one browser server. With it 
 - sign in, or register, at the sites the profile's rules `allow`, as the passkey's user.
 
 It does not grant the daemon's administrative interface, the configuration, or a shell. Tokens have
-no expiry: rotate them yourself.
+no expiry: rotate them yourself, or use an identity provider's
+[access tokens](oidc.md) instead.
 
 The gateway stores only each token's SHA-256. It checks `Origin` (403 before authentication when not
 in `allowed_origins`), and after `backoff.after` wrong tokens from one address it answers 429 for a

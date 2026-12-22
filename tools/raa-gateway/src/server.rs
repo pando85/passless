@@ -15,7 +15,9 @@ use crate::audit::{Audit, Event, Extra};
 use crate::backoff::{
     Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
 };
+use crate::oidc::{Oidc, Refused};
 use crate::session::{BridgeError, Session, Wrapper, short};
+use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
 
 use std::collections::HashMap;
@@ -83,6 +85,8 @@ pub fn strip_client_capabilities(message: &mut Value) {
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
     pub tokens: PathBuf,
+    /// Identity providers whose access tokens are accepted besides the static tokens.
+    pub oidc: Oidc,
     pub wrapper: Wrapper,
     /// The server of tokens that do not name one.
     pub server: McpServer,
@@ -156,6 +160,7 @@ enum EndReason {
     Idle,
     Revoked,
     Exited,
+    Replaced,
     InitializeFailed,
     Shutdown,
 }
@@ -167,6 +172,7 @@ impl EndReason {
             Self::Idle => "idle_timeout",
             Self::Revoked => "token_revoked",
             Self::Exited => "wrapper_exited",
+            Self::Replaced => "replaced",
             Self::InitializeFailed => "initialize_failed",
             Self::Shutdown => "gateway_shutdown",
         }
@@ -217,17 +223,37 @@ impl Gateway {
     }
 
     /// Hold a place for a new session of `principal`, within both session limits.
-    fn reserve(&self, principal: &Principal) -> Result<Reservation<'_>, Response> {
+    ///
+    /// A token at its limit gives up its longest idle session, which the caller must end: a
+    /// client that exited without `DELETE` does not lock its token out until the idle timeout.
+    fn reserve(
+        &self,
+        principal: &Principal,
+    ) -> Result<(Reservation<'_>, Option<Arc<Session>>), Response> {
         let refusal = {
-            let sessions = self.lock_sessions();
+            let mut sessions = self.lock_sessions();
             let mut starting = self.lock_starting();
             let mine = sessions
                 .values()
                 .filter(|session| session.principal.token_id == principal.token_id)
                 .count()
                 + starting.get(&principal.token_id).copied().unwrap_or(0);
-            let all = sessions.len() + starting.values().sum::<usize>();
-            if mine >= self.config.max_sessions_per_token {
+            let full = mine >= self.config.max_sessions_per_token;
+            let replaced = full
+                .then(|| {
+                    sessions
+                        .values()
+                        .filter(|session| session.principal.token_id == principal.token_id)
+                        // Not one that is still initializing.
+                        .filter(|session| session.protocol_version().is_some())
+                        .filter_map(|session| Some((session.idle_for()?, session)))
+                        .max_by_key(|(idle, _)| *idle)
+                        .map(|(_, session)| session.id.clone())
+                })
+                .flatten();
+            let all =
+                sessions.len() + starting.values().sum::<usize>() - usize::from(replaced.is_some());
+            if full && replaced.is_none() {
                 (
                     "session_limit",
                     StatusCode::TOO_MANY_REQUESTS,
@@ -241,10 +267,14 @@ impl Gateway {
                 )
             } else {
                 *starting.entry(principal.token_id.clone()).or_default() += 1;
-                return Ok(Reservation {
+                let reservation = Reservation {
                     gateway: self,
                     token_id: principal.token_id.clone(),
-                });
+                };
+                let replaced = replaced.and_then(|id| sessions.remove(&id));
+                // Released before the reservation can be dropped, which locks `starting`.
+                drop(starting);
+                return Ok((reservation, replaced));
             }
         };
         let (outcome, status, message) = refusal;
@@ -356,6 +386,14 @@ impl Gateway {
         session_id: Option<&str>,
     ) -> Result<Principal, Response> {
         let client_text = client.to_string();
+        // Access tokens stay out of the back-off, in both directions. It slows down guessing, and a
+        // signature cannot be guessed; behind an MCP gateway all users share one address, where one
+        // client's stale token must not lock out the others.
+        if let Some(token) = bearer(headers)
+            && let Some(verified) = self.config.oidc.verify(token).await
+        {
+            return verified.map_err(|refused| self.refuse_access_token(&refused, &client_text));
+        }
         let throttle = |throttled: Throttled| {
             let secs = retry_after_secs(throttled.retry_after);
             if throttled.first {
@@ -381,7 +419,7 @@ impl Gateway {
         }
         let tokens = self.load_tokens().await?;
         if let Some(session) = session_id.and_then(|id| self.find(id))
-            && !tokens.contains(&session.principal.token_id, &session.principal.sha256)
+            && tokens.revoked(&session.principal)
         {
             self.end(&session, EndReason::Revoked).await;
         }
@@ -429,6 +467,55 @@ impl Gateway {
         Err(unauthorized())
     }
 
+    /// Audit a refused access token and answer: `401` makes the client get a new one, `403` tells it
+    /// that a new one would not help.
+    fn refuse_access_token(&self, refused: &Refused, client: &str) -> Response {
+        self.audit.log_with(
+            Event::AuthFailure,
+            refused.principal(),
+            None,
+            None,
+            None,
+            refused.outcome(),
+            Extra {
+                client: Some(client),
+                ..Extra::default()
+            },
+        );
+        log::warn!("access token refused for {client}: {refused}");
+        let (status, challenge, text) = match refused {
+            Refused::Invalid(_) => (
+                StatusCode::UNAUTHORIZED,
+                Some("Bearer error=\"invalid_token\""),
+                "invalid or expired access token".to_string(),
+            ),
+            Refused::Scope { .. } => (
+                StatusCode::FORBIDDEN,
+                Some("Bearer error=\"insufficient_scope\""),
+                refused.to_string(),
+            ),
+            Refused::Unassigned { .. } => (StatusCode::FORBIDDEN, None, refused.to_string()),
+            Refused::Unavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                "the identity provider's keys are unavailable; retry later".to_string(),
+            ),
+        };
+        let mut response = (
+            status,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response();
+        if let Some(challenge) = challenge {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(challenge),
+            );
+        }
+        response
+    }
+
     /// The gates in front of every `/mcp` request but `GET`: origin, then authentication.
     async fn admit(
         &self,
@@ -470,10 +557,14 @@ impl Gateway {
     ) -> Response {
         strip_client_capabilities(&mut message);
         let session = {
-            let reservation = match self.reserve(&principal) {
-                Ok(reservation) => reservation,
+            let (reservation, replaced) = match self.reserve(&principal) {
+                Ok(reserved) => reserved,
                 Err(response) => return response,
             };
+            // Ended first: the daemon limits a profile's sessions too.
+            if let Some(replaced) = replaced {
+                self.end(&replaced, EndReason::Replaced).await;
+            }
             let id = new_session_id();
             // Spawned without the sessions lock: other sessions are served meanwhile.
             let spawned = Session::spawn(
@@ -844,6 +935,12 @@ async fn post_mcp(
 
     match gateway.forward(&session, message, id.clone()).await {
         Ok(mut response) => {
+            if method == "tools/call"
+                && session.server == McpServer::Playwright
+                && let Some(workdir) = session.workdir()
+            {
+                inline_snapshots(&mut response, &workdir);
+            }
             if method == "tools/list" {
                 let removed = allowlist.filter_tools_list(&mut response);
                 if removed > 0 {
@@ -891,9 +988,9 @@ async fn reap(gateway: Arc<Gateway>) {
         let tokens = gateway.load_tokens().await.ok();
         let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
         for session in sessions {
-            let revoked = tokens.as_ref().is_some_and(|tokens| {
-                !tokens.contains(&session.principal.token_id, &session.principal.sha256)
-            });
+            let revoked = tokens
+                .as_ref()
+                .is_some_and(|tokens| tokens.revoked(&session.principal));
             let reason = if revoked {
                 EndReason::Revoked
             } else if session.has_exited() {

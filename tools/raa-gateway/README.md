@@ -52,7 +52,7 @@ audit_log = "/var/log/raa-gateway/audit.jsonl"
 listen = "127.0.0.1:8080"
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900
-max_sessions_per_token = 1       # over it: 429
+max_sessions_per_token = 1       # over it: the longest idle one is replaced
 max_sessions = 32                # all tokens together; over it: 503
 allowed_origins = ["https://claude.ai"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
@@ -66,7 +66,20 @@ window_secs = 900    # failures are forgotten this long after the last one
 
 [allowlist]          # replaces a server's default list
 chrome-devtools = ["list_pages", "navigate_page", "take_snapshot", "click", "fill"]
+
+[[oidc]]             # accept an identity provider's access tokens (file only)
+name = "idp"
+issuer = "https://idp.example/oauth2/openid/mcp"
+audiences = ["mcp"]
+required_scopes = ["mcp_passless"]
+
+[[oidc.users]]
+subject = "5f0c1a2e-..."
+profile = "alice"    # `server` is optional, as for a token
 ```
+
+`[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md). In the audit
+log its users appear in `token_id` as `oidc:<name>:<subject>`; "token" below means them too.
 
 `--allow-tool [SERVER:]NAME` (`RAA_GATEWAY_ALLOW_TOOLS`, comma-separated) does the same from the
 command line; a name without `SERVER:` belongs to the default server.
@@ -97,6 +110,17 @@ Navigation URLs (`browser_navigate.url`, `browser_tabs.url`, `navigate_page.url`
 hex or short IPv4, trailing dots, case, user info). Refused calls get -32602 and an audit
 `refusal` with outcome `url_refused`. The check sees only the URL in the call: a redirect, or a
 DNS name that resolves to a local address, is not caught; block those in the browser policy.
+
+## Sessions
+
+A token at `max_sessions_per_token` that sends `initialize` again gets a new session in place of
+its longest idle one (audit `session_end`, outcome `replaced`), so a client that exited without
+`DELETE` is not locked out. It gets 429 only while every session of the token has a request in
+flight. Clients that share a token over the limit end each other's sessions: give each its own.
+
+A Playwright MCP snapshot taken after an action is written to a file and answered with a link; the
+gateway puts the content (up to 4 MiB) in the response instead. Not for profiles whose MCP server
+runs inside the principal session.
 
 ## Wrapper processes
 
@@ -129,7 +153,7 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   without a method (a response to a server request) gets 400. Each is audited as a `refusal`
   (`method_not_allowed`, `already_initialized`, `notification_dropped`, `no_method`). The client
   capabilities `roots`, `sampling` and `elicitation` are removed from `initialize`.
-- Authentication back-off: after `after` wrong bearer tokens from one client address, the client
+- Authentication back-off (static tokens only): after `after` wrong bearer tokens from one client address, the client
   waits `initial_ms`, doubled per further failure up to `max_secs`; while it waits every request
   gets 429 with `Retry-After`, without its token being checked. The check, the token comparison
   and the failure count are one atomic step, so concurrent requests get no extra guesses. Missing
