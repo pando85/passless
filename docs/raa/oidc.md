@@ -103,5 +103,5 @@ Verified with agentgateway 1.7.0.
 - Keys are refreshed every 10 minutes and when a token names an unknown one; if the provider does not
   answer, the last ones are used for up to an hour.
 - Users of one container are separated by profile, not by process
-  ([RAA security](security.md#the-trust-boundary-is-the-container)). Users who do not trust each other
-  need a container each.
+  ([RAA security](security.md#the-trust-boundary-is-the-container)). Share a container only
+  between users who trust each other.
