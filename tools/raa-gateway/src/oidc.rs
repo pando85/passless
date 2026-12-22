@@ -14,7 +14,7 @@ use crate::token::{Credential, Principal};
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -36,6 +36,8 @@ const KEYS_MAX_AGE: Duration = Duration::from_secs(3600);
 const FETCH_INTERVAL: Duration = Duration::from_secs(10);
 /// The same while the keys in hand still work: a provider that is down delays few requests.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a user whose key is known waits for newer ones.
+const REFRESH_WAIT: Duration = Duration::from_secs(2);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const FETCH_MAX_BYTES: u64 = 256 * 1024;
 /// The daemon's bound on an external principal, `oidc:<name>:<subject>`.
@@ -144,13 +146,24 @@ pub struct Oidc {
 #[derive(Debug)]
 struct Issuer {
     settings: IssuerSettings,
-    keys: Mutex<Keys>,
+    keys: Arc<KeyCache>,
+}
+
+/// A provider's keys. Fetched in a task of its own, so that a client that disconnects cannot throw
+/// the result away.
+#[derive(Debug, Default)]
+struct KeyCache {
+    keys: StdMutex<Keys>,
+    /// Held while fetching: concurrent requests wait for one fetch.
+    fetching: Mutex<()>,
 }
 
 #[derive(Debug, Default)]
 struct Keys {
     set: Option<(Arc<JwkSet>, Instant)>,
     last_attempt: Option<Instant>,
+    /// Why the last attempt failed.
+    failure: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,6 +189,24 @@ impl Oidc {
                 return Err(format!("oidc: issuer {} is listed twice", issuer.issuer));
             }
         }
+        // An open store serves its profile, so nobody else may use that profile.
+        let users = || issuers.iter().flat_map(|issuer| &issuer.users);
+        for user in issuers
+            .iter()
+            .filter(|i| i.unlock_store)
+            .flat_map(|i| &i.users)
+        {
+            if users()
+                .filter(|other| other.profile == user.profile)
+                .count()
+                > 1
+            {
+                return Err(format!(
+                    "oidc: profile '{}' has more than one user: with unlock_store each needs their own",
+                    user.profile
+                ));
+            }
+        }
         for issuer in &issuers {
             if issuer.required_scopes.is_empty() {
                 log::warn!(
@@ -194,11 +225,19 @@ impl Oidc {
                     .into_iter()
                     .map(|settings| Issuer {
                         settings,
-                        keys: Mutex::default(),
+                        keys: Arc::default(),
                     })
                     .collect(),
             ),
         })
+    }
+
+    /// Whether `profile` belongs to a user whose access token opens its store.
+    pub fn unlocks_profile(&self, profile: &str) -> bool {
+        self.issuers
+            .iter()
+            .filter(|issuer| issuer.settings.unlock_store)
+            .any(|issuer| issuer.settings.users.iter().any(|u| u.profile == profile))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -333,53 +372,79 @@ impl Issuer {
     /// The provider's key for a token, fetching the keys when they are missing, old or do not
     /// include it (the provider rotated them).
     async fn key(&self, kid: Option<&str>, algorithm: Algorithm) -> Result<DecodingKey, Refused> {
-        // Held while fetching: concurrent requests wait for one fetch.
-        let mut keys = self.keys.lock().await;
-        let found = keys
-            .set
-            .as_ref()
-            .and_then(|(set, at)| Some((select(set, kid, algorithm)?, at.elapsed())));
-        if let Some((key, age)) = &found
-            && *age < KEYS_REFRESH
-        {
-            return Ok(key.clone());
-        }
-        let interval = match &found {
-            Some((_, age)) if *age < KEYS_MAX_AGE => REFRESH_INTERVAL,
-            _ => FETCH_INTERVAL,
+        let usable = match self.keys.find(kid, algorithm) {
+            Some((key, age)) if age < KEYS_REFRESH => return Ok(key),
+            Some((_, age)) => age < KEYS_MAX_AGE,
+            None => false,
         };
-        let may_fetch = keys.last_attempt.is_none_or(|at| at.elapsed() >= interval);
-        let mut failure = None;
-        if may_fetch {
-            keys.last_attempt = Some(Instant::now());
-            let settings = self.settings.clone();
-            let fetched = tokio::task::spawn_blocking(move || fetch_keys(&settings))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            match fetched {
-                Ok(set) => {
-                    let key = select(&set, kid, algorithm);
-                    keys.set = Some((Arc::new(set), Instant::now()));
-                    return key.ok_or(Refused::Invalid("unknown_key"));
-                }
-                Err(e) => {
-                    log::error!("oidc '{}': {e}", self.settings.name);
-                    failure = Some(e);
-                }
-            }
+        let cache = self.keys.clone();
+        let settings = self.settings.clone();
+        let refreshed = tokio::spawn(async move {
+            let interval = if usable {
+                REFRESH_INTERVAL
+            } else {
+                FETCH_INTERVAL
+            };
+            cache.refresh(settings, interval).await;
+        });
+        if usable {
+            // A provider that hangs must not hold up users whose key is known.
+            let _ = tokio::time::timeout(REFRESH_WAIT, refreshed).await;
+        } else {
+            let _ = refreshed.await;
         }
-        match found {
-            Some((key, age)) if age < KEYS_MAX_AGE => Ok(key),
-            _ if keys
-                .set
-                .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() < KEYS_MAX_AGE) =>
-            {
-                Err(Refused::Invalid("unknown_key"))
-            }
+        if let Some((key, age)) = self.keys.find(kid, algorithm)
+            && age < KEYS_MAX_AGE
+        {
+            return Ok(key);
+        }
+        let keys = self.keys.lock();
+        match &keys.set {
+            Some((_, at)) if at.elapsed() < KEYS_MAX_AGE => Err(Refused::Invalid("unknown_key")),
             _ => Err(Refused::Unavailable(
-                failure.unwrap_or_else(|| "the last attempt failed".to_string()),
+                keys.failure
+                    .clone()
+                    .unwrap_or_else(|| "the last attempt failed".to_string()),
             )),
+        }
+    }
+}
+
+impl KeyCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Keys> {
+        self.keys.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The key and how long ago it was fetched.
+    fn find(&self, kid: Option<&str>, algorithm: Algorithm) -> Option<(DecodingKey, Duration)> {
+        let (set, at) = self.lock().set.clone()?;
+        Some((select(&set, kid, algorithm)?, at.elapsed()))
+    }
+
+    /// Fetch the keys, unless that was tried less than `interval` ago.
+    async fn refresh(&self, settings: IssuerSettings, interval: Duration) {
+        let _fetching = self.fetching.lock().await;
+        {
+            let mut keys = self.lock();
+            if keys.last_attempt.is_some_and(|at| at.elapsed() < interval) {
+                return;
+            }
+            keys.last_attempt = Some(Instant::now());
+        }
+        let name = settings.name.clone();
+        let fetched = tokio::task::spawn_blocking(move || fetch_keys(&settings))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        let mut keys = self.lock();
+        match fetched {
+            Ok(set) => {
+                keys.set = Some((Arc::new(set), Instant::now()));
+                keys.failure = None;
+            }
+            Err(e) => {
+                log::error!("oidc '{name}': {e}");
+                keys.failure = Some(e);
+            }
         }
     }
 }
@@ -550,6 +615,39 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    #[test]
+    fn a_profile_whose_store_is_unlocked_has_one_user() {
+        let user = |subject: &str| UserSettings {
+            subject: subject.into(),
+            profile: "shared".into(),
+            server: None,
+        };
+        let mut first = settings();
+        first.users = vec![user("a")];
+        let mut second = settings();
+        second.name = "other".into();
+        second.issuer = "https://other.example".into();
+        second.users = vec![user("b")];
+        let new = |unlock_store| {
+            let first = IssuerSettings {
+                unlock_store,
+                ..first.clone()
+            };
+            Oidc::new(vec![first, second.clone()])
+        };
+        assert!(new(false).is_ok());
+        assert!(new(true).unwrap_err().contains("more than one user"));
+        first.users.push(user("c"));
+        second.users.clear();
+        assert!(
+            Oidc::new(vec![IssuerSettings {
+                unlock_store: true,
+                ..first
+            }])
+            .is_err()
+        );
+    }
 
     fn settings() -> IssuerSettings {
         toml::from_str(

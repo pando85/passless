@@ -28,6 +28,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Store {
     unlocked: Option<Instant>,
+    /// Set before the command starts: a failed one may have opened it.
+    maybe_open: bool,
     failed: Option<Instant>,
 }
 
@@ -48,29 +50,30 @@ impl Stores {
             .clone()
     }
 
-    /// Open the store with `token` unless it was opened a moment ago.
+    /// Open the store with `token`, unless it was opened a moment ago and this is not a `new_session`,
+    /// which must not find that the daemon has locked it meanwhile.
     pub async fn unlock(
         &self,
         wrapper: &Wrapper,
         principal: &Principal,
         token: &str,
+        new_session: bool,
     ) -> Result<(), String> {
         let store = self.store(principal);
         let mut store = store.lock().await;
         let recent =
             |at: Option<Instant>, limit| at.is_some_and(|at: Instant| at.elapsed() < limit);
-        if recent(store.unlocked, UNLOCK_AGAIN) {
+        if !new_session && recent(store.unlocked, UNLOCK_AGAIN) {
             return Ok(());
         }
         if recent(store.failed, RETRY) {
             return Err("the last attempt failed".to_string());
         }
+        store.maybe_open = true;
         match run(wrapper, "unlock", &principal.profile, Some(token)).await {
             Ok(()) => {
-                *store = Store {
-                    unlocked: Some(Instant::now()),
-                    failed: None,
-                };
+                store.unlocked = Some(Instant::now());
+                store.failed = None;
                 Ok(())
             }
             Err(e) => {
@@ -84,10 +87,11 @@ impl Stores {
     pub async fn lock(&self, wrapper: &Wrapper, principal: &Principal, in_use: impl Fn() -> bool) {
         let store = self.store(principal);
         let mut store = store.lock().await;
-        if in_use() || store.unlocked.is_none() {
+        if in_use() || !store.maybe_open {
             return;
         }
         store.unlocked = None;
+        store.maybe_open = false;
         if let Err(e) = run(wrapper, "lock", &principal.profile, None).await {
             log::warn!(
                 "the passkey store of '{}' could not be locked and locks by itself later: {e}",

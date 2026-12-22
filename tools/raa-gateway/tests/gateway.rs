@@ -87,6 +87,9 @@ fn fake_mcp_child() {
         requests.push(method.to_string());
         match method {
             "initialize" => {
+                if message["params"]["clientInfo"]["name"] == "slow" {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
                 send(json!({ "jsonrpc": "2.0", "method": "notifications/message",
                     "params": { "level": "info", "data": "hello" } }));
                 send(json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "roots/list" }));
@@ -1686,6 +1689,8 @@ struct Idp {
     issuer: String,
     key: std::sync::Mutex<(String, p256::SecretKey)>,
     fetches: std::sync::atomic::AtomicUsize,
+    /// How long it takes to send its keys, in milliseconds.
+    delay: std::sync::atomic::AtomicU64,
 }
 
 fn new_key() -> p256::SecretKey {
@@ -1706,6 +1711,7 @@ impl Idp {
             issuer: format!("http://{}/idp", listener.local_addr().unwrap()),
             key: std::sync::Mutex::new(("key-1".into(), new_key())),
             fetches: Default::default(),
+            delay: Default::default(),
         });
         let served = idp.clone();
         tokio::spawn(async move {
@@ -1717,6 +1723,8 @@ impl Idp {
                 let body = if request.contains("/.well-known/openid-configuration") {
                     json!({ "issuer": served.issuer, "jwks_uri": format!("{}/keys", served.issuer) })
                 } else {
+                    let delay = served.delay.load(std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
                     served
                         .fetches
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1864,7 +1872,11 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
             audiences: vec!["mcp-gateway".into()],
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: None,
-            users: vec![user("alice-id", "alice"), user("mallory-id", "mallory")],
+            users: vec![
+                user("alice-id", "alice"),
+                user("mallory-id", "mallory"),
+                user("carol-id", "remote"),
+            ],
         }])
         .unwrap(),
         ..Options::default()
@@ -1882,18 +1894,18 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
     gateway
         .post(Some(&token), Some(&first), &tools_list(2))
         .await;
-    // Opened once, with the user's own token.
-    assert_eq!(log(), [format!("unlock alice {token}")]);
+    // Opened for each session, not for each request, with the user's own token.
+    assert_eq!(log(), vec![format!("unlock alice {token}"); 2]);
 
-    for (session, expected) in [(first, 1), (second, 2)] {
+    for (session, expected) in [(first, 2), (second, 3)] {
         gateway
             .request("DELETE", Some(&token), Some(&session), None)
             .await;
         assert_eq!(log().len(), expected, "{:?}", log());
     }
-    assert_eq!(log()[1], "lock alice ", "locked with the last session");
-    gateway.initialize(&token).await;
-    assert_eq!(log().len(), 3, "opened again for a new session");
+    assert_eq!(log()[2], "lock alice ", "locked with the last session");
+    let fourth = gateway.initialize(&token).await.0;
+    assert_eq!(log().len(), 4, "opened again for a new session");
 
     // No session without the store, and a static token opens none.
     let refused = gateway
@@ -1910,9 +1922,36 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
             .iter()
             .any(|line| line["outcome"] == "unlock_failed")
     );
-    let before = log().len();
-    gateway.initialize(&gateway.alice).await;
-    assert_eq!(log().len(), before);
+    assert_eq!(
+        log().last().unwrap(),
+        "lock mallory ",
+        "in case it did open"
+    );
+    let shared = gateway
+        .post(Some(&gateway.alice), None, &initialize(1))
+        .await;
+    assert_eq!(shared.status, 403, "a static token of carol's profile");
+
+    // A client that goes away right after its DELETE.
+    let third = gateway.initialize(&token).await.0;
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let request = format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+         Mcp-Session-Id: {third}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    drop(stream);
+    gateway
+        .request("DELETE", Some(&token), Some(&fourth), None)
+        .await;
+    for _ in 0..100 {
+        if log().last().unwrap() == "lock alice " {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(log().last().unwrap(), "lock alice ");
     gateway.stop().await;
 }
 
@@ -2108,6 +2147,50 @@ async fn an_unreachable_identity_provider_fails_closed() {
         503
     );
     // Static tokens do not depend on it.
+    gateway.initialize(&gateway.alice).await;
+    gateway.stop().await;
+}
+
+/// Send an `initialize` and disconnect without waiting for the answer.
+async fn abandon(gateway: &Gateway, token: &str) {
+    let mut message = initialize(1);
+    message["params"]["clientInfo"]["name"] = json!("slow");
+    let body = message.to_string();
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_disconnects_does_not_waste_the_key_fetch() {
+    let idp = Idp::start().await;
+    idp.delay.store(300, std::sync::atomic::Ordering::SeqCst);
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        ..Options::default()
+    })
+    .await;
+    // Anyone can send this: it is signed with a made-up key.
+    abandon(
+        &gateway,
+        &idp.sign("nope", &new_key(), "alice-id", json!({})),
+    )
+    .await;
+    gateway.initialize(&idp.token("alice-id", json!({}))).await;
+    assert_eq!(idp.fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_disconnects_while_initializing_does_not_lock_its_token_out() {
+    let gateway = Gateway::start(Options::default()).await;
+    abandon(&gateway, &gateway.alice).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
     gateway.initialize(&gateway.alice).await;
     gateway.stop().await;
 }

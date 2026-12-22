@@ -65,7 +65,7 @@ async function startVault(env, idp) {
   await root('POST', 'auth/jwt/config', { oidc_discovery_url: idp.issuer, bound_issuer: idp.issuer });
   const user = `{{identity.entity.aliases.${(await root('GET', 'sys/auth')).data['jwt/'].accessor}.name}}`;
   await root('PUT', 'sys/policies/acl/passless', { policy: `
-    path "secret/data/passless/${user}/*" { capabilities = ["create", "read", "update"] }
+    path "secret/data/passless/${user}/*" { capabilities = ["create", "read", "patch"] }
     path "secret/metadata/passless/${user}/*" { capabilities = ["list", "delete"] }` });
   await root('POST', 'auth/jwt/role/passless', {
     role_type: 'jwt', user_claim: 'sub', bound_audiences: ['mcp-gateway'], bound_claims_type: 'glob',

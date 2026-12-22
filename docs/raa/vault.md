@@ -25,7 +25,7 @@ vault write auth/jwt/config \
 accessor=$(vault auth list -format=json | jq -r '."jwt/".accessor')
 vault policy write passless - <<POLICY
 path "secret/data/passless/{{identity.entity.aliases.$accessor.name}}/*" {
-  capabilities = ["create", "read", "update"]
+  capabilities = ["create", "read", "patch"]
 }
 path "secret/metadata/passless/{{identity.entity.aliases.$accessor.name}}/*" {
   capabilities = ["list", "delete"]
@@ -80,20 +80,21 @@ Set `PASSLESS_ENCRYPTION_KEY`: the daemon refuses to start without it. The addre
 loopback. For a private CA, set `SSL_CERT_FILE` to its certificate.
 
 Keep the Vault role's `token_ttl` at 10 minutes or more: an active user's store is opened again about every
-five. Do not give a static gateway token to these profiles: it
-cannot open their stores.
+five. Each profile belongs to one user: the gateway refuses to start if two share one, and
+refuses static tokens for them.
 
 ## How it behaves
 
 - A store opens when its user starts a session, and locks when their last session ends or 15 minutes after
   they were last active. Locking revokes the Vault token.
-- While a store is open, the daemon keeps the list of passkeys for a minute and the encrypted passkeys for
-  five. A repeated sign-in reads nothing from Vault. Private keys are decrypted for each use only.
-- A passkey deleted in Vault, or a Vault token revoked there, stops working within a minute. A user disabled
+- While a store is open, the daemon keeps the list of passkeys and the encrypted passkeys for a minute.
+  Within it, a sign-in reads nothing from Vault and only writes the signature counter. Private keys are
+  decrypted for each use only.
+- A passkey deleted in Vault, or a Vault token revoked there, stops working at once: that write fails, and so
+  does the sign-in. A user disabled
   at the identity provider loses their passkeys at most 15 minutes after their last access token expires.
 - If Vault does not answer, new sessions are refused (502, audit outcome `unlock_failed`; the reason is in the
   gateway's log).
-- One profile serves one user: another user's token is refused while it is open.
 - Each passkey is one secret, `<prefix>/<user>/<site>:<credential ID>`. Vault's operators can see which sites a
   user has passkeys for, but not account names or keys. Deleting a passkey removes every version.
 - Renaming a profile changes nothing: the passkeys belong to the user's subject.

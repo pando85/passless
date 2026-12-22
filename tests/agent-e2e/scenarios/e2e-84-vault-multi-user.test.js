@@ -113,6 +113,15 @@ scenario({ id: 'E2E-84', exposeModes: ['port'], title: 'Vault: two OIDC users si
   assert.equal((await vault.call('GET', 'secret/metadata/passless/bob-id?list=true', undefined, bob)).status, 200);
   assert.equal((await vault.call('GET', 'secret/metadata/passless/alice-id?list=true', undefined, bob)).status, 403);
 
+  // ---- a passkey deleted with `vault kv delete` stops working at once, and the sign-in does not bring it back.
+  assert.equal((await press(clients[0], rp, 'alice', 'Sign in with passkey')).status, 'Signed in as alice');
+  const [deleted] = (await vault.root('GET', 'secret/metadata/passless/alice-id?list=true')).data.keys;
+  await vault.root('DELETE', `secret/data/passless/alice-id/${deleted}`);
+  const verified = rp.authentications.filter(a => a.ok).length;
+  assert.doesNotMatch((await press(clients[0], rp, 'alice', 'Sign in with passkey')).status, /^Signed in/);
+  assert.equal(rp.authentications.filter(a => a.ok).length, verified);
+  assert.equal((await vault.call('GET', `secret/data/passless/alice-id/${deleted}`)).status, 404, 'still deleted');
+
   // ---- a user Vault refuses (its role asks for the MCP server's scope) gets no session.
   vault.requests();
   await vault.root('POST', 'auth/jwt/role/passless', { role_type: 'jwt', user_claim: 'sub', bound_audiences: ['mcp-gateway'], bound_claims: { sub: USERS.map(u => `${u}-id`) }, token_policies: ['passless'], token_ttl: '15m' });

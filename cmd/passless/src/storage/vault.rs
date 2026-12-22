@@ -40,10 +40,9 @@ use zeroize::Zeroizing;
 
 /// How long one unlock lasts at most; the Vault token's own TTL may end it earlier.
 pub const UNLOCK_TTL: Duration = Duration::from_secs(15 * 60);
-/// How long a deletion or a revocation in Vault may go unnoticed.
+/// How long names and envelopes are cached. A sign-in also notices a deletion or a revocation at once,
+/// since it writes the counter.
 pub const LIST_TTL: Duration = Duration::from_secs(60);
-/// After this an envelope is read again, in case something else replaced it.
-const ENVELOPE_TTL: Duration = Duration::from_secs(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SUBJECT_LEN: usize = 128;
 
@@ -209,7 +208,7 @@ impl VaultStorage {
         let fresh = self
             .envelopes
             .get(id)
-            .is_some_and(|envelope| envelope.read_at.elapsed() < ENVELOPE_TTL);
+            .is_some_and(|envelope| envelope.read_at.elapsed() < LIST_TTL);
         if !fresh {
             let rp_id = self.names.get(id).ok_or(VaultError::NotFound)?.clone();
             let read = self.with_session(|client, session| {
@@ -286,6 +285,9 @@ impl VaultStorage {
             Err(e) => {
                 // Whether it was written is unknown: read it again next time.
                 self.envelopes.remove(id);
+                if e == VaultError::NotFound {
+                    self.names.remove(id);
+                }
                 Err(e)
             }
         }
@@ -402,7 +404,7 @@ impl CredentialStorage for VaultStorage {
     fn cleanup_expired_cache(&mut self) {
         self.end_if_expired();
         self.envelopes
-            .retain(|_, envelope| envelope.read_at.elapsed() < ENVELOPE_TTL);
+            .retain(|_, envelope| envelope.read_at.elapsed() < LIST_TTL);
     }
 
     fn unlock(&mut self, user_token: &str) -> std::result::Result<usize, String> {
@@ -517,6 +519,9 @@ impl Client {
             .method(method)
             .uri(url.as_str())
             .header("X-Vault-Request", "true");
+        if method == "PATCH" {
+            request = request.header("Content-Type", "application/merge-patch+json");
+        }
         if let Some(token) = token {
             request = request.header("X-Vault-Token", token);
         }
@@ -612,6 +617,10 @@ impl Client {
         })
     }
 
+    /// Create a secret (`cas` 0), or replace the version `cas` of an existing one.
+    ///
+    /// Replacing is a PATCH: a plain write would bring back a secret deleted meanwhile with
+    /// `vault kv delete`, which keeps its version number.
     fn write(
         &self,
         token: &str,
@@ -625,7 +634,8 @@ impl Client {
             "options": { "cas": cas },
             "data": { "envelope": STANDARD.encode(envelope) },
         });
-        self.call("POST", &url, Some(token), Some(&body))?["data"]["version"]
+        let method = if cas == 0 { "POST" } else { "PATCH" };
+        self.call(method, &url, Some(token), Some(&body))?["data"]["version"]
             .as_u64()
             .ok_or_else(|| VaultError::Unavailable("no version in the write response".into()))
     }
@@ -760,7 +770,8 @@ mod tests {
                     ),
                     None => (404, json!({ "errors": [] })),
                 },
-                ("POST", _) => {
+                ("PATCH", _) if !self.secrets.contains_key(&key) => (404, json!({ "errors": [] })),
+                ("POST" | "PATCH", _) => {
                     let version = self.secrets.get(&key).map_or(0, |(version, _)| *version);
                     if body["options"]["cas"] != version {
                         let error = "check-and-set parameter did not match the current version";
@@ -848,7 +859,13 @@ mod tests {
         used.sign_count = 7;
         store.store(&used).unwrap();
         assert_eq!(store.load(&original.id).unwrap().sign_count, 7);
-        assert_eq!(requests(&vault), [format!("POST {path}")]);
+        assert_eq!(requests(&vault), [format!("PATCH {path}")]);
+
+        // Deleted in Vault while cached: the counter write of the next sign-in fails.
+        vault.lock().unwrap().secrets.clear();
+        assert_eq!(store.store(&used), Err(VaultError::NotFound));
+        assert!(vault.lock().unwrap().secrets.is_empty(), "not brought back");
+        assert_eq!(store.load(&used.id).unwrap_err(), VaultError::NotFound);
     }
 
     #[test]

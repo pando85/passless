@@ -84,7 +84,7 @@ Tokens: `docker exec raa raa-gateway token create --id laptop --profile remote` 
 | Variable | Default | |
 | --- | --- | --- |
 | `RAA_BACKEND` | the daemon configuration's (`local`) | `local` or `pass` |
-| `PASSLESS_ENCRYPTION_KEY` | | required except with `pass`: 32 bytes, base64 or hexadecimal ([details](../../docs/ENCRYPTED_LOCAL_STORE.md)) |
+| `PASSLESS_ENCRYPTION_KEY` | | required except with `RAA_BACKEND=pass`, even if `config.toml` names a key file: 32 bytes, base64 or hexadecimal ([details](../../docs/ENCRYPTED_LOCAL_STORE.md)) |
 | `PASSLESS_ENCRYPTION_PREVIOUS_KEY` | | the old key, during a rotation |
 | `RAA_PASS_GIT_URL` | | the store's repository: `user@host:path`, `ssh://`, `file://` or a path; HTTPS is refused |
 | `RAA_PASS_SSH_KEY_FILE` | `/run/secrets/raa_pass_ssh_key` | SSH deploy key, without a passphrase |

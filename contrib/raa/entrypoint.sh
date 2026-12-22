@@ -15,6 +15,9 @@
 # Any arguments are run instead (e.g. `docker run ... passless-raa passless config check`).
 set -euo pipefail
 
+# Compose sets it blank when .env does not, which the daemon refuses: for `pass` that is no key.
+[ -n "${PASSLESS_ENCRYPTION_KEY:-}" ] || unset PASSLESS_ENCRYPTION_KEY
+
 if [ $# -gt 0 ]; then
 	exec "$@"
 fi

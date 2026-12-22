@@ -634,6 +634,17 @@ fn distinct_credential_count<'a>(
             continue;
         }
         seen.push(ptr);
+        // A store waiting for the network is left out rather than waited for.
+        let busy = || matches!(storage.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        if (0..20).all(|_| {
+            let busy = busy();
+            if busy {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            busy
+        }) {
+            continue;
+        }
         total += crate::storage::lock_shared_storage(storage).count_credentials();
     }
     u32::try_from(total).unwrap_or(u32::MAX)
