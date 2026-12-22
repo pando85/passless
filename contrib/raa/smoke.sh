@@ -100,6 +100,7 @@ docker run -d --name "$raa" --network "$net" \
 	--read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 --shm-size 256m \
 	-p 127.0.0.1::8080 \
 	-v "$work/config.toml:/etc/passless/config.toml:ro" \
+	-e PASSLESS_ENCRYPTION_KEY="$(openssl rand -base64 32)" \
 	"$image" >/dev/null
 gateway_port=$(docker port "$raa" 8080/tcp | head -n1 | sed 's/.*://')
 rp_port=$(docker port "$rp" 443/tcp | head -n1 | sed 's/.*://')

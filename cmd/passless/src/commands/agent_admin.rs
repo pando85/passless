@@ -254,6 +254,38 @@ fn dispatch_profile(output: OutputFormat, action: &AdminProfileAction) -> Result
                 _ => Err(Error::Other("unexpected response".to_string())),
             }
         }
+        AdminProfileAction::Unlock { profile } => {
+            use std::io::Read;
+            let mut token = zeroize::Zeroizing::new(String::new());
+            std::io::stdin()
+                .take(passless_core::agent::protocol::MAX_USER_TOKEN_LEN as u64 + 2)
+                .read_to_string(&mut token)
+                .map_err(|e| Error::Other(format!("cannot read the token: {e}")))?;
+            let request = AdminRequest::UnlockProfile {
+                profile_id: parse_profile_id(profile)?,
+                user_token: passless_core::agent::protocol::UserToken::new(token.trim().into()),
+            };
+            match client
+                .request(request)
+                .map_err(|e| Error::Other(e.to_string()))?
+            {
+                passless_core::agent::AdminResponse::ProfileUnlocked { credentials } => {
+                    println!("profile {profile} is unlocked: {credentials} passkey(s)");
+                    Ok(())
+                }
+                _ => Err(Error::Other("unexpected response".to_string())),
+            }
+        }
+        AdminProfileAction::Lock { profile } => {
+            let request = AdminRequest::LockProfile {
+                profile_id: parse_profile_id(profile)?,
+            };
+            client
+                .request(request)
+                .map_err(|e| Error::Other(e.to_string()))?;
+            println!("profile {profile} is locked");
+            Ok(())
+        }
         AdminProfileAction::Enable { profile } => {
             let req = AdminRequest::EnableProfile {
                 profile_id: parse_profile_id(profile)?,

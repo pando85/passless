@@ -18,6 +18,7 @@ MCP client --HTTPS, bearer token--> Caddy --HTTP--> raa-gateway --> passless age
 3. [Security](security.md): the trust boundary, what a token grants, revocation, the audit trail,
    known limitations.
 4. [Users from an identity provider](oidc.md) (optional): OIDC access tokens, behind an MCP gateway.
+5. [Passkeys in Vault](vault.md) (optional): each OIDC user's passkeys in their own Vault folder.
 
 Reference: [the image](../../contrib/raa/README.md) (build, `docker run` flags, variables, smoke
 tests), [raa-gateway](../../tools/raa-gateway/README.md) (configuration, allowlists, HTTP

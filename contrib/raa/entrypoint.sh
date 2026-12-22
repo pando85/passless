@@ -9,6 +9,9 @@
 # The gateway reads RAA_GATEWAY_CONFIG (the image's /etc/raa-gateway/config.toml, from gateway.toml)
 # and RAA_GATEWAY_* variables, which win over the file. It is checked before anything starts.
 #
+# PASSLESS_ENCRYPTION_KEY is required except with `pass`: passkeys are encrypted with it on /data and
+# in Vault. Only the daemon gets it.
+#
 # Any arguments are run instead (e.g. `docker run ... passless-raa passless config check`).
 set -euo pipefail
 
@@ -200,8 +203,13 @@ local)
 *) die "RAA_BACKEND must be 'local' or 'pass', not '$RAA_BACKEND'" ;;
 esac
 
+if [ "${RAA_BACKEND:-}" != pass ] && [ -z "${PASSLESS_ENCRYPTION_KEY:-}" ]; then
+	die "PASSLESS_ENCRYPTION_KEY is not set: passkeys are stored encrypted with it. Create one with 'openssl rand -base64 32' and keep a copy: without it they are lost"
+fi
+
 passless --agents-only &
 daemon=$!
+unset PASSLESS_ENCRYPTION_KEY PASSLESS_ENCRYPTION_PREVIOUS_KEY
 
 raa-gateway serve --passless /usr/local/bin/passless &
 gateway=$!

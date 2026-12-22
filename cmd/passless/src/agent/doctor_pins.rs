@@ -389,6 +389,7 @@ fn profile_store_extension(storage: &passless_core::agent::AgentStorageConfig) -
         AgentStorageConfig::Pass { .. } => "gpg",
         #[cfg(feature = "tpm")]
         AgentStorageConfig::Tpm { .. } => "tpm",
+        AgentStorageConfig::Vault {} => "",
     }
 }
 
@@ -403,6 +404,9 @@ pub fn run(
     let mut checks = Vec::new();
     for (name, profile) in &config.profiles {
         let view = match (profile.mode, &profile.storage, human) {
+            (_, Some(passless_core::agent::AgentStorageConfig::Vault {}), _) => StoreView::Unknown(
+                "the user's passkeys are in Vault, which only their own token opens".into(),
+            ),
             (_, Some(storage), _) => StoreView::from_directory(
                 &storage.credential_state_path(),
                 profile_store_extension(storage),

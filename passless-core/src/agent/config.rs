@@ -544,6 +544,94 @@ pub enum AgentStorageConfig {
         #[serde(default)]
         portable: bool,
     },
+    /// The user's folder in the Vault of `[agents.vault]`, opened with the user's own token.
+    Vault {},
+}
+
+/// `[agents.vault]`: where the profiles with `storage.vault` keep their passkeys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultConfig {
+    /// `https://host[:port]`, or `http://` on loopback only.
+    pub address: String,
+    /// Role of the JWT auth method.
+    pub role: String,
+    /// Mount path of the JWT auth method.
+    #[serde(default = "default_vault_auth_mount")]
+    pub auth_mount: String,
+    /// Mount path of the KV version 2 secrets engine.
+    #[serde(default = "default_vault_kv_mount")]
+    pub kv_mount: String,
+    /// Folder of the users' folders.
+    #[serde(default = "default_vault_prefix")]
+    pub prefix: String,
+    /// The role's `user_claim`: names the user's folder.
+    #[serde(default = "default_vault_user_claim")]
+    pub user_claim: String,
+    /// Vault Enterprise namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+fn default_vault_auth_mount() -> String {
+    "jwt".to_string()
+}
+
+fn default_vault_kv_mount() -> String {
+    "secret".to_string()
+}
+
+fn default_vault_prefix() -> String {
+    "passless".to_string()
+}
+
+fn default_vault_user_claim() -> String {
+    "sub".to_string()
+}
+
+impl VaultConfig {
+    pub fn validate(&self) -> Result<()> {
+        let error = |message: String| Error::Config(format!("[agents.vault] {message}"));
+        let (scheme, rest) = self.address.split_once("://").unwrap_or(("", ""));
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = match authority.strip_prefix('[') {
+            Some(ipv6) => ipv6.split(']').next().unwrap_or_default(),
+            None => authority.split(':').next().unwrap_or_default(),
+        };
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if host.is_empty()
+            || authority.contains('@')
+            || !(scheme == "https" || scheme == "http" && loopback)
+        {
+            return Err(error(format!(
+                "address '{}' must be an https URL (http only on loopback)",
+                self.address
+            )));
+        }
+        for (name, path) in [
+            ("auth_mount", &self.auth_mount),
+            ("kv_mount", &self.kv_mount),
+            ("prefix", &self.prefix),
+        ] {
+            let valid = path.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment.bytes().any(|b| b != b'.')
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            });
+            if !valid {
+                return Err(error(format!("{name} '{path}' is not a valid path")));
+            }
+        }
+        if self.role.is_empty() || self.user_claim.is_empty() {
+            return Err(error("role and user_claim must not be empty".to_string()));
+        }
+        Ok(())
+    }
 }
 
 impl AgentStorageConfig {
@@ -555,6 +643,8 @@ impl AgentStorageConfig {
             } => crate::config::BackendConfig::canonicalize_path(&store_path.join(path)),
             #[cfg(feature = "tpm")]
             Self::Tpm { path, .. } => crate::config::BackendConfig::canonicalize_path(path),
+            // Not a directory: `all_paths` leaves it out.
+            Self::Vault {} => PathBuf::new(),
         }
     }
 
@@ -570,11 +660,14 @@ impl AgentStorageConfig {
             } => crate::config::BackendConfig::canonicalize_path(&store_path.join(pin_path)),
             #[cfg(feature = "tpm")]
             Self::Tpm { pin_path, .. } => crate::config::BackendConfig::canonicalize_path(pin_path),
+            Self::Vault {} => PathBuf::new(),
         }
     }
 
-    pub fn to_backend_config(&self) -> crate::config::BackendConfig {
-        match self {
+    /// The backend to lock against other processes; `None` for a store that is not on this machine.
+    pub fn to_backend_config(&self) -> Option<crate::config::BackendConfig> {
+        Some(match self {
+            Self::Vault {} => return None,
             Self::Local { path, .. } => crate::config::BackendConfig::Local {
                 path: path.display().to_string(),
             },
@@ -599,10 +692,14 @@ impl AgentStorageConfig {
                 tcti: tcti.clone(),
                 portable: *portable,
             },
-        }
+        })
     }
 
+    /// The directories of the store on this machine.
     pub fn all_paths(&self) -> Vec<(String, PathBuf)> {
+        if matches!(self, Self::Vault {}) {
+            return Vec::new();
+        }
         vec![
             ("credential".to_string(), self.credential_state_path()),
             ("pin".to_string(), self.pin_state_path()),
@@ -652,7 +749,7 @@ impl AgentStorageConfig {
                     )));
                 }
             }
-            Self::Local { .. } => {}
+            Self::Local { .. } | Self::Vault {} => {}
             #[cfg(feature = "tpm")]
             Self::Tpm { .. } => {}
         }
@@ -667,6 +764,7 @@ impl fmt::Display for AgentStorageConfig {
             Self::Pass { .. } => write!(f, "pass"),
             #[cfg(feature = "tpm")]
             Self::Tpm { .. } => write!(f, "tpm"),
+            Self::Vault {} => write!(f, "vault"),
         }
     }
 }
@@ -1425,6 +1523,10 @@ pub struct AgentConfig {
     /// by the principal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_path: Option<PathBuf>,
+
+    /// HashiCorp Vault for the profiles with `storage.vault`. Read when the daemon starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultConfig>,
 }
 
 /// Default global cap on concurrent agent ceremony requests.
@@ -1523,6 +1625,7 @@ impl Default for AgentConfig {
             escalation_cooldown: DEFAULT_ESCALATION_COOLDOWN_SECS,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
         }
     }
 }
@@ -1790,6 +1893,9 @@ impl AgentConfig {
         if self.state_dir != next.state_dir {
             return Some("agents.state_dir changed".to_string());
         }
+        if self.vault != next.vault {
+            return Some("agents.vault changed".to_string());
+        }
         if !self.profiles.keys().eq(next.profiles.keys()) {
             return Some("the set of agent profiles changed".to_string());
         }
@@ -1826,6 +1932,17 @@ impl AgentConfig {
         }
 
         self.limits.validate()?;
+        if let Some(vault) = &self.vault {
+            vault.validate()?;
+        } else if let Some((name, _)) = self
+            .profiles
+            .iter()
+            .find(|(_, profile)| matches!(profile.storage, Some(AgentStorageConfig::Vault {})))
+        {
+            return Err(Error::Config(format!(
+                "agent profile '{name}': storage.vault needs an [agents.vault] table"
+            )));
+        }
         self.validate_escalation(nix::unistd::geteuid().as_raw(), &lookup_user_uid)?;
 
         if self.audit_path.is_none() {
@@ -2519,6 +2636,7 @@ mod tests {
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2596,6 +2714,7 @@ product_id = 22136
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2800,6 +2919,7 @@ verbose = false
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2858,6 +2978,7 @@ verbose = false
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2906,6 +3027,7 @@ product_id = 2
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles: BTreeMap::new(),
@@ -2927,6 +3049,7 @@ product_id = 2
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: false,
             profiles: BTreeMap::new(),
@@ -2980,6 +3103,7 @@ product_id = 2
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3167,6 +3291,7 @@ backend_type = "local"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3235,6 +3360,7 @@ backend_type = "local"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3295,6 +3421,7 @@ backend_type = "local"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3562,7 +3689,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             path: PathBuf::from("/tmp/creds"),
             pin_path: PathBuf::from("/tmp/pin"),
         };
-        let backend = storage.to_backend_config();
+        let backend = storage.to_backend_config().unwrap();
         match backend {
             crate::config::BackendConfig::Local { path } => {
                 assert_eq!(path, "/tmp/creds");
@@ -3581,7 +3708,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             git_sync: true,
             git_auto_push: true,
         };
-        let backend = storage.to_backend_config();
+        let backend = storage.to_backend_config().unwrap();
         match backend {
             crate::config::BackendConfig::Pass {
                 store_path,
@@ -3684,6 +3811,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3803,6 +3931,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3859,6 +3988,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3931,7 +4061,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             pin_path: PathBuf::from("/tmp/tpm-pin"),
             portable: true,
         };
-        let backend = storage.to_backend_config();
+        let backend = storage.to_backend_config().unwrap();
         match backend {
             crate::config::BackendConfig::Tpm {
                 path,
@@ -3955,7 +4085,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             pin_path: PathBuf::from("/tmp/tpm-pin"),
             portable: false,
         };
-        let backend = storage.to_backend_config();
+        let backend = storage.to_backend_config().unwrap();
         match backend {
             crate::config::BackendConfig::Tpm {
                 path,

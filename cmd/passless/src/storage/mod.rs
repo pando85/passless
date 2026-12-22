@@ -11,6 +11,8 @@ mod pass_refresh;
 pub mod rp_id;
 #[cfg(feature = "tpm")]
 pub mod tpm;
+#[cfg(feature = "agent")]
+pub mod vault;
 
 // Internal credential type with controlled serialization
 #[allow(unused_imports)]
@@ -213,6 +215,17 @@ pub trait CredentialStorage: Send + Sync {
     fn cleanup_expired_cache(&mut self) {
         // Default: no-op for backends that don't cache
     }
+
+    /// Open the store with the user's own access token; returns how many credentials it holds. Only
+    /// a backend that belongs to a remote user (`vault`) has something to unlock.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    fn unlock(&mut self, _user_token: &str) -> std::result::Result<usize, String> {
+        Err("this profile's storage is not unlocked by a user token".to_string())
+    }
+
+    /// End what [`Self::unlock`] started and forget everything read since.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    fn lock(&mut self) {}
 }
 
 impl CredentialStorage for Box<dyn CredentialStorage> {
@@ -270,5 +283,13 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 
     fn cleanup_expired_cache(&mut self) {
         (**self).cleanup_expired_cache()
+    }
+
+    fn unlock(&mut self, user_token: &str) -> std::result::Result<usize, String> {
+        (**self).unlock(user_token)
+    }
+
+    fn lock(&mut self) {
+        (**self).lock()
     }
 }

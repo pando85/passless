@@ -22,7 +22,7 @@ encryption_key_file = "/home/me/.config/passless/store.key"
 
 The variable wins over the file. The key covers the daemon's `local` store,
 every agent profile's `storage.local`, and their PIN state. `pass` and `tpm` have their own encryption
-and ignore it.
+and ignore it. [Vault stores](raa/vault.md) require it.
 
 **Back up the key apart from the store. Without it the passkeys are lost.**
 

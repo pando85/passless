@@ -73,6 +73,7 @@ pub fn validate_profile_paths(config: &AgentStorageConfig) -> Result<()> {
             ensure_secure_directory(pin_path)?;
             ensure_no_path_overlap(path, pin_path)?;
         }
+        AgentStorageConfig::Vault {} => {}
     }
 
     Ok(())
@@ -260,6 +261,9 @@ pub fn create_storage_bundle_with_options(
     validate_profile_paths(&config)?;
 
     match config {
+        AgentStorageConfig::Vault {} => Err(Error::Storage(
+            "a Vault store is built from [agents.vault], not from the profile alone".to_string(),
+        )),
         AgentStorageConfig::Local {
             ref path,
             ref pin_path,

@@ -34,6 +34,7 @@ function tomlValue(v) {
  *        legacyRules:[{rp, authenticate, register}] (raw TOML expressions, written verbatim: legacy vocabulary
  *        such as '"autonomous"' or '{ authorization = "confirm", ... }')}
  * `ownStore: true` gives a same-user profile its own `storage.local`, as isolated profiles have (agents-only daemons, E2E-82).
+ * `vaultStore: true` gives it `storage.vault` instead, with `o.vault` as the `[agents.vault]` table (E2E-84).
  * `*` rules (same-user only) get the profile listed in `acknowledge_global_same_user` automatically; a `*` rule with
  * `register = "request"` (or `"allow"`, which the daemon refuses) also gets `acknowledge_global_registration`, and any
  * registration rule gets `acknowledge_same_user_registration`. `omitAck: ['global_same_user' | 'same_user_registration' |
@@ -87,6 +88,7 @@ function renderConfig(env, o) {
       b.push('');
       b.push(`[agents.profiles.${name}.storage.local]`, `path = ${q(path.join(base, 'credentials'))}`, `pin_path = ${q(path.join(base, 'pin'))}`);
     }
+    if (p.vaultStore) b.push('', `[agents.profiles.${name}.storage.vault]`);
     // No `[device]` table: agents have no UHID route (ADR 0014 section 5). `legacyDevice: true` writes the old
     // table anyway to prove it is warned about and ignored (R6).
     if (p.legacyDevice) {
@@ -121,6 +123,10 @@ function renderConfig(env, o) {
   if (o.limits) {
     lines.push('', '[agents.limits]');
     for (const [k, v] of Object.entries(o.limits)) lines.push(`${k} = ${tomlValue(v)}`);
+  }
+  if (o.vault) {
+    lines.push('', '[agents.vault]');
+    for (const [k, v] of Object.entries(o.vault)) lines.push(`${k} = ${tomlValue(v)}`);
   }
   lines.push('', profileBlocks.join('\n\n'), '');
   return lines.join('\n');

@@ -31,6 +31,8 @@ rp_id="rp-a.test"
 domain="raa.localhost"
 run_id=raa-smoke-compose-$$
 work=$(mktemp -d "${TMPDIR:-/tmp}/raa-smoke-compose.XXXXXX")
+PASSLESS_ENCRYPTION_KEY=$(openssl rand -base64 32)
+export PASSLESS_ENCRYPTION_KEY
 export RAA_IMAGE=$image RAA_DOMAIN=$domain RAA_HTTP_PORT=127.0.0.1: RAA_HTTPS_PORT=127.0.0.1:
 projects=()
 project=

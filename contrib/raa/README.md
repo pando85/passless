@@ -40,11 +40,14 @@ docker run -d --name raa \
   --read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 \
   --shm-size 256m \
   -v raa-data:/data \
+  -e PASSLESS_ENCRYPTION_KEY \
   -v "$PWD/my-config.toml:/etc/passless/config.toml:ro" \
   -p 127.0.0.1:8080:8080 \
   passless-raa
 ```
 
+- `PASSLESS_ENCRYPTION_KEY`, here from your shell's environment, encrypts the stored passkeys. Create it
+  with `openssl rand -base64 32` and keep a copy apart from the volume.
 - `seccomp.json` is Docker's default profile plus `clone`, `unshare` and `chroot`, which Chromium's
   sandbox needs to create its user namespace. Without it the browser does not start ("No usable
   sandbox"). The image never uses `--no-sandbox`. Hosts that restrict unprivileged user namespaces
@@ -81,6 +84,8 @@ Tokens: `docker exec raa raa-gateway token create --id laptop --profile remote` 
 | Variable | Default | |
 | --- | --- | --- |
 | `RAA_BACKEND` | the daemon configuration's (`local`) | `local` or `pass` |
+| `PASSLESS_ENCRYPTION_KEY` | | required except with `pass`: 32 bytes, base64 or hexadecimal ([details](../../docs/ENCRYPTED_LOCAL_STORE.md)) |
+| `PASSLESS_ENCRYPTION_PREVIOUS_KEY` | | the old key, during a rotation |
 | `RAA_PASS_GIT_URL` | | the store's repository: `user@host:path`, `ssh://`, `file://` or a path; HTTPS is refused |
 | `RAA_PASS_SSH_KEY_FILE` | `/run/secrets/raa_pass_ssh_key` | SSH deploy key, without a passphrase |
 | `RAA_PASS_KNOWN_HOSTS_FILE` | `/run/secrets/raa_pass_known_hosts` | the git server's host keys |

@@ -69,6 +69,10 @@ pub struct IssuerSettings {
     /// Where its keys are; found through OIDC discovery when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_url: Option<String>,
+    /// Pass the user's access token to the daemon to open their passkey store: needed when their
+    /// profiles have `storage.vault`, and wrong otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlock_store: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<UserSettings>,
 }
@@ -320,7 +324,9 @@ impl Issuer {
             token_id: principal,
             profile: user.profile.clone(),
             server: user.server,
-            credential: Credential::Oidc,
+            credential: Credential::Oidc {
+                unlock_store: self.settings.unlock_store,
+            },
         })
     }
 

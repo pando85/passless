@@ -87,17 +87,22 @@ pub enum Credential {
     /// with the same ID does not inherit the old token's sessions.
     Token { sha256: String },
     /// An identity provider's user. Not bound to one access token: a client refreshes it every few
-    /// minutes and keeps its session.
-    Oidc,
+    /// minutes and keeps its session. With `unlock_store` the token also opens the profile's store.
+    Oidc { unlock_store: bool },
 }
 
 impl Principal {
+    /// Whether this user's access token opens their passkey store.
+    pub fn unlocks_store(&self) -> bool {
+        matches!(self.credential, Credential::Oidc { unlock_store: true })
+    }
+
     /// The external principal the gateway asserts to the daemon: `token:<id>` or
     /// `oidc:<issuer name>:<subject>`.
     pub fn external(&self) -> String {
         match self.credential {
             Credential::Token { .. } => format!("token:{}", self.token_id),
-            Credential::Oidc => self.token_id.clone(),
+            Credential::Oidc { .. } => self.token_id.clone(),
         }
     }
 }
@@ -228,7 +233,7 @@ impl TokenFile {
                 .tokens
                 .iter()
                 .any(|entry| entry.id == principal.token_id && entry.sha256 == *sha256),
-            Credential::Oidc => false,
+            Credential::Oidc { .. } => false,
         }
     }
 }

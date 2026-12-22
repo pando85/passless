@@ -19,6 +19,7 @@ use crate::oidc::{Oidc, Refused};
 use crate::session::{BridgeError, Session, Wrapper, short};
 use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
+use crate::unlock::Stores;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -113,6 +114,7 @@ struct Gateway {
     /// Sessions being started, per token: counted against the limits while their wrapper is
     /// spawned outside the `sessions` lock. Locked after `sessions` when both are held.
     starting: Mutex<HashMap<String, usize>>,
+    stores: Stores,
 }
 
 /// A place for a session being started, released when dropped.
@@ -192,6 +194,7 @@ pub async fn serve(
         audit,
         sessions: Mutex::new(HashMap::new()),
         starting: Mutex::new(HashMap::new()),
+        stores: Stores::default(),
     });
     let reaper = tokio::spawn(reap(gateway.clone()));
     let app = Router::new()
@@ -344,6 +347,35 @@ impl Gateway {
             reason.as_str(),
         );
         session.shutdown(self.config.shutdown_grace).await;
+        if session.principal.unlocks_store() {
+            let in_use = || {
+                let token_id = &session.principal.token_id;
+                let sessions = self.lock_sessions();
+                self.lock_starting().contains_key(token_id)
+                    || sessions.values().any(|s| s.principal.token_id == *token_id)
+            };
+            self.stores
+                .lock(&self.config.wrapper, &session.principal, in_use)
+                .await;
+        }
+    }
+
+    /// Open the user's passkey store with the token of this request, if their provider is set to.
+    async fn open_store(&self, principal: &Principal, headers: &HeaderMap) -> bool {
+        let Some(token) = bearer(headers).filter(|_| principal.unlocks_store()) else {
+            return true;
+        };
+        let unlocked = self
+            .stores
+            .unlock(&self.config.wrapper, principal, token)
+            .await;
+        if let Err(e) = &unlocked {
+            log::error!(
+                "cannot open the passkey store of '{}': {e}",
+                principal.token_id
+            );
+        }
+        unlocked.is_ok()
     }
 
     /// The client a request is attributed to, for the back-off.
@@ -552,6 +584,7 @@ impl Gateway {
     async fn initialize(
         self: &Arc<Self>,
         principal: Principal,
+        headers: &HeaderMap,
         mut message: Value,
         id: Value,
     ) -> Response {
@@ -564,6 +597,21 @@ impl Gateway {
             // Ended first: the daemon limits a profile's sessions too.
             if let Some(replaced) = replaced {
                 self.end(&replaced, EndReason::Replaced).await;
+            }
+            if !self.open_store(&principal, headers).await {
+                drop(reservation);
+                self.audit.log(
+                    Event::SessionStart,
+                    Some(&principal.token_id),
+                    None,
+                    Some("initialize"),
+                    None,
+                    "unlock_failed",
+                );
+                return plain(
+                    StatusCode::BAD_GATEWAY,
+                    "your passkey store cannot be opened; ask the operator of this gateway",
+                );
             }
             let id = new_session_id();
             // Spawned without the sessions lock: other sessions are served meanwhile.
@@ -844,7 +892,9 @@ async fn post_mcp(
 
     let Some(session_id) = session_id else {
         return match (method.as_deref(), id) {
-            (Some("initialize"), Some(id)) => gateway.initialize(principal, message, id).await,
+            (Some("initialize"), Some(id)) => {
+                gateway.initialize(principal, &headers, message, id).await
+            }
             _ => plain(
                 StatusCode::BAD_REQUEST,
                 "Mcp-Session-Id header required (send initialize first)",
@@ -855,6 +905,8 @@ async fn post_mcp(
         Ok(session) => session,
         Err(response) => return response,
     };
+    // Kept open while the user is active. A failure is logged; the session goes on without passkeys.
+    gateway.open_store(&principal, &headers).await;
     let allowlist = gateway.config.allowlists.get(session.server);
     let refuse = |method: Option<&str>, outcome: &str| {
         gateway.audit.log(

@@ -302,6 +302,30 @@ impl ProtocolError {
     }
 }
 
+/// Longest user token [`AdminRequest::UnlockProfile`] takes.
+pub const MAX_USER_TOKEN_LEN: usize = 12_288;
+
+/// A user's access token: never shown by `Debug`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UserToken(String);
+
+impl UserToken {
+    pub fn new(token: String) -> Self {
+        Self(token)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for UserToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UserToken(..)")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum AdminRequest {
@@ -392,6 +416,15 @@ pub enum AdminRequest {
         external_principal: Option<ExternalPrincipal>,
     },
     TerminatePrincipal {
+        profile_id: ProfileId,
+    },
+    /// Open the profile's store (`storage.vault`) with its user's access token.
+    UnlockProfile {
+        profile_id: ProfileId,
+        user_token: UserToken,
+    },
+    /// End what `UnlockProfile` started.
+    LockProfile {
         profile_id: ProfileId,
     },
     WaitPrincipal {
@@ -498,6 +531,8 @@ pub enum AdminResponse {
     PrincipalLaunched(PrincipalLaunchedResponse),
     BrowserLaunched(BrowserLaunchedResponse),
     PrincipalTerminated,
+    ProfileUnlocked { credentials: u32 },
+    ProfileLocked,
     PrincipalWait(PrincipalWaitResponse),
     ProfileCheck(ProfileDiagnosticReport),
     GrantedRuleList(GrantedRuleList),
@@ -1501,7 +1536,13 @@ impl Validate for AdminRequest {
                     }
                 }
             }
-            Self::TerminatePrincipal { .. } => {}
+            Self::TerminatePrincipal { .. } | Self::LockProfile { .. } => {}
+            Self::UnlockProfile { user_token, .. } => check_str(
+                user_token.expose(),
+                "user_token",
+                MAX_USER_TOKEN_LEN,
+                &mut errors,
+            ),
             Self::WaitPrincipal { timeout_ms, .. } => {
                 if *timeout_ms > 5000 {
                     errors.push(format!(
