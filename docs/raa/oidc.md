@@ -1,0 +1,107 @@
+# Users from an identity provider (OIDC)
+
+Instead of a static token, a client can send an access token of your identity provider (Kanidm,
+Keycloak, Entra ID, a Kubernetes cluster...). `raa-gateway` verifies it and gives each user their own
+Passless profile. This is how RAA works behind an MCP gateway such as
+[agentgateway](https://agentgateway.dev/):
+
+```text
+MCP client --OAuth--> identity provider
+MCP client --user's access token--> MCP gateway --same token--> raa-gateway --> the user's profile
+```
+
+The MCP gateway handles the OAuth login. `raa-gateway` does not trust it for identity: it checks every
+token again (signature, issuer, audience, lifetime, scope) and ignores headers such as
+`X-Forwarded-User`. Static tokens keep working beside it.
+
+## Set up
+
+1. In the identity provider, create a scope for this MCP server alone, for example `mcp_passless`, and
+   grant it to the users who may use it.
+2. In `gateway.toml`:
+
+   ```toml
+   max_sessions_per_token = 4       # per user: one for each agent they run at once
+
+   [[oidc]]
+   name = "idp"                     # shown in the audit logs
+   issuer = "https://idp.example/oauth2/openid/mcp"
+   audiences = ["mcp"]
+   required_scopes = ["mcp_passless"]
+   # jwks_url = "https://..."       # found through OIDC discovery when absent
+
+   [[oidc.users]]
+   subject = "5f0c1a2e-..."         # the token's `sub`
+   profile = "alice"                # a profile of Passless's config.toml
+
+   [[oidc.users]]
+   subject = "9b7d3c44-..."
+   profile = "bob"
+   ```
+
+3. In `config.toml`, give each person's profile its own passkeys. Profiles without `storage` share the
+   daemon's, so one user could sign in with another's:
+
+   ```toml
+   [agents.profiles.alice.storage.local]
+   path = "/data/alice/fido2"
+   pin_path = "/data/alice/pin"
+   ```
+
+4. Restart the container.
+
+To find a user's subject, let them connect once: the refusal they see and the gateway's log name it.
+Being known to the identity provider gives no access until the subject is listed.
+
+### agentgateway
+
+Forward the caller's token, and keep sessions, since each one is a browser:
+
+```yaml
+policies:
+  mcpAuthentication:
+    mode: strict
+    issuer: https://idp.example/oauth2/openid/mcp
+    audiences: [mcp]
+    jwks: {url: "https://idp.example/oauth2/openid/mcp/keys"}
+    resourceMetadata:
+      resource: https://mcp.example/passless/mcp
+      scopesSupported: [mcp_passless]
+  authorization:
+    rules:
+      - require: "has(jwt.scope) && jwt.scope.split(' ').exists(s, s == 'mcp_passless')"
+  requestHeaderModifier: {remove: [Authorization, Cookie]}
+  backendAuth: {passthrough: {}}    # after the removal: the verified token, once
+backends:
+  - mcp:
+      targets: [{name: passless, mcp: {host: raa, port: 8080, path: /mcp}}]
+      statefulMode: stateful
+```
+
+Verified with agentgateway 1.7.0.
+
+## Refusals
+
+| Status | Audit outcome | Meaning |
+| --- | --- | --- |
+| 401 | `expired_token`, `bad_signature`, `wrong_audience`, `unknown_issuer`, ... | not a valid token for this server; the client should get a new one |
+| 403 | `insufficient_scope` | the user or the client did not get the required scope |
+| 403 | `unassigned_subject` | add the subject to `[[oidc.users]]` |
+| 503 | `issuer_unavailable` | the provider's keys cannot be fetched |
+
+## Security
+
+- **Set `required_scopes`.** MCP servers behind one gateway often share an audience, and each receives
+  its callers' tokens. The scope is what stops another server from replaying them here. A token that
+  holds the scopes of every server defeats that: give agents only those they use.
+- A session belongs to the user, not to one access token, so a client keeps its browser when it
+  refreshes. Another user gets 404 for it.
+- Access tokens do not count towards the authentication back-off: behind a gateway all users share one
+  address, and one stale token must not lock out the rest.
+- Disabling a user at the provider takes effect when their access token expires. To cut access at
+  once, remove the subject and restart.
+- Keys are refreshed every 10 minutes and when a token names an unknown one; if the provider does not
+  answer, the last ones are used for up to an hour.
+- Users of one container are separated by profile, not by process
+  ([RAA security](security.md#the-trust-boundary-is-the-container)). Share a container only
+  between users who trust each other.

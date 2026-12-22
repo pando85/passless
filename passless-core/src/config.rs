@@ -792,6 +792,9 @@ impl AppConfig {
         {
             let human_path = self.backend().ok().map(|b| b.state_path());
             self.agents.validate(human_path.as_deref())?;
+            if self.agents.enabled {
+                self.agents.validate_profile_stores(self.agents_only)?;
+            }
         }
         self.validate_agents_only()
     }
@@ -3064,6 +3067,61 @@ authenticate = "allow"
         config
             .validate_agents_only()
             .expect("agents enabled with a profile");
+    }
+
+    /// The whole configuration knows `agents_only`, so this is where a same-user profile's own
+    /// storage is refused next to a human authenticator.
+    #[cfg(feature = "agent")]
+    #[test]
+    fn a_same_user_profile_store_needs_agents_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // The daemon must run as `principal_user`'s UID only at run time; any name validates here.
+        let load = |agents_only: bool| {
+            let config_path = root.join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    r#"
+agents_only = {agents_only}
+
+[local]
+path = "{0}/human"
+
+[agents]
+enabled = true
+audit_path = "{0}/audit"
+
+[agents.profiles.alice]
+mode = "same-user"
+principal_user = "alice"
+
+[agents.profiles.alice.storage.local]
+path = "{0}/alice/fido2"
+pin_path = "{0}/alice/pin"
+
+[[agents.profiles.alice.rules]]
+rp_id = "example.com"
+authenticate = "allow"
+"#,
+                    root.display()
+                ),
+            )
+            .unwrap();
+            let mut args = Args::try_parse_from([
+                "passless",
+                "-c",
+                config_path.to_str().unwrap(),
+                "--backend-type",
+                "local",
+            ])
+            .unwrap();
+            AppConfig::load(&mut args).unwrap()
+        };
+        load(true).validate().expect("agents-only");
+        let err = load(false).validate().unwrap_err().to_string();
+        assert!(err.contains("must not specify storage unless"), "{err}");
+        assert!(err.contains("'alice'"), "{err}");
     }
 
     #[cfg(not(feature = "agent"))]

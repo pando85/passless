@@ -36,7 +36,8 @@ A token is a bearer secret bound to one profile and one browser server. With it 
 - sign in, or register, at the sites the profile's rules `allow`, as the passkey's user.
 
 It does not grant the daemon's administrative interface, the configuration, or a shell. Tokens have
-no expiry: rotate them yourself.
+no expiry: rotate them yourself, or use an identity provider's
+[access tokens](oidc.md) instead.
 
 The gateway stores only each token's SHA-256. It checks `Origin` (403 before authentication when not
 in `allowed_origins`), and after `backoff.after` wrong tokens from one address it answers 429 for a
@@ -111,7 +112,8 @@ Two logs, both in the volume:
   tool. Failures carry the `client` address.
 - **The daemon's**, `/data/agent-audit/`: hash-chained records of every policy decision, ceremony,
   browser lease and principal session ([audit](../agents/audit.md)). The gateway launches each
-  session with the external principal `token:<token id>`, and every record of that session carries
+  session with the external principal `token:<token id>` (`oidc:<name>:<subject>` for [OIDC
+  users](oidc.md)), and every record of that session carries
   it as `external_principal` ([external principal](../agents/audit.md#external-principal)).
 
 So the token ID joins the two: what a client asked for in the gateway log, what it signed in the
@@ -175,8 +177,8 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
   devices. The browser has the same UID as the daemon: a browser exploit inside the container, or
   anything that gets past the policy above, reaches the daemon's files and its keys. Running the
   browser as a separate user is future work.
-- **Bearer tokens only.** No OAuth, no mutual TLS, no expiry. Anyone who sees a token can use it
-  until it is revoked; it travels in every request, so TLS in front is required.
+- **Bearer tokens only.** No mutual TLS. Anyone who sees a static token can use it until it is
+  revoked, and an [OIDC access token](oidc.md) until it expires; it travels in every request, so TLS in front is required.
 - **One trusted hop.** Client addresses are right only when Caddy is the only proxy. Behind a CDN
   or load balancer, every client appears as that proxy's address, in the audit log and for the
   back-off, unless Caddy is configured to trust it.

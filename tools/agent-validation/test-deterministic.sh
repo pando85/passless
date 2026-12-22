@@ -78,6 +78,7 @@ timeout 600s cargo test --all-features -- \
     --skip agent::browser::tests::test_no_fd_leakage_to_child \
     --skip agent::browser::tests::test_concurrent_launch_and_revoke \
     --skip agent::browser::tests::test_manager_cleanup_detects_inode_change \
+    --skip agent::browser::tests::test_shared_cdp_round_trip_does_not_hold_the_manager_while_it_waits \
     --skip agent::runtime::tests \
     --skip agent::launcher::tests::test_spawn_principal_non_root_fails_closed \
     --skip commands::agent_admin::tests::auto_fails_when_no_agent_detected
@@ -98,6 +99,8 @@ timeout 120s cargo test --all-features -p passless-rs --bin passless \
     agent::browser::tests::test_no_fd_leakage_to_child -- --test-threads=1
 timeout 120s cargo test --all-features -p passless-rs --bin passless \
     agent::browser::tests::test_concurrent_launch_and_revoke -- --test-threads=1
+timeout 120s cargo test --all-features -p passless-rs --bin passless \
+    agent::browser::tests::test_shared_cdp_round_trip_does_not_hold_the_manager_while_it_waits -- --test-threads=1
 
 echo "=== Phase 7: cargo test (runtime tests, single-threaded) ===" >&2
 echo "Skipping agent::runtime::tests - fundamentally broken in CI" >&2

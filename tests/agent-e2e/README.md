@@ -189,6 +189,7 @@ whether a human node appeared anyway.
 | ID | What it proves |
 |---|---|
 | E2E-67 | `--agents-only`: no human hidraw node; `allow` registers and signs in (same-user store), `deny` is NotAllowedError; a `request` rule's sign-in and registration are NotAllowedError at once and `request-access` is `unavailable`, all three audited `policy.deny` `headless` with no escalation record and no notification (the double would approve); audit schema 6. E2E-67/refused: agents-only without a profile refuses to start, naming `[agents.profiles.<name>]` |
+| E2E-82 | Two people in one agents-only daemon: same-user profiles `alice` and `bob` with their own `storage` register at the same RP; each passkey is in its own store and the daemon's backend stays empty; each discoverable sign-in (`single`) finds only its own passkey; signing in with the other's credential is a `NotAllowedError` and an audited deny; `passless_list_accounts` returns the own account only and the other's reference is a `bad_request` (port). E2E-82/refused: the same profile without `--agents-only` refuses to start |
 
 ## Agent-browser easy path (P10b)
 

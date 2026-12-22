@@ -1313,12 +1313,11 @@ impl AgentProfileConfig {
         }
 
         match self.mode {
+            // A store of its own is valid only in an agents-only daemon, which this table does not
+            // know about: see `AgentConfig::validate_profile_stores`.
             AgentMode::SameUser => {
-                if self.storage.is_some() {
-                    return Err(Error::Config(format!(
-                        "agent profile '{}': same-user mode uses the human backend and must not specify storage",
-                        profile_id
-                    )));
+                if let Some(ref storage) = self.storage {
+                    storage.validate()?;
                 }
             }
             AgentMode::Isolated => {
@@ -1664,6 +1663,29 @@ impl AgentConfig {
         Some(base.join("passless").join("agent"))
     }
 
+    /// A same-user profile may have its own `storage` only when the daemon runs agents-only. With a
+    /// human authenticator the profile is the human, whose store is the daemon's backend.
+    ///
+    /// Not part of [`Self::validate`], which does not know how the daemon runs: checked with the
+    /// whole configuration and again when the agent runtime starts.
+    pub fn validate_profile_stores(&self, agents_only: bool) -> Result<()> {
+        if agents_only {
+            return Ok(());
+        }
+        match self
+            .profiles
+            .iter()
+            .find(|(_, profile)| profile.mode == AgentMode::SameUser && profile.storage.is_some())
+        {
+            Some((name, _)) => Err(Error::Config(format!(
+                "agent profile '{name}': a same-user profile uses the human backend and must not \
+                 specify storage unless the daemon runs agents-only; remove the profile's storage, \
+                 set agents_only = true, or use mode = \"isolated\""
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// The same-user profiles with an `allow` or `request` rule for either action: with the human
     /// path in automatic interaction mode, a request of theirs that reached the native path would
     /// be signed without anybody approving it (ADR 0014 section 7, R19).
@@ -1963,7 +1985,7 @@ impl AgentConfig {
                     .any(|ack| ack == name)
             {
                 return Err(Error::Config(format!(
-                    "agent profile '{}': same-user registration mutates the human credential backend and requires explicit operator acknowledgement; add '{}' to agents.acknowledge_same_user_registration",
+                    "agent profile '{}': same-user registration writes into a person's credential store and requires explicit operator acknowledgement; add '{}' to agents.acknowledge_same_user_registration",
                     name, name,
                 )));
             }
@@ -2420,14 +2442,60 @@ mod tests {
     }
 
     #[test]
-    fn test_same_user_profile_rejects_storage() {
+    fn a_same_user_profile_has_its_own_storage_only_in_an_agents_only_daemon() {
         let mut profile = make_isolated_profile();
         profile.mode = AgentMode::SameUser;
-        assert!(
-            profile
-                .validate(&ProfileId::new("same-user").unwrap())
-                .is_err()
-        );
+        profile
+            .validate(&ProfileId::new("alice").unwrap())
+            .expect("the profile alone does not know how the daemon runs");
+
+        let mut config = AgentConfig::default();
+        config.profiles.insert("alice".to_string(), profile);
+        config.validate_profile_stores(true).unwrap();
+        let err = config
+            .validate_profile_stores(false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'alice'"), "{err}");
+        assert!(err.contains("agents_only = true"), "{err}");
+
+        // Without storage it uses the human backend, whatever the daemon runs.
+        config.profiles.get_mut("alice").unwrap().storage = None;
+        config.validate_profile_stores(false).unwrap();
+        config.validate_profile_stores(true).unwrap();
+    }
+
+    #[test]
+    fn same_user_profiles_with_their_own_stores_must_not_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = |bob: &str| {
+            let profile = |name: &str, store: &str| {
+                format!(
+                    "[profiles.{name}]\nmode = \"same-user\"\nprincipal_user = \"alice\"\n\
+                     [profiles.{name}.storage.local]\npath = \"{0}/{store}/fido2\"\n\
+                     pin_path = \"{0}/{store}/pin\"\n\
+                     [[profiles.{name}.rules]]\nrp_id = \"example.com\"\n\
+                     authenticate = \"allow\"\n",
+                    root.display()
+                )
+            };
+            toml::from_str::<AgentConfig>(&format!(
+                "enabled = true\naudit_path = \"{}/audit\"\n{}{}",
+                root.display(),
+                profile("a", "a"),
+                profile("b", bob),
+            ))
+            .unwrap()
+        };
+        config("b").validate(Some(&root.join("human"))).unwrap();
+        let err = config("a").validate(None).unwrap_err().to_string();
+        assert!(err.contains("overlap"), "{err}");
+        let err = config("b")
+            .validate(Some(&root.join("b")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overlaps with human backend"), "{err}");
     }
 
     #[test]

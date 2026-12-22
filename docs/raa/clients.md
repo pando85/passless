@@ -70,10 +70,11 @@ names the container itself (`localhost`, `127.0.0.1`): JSON-RPC error -32602.
 
 ## Sessions
 
-- A token has one live session at a time by default (`max_sessions_per_token`); a second
-  `initialize` gets 429 until the first ends. Give each concurrent client its own token. All
+- A token has one live session at a time by default (`max_sessions_per_token`). A new
+  `initialize` replaces it, so a restarted client gets in at once; the old session's next request
+  gets 404. Give each concurrent client its own token, or they end each other's sessions. All
   tokens together have at most `max_sessions` (8 in the image's `gateway.toml`); over it, 503.
-- A session ends on `DELETE`, after `idle_timeout` seconds without a request (default 900), on
+- A session ends on `DELETE`, when a new one replaces it, after `idle_timeout` seconds without a request (default 900), on
   revocation of its token, or on a restart. Its next request then gets 404, and the client must
   initialize again.
 - Each session gets its own principal session in the daemon, limited by the profile's
@@ -84,11 +85,11 @@ names the container itself (`localhost`, `127.0.0.1`): JSON-RPC error -32602.
 | Status | Meaning |
 | --- | --- |
 | 401 | no token, or a wrong or revoked one |
-| 403 | an `Origin` not in `allowed_origins` |
+| 403 | an `Origin` not in `allowed_origins`, or an OIDC user without the scope or a profile ([more](oidc.md#refusals)) |
 | 404 | the session ended: initialize again |
-| 429 | too many wrong tokens from this address (`Retry-After`), or too many sessions for the token |
+| 429 | too many wrong tokens from this address (`Retry-After`), or the token's sessions are at the limit and all busy |
 | 502 | the browser server did not start: see `docker compose logs raa` |
-| 503 | `max_sessions` live sessions already, from all tokens: retry later |
+| 503 | `max_sessions` live sessions already, from all tokens, or the identity provider's keys cannot be fetched: retry later |
 
 A passkey refused by policy is not an HTTP error: the page's WebAuthn call fails, and the daemon
 audit records a `policy.deny` with its reason.
