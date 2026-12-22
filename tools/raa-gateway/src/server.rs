@@ -844,7 +844,17 @@ async fn post_mcp(
 
     let Some(session_id) = session_id else {
         return match (method.as_deref(), id) {
-            (Some("initialize"), Some(id)) => gateway.initialize(principal, message, id).await,
+            (Some("initialize"), Some(id)) => {
+                // In its own task: a client that gives up while the browser starts leaves a session
+                // that can be replaced, not one that is initializing for ever.
+                let gateway = gateway.clone();
+                tokio::spawn(async move { gateway.initialize(principal, message, id).await })
+                    .await
+                    .unwrap_or_else(|e| {
+                        log::error!("initialize failed: {e}");
+                        plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                    })
+            }
             _ => plain(
                 StatusCode::BAD_REQUEST,
                 "Mcp-Session-Id header required (send initialize first)",

@@ -2,7 +2,7 @@
 
 Authenticated MCP (Streamable HTTP) endpoint for remote agents. Each MCP session runs one
 `passless agent mcp <server> --profile P` process, chosen by the caller's bearer token, with
-`PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<token id>` in its environment. Tool calls are filtered
+`PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<token id>` (or `oidc:<name>:<subject>`) in its environment. Tool calls are filtered
 by an allowlist and audited. See
 [ADR 0015](../../docs/decisions/0015-remote-agent-authentication.md) and the
 [RAA proof of concept plan](../../docs/plans/raa-poc.md).

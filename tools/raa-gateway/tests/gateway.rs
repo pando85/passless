@@ -74,6 +74,9 @@ fn fake_mcp_child() {
         requests.push(method.to_string());
         match method {
             "initialize" => {
+                if message["params"]["clientInfo"]["name"] == "slow" {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
                 send(json!({ "jsonrpc": "2.0", "method": "notifications/message",
                     "params": { "level": "info", "data": "hello" } }));
                 send(json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "roots/list" }));
@@ -1666,6 +1669,8 @@ struct Idp {
     issuer: String,
     key: std::sync::Mutex<(String, p256::SecretKey)>,
     fetches: std::sync::atomic::AtomicUsize,
+    /// How long it takes to send its keys, in milliseconds.
+    delay: std::sync::atomic::AtomicU64,
 }
 
 fn new_key() -> p256::SecretKey {
@@ -1686,6 +1691,7 @@ impl Idp {
             issuer: format!("http://{}/idp", listener.local_addr().unwrap()),
             key: std::sync::Mutex::new(("key-1".into(), new_key())),
             fetches: Default::default(),
+            delay: Default::default(),
         });
         let served = idp.clone();
         tokio::spawn(async move {
@@ -1697,6 +1703,8 @@ impl Idp {
                 let body = if request.contains("/.well-known/openid-configuration") {
                     json!({ "issuer": served.issuer, "jwks_uri": format!("{}/keys", served.issuer) })
                 } else {
+                    let delay = served.delay.load(std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
                     served
                         .fetches
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2018,6 +2026,50 @@ async fn an_unreachable_identity_provider_fails_closed() {
         503
     );
     // Static tokens do not depend on it.
+    gateway.initialize(&gateway.alice).await;
+    gateway.stop().await;
+}
+
+/// Send an `initialize` and disconnect without waiting for the answer.
+async fn abandon(gateway: &Gateway, token: &str) {
+    let mut message = initialize(1);
+    message["params"]["clientInfo"]["name"] = json!("slow");
+    let body = message.to_string();
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_disconnects_does_not_waste_the_key_fetch() {
+    let idp = Idp::start().await;
+    idp.delay.store(300, std::sync::atomic::Ordering::SeqCst);
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        ..Options::default()
+    })
+    .await;
+    // Anyone can send this: it is signed with a made-up key.
+    abandon(
+        &gateway,
+        &idp.sign("nope", &new_key(), "alice-id", json!({})),
+    )
+    .await;
+    gateway.initialize(&idp.token("alice-id", json!({}))).await;
+    assert_eq!(idp.fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_disconnects_while_initializing_does_not_lock_its_token_out() {
+    let gateway = Gateway::start(Options::default()).await;
+    abandon(&gateway, &gateway.alice).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
     gateway.initialize(&gateway.alice).await;
     gateway.stop().await;
 }
