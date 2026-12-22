@@ -45,7 +45,7 @@ check <profile>` checks the live profile.
 
 | Error | Cause and fix |
 |---|---|
-| `same-user mode uses the human backend and must not specify storage` | Remove the profile's `storage`. |
+| `a same-user profile uses the human backend and must not specify storage unless the daemon runs agents-only` | Remove the profile's `storage`, or set `agents_only = true`. |
 | `isolated mode requires storage backend configuration` | Add a local, pass or TPM storage section. |
 | `wildcard RP scope '*' is only supported in same-user mode` | Use exact rules in an isolated profile. |
 | `global same-user authentication requires explicit operator acknowledgement` | Add the profile to `agents.acknowledge_global_same_user`. |

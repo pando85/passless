@@ -65,7 +65,8 @@ pub struct RuntimeStartParams<'a> {
     pub human_pin_storage: Arc<Mutex<Box<dyn crate::pin_storage::PinStorage>>>,
     pub human_operation_lock: Arc<Mutex<()>>,
     pub human_key_provider: Arc<dyn soft_fido2::CredentialKeyProvider + Send + Sync>,
-    /// The storage kind of the human backend (the one same-user profiles share), for audit records.
+    /// The storage kind of the human backend (used by same-user profiles without their own storage),
+    /// for audit records.
     pub human_backend_kind: BackendKind,
     pub agent_config: &'a AgentConfig,
     pub security_config: SecurityConfig,
@@ -638,21 +639,94 @@ fn distinct_credential_count<'a>(
     u32::try_from(total).unwrap_or(u32::MAX)
 }
 
-/// The storage kind a profile's operations use: a same-user profile shares the human backend, so it
-/// reports the human backend's kind; an isolated profile reports its own storage's kind (and the
-/// human kind if its storage is missing, which profile start-up rejects anyway).
-pub fn profile_backend_kind(
+/// The credential backend of a profile: its own `storage` when it has one, else the human backend.
+///
+/// Fails closed on what validation already refuses: an isolated profile without storage never gets
+/// the human backend, and a same-user profile has its own only in an agents-only daemon.
+fn profile_backend(
+    profile_id: &ProfileId,
     mode: AgentMode,
+    storage: Option<&passless_core::agent::config::AgentStorageConfig>,
+    human_backend: &CredentialBackendHandle,
+    agents_only: bool,
+) -> Result<CredentialBackendHandle, RuntimeError> {
+    let storage_config = match (mode, storage) {
+        (AgentMode::SameUser, None) => return Ok(human_backend.clone()),
+        (AgentMode::SameUser, Some(_)) if !agents_only => {
+            return Err(RuntimeError::Config(format!(
+                "profile '{profile_id}': a same-user profile has its own storage only in an \
+                 agents-only daemon"
+            )));
+        }
+        (AgentMode::Isolated, None) => {
+            return Err(RuntimeError::Config(format!(
+                "profile '{profile_id}': isolated mode requires storage configuration"
+            )));
+        }
+        (_, Some(storage)) => storage,
+    };
+    let bundle = create_storage_bundle_with_options(storage_config.clone(), true).map_err(|e| {
+        RuntimeError::Storage(format!(
+            "profile '{profile_id}': failed to create storage bundle: {e}"
+        ))
+    })?;
+    let key_provider = key_provider_for_config(storage_config).map_err(|e| {
+        RuntimeError::Storage(format!(
+            "profile '{profile_id}': failed to resolve credential key provider: {e}"
+        ))
+    })?;
+    Ok(CredentialBackendHandle::profile_owned(
+        profile_id.clone(),
+        bundle.credential_storage.clone(),
+        bundle.pin_storage.clone(),
+        key_provider,
+        Arc::new(Mutex::new(())),
+    ))
+}
+
+/// Create the missing directories (0700) of a same-user profile's own local store, as the daemon
+/// does for its own backend: in a container they are on a volume that starts empty. Existing ones
+/// are left alone, for the startup diagnostics to check. An isolated profile's store and a password
+/// store are the operator's to set up.
+fn create_own_store(
+    profile_id: impl std::fmt::Display,
+    profile: &passless_core::agent::config::AgentProfileConfig,
+) -> Result<(), RuntimeError> {
+    use passless_core::agent::config::AgentStorageConfig;
+    use std::os::unix::fs::DirBuilderExt;
+    let (AgentMode::SameUser, Some(storage @ AgentStorageConfig::Local { .. })) =
+        (profile.mode, &profile.storage)
+    else {
+        return Ok(());
+    };
+    for (label, path) in storage.all_paths() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
+            .map_err(|e| {
+                RuntimeError::Storage(format!(
+                    "profile '{profile_id}': cannot create its {label} directory '{}': {e}",
+                    path.display()
+                ))
+            })?;
+    }
+    Ok(())
+}
+
+/// The storage kind a profile's operations use: its own storage's kind, or the human backend's for
+/// a profile without one ([`profile_backend`] gives it that backend, or refuses it).
+pub fn profile_backend_kind(
     human_backend_kind: BackendKind,
     storage: Option<&passless_core::agent::config::AgentStorageConfig>,
 ) -> BackendKind {
     use passless_core::agent::config::AgentStorageConfig;
-    match (mode, storage) {
-        (AgentMode::Isolated, Some(AgentStorageConfig::Local { .. })) => BackendKind::Local,
-        (AgentMode::Isolated, Some(AgentStorageConfig::Pass { .. })) => BackendKind::Pass,
+    match storage {
+        Some(AgentStorageConfig::Local { .. }) => BackendKind::Local,
+        Some(AgentStorageConfig::Pass { .. }) => BackendKind::Pass,
         #[cfg(feature = "tpm")]
-        (AgentMode::Isolated, Some(AgentStorageConfig::Tpm { .. })) => BackendKind::Tpm,
-        _ => human_backend_kind,
+        Some(AgentStorageConfig::Tpm { .. }) => BackendKind::Tpm,
+        None => human_backend_kind,
     }
 }
 
@@ -1186,6 +1260,7 @@ impl AgentRuntime {
                 agent_config.profiles.iter().zip(resolved_users.iter())
             {
                 let resolved = &resolved.1;
+                create_own_store(name, profile)?;
                 let mut storage_roots = Vec::new();
 
                 if let Some(ref storage) = profile.storage {
@@ -1453,38 +1528,13 @@ impl AgentRuntime {
                 RuntimeError::Audit(format!("profile '{}' create audit: {}", name, e))
             })?;
 
-            let backend_result: Result<CredentialBackendHandle, RuntimeError> = match profile.mode {
-                AgentMode::SameUser => Ok(human_backend.clone()),
-                AgentMode::Isolated => {
-                    let storage_config = profile.storage.as_ref().ok_or_else(|| {
-                        RuntimeError::Config(format!(
-                            "profile '{}': isolated mode requires storage configuration",
-                            name
-                        ))
-                    })?;
-
-                    let bundle = create_storage_bundle_with_options(storage_config.clone(), true)
-                        .map_err(|e| {
-                        RuntimeError::Storage(format!(
-                            "profile '{}': failed to create storage bundle: {}",
-                            name, e
-                        ))
-                    })?;
-                    let key_provider = key_provider_for_config(storage_config).map_err(|e| {
-                        RuntimeError::Storage(format!(
-                            "profile '{}': failed to resolve credential key provider: {}",
-                            name, e
-                        ))
-                    })?;
-                    Ok(CredentialBackendHandle::isolated(
-                        profile_id.clone(),
-                        bundle.credential_storage.clone(),
-                        bundle.pin_storage.clone(),
-                        key_provider,
-                        Arc::new(Mutex::new(())),
-                    ))
-                }
-            };
+            let backend_result = profile_backend(
+                &profile_id,
+                profile.mode,
+                profile.storage.as_ref(),
+                &human_backend,
+                agents_only,
+            );
             let backend = match backend_result {
                 Ok(backend) => backend,
                 Err(e) => {
@@ -1508,7 +1558,6 @@ impl AgentRuntime {
                     operation_lock: backend.operation_lock.clone(),
                     mode: profile.mode,
                     backend_kind: profile_backend_kind(
-                        profile.mode,
                         human_backend_kind,
                         profile.storage.as_ref(),
                     ),
@@ -3252,7 +3301,7 @@ impl AgentRuntime {
 
         let (pin_storage_available, pin_set) = {
             let pin_storage =
-                (profile.mode == AgentMode::Isolated).then(|| profile.backend.pin_storage.clone());
+                (!profile.backend.is_human()).then(|| profile.backend.pin_storage.clone());
 
             match pin_storage {
                 Some(ps) => {
@@ -3871,8 +3920,8 @@ impl AgentRuntime {
 
     /// Delete a credential from an isolated profile's store. Every credential there was created
     /// by the agent path (including an orphan of an unfocused-tab registration, ADR 0014 section
-    /// 11), so the operator can delete any of them; the human store (same-user profiles) is never
-    /// touched.
+    /// 11), so the operator can delete any of them. A same-user profile's store holds a person's
+    /// passkeys, the human backend or its own, and is never touched.
     fn handle_admin_delete_credential(
         &self,
         credential_ref: &passless_core::agent::CredentialRef,
@@ -5166,27 +5215,14 @@ mod tests {
     // --- audit: the backend kind of a profile ---
 
     #[test]
-    fn a_same_user_profile_reports_the_human_backends_real_storage_kind() {
+    fn a_profile_without_storage_reports_the_human_backends_real_storage_kind() {
         for human in [BackendKind::Local, BackendKind::Pass, BackendKind::Tpm] {
-            assert_eq!(
-                profile_backend_kind(AgentMode::SameUser, human, None),
-                human,
-                "same-user shares the human backend"
-            );
-            // A same-user profile has no storage of its own; a stray one is not consulted.
-            let stray = passless_core::agent::config::AgentStorageConfig::Local {
-                path: "/x".into(),
-                pin_path: "/y".into(),
-            };
-            assert_eq!(
-                profile_backend_kind(AgentMode::SameUser, human, Some(&stray)),
-                human
-            );
+            assert_eq!(profile_backend_kind(human, None), human);
         }
     }
 
     #[test]
-    fn an_isolated_profile_reports_its_own_storage_kind() {
+    fn a_profile_with_storage_reports_its_own_kind() {
         use passless_core::agent::config::AgentStorageConfig;
         let local = AgentStorageConfig::Local {
             path: "/x".into(),
@@ -5200,13 +5236,13 @@ mod tests {
             git_sync: false,
             git_auto_push: false,
         };
-        // The human backend's kind does not leak into an isolated profile.
+        // The human backend's kind does not leak into the profile's.
         assert_eq!(
-            profile_backend_kind(AgentMode::Isolated, BackendKind::Tpm, Some(&local)),
+            profile_backend_kind(BackendKind::Tpm, Some(&local)),
             BackendKind::Local
         );
         assert_eq!(
-            profile_backend_kind(AgentMode::Isolated, BackendKind::Local, Some(&pass)),
+            profile_backend_kind(BackendKind::Local, Some(&pass)),
             BackendKind::Pass
         );
         #[cfg(feature = "tpm")]
@@ -5218,10 +5254,97 @@ mod tests {
                 portable: false,
             };
             assert_eq!(
-                profile_backend_kind(AgentMode::Isolated, BackendKind::Local, Some(&tpm)),
+                profile_backend_kind(BackendKind::Local, Some(&tpm)),
                 BackendKind::Tpm
             );
         }
+    }
+
+    // --- the backend of a profile ---
+
+    fn private_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn local_storage(
+        root: &std::path::Path,
+        name: &str,
+    ) -> passless_core::agent::config::AgentStorageConfig {
+        passless_core::agent::config::AgentStorageConfig::Local {
+            path: root.join(name).join("fido2"),
+            pin_path: root.join(name).join("pin"),
+        }
+    }
+
+    fn human_handle(root: &std::path::Path) -> CredentialBackendHandle {
+        let bundle =
+            create_storage_bundle_with_options(local_storage(root, "human"), true).unwrap();
+        CredentialBackendHandle::human(
+            bundle.credential_storage,
+            bundle.pin_storage,
+            Arc::new(soft_fido2::SoftwareCredentialKeyProvider),
+            Arc::new(Mutex::new(())),
+        )
+    }
+
+    #[test]
+    fn same_user_profiles_with_storage_share_nothing_in_an_agents_only_daemon() {
+        let dir = private_dir();
+        let human = human_handle(dir.path());
+        let backend = |name: &str| {
+            profile_backend(
+                &ProfileId::new(name).unwrap(),
+                AgentMode::SameUser,
+                Some(&local_storage(dir.path(), name)),
+                &human,
+                true,
+            )
+            .unwrap()
+        };
+        let (alice, bob) = (backend("alice"), backend("bob"));
+        for (one, other) in [(&alice, &bob), (&alice, &human), (&bob, &human)] {
+            assert!(!Arc::ptr_eq(
+                &one.credential_storage,
+                &other.credential_storage
+            ));
+            assert!(!Arc::ptr_eq(&one.pin_storage, &other.pin_storage));
+            assert!(!Arc::ptr_eq(&one.operation_lock, &other.operation_lock));
+        }
+        assert!(!alice.is_human() && !bob.is_human());
+        assert!(dir.path().join("alice/fido2").is_dir());
+        assert!(dir.path().join("bob/fido2").is_dir());
+    }
+
+    #[test]
+    fn a_profile_never_falls_back_to_the_human_backend() {
+        let dir = private_dir();
+        let human = human_handle(dir.path());
+        let id = ProfileId::new("alice").unwrap();
+        let own = local_storage(dir.path(), "alice");
+        for agents_only in [false, true] {
+            let shared = profile_backend(&id, AgentMode::SameUser, None, &human, agents_only)
+                .expect("same-user without storage is the human");
+            assert!(shared.is_human());
+            assert!(Arc::ptr_eq(
+                &shared.credential_storage,
+                &human.credential_storage
+            ));
+            assert!(matches!(
+                profile_backend(&id, AgentMode::Isolated, None, &human, agents_only),
+                Err(RuntimeError::Config(_))
+            ));
+        }
+        assert!(matches!(
+            profile_backend(&id, AgentMode::SameUser, Some(&own), &human, false),
+            Err(RuntimeError::Config(_))
+        ));
+        assert!(
+            !dir.path().join("alice").exists(),
+            "refused before any write"
+        );
     }
 
     #[test]
