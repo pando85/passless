@@ -1,0 +1,36 @@
+apiVersion: v2
+name: passless-raa
+description: Passkeys for remote AI agents, through an authenticated MCP gateway
+type: application
+# Both are replaced by the release's version when the chart is published (.ci/package-chart.sh).
+version: "0.31.0"
+appVersion: "0.31.0"
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/pando85/passless
+icon: https://raw.githubusercontent.com/pando85/passless/master/assets/logo.svg
+sources:
+  - https://github.com/pando85/passless
+  - https://github.com/pando85/passless/tree/master/charts/passless-raa
+keywords: [passkeys, webauthn, fido2, mcp, ai-agents, authentication]
+maintainers:
+  - name: Pando85
+    email: pando855@gmail.com
+annotations:
+  # Artifact Hub metadata: https://artifacthub.io/docs/topics/annotations/
+  artifacthub.io/displayName: "Passless RAA (Remote Agent Authentication)"
+  artifacthub.io/license: GPL-3.0-only
+  artifacthub.io/category: security
+  artifacthub.io/prerelease: "false"
+  artifacthub.io/links: |
+    - name: Source
+      url: https://github.com/pando85/passless
+    - name: Documentation
+      url: https://github.com/pando85/passless/blob/master/docs/raa/README.md
+  artifacthub.io/images: |
+    - name: passless-raa
+      image: ghcr.io/pando85/passless-raa:0.31.0
+      platforms:
+        - linux/amd64
+        - linux/arm64
+  artifacthub.io/signKey: |
+    url: https://github.com/pando85.gpg

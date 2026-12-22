@@ -1,0 +1,36 @@
+{{- $name := include "passless-raa.fullname" . -}}
+Passless RAA {{ include "passless-raa.version" . }} is installed as {{ $name }} in {{ .Release.Namespace }}.
+
+MCP endpoint inside the cluster:
+  http://{{ $name }}.{{ .Release.Namespace }}:{{ .Values.service.port }}/mcp
+{{- range .Values.ingress.hosts }}
+{{- if $.Values.ingress.enabled }}
+Outside:
+  https://{{ .host }}/mcp
+{{- end }}
+{{- end }}
+{{- if not .Values.existingConfigMap }}
+{{- range .Values.users }}
+{{- if not .subject }}
+
+{{ .name }} connects with a token. Create one (it is shown once):
+  kubectl -n {{ $.Release.Namespace }} exec deploy/{{ $name }} -- raa-gateway token create --id laptop --profile {{ .name }}
+{{- end }}
+{{- end }}
+{{- if and (not .Values.rules) }}
+{{- $any := false }}
+{{- range .Values.users }}{{- if .rules }}{{- $any = true }}{{- end }}{{- end }}
+{{- if not $any }}
+
+There are no rules, so no passkey can be used yet. Add the sites to `rules`.
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if eq .Values.seccomp.type "Unconfined" }}
+
+The container runs without a seccomp profile. For a stricter setup, set seccomp.type=Localhost (see values.yaml).
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+
+Agents can open pages inside your cluster. Set networkPolicy.enabled=true to prevent it.
+{{- end }}

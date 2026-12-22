@@ -1,0 +1,232 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "passless-raa.fullname" . }}
+  labels:
+    {{- include "passless-raa.labels" . | nindent 4 }}
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  # One pod serves every user: it holds the browser sessions, and the stores have a single writer.
+  replicas: 1
+  strategy:
+    type: Recreate
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  selector:
+    matchLabels:
+      {{- include "passless-raa.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "passless-raa.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- if not .Values.existingConfigMap }}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- end }}
+        kubectl.kubernetes.io/default-container: raa
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "passless-raa.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      # Service variables such as PASSLESS_RAA_PORT would read as settings of the container.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.runtimeClassName }}
+      runtimeClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      initContainers:
+        # Passless refuses files and directories that others can read. fsGroup opens those on the volume
+        # to the group, and an emptyDir belongs to root.
+        - name: permissions
+          image: {{ include "passless-raa.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              install -d -m 0700 /run/passless/user
+              find /data -mindepth 1 -user "$(id -u)" -perm /077 ! -type l -exec chmod go= {} +
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: run
+              mountPath: /run/passless
+      containers:
+        - name: raa
+          image: {{ include "passless-raa.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+            seccompProfile:
+              type: {{ .Values.seccomp.type }}
+              {{- if eq .Values.seccomp.type "Localhost" }}
+              localhostProfile: {{ .Values.seccomp.localhostProfile }}
+              {{- end }}
+          env:
+            - name: RAA_BACKEND
+              value: {{ ternary "pass" "local" .Values.pass.enabled }}
+            - name: XDG_RUNTIME_DIR
+              value: /run/passless/user
+            {{- if .Values.encryption.existingSecret }}
+            - name: PASSLESS_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.encryption.existingSecret }}
+                  key: {{ .Values.encryption.key }}
+            {{- with .Values.encryption.previousKey }}
+            - name: PASSLESS_ENCRYPTION_PREVIOUS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.encryption.existingSecret }}
+                  key: {{ . }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.caBundle.configMap }}
+            - name: SSL_CERT_FILE
+              value: /etc/passless-ca/{{ .Values.caBundle.key }}
+            {{- end }}
+            {{- if .Values.pass.enabled }}
+            - name: RAA_PASS_GIT_URL
+              value: {{ .Values.pass.gitUrl | quote }}
+            - name: PASSLESS_PASS_PATH
+              value: {{ .Values.pass.path | quote }}
+            - name: RAA_PASS_GPG_KEY_FILE
+              value: /etc/passless-pass/gpg-key
+            - name: RAA_PASS_SSH_KEY_FILE
+              value: /etc/passless-pass/ssh-key
+            - name: RAA_PASS_KNOWN_HOSTS_FILE
+              value: /etc/passless-pass/known-hosts
+            {{- if .Values.pass.passphrase }}
+            - name: RAA_PASS_GPG_PASSPHRASE_FILE
+              value: /etc/passless-pass/gpg-passphrase
+            {{- end }}
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            {{- toYaml .Values.startupProbe | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/passless/config.toml
+              subPath: config.toml
+              readOnly: true
+            - name: config
+              mountPath: /etc/raa-gateway/config.toml
+              subPath: gateway.toml
+              readOnly: true
+            - name: run
+              mountPath: /run/passless
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+            {{- if .Values.caBundle.configMap }}
+            - name: ca
+              mountPath: /etc/passless-ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.pass.enabled }}
+            - name: pass
+              mountPath: /etc/passless-pass
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (include "passless-raa.fullname" .) .Values.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: config
+          configMap:
+            name: {{ include "passless-raa.configMapName" . }}
+        - name: run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.shmSize }}
+        {{- if .Values.caBundle.configMap }}
+        - name: ca
+          configMap:
+            name: {{ .Values.caBundle.configMap }}
+        {{- end }}
+        {{- if .Values.pass.enabled }}
+        - name: pass
+          secret:
+            secretName: {{ .Values.pass.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

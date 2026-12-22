@@ -1,0 +1,218 @@
+{{- define "passless-raa.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/* Truncated at 63 characters, which some name fields are limited to (DNS). */}}
+{{- define "passless-raa.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- $name := default .Chart.Name .Values.nameOverride -}}
+{{- if contains $name .Release.Name -}}
+{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "passless-raa.version" -}}
+{{ .Values.image.tag | default .Chart.AppVersion }}
+{{- end }}
+
+{{- define "passless-raa.image" -}}
+{{ .Values.image.repository }}:{{ include "passless-raa.version" . }}
+{{- end }}
+
+{{- define "passless-raa.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "passless-raa.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: gateway
+{{- end }}
+
+{{- define "passless-raa.commonLabels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/part-of: passless
+app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" | first | trunc 63 | quote }}
+{{- with .Values.additionalLabels }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}
+
+{{- define "passless-raa.labels" -}}
+{{ include "passless-raa.commonLabels" . }}
+{{ include "passless-raa.selectorLabels" . }}
+{{- end }}
+
+{{- define "passless-raa.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "passless-raa.fullname" .) .Values.serviceAccount.name }}
+{{- else -}}
+{{- default "default" .Values.serviceAccount.name }}
+{{- end }}
+{{- end }}
+
+{{- define "passless-raa.configMapName" -}}
+{{- default (include "passless-raa.fullname" .) .Values.existingConfigMap }}
+{{- end }}
+
+{{/* Combinations that cannot work, or would not do what they seem to. */}}
+{{- define "passless-raa.validate" -}}
+{{- $v := .Values -}}
+{{- if and (not $v.pass.enabled) (not $v.encryption.existingSecret) -}}
+{{- fail "encryption.existingSecret is required: a Secret with the key that encrypts the passkeys. Create one with: kubectl create secret generic passless-raa --from-literal=encryption-key=\"$(openssl rand -base64 32)\" and keep a copy, without it the passkeys are lost" -}}
+{{- end -}}
+{{- if and $v.pass.enabled (or (not $v.pass.gitUrl) (not $v.pass.existingSecret)) -}}
+{{- fail "pass.enabled needs pass.gitUrl and pass.existingSecret" -}}
+{{- end -}}
+{{- if and $v.pass.enabled $v.vault.enabled -}}
+{{- fail "pass.enabled and vault.enabled exclude each other" -}}
+{{- end -}}
+{{- if and $v.persistence.keep (not $v.persistence.enabled) (not $v.vault.enabled) (not $v.pass.enabled) -}}
+{{- fail "persistence.enabled=false loses the passkeys with the pod. Keep them in Vault (vault.enabled), or set persistence.keep=false to accept it" -}}
+{{- end -}}
+{{- if not $v.existingConfigMap -}}
+{{- if not $v.users -}}
+{{- fail "users is empty: name at least one, e.g. users[0].name=alice" -}}
+{{- end -}}
+{{- if and $v.pass.enabled (gt (len $v.users) 1) -}}
+{{- fail "pass.enabled serves one user: a password store cannot be shared" -}}
+{{- end -}}
+{{- if and $v.oidc.enabled (or (not $v.oidc.issuer) (not $v.oidc.audiences) (not $v.oidc.requiredScopes)) -}}
+{{- fail "oidc.enabled needs oidc.issuer, oidc.audiences and oidc.requiredScopes" -}}
+{{- end -}}
+{{- if and $v.vault.enabled (or (not $v.oidc.enabled) (not $v.vault.address)) -}}
+{{- fail "vault.enabled needs vault.address and oidc.enabled: a user's access token opens their store" -}}
+{{- end -}}
+{{- $names := list -}}
+{{- $subjects := list -}}
+{{- range $v.users -}}
+{{- if has .name $names -}}{{- fail (printf "users: %q is listed twice" .name) -}}{{- end -}}
+{{- $names = append $names .name -}}
+{{- if .subject -}}
+{{- if not $v.oidc.enabled -}}{{- fail (printf "users: %q has a subject, which needs oidc.enabled" .name) -}}{{- end -}}
+{{- if has .subject $subjects -}}{{- fail (printf "users: the subject of %q is listed twice" .name) -}}{{- end -}}
+{{- $subjects = append $subjects .subject -}}
+{{- else if $v.vault.enabled -}}
+{{- fail (printf "users: %q needs a subject: with vault.enabled, their access token opens their store" .name) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $v.oidc.enabled (not $subjects) -}}
+{{- fail "oidc.enabled needs users with a subject" -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+config.toml. A JSON string or array of strings is valid TOML. `toToml` is not used: it writes the
+integers of the values as floats, which Passless refuses.
+*/}}
+{{- define "passless-raa.config" -}}
+{{- $v := .Values -}}
+{{- $registering := list -}}
+{{- range $user := $v.users -}}
+{{- range concat $v.rules ($user.rules | default list) -}}
+{{- if and (eq (.register | default "deny") "allow") (not (has $user.name $registering)) -}}
+{{- $registering = append $registering $user.name -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+backend_type = {{ ternary "pass" "local" $v.pass.enabled | toJson }}
+agents_only = true
+
+[local]
+path = "/data/fido2"
+
+[agents]
+enabled = true
+audit_path = "/data/agent-audit"
+state_dir = "/data/agent-state"
+browser_path = "/usr/local/bin/chromium"
+{{- with $registering }}
+acknowledge_same_user_registration = {{ toJson . }}
+{{- end }}
+{{- if $v.vault.enabled }}
+
+[agents.vault]
+address = {{ toJson $v.vault.address }}
+role = {{ toJson $v.vault.role }}
+auth_mount = {{ toJson $v.vault.authMount }}
+kv_mount = {{ toJson $v.vault.kvMount }}
+prefix = {{ toJson $v.vault.prefix }}
+user_claim = {{ toJson $v.vault.userClaim }}
+{{- with $v.vault.namespace }}
+namespace = {{ toJson . }}
+{{- end }}
+{{- end }}
+{{- range $user := $v.users }}
+{{- $profile := printf "agents.profiles.%s" (toJson $user.name) }}
+
+[{{ $profile }}]
+mode = "same-user"
+principal_user = "passless"
+browser_cdp_expose = "port"
+max_session_ttl = {{ int $v.passless.maxSessionTtl }}
+max_operations = {{ int $v.passless.maxOperations }}
+{{- with $v.passless.browserCommand }}
+browser_command = {{ toJson . }}
+{{- end }}
+{{- if $v.vault.enabled }}
+
+[{{ $profile }}.storage.vault]
+{{- else if not $v.pass.enabled }}
+
+[{{ $profile }}.storage.local]
+path = {{ printf "/data/users/%s/fido2" $user.name | toJson }}
+pin_path = {{ printf "/data/users/%s/pin" $user.name | toJson }}
+{{- end }}
+{{- range concat $v.rules ($user.rules | default list) }}
+
+[[{{ $profile }}.rules]]
+rp_id = {{ toJson .rpId }}
+authenticate = {{ .authenticate | default "deny" | toJson }}
+register = {{ .register | default "deny" | toJson }}
+{{- end }}
+{{- end }}
+{{- with $v.passless.extraConfig }}
+
+{{ . | trim }}
+{{- end }}
+{{- end }}
+
+{{/* gateway.toml. The top-level keys come before the tables. */}}
+{{- define "passless-raa.gatewayConfig" -}}
+{{- $v := .Values -}}
+listen = "0.0.0.0:8080"
+audit_log = "/data/gateway-audit.jsonl"
+server = {{ toJson $v.gateway.server }}
+idle_timeout = {{ int $v.gateway.idleTimeout }}
+max_sessions_per_token = {{ int $v.gateway.maxSessionsPerUser }}
+max_sessions = {{ int $v.gateway.maxSessions }}
+allowed_origins = {{ toJson $v.gateway.allowedOrigins }}
+trusted_proxies = {{ toJson $v.gateway.trustedProxies }}
+{{- if $v.oidc.enabled }}
+
+[[oidc]]
+name = {{ toJson $v.oidc.name }}
+issuer = {{ toJson $v.oidc.issuer }}
+audiences = {{ toJson $v.oidc.audiences }}
+required_scopes = {{ toJson $v.oidc.requiredScopes }}
+{{- with $v.oidc.jwksUrl }}
+jwks_url = {{ toJson . }}
+{{- end }}
+unlock_store = {{ $v.vault.enabled }}
+{{- range $v.users }}
+{{- if .subject }}
+
+[[oidc.users]]
+subject = {{ toJson .subject }}
+profile = {{ toJson .name }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- with $v.gateway.extraConfig }}
+
+{{ . | trim }}
+{{- end }}
+{{- end }}

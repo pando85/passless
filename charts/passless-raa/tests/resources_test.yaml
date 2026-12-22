@@ -1,0 +1,51 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+suite: test other resources
+release: {name: passless-raa, namespace: raa}
+values: [values/minimal.yaml]
+tests:
+  - it: Keeps the claim on uninstall
+    template: templates/persistentvolumeclaim.yaml
+    asserts:
+      - equal: {path: 'metadata.annotations["helm.sh/resource-policy"]', value: keep}
+      - equal: {path: spec.resources.requests.storage, value: 1Gi}
+  - it: Creates no claim over an existing one
+    template: templates/persistentvolumeclaim.yaml
+    set: {persistence.existingClaim: old}
+    asserts: [{hasDocuments: {count: 0}}]
+  - it: Exposes the gateway inside the cluster only
+    template: templates/service.yaml
+    asserts:
+      - equal: {path: spec.type, value: ClusterIP}
+      - equal: {path: 'spec.ports[0].port', value: 8080}
+  - it: Creates none of the optional resources by default
+    templates: [templates/ingress.yaml, templates/httproute.yaml, templates/networkpolicy.yaml, templates/seccomp-installer.yaml]
+    asserts: [{hasDocuments: {count: 0}}]
+  - it: Routes an Ingress to the service
+    template: templates/ingress.yaml
+    values: [values/all.yaml]
+    asserts:
+      - equal: {path: 'spec.rules[0].http.paths[0].backend.service', value: {name: passless-raa, port: {name: http}}}
+      - equal: {path: spec.ingressClassName, value: nginx}
+  - it: Routes an HTTPRoute to the service
+    template: templates/httproute.yaml
+    values: [values/all.yaml]
+    asserts:
+      - equal: {path: 'spec.rules[0].backendRefs', value: [{name: passless-raa, port: 8080}]}
+  - it: Keeps the browser out of private networks
+    template: templates/networkpolicy.yaml
+    values: [values/all.yaml]
+    asserts:
+      - contains: {path: 'spec.egress[1].to[0].ipBlock.except', content: 169.254.0.0/16}
+      - equal: {path: 'spec.egress[2].ports[0].port', value: 8200}
+      - equal: {path: 'spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]', value: agentgateway-system}
+  - it: Installs the seccomp profile on the nodes
+    template: templates/seccomp-installer.yaml
+    values: [values/all.yaml]
+    documentIndex: 1
+    asserts:
+      - isKind: {of: DaemonSet}
+      - contains: {path: 'spec.template.spec.initContainers[0].command', content: /host/passless-raa/seccomp.json}
+  - it: Has a test pod
+    template: templates/tests/health.yaml
+    asserts:
+      - equal: {path: 'metadata.annotations["helm.sh/hook"]', value: test}

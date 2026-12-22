@@ -1,0 +1,6 @@
+# Artifact Hub repository metadata file
+# https://artifacthub.io/docs/topics/repositories/#helm-charts-repositories
+repositoryID: 887e1d64-ca6b-45ab-b569-7999a06eece9
+owners:
+  - name: pando85
+    email: pando855@gmail.com

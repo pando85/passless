@@ -1,0 +1,128 @@
+# Passless RAA chart
+
+A Helm chart for [Passless RAA](https://github.com/pando85/passless/blob/master/docs/raa/README.md):
+remote AI agents sign in to websites with passkeys, through an authenticated MCP gateway, without ever
+seeing a credential. One release serves several users, each with their own browser and passkeys.
+
+Source code can be found here:
+
+- https://github.com/pando85/passless/tree/master/charts/passless-raa
+- https://github.com/pando85/passless
+
+## Installation
+
+```bash
+kubectl create namespace passless-raa
+# Encrypts the passkeys. Keep a copy outside the cluster: without it they are lost.
+kubectl -n passless-raa create secret generic passless-raa \
+  --from-literal=encryption-key="$(openssl rand -base64 32)"
+
+helm install passless-raa oci://ghcr.io/pando85/helm-charts/passless-raa \
+  --namespace passless-raa --wait --values values.yaml
+```
+
+A `values.yaml` for one user with a static token, who may use passkeys at one site:
+
+```yaml
+encryption:
+  existingSecret: passless-raa
+users:
+  - name: alice
+rules:
+  - rpId: example.com
+    authenticate: allow
+    register: allow      # deny once the passkey exists
+```
+
+The chart then prints how to create the token. Connect an agent as in
+[clients](https://github.com/pando85/passless/blob/master/docs/raa/clients.md), and check the release with
+`helm test passless-raa -n passless-raa`.
+
+## Users of an identity provider, passkeys in Vault
+
+Behind an MCP gateway such as [agentgateway](https://agentgateway.dev/), users log in with OAuth and the
+gateway forwards their access tokens. See
+[OIDC](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md) and
+[Vault](https://github.com/pando85/passless/blob/master/docs/raa/vault.md) for the other side of each.
+
+```yaml
+encryption:
+  existingSecret: passless-raa
+oidc:
+  enabled: true
+  issuer: https://idp.example.com/oauth2/openid/mcp
+  audiences: [mcp]
+  requiredScopes: [mcp_passless]
+vault:                   # optional: without it, passkeys are on the volume
+  enabled: true
+  address: https://vault.example.com:8200
+users:
+  - name: alice
+    subject: 5f0c1a2e-0000-0000-0000-000000000000   # the token's `sub`
+  - name: bob
+    subject: 9b7d3c44-0000-0000-0000-000000000000
+rules:
+  - rpId: example.com
+    authenticate: allow
+```
+
+## Exposing it
+
+The gateway speaks plain HTTP. Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
+`ingress` or `httpRoute`. Its sessions are long-lived: raise the proxy's read timeout above a minute.
+
+## Security
+
+- **Chromium's sandbox** needs a user namespace, which the `RuntimeDefault` seccomp profile forbids. The
+  default is `Unconfined`. To run under a profile, and in a namespace with the `restricted` Pod Security
+  Standard, set `seccomp.type: Localhost` and put the
+  [profile](https://github.com/pando85/passless/blob/master/contrib/raa/seccomp.json) on your nodes.
+  `seccomp.installer.enabled` does that with a DaemonSet, which itself needs a namespace that allows
+  `hostPath` and root. Nodes that restrict user namespaces with AppArmor (Ubuntu 23.10 and later) need
+  `kernel.apparmor_restrict_unprivileged_userns=0`.
+- **`networkPolicy.enabled: true` is recommended.** Agents open the pages they are told to, from inside your
+  cluster: the policy keeps them out of private networks and the cloud's metadata service. Allow an identity
+  provider or Vault inside the cluster with `networkPolicy.extraEgress`.
+- Users are separated by profile, not by process. Share a release only between users who trust each other
+  ([details](https://github.com/pando85/passless/blob/master/docs/raa/security.md)).
+
+There is always one pod: it holds the browser sessions, which end when it is replaced.
+
+## Verifying
+
+The chart is signed with GPG ([key](https://github.com/pando85.gpg)) and, like the image, with Sigstore:
+
+```bash
+curl -fsSL https://github.com/pando85.gpg | gpg --dearmor > pando85.gpg
+helm pull oci://ghcr.io/pando85/helm-charts/passless-raa --version <version> --verify --keyring pando85.gpg
+
+cosign verify ghcr.io/pando85/helm-charts/passless-raa:<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github.com/pando85/passless/\.github/workflows/rust\.yml@refs/tags/v'
+```
+
+## Upgrading
+
+The chart and the image have the same version. Read the
+[release notes](https://github.com/pando85/passless/releases) first.
+
+```bash
+helm upgrade passless-raa oci://ghcr.io/pando85/helm-charts/passless-raa -n passless-raa --values values.yaml
+```
+
+To rotate the encryption key, add the new one to the Secret, point `encryption.key` to it and
+`encryption.previousKey` to the old one, and upgrade.
+
+## Uninstallation
+
+```bash
+helm uninstall passless-raa -n passless-raa
+```
+
+The volume claim stays, since it can hold passkeys (`persistence.keep`). Delete it yourself:
+`kubectl -n passless-raa delete pvc passless-raa`.
+
+## Values
+
+[values.yaml](https://github.com/pando85/passless/blob/master/charts/passless-raa/values.yaml) documents every
+value; `helm show values oci://ghcr.io/pando85/helm-charts/passless-raa` prints them.

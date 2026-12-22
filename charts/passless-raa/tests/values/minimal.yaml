@@ -1,0 +1,2 @@
+encryption: {existingSecret: raa-key}
+users: [{name: alice}]
