@@ -31,7 +31,7 @@ required-features = ["agent"]
 [features]
 default = []
 tpm = ["passless-core/tpm", "tss-esapi", "p256", "hkdf", "aes", "cipher"]
-agent = ["passless-core/agent"]
+agent = ["passless-core/agent", "dep:tungstenite", "dep:ureq"]
 experimental-ml-dsa = ["soft-fido2/experimental-ml-dsa", "soft-fido2-ctap/experimental-ml-dsa", "soft-fido2-crypto/experimental-ml-dsa"]
 agent-validation = ["agent"]
 
@@ -76,6 +76,9 @@ hkdf = { version = "0.13", optional = true }
 aes = { version = "0.9", optional = true }
 cipher = { version = "0.5", optional = true }
 toml.workspace = true
+# The passless_scrape tool: CDP to the managed browser and the Firecrawl REST API.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
 
 [dev-dependencies]
 base64 = "0.23"

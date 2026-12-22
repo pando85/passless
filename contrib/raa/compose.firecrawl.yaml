@@ -1,0 +1,112 @@
+# Firecrawl for compose.yaml: agents read pages behind their passkey sign-ins as Markdown
+# (`passless_scrape`). Guide: docs/raa/firecrawl.md. Needs about 2 GB of memory more, and more under load.
+#
+#   COMPOSE_FILE=compose.yaml:compose.firecrawl.yaml    (in .env)
+#
+# and in config.toml:
+#
+#   [agents.firecrawl]
+#   url = "http://firecrawl:3002"
+#   sites = ["example.com"]
+#
+# Nothing here publishes a port. Only the `raa` container shares a network with the API, which has
+# no authentication of its own.
+
+services:
+  raa:
+    networks:
+      - firecrawl
+
+  firecrawl:
+    image: ghcr.io/firecrawl/firecrawl:latest@sha256:5ea949a60c33ac44b646cb620c8a28ba8a24262b2afc86abce5c81cbe81bce1c
+    restart: unless-stopped
+    command: node dist/src/harness.js --start-docker
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3002"
+      WORKER_PORT: "3005"
+      ENV: local
+      USE_DB_AUTHENTICATION: "false"
+      REDIS_URL: redis://firecrawl-redis:6379
+      REDIS_RATE_LIMIT_URL: redis://firecrawl-redis:6379
+      NUQ_RABBITMQ_URL: amqp://firecrawl-rabbitmq:5672
+      PLAYWRIGHT_MICROSERVICE_URL: http://firecrawl-playwright:3000/scrape
+      POSTGRES_HOST: firecrawl-postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+      # Firecrawl refuses pages on private addresses. Set to true to read your internal sites.
+      ALLOW_LOCAL_WEBHOOKS: ${FIRECRAWL_ALLOW_PRIVATE:-false}
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    networks:
+      - firecrawl
+      - firecrawl-internal
+    depends_on:
+      firecrawl-redis: { condition: service_started }
+      firecrawl-playwright: { condition: service_started }
+      firecrawl-rabbitmq: { condition: service_healthy }
+      firecrawl-postgres: { condition: service_healthy }
+
+  firecrawl-playwright:
+    image: ghcr.io/firecrawl/playwright-service:latest@sha256:937fd57c1f093a2117d40ce0493bee4c9743ecc37f79564653b67425750903d6
+    restart: unless-stopped
+    # This service logs the headers of every request, session cookies included. The filter drops
+    # those lines: keep it.
+    command:
+      - sh
+      - -c
+      - node dist/api.js 2>&1 | sed -u -E 's/.*([Cc]ookie|[Hh]eaders).*/[headers redacted]/'
+    environment:
+      PORT: "3000"
+      ALLOW_LOCAL_WEBHOOKS: ${FIRECRAWL_ALLOW_PRIVATE:-false}
+    init: true
+    stop_grace_period: 2s
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    networks:
+      - firecrawl-egress
+      - firecrawl-internal
+
+  firecrawl-redis:
+    image: redis:alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    restart: unless-stopped
+    networks:
+      - firecrawl-internal
+
+  firecrawl-rabbitmq:
+    image: rabbitmq:3-management@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+    networks:
+      - firecrawl-internal
+
+  firecrawl-postgres:
+    image: ghcr.io/firecrawl/nuq-postgres:latest@sha256:c2e33ff3b8d462800132cb4d9d00ea0069fb046784a85b471293931386b35fc5
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - firecrawl-internal
+
+networks:
+  # raa and the API.
+  firecrawl:
+  # The page renderer's way out; nothing else is on it.
+  firecrawl-egress:
+  # Firecrawl's own services.
+  firecrawl-internal:
+    internal: true

@@ -23,6 +23,7 @@ function tomlValue(v) {
   if (typeof v === 'string') return q(v);
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
   if (Array.isArray(v)) return `[${v.map(tomlValue).join(', ')}]`;
+  if (v && typeof v === 'object') return `{ ${Object.entries(v).map(([k, x]) => `${k} = ${tomlValue(x)}`).join(', ')} }`;
   throw new Error(`unsupported toml value ${v}`);
 }
 

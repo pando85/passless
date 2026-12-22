@@ -28,6 +28,8 @@
 //! a browser tool call that needs a (re-)discovery of the browser waits behind one that is waiting
 //! for the human.
 
+use super::firecrawl::{SCRAPE_TOOL_NAME, scrape_tool_definition};
+
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -81,6 +83,47 @@ pub struct AccessCall {
 pub type ToolResult = Result<AccessRequestStatus, ProtocolError>;
 /// What a [`LIST_TOOL_NAME`] call yields.
 pub type AccountsResult = Result<PrincipalCredentialList, ProtocolError>;
+
+/// Reads a page with the managed browser's session ([`super::firecrawl`]): the text, or why not.
+pub trait ScrapeTool: Send + Sync + 'static {
+    fn scrape(&self, arguments: &Value) -> Result<String, String>;
+}
+
+/// The tools a relay adds, each on its own condition.
+#[derive(Clone, Default)]
+pub struct Tools {
+    /// [`TOOL_NAME`] and [`LIST_TOOL_NAME`] (`--with-access-tool`).
+    pub access: Option<Arc<dyn AccessTool>>,
+    /// [`SCRAPE_TOOL_NAME`] (`[agents.firecrawl]`).
+    pub scrape: Option<Arc<dyn ScrapeTool>>,
+}
+
+impl Tools {
+    /// `None` when there is nothing to add: the server then keeps the client's stdio.
+    pub fn any(self) -> Option<Self> {
+        (self.access.is_some() || self.scrape.is_some()).then_some(self)
+    }
+
+    /// Whether the relay answers calls to `name`.
+    fn has(&self, name: &str) -> bool {
+        match name {
+            TOOL_NAME | LIST_TOOL_NAME => self.access.is_some(),
+            SCRAPE_TOOL_NAME => self.scrape.is_some(),
+            _ => false,
+        }
+    }
+
+    fn definitions(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        if self.access.is_some() {
+            out.extend([tool_definition(), list_tool_definition()]);
+        }
+        if self.scrape.is_some() {
+            out.push(scrape_tool_definition());
+        }
+        out
+    }
+}
 
 /// The side that talks to the daemon.
 pub trait AccessTool: Send + Sync + 'static {
@@ -257,6 +300,8 @@ pub enum ClientLine {
     Answer { id: Value, arguments: Value },
     /// Answer a [`LIST_TOOL_NAME`] call here, likewise.
     AnswerList { id: Value, arguments: Value },
+    /// Answer a [`SCRAPE_TOOL_NAME`] call here, likewise.
+    AnswerScrape { id: Value, arguments: Value },
     /// A notification for the tool (it cannot be answered): drop it.
     Drop,
 }
@@ -264,7 +309,7 @@ pub enum ClientLine {
 /// The shared state of one relay: the `tools/list` requests whose response must get the tool, and
 /// the calls in flight.
 pub struct Relay {
-    tool: Arc<dyn AccessTool>,
+    tools: Tools,
     lists: Mutex<HashSet<String>>,
     in_flight: AtomicUsize,
 }
@@ -279,9 +324,9 @@ fn id_key(id: &Value) -> String {
 }
 
 impl Relay {
-    pub fn new(tool: Arc<dyn AccessTool>) -> Self {
+    pub fn new(tools: Tools) -> Self {
         Self {
-            tool,
+            tools,
             lists: Mutex::new(HashSet::new()),
             in_flight: AtomicUsize::new(0),
         }
@@ -314,10 +359,8 @@ impl Relay {
                 let named = params
                     .and_then(|params| params.get("name"))
                     .and_then(Value::as_str);
-                let list = match named {
-                    Some(TOOL_NAME) => false,
-                    Some(LIST_TOOL_NAME) => true,
-                    _ => return ClientLine::Forward,
+                let Some(name) = named.filter(|name| self.tools.has(name)) else {
+                    return ClientLine::Forward;
                 };
                 let Some(id) = id else {
                     return ClientLine::Drop;
@@ -327,10 +370,10 @@ impl Relay {
                     .and_then(|params| params.get("arguments"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                if list {
-                    ClientLine::AnswerList { id, arguments }
-                } else {
-                    ClientLine::Answer { id, arguments }
+                match name {
+                    LIST_TOOL_NAME => ClientLine::AnswerList { id, arguments },
+                    SCRAPE_TOOL_NAME => ClientLine::AnswerScrape { id, arguments },
+                    _ => ClientLine::Answer { id, arguments },
                 }
             }
             _ => ClientLine::Forward,
@@ -361,19 +404,21 @@ impl Relay {
             .and_then(Value::as_array_mut)?;
         // A server that lists the names itself keeps its own definitions out of the way.
         tools.retain(|tool| {
-            !matches!(
-                tool.get("name").and_then(Value::as_str),
-                Some(TOOL_NAME | LIST_TOOL_NAME)
-            )
+            !tool
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| self.tools.has(name))
         });
-        tools.push(tool_definition());
-        tools.push(list_tool_definition());
+        tools.extend(self.tools.definitions());
         serde_json::to_vec(&Value::Object(message)).ok()
     }
 
     /// The JSON-RPC response to a tool call, as one line without its newline. Runs the call,
     /// which may wait for the human.
     pub fn answer(&self, id: &Value, arguments: &Value) -> Vec<u8> {
+        let Some(tool) = &self.tools.access else {
+            return tool_response(id, Ok("not available".to_string()), true);
+        };
         let outcome = match parse_arguments(arguments) {
             Err(error) => Err(error),
             Ok(call) => {
@@ -381,7 +426,7 @@ impl Relay {
                     self.in_flight.fetch_sub(1, Ordering::SeqCst);
                     Ok(busy_status(&call))
                 } else {
-                    let outcome = self.tool.call(call);
+                    let outcome = tool.call(call);
                     self.in_flight.fetch_sub(1, Ordering::SeqCst);
                     outcome
                 }
@@ -396,6 +441,9 @@ impl Relay {
 
     /// The JSON-RPC response to a [`LIST_TOOL_NAME`] call, as one line without its newline.
     pub fn answer_list(&self, id: &Value, arguments: &Value) -> Vec<u8> {
+        let Some(tool) = &self.tools.access else {
+            return tool_response(id, Ok("not available".to_string()), true);
+        };
         let outcome = match parse_list_arguments(arguments) {
             Err(error) => Err(error),
             Ok(rp_id) => {
@@ -408,10 +456,7 @@ impl Relay {
                         passless_core::agent::protocol::RecommendedAction::RetryWithBackoff,
                     ))
                 } else {
-                    let outcome = self
-                        .tool
-                        .list_accounts(rp_id.clone())
-                        .map(|list| (rp_id, list));
+                    let outcome = tool.list_accounts(rp_id.clone()).map(|list| (rp_id, list));
                     self.in_flight.fetch_sub(1, Ordering::SeqCst);
                     outcome
                 }
@@ -422,6 +467,25 @@ impl Relay {
             Err(error) => (serde_json::to_string(error), true),
         };
         tool_response(id, text, is_error)
+    }
+}
+
+impl Relay {
+    /// The JSON-RPC response to a [`SCRAPE_TOOL_NAME`] call, as one line without its newline.
+    pub fn answer_scrape(&self, id: &Value, arguments: &Value) -> Vec<u8> {
+        let Some(tool) = &self.tools.scrape else {
+            return tool_response(id, Ok("not available".to_string()), true);
+        };
+        let outcome = if self.in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT_CALLS {
+            Err("too many calls are running through this MCP server; try again in a moment".into())
+        } else {
+            tool.scrape(arguments)
+        };
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        match outcome {
+            Ok(text) => tool_response(id, Ok(text), false),
+            Err(error) => tool_response(id, Ok(error), true),
+        }
     }
 }
 
@@ -621,7 +685,7 @@ impl RelayHandle {
 /// server's stdin; the server-to-client pump ends at the server's EOF. Neither is joined, but
 /// [`RelayHandle::finish`] waits for the second.
 pub fn start_relay<CI, CO, SI, SO>(
-    tool: Arc<dyn AccessTool>,
+    tools: Tools,
     client_in: CI,
     client_out: CO,
     server_in: SI,
@@ -633,7 +697,7 @@ where
     SI: Write + Send + 'static,
     SO: BufRead + Send + 'static,
 {
-    let relay = Arc::new(Relay::new(tool));
+    let relay = Arc::new(Relay::new(tools));
     let out = Arc::new(ClientOut::new(client_out));
 
     let client_pump = {
@@ -667,6 +731,14 @@ where
                         let out = Arc::clone(&out);
                         std::thread::spawn(move || {
                             let _ = out.send(&relay.answer_list(&id, &arguments));
+                        });
+                        Ok(())
+                    }
+                    ClientLine::AnswerScrape { id, arguments } => {
+                        let relay = Arc::clone(&relay);
+                        let out = Arc::clone(&out);
+                        std::thread::spawn(move || {
+                            let _ = out.send(&relay.answer_scrape(&id, &arguments));
                         });
                         Ok(())
                     }
@@ -713,10 +785,7 @@ where
 
 /// Spawn `command` (an MCP server) with its stdin and stdout piped to a relay that talks to this
 /// process's own stdin and stdout; its stderr stays inherited.
-pub fn spawn_relayed(
-    command: &mut Command,
-    tool: Arc<dyn AccessTool>,
-) -> std::io::Result<(Child, RelayHandle)> {
+pub fn spawn_relayed(command: &mut Command, tools: Tools) -> std::io::Result<(Child, RelayHandle)> {
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = command.spawn()?;
     let (Some(stdin), Some(stdout)): (Option<ChildStdin>, Option<ChildStdout>) =
@@ -727,7 +796,7 @@ pub fn spawn_relayed(
         return Err(std::io::Error::other("the server's stdio is not piped"));
     };
     let handle = start_relay(
-        tool,
+        tools,
         BufReader::new(std::io::stdin()),
         std::io::stdout(),
         stdin,
@@ -809,8 +878,79 @@ mod tests {
         }
     }
 
+    fn access(tool: Arc<dyn AccessTool>) -> Tools {
+        Tools {
+            access: Some(tool),
+            scrape: None,
+        }
+    }
+
+    struct FakeScrape;
+
+    impl ScrapeTool for FakeScrape {
+        fn scrape(&self, arguments: &Value) -> Result<String, String> {
+            match arguments["url"].as_str() {
+                Some(url) => Ok(format!("read {url}")),
+                None => Err("url is required".to_string()),
+            }
+        }
+    }
+
+    #[test]
+    fn each_tool_is_there_only_when_it_is_enabled() {
+        let names = |relay: &Relay| {
+            relay.classify_client_line(br#"{"id":1,"method":"tools/list"}"#);
+            let line = relay
+                .amend_server_line(br#"{"id":1,"result":{"tools":[{"name":"own"}]}}"#)
+                .unwrap();
+            let line: Value = serde_json::from_slice(&line).unwrap();
+            line["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let call = |name: &str| {
+            json!({ "id": 2, "method": "tools/call",
+                    "params": { "name": name, "arguments": { "url": "u" } } })
+            .to_string()
+            .into_bytes()
+        };
+        assert!(Tools::default().any().is_none());
+        let scraping = Relay::new(Tools {
+            access: None,
+            scrape: Some(Arc::new(FakeScrape)),
+        });
+        assert_eq!(names(&scraping), ["own", SCRAPE_TOOL_NAME]);
+        assert_eq!(
+            scraping.classify_client_line(&call(TOOL_NAME)),
+            ClientLine::Forward
+        );
+        let ClientLine::AnswerScrape { id, arguments } =
+            scraping.classify_client_line(&call(SCRAPE_TOOL_NAME))
+        else {
+            panic!("the relay answers the scrape tool");
+        };
+        let answer: Value =
+            serde_json::from_slice(&scraping.answer_scrape(&id, &arguments)).unwrap();
+        assert_eq!(answer["id"], 2);
+        assert_eq!(answer["result"]["content"][0]["text"], "read u");
+        assert_eq!(answer["result"]["isError"], false);
+        let refused: Value =
+            serde_json::from_slice(&scraping.answer_scrape(&id, &json!({}))).unwrap();
+        assert_eq!(refused["result"]["isError"], true);
+
+        let asking = relay(FakeTool::approving());
+        assert_eq!(names(&asking), ["own", TOOL_NAME, LIST_TOOL_NAME]);
+        assert_eq!(
+            asking.classify_client_line(&call(SCRAPE_TOOL_NAME)),
+            ClientLine::Forward
+        );
+    }
+
     fn relay(tool: Arc<FakeTool>) -> Relay {
-        Relay::new(tool)
+        Relay::new(access(tool))
     }
 
     fn text_of(response: &[u8]) -> (Value, bool) {
@@ -967,7 +1107,7 @@ mod tests {
 
         // A malformed call: a ProtocolError, isError, and the tool is never asked.
         let tool = FakeTool::approving();
-        let strict = Relay::new(tool.clone());
+        let strict = Relay::new(access(tool.clone()));
         let (error, is_error) =
             text_of(&strict.answer(&json!(2), &json!({ "rp_id": "a.b", "x": 1 })));
         assert!(is_error);
@@ -981,13 +1121,13 @@ mod tests {
         assert!(lock(&tool.calls).is_empty());
 
         // A broken link: the tool's own error.
-        let broken = Relay::new(FakeTool::new(|_| {
+        let broken = Relay::new(access(FakeTool::new(|_| {
             Err(ProtocolError::new(
                 passless_core::agent::protocol::ErrorCode::Internal,
                 "the broker link is broken",
                 passless_core::agent::protocol::RecommendedAction::Retry,
             ))
-        }));
+        })));
         let (error, is_error) = text_of(&broken.answer(&json!(3), &json!({ "rp_id": "a.b" })));
         assert!(is_error);
         assert_eq!(error["message"], "the broker link is broken");
@@ -1164,7 +1304,7 @@ mod tests {
         let (relay_server_in, server_reads) = UnixStream::pair().unwrap();
         let (server_writes, relay_server_out) = UnixStream::pair().unwrap();
         let handle = start_relay(
-            tool,
+            access(tool),
             BufReader::new(relay_client_in),
             relay_client_out,
             relay_server_in,
@@ -1317,7 +1457,7 @@ mod tests {
                 Ok(status(AccessRequestState::Approved, call))
             }
         });
-        let relay = Arc::new(Relay::new(tool));
+        let relay = Arc::new(Relay::new(access(tool)));
         let workers: Vec<_> = (0..MAX_IN_FLIGHT_CALLS)
             .map(|n| {
                 let relay = Arc::clone(&relay);

@@ -51,7 +51,7 @@ async function createStack(label, variant, o) {
     const tls = Object.values(o.rps || {}).some(r => r.host && r.host !== 'localhost') ? ensureTestTls() : null;
     for (const [key, spec] of Object.entries(o.rps || {})) {
       const host = spec.host || 'localhost';
-      stack.rp[key] = await new RpServer({ name: key, host, tls: host === 'localhost' ? null : tls, requireUV: spec.requireUV }).start();
+      stack.rp[key] = await new RpServer({ name: key, host, tls: host === 'localhost' ? null : tls, requireUV: spec.requireUV, sessions: spec.sessions }).start();
     }
     const rpList = Object.values(stack.rp);
     if (o.notify !== false) stack.notify = await startNotifyDouble(env, o.notify || {});
