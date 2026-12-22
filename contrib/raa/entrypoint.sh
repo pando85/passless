@@ -211,6 +211,18 @@ passless --agents-only &
 daemon=$!
 unset PASSLESS_ENCRYPTION_KEY PASSLESS_ENCRYPTION_PREVIOUS_KEY
 
+# The gateway needs the daemon from its first session on, so it only listens once the daemon answers.
+ready=0
+for _ in $(seq 1 100); do
+	if passless agent-admin profile list >/dev/null 2>&1; then
+		ready=1
+		break
+	fi
+	kill -0 "$daemon" 2>/dev/null || break
+	sleep 0.1
+done
+[ "$ready" = 1 ] || die "the passless daemon did not start: see the messages above"
+
 raa-gateway serve --passless /usr/local/bin/passless &
 gateway=$!
 

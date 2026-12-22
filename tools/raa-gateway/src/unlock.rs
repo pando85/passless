@@ -20,8 +20,8 @@ use tokio::sync::Mutex;
 
 /// Well within the daemon's limit (15 minutes), so that an active user's store never locks.
 const UNLOCK_AGAIN: Duration = Duration::from_secs(5 * 60);
-/// Between attempts after a failure.
-const RETRY: Duration = Duration::from_secs(30);
+/// Between attempts after a failure: short, since the user has no session until one succeeds.
+const RETRY: Duration = Duration::from_secs(5);
 /// The daemon's own requests to Vault time out before.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
