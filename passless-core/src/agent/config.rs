@@ -1630,6 +1630,7 @@ impl FirecrawlConfig {
                     .is_some_and(|rest| rest.ends_with('.'))
         })
     }
+}
 
 /// Default global cap on concurrent agent ceremony requests.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: u16 = 32;
