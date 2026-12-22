@@ -332,3 +332,17 @@ impl PinStorage for Box<dyn PinStorage> {
         (**self).cleanup_cache();
     }
 }
+/// No PIN: for a store only agents use, which never verify one.
+#[cfg(feature = "agent")]
+pub struct NoPinStorage;
+
+#[cfg(feature = "agent")]
+impl PinStorage for NoPinStorage {
+    fn load_pin_state(&self) -> Result<PinState, StatusCode> {
+        Ok(SerializablePinState::default().into())
+    }
+
+    fn save_pin_state(&self, _state: &PinState) -> Result<(), StatusCode> {
+        Err(StatusCode::NotAllowed)
+    }
+}

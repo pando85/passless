@@ -115,7 +115,7 @@ register = "deny"
 ```
 
 Other backends: `storage.pass` (`store_path`, `path`, `gpg_backend`, `pin_path`, `git_sync`,
-`git_auto_push`) and `storage.tpm` (`path`, `tcti`, `pin_path`, `portable`) when built with TPM
+`git_auto_push`), `storage.vault` ([Passkeys in Vault](../raa/vault.md)) and `storage.tpm` (`path`, `tcti`, `pin_path`, `portable`) when built with TPM
 support. For an isolated `pass` profile `git_sync` and `git_auto_push` default to `true` and are
 independent of the top-level `[pass]` settings; a `same-user` profile without its own storage follows
 the global ones. If two backends share one Git repository, a push from either can publish the other's

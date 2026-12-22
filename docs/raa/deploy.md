@@ -27,8 +27,11 @@ logs live in the `raa-data` volume.
 ```bash
 git clone --depth 1 --branch v<version> https://github.com/pando85/passless
 cp -r passless/contrib/raa ~/raa && cd ~/raa
-cp env.example .env     # RAA_DOMAIN, and RAA_IMAGE pinned to the same <version>
+cp env.example .env     # RAA_DOMAIN, PASSLESS_ENCRYPTION_KEY, and RAA_IMAGE pinned to the same <version>
 ```
+
+`PASSLESS_ENCRYPTION_KEY` (`openssl rand -base64 32`) encrypts the stored passkeys. Keep a copy apart from
+the volume: without it they are lost. In Kubernetes, set it from a Secret with `secretKeyRef`.
 
 Edit two files before starting:
 
@@ -142,6 +145,9 @@ docker compose pull
 docker compose up -d
 ```
 
+- A volume from before encryption was required holds plaintext passkeys, and the daemon refuses to start
+  on it. Set `PASSLESS_ENCRYPTION_KEY`, then encrypt them once:
+  `docker compose run --rm --no-deps raa passless crypto encrypt-store`.
 - Read the release notes and [agent migration notes](../agents/migration.md) first, and
   [verify the signature](../../contrib/raa/README.md#image) if you want to.
 - Compare your copies of the compose files, `Caddyfile`, `seccomp.json`, `config.toml` and
@@ -155,7 +161,7 @@ The `raa-data` volume holds everything that matters:
 
 | Path | Content |
 | --- | --- |
-| `fido2/` | passkeys (`local` backend); with `pass`, `password-store/` is a clone of your remote |
+| `fido2/` | passkeys, encrypted (`local` backend); with `pass`, `password-store/` is a clone of your remote |
 | `gnupg/`, `ssh/` | rebuilt from the secrets on every start (`pass`) |
 | `tokens.toml` | token hashes |
 | `gateway-audit.jsonl`, `agent-audit/` | the gateway's and the daemon's audit logs |

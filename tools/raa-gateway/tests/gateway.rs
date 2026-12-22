@@ -29,13 +29,26 @@ const FAKE_TOOLS: &[&str] = &["browser_navigate", "browser_evaluate", "browser_c
 /// What the fake server lists when run as `agent mcp chrome-devtools`.
 const FAKE_DEVTOOLS_TOOLS: &[&str] = &["navigate_page", "evaluate_script", "take_snapshot"];
 
-/// The fake MCP server. A normal test run passes through it as a no-op.
+/// The fake MCP server, and the fake `agent-admin profile unlock|lock`, which logs what it was given
+/// next to the wrapper (a token of mallory is refused). A normal test run passes through it as a no-op.
 #[test]
 fn fake_mcp_child() {
     if std::env::var("RAA_FAKE_MCP").as_deref() != Ok("1") {
         return;
     }
     let argv = std::env::var("RAA_FAKE_ARGV").unwrap_or_default();
+    if let Some(action) = argv.strip_prefix("agent-admin profile ") {
+        let mut token = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut token).unwrap();
+        let log = std::env::var("RAA_FAKE_ADMIN_LOG").unwrap();
+        let mut log = std::fs::File::options()
+            .append(true)
+            .create(true)
+            .open(log)
+            .unwrap();
+        writeln!(log, "{action} {token}").unwrap();
+        std::process::exit(i32::from(action == "unlock mallory"));
+    }
     let principal = std::env::var("PASSLESS_AGENT_EXTERNAL_PRINCIPAL").ok();
     let tool_names = if argv.contains("mcp chrome-devtools ") {
         FAKE_DEVTOOLS_TOOLS
@@ -207,7 +220,7 @@ fn write_fake_wrapper(dir: &Path) -> PathBuf {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexec '{}' fake_mcp_child \
+            "#!/bin/sh\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
              --exact --nocapture --quiet --test-threads=1\n",
             exe.display()
         ),
@@ -965,7 +978,14 @@ async fn wrapper_runs_in_a_private_directory_with_a_reduced_environment() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    let script_env = ["RAA_FAKE_MCP", "RAA_FAKE_ARGV", "PWD", "SHLVL", "_"];
+    let script_env = [
+        "RAA_FAKE_MCP",
+        "RAA_FAKE_ADMIN_LOG",
+        "RAA_FAKE_ARGV",
+        "PWD",
+        "SHLVL",
+        "_",
+    ];
     for name in &env {
         assert!(
             raa_gateway::session::WRAPPER_ENV.contains(name)
@@ -1747,6 +1767,7 @@ impl Idp {
             audiences: vec!["mcp-gateway".into()],
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: None,
+            unlock_store: false,
             users: vec![user("alice-id", "alice"), user("bob-id", "bob")],
         }])
         .unwrap()
@@ -1832,6 +1853,105 @@ async fn access_tokens_select_the_users_profile_and_keep_the_session() {
     let audit = std::fs::read_to_string(&gateway.audit).unwrap();
     assert!(audit.contains("\"token_id\":\"oidc:idp:alice-id\""));
     assert_eq!(idp.fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn access_tokens_open_the_users_store_while_they_have_sessions() {
+    let idp = Idp::start().await;
+    let user = |subject: &str, profile: &str| UserSettings {
+        subject: subject.into(),
+        profile: profile.into(),
+        server: None,
+    };
+    let gateway = Gateway::start(Options {
+        oidc: Oidc::new(vec![IssuerSettings {
+            unlock_store: true,
+            name: "idp".into(),
+            issuer: idp.issuer.clone(),
+            audiences: vec!["mcp-gateway".into()],
+            required_scopes: vec!["mcp_passless".into()],
+            jwks_url: None,
+            users: vec![
+                user("alice-id", "alice"),
+                user("mallory-id", "mallory"),
+                user("carol-id", "remote"),
+            ],
+        }])
+        .unwrap(),
+        ..Options::default()
+    })
+    .await;
+    let log = || {
+        let log = gateway.tokens.with_file_name("fake-passless.log");
+        let log = std::fs::read_to_string(log).unwrap_or_default();
+        log.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    let token = idp.token("alice-id", json!({}));
+    let (first, _, info) = gateway.initialize(&token).await;
+    assert_eq!(info["argv"], "agent mcp playwright --profile alice");
+    let (second, _, _) = gateway.initialize(&token).await;
+    gateway
+        .post(Some(&token), Some(&first), &tools_list(2))
+        .await;
+    // Opened for each session, not for each request, with the user's own token.
+    assert_eq!(log(), vec![format!("unlock alice {token}"); 2]);
+
+    for (session, expected) in [(first, 2), (second, 3)] {
+        gateway
+            .request("DELETE", Some(&token), Some(&session), None)
+            .await;
+        assert_eq!(log().len(), expected, "{:?}", log());
+    }
+    assert_eq!(log()[2], "lock alice ", "locked with the last session");
+    let fourth = gateway.initialize(&token).await.0;
+    assert_eq!(log().len(), 4, "opened again for a new session");
+
+    // No session without the store, and a static token opens none.
+    let refused = gateway
+        .post(
+            Some(&idp.token("mallory-id", json!({}))),
+            None,
+            &initialize(1),
+        )
+        .await;
+    assert_eq!(refused.status, 502);
+    assert!(
+        gateway
+            .audit_lines()
+            .iter()
+            .any(|line| line["outcome"] == "unlock_failed")
+    );
+    assert_eq!(
+        log().last().unwrap(),
+        "lock mallory ",
+        "in case it did open"
+    );
+    let shared = gateway
+        .post(Some(&gateway.alice), None, &initialize(1))
+        .await;
+    assert_eq!(shared.status, 403, "a static token of carol's profile");
+
+    // A client that goes away right after its DELETE.
+    let third = gateway.initialize(&token).await.0;
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let request = format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+         Mcp-Session-Id: {third}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    drop(stream);
+    gateway
+        .request("DELETE", Some(&token), Some(&fourth), None)
+        .await;
+    for _ in 0..100 {
+        if log().last().unwrap() == "lock alice " {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(log().last().unwrap(), "lock alice ");
     gateway.stop().await;
 }
 
@@ -2012,6 +2132,7 @@ async fn an_unreachable_identity_provider_fails_closed() {
             audiences: vec!["mcp-gateway".into()],
             required_scopes: Vec::new(),
             jwks_url: Some(format!("http://127.0.0.1:{port}/keys")),
+            unlock_store: false,
             users: Vec::new(),
         }])
         .unwrap(),

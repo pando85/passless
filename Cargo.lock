@@ -1979,7 +1979,7 @@ dependencies = [
  "tokio",
  "toml",
  "tss-esapi",
- "tungstenite",
+  "tungstenite",
  "ureq",
  "url",
  "zbus",

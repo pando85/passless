@@ -1018,6 +1018,7 @@ mod tests {
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,

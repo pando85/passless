@@ -71,6 +71,10 @@ pub struct IssuerSettings {
     /// Where its keys are; found through OIDC discovery when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_url: Option<String>,
+    /// Pass the user's access token to the daemon to open their passkey store: needed when their
+    /// profiles have `storage.vault`, and wrong otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlock_store: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<UserSettings>,
 }
@@ -185,6 +189,24 @@ impl Oidc {
                 return Err(format!("oidc: issuer {} is listed twice", issuer.issuer));
             }
         }
+        // An open store serves its profile, so nobody else may use that profile.
+        let users = || issuers.iter().flat_map(|issuer| &issuer.users);
+        for user in issuers
+            .iter()
+            .filter(|i| i.unlock_store)
+            .flat_map(|i| &i.users)
+        {
+            if users()
+                .filter(|other| other.profile == user.profile)
+                .count()
+                > 1
+            {
+                return Err(format!(
+                    "oidc: profile '{}' has more than one user: with unlock_store each needs their own",
+                    user.profile
+                ));
+            }
+        }
         for issuer in &issuers {
             if issuer.required_scopes.is_empty() {
                 log::warn!(
@@ -208,6 +230,14 @@ impl Oidc {
                     .collect(),
             ),
         })
+    }
+
+    /// Whether `profile` belongs to a user whose access token opens its store.
+    pub fn unlocks_profile(&self, profile: &str) -> bool {
+        self.issuers
+            .iter()
+            .filter(|issuer| issuer.settings.unlock_store)
+            .any(|issuer| issuer.settings.users.iter().any(|u| u.profile == profile))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -333,7 +363,9 @@ impl Issuer {
             token_id: principal,
             profile: user.profile.clone(),
             server: user.server,
-            credential: Credential::Oidc,
+            credential: Credential::Oidc {
+                unlock_store: self.settings.unlock_store,
+            },
         })
     }
 
@@ -583,6 +615,39 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    #[test]
+    fn a_profile_whose_store_is_unlocked_has_one_user() {
+        let user = |subject: &str| UserSettings {
+            subject: subject.into(),
+            profile: "shared".into(),
+            server: None,
+        };
+        let mut first = settings();
+        first.users = vec![user("a")];
+        let mut second = settings();
+        second.name = "other".into();
+        second.issuer = "https://other.example".into();
+        second.users = vec![user("b")];
+        let new = |unlock_store| {
+            let first = IssuerSettings {
+                unlock_store,
+                ..first.clone()
+            };
+            Oidc::new(vec![first, second.clone()])
+        };
+        assert!(new(false).is_ok());
+        assert!(new(true).unwrap_err().contains("more than one user"));
+        first.users.push(user("c"));
+        second.users.clear();
+        assert!(
+            Oidc::new(vec![IssuerSettings {
+                unlock_store: true,
+                ..first
+            }])
+            .is_err()
+        );
+    }
 
     fn settings() -> IssuerSettings {
         toml::from_str(

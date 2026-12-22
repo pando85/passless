@@ -656,7 +656,7 @@ fn run() -> Result<()> {
                 .agents
                 .profiles
                 .values()
-                .filter_map(|profile| profile.storage.as_ref().map(|s| s.to_backend_config()))
+                .filter_map(|profile| profile.storage.as_ref()?.to_backend_config())
                 .collect();
 
             info!(
