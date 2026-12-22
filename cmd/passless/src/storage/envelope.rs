@@ -59,7 +59,10 @@ static ENV_KEYS: OnceLock<[Option<Zeroizing<String>>; 2]> = OnceLock::new();
 /// No other thread may be running: call it first in `main`.
 pub unsafe fn take_env_keys() {
     let take = |name: &str| {
-        let value = std::env::var(name).ok().map(Zeroizing::new);
+        // Kept even if blank or not text, which is then an error: a secret that did not reach the
+        // variable must not mean storing passkeys unencrypted.
+        let value = std::env::var_os(name)
+            .map(|value| Zeroizing::new(value.to_string_lossy().into_owned()));
         let c_name = std::ffi::CString::new(name).expect("no NUL in the name");
         // SAFETY: single-threaded (the caller's contract), and `getenv` points at the NUL-terminated
         // value in this process's own environment block.
@@ -72,9 +75,11 @@ pub unsafe fn take_env_keys() {
             }
             std::env::remove_var(name);
         }
-        value.filter(|value| !value.trim().is_empty())
+        value
     };
-    let _ = ENV_KEYS.set([take(KEY_ENV), take(PREVIOUS_KEY_ENV)]);
+    // A blank previous key only means that no rotation is going on.
+    let previous = take(PREVIOUS_KEY_ENV).filter(|value| !value.trim().is_empty());
+    let _ = ENV_KEYS.set([take(KEY_ENV), previous]);
 }
 
 /// Store name of the daemon's own backend; an agent profile's own store is `profile:<name>`.
@@ -369,6 +374,11 @@ pub fn check_files<'a>(
         {
             continue;
         }
+        // An interrupted write of an old version, or a full disk: nothing to encrypt or open.
+        if prefix.is_empty() {
+            log::warn!("{} is empty: restore it from a backup", path.display());
+            continue;
+        }
         let counter = match cipher {
             Some(cipher) => match cipher.key_of(&prefix) {
                 Err(OpenError::Plaintext) => &mut plaintext,
@@ -515,6 +525,10 @@ pub mod tests {
                     .contains("openssl rand")
             );
         }
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        let cipher = StoreCipher::new(keyring(1, None), DAEMON_STORE);
+        check_files(Some(&cipher), [empty.as_path()]).expect("a damaged file blocks nothing else");
         assert!(
             KeyRing::load(&SecurityConfig::default()).unwrap().is_none(),
             "no key: stores stay as they were"
@@ -536,11 +550,11 @@ pub mod tests {
             let keys = load(Some(&text), None, "/nonexistent").unwrap().unwrap();
             assert_eq!(keys.current.id, keyring(1, None).current.id);
         }
-        for wrong in ["password", "01", &"01".repeat(33), &"zz".repeat(32)] {
+        for wrong in ["password", "01", " ", &"01".repeat(33), &"zz".repeat(32)] {
             let error = load(Some(wrong), None, "").err().unwrap().to_string();
             assert!(error.contains("openssl rand"), "{error}");
             assert!(
-                !error.contains(wrong),
+                wrong.trim().is_empty() || !error.contains(wrong),
                 "a wrong key is not repeated: {error}"
             );
         }

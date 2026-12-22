@@ -39,7 +39,9 @@ It encrypts the configured stores in place, one file at a time, and can be run a
 interruption. To rotate, set `PASSLESS_ENCRYPTION_PREVIOUS_KEY` (or `encryption_previous_key_file`) to the old
 key and the current setting to the new one, run it again, and remove the old key.
 
-With a key set, Passless refuses to start on a store with plaintext files or with files of another key.
+With a key set, Passless refuses to start on a store with plaintext files or with files of another key, or if
+`PASSLESS_ENCRYPTION_KEY` is set but blank. `encrypt-store` lists the files it cannot verify, such as damaged
+ones, and leaves them as they are: restore them from a backup or move them out of the store.
 
 ## What it protects
 
