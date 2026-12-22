@@ -10,7 +10,7 @@ login (phase 6, which needs the broker), remote approvals and the management API
 
 ## Usage it is built for
 
-- The V1 Helm chart in either mode, one replica: an instance per user, or one shared instance.
+- The V1 Helm chart in either mode, one replica: single-user or multi-user.
 - People connect through an MCP gateway or directly with OAuth. Agents that are pods in the same
   cluster present a projected service-account token with the RAA's audience. Static tokens stay for
   clients that support neither.
@@ -67,7 +67,8 @@ cannot read `/data`, reach the daemon's administrative socket, or hold an unfilt
   per-browser-UID sign socket checked with `SO_PEERCRED` (ADR 0014), so the bridge works across UIDs.
   Allow `browser_user` for the RAA profile (today refused for `isolated` profiles,
   `docs/agents/isolated.md`).
-- **Per user in a shared instance.** Browsers of different profiles run as different UIDs, so one user's
+- **Per user in a multi-user instance.** This is what makes one safe for users who do not trust each
+  other, since there is no pod per user. Browsers of different profiles run as different UIDs, so one user's
   browser cannot read another's profile directory or signal its processes.
 - **Rename** the wrapper's internal `agent mcp-session-broker`
   (`cmd/passless/src/commands/mcp_session.rs`), so it is not confused with the ADR's session broker.

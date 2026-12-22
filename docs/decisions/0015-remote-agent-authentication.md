@@ -231,14 +231,15 @@ This makes the session broker a prerequisite for password and TOTP support.
 
 ### Deployment model
 
-The first deployment unit is one Passless instance per user, packaged as a
-container holding the daemon, the managed browser and the hosted MCP servers.
+The deployment unit is one Passless instance, single-user or multi-user,
+packaged as a container holding the daemon, the managed browser and the hosted MCP servers.
 The container is the trust boundary that replaces ADR 0014's OS-level
 principal checks. Such an instance runs agents-only: no UHID device and no
 desktop dependencies.
 
-The target platform is Kubernetes, through a Helm chart: one pod per user by
-default, or one shared by users who trust each other. It has one replica
+The target platform is Kubernetes, through a Helm chart: one pod, for a single
+user or for several. A pod per user is not planned: isolation between users is
+the instance's job. It has one replica
 (gateway sessions are in memory and the `pass` store is pushed from one place),
 tokens and `pass` inputs from Secrets, policy from a ConfigMap. The
 deployment is the isolation: its passkeys are not meant to be used from a host
@@ -258,8 +259,8 @@ The end state is one deployment serving several users, with OIDC identities:
 It is reached in steps. First, one instance holds several listed users, each with
 a profile and a credential store of their own; grants, limits and browsers are
 already per profile or session. This separates users by policy: every process
-still shares one UID, so the container stays the only boundary, and users who do
-not trust each other need one instance each. Then each user's browser gets its
+still shares one UID, so the container stays the only boundary and the users of
+an instance have to trust each other. Then each user's browser gets its
 own UID, with quotas and audit per user. Only after that are users provisioned
 automatically from their token. No step ships without negative tests for
 cross-user access.
@@ -276,14 +277,14 @@ Phase numbers name the work; the order is the one of this table.
 | Now | 4a. OIDC behind an MCP gateway | Validate the forwarded access token: JWKS, issuer, audience, expiry, scope; listed subjects. | Two users connect through a real MCP gateway, each with their own profile; every invalid token is refused; a refresh keeps the browser. |
 | Now | 8a. Store per user | A credential store per `same-user` profile in agents-only mode. | Negative tests: no user can reach another's passkeys, sessions or grants through the gateway. |
 | Now | 7a. Signed-in scraping | `passless_scrape` through Firecrawl for listed sites. | The page text is returned; no cookie reaches the agent, a log or another host. |
-| Next | Kubernetes chart (V1-H) | One release per user, or a shared instance listing its users. | Both modes install on kind and pass the smoke checks; the shared one passes the cross-user tests. |
+| Next | Kubernetes chart (V1-H) | One pod: single-user, or multi-user listing its users. | Both modes install on kind and pass the smoke checks; the multi-user one passes the cross-user tests. |
 | Next | Process separation (V2-B, V2-C) | Pipe-mode CDP behind a filtering relay; a UID per user's browser; own network namespace. | From a browser's UID, every store, the administrative socket and other browsers are unreachable. |
 | Next | 4b. Identity without listed subjects | Claim and group rules, workload identity, RFC 9728 metadata, token exchange. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
 | Next | 8b. Quotas and audit per user | Limits on sessions, operations and memory; audit by principal. | One user at the limit does not affect another; one user's records can be exported alone. |
 | Later | 8c. User provisioning | A valid token of a new user creates a profile from a template and an empty store. | A new user registers and uses a passkey with no operator action; removing the user ends sessions and access. |
 | Later | 5. Session broker | Extract session state in pipe mode; scoped leases, expiry, revocation and renewal. | Authorized session reuse and rejection of expired or unauthorized leases. |
 | Later | 6. Password and TOTP | Credential providers and policy for passwords and TOTP; broker-controlled login context; Password Store interoperability. | Authorized password and TOTP login without exposing secrets to the agent. |
-| Later | 7b. Platform | Remote approvals, management API, dynamic provisioning of instances, further consumers. | A platform such as Forkline provisions instances and approves escalations remotely. |
+| Later | 7b. Platform | Remote approvals, management API, dynamic provisioning, further consumers. | A platform such as Forkline provisions instances and approves escalations remotely. |
 
 Phases 1–3 form the remote passkey MVP. V1 adds the "Now" rows and the chart; V2
 is the remaining "Next" rows. Cross-user negative tests are a release gate from V1

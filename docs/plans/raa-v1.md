@@ -16,11 +16,11 @@ has the order of everything.
 |---|---|
 | Identity | The gateway authenticates; the daemon authorizes and records. The gateway passes an external principal (`token:<id>` or `oidc:<issuer name>:<sub>`) when it launches a principal session. |
 | Behind an MCP gateway | The MCP gateway runs the OAuth flow with the client and forwards the caller's access token. `raa-gateway` validates that token again and never trusts identity headers. |
-| Several users | One profile and one credential store per user. They are separated by policy, not by process: users who do not trust each other get one instance each. |
+| Several users | One profile and one credential store per user. They are separated by policy, not by process, so until [process separation](raa-v2.md#v2-b-process-separation) a multi-user instance is for users who trust each other. |
 | Existing passkeys | The container uses the `pass` backend with git sync against the user's password store. |
 | Distribution | Multi-arch OCI image on `ghcr.io`, with SBOM and signature; `raa-gateway` also in the release tarballs. |
 | Browser MCP servers | Playwright MCP and chrome-devtools-mcp, each with its own tool allowlist. |
-| Deployment | Kubernetes through a Helm chart: one instance per user by default, or one shared instance; one replica; tokens from a Secret. Agents run in the same cluster. |
+| Deployment | Kubernetes through a Helm chart: one instance, single-user or multi-user; one replica; tokens from a Secret. Agents run in the same cluster. |
 | Credential isolation | The deployment is the isolation: its passkeys are not used from a host `passless` at the same time, so profiles stay `same-user` (with their own store when there are several users) and no `isolated` profile is required. Sharing a store with a host remains possible with the races documented in [RAA security](../raa/security.md#pass-backend). |
 | Known limitation at the tag | The browser shares the daemon's UID. V1 is tagged as experimental with this documented; process separation is the first item of [RAA V2](raa-v2.md#v2-b-process-separation). |
 
@@ -128,12 +128,14 @@ token on the pod network until the gateway terminates TLS or validates short-liv
 
 **Two modes, one chart.**
 
-- *One instance per user (default):* one Helm release per user, each with its own PVC, Secrets and
-  audit. The MCP gateway routes each user to their release. The only mode for users who do not trust
-  each other.
-- *Shared instance:* one release whose values list the users; each gets a profile, a store under
+- *Single user (default):* one profile and one store, with static tokens or OIDC.
+- *Multi-user:* the same single pod, whose values list the users; each gets a profile, a store under
   `/data` ([V1-L](#v1-l-one-store-per-user)) and an `[[oidc.users]]` entry. Memory is sized from
   `max_sessions`, not from the number of users.
+
+There is no mode with a pod per user: it would need routing per user in the MCP gateway and a browser
+stack for each. Isolation between users comes from process separation inside the instance
+([V2-B](raa-v2.md#v2-b-process-separation)).
 
 Values cover the OIDC issuers, and the `NetworkPolicy` then lets the gateway fetch their JWKS and
 accepts ingress only from the MCP gateway.
