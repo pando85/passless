@@ -15,6 +15,7 @@ use crate::audit::{Audit, Event, Extra};
 use crate::backoff::{
     Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
 };
+use crate::oidc::{Oidc, Refused};
 use crate::session::{BridgeError, Session, Wrapper, short};
 use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
@@ -84,6 +85,8 @@ pub fn strip_client_capabilities(message: &mut Value) {
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
     pub tokens: PathBuf,
+    /// Identity providers whose access tokens are accepted besides the static tokens.
+    pub oidc: Oidc,
     pub wrapper: Wrapper,
     /// The server of tokens that do not name one.
     pub server: McpServer,
@@ -383,6 +386,14 @@ impl Gateway {
         session_id: Option<&str>,
     ) -> Result<Principal, Response> {
         let client_text = client.to_string();
+        // Access tokens stay out of the back-off, in both directions. It slows down guessing, and a
+        // signature cannot be guessed; behind an MCP gateway all users share one address, where one
+        // client's stale token must not lock out the others.
+        if let Some(token) = bearer(headers)
+            && let Some(verified) = self.config.oidc.verify(token).await
+        {
+            return verified.map_err(|refused| self.refuse_access_token(&refused, &client_text));
+        }
         let throttle = |throttled: Throttled| {
             let secs = retry_after_secs(throttled.retry_after);
             if throttled.first {
@@ -408,7 +419,7 @@ impl Gateway {
         }
         let tokens = self.load_tokens().await?;
         if let Some(session) = session_id.and_then(|id| self.find(id))
-            && !tokens.contains(&session.principal.token_id, &session.principal.sha256)
+            && tokens.revoked(&session.principal)
         {
             self.end(&session, EndReason::Revoked).await;
         }
@@ -454,6 +465,55 @@ impl Gateway {
             );
         }
         Err(unauthorized())
+    }
+
+    /// Audit a refused access token and answer: `401` makes the client get a new one, `403` tells it
+    /// that a new one would not help.
+    fn refuse_access_token(&self, refused: &Refused, client: &str) -> Response {
+        self.audit.log_with(
+            Event::AuthFailure,
+            refused.principal(),
+            None,
+            None,
+            None,
+            refused.outcome(),
+            Extra {
+                client: Some(client),
+                ..Extra::default()
+            },
+        );
+        log::warn!("access token refused for {client}: {refused}");
+        let (status, challenge, text) = match refused {
+            Refused::Invalid(_) => (
+                StatusCode::UNAUTHORIZED,
+                Some("Bearer error=\"invalid_token\""),
+                "invalid or expired access token".to_string(),
+            ),
+            Refused::Scope { .. } => (
+                StatusCode::FORBIDDEN,
+                Some("Bearer error=\"insufficient_scope\""),
+                refused.to_string(),
+            ),
+            Refused::Unassigned { .. } => (StatusCode::FORBIDDEN, None, refused.to_string()),
+            Refused::Unavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                "the identity provider's keys are unavailable; retry later".to_string(),
+            ),
+        };
+        let mut response = (
+            status,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response();
+        if let Some(challenge) = challenge {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(challenge),
+            );
+        }
+        response
     }
 
     /// The gates in front of every `/mcp` request but `GET`: origin, then authentication.
@@ -784,7 +844,17 @@ async fn post_mcp(
 
     let Some(session_id) = session_id else {
         return match (method.as_deref(), id) {
-            (Some("initialize"), Some(id)) => gateway.initialize(principal, message, id).await,
+            (Some("initialize"), Some(id)) => {
+                // In its own task: a client that gives up while the browser starts leaves a session
+                // that can be replaced, not one that is initializing for ever.
+                let gateway = gateway.clone();
+                tokio::spawn(async move { gateway.initialize(principal, message, id).await })
+                    .await
+                    .unwrap_or_else(|e| {
+                        log::error!("initialize failed: {e}");
+                        plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                    })
+            }
             _ => plain(
                 StatusCode::BAD_REQUEST,
                 "Mcp-Session-Id header required (send initialize first)",
@@ -928,9 +998,9 @@ async fn reap(gateway: Arc<Gateway>) {
         let tokens = gateway.load_tokens().await.ok();
         let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
         for session in sessions {
-            let revoked = tokens.as_ref().is_some_and(|tokens| {
-                !tokens.contains(&session.principal.token_id, &session.principal.sha256)
-            });
+            let revoked = tokens
+                .as_ref()
+                .is_some_and(|tokens| tokens.revoked(&session.principal));
             let reason = if revoked {
                 EndReason::Revoked
             } else if session.has_exited() {

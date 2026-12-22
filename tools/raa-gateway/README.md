@@ -2,7 +2,7 @@
 
 Authenticated MCP (Streamable HTTP) endpoint for remote agents. Each MCP session runs one
 `passless agent mcp <server> --profile P` process, chosen by the caller's bearer token, with
-`PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<token id>` in its environment. Tool calls are filtered
+`PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<token id>` (or `oidc:<name>:<subject>`) in its environment. Tool calls are filtered
 by an allowlist and audited. See
 [ADR 0015](../../docs/decisions/0015-remote-agent-authentication.md) and the
 [RAA proof of concept plan](../../docs/plans/raa-poc.md).
@@ -66,7 +66,20 @@ window_secs = 900    # failures are forgotten this long after the last one
 
 [allowlist]          # replaces a server's default list
 chrome-devtools = ["list_pages", "navigate_page", "take_snapshot", "click", "fill"]
+
+[[oidc]]             # accept an identity provider's access tokens (file only)
+name = "idp"
+issuer = "https://idp.example/oauth2/openid/mcp"
+audiences = ["mcp"]
+required_scopes = ["mcp_passless"]
+
+[[oidc.users]]
+subject = "5f0c1a2e-..."
+profile = "alice"    # `server` is optional, as for a token
 ```
+
+`[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md). In the audit
+log its users appear in `token_id` as `oidc:<name>:<subject>`; "token" below means them too.
 
 `--allow-tool [SERVER:]NAME` (`RAA_GATEWAY_ALLOW_TOOLS`, comma-separated) does the same from the
 command line; a name without `SERVER:` belongs to the default server.
@@ -140,7 +153,7 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   without a method (a response to a server request) gets 400. Each is audited as a `refusal`
   (`method_not_allowed`, `already_initialized`, `notification_dropped`, `no_method`). The client
   capabilities `roots`, `sampling` and `elicitation` are removed from `initialize`.
-- Authentication back-off: after `after` wrong bearer tokens from one client address, the client
+- Authentication back-off (static tokens only): after `after` wrong bearer tokens from one client address, the client
   waits `initial_ms`, doubled per further failure up to `max_secs`; while it waits every request
   gets 429 with `Retry-After`, without its token being checked. The check, the token comparison
   and the failure count are one atomic step, so concurrent requests get no extra guesses. Missing

@@ -9,6 +9,7 @@
 
 use crate::allowlist::{Allowlists, McpServer};
 use crate::backoff::{BackoffConfig, IpNet, TrustedProxies};
+use crate::oidc::{IssuerSettings, Oidc};
 use crate::server::normalize_origin;
 use crate::session::check_pass_env;
 
@@ -60,6 +61,9 @@ pub struct Settings {
     /// Tool allowlist per server name; a listed server's default list is replaced.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allowlist: BTreeMap<String, Vec<String>>,
+    /// Identity providers (`[[oidc]]`); config file only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oidc: Vec<IssuerSettings>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +116,7 @@ pub struct Resolved {
     pub pass_env: Vec<String>,
     pub backoff: BackoffConfig,
     pub allowlists: Allowlists,
+    pub oidc: Oidc,
 }
 
 impl Settings {
@@ -168,6 +173,11 @@ impl Settings {
             pass_env: self.pass_env.or(lower.pass_env),
             backoff: self.backoff.merge(lower.backoff),
             allowlist,
+            oidc: if self.oidc.is_empty() {
+                lower.oidc
+            } else {
+                self.oidc
+            },
         }
     }
 
@@ -292,6 +302,7 @@ impl Settings {
             pass_env,
             backoff,
             allowlists: Allowlists::new(overrides),
+            oidc: Oidc::new(settings.oidc)?,
         })
     }
 }
