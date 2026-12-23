@@ -145,6 +145,8 @@ impl Fixture {
 
     fn security_config() -> SecurityConfig {
         SecurityConfig {
+            encryption_key_file: String::new(),
+            encryption_previous_key_file: String::new(),
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: true,
@@ -187,6 +189,7 @@ impl Fixture {
                 self.audit_gate.clone(),
             ),
             audit_deployment: Default::default(),
+            account_selections: Default::default(),
         });
         let register_handler = Arc::new(RegisterHandler {
             policy_runtime: self.policy_runtime.clone(),

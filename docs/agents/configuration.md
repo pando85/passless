@@ -39,6 +39,17 @@ is answered `busy` (the page sees `NotAllowedError`), never dropped: `max_concur
 (default 32), `max_requests_per_profile` (16), `max_requests_per_session` (8),
 `max_requests_per_connection` (8), each 1 to 1024.
 
+`[agents.firecrawl]` lets agents read pages behind a sign-in as Markdown, through a Firecrawl server
+that receives the session cookies ([Reading signed-in pages](browser-tools.md#reading-signed-in-pages)).
+It is read by the MCP wrapper, on every call; a change of `sites` needs no restart.
+
+| Field | Meaning |
+|---|---|
+| `url` | Base URL of the Firecrawl REST API, not of its MCP server. `https`, or `http` for a private address, a container name or a cluster-internal name. |
+| `sites` | Domains whose session may be sent there, each with its subdomains. No `*`. The profile also needs a rule for the site whose `authenticate` is not `deny`. |
+| `api_key_file` | Absolute path of a file with the API key, when the server wants one. |
+| `timeout` | Seconds one page may take (1 to 300, default 60). |
+
 ## Profiles
 
 ```toml
@@ -79,8 +90,9 @@ remote-debugging flags in `browser_command`: it owns them.
 
 ### Same-user and isolated storage
 
-A `same-user` profile uses the daemon's human backend and must not set `storage`. Registration writes
-into your own store, so keep it denied after enrollment.
+A `same-user` profile uses the daemon's human backend. Registration writes into your own store, so keep
+it denied after enrollment. It must not set `storage`, except in an
+[agents-only daemon](#several-people-in-one-agents-only-daemon).
 
 An `isolated` profile requires its own storage; roots must not overlap the human backend, another
 profile, the audit path or the granted-rules directory:
@@ -103,18 +115,56 @@ register = "deny"
 ```
 
 Other backends: `storage.pass` (`store_path`, `path`, `gpg_backend`, `pin_path`, `git_sync`,
-`git_auto_push`) and `storage.tpm` (`path`, `tcti`, `pin_path`, `portable`) when built with TPM
+`git_auto_push`), `storage.vault` ([Passkeys in Vault](../raa/vault.md)) and `storage.tpm` (`path`, `tcti`, `pin_path`, `portable`) when built with TPM
 support. For an isolated `pass` profile `git_sync` and `git_auto_push` default to `true` and are
-independent of the top-level `[pass]` settings; a `same-user` profile follows the global ones. If the
-human and an isolated backend share one Git repository, a push from either can publish the other's
+independent of the top-level `[pass]` settings; a `same-user` profile without its own storage follows
+the global ones. If two backends share one Git repository, a push from either can publish the other's
 commits: use separate repositories.
+
+#### Several people in one agents-only daemon
+
+With `agents_only = true` there is no human authenticator, and a `same-user` profile may have its own
+`storage`: one profile per person, each with that person's passkeys.
+
+```toml
+agents_only = true
+
+[agents]
+enabled = true
+audit_path = "/data/agent-audit"
+
+[agents.profiles.alice]
+mode = "same-user"
+principal_user = "passless"
+
+[agents.profiles.alice.storage.local]
+path = "/data/alice/fido2"
+pin_path = "/data/alice/pin"
+
+[[agents.profiles.alice.rules]]
+rp_id = "example.com"
+authenticate = "allow"
+```
+
+- The daemon creates the directories of a `local` store when they are missing. Its files are plaintext
+  unless `encryption_key_file` is set: see [Encrypted local stores](../ENCRYPTED_LOCAL_STORE.md).
+- Registration, sign-in and account listing use only the profile's store. The rules are the same as for
+  isolated profiles: roots must not overlap, and every backend works. A profile without `storage` still
+  uses the daemon's backend, so give every person's profile one.
+- `*` rules and the acknowledgements work as for any `same-user` profile.
+- **This separates passkeys by policy, not by process.** All profiles run under the daemon's Unix user
+  and share the files, the administrative socket and the audit log. Whoever gets code execution as that
+  user, through one person's browser for example, reaches everyone's passkeys. The container is the
+  boundary: share an instance only between people who trust each other.
+- `agent-admin credential delete` works on isolated profiles only. `credential list` shows the operator
+  every profile's passkeys.
 
 ## Validation
 
 Important fail-closed checks:
 
 - `agents.enabled = true` requires `audit_path`; storage and audit roots must not overlap.
-- `same-user` rejects `storage`; `isolated` requires it.
+- `same-user` rejects `storage` unless the daemon runs agents-only; `isolated` requires it.
 - A `*` rule requires `same-user`, the acknowledgement, `authenticate` of `request` or `allow`, and
   `single` selection. `credential_refs` may be set with it.
 - `*` with `register = "request"` also needs the profile in `acknowledge_global_registration` and

@@ -5,6 +5,119 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.31.0](https://github.com/pando85/passless/tree/v0.31.0) - 2026-12-22
+
+### Breaking changes
+
+- The `passless-raa` container needs `PASSLESS_ENCRYPTION_KEY`, except with `RAA_BACKEND=pass`. Create
+  one with `openssl rand -base64 32` and keep a copy apart from the volume: without it the passkeys are
+  lost.
+- An existing `raa-data` volume must be encrypted once, with the key set and the container stopped:
+  `docker compose run --rm --no-deps raa passless crypto encrypt-store`. Back the volume up first
+  ([upgrading](https://github.com/pando85/passless/blob/v0.31.0/docs/raa/deploy.md)).
+
+The desktop authenticator is unchanged: encryption is optional there.
+
+### Added
+
+- Let same-user agent profiles have their own storage in agents-only daemons (#714) ([85b2745](https://github.com/pando85/passless/commit/85b27452fe396c1efda4228b0e00859a2cd112b1))
+- Accept OIDC access tokens in raa-gateway (#713) ([72ee95f](https://github.com/pando85/passless/commit/72ee95f06df45590f7b30c34ea00eaad17f15aaf))
+- Encrypt local stores and their PIN state (#717) ([ec53ee9](https://github.com/pando85/passless/commit/ec53ee9e91ca01ec4bd2171879392335f70d136b))
+- Keep each OIDC user's passkeys in Vault (#718) ([11aef64](https://github.com/pando85/passless/commit/11aef64930ade28e89d4485ae226fbdd4cd9ba4e))
+
+### Fixed
+
+- Keep raa-gateway sessions usable for remote clients (#712) ([a7b74bc](https://github.com/pando85/passless/commit/a7b74bc6320d09828821d01191fbbe2937ad637d))
+- Let a sign-in proceed while an agent waits for the page (#720) ([251ff19](https://github.com/pando85/passless/commit/251ff19c4a76ac5b7e3115919de77081e4033619))
+
+### Build
+
+- deps: Update Rust crate zbus to v6.8.0 (#705) ([d43a2f8](https://github.com/pando85/passless/commit/d43a2f8cd086a5eefa1fa9e34e43d0d82f6e375e))
+- deps: Update Rust crate libc to v0.2.192 (#706) ([86a88b0](https://github.com/pando85/passless/commit/86a88b016af51804089f2371bd224c1cafcee56f))
+- deps: Update Rust crate psl to v2.1.282 (#707) ([04cb06e](https://github.com/pando85/passless/commit/04cb06e5a70b1955e0d5ddb1f027c3ec8c8ec118))
+- deps: Update Rust crate notify-rust to v4.19.1 (#708) ([1624005](https://github.com/pando85/passless/commit/1624005632983ed8f93fa9971ebb01a5c74e9d0a))
+- deps: Update Rust crate tokio to v1.55.0 (#710) ([0eea846](https://github.com/pando85/passless/commit/0eea8464dafb1039e79e1a84f233566445c56b75))
+- deps: Update Rust crate git2 to 0.22 (#709) ([8a294fd](https://github.com/pando85/passless/commit/8a294fdeef4ce10f83db63b8d7f6617ed794176f))
+- deps: Update Rust crate cipher to v0.5.3 (#711) ([6d4231a](https://github.com/pando85/passless/commit/6d4231a781c68dcba953eaf92605126d983c8e8d))
+
+## [v0.30.1](https://github.com/pando85/passless/tree/v0.30.1) - 2026-12-19
+
+### Fixed
+
+- Record an approved account choice even when the agent stopped waiting (#703) ([c7347e9](https://github.com/pando85/passless/commit/c7347e91f056d68498882748449a4c24d8789aa1))
+
+### Build
+
+- deps: Update RAA base images (#692) ([fb107f0](https://github.com/pando85/passless/commit/fb107f046d9646234a8566c0d9e24a0dcdf5343a))
+- deps: Update caddy:2.11.9 Docker digest to ba5419d (#683) ([9158385](https://github.com/pando85/passless/commit/9158385daf45fa2444009b1694bcc249e897d010))
+- deps: Update dependency ubuntu to v26 (#679) ([5103699](https://github.com/pando85/passless/commit/51036996ee9c3f42e7d34d08ef6f5076c37c62db))
+
+## [v0.30.0](https://github.com/pando85/passless/tree/v0.30.0) - 2026-12-18
+
+### Added
+
+- Let agents choose the account to sign in as at a site (#699) ([9f04eea](https://github.com/pando85/passless/commit/9f04eea86eb27abe89dcca31ba6cc0784e810d18))
+
+### Fixed
+
+- Report credential folders that block saving new passkeys (#694) ([e6f7efe](https://github.com/pando85/passless/commit/e6f7efe1a148afe04f616b51e9beef0d2a1a69e9))
+- Send CTAPHID keepalive while processing requests (#697) ([4d0c2f0](https://github.com/pando85/passless/commit/4d0c2f08e6652318f24f93d5e3095093e351fb3d))
+
+### Build
+
+- deps: Update Rust crate psl to v2.1.279 (#689) ([2707832](https://github.com/pando85/passless/commit/270783204507f370647eae437e7bc3f37a5629c4))
+- deps: Update dependency @simplewebauthn/server to v14.2.1 (#690) ([584baa0](https://github.com/pando85/passless/commit/584baa0b6bdf3f59f5732061ff5c76649b6e0472))
+- deps: Update Rust crate psl to v2.1.280 (#691) ([c27cbda](https://github.com/pando85/passless/commit/c27cbda087ce8651bfe8d79b32a6b5f7d8ffd8ff))
+- deps: Update dependency @playwright/mcp to v0.0.88 (#693) ([6d5606c](https://github.com/pando85/passless/commit/6d5606c1531e3990eb9b3de31572c3fea54b0754))
+- deps: Update Rust crate psl to v2.1.281 (#695) ([7e5fa18](https://github.com/pando85/passless/commit/7e5fa18a96db0bfa569d18e63a6f6fbb00fd7326))
+- deps: Update dependency chrome-devtools-mcp to v1.17.0 (#696) ([5c331f0](https://github.com/pando85/passless/commit/5c331f00f1a5fc2ba6dfc5e1dfeb79ae01bf596a))
+- deps: Update Rust crate zbus to v6.7.0 (#698) ([959b76a](https://github.com/pando85/passless/commit/959b76adcf3ddf761eb8a9480ee94b0c4cdedb87))
+
+## [v0.29.0](https://github.com/pando85/passless/tree/v0.29.0) - 2026-12-14
+
+### Added
+
+- pass: Support externally managed password store availability (#687) ([e584927](https://github.com/pando85/passless/commit/e584927b0121dacb5b71324fab7838fe72834867))
+- Add read-only crypto audit with security recommendations (#666) ([d63c180](https://github.com/pando85/passless/commit/d63c18028dc1940f300e2377b4e9ee37183d62ad))
+- Add raa-gateway for remote MCP access ([a3d316f](https://github.com/pando85/passless/commit/a3d316f71659b2b10684a06fe42447faca0d4d5a))
+- Add agents-only daemon mode ([eae88e1](https://github.com/pando85/passless/commit/eae88e15665d1deb89c8ec47068c9b6d0f3fd1a9))
+- Add RAA proof of concept container ([eed3c3e](https://github.com/pando85/passless/commit/eed3c3ec9c3c3c7d0b89664a9f8bd9e69a53b86c))
+- Remote agent authenticator V1 (#677) ([3ce5203](https://github.com/pando85/passless/commit/3ce5203eb749eacd9670404a85fe34a0bf6acec0))
+
+### Fixed
+
+- Log the bound address of raa-gateway serve ([c968b41](https://github.com/pando85/passless/commit/c968b411dddc2edcfeda14ebcf7fde902cbc442d))
+
+### Documentation
+
+- Propose remote agent authentication and session delegation roadmap ([5fa8ed4](https://github.com/pando85/passless/commit/5fa8ed48ae363db00ec8bf7e1279d85c231339a4))
+- Narrow RAA roadmap to remote passkey MVP ([d1ea555](https://github.com/pando85/passless/commit/d1ea555f3add3ef0cb702cacc626a59ed9e22076))
+- Add RAA proof of concept plan ([921bf34](https://github.com/pando85/passless/commit/921bf34323a462c50d81c37964d6be77acc49249))
+- Record RAA proof of concept status ([5514f8d](https://github.com/pando85/passless/commit/5514f8d43a2e531852acb08570e25aea9e33049e))
+
+### Build
+
+- deps: Update dependency ubuntu to v26 (#665) ([b424c4f](https://github.com/pando85/passless/commit/b424c4facd54d89703d460803c144118f681ddf1))
+- deps: Update Rust crate serde_json to v1.0.157 (#667) ([ae4a1ef](https://github.com/pando85/passless/commit/ae4a1efd623bd855e0310c8a8f1d42a55f594ca7))
+- deps: Update Rust crate psl to v2.1.274 (#668) ([b2aa7f7](https://github.com/pando85/passless/commit/b2aa7f77a042ef9aa8b0a5eaece20082fcbe0926))
+- deps: Update Rust crate psl to v2.1.275 (#669) ([443a1c3](https://github.com/pando85/passless/commit/443a1c36eac9f7989c3fd28fc2a83fc638da7de1))
+- deps: Update Rust crate serde to v1.0.230 (#670) ([5509683](https://github.com/pando85/passless/commit/5509683932efc42c981d86035f4864198fe7dbc0))
+- deps: Update dependency @simplewebauthn/server to v14.2.0 (#671) ([403f3d4](https://github.com/pando85/passless/commit/403f3d434cd49dbe0cabd407746fc4ddb14ce377))
+- deps: Update Rust crate env_logger to v0.11.13 (#672) ([881a159](https://github.com/pando85/passless/commit/881a159e635233e66dd12da3829d85d851be59a9))
+- deps: Update Rust crate psl to v2.1.276 (#674) ([9ba1ada](https://github.com/pando85/passless/commit/9ba1ada4f50344da80b480825848e4d397de99b1))
+- deps: Update dependency @playwright/mcp to v0.0.86 (#676) ([e2c12b0](https://github.com/pando85/passless/commit/e2c12b011e5463fa27d7a42edb3d99fb743f1c3d))
+- deps: Update Node.js to v26 (#678) ([8e7a7a6](https://github.com/pando85/passless/commit/8e7a7a6ed6847a4788e248e74ed3bbb272e32c04))
+- deps: Update dependency @playwright/mcp to v0.0.87 (#682) ([c549f0b](https://github.com/pando85/passless/commit/c549f0b3f1637f635eeceb51c81f0890f87f8de4))
+- deps: Update Rust crate tokio to v1.54.2 (#684) ([b35feb6](https://github.com/pando85/passless/commit/b35feb6680a33aa48aa6bf3cddc1d141d287d2e7))
+- deps: Update Rust crate psl to v2.1.277 (#685) ([39b31be](https://github.com/pando85/passless/commit/39b31be07afafd5d35c1d81987eea61f4992267c))
+- deps: Update Node.js to v26 (#680) ([090fe16](https://github.com/pando85/passless/commit/090fe16c2d15a3bc7bb1a831369731ba3823cc1a))
+- deps: Update Rust crate psl to v2.1.278 (#686) ([695e5c8](https://github.com/pando85/passless/commit/695e5c8cf7340dd852d8af0fc891e1a7b34cec21))
+
+### Testing
+
+- Add raa-gateway agent E2E scenarios ([512dc24](https://github.com/pando85/passless/commit/512dc2410a3d4ecac005bb0767550c6d5e6d27ef))
+- Add RAA container end-to-end smoke test ([566001a](https://github.com/pando85/passless/commit/566001a977684394530f59e7740d24182e4e731b))
+
 ## [v0.28.0](https://github.com/pando85/passless/tree/v0.28.0) - 2026-12-06
 
 ### Added

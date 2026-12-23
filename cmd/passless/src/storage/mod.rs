@@ -3,6 +3,7 @@
 //! This module provides storage backends for FIDO2 credentials.
 
 pub mod credential;
+pub mod envelope;
 pub mod index;
 pub mod local;
 pub mod pass;
@@ -10,6 +11,8 @@ mod pass_refresh;
 pub mod rp_id;
 #[cfg(feature = "tpm")]
 pub mod tpm;
+#[cfg(feature = "agent")]
+pub mod vault;
 
 // Internal credential type with controlled serialization
 #[allow(unused_imports)]
@@ -22,7 +25,8 @@ pub use tpm::TpmStorageAdapter;
 
 use soft_fido2::Result;
 
-use std::sync::{Mutex, MutexGuard};
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use log::warn;
 
@@ -47,7 +51,7 @@ use log::warn;
 ///   not used on the target). The index is memory built from the files, never the other way round.
 ///   A panic before the rename changes nothing; after it, at worst the index lacks the new
 ///   credential until the next start. The `pass` and `tpm` backends also cache decrypted
-///   credentials (the `local` backend has no cache): a panic after the rename can leave a cached
+///   credentials (`local` opens a file in microseconds, encrypted or not, and has no cache): a panic after the rename can leave a cached
 ///   copy of the previous contents until `CREDENTIAL_CACHE_TTL` expires. None of these corrupts
 ///   a credential or a key, or grants anything.
 /// - The `pass` Git-sync coordinator ends a one-call (implicit) operation from a drop guard, so a
@@ -60,6 +64,19 @@ pub fn lock_shared_storage<S: ?Sized>(storage: &Mutex<S>) -> MutexGuard<'_, S> {
         storage.clear_poison();
         poisoned.into_inner()
     })
+}
+
+/// Like [`lock_shared_storage`], but `None` when the storage is in use.
+pub fn try_lock_shared_storage<S: ?Sized>(storage: &Mutex<S>) -> Option<MutexGuard<'_, S>> {
+    match storage.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(poisoned)) => {
+            warn!("credential storage lock was poisoned by a panicked thread; recovering");
+            storage.clear_poison();
+            Some(poisoned.into_inner())
+        }
+    }
 }
 
 /// Filter criteria for reading credentials
@@ -165,6 +182,15 @@ pub trait CredentialStorage: Send + Sync {
         None
     }
 
+    /// Relying-party directories that grant group or other access, with their modes.
+    ///
+    /// New credentials for those relying parties cannot be saved (see
+    /// [`index::insecure_rp_dirs`]). Must not decrypt or unseal anything. Backends that do not
+    /// keep one directory per relying party keep the default empty list.
+    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
+        Vec::new()
+    }
+
     /// Check if user verification should be disabled for this backend
     ///
     /// Some backends (like pass) don't support user verification.
@@ -202,6 +228,17 @@ pub trait CredentialStorage: Send + Sync {
     fn cleanup_expired_cache(&mut self) {
         // Default: no-op for backends that don't cache
     }
+
+    /// Open the store with the user's own access token; returns how many credentials it holds. Only
+    /// a backend that belongs to a remote user (`vault`) has something to unlock.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    fn unlock(&mut self, _user_token: &str) -> std::result::Result<usize, String> {
+        Err("this profile's storage is not unlocked by a user token".to_string())
+    }
+
+    /// End what [`Self::unlock`] started and forget everything read since.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    fn lock(&mut self) {}
 }
 
 impl CredentialStorage for Box<dyn CredentialStorage> {
@@ -241,6 +278,10 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
         (**self).indexed_credentials()
     }
 
+    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
+        (**self).insecure_credential_dirs()
+    }
+
     fn disable_user_verification(&self) -> bool {
         (**self).disable_user_verification()
     }
@@ -255,5 +296,13 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 
     fn cleanup_expired_cache(&mut self) {
         (**self).cleanup_expired_cache()
+    }
+
+    fn unlock(&mut self, user_token: &str) -> std::result::Result<usize, String> {
+        (**self).unlock(user_token)
+    }
+
+    fn lock(&mut self) {
+        (**self).lock()
     }
 }

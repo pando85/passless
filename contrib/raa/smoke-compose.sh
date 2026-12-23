@@ -31,6 +31,8 @@ rp_id="rp-a.test"
 domain="raa.localhost"
 run_id=raa-smoke-compose-$$
 work=$(mktemp -d "${TMPDIR:-/tmp}/raa-smoke-compose.XXXXXX")
+PASSLESS_ENCRYPTION_KEY=$(openssl rand -base64 32)
+export PASSLESS_ENCRYPTION_KEY
 export RAA_IMAGE=$image RAA_DOMAIN=$domain RAA_HTTP_PORT=127.0.0.1: RAA_HTTPS_PORT=127.0.0.1:
 projects=()
 project=
@@ -345,6 +347,7 @@ secrets:
 EOF
 	export RAA_PASS_GIT_URL=ssh://git@git.test/srv/store.git RAA_SECRETS_DIR=$secrets \
 		RAA_PASS_GIT_USER_NAME=raa-compose
+	export PASSLESS_ENCRYPTION_KEY= # as compose sets it when .env has none
 	start_stack "$run_id-pass" "$here/compose.yaml" "$here/compose.pass.yaml" \
 		"$work/compose.smoke.yaml" "$work/compose.smoke-pass.yaml"
 	dc logs raa 2>&1 | grep -E 'raa-entrypoint' || true

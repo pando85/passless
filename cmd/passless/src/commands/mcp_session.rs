@@ -56,8 +56,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use passless_core::agent::protocol::{
-    AccessRequestStatus, AdminRequest, AdminResponse, ErrorCode, GrantAction, ProtocolError,
-    RecommendedAction,
+    AccessRequestStatus, AdminRequest, AdminResponse, ErrorCode, GrantAction,
+    PrincipalCredentialList, ProtocolError, RecommendedAction,
 };
 use passless_core::agent::{
     ExternalPrincipal, PrincipalRequest, PrincipalResponse, PrincipalSessionId, ProfileId,
@@ -72,13 +72,14 @@ use crate::agent::client::{
     AdminClient, ClientError, DaemonInstance, PrincipalClient, resolve_runtime_base,
 };
 
-use super::mcp_relay::{AccessCall, AccessTool, ToolResult};
+use super::firecrawl::SignedInScrape;
+use super::mcp_relay::{AccessCall, AccessTool, AccountsResult, ScrapeTool, ToolResult, Tools};
 
 /// The hidden subcommand the wrapper launches as its principal session.
 const BROKER_SUBCOMMAND: &str = "mcp-session-broker";
 /// The broker protocol (one JSON object per line). A broker of another version is refused.
-/// Version 2 adds `RequestAccess`.
-const BROKER_PROTOCOL: u32 = 2;
+/// Version 2 adds `RequestAccess`; version 3 its `account` and `ListAccounts`.
+const BROKER_PROTOCOL: u32 = 3;
 /// Bounds on admin requests: a launch, and the cheap ones (probe, revoke).
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -112,6 +113,13 @@ enum BrokerRequest {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_ms: Option<u64>,
+        /// Protocol 3: the account to sign in as.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+    /// Protocol 3: `PrincipalRequest::ListCredentials { rp_id }` on the broker's own session.
+    ListAccounts {
+        rp_id: String,
     },
 }
 
@@ -125,6 +133,11 @@ enum BrokerMessage {
     Ensured { endpoint: String },
     /// The daemon's answer to a `RequestAccess` (every state is a normal answer).
     AccessRequest { status: AccessRequestStatus },
+    /// The daemon's answer to a `ListAccounts`.
+    Accounts { list: PrincipalCredentialList },
+    /// Protocol 3: the daemon refused a `RequestAccess` or `ListAccounts` with this error; the
+    /// session is fine. The tool returns the error as the daemon gave it.
+    Rejected { error: ProtocolError },
     /// The daemon refused or failed. `session_gone`: the session itself is no longer valid, and
     /// the broker exits after saying so.
     Failed { message: String, session_gone: bool },
@@ -172,7 +185,9 @@ pub fn serve_broker(profile: &str, url: Option<&str>) -> Result<()> {
                 action,
                 note,
                 wait_ms,
-            } => broker_request_access(profile, rp_id, action, note, wait_ms),
+                account,
+            } => broker_request_access(profile, rp_id, action, note, wait_ms, account),
+            BrokerRequest::ListAccounts { rp_id } => broker_list_accounts(profile, rp_id),
         },
     )
 }
@@ -270,6 +285,7 @@ fn broker_request_access(
     action: GrantAction,
     note: Option<String>,
     wait_ms: Option<u64>,
+    account: Option<String>,
 ) -> BrokerMessage {
     let result = resolve_runtime_base()
         .and_then(|base| PrincipalClient::connect_launched(&base, profile))
@@ -279,6 +295,7 @@ fn broker_request_access(
                 action,
                 note,
                 wait_ms,
+                account,
             })
         });
     match result {
@@ -287,9 +304,53 @@ fn broker_request_access(
             message: "agent returned an unexpected RequestAccess response".to_string(),
             session_gone: false,
         },
-        Err(e) => BrokerMessage::Failed {
-            session_gone: session_gone(&e),
-            message: e.to_string(),
+        Err(e) => tool_failure(e),
+    }
+}
+
+/// `ListCredentials { rp_id }` over this session's capability: the accounts this profile may sign
+/// in as at `rp_id`.
+fn broker_list_accounts(profile: &str, rp_id: String) -> BrokerMessage {
+    // The daemon answers for the session's own profile; the id only names it.
+    let profile_id = match ProfileId::new(profile) {
+        Ok(profile_id) => profile_id,
+        Err(e) => {
+            return BrokerMessage::Failed {
+                message: format!("invalid profile: {e}"),
+                session_gone: false,
+            };
+        }
+    };
+    let result = resolve_runtime_base()
+        .and_then(|base| PrincipalClient::connect_launched(&base, profile))
+        .and_then(|mut client| {
+            client.request(PrincipalRequest::ListCredentials {
+                profile_id,
+                rp_id: Some(rp_id),
+            })
+        });
+    match result {
+        Ok(PrincipalResponse::CredentialList(list)) => BrokerMessage::Accounts { list },
+        Ok(_) => BrokerMessage::Failed {
+            message: "agent returned an unexpected ListCredentials response".to_string(),
+            session_gone: false,
+        },
+        Err(e) => tool_failure(e),
+    }
+}
+
+/// A failed tool request: the daemon's own refusal is passed on as it is (`Rejected`), unless it
+/// means the session is gone.
+fn tool_failure(error: ClientError) -> BrokerMessage {
+    match error {
+        error if session_gone(&error) => BrokerMessage::Failed {
+            message: error.to_string(),
+            session_gone: true,
+        },
+        ClientError::Protocol(error) => BrokerMessage::Rejected { error },
+        error => BrokerMessage::Failed {
+            message: error.to_string(),
+            session_gone: false,
         },
     }
 }
@@ -366,8 +427,12 @@ pub(crate) enum BrokerReply {
     Endpoint(String),
     /// The daemon's answer to a request for access.
     Access(AccessRequestStatus),
+    /// The daemon's answer to a request for the site's accounts.
+    Accounts(PrincipalCredentialList),
     /// The daemon refused or failed; the session is fine.
     Refused(String),
+    /// The daemon refused a tool request with this error; the session is fine.
+    Rejected(ProtocolError),
     /// The session is no longer valid (the broker exits).
     SessionGone(String),
 }
@@ -387,6 +452,8 @@ pub(crate) trait Link {
     fn ensure(&mut self) -> std::result::Result<BrokerReply, LinkLost>;
     /// Ask the broker's session for access (`RequestAccess`); may wait for the human.
     fn request_access(&mut self, call: &AccessCall) -> std::result::Result<BrokerReply, LinkLost>;
+    /// Ask the broker's session for the accounts it may sign in as at `rp_id`.
+    fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<BrokerReply, LinkLost>;
     /// Without blocking: whether the broker went away (`Closed`) or spoke unasked (`Broken`)
     /// since the last request.
     fn lost(&mut self) -> Option<LinkLost>;
@@ -473,12 +540,27 @@ impl<D: Daemon> SessionKeeper<D> {
     /// session like [`Self::ensure`] does. Blocks for the human's decision, up to the call's
     /// `wait_ms` plus [`ACCESS_MARGIN`]; the keeper is held meanwhile, so the wrapper's other
     /// requests to its broker queue behind it.
+    /// The daemon's own refusal of the request is the inner error.
     pub(crate) fn request_access(
         &mut self,
         call: &AccessCall,
-    ) -> std::result::Result<AccessRequestStatus, EnsureError> {
+    ) -> std::result::Result<ToolResult, EnsureError> {
         match self.dispatch(&mut |link| link.request_access(call))? {
-            BrokerReply::Access(status) => Ok(status),
+            BrokerReply::Access(status) => Ok(Ok(status)),
+            BrokerReply::Rejected(error) => Ok(Err(error)),
+            _ => Err(unexpected_reply()),
+        }
+    }
+
+    /// The accounts the current session may sign in as at `rp_id`, after re-establishing the
+    /// session like [`Self::ensure`] does.
+    pub(crate) fn list_accounts(
+        &mut self,
+        rp_id: &str,
+    ) -> std::result::Result<AccountsResult, EnsureError> {
+        match self.dispatch(&mut |link| link.list_accounts(rp_id))? {
+            BrokerReply::Accounts(list) => Ok(Ok(list)),
+            BrokerReply::Rejected(error) => Ok(Err(error)),
             _ => Err(unexpected_reply()),
         }
     }
@@ -500,7 +582,12 @@ impl<D: Daemon> SessionKeeper<D> {
                     session,
                     mut origin,
                 } => match request(&mut link) {
-                    Ok(reply @ (BrokerReply::Endpoint(_) | BrokerReply::Access(_))) => {
+                    Ok(
+                        reply @ (BrokerReply::Endpoint(_)
+                        | BrokerReply::Access(_)
+                        | BrokerReply::Accounts(_)
+                        | BrokerReply::Rejected(_)),
+                    ) => {
                         if matches!(reply, BrokerReply::Endpoint(_)) {
                             origin.served = true;
                         }
@@ -989,9 +1076,10 @@ impl Link for BrokerLink {
             } => Ok(BrokerReply::SessionGone(message)),
             BrokerMessage::Failed { message, .. } => Ok(BrokerReply::Refused(message)),
             // An answer of the other kind, or a second hello, is not the protocol.
-            BrokerMessage::Hello { .. } | BrokerMessage::AccessRequest { .. } => {
-                Err(LinkLost::Broken)
-            }
+            BrokerMessage::Hello { .. }
+            | BrokerMessage::AccessRequest { .. }
+            | BrokerMessage::Accounts { .. }
+            | BrokerMessage::Rejected { .. } => Err(LinkLost::Broken),
         }
     }
 
@@ -1001,16 +1089,39 @@ impl Link for BrokerLink {
             action: call.action.clone(),
             note: call.note.clone(),
             wait_ms: Some(call.wait_ms),
+            account: call.account.clone(),
         };
         let timeout = Duration::from_millis(call.wait_ms) + ACCESS_MARGIN;
         match self.exchange(&request, timeout)? {
             BrokerMessage::AccessRequest { status } => Ok(BrokerReply::Access(status)),
+            BrokerMessage::Rejected { error } => Ok(BrokerReply::Rejected(error)),
             BrokerMessage::Failed {
                 message,
                 session_gone: true,
             } => Ok(BrokerReply::SessionGone(message)),
             BrokerMessage::Failed { message, .. } => Ok(BrokerReply::Refused(message)),
-            BrokerMessage::Hello { .. } | BrokerMessage::Ensured { .. } => Err(LinkLost::Broken),
+            BrokerMessage::Hello { .. }
+            | BrokerMessage::Ensured { .. }
+            | BrokerMessage::Accounts { .. } => Err(LinkLost::Broken),
+        }
+    }
+
+    fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<BrokerReply, LinkLost> {
+        let request = BrokerRequest::ListAccounts {
+            rp_id: rp_id.to_string(),
+        };
+        // It reads the store, so it answers about as quickly as an ensure at worst.
+        match self.exchange(&request, ACCESS_MARGIN)? {
+            BrokerMessage::Accounts { list } => Ok(BrokerReply::Accounts(list)),
+            BrokerMessage::Rejected { error } => Ok(BrokerReply::Rejected(error)),
+            BrokerMessage::Failed {
+                message,
+                session_gone: true,
+            } => Ok(BrokerReply::SessionGone(message)),
+            BrokerMessage::Failed { message, .. } => Ok(BrokerReply::Refused(message)),
+            BrokerMessage::Hello { .. }
+            | BrokerMessage::Ensured { .. }
+            | BrokerMessage::AccessRequest { .. } => Err(LinkLost::Broken),
         }
     }
 
@@ -1123,14 +1234,21 @@ pub(super) fn run_playwright(
         &token,
         false,
     );
-    // The opt-in relay (`--with-access-tool`): the server's stdio goes through it; without the
-    // flag the server inherits the client's.
-    let tool: Option<Arc<dyn AccessTool>> = with_access_tool.then(|| {
-        Arc::new(KeeperTool {
-            keeper: Arc::clone(&keeper),
-        }) as Arc<dyn AccessTool>
-    });
-    let result = supervise(child_command, executable, &keeper, tool);
+    // The relay, when a tool is enabled (`--with-access-tool`, `[agents.firecrawl]`): the server's
+    // stdio goes through it; otherwise the server inherits the client's.
+    let for_scrape = Arc::clone(&keeper);
+    let tools = Tools {
+        access: with_access_tool.then(|| {
+            Arc::new(KeeperTool {
+                keeper: Arc::clone(&keeper),
+            }) as Arc<dyn AccessTool>
+        }),
+        scrape: SignedInScrape::configured(profile, move || {
+            lock(&for_scrape).ensure().map_err(|e| e.message)
+        })
+        .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
+    };
+    let result = supervise(child_command, executable, &keeper, tools.any());
     drop(bootstrap);
     result.map(Some)
 }
@@ -1142,9 +1260,21 @@ struct KeeperTool {
 
 impl AccessTool for KeeperTool {
     fn call(&self, call: AccessCall) -> ToolResult {
-        lock(&self.keeper).request_access(&call).map_err(|e| {
-            ProtocolError::new(ErrorCode::Internal, e.message, RecommendedAction::Retry)
-        })
+        lock(&self.keeper)
+            .request_access(&call)
+            .map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, e.message, RecommendedAction::Retry)
+            })
+            .and_then(|answer| answer)
+    }
+
+    fn list_accounts(&self, rp_id: String) -> AccountsResult {
+        lock(&self.keeper)
+            .list_accounts(&rp_id)
+            .map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, e.message, RecommendedAction::Retry)
+            })
+            .and_then(|answer| answer)
     }
 }
 
@@ -1181,7 +1311,7 @@ fn supervise<D: Daemon>(
     mut child_command: Command,
     executable: &Path,
     keeper: &Mutex<SessionKeeper<D>>,
-    relay: Option<Arc<dyn AccessTool>>,
+    relay: Option<Tools>,
 ) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
@@ -1190,7 +1320,7 @@ fn supervise<D: Daemon>(
     }
     let parent = unsafe { libc::getppid() };
     let spawned = match relay {
-        Some(tool) => super::mcp_relay::spawn_relayed(&mut child_command, tool)
+        Some(tools) => super::mcp_relay::spawn_relayed(&mut child_command, tools)
             .map(|(child, handle)| (child, Some(handle))),
         None => child_command.spawn().map(|child| (child, None)),
     };
@@ -1392,6 +1522,21 @@ mod tests {
                     expires_in_secs: None,
                     retry_after_secs: None,
                     message: format!("approved through session {}", self.session),
+                }))
+            })
+        }
+
+        fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<BrokerReply, LinkLost> {
+            lock(&self.journal)
+                .calls
+                .push(format!("list@{}:{rp_id}", self.session));
+            if self.gone.load(Ordering::SeqCst) {
+                return Err(LinkLost::Closed);
+            }
+            self.replies.pop_front().unwrap_or_else(|| {
+                Ok(BrokerReply::Accounts(PrincipalCredentialList {
+                    credentials: Vec::new(),
+                    total: 0,
                 }))
             })
         }
@@ -2153,6 +2298,7 @@ mod tests {
             action: GrantAction::Register,
             note: Some("why".into()),
             wait_ms: 5_000,
+            account: None,
         }
     }
 
@@ -2176,7 +2322,15 @@ mod tests {
         use passless_core::agent::protocol::AccessRequestState;
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_by_broker = Arc::clone(&seen);
+        let rejected = ProtocolError::new(
+            ErrorCode::BadRequest,
+            "request_access: no such account",
+            RecommendedAction::FixRequest,
+        );
         let mut answers = vec![
+            BrokerMessage::Rejected {
+                error: rejected.clone(),
+            },
             BrokerMessage::Failed {
                 message: "malformed".into(),
                 session_gone: false,
@@ -2209,6 +2363,10 @@ mod tests {
             link.request_access(&access_call("example.org")),
             Ok(BrokerReply::Refused("malformed".into()))
         );
+        assert_eq!(
+            link.list_accounts("example.org"),
+            Ok(BrokerReply::Rejected(rejected))
+        );
         // The broker got the call's fields, with the wait in milliseconds, and the same link
         // still serves an ensure.
         assert_eq!(
@@ -2218,6 +2376,7 @@ mod tests {
                 action: GrantAction::Register,
                 note: Some("why".into()),
                 wait_ms: Some(5_000),
+                account: None,
             }
         );
         drop(link);
@@ -2236,6 +2395,7 @@ mod tests {
             action: GrantAction::Authenticate,
             note: None,
             wait_ms: Some(0),
+            account: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(
@@ -2246,6 +2406,29 @@ mod tests {
             serde_json::from_str::<BrokerRequest>(&json).unwrap(),
             request
         );
+        // Protocol 3: the chosen account, and the request for the site's accounts.
+        let chosen = BrokerRequest::RequestAccess {
+            rp_id: "example.org".into(),
+            action: GrantAction::Authenticate,
+            note: None,
+            wait_ms: None,
+            account: Some("bob".into()),
+        };
+        let json = serde_json::to_string(&chosen).unwrap();
+        assert_eq!(
+            json,
+            r#"{"request_access":{"rp_id":"example.org","action":"authenticate","account":"bob"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<BrokerRequest>(&json).unwrap(),
+            chosen
+        );
+        let list = BrokerRequest::ListAccounts {
+            rp_id: "example.org".into(),
+        };
+        let json = serde_json::to_string(&list).unwrap();
+        assert_eq!(json, r#"{"list_accounts":{"rp_id":"example.org"}}"#);
+        assert_eq!(serde_json::from_str::<BrokerRequest>(&json).unwrap(), list);
         for bad in [
             r#"{"request_access":{"rp_id":"a.b","action":"authenticate","extra":1}}"#,
             r#"{"request_access":{"action":"authenticate"}}"#,
@@ -2288,7 +2471,10 @@ mod tests {
     fn a_request_for_access_uses_and_re_establishes_the_session_like_an_ensure() {
         use passless_core::agent::protocol::AccessRequestState;
         let (mut keeper, journal) = keeper(LOST_GRACE);
-        let status = keeper.request_access(&access_call("example.org")).unwrap();
+        let status = keeper
+            .request_access(&access_call("example.org"))
+            .unwrap()
+            .unwrap();
         assert_eq!(status.state, AccessRequestState::Approved);
         assert_eq!(status.message, "approved through session 1");
         assert_eq!(keeper.state_name(), "live");
@@ -2298,7 +2484,10 @@ mod tests {
         // The broker's daemon is replaced: the next request re-establishes the session.
         broker_exits(&keeper, 1);
         keeper.daemon.up = Some(B);
-        let status = keeper.request_access(&access_call("example.org")).unwrap();
+        let status = keeper
+            .request_access(&access_call("example.org"))
+            .unwrap()
+            .unwrap();
         assert_eq!(status.message, "approved through session 2");
         assert_eq!(lock(&journal).launched, [1, 2]);
 
@@ -2314,6 +2503,27 @@ mod tests {
         assert_eq!(error.message, "the daemon said no");
         assert_eq!(keeper.state_name(), "live");
         assert!(keeper.ensure().is_ok());
+
+        // The daemon's own refusal of a tool request reaches the tool as it is, and keeps the
+        // session too.
+        let forbidden = ProtocolError::new(
+            ErrorCode::Forbidden,
+            "list_credentials: no",
+            RecommendedAction::Abort,
+        );
+        if let State::Live { link, .. } = &mut keeper.state {
+            link.replies
+                .push_back(Ok(BrokerReply::Rejected(forbidden.clone())));
+        }
+        assert_eq!(keeper.list_accounts("example.org").unwrap(), Err(forbidden));
+        assert_eq!(keeper.state_name(), "live");
+        assert_eq!(
+            keeper.list_accounts("example.org").unwrap(),
+            Ok(PrincipalCredentialList {
+                credentials: Vec::new(),
+                total: 0
+            })
+        );
     }
 
     #[test]

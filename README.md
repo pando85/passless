@@ -230,6 +230,19 @@ passless config print > ~/.config/passless/config.toml
 You can then edit this file to customize the storage backend, security settings, and other options.
 Command-line arguments will override settings from the configuration file.
 
+### Externally managed password stores
+
+If you use [pass-tomb](https://github.com/roddhjav/pass-tomb) or
+[pass-coffin](https://github.com/ayushnix/pass-coffin), set the availability policy so Passless
+waits for the store to be opened instead of offering to initialize it:
+
+```toml
+[pass]
+availability = "tomb" # or "coffin", "mounted"
+```
+
+See [docs/PASS_AVAILABILITY.md](docs/PASS_AVAILABILITY.md) for details and limitations.
+
 ### Password-store Git synchronization
 
 By default, the `pass` backend pulls changes, creates local Git commits, and pushes those commits

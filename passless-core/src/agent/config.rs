@@ -544,6 +544,94 @@ pub enum AgentStorageConfig {
         #[serde(default)]
         portable: bool,
     },
+    /// The user's folder in the Vault of `[agents.vault]`, opened with the user's own token.
+    Vault {},
+}
+
+/// `[agents.vault]`: where the profiles with `storage.vault` keep their passkeys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultConfig {
+    /// `https://host[:port]`, or `http://` on loopback only.
+    pub address: String,
+    /// Role of the JWT auth method.
+    pub role: String,
+    /// Mount path of the JWT auth method.
+    #[serde(default = "default_vault_auth_mount")]
+    pub auth_mount: String,
+    /// Mount path of the KV version 2 secrets engine.
+    #[serde(default = "default_vault_kv_mount")]
+    pub kv_mount: String,
+    /// Folder of the users' folders.
+    #[serde(default = "default_vault_prefix")]
+    pub prefix: String,
+    /// The role's `user_claim`: names the user's folder.
+    #[serde(default = "default_vault_user_claim")]
+    pub user_claim: String,
+    /// Vault Enterprise namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+fn default_vault_auth_mount() -> String {
+    "jwt".to_string()
+}
+
+fn default_vault_kv_mount() -> String {
+    "secret".to_string()
+}
+
+fn default_vault_prefix() -> String {
+    "passless".to_string()
+}
+
+fn default_vault_user_claim() -> String {
+    "sub".to_string()
+}
+
+impl VaultConfig {
+    pub fn validate(&self) -> Result<()> {
+        let error = |message: String| Error::Config(format!("[agents.vault] {message}"));
+        let (scheme, rest) = self.address.split_once("://").unwrap_or(("", ""));
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = match authority.strip_prefix('[') {
+            Some(ipv6) => ipv6.split(']').next().unwrap_or_default(),
+            None => authority.split(':').next().unwrap_or_default(),
+        };
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if host.is_empty()
+            || authority.contains('@')
+            || !(scheme == "https" || scheme == "http" && loopback)
+        {
+            return Err(error(format!(
+                "address '{}' must be an https URL (http only on loopback)",
+                self.address
+            )));
+        }
+        for (name, path) in [
+            ("auth_mount", &self.auth_mount),
+            ("kv_mount", &self.kv_mount),
+            ("prefix", &self.prefix),
+        ] {
+            let valid = path.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment.bytes().any(|b| b != b'.')
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            });
+            if !valid {
+                return Err(error(format!("{name} '{path}' is not a valid path")));
+            }
+        }
+        if self.role.is_empty() || self.user_claim.is_empty() {
+            return Err(error("role and user_claim must not be empty".to_string()));
+        }
+        Ok(())
+    }
 }
 
 impl AgentStorageConfig {
@@ -555,6 +643,8 @@ impl AgentStorageConfig {
             } => crate::config::BackendConfig::canonicalize_path(&store_path.join(path)),
             #[cfg(feature = "tpm")]
             Self::Tpm { path, .. } => crate::config::BackendConfig::canonicalize_path(path),
+            // Not a directory: `all_paths` leaves it out.
+            Self::Vault {} => PathBuf::new(),
         }
     }
 
@@ -570,11 +660,14 @@ impl AgentStorageConfig {
             } => crate::config::BackendConfig::canonicalize_path(&store_path.join(pin_path)),
             #[cfg(feature = "tpm")]
             Self::Tpm { pin_path, .. } => crate::config::BackendConfig::canonicalize_path(pin_path),
+            Self::Vault {} => PathBuf::new(),
         }
     }
 
-    pub fn to_backend_config(&self) -> crate::config::BackendConfig {
-        match self {
+    /// The backend to lock against other processes; `None` for a store that is not on this machine.
+    pub fn to_backend_config(&self) -> Option<crate::config::BackendConfig> {
+        Some(match self {
+            Self::Vault {} => return None,
             Self::Local { path, .. } => crate::config::BackendConfig::Local {
                 path: path.display().to_string(),
             },
@@ -599,10 +692,14 @@ impl AgentStorageConfig {
                 tcti: tcti.clone(),
                 portable: *portable,
             },
-        }
+        })
     }
 
+    /// The directories of the store on this machine.
     pub fn all_paths(&self) -> Vec<(String, PathBuf)> {
+        if matches!(self, Self::Vault {}) {
+            return Vec::new();
+        }
         vec![
             ("credential".to_string(), self.credential_state_path()),
             ("pin".to_string(), self.pin_state_path()),
@@ -652,7 +749,7 @@ impl AgentStorageConfig {
                     )));
                 }
             }
-            Self::Local { .. } => {}
+            Self::Local { .. } | Self::Vault {} => {}
             #[cfg(feature = "tpm")]
             Self::Tpm { .. } => {}
         }
@@ -667,6 +764,7 @@ impl fmt::Display for AgentStorageConfig {
             Self::Pass { .. } => write!(f, "pass"),
             #[cfg(feature = "tpm")]
             Self::Tpm { .. } => write!(f, "tpm"),
+            Self::Vault {} => write!(f, "vault"),
         }
     }
 }
@@ -1313,12 +1411,11 @@ impl AgentProfileConfig {
         }
 
         match self.mode {
+            // A store of its own is valid only in an agents-only daemon, which this table does not
+            // know about: see `AgentConfig::validate_profile_stores`.
             AgentMode::SameUser => {
-                if self.storage.is_some() {
-                    return Err(Error::Config(format!(
-                        "agent profile '{}': same-user mode uses the human backend and must not specify storage",
-                        profile_id
-                    )));
+                if let Some(ref storage) = self.storage {
+                    storage.validate()?;
                 }
             }
             AgentMode::Isolated => {
@@ -1426,6 +1523,113 @@ pub struct AgentConfig {
     /// by the principal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_path: Option<PathBuf>,
+
+    /// A Firecrawl server that may read pages with the sessions of the managed browser. Set, it
+    /// gives `passless agent mcp playwright` the `passless_scrape` tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firecrawl: Option<FirecrawlConfig>,
+
+    /// HashiCorp Vault for the profiles with `storage.vault`. Read when the daemon starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultConfig>,
+}
+
+/// Default seconds a Firecrawl scrape may take.
+pub const DEFAULT_FIRECRAWL_TIMEOUT_SECS: u64 = 60;
+/// Upper bound of `agents.firecrawl.timeout`.
+pub const MAX_FIRECRAWL_TIMEOUT_SECS: u64 = 300;
+
+fn default_firecrawl_timeout() -> u64 {
+    DEFAULT_FIRECRAWL_TIMEOUT_SECS
+}
+
+/// The Firecrawl server the `passless_scrape` tool uses. It receives the session cookies of the
+/// listed sites, so it must be trusted with those accounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[serde(deny_unknown_fields)]
+pub struct FirecrawlConfig {
+    /// Base URL of the Firecrawl REST API (not of its MCP server), e.g. `http://firecrawl:3002`.
+    /// Plain `http` is accepted only for hosts on the same machine or private network.
+    pub url: String,
+
+    /// File holding the API key, when the server wants one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<PathBuf>,
+
+    /// Domains whose session may be sent to Firecrawl; each covers its subdomains. The profile
+    /// also needs a rule that lets it sign in there.
+    #[serde(default)]
+    pub sites: Vec<String>,
+
+    /// Seconds one scrape may take.
+    #[serde(default = "default_firecrawl_timeout")]
+    pub timeout: u64,
+}
+
+impl FirecrawlConfig {
+    pub fn validate(&self) -> Result<()> {
+        let bad = |message: String| Err(Error::Config(format!("agents.firecrawl.{message}")));
+        let Ok(url) = url::Url::parse(&self.url) else {
+            return bad(format!("url: '{}' is not a URL", self.url));
+        };
+        let plain_allowed = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            Some(url::Host::Domain(name)) => {
+                !name.contains('.')
+                    || [".svc", ".cluster.local", ".internal", ".localhost"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix))
+            }
+            None => false,
+        };
+        match url.scheme() {
+            "https" => {}
+            "http" if plain_allowed => {}
+            "http" => {
+                return bad(
+                    "url: session cookies are sent there, so use https (plain http only for a \
+                     private address, a container name or a cluster-internal name)"
+                        .to_string(),
+                );
+            }
+            _ => return bad("url: the scheme must be https or http".to_string()),
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return bad("url: only a scheme, host, port and path are allowed".to_string());
+        }
+        if let Some(path) = &self.api_key_file
+            && !path.is_absolute()
+        {
+            return bad("api_key_file must be an absolute path".to_string());
+        }
+        for site in &self.sites {
+            if let Err(e) = validate_rp_id(site) {
+                return bad(format!("sites: '{site}': {e}"));
+            }
+        }
+        if self.timeout == 0 || self.timeout > MAX_FIRECRAWL_TIMEOUT_SECS {
+            return bad(format!(
+                "timeout must be between 1 and {MAX_FIRECRAWL_TIMEOUT_SECS}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `host` is a listed site or a subdomain of one.
+    pub fn covers(&self, host: &str) -> bool {
+        self.sites.iter().any(|site| {
+            let site = normalize_rp_id(site);
+            host == site
+                || host
+                    .strip_suffix(site.as_str())
+                    .is_some_and(|rest| rest.ends_with('.'))
+        })
+    }
 }
 
 /// Default global cap on concurrent agent ceremony requests.
@@ -1524,6 +1728,8 @@ impl Default for AgentConfig {
             escalation_cooldown: DEFAULT_ESCALATION_COOLDOWN_SECS,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
         }
     }
 }
@@ -1558,6 +1764,29 @@ impl AgentConfig {
             .filter(|path| path.is_absolute())
             .or_else(|| dirs::home_dir().map(|home| home.join(".local").join("state")))?;
         Some(base.join("passless").join("agent"))
+    }
+
+    /// A same-user profile may have its own `storage` only when the daemon runs agents-only. With a
+    /// human authenticator the profile is the human, whose store is the daemon's backend.
+    ///
+    /// Not part of [`Self::validate`], which does not know how the daemon runs: checked with the
+    /// whole configuration and again when the agent runtime starts.
+    pub fn validate_profile_stores(&self, agents_only: bool) -> Result<()> {
+        if agents_only {
+            return Ok(());
+        }
+        match self
+            .profiles
+            .iter()
+            .find(|(_, profile)| profile.mode == AgentMode::SameUser && profile.storage.is_some())
+        {
+            Some((name, _)) => Err(Error::Config(format!(
+                "agent profile '{name}': a same-user profile uses the human backend and must not \
+                 specify storage unless the daemon runs agents-only; remove the profile's storage, \
+                 set agents_only = true, or use mode = \"isolated\""
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The same-user profiles with an `allow` or `request` rule for either action: with the human
@@ -1768,6 +1997,12 @@ impl AgentConfig {
         if self.state_dir != next.state_dir {
             return Some("agents.state_dir changed".to_string());
         }
+        if self.firecrawl != next.firecrawl {
+            return Some("agents.firecrawl changed".to_string());
+        }
+        if self.vault != next.vault {
+            return Some("agents.vault changed".to_string());
+        }
         if !self.profiles.keys().eq(next.profiles.keys()) {
             return Some("the set of agent profiles changed".to_string());
         }
@@ -1804,6 +2039,20 @@ impl AgentConfig {
         }
 
         self.limits.validate()?;
+        if let Some(firecrawl) = &self.firecrawl {
+            firecrawl.validate()?;
+        }
+        if let Some(vault) = &self.vault {
+            vault.validate()?;
+        } else if let Some((name, _)) = self
+            .profiles
+            .iter()
+            .find(|(_, profile)| matches!(profile.storage, Some(AgentStorageConfig::Vault {})))
+        {
+            return Err(Error::Config(format!(
+                "agent profile '{name}': storage.vault needs an [agents.vault] table"
+            )));
+        }
         self.validate_escalation(nix::unistd::geteuid().as_raw(), &lookup_user_uid)?;
 
         if self.audit_path.is_none() {
@@ -1856,7 +2105,7 @@ impl AgentConfig {
                     .any(|ack| ack == name)
             {
                 return Err(Error::Config(format!(
-                    "agent profile '{}': same-user registration mutates the human credential backend and requires explicit operator acknowledgement; add '{}' to agents.acknowledge_same_user_registration",
+                    "agent profile '{}': same-user registration writes into a person's credential store and requires explicit operator acknowledgement; add '{}' to agents.acknowledge_same_user_registration",
                     name, name,
                 )));
             }
@@ -2313,14 +2562,60 @@ mod tests {
     }
 
     #[test]
-    fn test_same_user_profile_rejects_storage() {
+    fn a_same_user_profile_has_its_own_storage_only_in_an_agents_only_daemon() {
         let mut profile = make_isolated_profile();
         profile.mode = AgentMode::SameUser;
-        assert!(
-            profile
-                .validate(&ProfileId::new("same-user").unwrap())
-                .is_err()
-        );
+        profile
+            .validate(&ProfileId::new("alice").unwrap())
+            .expect("the profile alone does not know how the daemon runs");
+
+        let mut config = AgentConfig::default();
+        config.profiles.insert("alice".to_string(), profile);
+        config.validate_profile_stores(true).unwrap();
+        let err = config
+            .validate_profile_stores(false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'alice'"), "{err}");
+        assert!(err.contains("agents_only = true"), "{err}");
+
+        // Without storage it uses the human backend, whatever the daemon runs.
+        config.profiles.get_mut("alice").unwrap().storage = None;
+        config.validate_profile_stores(false).unwrap();
+        config.validate_profile_stores(true).unwrap();
+    }
+
+    #[test]
+    fn same_user_profiles_with_their_own_stores_must_not_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = |bob: &str| {
+            let profile = |name: &str, store: &str| {
+                format!(
+                    "[profiles.{name}]\nmode = \"same-user\"\nprincipal_user = \"alice\"\n\
+                     [profiles.{name}.storage.local]\npath = \"{0}/{store}/fido2\"\n\
+                     pin_path = \"{0}/{store}/pin\"\n\
+                     [[profiles.{name}.rules]]\nrp_id = \"example.com\"\n\
+                     authenticate = \"allow\"\n",
+                    root.display()
+                )
+            };
+            toml::from_str::<AgentConfig>(&format!(
+                "enabled = true\naudit_path = \"{}/audit\"\n{}{}",
+                root.display(),
+                profile("a", "a"),
+                profile("b", bob),
+            ))
+            .unwrap()
+        };
+        config("b").validate(Some(&root.join("human"))).unwrap();
+        let err = config("a").validate(None).unwrap_err().to_string();
+        assert!(err.contains("overlap"), "{err}");
+        let err = config("b")
+            .validate(Some(&root.join("b")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overlaps with human backend"), "{err}");
     }
 
     #[test]
@@ -2451,6 +2746,8 @@ mod tests {
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2528,6 +2825,8 @@ product_id = 22136
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2732,6 +3031,8 @@ verbose = false
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2790,6 +3091,8 @@ verbose = false
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2838,6 +3141,8 @@ product_id = 2
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles: BTreeMap::new(),
@@ -2859,6 +3164,8 @@ product_id = 2
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: false,
             profiles: BTreeMap::new(),
@@ -2912,6 +3219,8 @@ product_id = 2
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3099,6 +3408,8 @@ backend_type = "local"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3167,6 +3478,8 @@ backend_type = "local"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3227,6 +3540,8 @@ backend_type = "local"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3494,7 +3809,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             path: PathBuf::from("/tmp/creds"),
             pin_path: PathBuf::from("/tmp/pin"),
         };
-        let backend = storage.to_backend_config();
+        let backend = storage.to_backend_config().unwrap();
         match backend {
             crate::config::BackendConfig::Local { path } => {
                 assert_eq!(path, "/tmp/creds");
@@ -3513,7 +3828,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             git_sync: true,
             git_auto_push: true,
         };
-        let backend = storage.to_backend_config();
+        let backend = storage.to_backend_config().unwrap();
         match backend {
             crate::config::BackendConfig::Pass {
                 store_path,
@@ -3616,6 +3931,8 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3735,6 +4052,8 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3791,6 +4110,8 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3863,7 +4184,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             pin_path: PathBuf::from("/tmp/tpm-pin"),
             portable: true,
         };
-        let backend = storage.to_backend_config();
+        let backend = storage.to_backend_config().unwrap();
         match backend {
             crate::config::BackendConfig::Tpm {
                 path,
@@ -3887,7 +4208,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             pin_path: PathBuf::from("/tmp/tpm-pin"),
             portable: false,
         };
-        let backend = storage.to_backend_config();
+        let backend = storage.to_backend_config().unwrap();
         match backend {
             crate::config::BackendConfig::Tpm {
                 path,
@@ -5631,5 +5952,36 @@ register = "request"
             config.effective_state_dir(1000),
             Some(PathBuf::from("/srv/passless"))
         );
+    }
+
+    #[test]
+    fn firecrawl_gets_sessions_only_over_a_private_or_encrypted_link() {
+        let parse = |extra: &str| toml::from_str::<FirecrawlConfig>(extra).unwrap();
+        for url in [
+            "https://firecrawl.example.org/base",
+            "http://firecrawl:3002",
+            "http://127.0.0.1:3002",
+            "http://10.1.2.3:3002",
+            "http://firecrawl.ai.svc.cluster.local:3002",
+        ] {
+            let config = parse(&format!("url = '{url}'\nsites = ['example.com']"));
+            config.validate().unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(config.timeout, DEFAULT_FIRECRAWL_TIMEOUT_SECS);
+        }
+        for bad in [
+            "url = 'http://firecrawl.example.org'",
+            "url = 'http://8.8.8.8:3002'",
+            "url = 'ftp://firecrawl'",
+            "url = 'firecrawl:3002'",
+            "url = 'https://user:key@firecrawl.example.org'",
+            "url = 'https://firecrawl.example.org/?key=1'",
+            "url = 'http://firecrawl:3002'\nsites = ['https://example.com']",
+            "url = 'http://firecrawl:3002'\nsites = ['*']",
+            "url = 'http://firecrawl:3002'\napi_key_file = 'key'",
+            "url = 'http://firecrawl:3002'\ntimeout = 0",
+            "url = 'http://firecrawl:3002'\ntimeout = 301",
+        ] {
+            assert!(parse(bad).validate().is_err(), "accepted {bad}");
+        }
     }
 }

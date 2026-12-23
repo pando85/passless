@@ -218,10 +218,10 @@ bootstrap withholds its endpoint); a worker that is reconnecting within its grac
 served. A caller that can only use an endpoint (the Playwright bootstrap, the chrome-devtools
 adapter) sends `direct_cdp = true` and a pipe-mode profile refuses it before anything starts.
 `browser-control` does not hold the browser manager while it waits for the browser's answer (it
-takes it for the request and for 50 ms reading steps): a `Runtime.evaluate` with `awaitPromise`
-that waits for a WebAuthn ceremony would otherwise block the ceremony's own lease activation, which
-needs the manager, until the call timed out. One call per lease runs at a time; a second gets a
-`Busy` error. With `browser_scope = "profile"` the sessions of a profile share one browser and its
+takes it only to write the request and to process what the browser wrote): a `Runtime.evaluate`
+with `awaitPromise` that waits for a WebAuthn ceremony would otherwise block the ceremony's own
+lease activation, which needs the manager, until the call timed out. One call per lease runs at a
+time; a second gets a `Busy` error. With `browser_scope = "profile"` the sessions of a profile share one browser and its
 pipe, so they see each other's targets and events.
 
 `browser_user` must differ from `principal_user` (and from the daemon user, and must not be
@@ -1223,6 +1223,8 @@ shared-UID case.
 1. Agent support is disabled by default.
 2. Every profile has exactly one identity mode.
 3. Same-user mode uses the existing human backend handle; it never reopens the human storage path.
+   In an agents-only daemon (ADR 0015), which has no human authenticator, a same-user profile may have
+   its own `storage`; invariants 3 and 19 then name that store instead.
 4. Isolated mode cannot obtain the human backend handle.
 5. Storage, key provider, verification provider and operation lock are selected as one backend
    unit.

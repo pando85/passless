@@ -6,7 +6,7 @@
 
 use crate::notification::{
     NotificationResult, interaction_mode_is_automatic, show_credential_protection_notification,
-    show_user_presence_notification, show_verification_notification,
+    show_error_notification, show_user_presence_notification, show_verification_notification,
 };
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -44,6 +44,10 @@ pub trait HumanPrompts: Send {
     /// Whether prompts are approved without user interaction
     /// (`PASSLESS_INTERACTION_MODE=automatic`). `Err` when the setting cannot be read.
     fn interaction_is_automatic(&self) -> Result<bool, String>;
+
+    /// Tell the user about a storage problem they must fix themselves. Nothing to answer.
+    /// The default does nothing, so scripted test prompts stay silent.
+    fn storage_problem(&mut self, _title: &str, _body: &str) {}
 }
 
 /// Desktop notifications.
@@ -88,6 +92,12 @@ impl HumanPrompts for DesktopPrompts {
 
     fn interaction_is_automatic(&self) -> Result<bool, String> {
         interaction_mode_is_automatic()
+    }
+
+    fn storage_problem(&mut self, title: &str, body: &str) {
+        if let Err(e) = show_error_notification(title, body) {
+            log::warn!("{}", e);
+        }
     }
 }
 

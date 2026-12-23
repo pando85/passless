@@ -3,8 +3,9 @@
 //! Storage, key-provider selection, PIN state, and operation serialization are
 //! deliberately carried as one unit. A handler must never reopen a backend or
 //! substitute a software provider after the mode has selected this handle.
-//! Same-user handles intentionally point at the human backend; isolated handles
-//! intentionally point at a profile-owned backend.
+//! Same-user handles intentionally point at the human backend; isolated handles,
+//! and same-user profiles with their own `storage` (agents-only daemons), point at
+//! a profile-owned backend.
 
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +18,7 @@ use crate::storage::CredentialStorage;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredentialNamespace {
     Human,
-    Isolated(ProfileId),
+    Profile(ProfileId),
 }
 
 #[derive(Clone)]
@@ -53,7 +54,7 @@ impl CredentialBackendHandle {
         }
     }
 
-    pub fn isolated(
+    pub fn profile_owned(
         profile_id: ProfileId,
         credential_storage: Arc<Mutex<Box<dyn CredentialStorage>>>,
         pin_storage: Arc<Mutex<Box<dyn PinStorage>>>,
@@ -61,7 +62,7 @@ impl CredentialBackendHandle {
         operation_lock: Arc<Mutex<()>>,
     ) -> Self {
         Self {
-            namespace: CredentialNamespace::Isolated(profile_id),
+            namespace: CredentialNamespace::Profile(profile_id),
             credential_storage,
             pin_storage,
             key_provider,

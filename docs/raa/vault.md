@@ -1,0 +1,104 @@
+# Passkeys in Vault
+
+With [OIDC users](oidc.md), RAA can keep each user's passkeys in HashiCorp Vault (KV version 2). The
+gateway passes the user's own access token to the daemon, which logs in to Vault with it. Vault itself
+then decides whose passkeys can be opened, and RAA holds no Vault credential of its own.
+
+```text
+user's access token --> raa-gateway --> passless daemon --login with the same token--> Vault
+                        checks it       decrypts with                                  opens this user's
+                                        PASSLESS_ENCRYPTION_KEY                        folder only
+```
+
+A sign-in needs both parts. Vault, its operators and its backups see only ciphertext; the container
+without a user's token has only a key and no passkeys.
+
+## Vault
+
+```sh
+vault secrets enable -path=secret -version=2 kv      # unless you have one
+vault auth enable jwt
+vault write auth/jwt/config \
+  oidc_discovery_url="https://idp.example/oauth2/openid/mcp" \
+  bound_issuer="https://idp.example/oauth2/openid/mcp"
+
+accessor=$(vault auth list -format=json | jq -r '."jwt/".accessor')
+vault policy write passless - <<POLICY
+path "secret/data/passless/{{identity.entity.aliases.$accessor.name}}/*" {
+  capabilities = ["create", "read", "patch"]
+}
+path "secret/metadata/passless/{{identity.entity.aliases.$accessor.name}}/*" {
+  capabilities = ["list", "delete"]
+}
+POLICY
+
+vault write auth/jwt/role/passless - <<'ROLE'
+{
+  "role_type": "jwt",
+  "user_claim": "sub",
+  "bound_audiences": ["mcp"],
+  "bound_claims_type": "glob",
+  "bound_claims": {"scope": ["mcp_passless", "mcp_passless *", "* mcp_passless", "* mcp_passless *"]},
+  "token_policies": ["passless"],
+  "token_ttl": "15m",
+  "token_max_ttl": "15m"
+}
+ROLE
+```
+
+One policy serves everyone, so a new user needs nothing in Vault. The scope matters as much here as in the
+gateway: without `bound_claims`, any MCP server that receives a user's token could log in with it.
+
+## RAA
+
+`config.toml`, with one profile for each person:
+
+```toml
+[agents.vault]
+address = "https://vault.example:8200"
+role = "passless"
+# auth_mount = "jwt"
+# kv_mount = "secret"
+# prefix = "passless"
+# user_claim = "sub"              # the role's user_claim
+# namespace = "team"              # Vault Enterprise
+
+[agents.profiles.alice.storage.vault]
+
+[agents.profiles.bob.storage.vault]
+```
+
+`gateway.toml`:
+
+```toml
+[[oidc]]
+# issuer, audiences, required_scopes and users as in oidc.md
+unlock_store = true
+```
+
+Set `PASSLESS_ENCRYPTION_KEY`: the daemon refuses to start without it. The address must be `https`, except on
+loopback. For a private CA, set `SSL_CERT_FILE` to its certificate.
+
+Keep the Vault role's `token_ttl` at 10 minutes or more: an active user's store is opened again about every
+five. Each profile belongs to one user: the gateway refuses to start if two share one, and
+refuses static tokens for them.
+
+## How it behaves
+
+- A store opens when its user starts a session, and locks when their last session ends, or 10 to 15
+  minutes after they were last active. Locking revokes the Vault token, which its `default` policy must allow.
+- While a store is open, the daemon keeps the list of passkeys and the encrypted passkeys for a minute.
+  Within it, a sign-in reads nothing from Vault and only writes the signature counter. Private keys are
+  decrypted for each use only.
+- A passkey deleted in Vault, or a Vault token revoked there, stops working at once: that write fails, and so
+  does the sign-in. With `constant_signature_counter` nothing is written, and it can take a minute.
+- A user disabled at the identity provider loses their passkeys at most 15 minutes after their last access token expires.
+- If Vault does not answer, new sessions are refused (502, audit outcome `unlock_failed`; the reason is in the
+  gateway's log).
+- Each passkey is one secret, `<prefix>/<user>/<site>:<credential ID>`. Vault's operators can see which sites a
+  user has passkeys for, but not account names or keys. Deleting a passkey removes every version.
+- Renaming a profile changes nothing: the passkeys belong to the user's subject.
+
+To rotate the encryption key, set the new one and keep the old one in
+`PASSLESS_ENCRYPTION_PREVIOUS_KEY`: old passkeys stay readable and are encrypted again when next written.
+Remove the old key only when none is left under it.

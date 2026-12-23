@@ -14,11 +14,11 @@ This distinction is intentional: UP is an explicit presence/consent gesture, whi
 
 ## notify-osd
 
-notify-osd (Ubuntu) does not advertise the `actions` capability, but it shows a notification with actions as a dialog with one button per action. Agent escalation prompts (`request` rules) work through that dialog: click **Allow always** or **Deny** (**Register once** or **Deny** on a registration prompt). `passless doctor --agents` reports notify-osd as OK with a note that it uses fallback dialogs.
+notify-osd (Ubuntu) does not advertise the `actions` capability, but it shows a notification with actions as a dialog with one button per action. Agent escalation prompts (`request` rules) work through that dialog: click **Allow always** or **Deny** (**Register once** or **Deny** on a registration prompt, **Allow this session** or **Deny** when it only confirms an account). `passless doctor --agents` reports notify-osd as OK with a note that it uses fallback dialogs.
 
 notify-osd cannot close the dialog on Passless's behalf. When an escalation is withdrawn (the page aborted, the request timed out) its dialog may stay on screen; clicking it then does nothing. Every prompt has its own action keys, so an old dialog never answers a newer prompt.
 
-Only a mouse click on **Allow always**, **Register once** or **Deny** answers a prompt. A keypress that lands on the dialog (Enter or space on the focused button, Escape, the window's close button, **Cancel**, or notify-osd's own **OK**) closes it and is treated as a dismissal: the request is denied, and the denial puts it in the escalation cooldown. A keypress never approves. The dialog takes focus when it opens, so Enter typed in another window at that moment can dismiss it.
+Only a mouse click on **Allow always**, **Register once**, **Allow this session** or **Deny** answers a prompt. A keypress that lands on the dialog (Enter or space on the focused button, Escape, the window's close button, **Cancel**, or notify-osd's own **OK**) closes it and is treated as a dismissal: the request is denied, and the denial puts it in the escalation cooldown. A keypress never approves. The dialog takes focus when it opens, so Enter typed in another window at that moment can dismiss it.
 
 ## Agent registration prompt
 
@@ -46,7 +46,8 @@ store's file names, never by decrypting anything, and is left out when a backend
 It is shown to you only and never reaches the agent or the page.
 
 A decision that does not belong to the prompt counts as a deny: `Register once` can only approve a
-registration prompt and `Allow always` only a sign-in prompt. The minimum review delay applies to both.
+registration prompt, `Allow always` only a sign-in prompt and `Allow this session` only an account
+confirmation. The minimum review delay applies to all three.
 
 ## Prompts the agent asked for in advance
 
@@ -67,6 +68,31 @@ Requested by: the agent in advance (no page is waiting)
 A registration prompt keeps its six lines, with `Origin: none yet` and `Requested by: the agent in
 advance (no page is waiting), principal user alice`. The buttons, keys and nonces do not change. Nothing
 the agent wrote is shown: the `--note` of `passless agent request-access` goes to the audit log only.
+
+When the agent names an account at a site it may sign in at already through `*` (allowed, or granted
+earlier), the prompt only confirms that account ([Choosing an account](agents/rules.md#choosing-an-account)).
+Its Action line names the account, its buttons are **Allow this session** and **Deny**, and its last
+line says nothing is saved:
+
+```text
+Action: sign in with a passkey as bob
+...
+"Allow this session" lasts until the agent's session ends; nothing is saved.
+```
+
+## Credential folders that cannot be written
+
+Passless refuses to save a credential into a per-site folder (for example
+`~/.password-store/fido2/example.com`) that group or other users can access. Folders created by
+older releases may be `755`. On the human (USB HID) authenticator, Passless shows an error
+notification:
+
+- at startup, listing every such folder;
+- when a registration, or the sign-in counter update of an existing passkey, fails because of
+  one, naming the site.
+
+Both include the fix, `chmod 700 '<folder>'`, with the path shell-quoted. The startup check is also logged as a warning for
+every backend, agent backends included; agent-only daemons show no notification.
 
 ## Supported notification servers
 

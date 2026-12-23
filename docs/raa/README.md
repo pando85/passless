@@ -17,6 +17,10 @@ MCP client --HTTPS, bearer token--> Caddy --HTTP--> raa-gateway --> passless age
 2. [Clients](clients.md): Claude Code and other MCP clients, Playwright or chrome-devtools per token.
 3. [Security](security.md): the trust boundary, what a token grants, revocation, the audit trail,
    known limitations.
+4. [Users from an identity provider](oidc.md) (optional): OIDC access tokens, behind an MCP gateway.
+5. [Reading signed-in pages with Firecrawl](firecrawl.md) (optional): page text behind a login, without
+   showing the agent the session.
+6. [Passkeys in Vault](vault.md) (optional): each OIDC user's passkeys in their own Vault folder.
 
 Reference: [the image](../../contrib/raa/README.md) (build, `docker run` flags, variables, smoke
 tests), [raa-gateway](../../tools/raa-gateway/README.md) (configuration, allowlists, HTTP

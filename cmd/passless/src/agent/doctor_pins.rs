@@ -381,7 +381,7 @@ impl HumanStore {
     }
 }
 
-fn isolated_extension(storage: &passless_core::agent::AgentStorageConfig) -> &'static str {
+fn profile_store_extension(storage: &passless_core::agent::AgentStorageConfig) -> &'static str {
     use passless_core::agent::AgentStorageConfig;
 
     match storage {
@@ -389,6 +389,7 @@ fn isolated_extension(storage: &passless_core::agent::AgentStorageConfig) -> &'s
         AgentStorageConfig::Pass { .. } => "gpg",
         #[cfg(feature = "tpm")]
         AgentStorageConfig::Tpm { .. } => "tpm",
+        AgentStorageConfig::Vault {} => "",
     }
 }
 
@@ -403,17 +404,20 @@ pub fn run(
     let mut checks = Vec::new();
     for (name, profile) in &config.profiles {
         let view = match (profile.mode, &profile.storage, human) {
-            (AgentMode::Isolated, Some(storage), _) => StoreView::from_directory(
+            (_, Some(passless_core::agent::AgentStorageConfig::Vault {}), _) => StoreView::Unknown(
+                "the user's passkeys are in Vault, which only their own token opens".into(),
+            ),
+            (_, Some(storage), _) => StoreView::from_directory(
                 &storage.credential_state_path(),
-                isolated_extension(storage),
+                profile_store_extension(storage),
             ),
             (AgentMode::Isolated, None, _) => {
                 StoreView::Unknown("the isolated profile has no storage configuration".into())
             }
-            (AgentMode::SameUser, _, Some(store)) => {
+            (AgentMode::SameUser, None, Some(store)) => {
                 StoreView::from_directory(&store.dir, store.extension)
             }
-            (AgentMode::SameUser, _, None) => {
+            (AgentMode::SameUser, None, None) => {
                 StoreView::Unknown("the human credential backend is not known here".into())
             }
         };
@@ -449,6 +453,32 @@ mod tests {
                 .map(|(rp, n)| (rp.to_string(), cred_id(*n)))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_same_user_profile_with_its_own_store_is_checked_against_that_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut own = profile(&[("example.com", "allow", "deny")], Some(&[1]));
+        own.storage = Some(passless_core::agent::AgentStorageConfig::Local {
+            path: dir.path().join("missing"),
+            pin_path: dir.path().join("pin"),
+        });
+        let shared = profile(&[("example.com", "allow", "deny")], Some(&[1]));
+        let run_with = |profile: AgentProfileConfig, human: Option<&HumanStore>| {
+            let mut config = AgentConfig::default();
+            config.profiles.insert("p".to_string(), profile);
+            format!("{:?}", run(&config, human, &|_| None))
+        };
+        let human = HumanStore {
+            dir: dir.path().join("human"),
+            extension: "bin",
+        };
+        // The human store is never consulted for it, so whether it is known changes nothing.
+        assert_eq!(run_with(own.clone(), Some(&human)), run_with(own, None));
+        assert_ne!(
+            run_with(shared.clone(), Some(&human)),
+            run_with(shared, None)
+        );
     }
 
     /// A same-user profile with `rules` (`rp`, `authenticate`, `register`) and optional pins.

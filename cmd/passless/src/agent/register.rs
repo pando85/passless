@@ -1267,6 +1267,8 @@ mod tests {
 
     fn make_test_security_config() -> SecurityConfig {
         SecurityConfig {
+            encryption_key_file: String::new(),
+            encryption_previous_key_file: String::new(),
             check_mlock: false,
             disable_core_dumps: false,
             constant_signature_counter: false,
@@ -1429,6 +1431,8 @@ mod tests {
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
+            vault: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3561,9 +3565,12 @@ mod tests {
                         .wildcard_registration_prompts_per_day,
                     store_counter: None,
                     external_principal: None,
+                    account: None,
+                    confirms_account_only: false,
                 },
                 pending_for: std::time::Duration::from_secs(600),
                 session_remaining: std::time::Duration::from_secs(3600),
+                on_approval: None,
             })
         }
 

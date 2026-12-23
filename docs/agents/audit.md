@@ -44,7 +44,7 @@ and the wildcard registration reasons, version 5 the pre-request fields below, v
 
 A principal session can carry an external principal: a label for a remote identity that the
 administrative client asserted when it launched the session (`LaunchPrincipal`). A remote access
-gateway sets it to `token:<token_id>` through `PASSLESS_AGENT_EXTERNAL_PRINCIPAL` (or
+gateway sets it to `token:<token_id>` or `oidc:<issuer name>:<subject>` through `PASSLESS_AGENT_EXTERNAL_PRINCIPAL` (or
 `--external-principal`) on `passless agent mcp playwright|chrome-devtools`, and every launch of the
 wrapper, a relaunch included, asserts it. A label is 1 to 128 bytes of printable ASCII without spaces
 and starts with a scheme and a `:`. Only the administrative interface accepts it; a principal
@@ -71,7 +71,7 @@ the same keys; keys that do not apply yet are `null`:
 | Identity | `session_id_hash`, `request_id`, `escalation_id`, `profile_id`, `mode`, `principal_relationship` |
 | Policy state | `revocation_epoch`, `grant_epoch`, `rule` (`exact` or `*`), `grant_source` (`config` or `granted`), `decision`, `evidence_source` (`agent` or absent) |
 | Request | `action`, `rp_id`, `origin`, `top_origin` (null on the proxy path), `cross_origin` |
-| Credential | `credential_ref`, `credential_scope` (`pinned`, `discovered`, `registration_pinned`; null before the candidates are chosen), `selection_rule`, `backend` (`local`, `pass`, `tpm`), `key_provider`, `counter_before`, `counter_after` |
+| Credential | `credential_ref`, `credential_scope` (`pinned`, `discovered`, `registration_pinned`; null before the candidates are chosen), `selection_rule` (the selector, or `session-account` when an account the agent chose decided it), `backend` (`local`, `pass`, `tpm`), `key_provider`, `counter_before`, `counter_after` |
 | Approval | `approval_source` (schema 5): `ceremony` or `pre_request` for an operation that ran on an escalation approval or a pre-approval token, null when it ran on a rule or a grant |
 | Outcome | `result` (`success`, `replay_served`, `denied`, `aborted`, `revoked`, `timeout`, `busy`, `error`), `failure_class` |
 

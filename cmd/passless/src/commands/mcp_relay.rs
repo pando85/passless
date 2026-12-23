@@ -6,8 +6,9 @@
 //! JSON-RPC in both directions **byte for byte**, except for two things:
 //!
 //! - the response that answers a client `tools/list` request without a `cursor`: the relay appends
-//!   [`TOOL_NAME`] to `result.tools` (later pages are untouched, so pagination still works);
-//! - a client `tools/call` whose `params.name` is [`TOOL_NAME`]: answered by the relay with the
+//!   [`TOOL_NAME`] and [`LIST_TOOL_NAME`] to `result.tools` (later pages are untouched, so
+//!   pagination still works);
+//! - a client `tools/call` whose `params.name` is one of those: answered by the relay with the
 //!   client's own `id` and never forwarded.
 //!
 //! The relay never originates a request to either side, so request ids cannot collide, and
@@ -27,6 +28,8 @@
 //! a browser tool call that needs a (re-)discovery of the browser waits behind one that is waiting
 //! for the human.
 
+use super::firecrawl::{SCRAPE_TOOL_NAME, scrape_tool_definition};
+
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -36,13 +39,20 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use passless_core::agent::protocol::{
-    AccessRequestState, AccessRequestStatus, GrantAction, MAX_ACCESS_WAIT_MS, ProtocolError,
+    AccessRequestState, AccessRequestStatus, GrantAction, MAX_ACCESS_WAIT_MS,
+    PrincipalCredentialList, ProtocolError,
 };
 
 use serde_json::{Value, json};
 
-/// The one tool the relay adds.
+/// The access tool the relay adds.
 pub const TOOL_NAME: &str = "passless_request_access";
+/// The account listing tool the relay adds.
+pub const LIST_TOOL_NAME: &str = "passless_list_accounts";
+/// The longest account name the access tool accepts, in characters.
+const MAX_ACCOUNT_CHARS: usize = 256;
+/// The longest RP ID the tools accept, in characters.
+const MAX_RP_ID_CHARS: usize = 253;
 /// Lines longer than this are forwarded without being parsed.
 pub const MAX_INSPECTED_LINE: usize = 4 * 1024 * 1024;
 /// Tool calls the relay runs at once; the next one is answered `busy`.
@@ -64,15 +74,62 @@ pub struct AccessCall {
     pub action: GrantAction,
     pub note: Option<String>,
     pub wait_ms: u64,
+    /// The account to sign in as: a user name or a credential reference (`authenticate` only).
+    pub account: Option<String>,
 }
 
 /// What the relay needs to run a call: an answer, or the error of a malformed call or a broken
 /// link (the tool's result is then `isError`).
 pub type ToolResult = Result<AccessRequestStatus, ProtocolError>;
+/// What a [`LIST_TOOL_NAME`] call yields.
+pub type AccountsResult = Result<PrincipalCredentialList, ProtocolError>;
+
+/// Reads a page with the managed browser's session ([`super::firecrawl`]): the text, or why not.
+pub trait ScrapeTool: Send + Sync + 'static {
+    fn scrape(&self, arguments: &Value) -> Result<String, String>;
+}
+
+/// The tools a relay adds, each on its own condition.
+#[derive(Clone, Default)]
+pub struct Tools {
+    /// [`TOOL_NAME`] and [`LIST_TOOL_NAME`] (`--with-access-tool`).
+    pub access: Option<Arc<dyn AccessTool>>,
+    /// [`SCRAPE_TOOL_NAME`] (`[agents.firecrawl]`).
+    pub scrape: Option<Arc<dyn ScrapeTool>>,
+}
+
+impl Tools {
+    /// `None` when there is nothing to add: the server then keeps the client's stdio.
+    pub fn any(self) -> Option<Self> {
+        (self.access.is_some() || self.scrape.is_some()).then_some(self)
+    }
+
+    /// Whether the relay answers calls to `name`.
+    fn has(&self, name: &str) -> bool {
+        match name {
+            TOOL_NAME | LIST_TOOL_NAME => self.access.is_some(),
+            SCRAPE_TOOL_NAME => self.scrape.is_some(),
+            _ => false,
+        }
+    }
+
+    fn definitions(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        if self.access.is_some() {
+            out.extend([tool_definition(), list_tool_definition()]);
+        }
+        if self.scrape.is_some() {
+            out.push(scrape_tool_definition());
+        }
+        out
+    }
+}
 
 /// The side that talks to the daemon.
 pub trait AccessTool: Send + Sync + 'static {
     fn call(&self, call: AccessCall) -> ToolResult;
+    /// The accounts this profile may sign in as at `rp_id` (`ListCredentials { rp_id }`).
+    fn list_accounts(&self, rp_id: String) -> AccountsResult;
 }
 
 /// The tool as `tools/list` shows it (ADR 0014 amendment section 2.3).
@@ -84,20 +141,69 @@ pub fn tool_definition() -> Value {
     fixed system prompt naming only the site and the action; your note is NOT shown to them, so \
     explain why in the chat. Approval does not sign in for you: navigate and use the site's normal \
     WebAuthn flow afterwards. For 'register' the approval is valid once, for 10 minutes, in this \
-    browser only, and ends earlier when this session or MCP server exits. The result's state says \
-    what happened; 'pending' means call again later with the same arguments.",
+    browser only, and ends earlier when this session or MCP server exits. When several of your \
+    passkeys match the site, pass 'account' (a user_name or credential_ref from \
+    passless_list_accounts) to choose the one this browser's sign-ins there use until this session \
+    ends. The result's state says what happened; 'pending' means call again later with the same \
+    arguments.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "rp_id": { "type": "string", "description": "The site's RP ID, a domain such as example.com" },
                 "action": { "type": "string", "enum": ["authenticate", "register"], "default": "authenticate" },
                 "note": { "type": "string", "maxLength": MAX_NOTE_CHARS, "description": "Recorded in the audit log only" },
-                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_ACCESS_WAIT_MS / 1000, "default": DEFAULT_WAIT_SECONDS }
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_ACCESS_WAIT_MS / 1000, "default": DEFAULT_WAIT_SECONDS },
+                "account": { "type": "string", "maxLength": MAX_ACCOUNT_CHARS, "description": "authenticate only: the account to sign in as, a user_name or credential_ref from passless_list_accounts" }
             },
             "required": ["rp_id"],
             "additionalProperties": false
         }
     })
+}
+
+/// The account listing tool as `tools/list` shows it.
+pub fn list_tool_definition() -> Value {
+    json!({
+        "name": LIST_TOOL_NAME,
+        "description": "List the accounts (passkey user names) you may sign in as at a site, \
+    through Passless. Use it when a site has several accounts, then pass the chosen user_name or \
+    credential_ref as 'account' to passless_request_access. Only sites your profile's policy lets \
+    you sign in at can be listed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rp_id": { "type": "string", "description": "The site's RP ID, a domain such as example.com" }
+            },
+            "required": ["rp_id"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// The arguments of a [`LIST_TOOL_NAME`] call: its RP ID.
+fn parse_list_arguments(arguments: &Value) -> Result<String, ProtocolError> {
+    let empty = serde_json::Map::new();
+    let object = match arguments {
+        Value::Null => &empty,
+        Value::Object(map) => map,
+        _ => return Err(ProtocolError::malformed("arguments must be an object")),
+    };
+    if let Some(unknown) = object.keys().find(|key| key.as_str() != "rp_id") {
+        return Err(ProtocolError::malformed(format!(
+            "unknown argument '{}' (the only argument is rp_id)",
+            unknown.chars().take(40).collect::<String>()
+        )));
+    }
+    match object.get("rp_id") {
+        Some(Value::String(rp_id))
+            if !rp_id.is_empty() && rp_id.chars().count() <= MAX_RP_ID_CHARS =>
+        {
+            Ok(rp_id.clone())
+        }
+        _ => Err(ProtocolError::malformed(
+            "rp_id is required: a non-empty string such as example.com",
+        )),
+    }
 }
 
 /// A tool call's arguments, checked against the tool's input schema.
@@ -110,10 +216,11 @@ fn parse_arguments(arguments: &Value) -> Result<AccessCall, ProtocolError> {
     };
     if let Some(unknown) = object
         .keys()
-        .find(|key| !["rp_id", "action", "note", "wait_seconds"].contains(&key.as_str()))
+        .find(|key| !["rp_id", "action", "note", "wait_seconds", "account"].contains(&key.as_str()))
     {
         return Err(ProtocolError::malformed(format!(
-            "unknown argument '{}' (the arguments are rp_id, action, note and wait_seconds)",
+            "unknown argument '{}' (the arguments are rp_id, action, note, wait_seconds and \
+             account)",
             unknown.chars().take(40).collect::<String>()
         )));
     }
@@ -157,11 +264,30 @@ fn parse_arguments(arguments: &Value) -> Result<AccessCall, ProtocolError> {
             }
         },
     };
+    let account = match object.get("account") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(account))
+            if !account.is_empty() && account.chars().count() <= MAX_ACCOUNT_CHARS =>
+        {
+            Some(account.clone())
+        }
+        _ => {
+            return Err(ProtocolError::malformed(format!(
+                "account must be a non-empty string of at most {MAX_ACCOUNT_CHARS} characters"
+            )));
+        }
+    };
+    if account.is_some() && action != GrantAction::Authenticate {
+        return Err(ProtocolError::malformed(
+            "account is only valid for action \"authenticate\"",
+        ));
+    }
     Ok(AccessCall {
         rp_id,
         action,
         note,
         wait_ms: wait_seconds * 1000,
+        account,
     })
 }
 
@@ -172,6 +298,10 @@ pub enum ClientLine {
     Forward,
     /// Answer it here: the request's id, and the tool call's `arguments`.
     Answer { id: Value, arguments: Value },
+    /// Answer a [`LIST_TOOL_NAME`] call here, likewise.
+    AnswerList { id: Value, arguments: Value },
+    /// Answer a [`SCRAPE_TOOL_NAME`] call here, likewise.
+    AnswerScrape { id: Value, arguments: Value },
     /// A notification for the tool (it cannot be answered): drop it.
     Drop,
 }
@@ -179,7 +309,7 @@ pub enum ClientLine {
 /// The shared state of one relay: the `tools/list` requests whose response must get the tool, and
 /// the calls in flight.
 pub struct Relay {
-    tool: Arc<dyn AccessTool>,
+    tools: Tools,
     lists: Mutex<HashSet<String>>,
     in_flight: AtomicUsize,
 }
@@ -194,9 +324,9 @@ fn id_key(id: &Value) -> String {
 }
 
 impl Relay {
-    pub fn new(tool: Arc<dyn AccessTool>) -> Self {
+    pub fn new(tools: Tools) -> Self {
         Self {
-            tool,
+            tools,
             lists: Mutex::new(HashSet::new()),
             in_flight: AtomicUsize::new(0),
         }
@@ -229,18 +359,21 @@ impl Relay {
                 let named = params
                     .and_then(|params| params.get("name"))
                     .and_then(Value::as_str);
-                if named != Some(TOOL_NAME) {
+                let Some(name) = named.filter(|name| self.tools.has(name)) else {
                     return ClientLine::Forward;
-                }
-                match id {
-                    Some(id) => ClientLine::Answer {
-                        id: id.clone(),
-                        arguments: params
-                            .and_then(|params| params.get("arguments"))
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    },
-                    None => ClientLine::Drop,
+                };
+                let Some(id) = id else {
+                    return ClientLine::Drop;
+                };
+                let id = id.clone();
+                let arguments = params
+                    .and_then(|params| params.get("arguments"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                match name {
+                    LIST_TOOL_NAME => ClientLine::AnswerList { id, arguments },
+                    SCRAPE_TOOL_NAME => ClientLine::AnswerScrape { id, arguments },
+                    _ => ClientLine::Answer { id, arguments },
                 }
             }
             _ => ClientLine::Forward,
@@ -269,15 +402,23 @@ impl Relay {
             .and_then(Value::as_object_mut)
             .and_then(|result| result.get_mut("tools"))
             .and_then(Value::as_array_mut)?;
-        // A server that lists the name itself keeps its own definition out of the way.
-        tools.retain(|tool| tool.get("name").and_then(Value::as_str) != Some(TOOL_NAME));
-        tools.push(tool_definition());
+        // A server that lists the names itself keeps its own definitions out of the way.
+        tools.retain(|tool| {
+            !tool
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| self.tools.has(name))
+        });
+        tools.extend(self.tools.definitions());
         serde_json::to_vec(&Value::Object(message)).ok()
     }
 
     /// The JSON-RPC response to a tool call, as one line without its newline. Runs the call,
     /// which may wait for the human.
     pub fn answer(&self, id: &Value, arguments: &Value) -> Vec<u8> {
+        let Some(tool) = &self.tools.access else {
+            return tool_response(id, Ok("not available".to_string()), true);
+        };
         let outcome = match parse_arguments(arguments) {
             Err(error) => Err(error),
             Ok(call) => {
@@ -285,7 +426,7 @@ impl Relay {
                     self.in_flight.fetch_sub(1, Ordering::SeqCst);
                     Ok(busy_status(&call))
                 } else {
-                    let outcome = self.tool.call(call);
+                    let outcome = tool.call(call);
                     self.in_flight.fetch_sub(1, Ordering::SeqCst);
                     outcome
                 }
@@ -295,14 +436,84 @@ impl Relay {
             Ok(status) => (serde_json::to_string(status), false),
             Err(error) => (serde_json::to_string(error), true),
         };
-        let text = text.unwrap_or_else(|_| "{}".to_string());
-        serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "content": [{ "type": "text", "text": text }], "isError": is_error },
-        }))
-        .unwrap_or_default()
+        tool_response(id, text, is_error)
     }
+
+    /// The JSON-RPC response to a [`LIST_TOOL_NAME`] call, as one line without its newline.
+    pub fn answer_list(&self, id: &Value, arguments: &Value) -> Vec<u8> {
+        let Some(tool) = &self.tools.access else {
+            return tool_response(id, Ok("not available".to_string()), true);
+        };
+        let outcome = match parse_list_arguments(arguments) {
+            Err(error) => Err(error),
+            Ok(rp_id) => {
+                if self.in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT_CALLS {
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Err(ProtocolError::new(
+                        passless_core::agent::protocol::ErrorCode::Busy,
+                        "Too many calls are waiting through this MCP server; try again in a \
+                         moment.",
+                        passless_core::agent::protocol::RecommendedAction::RetryWithBackoff,
+                    ))
+                } else {
+                    let outcome = tool.list_accounts(rp_id.clone()).map(|list| (rp_id, list));
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    outcome
+                }
+            }
+        };
+        let (text, is_error) = match &outcome {
+            Ok((rp_id, list)) => (serde_json::to_string(&accounts_answer(rp_id, list)), false),
+            Err(error) => (serde_json::to_string(error), true),
+        };
+        tool_response(id, text, is_error)
+    }
+}
+
+impl Relay {
+    /// The JSON-RPC response to a [`SCRAPE_TOOL_NAME`] call, as one line without its newline.
+    pub fn answer_scrape(&self, id: &Value, arguments: &Value) -> Vec<u8> {
+        let Some(tool) = &self.tools.scrape else {
+            return tool_response(id, Ok("not available".to_string()), true);
+        };
+        let outcome = if self.in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT_CALLS {
+            Err("too many calls are running through this MCP server; try again in a moment".into())
+        } else {
+            tool.scrape(arguments)
+        };
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        match outcome {
+            Ok(text) => tool_response(id, Ok(text), false),
+            Err(error) => tool_response(id, Ok(error), true),
+        }
+    }
+}
+
+/// A [`LIST_TOOL_NAME`] answer: the site and its accounts.
+fn accounts_answer(rp_id: &str, list: &PrincipalCredentialList) -> Value {
+    let accounts: Vec<Value> = list
+        .credentials
+        .iter()
+        .map(|credential| {
+            json!({
+                "user_name": credential.user_name,
+                "display_name": credential.display_name,
+                "credential_ref": credential.credential_ref.to_string(),
+            })
+        })
+        .collect();
+    json!({ "rp_id": rp_id, "accounts": accounts })
+}
+
+/// A `tools/call` result carrying `text`.
+fn tool_response(id: &Value, text: serde_json::Result<String>, is_error: bool) -> Vec<u8> {
+    let text = text.unwrap_or_else(|_| "{}".to_string());
+    serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "content": [{ "type": "text", "text": text }], "isError": is_error },
+    }))
+    .unwrap_or_default()
 }
 
 /// The answer to a call the relay would not start because [`MAX_IN_FLIGHT_CALLS`] are running.
@@ -474,7 +685,7 @@ impl RelayHandle {
 /// server's stdin; the server-to-client pump ends at the server's EOF. Neither is joined, but
 /// [`RelayHandle::finish`] waits for the second.
 pub fn start_relay<CI, CO, SI, SO>(
-    tool: Arc<dyn AccessTool>,
+    tools: Tools,
     client_in: CI,
     client_out: CO,
     server_in: SI,
@@ -486,7 +697,7 @@ where
     SI: Write + Send + 'static,
     SO: BufRead + Send + 'static,
 {
-    let relay = Arc::new(Relay::new(tool));
+    let relay = Arc::new(Relay::new(tools));
     let out = Arc::new(ClientOut::new(client_out));
 
     let client_pump = {
@@ -511,6 +722,23 @@ where
                         let out = Arc::clone(&out);
                         std::thread::spawn(move || {
                             let _ = out.send(&relay.answer(&id, &arguments));
+                        });
+                        Ok(())
+                    }
+                    ClientLine::AnswerList { id, arguments } => {
+                        // It reads the store under the backend locks: never on the pump.
+                        let relay = Arc::clone(&relay);
+                        let out = Arc::clone(&out);
+                        std::thread::spawn(move || {
+                            let _ = out.send(&relay.answer_list(&id, &arguments));
+                        });
+                        Ok(())
+                    }
+                    ClientLine::AnswerScrape { id, arguments } => {
+                        let relay = Arc::clone(&relay);
+                        let out = Arc::clone(&out);
+                        std::thread::spawn(move || {
+                            let _ = out.send(&relay.answer_scrape(&id, &arguments));
                         });
                         Ok(())
                     }
@@ -557,10 +785,7 @@ where
 
 /// Spawn `command` (an MCP server) with its stdin and stdout piped to a relay that talks to this
 /// process's own stdin and stdout; its stderr stays inherited.
-pub fn spawn_relayed(
-    command: &mut Command,
-    tool: Arc<dyn AccessTool>,
-) -> std::io::Result<(Child, RelayHandle)> {
+pub fn spawn_relayed(command: &mut Command, tools: Tools) -> std::io::Result<(Child, RelayHandle)> {
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = command.spawn()?;
     let (Some(stdin), Some(stdout)): (Option<ChildStdin>, Option<ChildStdout>) =
@@ -571,7 +796,7 @@ pub fn spawn_relayed(
         return Err(std::io::Error::other("the server's stdio is not piped"));
     };
     let handle = start_relay(
-        tool,
+        tools,
         BufReader::new(std::io::stdin()),
         std::io::stdout(),
         stdin,
@@ -584,6 +809,9 @@ pub fn spawn_relayed(
 mod tests {
     use super::*;
 
+    use passless_core::agent::CredentialRef;
+    use passless_core::agent::protocol::PrincipalCredentialSummary;
+
     use std::io::{Cursor, Read};
     use std::os::unix::net::UnixStream;
 
@@ -592,6 +820,7 @@ mod tests {
     /// A tool that records its calls and answers from a script.
     struct FakeTool {
         calls: Mutex<Vec<AccessCall>>,
+        listed: Mutex<Vec<String>>,
         reply: Mutex<Reply>,
     }
 
@@ -599,6 +828,7 @@ mod tests {
         fn new(reply: impl FnMut(&AccessCall) -> ToolResult + Send + 'static) -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
+                listed: Mutex::new(Vec::new()),
                 reply: Mutex::new(Box::new(reply)),
             })
         }
@@ -614,6 +844,27 @@ mod tests {
             lock(&self.calls).push(call);
             answer
         }
+
+        fn list_accounts(&self, rp_id: String) -> AccountsResult {
+            lock(&self.listed).push(rp_id.clone());
+            if rp_id == "denied.example" {
+                return Err(ProtocolError::new(
+                    passless_core::agent::protocol::ErrorCode::Forbidden,
+                    "list_credentials: the policy does not let this profile sign in",
+                    passless_core::agent::protocol::RecommendedAction::Abort,
+                ));
+            }
+            let summary = |tag: &[u8], user_name: &str| PrincipalCredentialSummary {
+                credential_ref: CredentialRef::with_default_domain(tag),
+                rp_id: rp_id.clone(),
+                user_name: user_name.to_string(),
+                display_name: format!("{user_name} display"),
+            };
+            Ok(PrincipalCredentialList {
+                credentials: vec![summary(b"a", "alice"), summary(b"b", "bob")],
+                total: 2,
+            })
+        }
     }
 
     fn status(state: AccessRequestState, call: &AccessCall) -> AccessRequestStatus {
@@ -627,8 +878,79 @@ mod tests {
         }
     }
 
+    fn access(tool: Arc<dyn AccessTool>) -> Tools {
+        Tools {
+            access: Some(tool),
+            scrape: None,
+        }
+    }
+
+    struct FakeScrape;
+
+    impl ScrapeTool for FakeScrape {
+        fn scrape(&self, arguments: &Value) -> Result<String, String> {
+            match arguments["url"].as_str() {
+                Some(url) => Ok(format!("read {url}")),
+                None => Err("url is required".to_string()),
+            }
+        }
+    }
+
+    #[test]
+    fn each_tool_is_there_only_when_it_is_enabled() {
+        let names = |relay: &Relay| {
+            relay.classify_client_line(br#"{"id":1,"method":"tools/list"}"#);
+            let line = relay
+                .amend_server_line(br#"{"id":1,"result":{"tools":[{"name":"own"}]}}"#)
+                .unwrap();
+            let line: Value = serde_json::from_slice(&line).unwrap();
+            line["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let call = |name: &str| {
+            json!({ "id": 2, "method": "tools/call",
+                    "params": { "name": name, "arguments": { "url": "u" } } })
+            .to_string()
+            .into_bytes()
+        };
+        assert!(Tools::default().any().is_none());
+        let scraping = Relay::new(Tools {
+            access: None,
+            scrape: Some(Arc::new(FakeScrape)),
+        });
+        assert_eq!(names(&scraping), ["own", SCRAPE_TOOL_NAME]);
+        assert_eq!(
+            scraping.classify_client_line(&call(TOOL_NAME)),
+            ClientLine::Forward
+        );
+        let ClientLine::AnswerScrape { id, arguments } =
+            scraping.classify_client_line(&call(SCRAPE_TOOL_NAME))
+        else {
+            panic!("the relay answers the scrape tool");
+        };
+        let answer: Value =
+            serde_json::from_slice(&scraping.answer_scrape(&id, &arguments)).unwrap();
+        assert_eq!(answer["id"], 2);
+        assert_eq!(answer["result"]["content"][0]["text"], "read u");
+        assert_eq!(answer["result"]["isError"], false);
+        let refused: Value =
+            serde_json::from_slice(&scraping.answer_scrape(&id, &json!({}))).unwrap();
+        assert_eq!(refused["result"]["isError"], true);
+
+        let asking = relay(FakeTool::approving());
+        assert_eq!(names(&asking), ["own", TOOL_NAME, LIST_TOOL_NAME]);
+        assert_eq!(
+            asking.classify_client_line(&call(SCRAPE_TOOL_NAME)),
+            ClientLine::Forward
+        );
+    }
+
     fn relay(tool: Arc<FakeTool>) -> Relay {
-        Relay::new(tool)
+        Relay::new(access(tool))
     }
 
     fn text_of(response: &[u8]) -> (Value, bool) {
@@ -672,6 +994,7 @@ mod tests {
                 action: GrantAction::Authenticate,
                 note: None,
                 wait_ms: 30_000,
+                account: None,
             }
         );
         let full = parse_arguments(&json!({
@@ -703,9 +1026,20 @@ mod tests {
             json!({ "rp_id": "a.b", "wait_seconds": 1.5 }),
             json!({ "rp_id": "a.b", "wait_seconds": "30" }),
             json!({ "rp_id": "a.b", "extra": true }),
+            json!({ "rp_id": "a.b", "account": "" }),
+            json!({ "rp_id": "a.b", "account": 7 }),
+            json!({ "rp_id": "a.b", "account": "x".repeat(257) }),
+            json!({ "rp_id": "a.b", "action": "register", "account": "bob" }),
         ] {
             assert!(parse_arguments(&bad).is_err(), "accepted {bad}");
         }
+        // The account is part of the schema: a user name or a credential reference.
+        let chosen =
+            parse_arguments(&json!({ "rp_id": "a.b", "account": "bob@example.org" })).unwrap();
+        assert_eq!(chosen.account.as_deref(), Some("bob@example.org"));
+        assert_eq!(chosen.action, GrantAction::Authenticate);
+        let unknown = parse_arguments(&json!({ "rp_id": "a.b", "user": "bob" })).unwrap_err();
+        assert!(unknown.message.contains("account"), "{}", unknown.message);
         // 200 characters, however many bytes they are.
         assert!(parse_arguments(&json!({ "rp_id": "a.b", "note": "é".repeat(200) })).is_ok());
     }
@@ -773,7 +1107,7 @@ mod tests {
 
         // A malformed call: a ProtocolError, isError, and the tool is never asked.
         let tool = FakeTool::approving();
-        let strict = Relay::new(tool.clone());
+        let strict = Relay::new(access(tool.clone()));
         let (error, is_error) =
             text_of(&strict.answer(&json!(2), &json!({ "rp_id": "a.b", "x": 1 })));
         assert!(is_error);
@@ -787,13 +1121,13 @@ mod tests {
         assert!(lock(&tool.calls).is_empty());
 
         // A broken link: the tool's own error.
-        let broken = Relay::new(FakeTool::new(|_| {
+        let broken = Relay::new(access(FakeTool::new(|_| {
             Err(ProtocolError::new(
                 passless_core::agent::protocol::ErrorCode::Internal,
                 "the broker link is broken",
                 passless_core::agent::protocol::RecommendedAction::Retry,
             ))
-        }));
+        })));
         let (error, is_error) = text_of(&broken.answer(&json!(3), &json!({ "rp_id": "a.b" })));
         assert!(is_error);
         assert_eq!(error["message"], "the broker link is broken");
@@ -834,7 +1168,7 @@ mod tests {
                 .iter()
                 .map(|tool| tool["name"].as_str().unwrap())
                 .collect();
-            assert_eq!(names, ["browser_navigate", TOOL_NAME]);
+            assert_eq!(names, ["browser_navigate", TOOL_NAME, LIST_TOOL_NAME]);
             // Everything else of the response is as the server sent it.
             assert_eq!(amended["result"]["nextCursor"], "c1");
         }
@@ -866,14 +1200,91 @@ mod tests {
         relay.classify_client_line(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let response = serde_json::to_vec(&json!({
             "jsonrpc": "2.0", "id": 1,
-            "result": { "tools": [{ "name": TOOL_NAME, "description": "the server's" }] }
+            "result": { "tools": [
+                { "name": TOOL_NAME, "description": "the server's" },
+                { "name": LIST_TOOL_NAME, "description": "the server's" }
+            ] }
         }))
         .unwrap();
         let amended: Value =
             serde_json::from_slice(&relay.amend_server_line(&response).unwrap()).unwrap();
         let tools = amended["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_ne!(tools[0]["description"], "the server's");
+        assert_eq!(tools.len(), 2);
+        assert!(
+            tools
+                .iter()
+                .all(|tool| tool["description"] != "the server's")
+        );
+    }
+
+    #[test]
+    fn the_list_tool_definition_takes_only_an_rp_id() {
+        let tool = list_tool_definition();
+        assert_eq!(tool["name"], "passless_list_accounts");
+        assert_eq!(tool["inputSchema"]["required"], json!(["rp_id"]));
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            tool["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["rp_id"]
+        );
+        let access = tool_definition();
+        assert_eq!(
+            access["inputSchema"]["properties"]["account"]["maxLength"],
+            256
+        );
+    }
+
+    #[test]
+    fn a_list_call_is_answered_here_with_the_sites_accounts() {
+        let tool = FakeTool::approving();
+        let relay = relay(Arc::clone(&tool));
+        let line = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": LIST_TOOL_NAME, "arguments": { "rp_id": "example.org" } }
+        }))
+        .unwrap();
+        let ClientLine::AnswerList { id, arguments } = relay.classify_client_line(&line) else {
+            panic!("the list call must be answered by the relay");
+        };
+        assert_eq!(id, json!(9));
+        let response = relay.answer_list(&id, &arguments);
+        let value: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(value["id"], 9);
+        let (answer, is_error) = text_of(&response);
+        assert!(!is_error);
+        assert_eq!(answer["rp_id"], "example.org");
+        let names: Vec<_> = answer["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|account| account["user_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["alice", "bob"]);
+        assert_eq!(
+            answer["accounts"][1]["credential_ref"],
+            CredentialRef::with_default_domain(b"b").to_string()
+        );
+        assert_eq!(*lock(&tool.listed), ["example.org"]);
+
+        // The daemon's refusal is the tool's error; bad arguments never reach the daemon.
+        let (refused, is_error) =
+            text_of(&relay.answer_list(&id, &json!({ "rp_id": "denied.example" })));
+        assert!(is_error);
+        assert_eq!(refused["code"], "forbidden");
+        for bad in [
+            json!({}),
+            json!({ "rp_id": "" }),
+            json!({ "rp_id": 1 }),
+            json!({ "rp_id": "a.b", "account": "bob" }),
+        ] {
+            let (_, is_error) = text_of(&relay.answer_list(&id, &bad));
+            assert!(is_error, "accepted {bad}");
+        }
+        assert_eq!(lock(&tool.listed).len(), 2);
     }
 
     /// The pumps over in-memory pipes: what the client sends, what the server receives.
@@ -893,7 +1304,7 @@ mod tests {
         let (relay_server_in, server_reads) = UnixStream::pair().unwrap();
         let (server_writes, relay_server_out) = UnixStream::pair().unwrap();
         let handle = start_relay(
-            tool,
+            access(tool),
             BufReader::new(relay_client_in),
             relay_client_out,
             relay_server_in,
@@ -985,7 +1396,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["browser_navigate", TOOL_NAME]);
+        assert_eq!(names, ["browser_navigate", TOOL_NAME, LIST_TOOL_NAME]);
 
         // The call is answered to the client and never reaches the server; the next line does.
         rig.client_writes
@@ -1046,7 +1457,7 @@ mod tests {
                 Ok(status(AccessRequestState::Approved, call))
             }
         });
-        let relay = Arc::new(Relay::new(tool));
+        let relay = Arc::new(Relay::new(access(tool)));
         let workers: Vec<_> = (0..MAX_IN_FLIGHT_CALLS)
             .map(|n| {
                 let relay = Arc::clone(&relay);

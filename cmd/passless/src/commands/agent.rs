@@ -117,6 +117,7 @@ pub fn dispatch(profile: Option<&str>, output: OutputFormat, action: &AgentComma
             register,
             note,
             wait,
+            account,
             json,
             fresh_session,
         } => dispatch_request_access(
@@ -127,6 +128,7 @@ pub fn dispatch(profile: Option<&str>, output: OutputFormat, action: &AgentComma
                 register: *register,
                 note: note.as_deref(),
                 wait: *wait,
+                account: account.as_deref(),
                 json: *json,
                 fresh_session: *fresh_session,
             },
@@ -163,6 +165,8 @@ struct AccessArgs<'a> {
     register: bool,
     note: Option<&'a str>,
     wait: u32,
+    /// The account to sign in as (`--account`); only inside a principal session.
+    account: Option<&'a str>,
     json: bool,
     /// This command was re-run by itself in a fresh principal session, which ends with it.
     fresh_session: bool,
@@ -195,6 +199,16 @@ fn dispatch_request_access(
                      --profile <profile> -- <command>` and call this from there, or use the \
                      `passless_request_access` MCP tool of `passless agent mcp playwright \
                      --with-access-tool`"
+                        .to_string(),
+                ));
+            }
+            if args.account.is_some() {
+                return Err(Error::Other(
+                    "--account must run inside the principal session whose browser signs in: \
+                     the account choice lasts as long as that session, and a fresh session \
+                     started for this command would end with it. Call this from `passless agent \
+                     run --profile <profile> -- <command>`, or use the `passless_request_access` \
+                     MCP tool of `passless agent mcp playwright --with-access-tool`"
                         .to_string(),
                 ));
             }
@@ -250,6 +264,7 @@ fn request_access(client: &mut PrincipalClient, args: &AccessArgs) -> Result<Acc
             },
             note: args.note.map(str::to_string),
             wait_ms: Some(u64::from(args.wait) * 1000),
+            account: args.account.map(str::to_string),
         })
         .map_err(client_error_to_result)?;
     match response {
@@ -514,10 +529,11 @@ fn dispatch_credential(
     action: &AgentCredentialAction,
 ) -> Result<()> {
     match action {
-        AgentCredentialAction::List => {
+        AgentCredentialAction::List { rp_id } => {
             let mut client = connect_principal(profile)?;
             let req = passless_core::agent::PrincipalRequest::ListCredentials {
                 profile_id: parse_profile_id(profile)?,
+                rp_id: rp_id.clone(),
             };
             let resp = client.request(req).map_err(client_error_to_result)?;
             match resp {
@@ -539,6 +555,7 @@ fn dispatch_credential(
             let _cred_ref = parse_credential_ref(credential_ref)?;
             let req = passless_core::agent::PrincipalRequest::ListCredentials {
                 profile_id: parse_profile_id(profile)?,
+                rp_id: None,
             };
             let resp = client.request(req).map_err(client_error_to_result)?;
             match resp {
@@ -956,6 +973,7 @@ mod tests {
             register: false,
             note: Some("why --register"),
             wait: 45,
+            account: None,
             json: true,
             fresh_session: false,
         };
@@ -990,6 +1008,7 @@ mod tests {
                     register,
                     note: Some(note),
                     wait: 30,
+                    account: None,
                     json: false,
                     fresh_session: false,
                 };
@@ -1027,6 +1046,7 @@ mod tests {
             register: false,
             note: None,
             wait: 30,
+            account: None,
             json: false,
             fresh_session: false,
         };

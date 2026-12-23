@@ -23,6 +23,12 @@ browser_path = "/usr/local/bin/chromium"
 # Profiles allowed to create passkeys in the store above (needed by any `register = "allow"`).
 # acknowledge_same_user_registration = ["remote"]
 
+# Let agents read signed-in pages as Markdown through Firecrawl (compose.firecrawl.yaml,
+# docs/raa/firecrawl.md). It receives the session cookies of the sites listed here:
+# [agents.firecrawl]
+# url = "http://firecrawl:3002"
+# sites = ["example.com"]
+
 # The profile the gateway tokens of docs/raa are bound to. The container is the trust boundary:
 # same-user mode and a loopback CDP port are acceptable inside it.
 [agents.profiles.remote]

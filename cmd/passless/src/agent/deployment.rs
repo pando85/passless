@@ -1,6 +1,7 @@
 //! The two deployment axes of ADR 0014 section 13.
 //!
-//! - `mode` (configured): `same-user` uses the human backend, `isolated` a profile backend.
+//! - `mode` (configured): `same-user` uses the human backend (or, agents-only, its own
+//!   `storage`), `isolated` a profile backend.
 //! - Principal relationship (derived): the principal's UID against the daemon's UID, `shared-uid`
 //!   or `distinct-uid`.
 //!
