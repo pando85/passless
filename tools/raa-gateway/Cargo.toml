@@ -19,6 +19,7 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2.6"
 tempfile = "3.14"
 thiserror.workspace = true

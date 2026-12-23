@@ -21,6 +21,10 @@ tests:
             capabilities: {drop: [ALL]}
             seccompProfile: {type: Unconfined}
       - notExists: {path: spec.template.spec.initContainers}
+      # An identity provider or a daemon that is away must not restart the pod.
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.httpGet.path', value: /healthz}
+      - equal: {path: 'spec.template.spec.containers[0].livenessProbe.httpGet.path', value: /healthz}
+      - equal: {path: 'spec.template.spec.containers[0].readinessProbe.httpGet.path', value: /readyz}
       - exists: {path: 'spec.template.metadata.annotations["checksum/config"]'}
   - it: Reads the encryption key from the Secret
     template: templates/deployment.yaml

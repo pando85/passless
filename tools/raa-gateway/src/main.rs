@@ -14,6 +14,7 @@ use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Settings, allow_tool_flags};
 use raa_gateway::navigation::PrivateSite;
+use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::TokenFile;
@@ -344,6 +345,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
             with_access_tool: resolved.with_access_tool,
             pass_env: resolved.pass_env,
         },
+        daemon_socket: daemon_socket(),
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
         max_sessions_per_token: resolved.max_sessions_per_token,
@@ -359,7 +361,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(async move {
+    let served = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(listen)
             .await
             .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -369,7 +371,10 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
         serve(config, audit, listener, shutdown_signal())
             .await
             .map_err(|e| e.to_string())
-    })
+    });
+    // Everything has ended but perhaps a fetch from an identity provider that hangs.
+    runtime.shutdown_background();
+    served
 }
 
 /// Ctrl+C or SIGTERM.

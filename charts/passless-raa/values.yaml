@@ -334,6 +334,7 @@ startupProbe:
   timeoutSeconds: 2
   ## The first start with `pass` clones the store
   failureThreshold: 90
+## On /readyz: the daemon answers and the identity provider's keys were fetched once
 readinessProbe:
   periodSeconds: 10
   timeoutSeconds: 2

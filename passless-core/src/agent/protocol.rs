@@ -2027,6 +2027,17 @@ mod tests {
         PrincipalCapabilityProof::from_bytes([0x42u8; CAPABILITY_PROOF_BYTES])
     }
 
+    /// `raa-gateway` does not link this crate: its `/readyz` sends this text (`PING` in `ready.rs`).
+    #[test]
+    fn the_ping_of_raa_gateway_is_valid() {
+        let ping = r#"{"role":"admin","v":{"major":1,"minor":0},"seq":1,"action":"ping"}"#;
+        let RequestFrame::Admin(frame) = serde_json::from_str(ping).unwrap() else {
+            panic!("not an administrative request");
+        };
+        assert_eq!(frame.action, AdminRequest::Ping);
+        assert!(ProtocolVersion::negotiate(frame.v).is_ok());
+    }
+
     fn json_roundtrip<T>(val: &T) -> T
     where
         T: Serialize + serde::de::DeserializeOwned + PartialEq + fmt::Debug,

@@ -107,7 +107,7 @@ gateway_port=$(docker port "$raa" 8080/tcp | head -n1 | sed 's/.*://')
 rp_port=$(docker port "$rp" 443/tcp | head -n1 | sed 's/.*://')
 
 for _ in $(seq 1 100); do
-	if curl -fsS "http://127.0.0.1:$gateway_port/healthz" >/dev/null 2>&1 \
+	if curl -fsS "http://127.0.0.1:$gateway_port/readyz" >/dev/null 2>&1 \
 		&& docker logs "$raa" 2>&1 | grep -q 'Agents-only daemon is running'; then
 		break
 	fi

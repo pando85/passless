@@ -132,6 +132,10 @@ clients as one, and one client's wrong tokens make all of them wait.
 
 There is always one pod: it holds the browser sessions, which end when it is replaced.
 
+The pod is ready once its daemon answers and it has fetched the identity provider's keys. If it stays unready
+(`helm install --wait` times out), its log says what is missing: with `oidc` and no static token, usually a
+provider it cannot reach. A later outage of the provider, or of Vault, does not make it unready.
+
 ## Verifying
 
 The chart is signed with GPG ([key](https://github.com/pando85.gpg)) and, like the image, with Sigstore:
@@ -147,7 +151,8 @@ cosign verify ghcr.io/pando85/helm-charts/passless-raa:<version> \
 
 ## Upgrading
 
-The chart and the image have the same version. Read the
+The chart and the image have the same version. If you set `image.tag`, change it with the chart: an image up to
+0.32 has no `/readyz`, so with this chart its pod never becomes ready. Read the
 [release notes](https://github.com/pando85/passless/releases) first.
 
 ```bash
