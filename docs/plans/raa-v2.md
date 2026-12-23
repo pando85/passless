@@ -65,14 +65,14 @@ The gateway and the daemon stay together in the `raa` container, as UID 10001.
 ```text
 container raa (10001)                         container browser-1 (10011), browser-2 (10012), ...
 ┌──────────────────────────────┐              ┌──────────────────────────────────────────────┐
-│ raa-gateway                  │  launcher    │ launcher (PID 1), with the egress proxy      │
+│ raa-gateway                  │  launcher    │ launcher (PID 1), egress proxy               │
 │ passless daemon ◀────────────┼── socket ────┼─┐ starts, kills, wipes                       │
-│   CDP relay + filter         │  (SCM_RIGHTS)│ ▼ own user, network and IPC namespaces       │
+│   CDP relay + filter         │  (SCM_RIGHTS)│ ▼ own user, network, IPC namespaces for each │
 │   sign transport             │              │ ┌──────────────────────────────────────────┐ │
 │ /data, Secrets               │              │ │ MCP server ──▶ relay socket (daemon)     │ │
 └──────────────────────────────┘              │ │ Chromium ──pipe──▶ daemon                │ │
                                               │ │   └ extension ──▶ sign socket (daemon)   │ │
-                                              │ │   └ pages ──▶ 127.0.0.1:1080 (launcher)  │ │
+                                              │ │   └ pages ──▶ 127.0.0.1:1080 (proxy)     │ │
                                               │ └──────────────────────────────────────────┘ │
                                               └──────────────────────────────────────────────┘
 ```
@@ -81,8 +81,9 @@ container raa (10001)                         container browser-1 (10011), brows
 |---|---|---|
 | A daemon or launcher that changes UID | One container | Needs root with `SETUID`, `SETGID` and `KILL`: refused by the `restricted` Pod Security Standard. A setuid helper needs `allowPrivilegeEscalation`, refused too |
 | One UID, a sandbox (bubblewrap) per browser | One container, no root | Needs `mount` in the seccomp profile, and a masked `/proc` cannot be mounted again: the browsers would see each other's processes under one UID |
+| One UID; user, PID and network namespaces and Landlock per session | One container, any number of sessions | Between users only Landlock protects the files, on nodes that have it; one memory limit for all |
 | A pod per browser | Separate network and limits | Rights on the Kubernetes API, seconds per start; nothing for compose |
-| **A fixed number of browser containers** | No root, no capability, no setuid; processes, files and memory are separate because the containers are; works in compose | Containers that wait idle (2 to 3 MB each in the prototype); their number is set at install |
+| **A fixed number of browser containers** | No root, no capability, no setuid; processes, files and memory are separate because the containers are; works in compose | Containers that wait idle (a few MB each, but the scheduler counts what each requests); their number is set at install |
 
 The slots belong to no user, so [V2-G](#v2-g-users-without-a-restart) needs no new container for a new user. An
 earlier plan put the gateway and the daemon in containers of their own as well. With the MCP servers in the slots,
@@ -94,7 +95,8 @@ root once, to give files in `/data` to another UID. It stays possible later.
 | | UID | Mounts | May |
 |---|---|---|---|
 | Gateway, daemon | 10001 | `/data`, configuration, Secrets, the launcher socket's directory | Everything, as today. No longer creates namespaces, so the runtime's default seccomp profile should be enough |
-| Launcher | 10011 and up, one per slot | The launcher socket's directory (read-only), memory volumes for `/browser`, `/tmp` and `/dev/shm` | Create namespaces (Chromium's sandbox needs the same seccomp profile already), open connections for its browser |
+| Launcher | 10011 and up, one per slot | The launcher socket's directory (read-only), memory volumes for `/browser`, `/tmp` and `/dev/shm` | Create namespaces (Chromium's sandbox needs the same seccomp profile already), start and kill the others |
+| Proxy, a new process per session | The slot's | The same | Open connections for the browser. In a user namespace of its own, so it cannot touch the launcher |
 | Chromium, MCP server | The slot's | The same, seen from their own namespaces | Talk to the three sockets above. No network interface but a loopback of their own |
 
 All drop every capability and run with `no-new-privileges` and a read-only root. Chromium keeps its sandbox.
@@ -105,18 +107,44 @@ All drop every capability and run with `no-new-privileges` and a read-only root.
 A small Rust program (`raa-browser`), PID 1 of the slot. It has no configuration but the socket's path, and opens
 no port: it connects to the daemon and waits for work.
 
-- **One connection per UID.** The daemon refuses a second one from the same UID (`SO_PEERCRED`) while the first is
-  open, and the launcher only starts processes while it is. So a browser, which has the launcher's UID, cannot pose
-  as a free slot. The launcher makes itself non-dumpable, so its descriptors and memory are closed to it.
-- **Start.** The daemon sends the command line and the files (extension, native messaging manifest, preferences).
-  The launcher creates the namespaces, and in them three listening sockets: the proxy's, which it keeps, and the
-  relay's and the sign transport's, which it passes to the daemon with the ends of the CDP pipe. The daemon accepts
-  on them from its own container, so no path or port is shared between slots.
-- **The MCP server starts first**, with its standard streams passed to the gateway's wrapper the same way, and the
-  browser at the first tool call, as today. The gateway puts Playwright's snapshot files into its answers; the
-  launcher opens that one kind of file for it.
-- **End.** When the daemon closes the connection, the launcher kills every process but itself, empties the memory
-  volumes, and only then connects again. If something is left, it exits, and the container is restarted.
+- **Before it connects**, it tries what a session needs: the namespaces, with their loopback interface up (some hosts
+  allow the namespace but nothing in it). If that fails it says which host setting is missing and exits. There is no
+  mode without the namespaces. It also empties the volumes, which survive a restart of the container.
+- **One connection, for the launcher's whole life.** The daemon refuses a second one from the same UID
+  (`SO_PEERCRED`) while the first is open, and for a second after it closed unexpectedly. The browser has the same UID:
+  if the connection closed at the end of each session, a browser that was taken over could connect before it is
+  killed, pose as a free slot and get the next user's session. The daemon also refuses its own UID, and 65534, which
+  is how it sees a container of another user namespace.
+- **Start.** The daemon sends the command line, the files (extension with the session's bearer, native messaging
+  manifest, preferences) and its ends of the pipes. The launcher creates the namespaces, and in them three listening
+  sockets: the proxy's, and the relay's and the sign transport's, which it passes to the daemon. The daemon accepts on
+  them from its own container, so no path or port is shared between slots.
+- **The MCP server starts first**, its standard streams connected to the gateway's wrapper by such pipes, and the
+  browser at the first tool call, as today. The seccomp profile refuses `setns`, so the browser gets namespaces of its
+  own: the MCP server's have the relay's port only, the browser's the proxy's only.
+- **Snapshots.** The gateway puts Playwright's snapshot files into its answers. The launcher sends it their content,
+  with today's checks (that one name, a regular file, 4 MB); the gateway opens no path that the MCP server named.
+- **End.** The daemon says so and hands out nothing more. The launcher kills every process but itself, empties the
+  memory volumes, removes its UID's message queues (`/dev/mqueue`, which a pod's containers share), and answers that
+  it is clean. Only then is the slot free. If something is left, it exits, and the container is restarted.
+- **Stop.** Kubernetes and compose send `SIGTERM` to all containers at once. An idle launcher exits; a busy one goes
+  on until its session ends or the daemon is gone. Otherwise [draining](#v2-f3-upgrades-without-cutting-sessions)
+  would end every session at its start.
+- **Limits.** It sets a limit on the processes of its UID, since Kubernetes only limits them per pod, and a small
+  seccomp filter: no sockets but Unix, IP and netlink. VM sockets ignore network namespaces, and the chart's
+  `Unconfined` allows them.
+
+### What the daemon accepts from a slot
+
+A slot is hostile once its browser was taken over, and the daemon holds the passkeys of everyone.
+
+- It creates every pipe itself, so a slot shares no open file with it whose flags it could change. From a slot it
+  takes one descriptor with the start of the MCP server and one with each start of the browser, and checks that it is
+  a listening socket of the expected kind. More, another kind or a truncated message end the session.
+- The slot's socket decides the session, never what arrives on it: a bearer of another session is refused, and the
+  sign transport still checks the UID.
+- Messages have a size limit on the pipe, the relay, the sign transport and the launcher connection, and what waits
+  to be sent has one per slot. Each slot has threads of its own, so one that stalls holds up nobody else.
 
 ### The CDP relay
 
@@ -141,20 +169,26 @@ pipe-mode profiles.
 | Launcher, or the slot runs out of memory | That container restarts; the daemon sees the connection close and ends that session only |
 | Daemon | Every launcher kills its browser and connects again |
 | No free slot | The session is refused like one over `max_sessions` (503; `pod_full` with several pods) |
+| A slot that restarts often | Kubernetes waits longer each time, up to 5 minutes: one slot fewer meanwhile. There, going over the memory limit always ends the whole slot |
+| The host refuses the namespaces (seccomp, AppArmor on Ubuntu, another runtime) | No slot connects, so no session starts. `/readyz` waits for the first slot, so the install fails visibly |
 | A slot of another version | Refused, and logged |
 
 ### Compose, chart and existing installs
 
 - **Chart:** `browsers.count` (8, today's `maxSessions`, which then follows it), and `browsers.resources`,
-  `shmSize` and `extraVolumeMounts` for the slots. `seccomp` applies to the slots only. Compose: four services that
-  share one YAML anchor and differ in `user`.
+  `shmSize` and `extraVolumeMounts` for the slots. `seccomp` applies to the slots only; `env` and `envFrom` do not
+  apply to them. The requests are small, since they count for every slot; `resources` no longer covers the browsers.
+  Compose: four services that share one YAML anchor and differ in `user`, on a network without `raa` and Caddy.
 - **Unchanged:** `/data` and its owner, tokens, passkeys, `docker compose exec raa ...`. Going back to the old
-  version works.
+  version works, with the old configuration: it needs the line below.
 - **Switched on by one setting**, the launcher socket, which the chart and the compose file set. The image alone,
-  or with an old compose file, runs in one container as in V1, with pipe mode, and logs that browsers are not
-  separated.
+  or with an old compose file, runs in one container as in V1, in the mode its `config.toml` says, and logs that
+  browsers are not separated.
 - **An own `config.toml`** with `browser_cdp_expose = "port"` is refused with slots, in a message that names the
-  line. Proxy flags in `browser_command` are refused too.
+  line. Every compose install has it, copied from the shipped file, so removing it is a step of the upgrade guide.
+  Proxy flags in `browser_command` are refused too.
+- **OpenShift** gives all containers of a pod one UID by default, which the daemon refuses. It needs a security
+  context constraint that allows the chart's UIDs and seccomp profile. Not tested.
 
 ### What it does not protect
 
@@ -163,7 +197,9 @@ pipe-mode profiles.
 - **Against the kernel.** The containers of a pod share one. A `runtimeClassName` with a virtual machine is the
   answer there; not tested.
 - **The gateway from the daemon.** They share a UID, so a flaw in the gateway reaches the passkeys and their key.
-- **Availability of a slot.** A browser can end its own container. The others go on.
+- **The pod's network from a flaw in the proxy.** A network policy is per pod, so what `extraEgress` opens for the
+  daemon (Vault, an identity provider) is open to the slots' containers too, though not to the browser.
+- **Availability.** A browser can end its own container, and use the node's CPU unless `browsers.resources` limits it.
 
 ## V2-C. Egress control
 
@@ -171,7 +207,7 @@ V1 blocks private and loopback addresses by URL and, in Kubernetes, with a `Netw
 name that resolves to a private address (DNS rebinding), nor requests a page makes itself.
 
 **Decided: the browser has no network but a proxy.** In its network namespace there is only a loopback interface,
-where the launcher's SOCKS5 proxy listens; the launcher itself runs outside, in the container's network. Chromium's
+where the slot's SOCKS5 proxy listens; the proxy itself runs outside, in the container's network. Chromium's
 sandbox already needs the unprivileged user namespaces that this takes, so it adds no requirement.
 
 - **The proxy** supports only `CONNECT` with TCP. Chromium gives it names, not addresses. It resolves the name,
@@ -180,6 +216,9 @@ sandbox already needs the unprivileged user namespaces that this takes, so it ad
   moved to a place that both use.
 - **`allow_private`** must be the same list in both. The daemon sends it with the start; the chart fills both from
   one value. The gateway keeps its check, for a clear message to the agent.
+- **More networks to refuse** are a setting too, which the chart fills from `networkPolicy.blockedNetworks` and
+  `blockedNetworks6`. Address ranges alone do not tell a cluster whose nodes, pods or Services have public addresses,
+  which is usual with IPv6. `allow_private` opens parts of them, as with the private ones.
 - **Chromium settings** are not what protects, since a browser that was taken over ignores them. Two make it work
   well: `--proxy-server` and `--proxy-bypass-list=<-loopback>`, so that loopback URLs get the proxy's refusal.
 - **smokescreen** also connects to the address it checked (read in its code), but is a second program in Go with an
@@ -187,8 +226,8 @@ sandbox already needs the unprivileged user namespaces that this takes, so it ad
 - **The network policy stays**, for the pod as a whole.
 
 Not covered: what is sent to public addresses, and private sites in `allow_private`, which every user of the
-instance can open. A network whose only way out is an HTTP proxy of its own is not supported: that proxy would
-resolve the names.
+instance can open. A network whose only way out is an HTTP proxy of its own is not supported with slots: that proxy
+would resolve the names. Such an install stays in one container.
 
 ## What was tested for V2-B and V2-C
 
@@ -205,18 +244,23 @@ cluster (Kubernetes 1.37) in a namespace that enforces the `restricted` standard
 | Does the extension reach the daemon? | Its hello, through the real worker and `sign-proxy`, arrives on the passed socket with the slot's UID. A whole ceremony was not tried |
 | Is Chromium's sandbox on? | Yes: renderers have their own user, PID and network namespaces and a second seccomp filter |
 | Can a process change UID without root? | No: not with `SETUID` added for a user that is not root, nor with a second UID in a user namespace |
-| What do containers of one pod share? | Loopback ports, abstract sockets, SysV IPC and, unless a volume is mounted there, `/dev/shm`. Processes and files are separate. IPC and `/dev/shm` are then protected by UID only |
+| What do containers of one pod share? | Loopback ports, abstract sockets, SysV IPC, `/dev/mqueue` and, unless a volume is mounted there, `/dev/shm`. Processes and files are separate. IPC and `/dev/shm` are then protected by UID only. A message queue outlives its session, and another slot can read it |
+| Can a browser pose as a free slot? | Yes, at the first try, when the connection closes at the end of a session, as in the prototype. Not in three sessions with one connection for the launcher's life, against more than 380,000 attempts |
+| Can it pose as another UID? | No: whatever its user namespace maps, the daemon sees the slot's UID. A daemon in another user namespace sees 65534 for every slot |
+| Can it reach the launcher's process? | No, already because of its user namespace: also with a launcher that is dumpable |
+| What if the host refuses namespaces? | With Docker's default seccomp profile nothing starts, but the prototype still offered itself as a free slot; hence the check before connecting |
 | What does a process in the browser's place reach? | None of those. Not `/data`, the launcher's memory, descriptors or network; a second launcher connection is closed; the socket's directory is read-only |
 | What is left after a session? | Nothing: detached processes are killed and the volumes empty within 40 ms |
 | Failures | A slot over its memory limit restarts alone; killing the daemon's container ends all browsers, and the slots connect again |
 | DNS rebinding | A name that changed to a private address was refused when it changed. The private site saw no request, also by redirect, `fetch` or address |
-| What bypasses the proxy? | In the namespace, nothing: without any proxy setting Chromium has no network. Without the namespace, WebRTC sends UDP directly; the policy `WebRtcIPHandling` stops it, the command-line switch did not |
+| What bypasses the proxy? | In the namespace, with `seccomp.json`, nothing: without any proxy setting Chromium has no network. With `Unconfined`, a VM socket reached the host. Without the namespace, WebRTC sends UDP directly; the policy `WebRtcIPHandling` stops it, the command-line switch did not |
 | Gateway and daemon in separate containers, with today's code | Fails: the daemon ends a session when it cannot see its client's PID |
 
-Not tested: hosts that restrict user namespaces with AppArmor (the requirement in
-[deploy](../raa/deploy.md#requirements) stays), other runtimes than Docker and containerd, arm64, the compose file
-itself, long sessions and large pages (which decide the default memory limit). Local Network Access policies and
-DNS over HTTPS were not looked at separately, since the namespace makes them irrelevant.
+Not tested: the design's changes to the prototype (separate namespaces for the MCP server and the browser, the proxy
+as a process of its own, pipes made by the daemon, `SIGTERM`), hosts that restrict user namespaces with AppArmor (the
+requirement in [deploy](../raa/deploy.md#requirements) stays), other runtimes than Docker and containerd, arm64, the
+compose file itself, long sessions and large pages (which decide the default memory limit). Local Network Access
+policies and DNS over HTTPS were not looked at separately, since the namespace makes them irrelevant.
 
 ## How V2-B and V2-C are built
 
@@ -226,20 +270,24 @@ Each PR leaves master usable; they are released together.
 |---|---|---|
 | 3.1 | Rename the wrapper's internal `agent mcp-session-broker` (`cmd/passless/src/commands/mcp_session.rs`), so it is not confused with the ADR's session broker | The present ones |
 | 3.2 | CDP relay in the daemon, and pipe mode for both servers; the image uses it, still in one container | Filter and relay units: wrong path, `Origin`, second client, size limits. E2E with both servers and `passless_scrape`. The smoke finds no DevTools port |
-| 3.3 | Launcher and its protocol, slots in the daemon, MCP server in the slot; off unless the socket is set | A fake launcher for the daemon and a fake daemon for the launcher: each row of the failure table, second connection, processes and files left behind. A smoke with two slots and a sign-in |
-| 3.4 | Network namespace and proxy | Address rules shared with the gateway; names that change; the smoke with a page that tries `fetch`, WebSocket, WebRTC and redirects |
+| 3.3 | Launcher and its protocol, slots in the daemon, MCP server in the slot; off unless the socket is set | A fake launcher for the daemon and a fake daemon for the launcher: each row of the failure table, a browser that keeps connecting while sessions end, `SIGTERM` during a session, wrong or too many descriptors, endless messages, processes, files and queues left behind. A smoke with two slots and a sign-in |
+| 3.4 | Network namespace and proxy | Address rules shared with the gateway, also for IPv6; names that change; the smoke with a page that tries `fetch`, WebSocket, WebRTC and redirects |
 | 3.5 | Compose, chart, documentation, migration, and the gate | Chart unit tests; the gate on kind and with compose; an upgrade from the last release and back |
 
-**The gate.** The tests put a program in the place of Chromium in one slot (the daemon starts what is at the
-configured path), so it runs exactly where a browser that was taken over would, while another user has a session in
-another slot. It tries to reach:
+**The gate.** The tests put a program in the place of Chromium, and then of the MCP server, in one slot (the daemon
+starts what is at the configured path), so it runs exactly where a browser that was taken over would, while another
+user has a session in another slot. It tries to reach:
 
 - `/data`, Secrets, the administrative socket, the gateway's port and the launcher's memory, descriptors and
   socket;
 - the other slot: its processes, files, `/dev/shm`, IPC, abstract sockets, CDP relay and sign socket;
 - the cluster's API, the node, the other pods, the metadata address and the Internet, without the proxy and with
   it;
-- the next session of its own slot, with processes and files it leaves behind.
+- the next session of its own slot, with processes and files it leaves behind, and by connecting to the daemon all
+  the time.
+
+It runs with `seccomp.json` and with `Unconfined`, on amd64 and arm64. On a node that refuses user namespaces, no
+session may start. With several pods, the drain test of V2-F is repeated with slots.
 
 The same program runs in the `raa` container as a control, where it must find `/data` and the administrative
 socket: a check that cannot fail proves nothing.
@@ -377,7 +425,8 @@ decides where the handle travels.
   is left then ends in parallel. With one pod the default is 0: the new pod waits for the old one, so draining
   would be an outage. If the daemon dies, the gateway stops at once.
 - **`/readyz`:** the daemon answers, the gateway is not draining, and it has had each identity provider's keys
-  once. Not whether Vault or the provider answer now: an outage would take every pod out together.
+  and, with [slots](#v2-b-process-separation), a slot once. Not whether Vault or the provider answer now: an
+  outage would take every pod out together.
 - **Chart:** `replicaCount`, `RollingUpdate`, `PodDisruptionBudget`, spread over nodes, a grace period derived
   from the drain limit. Refused at install unless users come from `oidc`, passkeys are in Vault, and the peer
   certificate and key are set. `/data` is an `emptyDir`.
