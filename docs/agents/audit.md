@@ -49,14 +49,14 @@ split: `part` of `parts`, each with a piece of the payload. In place of records 
 line with `dropped` (how many), `first_sequence` and `last_sequence`.
 
 ```bash
-passless agent-admin audit verify-lines collected.log     # or standard input
+passless agent-admin --output plain audit verify-lines collected.log     # or standard input
 ```
 
 It needs no daemon and no audit files, and takes the lines of several pods, in any order, repeated, among
 other lines, and with a prefix such as a time. It exits with 0 only if nothing is altered and nothing is
 missing between the first and the last record of each chain:
 
-| Result | Meaning |
+| Result | Meaning (also in the output, in JSON as `notes`) |
 |---|---|
 | `ALTERED` | A record does not match its hash, does not follow from the one before, or exists twice with different content. Losing lines does not cause this. |
 | `MISSING` | Records between others are not there. They were dropped by the daemon (it says how many of them it reported) or lost by the collector, or someone removed them: the lines alone cannot tell. The pod's files have them. |

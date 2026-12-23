@@ -166,7 +166,7 @@ each configuration file (in `config.toml` above the first `[table]`), or `PASSLE
 The daemon's lines carry its hash chain, so what was collected can be [verified](../agents/audit.md#collected-lines):
 
 ```bash
-docker compose logs raa | docker compose exec -T raa passless agent-admin audit verify-lines
+docker compose logs raa | docker compose exec -T raa passless agent-admin --output plain audit verify-lines
 ```
 
 ## Headless means fail-closed

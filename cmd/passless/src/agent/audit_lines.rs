@@ -120,6 +120,8 @@ pub struct ChainReport {
     /// them, or that exist in two versions.
     pub altered: Vec<u64>,
     pub gaps: Vec<Gap>,
+    /// What this means, in words.
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -160,45 +162,53 @@ impl fmt::Display for ChainReport {
             "  records: {}, from sequence {} to {}",
             self.records, self.first_sequence, self.last_sequence
         )?;
+        for note in &self.notes {
+            writeln!(f, "  {note}")?;
+        }
+        Ok(())
+    }
+}
+
+impl ChainReport {
+    /// What the result means, for people.
+    fn explain(&self) -> Vec<String> {
+        let mut notes = Vec::new();
         if self.first_sequence > 1 {
-            writeln!(
-                f,
-                "  start: records 1 to {} are not in the input. Normal if the collector no longer keeps \
+            notes.push(format!(
+                "start: records 1 to {} are not in the input. Normal if the collector no longer keeps \
                  them, or audit_stdout was turned on later.",
                 self.first_sequence - 1
-            )?;
+            ));
         }
         if !self.altered.is_empty() {
-            writeln!(
-                f,
-                "  ALTERED: {:?}. These records do not match their hash, do not follow from the record \
+            notes.push(format!(
+                "ALTERED: {:?}. These records do not match their hash, do not follow from the record \
                  before, or exist in two versions. A lost line does not cause this.",
                 self.altered
-            )?;
+            ));
         }
         for gap in &self.gaps {
-            writeln!(
-                f,
-                "  MISSING: {} to {} ({} records, {} of them reported as dropped by the daemon). \
+            notes.push(format!(
+                "MISSING: {} to {} ({} records, {} of them reported as dropped by the daemon). \
                  Anything else was lost on its way to the collector, or removed: the lines cannot tell. \
                  The pod's audit files have them.",
                 gap.first_sequence,
                 gap.last_sequence,
                 gap.records(),
                 gap.reported_dropped
-            )?;
+            ));
         }
-        if self.ends_with_stop {
-            writeln!(f, "  end: the daemon stopped after the last record.")
+        notes.push(if self.ends_with_stop {
+            "end: the daemon stopped after the last record.".to_string()
         } else {
-            writeln!(
-                f,
-                "  end: no stop of the daemon after sequence {} (time {} ms). It still runs, or it was \
-                 killed, or its last lines are missing: the lines cannot tell. While the pod lives, \
-                 `passless agent-admin audit status` shows the sequence it is at (entry_count).",
-                self.last_sequence, self.last_wall_time_ms
+            format!(
+                "end: no stop of the daemon after sequence {}. It still runs, or it was killed, or its \
+                 last lines are missing: the lines cannot tell. While the pod lives, `passless \
+                 agent-admin audit status` shows the sequence it is at (entry_count).",
+                self.last_sequence
             )
-        }
+        });
+        notes
     }
 }
 
@@ -391,7 +401,7 @@ impl Chain {
             return None;
         }
 
-        Some(ChainReport {
+        let mut report = ChainReport {
             chain: id.to_string(),
             pods: self.pods.clone(),
             records,
@@ -406,7 +416,10 @@ impl Chain {
             }),
             altered: altered.into_iter().collect(),
             gaps,
-        })
+            notes: Vec::new(),
+        };
+        report.notes = report.explain();
+        Some(report)
     }
 
     fn gap(&self, first: u64, last: u64) -> Gap {

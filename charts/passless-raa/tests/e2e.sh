@@ -148,10 +148,10 @@ forward pod/rp 18443:443
 drive register,signin,scrape
 
 say "the audit on standard output verifies and names the pod"
-pod=$(k get pods -l app.kubernetes.io/name=passless-raa --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+pod=$(k get pods -l app.kubernetes.io/component=gateway -o jsonpath='{.items[0].metadata.name}')
 k logs "$pod" -c raa >"$work/pod.log"
 k exec -i "$pod" -c raa -- passless agent-admin audit verify-lines <"$work/pod.log" | tee "$work/verify.log"
-grep -q "pods: $pod)" "$work/verify.log"
+grep -q "\"pods\":\[\"$pod\"\]" "$work/verify.log"
 grep -q "\"audit\":\"gateway\",\"pod\":\"$pod\".*\"token_id\":\"e2e\"" "$work/pod.log"
 
 say "the browser's network cannot reach the cluster's API"
