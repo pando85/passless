@@ -219,6 +219,7 @@ max_sessions_per_token = {{ int $v.gateway.maxSessionsPerUser }}
 max_sessions = {{ int $v.gateway.maxSessions }}
 allowed_origins = {{ toJson $v.gateway.allowedOrigins }}
 trusted_proxies = {{ toJson $v.gateway.trustedProxies }}
+allow_private = {{ toJson $v.gateway.allowPrivate }}
 {{- if $v.oidc.enabled }}
 
 [[oidc]]

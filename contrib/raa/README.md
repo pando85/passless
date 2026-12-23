@@ -67,7 +67,7 @@ docker run -d --name raa \
   `docker run --rm -v "$PWD/my-config.toml:/etc/passless/config.toml:ro" passless-raa passless config check`.
 - [gateway.toml](gateway.toml), the gateway's (`/etc/raa-gateway/config.toml`, or
   `RAA_GATEWAY_CONFIG`): listen address, audit log, default server, idle timeout, sessions per
-  token, `allowed_origins`, `trusted_proxies`, back-off and allowlists. An `RAA_GATEWAY_*` variable
+  token, `allowed_origins`, `trusted_proxies`, `allow_private`, back-off and allowlists. An `RAA_GATEWAY_*` variable
   wins over the file (`docker run -e RAA_GATEWAY_IDLE_TIMEOUT=300 ...`). The entrypoint checks it
   before starting; `raa-gateway serve --print-config` shows the result.
 

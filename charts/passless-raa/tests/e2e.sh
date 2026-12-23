@@ -118,6 +118,7 @@ image: {repository: passless-raa, tag: smoke, pullPolicy: Never}
 encryption: {existingSecret: raa-key}
 users: [{name: alice}]
 rules: [{rpId: $rp, authenticate: allow, register: allow}]
+gateway: {allowPrivate: [$rp]}
 # The test certificate is trusted for this browser only, by key pin.
 passless:
   browserCommand: [/usr/local/bin/chromium, --headless=new, --ignore-certificate-errors-spki-list=$spki]

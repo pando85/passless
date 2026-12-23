@@ -65,8 +65,9 @@ as Markdown ([guide](firecrawl.md)).
 
 Script evaluation, network and console inspection and file access are not available on either
 ([allowlists](../../tools/raa-gateway/README.md#servers-and-allowlists)). A refused tool returns an
-error and an audit `refusal`. So does a navigation to a URL that is not `http` or `https`, or
-names the container itself (`localhost`, `127.0.0.1`): JSON-RPC error -32602.
+error and an audit `refusal`. So does a navigation to a URL that is not `http` or `https`, names the
+container itself (`localhost`, `127.0.0.1`), or is on a private network and not in the gateway's
+`allow_private`: JSON-RPC error -32602.
 
 ## Sessions
 

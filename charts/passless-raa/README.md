@@ -112,7 +112,9 @@ The gateway speaks plain HTTP. Keep it inside the cluster behind an MCP gateway,
   `kernel.apparmor_restrict_unprivileged_userns=0`.
 - **`networkPolicy.enabled: true` is recommended.** Agents open the pages they are told to, from inside your
   cluster: the policy keeps them out of private networks and the cloud's metadata service. Allow an identity
-  provider or Vault inside the cluster with `networkPolicy.extraEgress`.
+  provider or Vault inside the cluster with `networkPolicy.extraEgress`. Without it the gateway still refuses
+  to open private sites, but not a redirect to one or what a page requests by itself. To let agents open one,
+  list it in `gateway.allowPrivate`, and in `extraEgress` if the policy is on.
 - Users are separated by profile, not by process. Share a release only between users who trust each other
   ([details](https://github.com/pando85/passless/blob/master/docs/raa/security.md)).
 

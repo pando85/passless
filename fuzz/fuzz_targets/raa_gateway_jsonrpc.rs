@@ -6,7 +6,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use raa_gateway::allowlist::{Allowlist, McpServer};
-use raa_gateway::navigation::check_url;
+use raa_gateway::navigation::{AllowPrivate, check_url};
 use raa_gateway::server::{STRIPPED_CAPABILITIES, strip_client_capabilities};
 use raa_gateway::session::{Frame, frames};
 use serde_json::Value;
@@ -100,7 +100,7 @@ fn check_allowlist(server: McpServer, list: &Allowlist, message: &Value) {
                     for argument in url_arguments(server, &name) {
                         if let Some(url) = arguments.get(argument) {
                             let url = url.as_str().expect("a forwarded URL is a string");
-                            assert_eq!(check_url(url), Ok(()));
+                            assert!(check_url(url, &AllowPrivate::default()).is_ok());
                         }
                     }
                 }
@@ -138,7 +138,7 @@ fuzz_target!(|input: &[u8]| {
     }
     // Any text as a URL: the check never panics, and what it allows is an http(s) URL.
     if let Ok(text) = std::str::from_utf8(data)
-        && check_url(text).is_ok()
+        && check_url(text, &AllowPrivate::default()).is_ok()
     {
         let lower = text.trim_matches(|c: char| c <= ' ').to_ascii_lowercase();
         assert!(!lower.starts_with("file:") && !lower.starts_with("javascript:"));

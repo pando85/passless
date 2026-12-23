@@ -346,3 +346,45 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("must be an https URL"));
 }
+
+/// A profile the daemon does not have is reported when the token is created, not only when an agent
+/// connects.
+#[test]
+fn token_create_warns_about_an_unknown_profile() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let passless = dir.path().join("passless");
+    std::fs::write(
+        &passless,
+        "#!/bin/sh\n[ \"$*\" = 'agent-admin profile list' ] || exit 1\n\
+         echo '{\"version\":1,\"status\":\"ok\",\"data\":{\"total\":2,\"profiles\":[\
+         {\"profile_id\":\"alice\",\"enabled\":true,\"mode\":\"same-user\"},\
+         {\"profile_id\":\"old\",\"enabled\":false,\"mode\":\"same-user\"}]}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&passless, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let create = |profile: &str, passless: &std::path::Path| {
+        let output = Command::new(BIN)
+            .args([
+                "token",
+                "create",
+                "--id",
+                &format!("t-{profile}"),
+                "--profile",
+                profile,
+            ])
+            .arg("--tokens")
+            .arg(dir.path().join(format!("{profile}.toml")))
+            .env("RAA_GATEWAY_PASSLESS", passless)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim().len(), 43);
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert_eq!(create("alice", &passless), "");
+    assert!(create("bob", &passless).contains("no profile 'bob'"));
+    assert!(create("old", &passless).contains("no profile 'old'"));
+    // Without a daemon there is nothing to compare with.
+    assert_eq!(create("carol", std::path::Path::new("/bin/false")), "");
+}

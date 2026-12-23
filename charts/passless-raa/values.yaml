@@ -129,6 +129,11 @@ gateway:
   allowedOrigins: []
   ## Addresses or networks of the reverse proxies whose X-Forwarded-For is believed
   trustedProxies: []
+  ## Private sites that agents may open: addresses, networks, or host names with their subdomains. Others
+  ## are refused, such as the cluster's Services. `networkPolicy` also covers what a page itself requests.
+  allowPrivate: []
+  # - 10.20.0.0/16
+  # - wiki.corp.example
   ## TOML added to gateway.toml, e.g. [backoff] and [allowlist]
   extraConfig: ""
 
@@ -255,7 +260,10 @@ networkPolicy:
     - 100.64.0.0/10
     - 169.254.0.0/16
     - 172.16.0.0/12
+    - 192.0.0.0/24
     - 192.168.0.0/16
+    - 198.18.0.0/15
+    - 240.0.0.0/4
   blockedNetworks6:
     - fc00::/7
     - fe80::/10

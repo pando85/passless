@@ -132,7 +132,7 @@ raa_run() {
 		-v "$work/config.toml:/etc/passless/config.toml:ro" \
 		-v "$keys/deploy:/run/secrets/raa_pass_ssh_key:ro" \
 		-v "$keys/gpg-passkeys.asc:/run/secrets/raa_pass_gpg_key:ro" \
-		-e RAA_BACKEND=pass -e RAA_PASS_GIT_URL="$git_url" \
+		-e RAA_BACKEND=pass -e RAA_PASS_GIT_URL="$git_url" -e RAA_GATEWAY_ALLOW_PRIVATE="$rp_id" \
 		--name "$name" "$@"
 }
 
