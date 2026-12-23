@@ -73,14 +73,14 @@ if [ "${SMOKE_SKIP_BUILD:-0}" != 1 ]; then
 	docker build -q -f "$repo/contrib/raa/smoke/rp.Dockerfile" -t "$rp_image" "$repo" >/dev/null
 fi
 
-say "TLS: a CA for Kanidm, and the relying party's (tests/agent-e2e/lib/tls.js)"
+say "TLS: a CA for Kanidm and Vault, and the relying party's (tests/agent-e2e/lib/tls.js)"
 mkdir -m 755 "$work/idp" "$work/rp"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=RAA smoke CA" \
 	-keyout "$work/ca.key" -out "$work/idp/ca.pem" 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=idp.test \
 	-keyout "$work/idp/key.pem" -out "$work/idp.csr" 2>/dev/null
 openssl x509 -req -in "$work/idp.csr" -CA "$work/idp/ca.pem" -CAkey "$work/ca.key" -CAcreateserial -days 2 \
-	-out "$work/idp/leaf.pem" -extfile <(printf '%s\n' subjectAltName=DNS:idp.test \
+	-out "$work/idp/leaf.pem" -extfile <(printf '%s\n' subjectAltName=DNS:idp.test,DNS:vault.test \
 	extendedKeyUsage=serverAuth keyUsage=critical,digitalSignature basicConstraints=critical,CA:FALSE) 2>/dev/null
 cat "$work/idp/leaf.pem" "$work/idp/ca.pem" >"$work/idp/chain.pem"
 spki=$(AGENT_E2E_TLS_DIR=$work/rp node -p "require('$repo/tests/agent-e2e/lib/tls.js').ensureTestTls().spki.join(',')")
@@ -112,8 +112,9 @@ export USERS
 sub() { node -p "JSON.parse(process.env.USERS)['$1'].sub"; }
 
 say "Vault: JWT login with Kanidm's access tokens, one folder per user"
-# The RAA container shares its network, as beside a Vault agent: Passless wants HTTPS or loopback.
+# Passless connects over HTTPS, with the certificate of the private CA; plain HTTP is for the setup.
 start vault --network-alias raa.test --cap-add IPC_LOCK -e VAULT_DEV_ROOT_TOKEN_ID=root \
+	-v "$work/idp:/tls:ro" -e VAULT_LOCAL_CONFIG='{"listener": {"tcp": {"address": "0.0.0.0:8443", "tls_cert_file": "/tls/chain.pem", "tls_key_file": "/tls/key.pem"}}}' \
 	-p 127.0.0.1::8200 -p 127.0.0.1::8080 "$vault_image"
 RAA_URL=http://127.0.0.1:$(port vault 8080)
 VAULT_URL=http://127.0.0.1:$(port vault 8200)
@@ -135,7 +136,7 @@ state_dir = "/data/agent-state"
 acknowledge_same_user_registration = ["alice", "bob"]
 
 [agents.vault]
-address = "http://127.0.0.1:8200"
+address = "https://vault.test:8443"
 role = "passless"
 EOT
 	for user in alice bob; do

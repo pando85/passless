@@ -154,8 +154,8 @@ passless:
 ## values `users`, `rules`, `oidc`, `vault`, `firecrawl`, `gateway` and `passless` are then ignored.
 existingConfigMap: ""
 
-## CA certificates (PEM bundle) for the identity provider and Vault, instead of the system's. The
-## browser does not use them.
+## CA certificates (PEM bundle) for the identity provider, Vault and Firecrawl. They replace the system's: include
+## the CA of each one you use, also the public ones. The browser does not use them.
 caBundle:
   configMap: ""
   key: ca.crt
@@ -270,10 +270,13 @@ networkPolicy:
   # - namespaceSelector:
   #     matchLabels:
   #       kubernetes.io/metadata.name: agentgateway-system
-  ## Networks the pod cannot reach, such as the cluster's and the cloud's metadata service
+  ## Networks the pod cannot reach, such as the cluster's and the cloud's metadata service.
+  ## 168.63.129.16 is Azure's platform address. The networks in 64:ff9b::/96 are the private IPv4 ones
+  ## through NAT64: open an identity provider or Vault reached that way with extraEgress.
   blockedNetworks:
     - 10.0.0.0/8
     - 100.64.0.0/10
+    - 168.63.129.16/32
     - 169.254.0.0/16
     - 172.16.0.0/12
     - 192.0.0.0/24
@@ -281,6 +284,12 @@ networkPolicy:
     - 198.18.0.0/15
     - 240.0.0.0/4
   blockedNetworks6:
+    - 64:ff9b::a00:0/104
+    - 64:ff9b::6440:0/106
+    - 64:ff9b::a83f:8110/128
+    - 64:ff9b::a9fe:0/112
+    - 64:ff9b::ac10:0/108
+    - 64:ff9b::c0a8:0/112
     - fc00::/7
     - fe80::/10
   ## Further egress rules, for services inside the cluster such as an identity provider or Vault. Use the
