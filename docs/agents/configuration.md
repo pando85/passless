@@ -55,9 +55,8 @@ A further request for a browser waits for that launch at most 40 seconds, and is
 A live session holds no connection, but each uses a process and some open files of the daemon. Close
 to the daemon's limit of open files (`LimitNOFILE`, 1024 in `passless-agent.service`) new sessions and
 browsers are refused as `busy` and agent connections wait, also those of MCP servers to the
-[relay](browser-tools.md#pipe-mode): the rest is kept for administrative
-requests. For hundreds of sessions, raise the limit. `max_concurrent_sessions` bounds the sessions of
-a profile.
+[relay](browser-tools.md#pipe-mode): the rest is kept for administrative requests. For hundreds of
+sessions, raise the limit. `max_concurrent_sessions` bounds the sessions of a profile.
 
 `[agents.firecrawl]` lets agents read pages behind a sign-in as Markdown, through a Firecrawl server
 that receives the session cookies ([Reading signed-in pages](browser-tools.md#reading-signed-in-pages)).
