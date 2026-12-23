@@ -379,7 +379,8 @@ fn handles_and_their_key_do_not_leak() {
             break rest.trim_end().strip_suffix("/mcp").unwrap().to_string();
         }
     };
-    let environment = std::fs::read(format!("/proc/{}/environ", child.0.id())).unwrap();
+    let environment = std::fs::read(format!("/proc/{}/environ", child.0.id()));
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", child.0.id())).unwrap();
     let request = |method: &str, header: &str, body: &str| {
         let mut stream = TcpStream::connect(&addr).unwrap();
         let head = format!(
@@ -428,8 +429,22 @@ fn handles_and_their_key_do_not_leak() {
     assert!(!log.contains(&handle[..8]), "{log}");
     assert!(!log.contains(HANDLE_KEY));
 
-    assert!(!environment.is_empty());
-    assert!(!String::from_utf8_lossy(&environment).contains(HANDLE_KEY));
+    // Closed to the user's other processes. Root can read it, but the key is wiped.
+    match environment {
+        Ok(environment) => {
+            assert_eq!(unsafe { libc::geteuid() }, 0, "readable");
+            assert!(!String::from_utf8_lossy(&environment).contains(HANDLE_KEY));
+        }
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
+    }
+    let core = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max core file size"))
+        .unwrap();
+    assert_eq!(
+        core.split_whitespace().collect::<Vec<_>>(),
+        ["0", "0", "bytes"]
+    );
     for name in ["env-mcp", "env-profile"] {
         let environment = std::fs::read_to_string(path(name)).unwrap();
         assert!(environment.contains("RAA_GATEWAY_PEER_ADDRESS=10.0.0.7"));

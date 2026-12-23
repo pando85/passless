@@ -171,6 +171,9 @@ struct Gateway {
     audit: Audit,
     backoff: Backoff,
     sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
+    /// Sessions whose wrapper is ending: no request finds them, but the daemon still counts them. Locked
+    /// after `sessions` when both are held.
+    ending: Mutex<Vec<Arc<Session>>>,
     /// Sessions being started, per token: counted against the limits while their wrapper is
     /// spawned outside the `sessions` lock. Locked after `sessions` when both are held.
     starting: Mutex<HashMap<String, usize>>,
@@ -256,6 +259,7 @@ pub async fn serve(
         config,
         audit,
         sessions: Mutex::new(HashMap::new()),
+        ending: Mutex::default(),
         starting: Mutex::new(HashMap::new()),
         stores: Stores::default(),
         readiness: Readiness::default(),
@@ -287,7 +291,8 @@ pub async fn serve(
     reaper.abort();
     keys.abort();
     watcher.abort();
-    let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
+    let mut sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
+    sessions.extend(gateway.lock_ending().iter().cloned());
     for session in sessions {
         gateway.end(&session, EndReason::Shutdown).await;
     }
@@ -299,6 +304,10 @@ pub async fn serve(
 impl Gateway {
     fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<SessionKey, Arc<Session>>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_ending(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Session>>> {
+        self.ending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn lock_starting(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
@@ -347,6 +356,7 @@ impl Gateway {
             token_id: principal.token_id.clone(),
         };
         let replaced = replaced.and_then(|key| sessions.remove(&key));
+        self.lock_ending().extend(replaced.clone());
         // Released before the reservation can be dropped, which locks `starting`.
         drop(starting);
         Ok((reservation, replaced))
@@ -406,17 +416,39 @@ impl Gateway {
         }
     }
 
-    async fn finish(&self, session: &Arc<Session>, reason: EndReason) {
-        {
-            let (mut sessions, key) = (self.lock_sessions(), SessionKey::of(session));
-            if sessions
-                .get(&key)
-                .is_some_and(|known| Arc::ptr_eq(known, session))
-            {
-                sessions.remove(&key);
-            }
+    /// Forget a session whose wrapper is about to end.
+    fn retire(&self, session: &Session) {
+        let mut sessions = self.lock_sessions();
+        if let Some(session) = sessions.remove(&SessionKey::of(session)) {
+            self.lock_ending().push(session);
         }
+    }
+
+    /// Before a new session of `user` starts, wait for their sessions that are ending, if together they
+    /// are over the limit: the profile may allow no more either, and would refuse the new browser.
+    async fn wait_for_ending(&self, user: &Principal) {
+        let mine = |session: &&Arc<Session>| session.principal.token_id == user.token_id;
+        let ending: Vec<_> = {
+            let sessions = self.lock_sessions();
+            let ending: Vec<_> = self.lock_ending().iter().filter(mine).cloned().collect();
+            // The new one is among them.
+            let starting = self.lock_starting().get(&user.token_id).copied();
+            let live = sessions.values().filter(mine).count() + starting.unwrap_or(0);
+            if live + ending.len() <= self.config.max_sessions_per_token {
+                return;
+            }
+            ending
+        };
+        let grace = self.config.shutdown_grace;
+        for session in ending {
+            session.wait_gone(grace).await;
+        }
+    }
+
+    async fn finish(&self, session: &Arc<Session>, reason: EndReason) {
+        self.retire(session);
         if !session.mark_closed() {
+            session.wait_gone(self.config.shutdown_grace).await;
             return;
         }
         log::info!(
@@ -434,6 +466,8 @@ impl Gateway {
             reason.as_str(),
         );
         session.shutdown(self.config.shutdown_grace).await;
+        self.lock_ending()
+            .retain(|ending| !Arc::ptr_eq(ending, session));
         self.close_store(&session.principal).await;
     }
 
@@ -454,12 +488,15 @@ impl Gateway {
             .await;
     }
 
-    /// End the sessions of static tokens that are gone. Nobody waits for it: a request must not show, by
-    /// its time, whether the session it names exists.
+    /// End the sessions of static tokens that are gone. The request that notices does not wait for it: it
+    /// must not show, by its time, whether the session it names exists. Opening a session does
+    /// ([`Self::wait_for_ending`]).
     fn end_revoked(self: &Arc<Self>, tokens: &TokenFile) {
         let sessions: Vec<_> = self.lock_sessions().values().cloned().collect();
         for session in sessions {
             if tokens.revoked(&session.principal) {
+                // Now: this request may go on to open a session.
+                self.retire(&session);
                 let gateway = self.clone();
                 tokio::spawn(async move { gateway.end(&session, EndReason::Revoked).await });
             }
@@ -742,6 +779,7 @@ impl Gateway {
         if let Some(replaced) = replaced {
             self.end(&replaced, EndReason::Replaced).await;
         }
+        self.wait_for_ending(user).await;
         if !self.open_store(user, token, None).await {
             drop(reservation);
             self.close_store(user).await;

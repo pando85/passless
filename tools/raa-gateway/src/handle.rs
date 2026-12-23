@@ -192,7 +192,7 @@ impl Key {
         if bytes.len() != KEY_LEN {
             return Err(format!("{name} must be {}", Self::EXPECTED));
         }
-        let mut distinct = bytes.to_vec();
+        let mut distinct = bytes.clone();
         distinct.sort_unstable();
         distinct.dedup();
         if distinct.len() < MIN_DISTINCT_BYTES {
@@ -228,6 +228,24 @@ fn octets(address: IpAddr) -> Vec<u8> {
     }
 }
 
+/// Keep this process's memory and environment from the other processes of its user: no core dump, no
+/// `ptrace`, no `/proc/<pid>/environ`. A wrapper that it starts is as usual again, but for core dumps.
+pub fn forbid_dumps() -> std::io::Result<()> {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit(2) only reads the struct it is given, and prctl(2) gets integers.
+    let failed = unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &none) != 0
+            || libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
+    };
+    if failed {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Move the keys out of the environment, so that no process started later inherits them and
 /// `/proc/<pid>/environ` no longer shows them.
 ///
@@ -235,8 +253,10 @@ fn octets(address: IpAddr) -> Vec<u8> {
 /// No other thread may be running: call it first in `main`.
 pub unsafe fn take_env_keys() -> EnvKeys {
     [KEY_ENV, PREVIOUS_KEY_ENV].map(|name| {
-        let value = std::env::var_os(name)
-            .map(|value| Zeroizing::new(value.to_string_lossy().into_owned()));
+        let value = std::env::var_os(name).map(|value| {
+            let bytes = Zeroizing::new(value.into_encoded_bytes());
+            Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned())
+        });
         let c_name = std::ffi::CString::new(name).expect("no NUL in the name");
         // SAFETY: single-threaded (the caller's contract), and `getenv` points at the NUL-terminated
         // value in this process's own environment block.

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 /// After a forced SIGTERM, how long the wrapper has before SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(2);
@@ -152,6 +152,8 @@ pub struct Session {
     child: Mutex<Option<Child>>,
     last_used: StdMutex<Instant>,
     closed: AtomicBool,
+    /// [`Self::shutdown`] has ended the wrapper.
+    gone: watch::Sender<bool>,
 }
 
 impl Session {
@@ -209,6 +211,7 @@ impl Session {
             child: Mutex::new(Some(child)),
             last_used: StdMutex::new(Instant::now()),
             closed: AtomicBool::new(false),
+            gone: watch::Sender::new(false),
         })
     }
 
@@ -386,6 +389,21 @@ impl Session {
     pub async fn shutdown(&self, grace: Duration) {
         self.end(grace).await;
         self.remove_workdir();
+        self.gone.send_replace(true);
+    }
+
+    /// Wait until [`Self::shutdown`], which another task runs with the same `grace`, is done; no longer
+    /// than it may take.
+    pub async fn wait_gone(&self, grace: Duration) {
+        let mut gone = self.gone.subscribe();
+        // For its standard input, its exit, SIGTERM and SIGKILL.
+        let limit = 2 * (grace + KILL_GRACE);
+        if tokio::time::timeout(limit, gone.wait_for(|gone| *gone))
+            .await
+            .is_err()
+        {
+            log::warn!("session {}: its wrapper may still run", short(&self.id));
+        }
     }
 
     async fn end(&self, grace: Duration) {
