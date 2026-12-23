@@ -15,6 +15,7 @@ use crate::audit::{Audit, Event, Extra};
 use crate::backoff::{
     Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
 };
+use crate::handle::{Handles, Place};
 use crate::oidc::{Oidc, Refused};
 use crate::ready::Readiness;
 use crate::refusals::{NO_CREDENTIALS, WINDOW};
@@ -36,10 +37,6 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand::RngCore;
-use rand::rngs::OsRng;
 use serde_json::Value;
 use tokio::net::TcpListener;
 
@@ -50,10 +47,6 @@ pub const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 /// MCP server negotiated. Later, sessionless revisions get `400` with a non-JSON-RPC body, on
 /// which their clients fall back to `initialize`.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2025-06-18", "2025-11-25"];
-/// Random bytes in a session ID.
-const SESSION_ID_BYTES: usize = 32;
-/// Session IDs carry at least 128 random bits.
-const _: () = assert!(SESSION_ID_BYTES * 8 >= 128);
 /// Largest accepted request body.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// Largest wrapper line inspected (screenshots arrive base64-encoded).
@@ -91,6 +84,7 @@ pub struct ServeConfig {
     /// Identity providers whose access tokens are accepted besides the static tokens.
     pub oidc: Oidc,
     pub wrapper: Wrapper,
+    pub handles: Handles,
     /// The daemon's administrative socket, watched for `/readyz`.
     pub daemon_socket: PathBuf,
     /// The server of tokens that do not name one.
@@ -110,11 +104,76 @@ pub struct ServeConfig {
     pub max_line: usize,
 }
 
+/// A session is found only by its user and its handle's ID together, so that another user's handle takes
+/// the same path as one that never existed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    user: String,
+    id: String,
+}
+
+impl SessionKey {
+    fn new(user: &Principal, id: &str) -> Self {
+        Self {
+            user: user.external(),
+            id: id.to_string(),
+        }
+    }
+
+    fn of(session: &Session) -> Self {
+        Self::new(&session.principal, &session.id)
+    }
+}
+
+/// Why no session was opened.
+#[derive(Debug, Clone, Copy)]
+enum NotOpened {
+    /// The user's sessions are at their limit, and all busy.
+    UserLimit,
+    GatewayLimit,
+    /// The user's passkey store cannot be opened.
+    Store,
+    Spawn,
+}
+
+impl NotOpened {
+    /// As audited.
+    fn event(self) -> (Event, &'static str) {
+        match self {
+            Self::UserLimit => (Event::Refusal, "session_limit"),
+            Self::GatewayLimit => (Event::Refusal, "gateway_session_limit"),
+            Self::Store => (Event::SessionStart, "unlock_failed"),
+            Self::Spawn => (Event::SessionStart, "spawn_failed"),
+        }
+    }
+
+    fn response(self) -> Response {
+        match self {
+            Self::UserLimit => plain(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many sessions for this token",
+            ),
+            Self::GatewayLimit => plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many sessions on this gateway",
+            ),
+            Self::Store => plain(
+                StatusCode::BAD_GATEWAY,
+                "your passkey store cannot be opened; ask the operator of this gateway",
+            ),
+            Self::Spawn => plain(StatusCode::BAD_GATEWAY, "cannot start the MCP server"),
+        }
+    }
+}
+
 struct Gateway {
     config: ServeConfig,
     audit: Audit,
     backoff: Backoff,
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
+    /// Sessions whose wrapper is ending: no request finds them, but the daemon still counts them. Locked
+    /// after `sessions` when both are held.
+    ending: Mutex<Vec<Arc<Session>>>,
     /// Sessions being started, per token: counted against the limits while their wrapper is
     /// spawned outside the `sessions` lock. Locked after `sessions` when both are held.
     starting: Mutex<HashMap<String, usize>>,
@@ -200,6 +259,7 @@ pub async fn serve(
         config,
         audit,
         sessions: Mutex::new(HashMap::new()),
+        ending: Mutex::default(),
         starting: Mutex::new(HashMap::new()),
         stores: Stores::default(),
         readiness: Readiness::default(),
@@ -231,7 +291,8 @@ pub async fn serve(
     reaper.abort();
     keys.abort();
     watcher.abort();
-    let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
+    let mut sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
+    sessions.extend(gateway.lock_ending().iter().cloned());
     for session in sessions {
         gateway.end(&session, EndReason::Shutdown).await;
     }
@@ -241,8 +302,12 @@ pub async fn serve(
 }
 
 impl Gateway {
-    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Session>>> {
+    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<SessionKey, Arc<Session>>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_ending(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Session>>> {
+        self.ending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn lock_starting(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
@@ -256,68 +321,61 @@ impl Gateway {
     fn reserve(
         &self,
         principal: &Principal,
-    ) -> Result<(Reservation<'_>, Option<Arc<Session>>), Response> {
-        let refusal = {
-            let mut sessions = self.lock_sessions();
-            let mut starting = self.lock_starting();
-            let mine = sessions
-                .values()
-                .filter(|session| session.principal.token_id == principal.token_id)
-                .count()
-                + starting.get(&principal.token_id).copied().unwrap_or(0);
-            let full = mine >= self.config.max_sessions_per_token;
-            let replaced = full
-                .then(|| {
-                    sessions
-                        .values()
-                        .filter(|session| session.principal.token_id == principal.token_id)
-                        // Not one that is still initializing.
-                        .filter(|session| session.protocol_version().is_some())
-                        .filter_map(|session| Some((session.idle_for()?, session)))
-                        .max_by_key(|(idle, _)| *idle)
-                        .map(|(_, session)| session.id.clone())
-                })
-                .flatten();
-            let all =
-                sessions.len() + starting.values().sum::<usize>() - usize::from(replaced.is_some());
-            if full && replaced.is_none() {
-                (
-                    "session_limit",
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many sessions for this token",
-                )
-            } else if all >= self.config.max_sessions {
-                (
-                    "gateway_session_limit",
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "too many sessions on this gateway",
-                )
-            } else {
-                *starting.entry(principal.token_id.clone()).or_default() += 1;
-                let reservation = Reservation {
-                    gateway: self,
-                    token_id: principal.token_id.clone(),
-                };
-                let replaced = replaced.and_then(|id| sessions.remove(&id));
-                // Released before the reservation can be dropped, which locks `starting`.
-                drop(starting);
-                return Ok((reservation, replaced));
-            }
+    ) -> Result<(Reservation<'_>, Option<Arc<Session>>), NotOpened> {
+        let mut sessions = self.lock_sessions();
+        let mut starting = self.lock_starting();
+        let mine = sessions
+            .values()
+            .filter(|session| session.principal.token_id == principal.token_id)
+            .count()
+            + starting.get(&principal.token_id).copied().unwrap_or(0);
+        let full = mine >= self.config.max_sessions_per_token;
+        let replaced = full
+            .then(|| {
+                sessions
+                    .values()
+                    .filter(|session| session.principal.token_id == principal.token_id)
+                    // Not one that is still initializing.
+                    .filter(|session| session.protocol_version().is_some())
+                    .filter_map(|session| Some((session.idle_for()?, session)))
+                    .max_by_key(|(idle, _)| *idle)
+                    .map(|(_, session)| SessionKey::of(session))
+            })
+            .flatten();
+        let all =
+            sessions.len() + starting.values().sum::<usize>() - usize::from(replaced.is_some());
+        if full && replaced.is_none() {
+            return Err(NotOpened::UserLimit);
+        }
+        if all >= self.config.max_sessions {
+            return Err(NotOpened::GatewayLimit);
+        }
+        *starting.entry(principal.token_id.clone()).or_default() += 1;
+        let reservation = Reservation {
+            gateway: self,
+            token_id: principal.token_id.clone(),
         };
-        let (outcome, status, message) = refusal;
-        self.audit.log(
-            Event::Refusal,
-            Some(&principal.token_id),
-            None,
-            Some("initialize"),
-            None,
-            outcome,
-        );
-        Err(plain(status, message))
+        let replaced = replaced.and_then(|key| sessions.remove(&key));
+        self.lock_ending().extend(replaced.clone());
+        // Released before the reservation can be dropped, which locks `starting`.
+        drop(starting);
+        Ok((reservation, replaced))
     }
 
-    fn find(&self, id: &str) -> Option<Arc<Session>> {
-        self.lock_sessions().get(id).cloned()
+    /// The live session of `user` that `handle` names. A handle that is forged, another user's or whose
+    /// session ended is like one that never existed.
+    fn find(&self, user: &Principal, handle: &str) -> Option<Arc<Session>> {
+        let id = match self.config.handles.locate(user, handle)? {
+            Place::Here { id } => id,
+            // Not reached yet: gateways do not forward requests to each other.
+            Place::Peer(_) => return None,
+        };
+        let session = self
+            .lock_sessions()
+            .get(&SessionKey::new(user, &id))
+            .cloned();
+        // The same user with another token, profile or server has other sessions.
+        session.filter(|session| session.principal == *user && !session.is_closed())
     }
 
     async fn load_tokens(&self) -> Result<TokenFile, Response> {
@@ -358,17 +416,39 @@ impl Gateway {
         }
     }
 
-    async fn finish(&self, session: &Arc<Session>, reason: EndReason) {
-        {
-            let mut sessions = self.lock_sessions();
-            if sessions
-                .get(&session.id)
-                .is_some_and(|known| Arc::ptr_eq(known, session))
-            {
-                sessions.remove(&session.id);
-            }
+    /// Forget a session whose wrapper is about to end.
+    fn retire(&self, session: &Session) {
+        let mut sessions = self.lock_sessions();
+        if let Some(session) = sessions.remove(&SessionKey::of(session)) {
+            self.lock_ending().push(session);
         }
+    }
+
+    /// Before a new session of `user` starts, wait for their sessions that are ending, if together they
+    /// are over the limit: the profile may allow no more either, and would refuse the new browser.
+    async fn wait_for_ending(&self, user: &Principal) {
+        let mine = |session: &&Arc<Session>| session.principal.token_id == user.token_id;
+        let ending: Vec<_> = {
+            let sessions = self.lock_sessions();
+            let ending: Vec<_> = self.lock_ending().iter().filter(mine).cloned().collect();
+            // The new one is among them.
+            let starting = self.lock_starting().get(&user.token_id).copied();
+            let live = sessions.values().filter(mine).count() + starting.unwrap_or(0);
+            if live + ending.len() <= self.config.max_sessions_per_token {
+                return;
+            }
+            ending
+        };
+        let grace = self.config.shutdown_grace;
+        for session in ending {
+            session.wait_gone(grace).await;
+        }
+    }
+
+    async fn finish(&self, session: &Arc<Session>, reason: EndReason) {
+        self.retire(session);
         if !session.mark_closed() {
+            session.wait_gone(self.config.shutdown_grace).await;
             return;
         }
         log::info!(
@@ -386,6 +466,8 @@ impl Gateway {
             reason.as_str(),
         );
         session.shutdown(self.config.shutdown_grace).await;
+        self.lock_ending()
+            .retain(|ending| !Arc::ptr_eq(ending, session));
         self.close_store(&session.principal).await;
     }
 
@@ -406,6 +488,21 @@ impl Gateway {
             .await;
     }
 
+    /// End the sessions of static tokens that are gone. The request that notices does not wait for it: it
+    /// must not show, by its time, whether the session it names exists. Opening a session does
+    /// ([`Self::wait_for_ending`]).
+    fn end_revoked(self: &Arc<Self>, tokens: &TokenFile) {
+        let sessions: Vec<_> = self.lock_sessions().values().cloned().collect();
+        for session in sessions {
+            if tokens.revoked(&session.principal) {
+                // Now: this request may go on to open a session.
+                self.retire(&session);
+                let gateway = self.clone();
+                tokio::spawn(async move { gateway.end(&session, EndReason::Revoked).await });
+            }
+        }
+    }
+
     /// Open the user's passkey store with the token of this request, if their provider is set to:
     /// always for a new session (`None`), else when it was opened a while ago.
     ///
@@ -413,10 +510,10 @@ impl Gateway {
     async fn open_store(
         self: &Arc<Self>,
         principal: &Principal,
-        headers: &HeaderMap,
+        token: Option<&str>,
         session: Option<&Arc<Session>>,
     ) -> bool {
-        let Some(token) = bearer(headers).filter(|_| principal.unlocks_store()) else {
+        let Some(token) = token.filter(|_| principal.unlocks_store()) else {
             return true;
         };
         let (gateway, principal, token) = (self.clone(), principal.clone(), token.to_string());
@@ -471,8 +568,7 @@ impl Gateway {
         }
     }
 
-    /// Authenticate a request. A session named in the request whose token has been revoked is
-    /// ended first, whoever sends the request.
+    /// Authenticate a request.
     ///
     /// A client in back-off gets `429` without its token being looked at. A wrong bearer token
     /// counts towards the back-off; a missing one (e.g. a client discovering how to authorize)
@@ -481,7 +577,6 @@ impl Gateway {
         self: &Arc<Self>,
         client: ClientKey,
         headers: &HeaderMap,
-        session_id: Option<&str>,
     ) -> Result<Principal, Response> {
         let client_text = client.to_string();
         // Access tokens stay out of the back-off, in both directions. It slows down guessing, and a
@@ -516,11 +611,7 @@ impl Gateway {
             return Err(throttle(throttled));
         }
         let tokens = self.load_tokens().await?;
-        if let Some(session) = session_id.and_then(|id| self.find(id))
-            && tokens.revoked(&session.principal)
-        {
-            self.end(&session, EndReason::Revoked).await;
-        }
+        self.end_revoked(&tokens);
         let presented = bearer(headers);
         // Check, verify and count under one lock: concurrent guesses cannot all pass the check
         // before the first failure is counted. Missing or non-Bearer credentials do not count.
@@ -650,25 +741,23 @@ impl Gateway {
         self: &Arc<Self>,
         peer: SocketAddr,
         headers: &HeaderMap,
-        session_id: Option<&str>,
     ) -> Result<Principal, Response> {
         self.check_origin(headers)?;
         let client = self.client(peer, headers);
-        self.authenticate(client, headers, session_id).await
+        self.authenticate(client, headers).await
     }
 
-    /// The caller's session, or `404` if it is unknown or belongs to another token; `400` if the
+    /// The caller's session, or `404` if [`Self::find`] knows none; `400` if the
     /// request names a protocol version the session does not speak.
     fn owned_session(
         &self,
         principal: &Principal,
-        session_id: &str,
+        handle: &str,
         headers: &HeaderMap,
     ) -> Result<Arc<Session>, Response> {
-        let session = match self.find(session_id) {
-            Some(session) if session.principal == *principal && !session.is_closed() => session,
-            _ => return Err(plain(StatusCode::NOT_FOUND, "unknown session")),
-        };
+        let session = self
+            .find(principal, handle)
+            .ok_or_else(|| plain(StatusCode::NOT_FOUND, "unknown session"))?;
         check_protocol_version(headers, session.protocol_version())?;
         Ok(session)
     }
@@ -678,75 +767,63 @@ impl Gateway {
         principal.server.unwrap_or(self.config.server)
     }
 
-    async fn initialize(
+    /// Open a session for `user`: a place within the limits, their passkey store and a wrapper, which
+    /// still needs [`Self::handshake`]. `token` is the user's access token, for the store.
+    async fn open(
         self: &Arc<Self>,
-        principal: Principal,
-        headers: &HeaderMap,
+        user: &Principal,
+        token: Option<&str>,
+    ) -> Result<Arc<Session>, NotOpened> {
+        let (reservation, replaced) = self.reserve(user)?;
+        // Ended first: the daemon limits a profile's sessions too.
+        if let Some(replaced) = replaced {
+            self.end(&replaced, EndReason::Replaced).await;
+        }
+        self.wait_for_ending(user).await;
+        if !self.open_store(user, token, None).await {
+            drop(reservation);
+            self.close_store(user).await;
+            return Err(NotOpened::Store);
+        }
+        // Spawned without the sessions lock: other sessions are served meanwhile.
+        let spawned = Session::spawn(
+            self.config.handles.issue(user),
+            user.clone(),
+            self.server_of(user),
+            &self.config.wrapper,
+            self.config.max_line,
+        );
+        match spawned {
+            Ok(session) => {
+                let session = Arc::new(session);
+                self.lock_sessions()
+                    .insert(SessionKey::of(&session), session.clone());
+                drop(reservation);
+                Ok(session)
+            }
+            Err(e) => {
+                drop(reservation);
+                self.close_store(user).await;
+                log::error!(
+                    "cannot start {}: {e}",
+                    self.config.wrapper.program.display()
+                );
+                Err(NotOpened::Spawn)
+            }
+        }
+    }
+
+    /// Initialize the wrapper of a new session with `message`, an `initialize` request. The session ends
+    /// unless the answer is a result.
+    async fn handshake(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
         mut message: Value,
         id: Value,
-    ) -> Response {
+    ) -> Result<Value, BridgeError> {
         strip_client_capabilities(&mut message);
-        let session = {
-            let (reservation, replaced) = match self.reserve(&principal) {
-                Ok(reserved) => reserved,
-                Err(response) => return response,
-            };
-            // Ended first: the daemon limits a profile's sessions too.
-            if let Some(replaced) = replaced {
-                self.end(&replaced, EndReason::Replaced).await;
-            }
-            if !self.open_store(&principal, headers, None).await {
-                drop(reservation);
-                self.close_store(&principal).await;
-                self.audit.log(
-                    Event::SessionStart,
-                    Some(&principal.token_id),
-                    None,
-                    Some("initialize"),
-                    None,
-                    "unlock_failed",
-                );
-                return plain(
-                    StatusCode::BAD_GATEWAY,
-                    "your passkey store cannot be opened; ask the operator of this gateway",
-                );
-            }
-            let id = new_session_id();
-            // Spawned without the sessions lock: other sessions are served meanwhile.
-            let spawned = Session::spawn(
-                id.clone(),
-                principal.clone(),
-                self.server_of(&principal),
-                &self.config.wrapper,
-                self.config.max_line,
-            );
-            match spawned {
-                Ok(session) => {
-                    let session = Arc::new(session);
-                    self.lock_sessions().insert(id, session.clone());
-                    drop(reservation);
-                    session
-                }
-                Err(e) => {
-                    drop(reservation);
-                    self.close_store(&principal).await;
-                    log::error!(
-                        "cannot start {}: {e}",
-                        self.config.wrapper.program.display()
-                    );
-                    self.audit.log(
-                        Event::SessionStart,
-                        Some(&principal.token_id),
-                        None,
-                        Some("initialize"),
-                        None,
-                        "spawn_failed",
-                    );
-                    return plain(StatusCode::BAD_GATEWAY, "cannot start the MCP server");
-                }
-            }
-        };
-        let result = self.forward(&session, message, id).await;
+        let principal = &session.principal;
+        let result = self.forward(session, message, id).await;
         let outcome = match &result {
             Ok(response) if response.get("result").is_some() => "ok",
             Ok(_) => "error",
@@ -765,7 +842,7 @@ impl Gateway {
                 ..Extra::default()
             },
         );
-        match result {
+        match &result {
             Ok(response) if outcome == "ok" => {
                 if let Some(version) = response
                     .pointer("/result/protocolVersion")
@@ -781,20 +858,46 @@ impl Gateway {
                     session.server,
                     session.pid()
                 );
-                let mut response = json_response(StatusCode::OK, &response);
-                if let Ok(value) = HeaderValue::from_str(&session.id) {
+            }
+            _ => self.end(session, EndReason::InitializeFailed).await,
+        }
+        result
+    }
+
+    /// A client's `initialize`: open a session and answer with its handle.
+    async fn initialize(
+        self: &Arc<Self>,
+        principal: Principal,
+        headers: &HeaderMap,
+        message: Value,
+        id: Value,
+    ) -> Response {
+        let session = match self.open(&principal, bearer(headers)).await {
+            Ok(session) => session,
+            Err(reason) => {
+                let (event, outcome) = reason.event();
+                self.audit.log(
+                    event,
+                    Some(&principal.token_id),
+                    None,
+                    Some("initialize"),
+                    None,
+                    outcome,
+                );
+                return reason.response();
+            }
+        };
+        match self.handshake(&session, message, id).await {
+            Ok(answer) => {
+                let mut response = json_response(StatusCode::OK, &answer);
+                if answer.get("result").is_some()
+                    && let Ok(value) = HeaderValue::from_str(&session.handle)
+                {
                     response.headers_mut().insert(SESSION_HEADER, value);
                 }
                 response
             }
-            Ok(response) => {
-                self.end(&session, EndReason::InitializeFailed).await;
-                json_response(StatusCode::OK, &response)
-            }
-            Err(_) => {
-                self.end(&session, EndReason::InitializeFailed).await;
-                plain(StatusCode::BAD_GATEWAY, "the MCP server did not initialize")
-            }
+            Err(_) => plain(StatusCode::BAD_GATEWAY, "the MCP server did not initialize"),
         }
     }
 
@@ -873,12 +976,6 @@ fn session_header(headers: &HeaderMap) -> Option<&str> {
     headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok())
 }
 
-fn new_session_id() -> String {
-    let mut bytes = [0u8; SESSION_ID_BYTES];
-    OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
 fn plain(status: StatusCode, text: &'static str) -> Response {
     (
         status,
@@ -916,15 +1013,15 @@ async fn delete_mcp(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let session_id = session_header(&headers);
-    let principal = match gateway.admit(peer, &headers, session_id).await {
+    let handle = session_header(&headers);
+    let principal = match gateway.admit(peer, &headers).await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    let Some(session_id) = session_id else {
+    let Some(handle) = handle else {
         return plain(StatusCode::BAD_REQUEST, "Mcp-Session-Id header required");
     };
-    match gateway.owned_session(&principal, session_id, &headers) {
+    match gateway.owned_session(&principal, handle, &headers) {
         Ok(session) => {
             gateway.end(&session, EndReason::Delete).await;
             StatusCode::NO_CONTENT.into_response()
@@ -939,8 +1036,8 @@ async fn post_mcp(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let session_id = session_header(&headers);
-    let principal = match gateway.admit(peer, &headers, session_id).await {
+    let handle = session_header(&headers);
+    let principal = match gateway.admit(peer, &headers).await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -998,7 +1095,7 @@ async fn post_mcp(
     };
     let message = Value::Object(message);
 
-    let Some(session_id) = session_id else {
+    let Some(handle) = handle else {
         return match (method.as_deref(), id) {
             (Some("initialize"), Some(id)) => {
                 // In its own task: a client that gives up while the browser starts leaves a session
@@ -1019,14 +1116,14 @@ async fn post_mcp(
             ),
         };
     };
-    let session = match gateway.owned_session(&principal, session_id, &headers) {
+    let session = match gateway.owned_session(&principal, handle, &headers) {
         Ok(session) => session,
         Err(response) => return response,
     };
     // Kept open while the user is active. A failure is logged; the store stays open until the last
     // unlock ends, and the session goes on.
     gateway
-        .open_store(&principal, &headers, Some(&session))
+        .open_store(&principal, bearer(&headers), Some(&session))
         .await;
     let allowlist = gateway.config.allowlists.get(session.server);
     let refuse = |method: Option<&str>, outcome: &str| {
@@ -1277,13 +1374,5 @@ mod tests {
         let response = too_many_failures(7);
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()[header::RETRY_AFTER], "7");
-    }
-
-    #[test]
-    fn session_ids_are_long_and_random() {
-        let id = new_session_id();
-        assert_eq!(URL_SAFE_NO_PAD.decode(&id).unwrap().len(), SESSION_ID_BYTES);
-        assert_ne!(id, new_session_id());
-        assert!(HeaderValue::from_str(&id).is_ok());
     }
 }
