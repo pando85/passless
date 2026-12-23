@@ -1165,7 +1165,7 @@ fn build_attestation_object(auth_data: &[u8]) -> Result<Vec<u8>, &'static str> {
 mod tests {
     use super::*;
 
-    use passless_core::metrics::{CeremonyAction, OperationResult, StorageResult};
+    use passless_core::metrics::{self, OperationResult, StorageResult};
 
     use crate::agent::audit::{AuditGate, test_support::read_audit_events};
     use crate::agent::browser::SystemClock;
@@ -1847,10 +1847,10 @@ mod tests {
             assert_eq!(counting.writes(), 1);
             assert_eq!(counting.count_credentials(), 1);
         }
-        let metrics = f.audit_gate.metrics().snapshot();
-        let registrations = &metrics.ceremonies[&CeremonyAction::Register];
+        let counts = f.audit_gate.metrics().snapshot();
+        let registrations = &counts.ceremonies[&metrics::CeremonyAction::Register];
         assert_eq!(registrations[&OperationResult::Success], 1);
-        let created = &metrics.storage[&StorageOperation::Create];
+        let created = &counts.storage[&StorageOperation::Create];
         assert_eq!(created.results[&StorageResult::Ok], 1);
     }
 
@@ -1864,10 +1864,10 @@ mod tests {
         f.make_handler()
             .register(&f.make_ctx(), &f.make_req())
             .unwrap_err();
-        let metrics = f.audit_gate.metrics().snapshot();
-        let registrations = &metrics.ceremonies[&CeremonyAction::Register];
+        let counts = f.audit_gate.metrics().snapshot();
+        let registrations = &counts.ceremonies[&metrics::CeremonyAction::Register];
         assert_eq!(registrations[&OperationResult::Error], 1);
-        let created = &metrics.storage[&StorageOperation::Create];
+        let created = &counts.storage[&StorageOperation::Create];
         assert_eq!(created.results[&StorageResult::Error], 1);
     }
 
