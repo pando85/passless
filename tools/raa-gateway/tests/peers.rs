@@ -4,21 +4,22 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
 use raa_gateway::handle::{EnvKeys, Handles};
-use raa_gateway::oidc::Oidc;
-use raa_gateway::peer::{CLIENT_HEADER, PATH, PeerFiles, PeerTls, Peers};
+use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
+use raa_gateway::peer::forward::Forwards;
+use raa_gateway::peer::{CLIENT_HEADER, Members, PATH, PeerFiles, PeerTls, Peers};
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
-use raa_gateway::token::TokenFile;
+use raa_gateway::token::{Credential, Principal, TokenFile};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::{Value, json};
@@ -92,8 +93,12 @@ impl Ca {
 
     /// Write a new certificate for the peers, its key and this CA into `dir`.
     fn write(&self, dir: &Path) -> PeerFiles {
+        self.write_for(NAME, dir)
+    }
+
+    fn write_for(&self, name: &str, dir: &Path) -> PeerFiles {
         let key = rcgen::KeyPair::generate().unwrap();
-        let cert = rcgen::CertificateParams::new(vec![NAME.to_string()])
+        let cert = rcgen::CertificateParams::new(vec![name.to_string()])
             .unwrap()
             .signed_by(&key, &self.issuer)
             .unwrap();
@@ -137,6 +142,7 @@ struct Gateway {
     addr: SocketAddr,
     /// For peers.
     peer_addr: SocketAddr,
+    forwards: Arc<Forwards>,
     files: PeerFiles,
     alice: String,
     bob: String,
@@ -158,43 +164,98 @@ fn write_fake_wrapper(dir: &Path) -> PathBuf {
     script
 }
 
-fn handles(address: &str) -> Handles {
+fn handles(address: IpAddr) -> Handles {
     let key: String = (0..32u8).map(|i| format!("{:02x}", i * 7 + 1)).collect();
     let keys: EnvKeys = [Some(key.into()), None];
-    Handles::new(Some(address.parse().unwrap()), &keys).unwrap()
+    Handles::new(Some(address), &keys).unwrap()
 }
 
-/// A port that was free on loopback a moment ago.
-async fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
+/// What gateways that belong together share.
+struct Group {
+    ca: Ca,
+    /// Of the peers, on each gateway's own address.
+    port: u16,
+    members: Vec<IpAddr>,
+    tokens: TokenFile,
+    alice: String,
+    bob: String,
 }
 
-impl Gateway {
-    async fn start(ca: &Ca) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let files = ca.write(&dir.path().join("tls"));
+/// The address of the gateway number `n` of a group, from 0 on.
+fn address(n: u8) -> IpAddr {
+    [127, 0, 0, n + 1].into()
+}
+
+/// What differs between the gateways of a group.
+#[derive(Default)]
+struct Options {
+    oidc: Oidc,
+}
+
+impl Group {
+    /// Of `size` gateways, none of them started.
+    async fn new(size: u8) -> Self {
         let mut tokens = TokenFile::default();
         let [alice, bob] =
             ["alice", "bob"].map(|name| tokens.create(name, name, "now".into()).unwrap());
-        tokens.store(&dir.path().join("tokens.toml")).unwrap();
+        let members: Vec<_> = (0..size).map(address).collect();
+        // A port that was free on all addresses a moment ago.
+        let port = 'port: loop {
+            let first = TcpListener::bind((members[0], 0)).await.unwrap();
+            let port = first.local_addr().unwrap().port();
+            for member in &members[1..] {
+                if TcpListener::bind((*member, port)).await.is_err() {
+                    continue 'port;
+                }
+            }
+            break port;
+        };
+        Self {
+            ca: Ca::new(),
+            port,
+            members,
+            tokens,
+            alice,
+            bob,
+        }
+    }
+
+    async fn start(&self, n: u8) -> Gateway {
+        self.start_with(n, Options::default()).await
+    }
+
+    async fn start_all(&self) -> Vec<Gateway> {
+        let mut all = Vec::new();
+        for n in 0..self.members.len() {
+            all.push(self.start(n as u8).await);
+        }
+        all
+    }
+
+    async fn start_with(&self, n: u8, options: Options) -> Gateway {
+        let dir = tempfile::tempdir().unwrap();
+        let files = self.ca.write(&dir.path().join("tls"));
+        self.tokens.store(&dir.path().join("tokens.toml")).unwrap();
         let mut tools = McpServer::Playwright.default_tools().to_vec();
         tools.push("fake_wait");
         let tools = tools.iter().map(|tool| tool.to_string()).collect();
-        let peer_addr = SocketAddr::new([127, 0, 0, 1].into(), free_port().await);
+        let peer_addr = SocketAddr::new(address(n), self.port);
+        let forwards = Arc::<Forwards>::default();
         let config = ServeConfig {
             tokens: dir.path().join("tokens.toml"),
-            oidc: Oidc::default(),
+            oidc: options.oidc,
             wrapper: Wrapper {
                 program: write_fake_wrapper(dir.path()),
                 with_access_tool: false,
                 pass_env: Vec::new(),
             },
-            handles: handles("10.0.0.7"),
+            handles: handles(address(n)),
             peers: Some(Peers {
                 listen: peer_addr,
+                members: Members::Fixed(self.members.clone()),
                 tls: PeerTls::load(files.clone(), NAME).unwrap(),
                 reload: Duration::from_millis(50),
+                forwards: forwards.clone(),
             }),
             daemon_socket: dir.path().join("admin.sock"),
             server: McpServer::Playwright,
@@ -219,21 +280,45 @@ impl Gateway {
         let task = tokio::spawn(serve(config, audit, listener, async move {
             let _ = stopped.await;
         }));
-        // Both ports are open once one of them answers a connection: the peers' is bound first.
         while TcpStream::connect(peer_addr).await.is_err() {
             assert!(!task.is_finished());
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        Self {
+        Gateway {
             addr,
             peer_addr,
+            forwards,
             files,
-            alice,
-            bob,
+            alice: self.alice.clone(),
+            bob: self.bob.clone(),
             dir,
             shutdown,
             task,
         }
+    }
+
+    /// A handle of `user` with a session that the gateway `n` never had.
+    fn handle(&self, n: u8, user: &str) -> String {
+        handles(address(n)).issue(&principal(user)).text
+    }
+}
+
+/// As handles know the holder of a static token.
+fn principal(user: &str) -> Principal {
+    Principal {
+        token_id: user.to_string(),
+        profile: user.to_string(),
+        server: None,
+        credential: Credential::Token {
+            sha256: String::new(),
+        },
+    }
+}
+
+impl Gateway {
+    /// One whose peers are not started.
+    async fn alone() -> Self {
+        Group::new(1).await.start(0).await
     }
 
     async fn stop(self) {
@@ -274,6 +359,50 @@ impl Gateway {
         exchange(stream, method, path, headers, body).await
     }
 
+    /// A client's request at `/mcp`.
+    async fn ask(
+        &self,
+        method: &str,
+        token: &str,
+        session: Option<&str>,
+        body: Option<&Value>,
+    ) -> Reply {
+        let mut headers = vec![format!("Authorization: Bearer {token}")];
+        headers.extend(session.map(|session| format!("Mcp-Session-Id: {session}")));
+        let stream = TcpStream::connect(self.addr).await.unwrap();
+        exchange(stream, method, "/mcp", &headers, body)
+            .await
+            .unwrap()
+    }
+
+    /// Open a session of alice through this gateway, wherever it is then.
+    async fn open(&self) -> String {
+        let opened = self
+            .ask("POST", &self.alice, None, Some(&initialize()))
+            .await;
+        assert_eq!(opened.status, 200, "{}", opened.body);
+        opened.session().to_string()
+    }
+
+    /// The sessions that were started here.
+    fn started(&self) -> usize {
+        let audit = self.audit();
+        let started = audit.iter().filter(|line| line["event"] == "session_start");
+        started.count()
+    }
+
+    /// The tool calls that reached an MCP server of this gateway.
+    fn calls(&self) -> Vec<String> {
+        let log = self.dir.path().join("fake-passless.calls");
+        let log = std::fs::read_to_string(log).unwrap_or_default();
+        log.lines().map(String::from).collect()
+    }
+
+    fn forwarded(&self, outcome: &str) -> u64 {
+        let counts = self.forwards.counts();
+        counts.iter().find(|(name, _)| *name == outcome).unwrap().1
+    }
+
     async fn ask_as_client(&self, method: &str, path: &str, headers: &[String]) -> Reply {
         let stream = TcpStream::connect(self.addr).await.unwrap();
         exchange(stream, method, path, headers, None).await.unwrap()
@@ -281,7 +410,7 @@ impl Gateway {
 
     fn audit(&self) -> Vec<Value> {
         std::fs::read_to_string(self.dir.path().join("audit.jsonl"))
-            .unwrap()
+            .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -356,7 +485,7 @@ fn call(tool: &str, arguments: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_gets_what_a_client_gets() {
-    let gateway = Gateway::start(&Ca::new()).await;
+    let gateway = Gateway::alone().await;
     let alice = &gateway.alice;
     let opened = gateway
         .ask_as_peer("POST", alice, None, Some(&initialize()))
@@ -420,7 +549,7 @@ async fn a_peer_gets_what_a_client_gets() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_peers_port_has_one_path_and_clients_do_not_reach_it() {
-    let gateway = Gateway::start(&Ca::new()).await;
+    let gateway = Gateway::alone().await;
     let peer = tls_client(&gateway.files, true);
     let token = format!("Authorization: Bearer {}", gateway.alice);
     let client = format!("{CLIENT_HEADER}: {CLIENT}");
@@ -467,8 +596,7 @@ async fn the_peers_port_has_one_path_and_clients_do_not_reach_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_certificate_of_the_peers_ca_opens_a_connection() {
-    let ca = Ca::new();
-    let gateway = Gateway::start(&ca).await;
+    let gateway = Gateway::alone().await;
     let foreign = Ca::new().write(&gateway.dir.path().join("foreign"));
     // It trusts the gateway, so that only the gateway can refuse.
     let trusting = PeerFiles {
@@ -526,8 +654,7 @@ async fn only_a_certificate_of_the_peers_ca_opens_a_connection() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn certificates_are_read_again_when_they_change() {
-    let (old, new) = (Ca::new(), Ca::new());
-    let gateway = Gateway::start(&old).await;
+    let (gateway, new) = (Gateway::alone().await, Ca::new());
     let tls = gateway.dir.path().join("tls");
     let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
     let opened = gateway
@@ -570,4 +697,450 @@ async fn certificates_are_read_again_when_they_change() {
     assert_eq!(ask(&after).await, Some(200));
     assert_eq!(ask(&before).await, None);
     gateway.stop().await;
+}
+
+/// Something else than a gateway on a peer's port: with a certificate of the test's choice, or none. It
+/// keeps what it gets, and answers each request as `script` says.
+struct Stub {
+    got: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Send this after so many milliseconds.
+type Script = Vec<(u64, String)>;
+
+impl Stub {
+    async fn start(at: SocketAddr, files: Option<&PeerFiles>, script: Script) -> Self {
+        let tls = files.map(|files| {
+            let chain = vec![CertificateDer::from_pem_file(&files.cert).unwrap()];
+            let key = PrivateKeyDer::from_pem_file(&files.key).unwrap();
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .unwrap();
+            tokio_rustls::TlsAcceptor::from(Arc::new(config))
+        });
+        let listener = TcpListener::bind(at).await.unwrap();
+        let got = Arc::<Mutex<Vec<String>>>::default();
+        let log = got.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (tls, log, script) = (tls.clone(), log.clone(), script.clone());
+                tokio::spawn(async move {
+                    match tls {
+                        None => Self::answer(stream, &log, script).await,
+                        Some(tls) => {
+                            if let Ok(stream) = tls.accept(stream).await {
+                                Self::answer(stream, &log, script).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self { got, task }
+    }
+
+    async fn answer(
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        log: &Mutex<Vec<String>>,
+        script: Script,
+    ) {
+        let mut request = [0; 16 * 1024];
+        let n = stream.read(&mut request).await.unwrap_or(0);
+        log.lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&request[..n]).into_owned());
+        for (wait, text) in script {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            if stream.write_all(text.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+        let _ = stream.shutdown().await;
+    }
+
+    fn got(&self) -> Vec<String> {
+        self.got.lock().unwrap().clone()
+    }
+
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_reached_through_any_gateway() {
+    let group = Group::new(3).await;
+    let gateways = group.start_all().await;
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+    // All of a user's sessions are on one gateway, whichever gets the request.
+    let mut sessions = Vec::new();
+    for gateway in &gateways {
+        sessions.push(gateway.open().await);
+    }
+    let started: Vec<_> = gateways.iter().map(Gateway::started).collect();
+    assert_eq!(started.iter().sum::<usize>(), 3);
+    let owner = started.iter().position(|started| *started == 3).unwrap();
+
+    for gateway in &gateways {
+        let alice = &gateway.alice;
+        let wait = call("fake_wait", json!({ "ms": 1500 }));
+        for (what, token, session, status) in [
+            ("alice", alice, sessions[0].as_str(), 200),
+            ("bob", &gateway.bob, &sessions[0], 404),
+        ] {
+            let called = gateway.ask("POST", token, Some(session), Some(&wait)).await;
+            assert_eq!(called.status, status, "{what}");
+            assert_eq!(called.body.contains("did fake_wait"), status == 200);
+        }
+        // What the owner refuses, by a header of MCP.
+        let stream = TcpStream::connect(gateway.addr).await.unwrap();
+        let headers = [
+            format!("Authorization: Bearer {alice}"),
+            format!("Mcp-Session-Id: {}", sessions[0]),
+            "MCP-Protocol-Version: 1999-01-01".to_string(),
+        ];
+        let refused = exchange(stream, "POST", "/mcp", &headers, Some(&list))
+            .await
+            .unwrap();
+        assert_eq!(refused.status, 400);
+        assert_eq!(refused.body, "unsupported MCP-Protocol-Version");
+    }
+    assert_eq!(gateways[owner].calls().len(), 3);
+    // Bob's requests went nowhere: the handle says that it is not his.
+    let others: Vec<_> = (0..3).filter(|n| *n != owner).collect();
+    for n in &others {
+        assert_eq!(gateways[*n].forwarded("answered"), 3);
+        assert!(gateways[*n].calls().is_empty());
+    }
+    assert_eq!(gateways[owner].forwarded("answered"), 0);
+
+    // The end of a session, and what follows, look the same everywhere.
+    let through = &gateways[others[0]];
+    let alice = &group.alice;
+    let ended = through.ask("DELETE", alice, Some(&sessions[0]), None).await;
+    assert_eq!(ended.status, 204);
+    for gateway in &gateways {
+        let session = Some(sessions[0].as_str());
+        let gone = gateway.ask("POST", alice, session, Some(&list)).await;
+        assert_eq!((gone.status, gone.body.as_str()), (404, "unknown session"));
+    }
+    let live = through
+        .ask("POST", alice, Some(&sessions[1]), Some(&list))
+        .await;
+    assert_eq!(live.status, 200);
+
+    // A gateway that goes takes its sessions along, and only those: the next one takes the user.
+    let mut gateways: Vec<_> = gateways.into_iter().map(Some).collect();
+    gateways[owner].take().unwrap().stop().await;
+    let through = gateways[others[0]].as_ref().unwrap();
+    let gone = through
+        .ask("POST", alice, Some(&sessions[1]), Some(&list))
+        .await;
+    assert_eq!((gone.status, gone.body.as_str()), (404, "unknown session"));
+    let again = through.open().await;
+    let through = gateways[others[1]].as_ref().unwrap();
+    let live = through.ask("POST", alice, Some(&again), Some(&list)).await;
+    assert_eq!(live.status, 200);
+    for gateway in gateways.into_iter().flatten() {
+        gateway.stop().await;
+    }
+}
+
+/// Handles never expire, so one may name an address that something else has by now.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_took_over_a_peers_address_gets_nothing() {
+    let group = Group::new(2).await;
+    let gateway = group.start(0).await;
+    let taken = SocketAddr::new(address(1), group.port);
+    let dir = tempfile::tempdir().unwrap();
+    let foreign = Ca::new().write(&dir.path().join("foreign"));
+    // Of the right CA, for another name.
+    let other_name = group.ca.write_for("other.test", &dir.path().join("name"));
+    let mut not_sent = 1;
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".to_string();
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+    for (what, files) in [
+        ("no TLS", None),
+        ("another CA", Some(&foreign)),
+        ("another name", Some(&other_name)),
+    ] {
+        let stub = Stub::start(taken, files, vec![(0, ok.clone())]).await;
+        // That address is alice's first choice. Her sessions are opened here instead, and after the first
+        // time it is not even asked.
+        gateway.open().await;
+        assert_eq!(gateway.forwarded("not_sent"), not_sent, "{what}");
+        let handle = group.handle(1, "alice");
+        for (method, body) in [("POST", Some(&list)), ("DELETE", None)] {
+            let answer = gateway.ask(method, &group.alice, Some(&handle), body).await;
+            assert_eq!(answer.status, 404, "{what}");
+            assert_eq!(answer.body, "unknown session", "{what}");
+            not_sent += 1;
+        }
+        for got in stub.got() {
+            assert!(files.is_none(), "{what}: {got}");
+            assert!(!got.contains("HTTP") && !got.contains(&group.alice));
+        }
+        stub.stop().await;
+    }
+    assert_eq!(gateway.started(), 3);
+    assert_eq!(gateway.forwarded("answered"), 0);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peers_request_is_never_sent_on() {
+    let group = Group::new(3).await;
+    let gateways = group.start_all().await;
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+    let session = gateways[0].open().await;
+    let owner = gateways.iter().position(|g| g.started() == 1).unwrap();
+    for (n, gateway) in gateways.iter().enumerate().filter(|(n, _)| *n != owner) {
+        // Neither to the owner of the session, ...
+        for (method, body) in [("POST", Some(&list)), ("DELETE", None)] {
+            let answer = gateway
+                .ask_as_peer(method, &group.alice, Some(&session), body)
+                .await;
+            assert_eq!(answer.status, 404);
+        }
+        // ... nor to the user's gateway: the peer that asks has looked for it already.
+        let opened = gateway
+            .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
+            .await;
+        assert_eq!(opened.status, 200);
+        assert_eq!(gateway.started(), 1, "{n}");
+    }
+    assert_eq!(gateways[owner].started(), 1);
+    let sent: u64 = gateways.iter().map(|g| g.forwarded("answered")).sum();
+    assert_eq!(sent, u64::from(owner != 0));
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_arrive_as_they_are_sent() {
+    let group = Group::new(2).await;
+    let gateway = group.start(0).await;
+    let files = group.ca.write(&gateway.dir.path().join("stub"));
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Internal: 1\r\n\
+                Mcp-Session-Id: s\r\nConnection: close\r\n\r\n";
+    let script = vec![
+        (0, format!("{head}data: first\n\n")),
+        (1500, "data: second\n\n".to_string()),
+    ];
+    let stub = Stub::start(
+        SocketAddr::new(address(1), group.port),
+        Some(&files),
+        script,
+    )
+    .await;
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let body = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }).to_string();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {}\r\n\
+         Cookie: private=1\r\nX-Raa-Client-Address: 192.0.2.8\r\nMcp-Session-Id: {}\r\nMcp-Extra: kept\r\nX-Forwarded-For: 192.0.2.9\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        group.alice,
+        group.handle(1, "alice"),
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut got = String::new();
+    let mut chunk = [0; 1024];
+    let started = std::time::Instant::now();
+    while !got.contains("data: first") {
+        let n = stream.read(&mut chunk).await.unwrap();
+        assert_ne!(n, 0, "{got}");
+        got += std::str::from_utf8(&chunk[..n]).unwrap();
+    }
+    assert!(started.elapsed() < Duration::from_millis(1200));
+    assert!(!got.contains("second"));
+    stream.read_to_string(&mut got).await.unwrap();
+    assert!(got.contains("data: second"), "{got}");
+    let got = got.to_ascii_lowercase();
+    assert!(got.contains("mcp-session-id: s\r\n") && !got.contains("x-internal"));
+
+    // The peer gets the body as it came, and of the headers only what it needs.
+    let sent = stub.got().remove(0);
+    let (head, sent_body) = sent.split_once("\r\n\r\n").unwrap();
+    assert_eq!(sent_body, body);
+    assert!(head.starts_with("POST /peer/v1/mcp HTTP/1.1\r\n"));
+    let head = head.to_ascii_lowercase();
+    for expected in ["mcp-extra: kept", "x-raa-client-address: 127.0.0.1"] {
+        assert!(head.contains(expected), "{head}");
+    }
+    assert!(!head.contains("cookie") && !head.contains("192.0.2."));
+    stub.stop().await;
+    gateway.stop().await;
+}
+
+/// The access tokens of an identity provider.
+struct Idp {
+    issuer: String,
+    key: p256::SecretKey,
+}
+
+impl Idp {
+    async fn start() -> Self {
+        use axum::routing::get;
+        use base64::Engine;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let key = p256::SecretKey::from_slice(&[7; 32]).unwrap();
+        let point = key.public_key().to_sec1_bytes();
+        let text = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let keys = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig",
+            "kid": "k", "x": text(&point[1..33]), "y": text(&point[33..65]) }] })
+        .to_string();
+        let app = axum::Router::new().route("/keys", get(|| async { keys }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Self { issuer, key }
+    }
+
+    /// As configured on a gateway that knows `users`.
+    fn oidc(&self, users: &[&str]) -> Oidc {
+        let user = |name: &&str| UserSettings {
+            subject: name.to_string(),
+            profile: name.to_string(),
+            server: None,
+        };
+        Oidc::new(vec![IssuerSettings {
+            name: "idp".into(),
+            issuer: self.issuer.clone(),
+            audiences: vec!["mcp".into()],
+            required_scopes: Vec::new(),
+            jwks_url: Some(format!("{}/keys", self.issuer)),
+            unlock_store: false,
+            users: users.iter().map(user).collect(),
+        }])
+        .unwrap()
+    }
+
+    fn token(&self, subject: &str) -> String {
+        use p256::pkcs8::EncodePrivateKey;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let claims = json!({ "iss": self.issuer, "sub": subject, "aud": "mcp", "iat": now,
+            "exp": now + 900 });
+        let header = jsonwebtoken::Header {
+            kid: Some("k".into()),
+            ..jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256)
+        };
+        let der = self.key.to_pkcs8_der().unwrap();
+        let key = jsonwebtoken::EncodingKey::from_ec_der(der.as_bytes());
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+}
+
+/// A user who was just added, while only one of the gateways knows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_whom_only_a_peer_knows_is_sent_there() {
+    let (group, idp) = (Group::new(2).await, Idp::start().await);
+    let start = async |n, users: &[&str]| {
+        let oidc = idp.oidc(users);
+        group.start_with(n, Options { oidc }).await
+    };
+    let (old, new) = (
+        start(0, &["alice"]).await,
+        start(1, &["alice", "zoe"]).await,
+    );
+    let zoe = idp.token("zoe");
+    let opened = old.ask("POST", &zoe, None, Some(&initialize())).await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    assert_eq!((old.started(), new.started()), (0, 1));
+    let session = opened.session();
+    let wait = call("fake_wait", json!({ "ms": 1 }));
+    let called = old.ask("POST", &zoe, Some(session), Some(&wait)).await;
+    assert_eq!(called.status, 200);
+    let stolen = old
+        .ask("POST", &idp.token("alice"), Some(session), Some(&wait))
+        .await;
+    assert_eq!(stolen.status, 404);
+
+    // Whom nobody knows is refused, for a session of this gateway too.
+    let eve = idp.token("eve");
+    let own = group.handle(0, "alice");
+    for session in [None, Some(own.as_str())] {
+        let refused = old.ask("POST", &eve, session, Some(&initialize())).await;
+        assert_eq!(refused.status, 403);
+        assert!(refused.body.contains("subject 'eve'"), "{}", refused.body);
+    }
+    for gateway in [old, new] {
+        gateway.stop().await;
+    }
+}
+
+/// Of the requests between gateways each user has a share, on both sides of the hop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_with_many_calls_does_not_keep_others_out() {
+    let group = Group::new(2).await;
+    let gateway = group.start(0).await;
+    let files = group.ca.write(&gateway.dir.path().join("stub"));
+    let done = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".to_string();
+    let at = SocketAddr::new(address(1), group.port);
+    let stub = Stub::start(at, Some(&files), vec![(3000, done)]).await;
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+    let statuses = async |asked: Vec<tokio::task::JoinHandle<Reply>>| {
+        let mut statuses = Vec::new();
+        for answer in asked {
+            statuses.push(answer.await.unwrap().status);
+        }
+        statuses.sort();
+        statuses
+    };
+    // With 4 sessions a user has 32 of the 256.
+    let gateway = Arc::new(gateway);
+    let ask = |token: &str, handle: String| {
+        let (gateway, token, list) = (gateway.clone(), token.to_string(), list.clone());
+        tokio::spawn(async move {
+            gateway
+                .ask("POST", &token, Some(&handle), Some(&list))
+                .await
+        })
+    };
+    let mut asked: Vec<_> = (0..40)
+        .map(|_| ask(&group.alice, group.handle(1, "alice")))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    asked.push(ask(&group.bob, group.handle(1, "bob")));
+    let expected: Vec<u16> = [[202; 33].as_slice(), &[503; 8]].concat();
+    assert_eq!(statuses(asked).await, expected);
+    assert_eq!(gateway.forwarded("busy"), 8);
+    stub.stop().await;
+
+    // As the owner, for what a peer sends on.
+    let opened = gateway
+        .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
+        .await;
+    let session = opened.session().to_string();
+    let wait = call("fake_wait", json!({ "ms": 100 }));
+    let asked: Vec<_> = (0..40)
+        .map(|_| {
+            let (gateway, session) = (gateway.clone(), session.clone());
+            let (alice, wait) = (group.alice.clone(), wait.clone());
+            tokio::spawn(async move {
+                gateway
+                    .ask_as_peer("POST", &alice, Some(&session), Some(&wait))
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let bob = gateway
+        .ask_as_peer("POST", &group.bob, None, Some(&initialize()))
+        .await;
+    assert_eq!(bob.status, 200);
+    let statuses = statuses(asked).await;
+    assert_eq!(statuses.last(), Some(&503));
+    assert!(statuses.iter().filter(|status| **status == 200).count() >= 32);
+    Arc::into_inner(gateway).unwrap().stop().await;
 }

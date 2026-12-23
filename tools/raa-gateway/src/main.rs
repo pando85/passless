@@ -4,6 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use clap::builder::BoolishValueParser;
@@ -15,7 +16,7 @@ use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Resolved, Settings, allow_tool_flags};
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::navigation::PrivateSite;
-use raa_gateway::peer::{DEFAULT_RELOAD, PeerTls, Peers};
+use raa_gateway::peer::{DEFAULT_RELOAD, Members, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
@@ -174,14 +175,14 @@ struct ServeArgs {
     pass_env: Vec<String>,
     /// This gateway's IP address, as its peers reach it, for several gateways behind one address. Session
     /// handles then name it, signed with the key in RAA_GATEWAY_HANDLE_KEY. Needs the certificate options
-    /// below. Gateways do not forward requests to each other yet.
+    /// below.
     #[arg(long, env = "RAA_GATEWAY_PEER_ADDRESS")]
     peer_address: Option<IpAddr>,
-    /// DNS name of all these gateways, this one included: a headless Service. The certificate below must
-    /// have this name.
+    /// DNS name of all these gateways, this one included: a headless Service. Requests for the others'
+    /// sessions are sent on to them. The certificate below must have this name.
     #[arg(long, env = "RAA_GATEWAY_PEER_SERVICE")]
     peer_service: Option<String>,
-    /// Address to listen on for peers [default: port 8443 of the peer address].
+    /// Address to listen on for peers, with the same port on all [default: port 8443 of the peer address].
     #[arg(long, env = "RAA_GATEWAY_PEER_LISTEN")]
     peer_listen: Option<SocketAddr>,
     /// Certificate of the peers, the same on all (PEM, with its chain). It and the next two files are read
@@ -330,8 +331,10 @@ fn peers(resolved: &Resolved, handle_keys: &EnvKeys) -> Result<(Handles, Option<
             warn_if_open(&settings.files.key);
             Ok::<_, String>(Peers {
                 listen: settings.listen,
+                members: Members::Name(settings.service.clone()),
                 tls: PeerTls::load(settings.files.clone(), &settings.service)?,
                 reload: DEFAULT_RELOAD,
+                forwards: Arc::default(),
             })
         })
         .transpose()?;

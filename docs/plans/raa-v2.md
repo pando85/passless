@@ -382,8 +382,8 @@ is used twice. A site may still see two sign-ins arrive in the other order, whic
 **Session handles.** One opaque string: the owner's address, 128 random bits, and a MAC over both and the user,
 under a key that all pods share. A gateway connects only to an address it can verify, so a client cannot name
 one, and a session on a pod that started a second ago is found without waiting for DNS. A bad MAC, which includes
-another user's handle, is answered like an unknown session. Logs show the random part. Done, and the peers' port of the hop
-below too; nothing is forwarded yet.
+another user's handle, is answered like an unknown session. Logs show the random part. Done, as is forwarding, but not yet
+the answers `draining`, `pod_full` and `unknown_user` below, nor "result unknown".
 
 **New sessions** go to the user's pod. A headless `Service` lists the pods, also the ones that are not ready;
 each gateway orders them in a way that depends only on the user (rendezvous hashing on issuer and subject)

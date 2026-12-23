@@ -153,18 +153,31 @@ runs inside the principal session.
 
 ### Several gateways
 
-Not ready for use: gateways do not forward requests to each other yet, so a session is only known to the gateway
-that opened it. What exists is the handle that forwarding needs, and the port on which a gateway will get requests
-from the others.
+Several gateways can serve one address, behind any proxy. A session lives on one of them, and each sends the requests that
+it gets for another one's sessions on to it. In progress: a gateway that stops still ends its sessions at once, and the chart
+does not set this up yet.
 
 ```toml
 peer_address = "10.0.0.7"       # this gateway's own IP address, as the others reach it; not loopback
-peer_listen = "10.0.0.7:8443"   # the default: port 8443 of that address
-peer_service = "raa-peers.raa.svc.cluster.local"  # a DNS name for all of them, which their certificate must have
+peer_listen = "10.0.0.7:8443"   # the default: port 8443 of that address; the same port on all gateways
+peer_service = "raa-peers.raa.svc.cluster.local"  # a DNS name with the addresses of all of them, which their certificate must have
 peer_cert = "peers/tls.crt"     # these three, and the name, are the same on all gateways
 peer_key = "peers/tls.key"
 peer_ca = "peers/ca.crt"
 ```
+
+The gateways must have the same configuration otherwise too. Static tokens work only if all have the same token file;
+several gateways are meant for `[[oidc]]` users with passkeys in Vault.
+
+- **A request for a session** goes to its owner, whose address is in the handle. If the owner cannot be reached within 2
+  seconds, the session is lost with it: 404.
+- **A new session** goes to the user's gateway: the addresses of `peer_service`, in an order that depends only on the user, are
+  tried until one can be reached. One that could not be is left out for 10 seconds. So a user's sessions
+  are together, and the limits of sessions hold for all of them; they are per gateway, not for all gateways together. The name is
+  looked up at most every 5 seconds.
+- **A user whom this gateway does not know**, with a valid token, may be known to another one while a change of the configuration
+  is on its way to all of them. So the first of the others in the order is asked.
+- What a gateway gets from another one it never sends on.
 
 With `peer_address`, handles also hold that address and a MAC over it and the user: 48 characters, or 64 with
 IPv6. `session_id` in the audit is then only the random part of the handle.
@@ -172,9 +185,11 @@ IPv6. `session_id` in the audit is then only the random part of the handle.
 `peer_listen` serves only `/peer/v1/mcp`, with TLS 1.3, to callers with a certificate of `peer_ca`. **Make that CA for these
 gateways alone:** whoever has a certificate of it is believed about the client's address. The users' tokens are
 checked there again. The certificate must have `peer_service` as a DNS name (subject alternative name), and be valid for both ends
-of a connection (server and client authentication) or have no extended key usage. The gateway does not start with files that are
+of a connection (server and client authentication) or have no extended key usage. A gateway
+sends nothing to an address before it has seen that certificate. The gateway does not start with files that are
 missing or do not fit together. It looks at them every 10 seconds and uses changed ones for new connections; if they are broken,
-it logs that and keeps the previous ones. From 7 days before the certificate expires it says so in the log once a day. To change the
+it logs that and keeps the previous ones. In the last third of the certificate's
+time, but at most 7 days before it expires, it says so in the log once a day. To change the
 CA, first add the new one to `peer_ca` on all gateways, then change the certificate, then remove the old CA. Let
 only the other gateways reach the port.
 
