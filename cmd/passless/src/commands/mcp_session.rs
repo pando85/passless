@@ -335,7 +335,6 @@ fn holder_cookies(profile: &str, url: String) -> HolderMessage {
     }
 }
 
-
 fn holder_list_accounts(profile: &str, rp_id: String) -> HolderMessage {
     // The daemon answers for the session's own profile; the id only names it.
     let profile_id = match ProfileId::new(profile) {
@@ -2567,7 +2566,6 @@ mod tests {
                 .all(|call| call.starts_with("cookies@") && call.ends_with(url))
         );
     }
-
 
     /// A holder of protocol 1 (an older passless under a running MCP server, or the reverse) is
     /// refused for good with a message that says what to do; so is a foreign Unix user.
