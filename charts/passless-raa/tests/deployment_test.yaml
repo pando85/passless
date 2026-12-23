@@ -20,7 +20,7 @@ tests:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
             seccompProfile: {type: Unconfined}
-      - equal: {path: 'spec.template.spec.initContainers[0].securityContext.seccompProfile.type', value: RuntimeDefault}
+      - notExists: {path: spec.template.spec.initContainers}
       - exists: {path: 'spec.template.metadata.annotations["checksum/config"]'}
   - it: Reads the encryption key from the Secret
     template: templates/deployment.yaml

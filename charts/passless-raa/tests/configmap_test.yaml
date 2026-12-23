@@ -47,9 +47,20 @@ tests:
         - name: alice
           rules: [{rpId: "*", authenticate: allow}]
         - name: bob
+          rules: [{rpId: bob.example, authenticate: allow}]
     asserts:
       - matchRegex: {path: 'data["config.toml"]', pattern: 'acknowledge_global_same_user = \["alice"\]'}
       - matchRegex: {path: 'data["config.toml"]', pattern: 'rp_id = "\*"\nauthenticate = "allow"\nregister = "deny"'}
+  - it: Lets users without rules sign in at every site
+    set:
+      users:
+        - name: alice
+        - name: bob
+          rules: [{rpId: bob.example, authenticate: allow}]
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'acknowledge_global_same_user = \["alice"\]'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '"alice".rules\]\]\nrp_id = "\*"\nauthenticate = "allow"\nregister = "deny"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '"bob".rules\]\]\nrp_id = "\*"'}
   - it: Leaves an existing ConfigMap alone
     set: {existingConfigMap: mine}
     asserts:

@@ -118,9 +118,9 @@ k exec deploy/passless-raa -c raa -- node -e '
 		process.exit(site && !api ? 0 : 1);
 	})();' "$rp"
 
-say "replace the pod, on a volume whose files fsGroup has opened to the group"
+say "without rules, on a new pod and a volume whose files fsGroup has opened to the group"
 k exec deploy/passless-raa -c raa -- sh -c 'chmod -R g+rwX /data/users /data/tokens.toml'
-k rollout restart deploy/passless-raa >/dev/null
+helm upgrade passless-raa "$chart" -n "$ns" -f "$work/values.yaml" --set-json 'rules=[]' >/dev/null
 k rollout status deploy/passless-raa --timeout=90s >/dev/null
 sleep 1
 drive signin

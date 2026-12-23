@@ -132,7 +132,7 @@
     },
     "rules": {
       "type": "array",
-      "description": "Sites where every user may use passkeys.",
+      "description": "Sites where the agents of every user may use passkeys. A user without any rule signs in at every site.",
       "items": {
         "type": "object",
         "additionalProperties": false,

@@ -50,31 +50,6 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      initContainers:
-        # Passless refuses files and directories that others can read. fsGroup opens those on the volume
-        # to the group, and an emptyDir belongs to root.
-        - name: permissions
-          image: {{ include "passless-raa.image" . }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command:
-            - /bin/sh
-            - -ec
-            - |
-              install -d -m 0700 /run/passless/user
-              find /data -mindepth 1 -user "$(id -u)" -perm /077 ! -type l -exec chmod go= {} +
-          securityContext:
-            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
-            seccompProfile:
-              type: RuntimeDefault
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-          volumeMounts:
-            - name: data
-              mountPath: /data
-            - name: run
-              mountPath: /run/passless
       containers:
         - name: raa
           image: {{ include "passless-raa.image" . }}
@@ -89,6 +64,7 @@ spec:
           env:
             - name: RAA_BACKEND
               value: {{ ternary "pass" "local" .Values.pass.enabled }}
+            # Created by the entrypoint: the emptyDir itself belongs to root.
             - name: XDG_RUNTIME_DIR
               value: /run/passless/user
             {{- if .Values.encryption.existingSecret }}

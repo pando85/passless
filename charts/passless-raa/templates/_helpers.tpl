@@ -57,6 +57,12 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- default (include "passless-raa.fullname" .) .Values.existingConfigMap }}
 {{- end }}
 
+{{/* A user's rules as JSON: the shared ones and their own or, without any, sign-in at every site. */}}
+{{- define "passless-raa.rules" -}}
+{{- $rules := concat .shared (.user.rules | default list) -}}
+{{- $rules | default (list (dict "rpId" "*" "authenticate" "allow")) | toJson -}}
+{{- end }}
+
 {{/* Combinations that cannot work, or would not do what they seem to. */}}
 {{- define "passless-raa.validate" -}}
 {{- $v := .Values -}}
@@ -118,7 +124,7 @@ integers of the values as floats, which Passless refuses.
 {{- $registering := list -}}
 {{- $everywhere := list -}}
 {{- range $user := $v.users -}}
-{{- range concat $v.rules ($user.rules | default list) -}}
+{{- range include "passless-raa.rules" (dict "shared" $v.rules "user" $user) | fromJsonArray -}}
 {{- if and (eq (.register | default "deny") "allow") (not (has $user.name $registering)) -}}
 {{- $registering = append $registering $user.name -}}
 {{- end -}}
@@ -178,7 +184,7 @@ browser_command = {{ toJson . }}
 path = {{ printf "/data/users/%s/fido2" $user.name | toJson }}
 pin_path = {{ printf "/data/users/%s/pin" $user.name | toJson }}
 {{- end }}
-{{- range concat $v.rules ($user.rules | default list) }}
+{{- range include "passless-raa.rules" (dict "shared" $v.rules "user" $user) | fromJsonArray }}
 
 [[{{ $profile }}.rules]]
 rp_id = {{ toJson .rpId }}

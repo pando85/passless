@@ -29,19 +29,30 @@ users: []
 #   ## The user's `sub` at the identity provider (with `oidc.enabled`). Without one, create a token:
 #   ## kubectl exec deploy/passless-raa -- raa-gateway token create --id laptop --profile alice
 #   subject: 5f0c1a2e-0000-0000-0000-000000000000
-#   ## Rules for this user only, besides the shared ones below
+#   ## Rules for this user only, besides the shared `rules` below
 #   rules: []
 
-## Sites where the agents may use passkeys. A site without a rule is denied.
+## Sites where the agents of every user may use passkeys. A user's rules are these and their own.
+##
+## A user without any rule signs in at every site where they have a passkey, as with:
+##   rules:
+##     - rpId: "*"
+##       authenticate: allow
+## With at least one rule, a site that matches none is denied. A page can lead an agent to sign in at any
+## allowed site: list the sites if the store also has passkeys that are not for agents, as with `pass`.
+##
+## rpId          The site's domain (WebAuthn RP ID), without its subdomains. "*" is every site without its
+##               own rule.
+## authenticate  Sign in with a passkey: allow or deny (default)
+## register      Create a passkey: allow or deny (default). Not with "*": it needs a rule for the site.
 rules: []
-# - rpId: example.com
-#   ## Sign in with a passkey: allow or deny
-#   authenticate: allow
-#   ## Create one: allow or deny
-#   register: deny
-# ## Every other site: agents sign in wherever the user has a passkey. Creating them needs a rule per site.
 # - rpId: "*"
 #   authenticate: allow
+# - rpId: example.com
+#   authenticate: allow
+#   register: allow
+# - rpId: bank.example
+#   authenticate: deny
 
 ## Users of an identity provider, by access token.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/oidc.md

@@ -17,12 +17,10 @@ Outside:
   kubectl -n {{ $.Release.Namespace }} exec deploy/{{ $name }} -- raa-gateway token create --id laptop --profile {{ .name }}
 {{- end }}
 {{- end }}
-{{- if and (not .Values.rules) }}
-{{- $any := false }}
-{{- range .Values.users }}{{- if .rules }}{{- $any = true }}{{- end }}{{- end }}
-{{- if not $any }}
+{{- range .Values.users }}
+{{- if not (concat $.Values.rules (.rules | default list)) }}
 
-There are no rules, so no passkey can be used yet. Add the sites to `rules`.
+{{ .name }} has no rules: their agents sign in at every site where they have a passkey, and create none.
 {{- end }}
 {{- end }}
 {{- end }}

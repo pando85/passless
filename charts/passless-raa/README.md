@@ -34,6 +34,9 @@ rules:
     register: allow      # deny once the passkey exists
 ```
 
+Without any rule, agents sign in at every site where the user has a passkey (`rpId: "*"`), but create none:
+that needs a rule for the site.
+
 The chart then prints how to create the token. Connect an agent as in
 [clients](https://github.com/pando85/passless/blob/master/docs/raa/clients.md), and check the release with
 `helm test passless-raa -n passless-raa`.
@@ -85,6 +88,9 @@ The gateway speaks plain HTTP. Keep it inside the cluster behind an MCP gateway,
   provider or Vault inside the cluster with `networkPolicy.extraEgress`.
 - Users are separated by profile, not by process. Share a release only between users who trust each other
   ([details](https://github.com/pando85/passless/blob/master/docs/raa/security.md)).
+
+- **Rules** limit where a page can lead an agent to sign in. List the sites, or deny the sensitive ones, if
+  the store also has passkeys that are not for agents, as your own password store does.
 
 There is always one pod: it holds the browser sessions, which end when it is replaced.
 
