@@ -41,6 +41,7 @@ async function waitForPage(context, url, timeoutMs = 15000) {
  *                                             notification server: escalation is denied `escalation_unavailable`)
  * @param {object} [o.agents]                  raw `[agents]` keys, e.g. {escalation_cooldown: 2}
  * @param {boolean} [o.vault]                  start a real Vault (`stack.vault`) and an identity provider (`stack.idp`), for profiles with `vaultStore`
+ * @param {boolean} [o.idp]                    start the identity provider alone (`stack.idp`)
  * @param {object} [o.sharedWith]              another stack whose test sites, Vault and identity provider this one uses, as a second pod
  *                                             of one deployment would (no `rps` or `vault` of its own; E2E-84)
  * @param {string} [o.browserScope]            `browser_scope` of every profile (default "profile")
@@ -64,8 +65,8 @@ async function createStack(label, variant, o) {
     const rpList = Object.values(stack.rp);
     if (o.notify !== false) stack.notify = await startNotifyDouble(env, o.notify || {});
 
+    if (o.vault || o.idp) stack.idp = await startIdp();
     if (o.vault) {
-      stack.idp = await startIdp();
       stack.vault = await startVault(env, stack.idp);
     }
 

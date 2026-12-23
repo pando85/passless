@@ -25,6 +25,51 @@ tests:
   - it: Refuses a subject without an identity provider
     set: {users: [{name: alice, subject: a}]}
     asserts: [{failedTemplate: {errorPattern: "needs oidc.enabled"}}]
+  - it: Refuses a claim rule that does not say its profile is shared
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}}]}
+    asserts: [{failedTemplate: {errorPattern: "shared"}}]
+  - it: Refuses a claim rule without claims
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {}, shared: true}]}
+    asserts: [{failedTemplate: {errorPattern: "claims"}}]
+  - it: Refuses a number as a claim's value
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {repository_id: 123}, shared: true}]}
+    asserts: [{failedTemplate: {errorPattern: "claims"}}]
+  - it: Refuses a pattern as a claim's value
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: ["raa-*"]}, shared: true}]}
+    asserts: [{failedTemplate: {errorPattern: "claims"}}]
+  - it: Refuses a claim rule with a user's profile
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: alice, claims: {role: staff}, shared: true}]}
+    asserts: [{failedTemplate: {errorPattern: "alice. is listed twice"}}]
+  - it: Refuses a claim rule that creates passkeys at every site
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true, rules: [{rpId: "*", register: allow}]}]}
+    asserts: [{failedTemplate: {errorPattern: "cannot have register=allow"}}]
+  - it: Refuses the sites of one profile in two claim rules
+    set:
+      oidc:
+        enabled: true
+        issuer: https://idp.example
+        audiences: [mcp]
+        requiredScopes: [s]
+        rules:
+          - {name: team, claims: {role: staff}, shared: true, rules: [{rpId: a.example, authenticate: allow}]}
+          - {name: other, claims: {role: guest}, shared: true, rules: [{rpId: a.example, authenticate: allow}]}
+          - {name: team, claims: {role: ops}, shared: true, rules: [{rpId: a.example, authenticate: deny}]}
+    asserts: [{failedTemplate: {errorPattern: "more than one entry sets the rules of the profile .team."}}]
+  - it: Refuses claim rules with Vault
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true}]}
+      vault: {enabled: true, address: "https://vault.example"}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "oidc.rules cannot be used with vault.enabled"}}]
+  - it: Refuses claim rules without an identity provider
+    set: {oidc.rules: [{name: team, claims: {role: staff}, shared: true}]}
+    asserts: [{failedTemplate: {errorPattern: "oidc.rules needs oidc.enabled"}}]
   - it: Needs a subject for each user with Vault
     set:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}

@@ -15,6 +15,7 @@ pub mod navigation;
 pub mod oidc;
 pub mod ready;
 pub mod refusals;
+pub mod rules;
 pub mod server;
 pub mod session;
 pub mod snapshot;

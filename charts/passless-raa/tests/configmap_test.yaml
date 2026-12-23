@@ -27,6 +27,50 @@ tests:
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."alice".storage.vault\]'}
       - matchRegex: {path: 'data["config.toml"]', pattern: 'namespace = "agents"'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: 'storage.local'}
+  - it: Maps claims to a shared profile, after the users
+    set:
+      oidc:
+        enabled: true
+        issuer: https://idp.example
+        audiences: [mcp]
+        requiredScopes: [s]
+        rules:
+          - name: team
+            claims: {/realm_access/roles: [staff, "a \"b\""], ref: main}
+            shared: true
+            server: chrome-devtools
+            rules: [{rpId: team.example, authenticate: allow, register: allow}]
+      users: [{name: alice, subject: a-1}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'profile = "alice"\n\n\[\[oidc.rules\]\]\nclaims = \{ "/realm_access/roles" = \["staff","a \\"b\\""\], "ref" = "main" \}\nprofile = "team"\nshared = true\nserver = "chrome-devtools"'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'acknowledge_same_user_registration = \["team"\]\nacknowledge_global_same_user = \["alice"\]'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."team".storage.local\]\npath = "/data/users/team/fido2"'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."team".rules\]\]\nrp_id = "team.example"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '"alice".rules\]\]\nrp_id = "team.example"'}
+  - it: Makes one profile of claim rules with the same name
+    set:
+      oidc:
+        enabled: true
+        issuer: https://idp.example
+        audiences: [mcp]
+        requiredScopes: [s]
+        rules:
+          - {name: team, claims: {role: staff}, shared: true}
+          - {name: team, claims: {role: ops}, shared: true, rules: [{rpId: a.example, authenticate: allow}]}
+          - {name: team, claims: {role: dev}, shared: true, rules: []}
+      users: []
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'claims = \{ "role" = "staff" \}\nprofile = "team"\nshared = true\n\n\[\[oidc.rules\]\]\nclaims = \{ "role" = "ops" \}\nprofile = "team"\n'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."team"\]\n'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)\[agents.profiles."team"\]\n.*\[agents.profiles."team"\]\n'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."team".rules\]\]\nrp_id = "a.example"\nauthenticate = "allow"\n'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)rp_id = .*rp_id = '}
+  - it: Needs no users beside claim rules
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true}]}
+      users: []
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'unlock_store = false\n\n\[\[oidc.rules\]\]\nclaims = \{ "role" = "staff" \}\n'}
   - it: Sends the sessions of the listed sites to Firecrawl
     values: [values/all.yaml]
     asserts:
