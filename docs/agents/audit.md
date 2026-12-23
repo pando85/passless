@@ -44,7 +44,8 @@ here, is:
 
 `payload` is the exact record as a string, which the hash covers together with `sequence`, both times and
 `previous_hash`. `chain` names the hash chain, which goes on after a restart with the same audit directory,
-also in another pod. `pod` is `POD_NAME`, else the host name. A record too long for one line of 4096 bytes is
+also in another pod. `pod` is `POD_NAME`, else the host name; the hash does not cover it, so nothing shows that
+it was changed. A record too long for one line of 4096 bytes is
 split: `part` of `parts`, each with a piece of the payload. In place of records that were dropped there is a
 line with `dropped` (how many), `first_sequence` and `last_sequence`.
 
@@ -54,12 +55,12 @@ passless agent-admin --output plain audit verify-lines collected.log     # or st
 
 It needs no daemon and no audit files, and takes the lines of several pods, in any order, repeated, among
 other lines, and with a prefix such as a time. It exits with 0 only if nothing is altered and nothing is
-missing between the first and the last record of each chain:
+missing between the first and the last record that the input tells of, in each chain:
 
 | Result | Meaning (also in the output, in JSON as `notes`) |
 |---|---|
 | `ALTERED` | A record does not match its hash, does not follow from the one before, or exists twice with different content. Losing lines does not cause this. |
-| `MISSING` | Records between others are not there. They were dropped by the daemon (it says how many of them it reported) or lost by the collector, or someone removed them: the lines alone cannot tell. The pod's files have them. |
+| `MISSING` | Records between others, or that the daemon reported as dropped, are not there, or not with all their parts. They were dropped by the daemon (it says how many of them it reported) or lost by the collector, or someone removed them: the lines alone cannot tell. The pod's files have them. |
 | `start` | The input begins after the chain's first record. Normal when the collector no longer keeps older lines. Not an error. |
 | `end` | If the last record is not the daemon's stop, the daemon still runs, or it was killed (as SIGTERM does), or its last lines are missing. **The lines cannot show that their tail is missing.** Compare the last sequence with `entry_count` of `passless agent-admin audit status` while the pod lives. Not an error. |
 

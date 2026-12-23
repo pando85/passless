@@ -1,7 +1,8 @@
 //! Audit records on standard output, for a log collector, besides the audit file.
 //!
-//! The file is authoritative: a record goes to the output only once the file has it, and an output
-//! that blocks, fails or is slow never holds up whoever records. [`AuditStdout::push`] puts the
+//! The file is authoritative. The daemon queues a record here only once its file has it; the gateway
+//! also queues one that its file did not take. An output that blocks, fails or is slow never holds up
+//! whoever records. [`AuditStdout::push`] puts the
 //! record in a bounded queue that a thread of its own writes. When the queue is full, records are
 //! counted instead, until the output has taken what was queued; then one line tells how many are
 //! missing.
