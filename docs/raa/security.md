@@ -38,7 +38,7 @@ server has no sandbox. Code that gets out of either runs as the daemon's own use
 - use the daemon's administrative socket: start sessions for any profile, under any name in the audit log;
 - control the other users' browsers, with the sites they are signed in to;
 - add a token to `tokens.toml`, and come back with it later;
-- change the audit logs.
+- change the audit logs in `/data`, but not the lines that a [log collector](#the-audit-on-standard-output) already has.
 
 It does not reach the host, except through a flaw in its kernel. Until the browser is isolated, for which V2 has a
 [plan](../plans/raa-v2.md#v2-b-process-separation), share a container only between users who trust each
