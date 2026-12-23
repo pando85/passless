@@ -145,6 +145,7 @@ impl Cookies {
     }
 }
 
+
 /// A CDP connection of the wrapper's own, next to the MCP server's.
 struct Cdp {
     socket: WebSocket<TcpStream>,

@@ -45,7 +45,7 @@ to the next call. For pages on private addresses, set `FIRECRAWL_ALLOW_PRIVATE=t
 Leave the overlay out and set `url` to its REST API (`firecrawl` in the
 [Helm chart](../../charts/passless-raa/README.md)). Its MCP server will not do: it drops the cookies.
 Set its API key, if it wants one, as `PASSLESS_FIRECRAWL_API_KEY` in `.env`. Then check
-two things on that server:
+three things on that server:
 
 - **Cookies and logs.** Firecrawl's Playwright service gives a page's cookies to every host of the parent
   domain: reading `app.example.com` sends its session to `cdn.example.com` too, if the page loads
@@ -53,6 +53,9 @@ two things on that server:
   Copy the `command` of `firecrawl-playwright` in
   [compose.firecrawl.yaml](../../contrib/raa/compose.firecrawl.yaml), which fixes both. Without it, list only
   sites whose whole parent domain you trust.
+- **Egress.** Two containers open pages: the Playwright service, and the API itself, which downloads files
+  (`.pdf`, `.docx`) and fetches pages on which the Playwright service fails. Firewall or network policy rules
+  must cover both.
 - **JavaScript.** Without the Playwright service, pages that render in the browser come back empty.
 
 ## What the agent sees
@@ -73,7 +76,10 @@ two things on that server:
   profile and the site. In pipe mode the daemon's audit records each time the cookies of a site are read,
   or refused ([`browser_cookies.read`](../agents/audit.md#other-records)).
 - Only `https` pages are read. The cookies are those the browser would send to that URL, and with the
-  overlay they go to that host only: not to its subdomains or siblings, nor over plain HTTP.
+  overlay they go to that host only: not to its subdomains or siblings, nor over plain HTTP. Of several with
+  one name, only the most specific is sent: the longest path, then the host's own before a parent domain's.
+- There is no tool for Firecrawl's crawl and map, on purpose: they send the cookies to other hosts too, such as
+  the parent domain and any host that a sitemap names.
 - The site needs a certificate from a public authority: Firecrawl never skips the check for these requests,
   and does not know a private one.
 - Requests ask for `zeroDataRetention`. Firecrawl's API, queue, cache and database were checked to keep

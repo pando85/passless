@@ -103,14 +103,16 @@ fn cookies_for(all: &[Value], url: &Url, host: &str) -> Vec<BrowserCookie> {
             .unwrap_or_default()
             .to_string()
     };
-    let mut matching: Vec<(usize, BrowserCookie)> = all
+    let mut matching: Vec<((usize, usize, bool), BrowserCookie)> = all
         .iter()
         .filter(|cookie| cookie.get("partitionKey").is_none_or(Value::is_null))
         .filter(|cookie| domain_matches(&text(cookie, "domain").to_ascii_lowercase(), host))
         .filter(|cookie| path_matches(&text(cookie, "path"), url.path()))
         .map(|cookie| {
+            let domain = text(cookie, "domain");
+            let own = domain.trim_start_matches('.').len();
             (
-                text(cookie, "path").len(),
+                (text(cookie, "path").len(), own, !domain.starts_with('.')),
                 BrowserCookie {
                     name: text(cookie, "name"),
                     value: text(cookie, "value"),
@@ -122,8 +124,9 @@ fn cookies_for(all: &[Value], url: &Url, host: &str) -> Vec<BrowserCookie> {
                 && !value.contains(|c: char| c.is_control() || c == ';')
         })
         .collect();
-    // Longer paths first, as a browser sends them.
-    matching.sort_by_key(|(path, _)| std::cmp::Reverse(*path));
+    // Longer paths first, as a browser sends them. For equal ones it goes by age, which CDP does not
+    // tell: the host's own cookie comes before one of a parent domain.
+    matching.sort_by_key(|(specific, _)| std::cmp::Reverse(*specific));
     // Firecrawl puts them in a browser again, all with the same path: of two with one name it would
     // keep the last, and sites read the first.
     let mut names = HashSet::new();
@@ -220,6 +223,26 @@ mod tests {
         assert_eq!(
             header(&all, "https://app.example.com/admin/users").as_deref(),
             Some("sid=page; other=x")
+        );
+    }
+
+    #[test]
+    fn with_equal_paths_the_hosts_own_cookie_wins_in_any_order() {
+        let mut all = [
+            cookie("sid", "parent", ".example.com", "/"),
+            cookie("sid", "subdomains", ".app.example.com", "/"),
+            cookie("sid", "own", "app.example.com", "/"),
+        ];
+        for _ in 0..all.len() {
+            all.rotate_left(1);
+            assert_eq!(
+                header(&all, "https://app.example.com/").as_deref(),
+                Some("sid=own")
+            );
+        }
+        assert_eq!(
+            header(&all[..], "https://www.app.example.com/").as_deref(),
+            Some("sid=subdomains")
         );
     }
 
