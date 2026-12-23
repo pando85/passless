@@ -2219,6 +2219,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "agent")]
     #[test]
     fn test_agent_doctor_parses() {
         let args = Args::try_parse_from(["passless", "agent", "doctor"]).unwrap();
