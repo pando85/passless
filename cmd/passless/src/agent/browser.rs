@@ -28,6 +28,7 @@ use serde_json;
 
 use super::cdp_filter::{ExtensionCdpFilter, Inbound, RequestVerdict, TARGET_DENIED};
 use super::containment::{ContainmentPlan, ContainmentPolicy, refuse_if_hidraw_accessible};
+use super::launched::{LAUNCHED, Launched};
 use super::launcher::{
     DEFAULT_RLIMIT_CORE, HardenedChildSetup, bind_parent_death, cloexec_except,
     spawn_on_launcher_thread,
@@ -1026,6 +1027,7 @@ pub struct BrowserProcessManager {
     /// Native-path containment of the browsers it launches (ADR 0014 section 7). Production
     /// managers use `Auto`; the test constructors turn it off for their fake browsers.
     containment: ContainmentPolicy,
+    launched: &'static Launched,
 }
 
 #[allow(dead_code)]
@@ -1041,6 +1043,7 @@ impl BrowserProcessManager {
             start_url_opener: Arc::new(CdpStartUrlOpener),
             sign_proxy_path: Some(tests::test_sign_proxy_path()),
             containment: ContainmentPolicy::Off,
+            launched: Launched::for_test(),
         }
     }
 
@@ -1055,6 +1058,7 @@ impl BrowserProcessManager {
             start_url_opener: Arc::new(CdpStartUrlOpener),
             sign_proxy_path: Some(tests::test_sign_proxy_path()),
             containment: ContainmentPolicy::Off,
+            launched: Launched::for_test(),
         }
     }
 
@@ -1073,6 +1077,7 @@ impl BrowserProcessManager {
             start_url_opener: Arc::new(CdpStartUrlOpener),
             sign_proxy_path: Some(tests::test_sign_proxy_path()),
             containment: ContainmentPolicy::Off,
+            launched: Launched::for_test(),
         }
     }
 
@@ -1086,6 +1091,7 @@ impl BrowserProcessManager {
             start_url_opener: Arc::new(CdpStartUrlOpener),
             sign_proxy_path: None,
             containment: ContainmentPolicy::Auto,
+            launched: &LAUNCHED,
         }
     }
 
@@ -1281,6 +1287,7 @@ impl BrowserProcessManager {
 
         let (cdp_pipes, mut child, cdp_endpoint_url) = if is_port_mode {
             let mut child = spawn_browser_port_mode(config, &profile_dir, &containment)?;
+            self.launched.add(child.id());
             // Never an endpoint the launched browser is not proven to own: a fixed port is
             // verified through the socket tables alone (Chromium writes no `DevToolsActivePort`
             // for it), an ephemeral one also against the browser's own `DevToolsActivePort`.
@@ -1340,6 +1347,7 @@ impl BrowserProcessManager {
             let child = self
                 .spawner
                 .spawn_browser(config, &profile_dir, &cdp, &containment)?;
+            self.launched.add(child.id());
             (Some(cdp), child, None)
         };
 
@@ -1552,9 +1560,8 @@ impl BrowserProcessManager {
         };
 
         let pid = child.id();
-        let expected = &entry.manifest.process_identity;
 
-        if !reverify_identity(pid, expected) {
+        if child_state(pid) == ChildState::Gone {
             entry.child = None;
             entry.cdp = None;
             return Ok(TerminateResult {
@@ -1591,7 +1598,7 @@ impl BrowserProcessManager {
         let mut sigkill_sent = false;
 
         if exit_status.is_none() {
-            if reverify_identity(pid, expected) {
+            if child_state(pid) != ChildState::Gone {
                 signal_process_group(pgid, libc::SIGKILL);
                 // Also kill all descendants explicitly, in case they're in a different
                 // process group or have been reparented (e.g., Chrome's zygote process)
@@ -3783,24 +3790,33 @@ fn extract_scope(cgroup: &str) -> Option<&str> {
     None
 }
 
-fn reverify_identity(pid: u32, expected: &ProcessIdentity) -> bool {
-    if !expected.is_valid() {
-        return false;
-    }
+/// What became of a child process. The kernel gives its PID to nobody else before it is reaped, so
+/// this needs no comparison with the process that was started: Chromium moves itself to another cgroup
+/// soon after its start. It needs no file descriptor either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildState {
+    Running,
+    /// It ended, and waits to be reaped.
+    Exited,
+    /// Reaped, or never a child of this process: its PID may be another process's.
+    Gone,
+}
 
-    let _pidfd = try_open_pidfd(pid);
-
-    let actual = match read_process_identity(pid) {
-        Some(id) => id,
-        None => return false,
+pub(super) fn child_state(pid: u32) -> ChildState {
+    // SAFETY: `siginfo_t` is plain data, for which zeros are valid, and outlives the call.
+    let (result, info) = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        (libc::waitid(libc::P_PID, pid, &mut info, options), info)
     };
-
-    if !actual.is_valid() {
-        return false;
+    if result < 0 {
+        return ChildState::Gone;
     }
-
-    actual.start_time_ticks == expected.start_time_ticks
-        && cgroup_matches(&actual.cgroup, &expected.cgroup)
+    // SAFETY: waitid(2) succeeded, and leaves this 0 if the child has not ended.
+    match unsafe { info.si_pid() } {
+        0 => ChildState::Running,
+        _ => ChildState::Exited,
+    }
 }
 
 fn check_identity_mismatch(pid: u32, expected: &ProcessIdentity) -> Option<String> {
@@ -3840,19 +3856,14 @@ fn check_identity_mismatch(pid: u32, expected: &ProcessIdentity) -> Option<Strin
     None
 }
 
-fn try_open_pidfd(pid: u32) -> Option<RawFd> {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0 as libc::c_uint) };
-    if fd < 0 { None } else { Some(fd as RawFd) }
-}
-
-fn signal_process_group(pgid: u32, sig: libc::c_int) {
+pub(super) fn signal_process_group(pgid: u32, sig: libc::c_int) {
     unsafe { libc::kill(-(pgid as i32), sig) };
 }
 
 /// Kill all descendant processes of `pid` by reading `/proc/<pid>/task/<tid>/children` recursively.
 /// This ensures that child processes (like Chrome's zygote) are killed even if they're in a
 /// different process group or have been reparented.
-fn kill_descendants(pid: u32, sig: libc::c_int) {
+pub(super) fn kill_descendants(pid: u32, sig: libc::c_int) {
     let mut stack = vec![pid];
     let mut visited = std::collections::HashSet::new();
     visited.insert(pid);
@@ -6294,33 +6305,38 @@ mod tests {
     }
 
     #[test]
-    fn test_reverify_identity_self() {
-        let pid = std::process::id();
-        let identity = read_process_identity(pid);
-        if let Some(id) = identity {
-            assert!(id.is_valid());
-            assert!(reverify_identity(pid, &id));
+    fn a_child_is_known_until_it_is_reaped() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        assert_eq!(child_state(pid), ChildState::Running);
+        child.kill().unwrap();
+        while child_state(pid) == ChildState::Running {
+            std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(child_state(pid), ChildState::Exited);
+        child.wait().unwrap();
+        assert_eq!(child_state(pid), ChildState::Gone);
+        // Not a child.
+        assert_eq!(child_state(1), ChildState::Gone);
     }
 
+    /// As Chromium does in a systemd session, soon after its start.
     #[test]
-    fn test_reverify_identity_rejects_invalid_expected() {
-        let invalid = ProcessIdentity {
-            pid: 1,
-            start_time_ticks: 0,
-            cgroup: String::new(),
-        };
-        assert!(!reverify_identity(1, &invalid));
-    }
-
-    #[test]
-    fn test_try_open_pidfd_self() {
-        let pid = std::process::id();
-        let pidfd = try_open_pidfd(pid);
-        if let Some(fd) = pidfd {
-            assert!(fd >= 0);
-            unsafe { libc::close(fd) };
-        }
+    fn a_browser_that_changed_its_cgroup_is_terminated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let mut config = test_config(dir.path());
+        config.executable = dir.path().join("browser");
+        fs::write(&config.executable, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        fs::set_permissions(&config.executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let lease_id = mgr.launch(&config, test_profile_id()).unwrap();
+        let manifest = &mut mgr.leases.get_mut(&lease_id).unwrap().manifest;
+        manifest.process_identity.cgroup = "0::/user.slice/before.scope".to_string();
+        let pid = manifest.pid;
+        assert_eq!(child_state(pid), ChildState::Running);
+        let result = mgr.terminate(&lease_id).unwrap();
+        assert_ne!(child_state(pid), ChildState::Running);
+        assert!(result.exit_status.is_some());
     }
 
     #[test]

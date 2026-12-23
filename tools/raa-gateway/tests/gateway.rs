@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::refusals::WINDOW;
 use raa_gateway::server::{ServeConfig, serve};
@@ -140,6 +141,7 @@ fn fake_mcp_child() {
                         continue;
                     }
                     "fake_exit" => std::process::exit(3),
+                    "fake_hang" => std::thread::sleep(Duration::from_secs(20)),
                     _ => {}
                 }
                 let echo = json!({
@@ -162,14 +164,14 @@ fn fake_mcp_child() {
 }
 
 /// The Playwright default allowlist plus the fake server's test tools (`fake_big` answers over
-/// the line bound, `fake_exit` exits).
+/// the line bound, `fake_exit` exits, `fake_hang` neither answers nor exits).
 fn with_fake_tools() -> Allowlists {
     let mut tools: Vec<String> = McpServer::Playwright
         .default_tools()
         .iter()
         .map(|tool| tool.to_string())
         .collect();
-    tools.extend(["fake_big".to_string(), "fake_exit".to_string()]);
+    tools.extend(["fake_big", "fake_exit", "fake_hang"].map(String::from));
     Allowlists::new(BTreeMap::from([(McpServer::Playwright, tools)]))
 }
 
@@ -186,6 +188,7 @@ struct Options {
     backoff: BackoffConfig,
     oidc: Oidc,
     refusal_window: Duration,
+    handles: Handles,
 }
 
 impl Default for Options {
@@ -203,6 +206,7 @@ impl Default for Options {
             backoff: BackoffConfig::default(),
             oidc: Oidc::default(),
             refusal_window: WINDOW,
+            handles: Handles::default(),
         }
     }
 }
@@ -262,6 +266,7 @@ impl Gateway {
                 with_access_tool: options.with_access_tool,
                 pass_env: options.pass_env,
             },
+            handles: options.handles,
             daemon_socket: dir.path().join("admin.sock"),
             server: options.server,
             idle_timeout: options.idle_timeout,
@@ -2297,5 +2302,215 @@ async fn a_client_that_disconnects_while_initializing_does_not_lock_its_token_ou
     abandon(&gateway, &gateway.alice).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     gateway.initialize(&gateway.alice).await;
+    gateway.stop().await;
+}
+
+/// The handles of a gateway at `address` whose peers have the same key.
+fn shared_handles(address: &str) -> Handles {
+    let key: String = (0..32u8).map(|i| format!("{:02x}", i * 7 + 1)).collect();
+    let keys: EnvKeys = [Some(key.into()), None];
+    Handles::new(Some(address.parse().unwrap()), &keys).unwrap()
+}
+
+/// A reply without what differs between any two.
+fn comparable(reply: &Reply) -> (u16, Vec<(String, String)>, String) {
+    let headers = reply.headers.iter().filter(|(name, _)| name != "date");
+    (reply.status, headers.cloned().collect(), reply.text())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_that_is_not_the_users_is_like_an_unknown_one() {
+    let idp = Idp::start().await;
+    let start = |address: &str| {
+        Gateway::start(Options {
+            oidc: idp.oidc(),
+            handles: shared_handles(address),
+            max_sessions_per_token: 2,
+            ..Options::default()
+        })
+    };
+    let (gateway, peer) = (start("10.0.0.7").await, start("10.0.0.8").await);
+    let (alice, bob) = (
+        idp.token("alice-id", json!({})),
+        idp.token("bob-id", json!({})),
+    );
+    let (handle, _, _) = gateway.initialize(&alice).await;
+    assert_eq!(handle.len(), 48);
+    let (ended, _, _) = gateway.initialize(&alice).await;
+    let deleted = gateway
+        .request("DELETE", Some(&alice), Some(&ended), None)
+        .await;
+    assert_eq!(deleted.status, 204);
+    let (elsewhere, _, _) = peer.initialize(&alice).await;
+    let sessions: Vec<_> = gateway
+        .audit_lines()
+        .into_iter()
+        .filter(|line| line["event"] == "session_start")
+        .map(|line| line["session_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(sessions.len(), 2);
+
+    let mut forged = handle.clone().into_bytes();
+    let last = forged.last_mut().unwrap();
+    *last = if *last == b'A' { b'B' } else { b'A' };
+    let forged = String::from_utf8(forged).unwrap();
+    for method in ["POST", "DELETE"] {
+        let body = (method == "POST").then(|| tools_list(2));
+        let ask = |token: &str, handle: &str| {
+            let (token, handle) = (token.to_string(), handle.to_string());
+            let (gateway, body) = (&gateway, &body);
+            async move {
+                gateway
+                    .request(method, Some(&token), Some(&handle), body.as_ref())
+                    .await
+            }
+        };
+        let unknown = comparable(&ask(&alice, "no-such-session").await);
+        assert_eq!(unknown.0, 404);
+        for (what, token, handle) in [
+            ("forged", &alice, &forged),
+            ("another user's", &bob, &handle),
+            ("a static token's", &gateway.alice, &handle),
+            ("ended", &alice, &ended),
+            ("on a peer", &alice, &elsewhere),
+            ("only the random part", &alice, &sessions[0]),
+        ] {
+            let reply = ask(token, handle).await;
+            assert_eq!(comparable(&reply), unknown, "{method}: {what}");
+        }
+    }
+    // The owner's session is unaffected.
+    let own = gateway
+        .post(Some(&alice), Some(&handle), &tools_list(3))
+        .await;
+    assert_eq!(own.status, 200);
+
+    // The audit names sessions by the random part alone.
+    let audit = std::fs::read_to_string(&gateway.audit).unwrap();
+    for handle in [&handle, &ended, &elsewhere, &forged] {
+        assert!(!audit.contains(handle.as_str()));
+    }
+    for (event, id) in [("request", &sessions[0]), ("session_end", &sessions[1])] {
+        assert!(
+            gateway
+                .audit_lines()
+                .iter()
+                .any(|line| line["event"] == event && line["session_id"] == id.as_str()),
+            "{event}"
+        );
+        assert_eq!(id.len(), 22);
+    }
+    gateway.stop().await;
+    peer.stop().await;
+}
+
+/// A session that takes a while to end does not show in the time of a request that names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_does_not_wait_for_the_end_of_a_revoked_session() {
+    let gateway = Arc::new(
+        Gateway::start(Options {
+            allowlists: with_fake_tools(),
+            ..Options::default()
+        })
+        .await,
+    );
+    let (session, pid, _) = gateway.initialize(&gateway.alice).await;
+    let hanging = {
+        let (gateway, session) = (gateway.clone(), session.clone());
+        let hang = call(2, "fake_hang", json!({}));
+        tokio::spawn(async move {
+            gateway
+                .post(Some(&gateway.alice), Some(&session), &hang)
+                .await
+                .status
+        })
+    };
+    // By then the wrapper hangs, and only a signal after the grace of 2 seconds ends it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    revoke(&gateway.tokens, "alice");
+    let asked = std::time::Instant::now();
+    let foreign = gateway
+        .post(Some(&gateway.bob), Some(&session), &tools_list(3))
+        .await;
+    let took = asked.elapsed();
+    assert_eq!(foreign.status, 404);
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(wait_gone(pid, Duration::from_secs(10)).await);
+    assert_eq!(hanging.await.unwrap(), 404);
+    Arc::into_inner(gateway).unwrap().stop().await;
+}
+
+/// At its limit, a new session waits for the end of a revoked one, which the profile still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_waits_for_a_revoked_one_at_the_limit() {
+    for (max_sessions_per_token, waits) in [(1, true), (2, false)] {
+        let gateway = Gateway::start(Options {
+            allowlists: with_fake_tools(),
+            max_sessions_per_token,
+            ..Options::default()
+        })
+        .await;
+        let (session, pid, _) = gateway.initialize(&gateway.alice).await;
+        let hang = call(2, "fake_hang", json!({}));
+        let hanging = gateway.post(Some(&gateway.alice), Some(&session), &hang);
+        let renewed = async {
+            // By then the wrapper hangs, and only a signal after the grace of 2 seconds ends it.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            revoke(&gateway.tokens, "alice");
+            let mut file = TokenFile::load(&gateway.tokens).unwrap();
+            let alice = file.create("alice", "remote", "now".into()).unwrap();
+            file.store(&gateway.tokens).unwrap();
+            let opened = gateway.post(Some(&alice), None, &initialize(1)).await;
+            (opened.status, process_gone(pid))
+        };
+        let (_, renewed) = tokio::join!(hanging, renewed);
+        assert_eq!(renewed, (200, waits), "{max_sessions_per_token}");
+        gateway.stop().await;
+        assert!(process_gone(pid), "ended before the gateway");
+    }
+}
+
+/// A token whose profile or server was changed in the file keeps no session of the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_token_does_not_reach_its_old_session() {
+    let gateway = Gateway::start(Options::default()).await;
+    let edit = |from: &str, to: &str| {
+        let file = std::fs::read_to_string(&gateway.tokens).unwrap();
+        assert_eq!(file.matches(from).count(), 1, "{file}");
+        std::fs::write(&gateway.tokens, file.replace(from, to)).unwrap();
+    };
+    for (token, from, to, argv) in [
+        (
+            &gateway.bob,
+            "profile = \"other\"",
+            "profile = \"edited\"",
+            "agent mcp playwright --profile edited",
+        ),
+        (
+            &gateway.carol,
+            "server = \"chrome-devtools\"",
+            "server = \"playwright\"",
+            "agent mcp playwright --profile remote",
+        ),
+    ] {
+        let (session, pid, _) = gateway.initialize(token).await;
+        edit(from, to);
+        for method in ["POST", "DELETE"] {
+            let body = (method == "POST").then(|| tools_list(2));
+            let unknown = gateway
+                .request(method, Some(token), Some("no-such-session"), body.as_ref())
+                .await;
+            let old = gateway
+                .request(method, Some(token), Some(&session), body.as_ref())
+                .await;
+            assert_eq!(unknown.status, 404);
+            assert_eq!(comparable(&old), comparable(&unknown), "{method}: {to}");
+        }
+        // At the limit of 1, the new session replaces the old one.
+        assert!(!process_gone(pid));
+        let (_, _, info) = gateway.initialize(token).await;
+        assert_eq!(info["argv"], argv);
+        assert!(process_gone(pid));
+    }
     gateway.stop().await;
 }

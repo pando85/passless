@@ -35,5 +35,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "raa_gateway_handle"
+path = "fuzz_targets/raa_gateway_handle.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

@@ -34,6 +34,9 @@ use log::{debug, error, info, warn};
 use pin_storage::TpmPinStorage;
 use pin_storage::{LocalPinStorage, PassPinStorage, PinStorage};
 use shadow_rs::shadow;
+use signal_hook::consts::{SIGALRM, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use signal_hook::low_level::emulate_default_handler;
 #[cfg(feature = "tpm")]
 use storage::TpmStorageAdapter;
 use storage::{CredentialStorage, LocalStorageAdapter, PassStorageAdapter};
@@ -54,6 +57,54 @@ fn allow_e2e_storage_creation() -> bool {
     {
         false
     }
+}
+
+/// Seconds that the daemon has to stop.
+const STOP_LIMIT: libc::c_uint = 5;
+
+/// Set `shutdown` on SIGINT (Ctrl+C) or SIGTERM. The process ends at a Ctrl+C while it stops, and by
+/// SIGALRM if it has not stopped after [`STOP_LIMIT`]; no browser of an agent outlives it.
+fn stop_on_signals(shutdown: Arc<AtomicBool>) -> Result<()> {
+    let error = |e| Error::Other(format!("Failed to handle SIGINT and SIGTERM: {e}"));
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGALRM]).map_err(error)?;
+    // It must not wait for anything, such as for a log that nobody reads.
+    let stop = move || {
+        let mut stopping = false;
+        for signal in signals.forever() {
+            if signal == SIGALRM {
+                kill_browsers();
+                let _ = emulate_default_handler(SIGALRM);
+            } else if !stopping {
+                stopping = true;
+                // SAFETY: a plain syscall; nothing else here uses the alarm.
+                unsafe { libc::alarm(STOP_LIMIT) };
+                shutdown.store(true, Ordering::Relaxed);
+                let _ = std::thread::Builder::new().spawn(move || log_stop(signal));
+            } else if signal == SIGINT {
+                kill_browsers();
+                process::exit(1);
+            }
+        }
+    };
+    std::thread::Builder::new()
+        .name("signals".to_string())
+        .spawn(stop)
+        .map_err(error)?;
+    Ok(())
+}
+
+fn log_stop(signal: libc::c_int) {
+    let name = if signal == SIGINT {
+        "Ctrl+C"
+    } else {
+        "SIGTERM"
+    };
+    info!("Received {name}, stopping within {STOP_LIMIT} s (Ctrl+C: at once)");
+}
+
+fn kill_browsers() {
+    #[cfg(feature = "agent")]
+    agent::launched::LAUNCHED.end_all(std::time::Duration::ZERO);
 }
 
 /// CLI arguments with custom version string
@@ -710,20 +761,7 @@ fn run() -> Result<()> {
                 )
             };
 
-            let shutdown_clone = shutdown.clone();
-            let ctrlc_pressed = Arc::new(AtomicBool::new(false));
-
-            ctrlc::set_handler(move || {
-                if ctrlc_pressed.load(Ordering::Relaxed) {
-                    error!("Second interrupt signal received, forcing immediate exit");
-                    process::exit(1);
-                }
-                info!("Received interrupt signal (Ctrl+C)");
-                info!("Initiating graceful shutdown... (press Ctrl+C again to force exit)");
-                shutdown_clone.store(true, Ordering::Relaxed);
-                ctrlc_pressed.store(true, Ordering::Relaxed);
-            })
-            .map_err(|e| Error::Other(format!("Failed to set Ctrl-C handler: {}", e)))?;
+            stop_on_signals(shutdown.clone())?;
 
             info!("Creating authenticator service...");
 
@@ -949,20 +987,7 @@ fn run() -> Result<()> {
             })?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_clone = shutdown.clone();
-        let ctrlc_pressed = Arc::new(AtomicBool::new(false));
-
-        ctrlc::set_handler(move || {
-            if ctrlc_pressed.load(Ordering::Relaxed) {
-                error!("Second interrupt signal received, forcing immediate exit");
-                process::exit(1);
-            }
-            info!("Received interrupt signal (Ctrl+C)");
-            info!("Initiating graceful shutdown... (press Ctrl+C again to force exit)");
-            shutdown_clone.store(true, Ordering::Relaxed);
-            ctrlc_pressed.store(true, Ordering::Relaxed);
-        })
-        .map_err(|e| Error::Other(format!("Failed to set Ctrl-C handler: {}", e)))?;
+        stop_on_signals(shutdown.clone())?;
 
         info!("Creating authenticator service...");
 

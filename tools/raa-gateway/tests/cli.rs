@@ -322,6 +322,175 @@ fn serve_rejects_bad_settings() {
     }
 }
 
+const HANDLE_KEY: &str = "AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09o=";
+
+/// Key and address go together, and a weak key stops the gateway.
+#[test]
+fn serve_refuses_a_missing_or_weak_handle_key() {
+    let serve = |variables: &[(&str, &str)]| {
+        let output = gateway()
+            .args(["serve", "--print-config", "--tokens", "t"])
+            .envs(variables.iter().copied())
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.success(), String::from_utf8(text).unwrap())
+    };
+    let address = ("RAA_GATEWAY_PEER_ADDRESS", "10.0.0.7");
+    let key = ("RAA_GATEWAY_HANDLE_KEY", HANDLE_KEY);
+    let (ok, text) = serve(&[address, key]);
+    assert!(ok, "{text}");
+    assert!(text.contains("peer_address = \"10.0.0.7\""), "{text}");
+    assert!(!text.contains(HANDLE_KEY), "the key is not printed");
+    let zeros = "A".repeat(43) + "=";
+    for (variables, expected) in [
+        (&[address][..], "peer_address needs RAA_GATEWAY_HANDLE_KEY"),
+        (&[key], "without peer_address"),
+        (
+            &[address, ("RAA_GATEWAY_HANDLE_KEY", "a password")],
+            "32 random bytes",
+        ),
+        (&[address, ("RAA_GATEWAY_HANDLE_KEY", &zeros)], "not random"),
+        (
+            &[address, key, ("RAA_GATEWAY_HANDLE_PREVIOUS_KEY", "old")],
+            "RAA_GATEWAY_HANDLE_PREVIOUS_KEY must be",
+        ),
+    ] {
+        let (ok, text) = serve(variables);
+        assert!(!ok, "{expected}");
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// With peers, a session's handle and the key that signs it stay out of the log, and the key out of the
+/// environment of the gateway and its wrappers.
+#[test]
+fn handles_and_their_key_do_not_leak() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::write(
+        path("passless"),
+        "#!/bin/sh\nenv > \"${0%/*}/env-$2\"\n[ \"$2\" = mcp ] || exit 1\nread -r line\n\
+         echo 'not JSON'\n\
+         echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}'\n\
+         read -r line\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(path("passless"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let created = gateway()
+        .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
+        .arg(path("tokens.toml"))
+        .env("RAA_GATEWAY_PASSLESS", "/bin/false")
+        .output()
+        .unwrap();
+    let token = String::from_utf8(created.stdout).unwrap();
+    /// Not left behind when the test fails.
+    struct Killed(std::process::Child);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+        }
+    }
+    let child = gateway()
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .args(["--peer-address", "10.0.0.7", "--pass-env"])
+        .arg("RAA_GATEWAY_HANDLE_KEY,RAA_GATEWAY_PEER_ADDRESS")
+        .arg("--tokens")
+        .arg(path("tokens.toml"))
+        .arg("--passless")
+        .arg(path("passless"))
+        .env("RAA_GATEWAY_HANDLE_KEY", HANDLE_KEY)
+        .env("RAA_GATEWAY_PEER_ADDRESS", "10.0.0.7")
+        .env("RUST_LOG", "debug")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = Killed(child);
+    let mut log = String::new();
+    let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
+    let addr = loop {
+        let mut line = String::new();
+        assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "{log}");
+        log += &line;
+        if let Some((_, rest)) = line.split_once("listening on http://") {
+            break rest.trim_end().strip_suffix("/mcp").unwrap().to_string();
+        }
+    };
+    let environment = std::fs::read(format!("/proc/{}/environ", child.0.id()));
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", child.0.id())).unwrap();
+    let request = |method: &str, header: &str, body: &str| {
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        let head = format!(
+            "{method} /mcp HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {}\r\n\
+             {header}Content-Length: {}\r\n\r\n{body}",
+            token.trim(),
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let answer = request("POST", "", initialize);
+    let handle = answer
+        .lines()
+        .find_map(|line| line.strip_prefix("mcp-session-id: "))
+        .unwrap_or_else(|| panic!("{answer}"));
+    assert_eq!(handle.len(), 48);
+    let ended = request("DELETE", &format!("Mcp-Session-Id: {handle}\r\n"), "");
+    assert!(ended.starts_with("HTTP/1.1 204"), "{ended}");
+    // SAFETY: kill(2) on our own child's pid; it has no memory effects.
+    unsafe {
+        libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM);
+    }
+    stderr.read_to_string(&mut log).unwrap();
+    child.0.wait().unwrap();
+
+    // The audit, which goes to standard error here, has the random part; the log its first characters.
+    let audited = log
+        .lines()
+        .find(|line| line.contains("\"session_start\""))
+        .unwrap_or_else(|| panic!("{log}"));
+    let audited: serde_json::Value = serde_json::from_str(audited).unwrap();
+    let id = audited["session_id"].as_str().unwrap();
+    assert_eq!(id.len(), 22);
+    let short = &id[..8];
+    for line in [
+        format!("session {short}: dropped a non JSON-RPC line"),
+        format!("session {short} started"),
+        format!("session {short} of token 'a' ended"),
+    ] {
+        assert!(log.contains(&line), "{line}: {log}");
+    }
+    assert!(!log.contains(&handle[..8]), "{log}");
+    assert!(!log.contains(HANDLE_KEY));
+
+    // Closed to the user's other processes. Root can read it, but the key is wiped.
+    match environment {
+        Ok(environment) => {
+            assert_eq!(unsafe { libc::geteuid() }, 0, "readable");
+            assert!(!String::from_utf8_lossy(&environment).contains(HANDLE_KEY));
+        }
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
+    }
+    let core = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max core file size"))
+        .unwrap();
+    assert_eq!(
+        core.split_whitespace().collect::<Vec<_>>(),
+        ["0", "0", "bytes"]
+    );
+    for name in ["env-mcp", "env-profile"] {
+        let environment = std::fs::read_to_string(path(name)).unwrap();
+        assert!(environment.contains("RAA_GATEWAY_PEER_ADDRESS=10.0.0.7"));
+        assert!(!environment.contains("HANDLE_KEY"), "{name}");
+    }
+}
+
 #[test]
 fn tokens_can_name_a_server() {
     let dir = tempfile::tempdir().unwrap();
