@@ -157,10 +157,60 @@ runs inside the principal session.
 
 ### Several gateways
 
-Not ready for use: gateways do not forward requests to each other yet, so a session is only known to the gateway
-that opened it. What exists is the handle that forwarding needs. With `peer_address` (`RAA_GATEWAY_PEER_ADDRESS`), this
-gateway's own IP address (not loopback), handles also hold that address and a MAC over it and the user: 48
-characters, or 64 with IPv6. `session_id` in the audit is then only the random part of the handle.
+Several gateways can serve one address, behind any proxy. A session lives on one of them, and each sends the requests that
+it gets for another one's sessions on to it. In progress: a gateway that stops still ends its sessions at once, and the chart
+does not set this up yet.
+
+```toml
+peer_address = "10.0.0.7"       # this gateway's own IP address, as the others reach it; not loopback
+peer_listen = "10.0.0.7:8443"   # the default: port 8443 of that address; the same port on all gateways
+peer_service = "raa-peers.raa.svc.cluster.local"  # a DNS name with the addresses of all of them, which their certificate must have
+peer_cert = "peers/tls.crt"     # these three, and the name, are the same on all gateways
+peer_key = "peers/tls.key"
+peer_ca = "peers/ca.crt"
+```
+
+The gateways must have the same configuration otherwise too. Static tokens work only if all have the same token file;
+several gateways are meant for `[[oidc]]` users with passkeys in Vault.
+
+- **A request for a session** goes to its owner, whose address is in the handle. If the owner cannot be reached within 2
+  seconds, the session is lost with it: 404.
+- **A new session** goes to the user's gateway: the addresses of `peer_service`, in an order that depends only on the user. If
+  the first cannot be reached or has no room, the next one is asked. One that could not be reached is left out for 10
+  seconds. If the user is at the limit of their sessions or their store cannot be opened, that is the answer: the next
+  gateway would only multiply the limit, or the outage. The limits are per gateway, not for all together. The name is looked up at
+  most every 5 seconds.
+- **A user whom this gateway does not know**, with a valid token, may be known to another one while a change of the configuration
+  is on its way to all of them. So all are asked before the user is refused, and then not again for 10 seconds. If not all
+  can be asked, the answer is 503. The audit has one `auth_failure`, on the gateway that got the request.
+  A removed user in turn keeps their access until the last gateway with the old configuration is gone:
+  [how to cut it at once](../../docs/raa/oidc.md#removing-a-user).
+- **If a gateway breaks off during a request**, the client is told that the result is unknown: for a tool call this is
+  a result with `isError`, otherwise a JSON-RPC error. It is never sent again, as a click may have been carried out. A
+  gateway that is gone without a word is noticed within 20 seconds. The audit has `result_unknown` for it on the gateway that
+  got the request.
+- What a gateway gets from another one it never sends on.
+- **503** means that nothing was started, and that the client may try again: the gateway, or the session's owner, has too
+  many requests, or the user has too many or too large ones at once. A user can have 8 times `max_sessions_per_token` requests
+  at other gateways. One whose client is gone counts for 5 seconds more, and `DELETE` always gets through.
+
+With `peer_address`, handles also hold that address and a MAC over it and the user: 48 characters, or 64 with
+IPv6. `session_id` in the audit is then only the random part of the handle.
+
+`peer_listen` serves only `/peer/v1/mcp`, with TLS 1.3, to callers with a certificate of `peer_ca`. **Make that CA for these
+gateways alone:** whoever has a certificate of it is believed about the client's address. The users' tokens are
+checked there again. The certificate must have `peer_service` as a DNS name (subject alternative name), and be valid for both ends
+of a connection (server and client authentication) or have no extended key usage. A gateway
+sends nothing to an address before it has seen that certificate. The gateway does not start with files that are
+missing or do not fit together. It looks at them every 10 seconds and uses changed ones for new connections; if they are broken,
+it logs that and keeps the previous ones. In the last third of the certificate's
+time, but at most 7 days before it expires, it says so in the log once a day. Let only the other gateways reach the
+port.
+
+To change the CA, take three steps: add the new one to `peer_ca`, then change the certificate and its key, then remove the
+old CA. **Before each next step, wait until all gateways use the files of the last one**: Kubernetes may take a minute
+or more to update a mounted secret, and the gateway up to 10 seconds to read it. Gateways that do not accept each other's
+certificate lose each other's sessions until they do, and a request between them may end with an unknown result.
 
 The key of the MAC is `RAA_GATEWAY_HANDLE_KEY`, the same on all gateways: 32 random bytes in base64 or hexadecimal
 (`openssl rand -base64 32`). It is read only from the environment, and then wiped there; the gateway does not start
@@ -204,6 +254,11 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   has `resource`, else 404. It needs no token. `WWW-Authenticate` then names its URL and the required scopes in every 401,
   and in the 403 for a missing scope.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
+- A request has at most 4 MB (else 413) and arrives within 30 seconds (else 408). The requests that are being answered, or
+  wait for their session, have at most 8 MB per user and 32 MB in all; over it: 503, and nothing was started. Agents that share a static token
+  are one user here.
+- If the MCP server ends during a tool call, or the session does, the answer is a result with `isError` that says that the result is unknown:
+  the call may have been carried out. The next request gets 404.
 - Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the
   server; any other request gets -32601 (a second `initialize`, -32600). Only
   `notifications/initialized` is forwarded; other notifications get 202 and are dropped. A message

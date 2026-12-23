@@ -329,11 +329,49 @@ fn serve_rejects_bad_settings() {
 
 const HANDLE_KEY: &str = "AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09o=";
 
-/// Key and address go together, and a weak key stops the gateway.
+/// Write a certificate for peers into `dir`; returns the options that name it.
+fn peer_certificate(dir: &std::path::Path) -> [(&'static str, std::path::PathBuf); 4] {
+    let mut ca = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["peers.test".to_string()])
+        .unwrap()
+        .signed_by(&key, &rcgen::Issuer::new(ca, ca_key))
+        .unwrap();
+    let [cert, key, ca] = [
+        ("RAA_GATEWAY_PEER_CERT", cert.pem()),
+        ("RAA_GATEWAY_PEER_KEY", key.serialize_pem()),
+        ("RAA_GATEWAY_PEER_CA", ca_pem),
+    ]
+    .map(|(name, pem)| {
+        let path = dir.join(name);
+        std::fs::write(&path, pem).unwrap();
+        (name, path)
+    });
+    [
+        cert,
+        key,
+        ca,
+        ("RAA_GATEWAY_PEER_SERVICE", "peers.test".into()),
+    ]
+}
+
+/// Key, address and certificate go together, and a weak key stops the gateway.
 #[test]
 fn serve_refuses_a_missing_or_weak_handle_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = peer_certificate(dir.path());
     let serve = |variables: &[(&str, &str)]| {
-        let output = gateway()
+        let mut command = gateway();
+        if variables
+            .iter()
+            .any(|(name, _)| *name == "RAA_GATEWAY_PEER_ADDRESS")
+        {
+            command.envs(files.iter().cloned());
+        }
+        let output = command
             .args(["serve", "--print-config", "--tokens", "t"])
             .envs(variables.iter().copied())
             .output()
@@ -346,10 +384,15 @@ fn serve_refuses_a_missing_or_weak_handle_key() {
     let (ok, text) = serve(&[address, key]);
     assert!(ok, "{text}");
     assert!(text.contains("peer_address = \"10.0.0.7\""), "{text}");
+    assert!(text.contains("peer_listen = \"10.0.0.7:8443\""), "{text}");
     assert!(!text.contains(HANDLE_KEY), "the key is not printed");
     let zeros = "A".repeat(43) + "=";
     for (variables, expected) in [
         (&[address][..], "peer_address needs RAA_GATEWAY_HANDLE_KEY"),
+        (
+            &[address, key, ("RAA_GATEWAY_PEER_CERT", "/dev/null")],
+            "/dev/null: no certificate",
+        ),
         (&[key], "without peer_address"),
         (
             &[address, ("RAA_GATEWAY_HANDLE_KEY", "a password")],
@@ -400,6 +443,8 @@ fn handles_and_their_key_do_not_leak() {
     let child = gateway()
         .args(["serve", "--listen", "127.0.0.1:0"])
         .args(["--peer-address", "10.0.0.7", "--pass-env"])
+        .envs(peer_certificate(dir.path()))
+        .env("RAA_GATEWAY_PEER_LISTEN", "127.0.0.1:0")
         .arg("RAA_GATEWAY_HANDLE_KEY,RAA_GATEWAY_PEER_ADDRESS")
         .arg("--tokens")
         .arg(path("tokens.toml"))

@@ -155,7 +155,7 @@ session was ended under a client process that kept running, which then called a 
 | 404 | the session ended: initialize again |
 | 429 | too many wrong tokens from this address (`Retry-After`), or the token's sessions are at the limit and all busy |
 | 502 | the browser server did not start: see `docker compose logs raa` |
-| 503 | `max_sessions` live sessions already, from all tokens, or the identity provider's keys cannot be fetched: retry later |
+| 503 | `max_sessions` live sessions already, from all tokens, too many or too large requests at once ([limits](../../tools/raa-gateway/README.md#http-behaviour)), or the identity provider's keys cannot be fetched: retry later |
 
 A passkey refused by policy is not an HTTP error: the page's WebAuthn call fails, and the daemon
 audit records a `policy.deny` with its reason.
