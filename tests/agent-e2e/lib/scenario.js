@@ -85,13 +85,13 @@ function scenario(meta, body) {
       };
       let error = null;
       try { await body(ctx); } catch (e) { error = e; }
-      for (const s of stacks) {
+      for (const [i, s] of stacks.entries()) {
         try {
           const unexpected = busNames(s.env.env).filter(n => n !== 'org.freedesktop.DBus' && n !== 'org.freedesktop.Notifications');
           if (unexpected.length && !error) error = new Error(`unexpected services on the private bus: ${unexpected.join(', ')}`);
         } catch (e) { if (!error) error = new Error(`could not inspect the private bus: ${e.message}`); }
         if (error) {
-          const dest = path.join(ARTIFACTS_DIR, `${meta.id}-${variant.name}`.replace(/[^\w.-]+/g, '_'));
+          const dest = path.join(ARTIFACTS_DIR, `${meta.id}-${variant.name}${i ? `-stack${i + 1}` : ''}`.replace(/[^\w.-]+/g, '_'));
           try { await saveFailureArtifacts(s, dest, { error: String(error && error.stack || error) }); } catch { /* best effort */ }
         }
         await closeStack(s, !!error);
