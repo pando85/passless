@@ -72,7 +72,8 @@ use crate::agent::client::{
     AdminClient, ClientError, DaemonInstance, PrincipalClient, resolve_runtime_base,
 };
 
-use super::mcp_relay::{AccessCall, AccessTool, AccountsResult, ToolResult};
+use super::firecrawl::SignedInScrape;
+use super::mcp_relay::{AccessCall, AccessTool, AccountsResult, ScrapeTool, ToolResult, Tools};
 
 /// The hidden subcommand the wrapper launches as its principal session.
 const BROKER_SUBCOMMAND: &str = "mcp-session-broker";
@@ -1233,14 +1234,21 @@ pub(super) fn run_playwright(
         &token,
         false,
     );
-    // The opt-in relay (`--with-access-tool`): the server's stdio goes through it; without the
-    // flag the server inherits the client's.
-    let tool: Option<Arc<dyn AccessTool>> = with_access_tool.then(|| {
-        Arc::new(KeeperTool {
-            keeper: Arc::clone(&keeper),
-        }) as Arc<dyn AccessTool>
-    });
-    let result = supervise(child_command, executable, &keeper, tool);
+    // The relay, when a tool is enabled (`--with-access-tool`, `[agents.firecrawl]`): the server's
+    // stdio goes through it; otherwise the server inherits the client's.
+    let for_scrape = Arc::clone(&keeper);
+    let tools = Tools {
+        access: with_access_tool.then(|| {
+            Arc::new(KeeperTool {
+                keeper: Arc::clone(&keeper),
+            }) as Arc<dyn AccessTool>
+        }),
+        scrape: SignedInScrape::configured(profile, move || {
+            lock(&for_scrape).ensure().map_err(|e| e.message)
+        })
+        .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
+    };
+    let result = supervise(child_command, executable, &keeper, tools.any());
     drop(bootstrap);
     result.map(Some)
 }
@@ -1303,7 +1311,7 @@ fn supervise<D: Daemon>(
     mut child_command: Command,
     executable: &Path,
     keeper: &Mutex<SessionKeeper<D>>,
-    relay: Option<Arc<dyn AccessTool>>,
+    relay: Option<Tools>,
 ) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
@@ -1312,7 +1320,7 @@ fn supervise<D: Daemon>(
     }
     let parent = unsafe { libc::getppid() };
     let spawned = match relay {
-        Some(tool) => super::mcp_relay::spawn_relayed(&mut child_command, tool)
+        Some(tools) => super::mcp_relay::spawn_relayed(&mut child_command, tools)
             .map(|(child, handle)| (child, Some(handle))),
         None => child_command.spawn().map(|child| (child, None)),
     };

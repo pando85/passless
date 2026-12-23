@@ -14,6 +14,8 @@ pub mod custom;
 pub mod doctor;
 pub mod encrypt_store;
 #[cfg(feature = "agent")]
+pub mod firecrawl;
+#[cfg(feature = "agent")]
 pub mod mcp_relay;
 #[cfg(feature = "agent")]
 pub mod mcp_session;

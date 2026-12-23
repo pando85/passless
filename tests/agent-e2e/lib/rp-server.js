@@ -42,6 +42,7 @@ class RpServer {
    * @param {string} [o.host]      'localhost' (default) or a test host such as 'rp-a.test'
    * @param {{key:string,cert:string}} [o.tls]  required for non-localhost hosts
    * @param {boolean} [o.requireUV=true]
+   * @param {boolean} [o.sessions]  a verified sign-in sets an HttpOnly `sid` cookie, which GET /private wants (E2E-81)
    */
   constructor(o = {}) {
     this.name = o.name || 'rp';
@@ -54,6 +55,7 @@ class RpServer {
     this.registrations = [];
     this.authentications = [];
     this.requests = [];
+    this.sessions = o.sessions ? new Map() : null;   // sid -> username
     this.port = 0;
     this.server = null;
   }
@@ -110,6 +112,11 @@ class RpServer {
     this.requests.push({ method: req.method, path: url.pathname, ts: Date.now() });
     if (req.method === 'GET') {
       if (url.pathname === '/sw-bundle.js') return this._file(res, BROWSER_BUNDLE, 'text/javascript');
+      if (this.sessions && url.pathname === '/private') {
+        const user = this.sessions.get(/(?:^|; )sid=([^;]+)/.exec(req.headers.cookie || '')?.[1]);
+        res.writeHead(user ? 200 : 401, { 'content-type': 'text/html' });
+        return res.end(user ? `Private page of ${user}` : 'Please sign in');
+      }
       if (url.pathname === '/api/state') return this._json(res, this.state());
       const map = { '/': 'index.html', '/sw': 'sw.html', '/raw': 'raw.html', '/rp.js': 'rp.js',
         '/login': 'login.html', '/popup-opener': 'popup-opener.html', '/iframe-host': 'iframe-host.html', '/embed': 'embed.html', '/probe': 'probe.html' };
@@ -128,7 +135,14 @@ class RpServer {
       };
       const r = routes[url.pathname];
       if (!r) { res.writeHead(404); return res.end('not found'); }
-      return this._json(res, await r());
+      const result = await r();
+      const signedIn = this.sessions && url.pathname === '/api/auth/verify' && this.lastAuth();
+      if (signedIn && signedIn.ok) {
+        const sid = crypto.randomBytes(16).toString('hex');
+        this.sessions.set(sid, signedIn.username);
+        res.setHeader('set-cookie', `sid=${sid}; Path=/; Secure; HttpOnly; SameSite=Lax`);
+      }
+      return this._json(res, result);
     }
     res.writeHead(405); res.end();
   }

@@ -1524,9 +1524,112 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_path: Option<PathBuf>,
 
+    /// A Firecrawl server that may read pages with the sessions of the managed browser. Set, it
+    /// gives `passless agent mcp playwright` the `passless_scrape` tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firecrawl: Option<FirecrawlConfig>,
+
     /// HashiCorp Vault for the profiles with `storage.vault`. Read when the daemon starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultConfig>,
+}
+
+/// Default seconds a Firecrawl scrape may take.
+pub const DEFAULT_FIRECRAWL_TIMEOUT_SECS: u64 = 60;
+/// Upper bound of `agents.firecrawl.timeout`.
+pub const MAX_FIRECRAWL_TIMEOUT_SECS: u64 = 300;
+
+fn default_firecrawl_timeout() -> u64 {
+    DEFAULT_FIRECRAWL_TIMEOUT_SECS
+}
+
+/// The Firecrawl server the `passless_scrape` tool uses. It receives the session cookies of the
+/// listed sites, so it must be trusted with those accounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[serde(deny_unknown_fields)]
+pub struct FirecrawlConfig {
+    /// Base URL of the Firecrawl REST API (not of its MCP server), e.g. `http://firecrawl:3002`.
+    /// Plain `http` is accepted only for hosts on the same machine or private network.
+    pub url: String,
+
+    /// File holding the API key, when the server wants one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<PathBuf>,
+
+    /// Domains whose session may be sent to Firecrawl; each covers its subdomains. The profile
+    /// also needs a rule that lets it sign in there.
+    #[serde(default)]
+    pub sites: Vec<String>,
+
+    /// Seconds one scrape may take.
+    #[serde(default = "default_firecrawl_timeout")]
+    pub timeout: u64,
+}
+
+impl FirecrawlConfig {
+    pub fn validate(&self) -> Result<()> {
+        let bad = |message: String| Err(Error::Config(format!("agents.firecrawl.{message}")));
+        let Ok(url) = url::Url::parse(&self.url) else {
+            return bad(format!("url: '{}' is not a URL", self.url));
+        };
+        let plain_allowed = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            Some(url::Host::Domain(name)) => {
+                !name.contains('.')
+                    || [".svc", ".cluster.local", ".internal", ".localhost"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix))
+            }
+            None => false,
+        };
+        match url.scheme() {
+            "https" => {}
+            "http" if plain_allowed => {}
+            "http" => {
+                return bad(
+                    "url: session cookies are sent there, so use https (plain http only for a \
+                     private address, a container name or a cluster-internal name)"
+                        .to_string(),
+                );
+            }
+            _ => return bad("url: the scheme must be https or http".to_string()),
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return bad("url: only a scheme, host, port and path are allowed".to_string());
+        }
+        if let Some(path) = &self.api_key_file
+            && !path.is_absolute()
+        {
+            return bad("api_key_file must be an absolute path".to_string());
+        }
+        for site in &self.sites {
+            if let Err(e) = validate_rp_id(site) {
+                return bad(format!("sites: '{site}': {e}"));
+            }
+        }
+        if self.timeout == 0 || self.timeout > MAX_FIRECRAWL_TIMEOUT_SECS {
+            return bad(format!(
+                "timeout must be between 1 and {MAX_FIRECRAWL_TIMEOUT_SECS}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `host` is a listed site or a subdomain of one.
+    pub fn covers(&self, host: &str) -> bool {
+        self.sites.iter().any(|site| {
+            let site = normalize_rp_id(site);
+            host == site
+                || host
+                    .strip_suffix(site.as_str())
+                    .is_some_and(|rest| rest.ends_with('.'))
+        })
+    }
 }
 
 /// Default global cap on concurrent agent ceremony requests.
@@ -1625,6 +1728,7 @@ impl Default for AgentConfig {
             escalation_cooldown: DEFAULT_ESCALATION_COOLDOWN_SECS,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
         }
     }
@@ -1893,6 +1997,9 @@ impl AgentConfig {
         if self.state_dir != next.state_dir {
             return Some("agents.state_dir changed".to_string());
         }
+        if self.firecrawl != next.firecrawl {
+            return Some("agents.firecrawl changed".to_string());
+        }
         if self.vault != next.vault {
             return Some("agents.vault changed".to_string());
         }
@@ -1932,6 +2039,9 @@ impl AgentConfig {
         }
 
         self.limits.validate()?;
+        if let Some(firecrawl) = &self.firecrawl {
+            firecrawl.validate()?;
+        }
         if let Some(vault) = &self.vault {
             vault.validate()?;
         } else if let Some((name, _)) = self
@@ -2636,6 +2746,7 @@ mod tests {
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -2714,6 +2825,7 @@ product_id = 22136
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -2919,6 +3031,7 @@ verbose = false
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -2978,6 +3091,7 @@ verbose = false
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -3027,6 +3141,7 @@ product_id = 2
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -3049,6 +3164,7 @@ product_id = 2
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: false,
@@ -3103,6 +3219,7 @@ product_id = 2
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -3291,6 +3408,7 @@ backend_type = "local"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -3360,6 +3478,7 @@ backend_type = "local"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -3421,6 +3540,7 @@ backend_type = "local"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -3811,6 +3931,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -3931,6 +4052,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -3988,6 +4110,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             allow_automatic_human_path: false,
             browser_path: None,
+            firecrawl: None,
             vault: None,
             limits: Default::default(),
             enabled: true,
@@ -5829,5 +5952,36 @@ register = "request"
             config.effective_state_dir(1000),
             Some(PathBuf::from("/srv/passless"))
         );
+    }
+
+    #[test]
+    fn firecrawl_gets_sessions_only_over_a_private_or_encrypted_link() {
+        let parse = |extra: &str| toml::from_str::<FirecrawlConfig>(extra).unwrap();
+        for url in [
+            "https://firecrawl.example.org/base",
+            "http://firecrawl:3002",
+            "http://127.0.0.1:3002",
+            "http://10.1.2.3:3002",
+            "http://firecrawl.ai.svc.cluster.local:3002",
+        ] {
+            let config = parse(&format!("url = '{url}'\nsites = ['example.com']"));
+            config.validate().unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(config.timeout, DEFAULT_FIRECRAWL_TIMEOUT_SECS);
+        }
+        for bad in [
+            "url = 'http://firecrawl.example.org'",
+            "url = 'http://8.8.8.8:3002'",
+            "url = 'ftp://firecrawl'",
+            "url = 'firecrawl:3002'",
+            "url = 'https://user:key@firecrawl.example.org'",
+            "url = 'https://firecrawl.example.org/?key=1'",
+            "url = 'http://firecrawl:3002'\nsites = ['https://example.com']",
+            "url = 'http://firecrawl:3002'\nsites = ['*']",
+            "url = 'http://firecrawl:3002'\napi_key_file = 'key'",
+            "url = 'http://firecrawl:3002'\ntimeout = 0",
+            "url = 'http://firecrawl:3002'\ntimeout = 301",
+        ] {
+            assert!(parse(bad).validate().is_err(), "accepted {bad}");
+        }
     }
 }
