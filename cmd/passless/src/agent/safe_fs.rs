@@ -157,7 +157,17 @@ impl Dir {
             let name = name.to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "path is not valid UTF-8")
             })?;
-            let next = match dir.open_dir(name) {
+            let opened = match dir.open_dir(name) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    match dir.create_dir_owned_by(name, 0o700, owner) {
+                        // Someone else created it meanwhile: it is judged as any existing one.
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => dir.open_dir(name),
+                        created => created,
+                    }
+                }
+                opened => opened,
+            };
+            let next = match opened {
                 Ok(existing) => {
                     let st = existing.stat()?;
                     if st.st_uid != owner {
@@ -172,9 +182,6 @@ impl Dir {
                         ));
                     }
                     existing
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    dir.create_dir_owned_by(name, 0o700, owner)?
                 }
                 Err(e) => {
                     return Err(io::Error::new(
@@ -636,6 +643,23 @@ mod tests {
         fs::write(trusted.join("file"), b"x").unwrap();
         assert!(Dir::open_or_create_path(&trusted.join("file"), 0o700, trusted).is_err());
         assert!(Dir::open_or_create_path(Path::new("/tmp/x"), 0o700, trusted).is_err());
+    }
+
+    #[test]
+    fn open_or_create_path_can_create_the_same_path_at_the_same_time() {
+        for _ in 0..50 {
+            let tmp = tempfile::tempdir().unwrap();
+            let trusted = fs::canonicalize(tmp.path()).unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        Dir::open_or_create_path(&trusted.join("a/b"), 0o700, &trusted).unwrap();
+                    });
+                }
+            });
+        }
     }
 
     /// A pre-existing directory owned by another user is refused, not used. Needs a second UID

@@ -13,13 +13,13 @@ use std::cell::RefCell;
 /// Lock levels in acquisition order (lower first). See `LOCKING.md` for what each level covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockLevel {
-    /// `AgentRuntime::managed_sessions[profile]`, held across one principal request.
+    /// `AgentRuntime::managed_sessions[profile]`, held for short sections only.
     ManagedSession = 5,
     /// `AgentRuntime::completed_sessions` (how ended principal sessions ended). A leaf, taken
     /// under a `managed_sessions` slot when a session ends, so that one critical section records
     /// its end and removes it from the slot.
     CompletedSessions = 6,
-    /// `ProfileRuntime::lifecycle_lock` (browser launch is single-flight per profile).
+    /// `ProfileRuntime::lifecycle_lock` (the launches and browsers of a profile change together).
     ProfileLifecycle = 10,
     /// The backend operation lock (in same-user mode this is the human authenticator's lock).
     Operation = 20,
@@ -53,7 +53,7 @@ pub enum LockLevel {
     /// The granted-rules store's loaded views, read by resolution. A leaf.
     GrantedRulesView = 71,
     /// The sign transport's readiness registry (`transport::ReadinessRegistry`). A leaf: callers may
-    /// hold the profile lifecycle lock and the browser manager while they read or wait on it.
+    /// hold the browser manager while they read it, and nothing while they wait on it.
     TransportReadiness = 72,
     /// The sign transport's connection table and a connection's in-flight request table. Leaves.
     TransportConnection = 74,

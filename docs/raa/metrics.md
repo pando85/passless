@@ -43,7 +43,7 @@ The daemon's numbers, which the gateway asks for:
 | `passless_browser_crashes_total` | | Browsers that exited by themselves |
 | `passless_audit_dropped_total` | | As above, for the daemon's audit |
 
-A daemon that is busy, such as with starting a browser, may answer late: after 2 seconds a reader gets its last
+A daemon that is busy may answer late: after 2 seconds a reader gets its last
 numbers instead, if they are less than 90 seconds old. Otherwise `passless_up` is 0 and the other numbers of the
 daemon are absent.
 
