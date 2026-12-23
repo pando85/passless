@@ -17,6 +17,7 @@ use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
+use raa_gateway::refusals::WINDOW;
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::TokenFile;
@@ -181,6 +182,7 @@ struct Options {
     trusted_proxies: TrustedProxies,
     backoff: BackoffConfig,
     oidc: Oidc,
+    refusal_window: Duration,
 }
 
 impl Default for Options {
@@ -197,6 +199,7 @@ impl Default for Options {
             trusted_proxies: TrustedProxies::default(),
             backoff: BackoffConfig::default(),
             oidc: Oidc::default(),
+            refusal_window: WINDOW,
         }
     }
 }
@@ -272,7 +275,9 @@ impl Gateway {
         let (tx, rx) = oneshot::channel();
         let task = tokio::spawn(serve(
             config,
-            Audit::file(&audit).unwrap(),
+            Audit::file(&audit)
+                .unwrap()
+                .with_window(options.refusal_window),
             listener,
             async move {
                 let _ = rx.await;
@@ -2149,7 +2154,7 @@ async fn a_flood_of_refused_requests_writes_little_and_hides_no_user() {
     let _ = gateway.shutdown.take().unwrap().send(());
     gateway.task.take().unwrap().await.unwrap().unwrap();
     let audit = gateway.audit_lines();
-    assert!(audit.len() < 40, "{} lines", audit.len());
+    assert!(audit.len() < 70, "{} lines", audit.len());
     let accounted: u64 = audit
         .iter()
         .filter(|line| line["token_id"].is_null())
@@ -2162,6 +2167,57 @@ async fn a_flood_of_refused_requests_writes_little_and_hides_no_user() {
             .any(|line| line["outcome"] == "unassigned_subject"
                 && line["token_id"].as_str().unwrap().ends_with(":mallory-id"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_are_written_when_the_window_ends_without_another_refusal() {
+    const REQUESTS: u64 = 40;
+    let gateway = Gateway::start(Options {
+        // Also how often the gateway looks for due counts: a quarter of it.
+        idle_timeout: Duration::from_millis(400),
+        refusal_window: Duration::from_secs(1),
+        ..Options::default()
+    })
+    .await;
+    for _ in 0..REQUESTS {
+        assert_eq!(gateway.post(None, None, &initialize(1)).await.status, 401);
+    }
+    let accounted = || -> u64 {
+        let lines = gateway.audit_lines();
+        let counts = lines
+            .iter()
+            .map(|line| line["suppressed"].as_u64().unwrap_or(1));
+        counts.sum()
+    };
+    for _ in 0..100 {
+        if accounted() == REQUESTS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(accounted(), REQUESTS);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_are_written_before_the_sessions_end_at_shutdown() {
+    let mut gateway = Gateway::start(Options::default()).await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    for id in 2..42 {
+        gateway
+            .post(
+                Some(&gateway.alice),
+                Some(&session),
+                &call(id, "browser_evaluate", json!({})),
+            )
+            .await;
+    }
+    let _ = gateway.shutdown.take().unwrap().send(());
+    gateway.task.take().unwrap().await.unwrap().unwrap();
+    let audit = gateway.audit_lines();
+    let counted = audit.iter().position(|line| line["suppressed"] == 10);
+    let ended = audit.iter().position(|line| line["event"] == "session_end");
+    assert!(counted.unwrap() < ended.unwrap(), "{audit:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

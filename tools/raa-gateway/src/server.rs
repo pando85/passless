@@ -16,6 +16,7 @@ use crate::backoff::{
     Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
 };
 use crate::oidc::{Oidc, Refused};
+use crate::refusals::{NO_CREDENTIALS, WINDOW};
 use crate::session::{BridgeError, Session, Wrapper, short};
 use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
@@ -205,11 +206,16 @@ pub async fn serve(
         .route("/mcp", get(get_mcp).post(post_mcp).delete(delete_mcp))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(gateway.clone());
+    let stopping = gateway.clone();
     let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        // Now: open requests and sessions take a while to end, and the gateway may be killed before.
+        stopping.audit.flush();
+    })
     .await;
     reaper.abort();
     let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
@@ -309,12 +315,18 @@ impl Gateway {
             Err(e) => format!("token store task failed: {e}"),
         };
         let now = Instant::now();
-        let mut logged = self
-            .token_file_logged
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if logged.is_none_or(|at| now.duration_since(at) >= crate::refusals::WINDOW) {
-            *logged = Some(now);
+        let log_it = {
+            let mut logged = self
+                .token_file_logged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let due = logged.is_none_or(|at| now.duration_since(at) >= WINDOW);
+            if due {
+                *logged = Some(now);
+            }
+            due
+        };
+        if log_it {
             log::error!("{problem}");
         }
         Err(plain(
@@ -544,7 +556,7 @@ impl Gateway {
             if presented.is_some() {
                 "unauthorized"
             } else {
-                "no_credentials"
+                NO_CREDENTIALS
             },
             client_extra.clone(),
         );

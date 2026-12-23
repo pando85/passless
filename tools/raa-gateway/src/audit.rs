@@ -1,14 +1,14 @@
 //! Audit log: one JSON object per line. Records who (token ID), which session, what (method and
 //! tool) and the outcome. Never the token, tool arguments or results.
 
-use crate::refusals::{Key, Refusals, Suppressed};
+use crate::refusals::{Key, Refusals, Suppressed, WINDOW};
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 
@@ -68,7 +68,7 @@ impl Audit {
     pub fn stderr() -> Self {
         Self {
             sink: Mutex::new(Sink::Stderr),
-            refusals: Mutex::default(),
+            refusals: Mutex::new(Refusals::new(WINDOW)),
         }
     }
 
@@ -81,8 +81,14 @@ impl Audit {
             .open(path)?;
         Ok(Self {
             sink: Mutex::new(Sink::File(file)),
-            refusals: Mutex::default(),
+            refusals: Mutex::new(Refusals::new(WINDOW)),
         })
+    }
+
+    /// Count refusals over `window` instead of [`WINDOW`].
+    pub fn with_window(mut self, window: Duration) -> Self {
+        self.refusals = Mutex::new(Refusals::new(window));
+        self
     }
 
     pub fn log(
@@ -131,7 +137,7 @@ impl Audit {
             };
             let (due, admitted) = {
                 let mut refusals = self.lock_refusals();
-                (refusals.take_due(now), refusals.admit(key, now))
+                (refusals.take_due(now), refusals.admit(key, tool, now))
             };
             self.write_suppressed(due);
             if !admitted {
@@ -244,7 +250,6 @@ mod tests {
     use super::*;
 
     use std::os::unix::fs::MetadataExt;
-    use std::time::Duration;
 
     #[test]
     fn formats_rfc3339() {
