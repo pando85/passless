@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -17,6 +17,7 @@ use passless_core::agent::protocol::{AdminRequest, AuditExportFormat, GrantedRul
 
 use serde::Serialize;
 
+use crate::agent::audit_lines::CollectedLines;
 use crate::agent::client::{AdminClient, resolve_runtime_base};
 
 const ENVELOPE_VERSION: &str = "1";
@@ -994,7 +995,44 @@ fn dispatch_browser(output: OutputFormat, action: &AdminBrowserAction) -> Result
     }
 }
 
+/// `audit verify-lines`: what a log collector has of the daemon's `audit_stdout` lines.
+fn verify_audit_lines(output: OutputFormat, files: &[PathBuf]) -> Result<()> {
+    let mut lines = CollectedLines::default();
+    if files.is_empty() {
+        lines
+            .read(std::io::stdin().lock())
+            .map_err(|e| Error::Other(format!("standard input: {e}")))?;
+    }
+    for path in files {
+        File::open(path)
+            .and_then(|file| lines.read(BufReader::new(file)))
+            .map_err(|e| Error::Other(format!("{}: {e}", path.display())))?;
+    }
+    let report = lines.report();
+    if report.chains.is_empty() && report.damaged_lines == 0 {
+        return Err(Error::Other(
+            "no audit line of the daemon in the input: it writes them with audit_stdout = true, and \
+             they start with {\"audit\":\"daemon\""
+                .to_string(),
+        ));
+    }
+    match output {
+        OutputFormat::Json => admin_output_json(&report)?,
+        OutputFormat::Plain => print!("{report}"),
+    }
+    match (report.integrity_ok, report.complete) {
+        (true, true) => Ok(()),
+        (true, false) => Err(Error::Other("audit records are missing".to_string())),
+        (false, _) => Err(Error::Other(
+            "audit lines are altered or damaged".to_string(),
+        )),
+    }
+}
+
 fn dispatch_audit(output: OutputFormat, action: &AdminAuditAction) -> Result<()> {
+    if let AdminAuditAction::VerifyLines { files } = action {
+        return verify_audit_lines(output, files);
+    }
     let mut client = connect_admin_client()?;
     match action {
         AdminAuditAction::Status => {
@@ -1013,12 +1051,16 @@ fn dispatch_audit(output: OutputFormat, action: &AdminAuditAction) -> Result<()>
                                 .latest_entry_at
                                 .map_or("none".to_string(), |v| v.to_string())
                         );
+                        if let Some(dropped) = status.stdout_dropped {
+                            println!("stdout_dropped: {dropped}");
+                        }
                         Ok(())
                     }
                 },
                 _ => Err(Error::Other("unexpected response".to_string())),
             }
         }
+        AdminAuditAction::VerifyLines { .. } => unreachable!("handled above"),
         AdminAuditAction::Verify => {
             let resp = client
                 .request(AdminRequest::AuditVerify)
