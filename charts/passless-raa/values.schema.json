@@ -355,7 +355,7 @@
             "type": "string",
             "minLength": 1
           },
-          "description": "Reverse proxies whose X-Forwarded-For is believed."
+          "description": "Addresses or networks of the reverse proxies whose X-Forwarded-For is believed."
         },
         "allowPrivate": {
           "type": "array",
