@@ -152,7 +152,7 @@ pod=$(k get pods -l app.kubernetes.io/name=passless-raa --field-selector=status.
 k logs "$pod" -c raa >"$work/pod.log"
 k exec -i "$pod" -c raa -- passless agent-admin audit verify-lines <"$work/pod.log" | tee "$work/verify.log"
 grep -q "pods: $pod)" "$work/verify.log"
-grep "\"audit\":\"gateway\",\"pod\":\"$pod\"" "$work/pod.log" | grep -q '"token_id":"e2e"'
+grep -q "\"audit\":\"gateway\",\"pod\":\"$pod\".*\"token_id\":\"e2e\"" "$work/pod.log"
 
 say "the browser's network cannot reach the cluster's API"
 # shellcheck disable=SC2016 # JavaScript

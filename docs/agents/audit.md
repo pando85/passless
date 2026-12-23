@@ -61,7 +61,7 @@ missing between the first and the last record of each chain:
 | `ALTERED` | A record does not match its hash, does not follow from the one before, or exists twice with different content. Losing lines does not cause this. |
 | `MISSING` | Records between others are not there. They were dropped by the daemon (it says how many of them it reported) or lost by the collector, or someone removed them: the lines alone cannot tell. The pod's files have them. |
 | `start` | The input begins after the chain's first record. Normal when the collector no longer keeps older lines. Not an error. |
-| `end` | If the last record is not the daemon's stop, the daemon still runs, or it was killed, or its last lines are missing. **The lines cannot show that their tail is missing.** Compare the last sequence with `entry_count` of `passless agent-admin audit status` while the pod lives. Not an error. |
+| `end` | If the last record is not the daemon's stop, the daemon still runs, or it was killed (as SIGTERM does), or its last lines are missing. **The lines cannot show that their tail is missing.** Compare the last sequence with `entry_count` of `passless agent-admin audit status` while the pod lives. Not an error. |
 
 The hashes have no key. They show damage and careless changes, but whoever can write to the collector, or runs
 code as the daemon's user, can forge a chain. What they do add: a chain that was already collected exposes a
