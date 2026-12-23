@@ -24,7 +24,7 @@ function client(stack, ...args) {
 // `passless client` waits for a person who takes a moment to answer the verification prompt (issue #753): the keepalives
 // the daemon sends meanwhile are not the answer to the request.
 // Port-only (axis-independent): no managed browser takes part.
-scenario({ id: 'E2E-88', title: 'client commands wait for a verification prompt that is answered late', ci: true }, async ctx => {
+scenario({ id: 'E2E-88', humanDevice: true, title: 'client commands wait for a verification prompt that is answered late', ci: true }, async ctx => {
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' } },
     profiles: { agent: { rules: [{ rp: 'rp-a.test', authenticate: 'allow' }] } },
