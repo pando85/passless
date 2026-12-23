@@ -8,7 +8,7 @@ const { toolText, evalJson, authenticateFn } = require('../lib/adapters');
 const { REGISTER_SUMMARY, preRequestRegistrationBody, humanStoreLine, SIGN_IN_SUMMARY, preRequestSignInBody } = require('../lib/escalation');
 
 // ADR 0014 amendment section 6: `passless agent mcp playwright --with-access-tool` relays the MCP stdio and adds two tools,
-// `passless_request_access`, answered by the wrapper's broker (the principal session that owns the browser). Without the flag
+// `passless_request_access`, answered by the wrapper's holder (the principal session that owns the browser). Without the flag
 // the tool is absent and Playwright MCP inherits the client's stdio as before.
 //
 //   off     tools/list is Playwright's own, and the tool is not callable
@@ -67,7 +67,7 @@ scenario({ id: 'E2E-65', title: 'agent mcp playwright --with-access-tool: the to
   assert.equal(tool.inputSchema.properties.wait_seconds.maximum, 120);
   assert.match(tool.description, /NOT shown to them/, 'the description says the note is not shown');
 
-  // A call before any browser exists: the broker's principal session asks, and every state is a normal result.
+  // A call before any browser exists: the holder's principal session asks, and every state is a normal result.
   const granted = await mcp.client.callTool(TOOL, { rp_id: 'rp-a.test', action: 'register', note: 'register an account at rp-a' });
   assert.ok(!granted.isError, toolText(granted));
   assert.equal(granted.content.length, 1);

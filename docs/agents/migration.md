@@ -74,7 +74,7 @@ tell your users:
   origin as `-`; the JSON has the same `source` value and `null` for an absent `origin`.
 - **The agent protocol goes to 1.3** (`PrincipalRequest::RequestAccess`). An older client against the new
   daemon, or the reverse, negotiates down and simply lacks the command. The MCP wrapper's own link to its
-  principal session is broker protocol 2: a wrapper started by an older `passless` refuses a new broker
+  principal session is holder protocol 2: a wrapper started by an older `passless` refuses a new holder
   (and the reverse) with a message that says to restart the MCP server.
 - **The audit schema goes to version 5.** Operation records carry `approval_source`; escalation records
   carry `source`, `principal_session_id_hash` and `agent_note`, and `origin` may be null; there are new

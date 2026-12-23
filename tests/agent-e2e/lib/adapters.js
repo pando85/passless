@@ -133,10 +133,10 @@ function browserProcesses(stack, processesMentioning) {
   return processesMentioning(stack.env.root).filter(pid => /--user-data-dir=/.test(cmdline(pid)) && /--remote-debugging/.test(cmdline(pid)));
 }
 
-/** `passless agent mcp-session-broker` processes of this run: the principal sessions `agent mcp playwright` wrappers keep. */
-function brokerProcesses(stack, processesMentioning) {
+/** `passless agent mcp-session-holder` processes of this run: the principal sessions `agent mcp playwright` wrappers keep. */
+function holderProcesses(stack, processesMentioning) {
   const argv = pid => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0'); } catch { return []; } };
-  return processesMentioning('mcp-session-broker').filter(pid => { const a = argv(pid); return a[0] === stack.daemon.bin && a.includes('mcp-session-broker'); });
+  return processesMentioning('mcp-session-holder').filter(pid => { const a = argv(pid); return a[0] === stack.daemon.bin && a.includes('mcp-session-holder'); });
 }
 
-module.exports = { startAdapter, startPrincipalShell, startAgentBrowser, NPX_SHIM, npxOnPath, toolText, evalJson, authenticateFn, browserProcesses, brokerProcesses };
+module.exports = { startAdapter, startPrincipalShell, startAgentBrowser, NPX_SHIM, npxOnPath, toolText, evalJson, authenticateFn, browserProcesses, holderProcesses };
