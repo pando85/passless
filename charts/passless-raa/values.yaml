@@ -154,8 +154,8 @@ passless:
 ## values `users`, `rules`, `oidc`, `vault`, `firecrawl`, `gateway` and `passless` are then ignored.
 existingConfigMap: ""
 
-## CA certificates (PEM bundle) for the identity provider and Vault, instead of the system's. The
-## browser does not use them.
+## CA certificates (PEM bundle) for the identity provider, Vault and Firecrawl. They replace the system's: include
+## the CA of each one you use, also the public ones. The browser does not use them.
 caBundle:
   configMap: ""
   key: ca.crt

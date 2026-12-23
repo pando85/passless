@@ -17,10 +17,10 @@ approvals and the management API (phase 7).
 - Headless: rules are `allow` or `deny`; `request` keeps failing closed.
 
 ```text
-agent pod ─Bearer <SA JWT>─▶ raa-gateway ─────────────▶ passless daemon ──pipe (filtered)──▶ Chromium
-person ─Bearer <JWT>───────▶ PrincipalAuthenticator       policy, audit, signing             browser UID
-                              ├ StaticToken               CDP relay ◀─ MCP servers           per user, own
-                              └ OidcJwt (IdP, k8s SA, CI)                                    network namespace
+agent pod ─Bearer <SA JWT>─▶ raa-gateway ─────────────▶ passless daemon ──pipe (filtered)──▶ a slot per session:
+person ─Bearer <JWT>───────▶ PrincipalAuthenticator       policy, audit, signing             Chromium, MCP server,
+                              ├ StaticToken               CDP relay                          own container, UID and
+                              └ OidcJwt (IdP, k8s SA, CI)                                    network namespace,
                              sign_in / list_sites tools                                     egress proxy
 ```
 
@@ -54,49 +54,243 @@ deleted; with JWKS that token stays valid until it expires, which short expiry b
 
 ## V2-B. Process separation
 
-The browser, the MCP servers, the gateway and the daemon share UID 10001 in V1. Target: the browser
-cannot read `/data`, reach the daemon's administrative socket, or hold an unfiltered CDP endpoint.
+The browser, the MCP servers, the gateway and the daemon share UID 10001 in V1. Target: a browser that a page has
+taken over reaches its own session and nothing else: not `/data`, a Secret, the daemon's administrative socket,
+another user's browser, or the network behind the pod.
 
-- **Pipe mode for the hosted MCP servers.** The daemon starts the browser with
-  `--remote-debugging-pipe` and serves each MCP server a CDP WebSocket on loopback with a secret path,
-  relaying every frame through the existing filter (`cmd/passless/src/agent/cdp_filter.rs`). The
-  relay refuses connections with an `Origin` header and checks the connecting process as
-  `cdp_owner.rs` does. Playwright MCP connects with `--cdp-endpoint` as today; chrome-devtools-mcp
-  needs `--wsEndpoint` instead of `--browserUrl`, which fetches `/json/version` at the URL's root
-  (to verify). Today both refuse pipe-mode profiles (`commands/agent_browser.rs`).
-- **Separate UIDs.** The extension's native-messaging relay already reaches the daemon through a
-  per-browser-UID sign socket checked with `SO_PEERCRED` (ADR 0014), so the bridge works across UIDs.
-  Allow `browser_user` for the RAA profile (today refused for `isolated` profiles,
-  `docs/agents/isolated.md`).
-- **Per user in a multi-user instance.** This is what makes one safe for users who do not trust each
-  other, since there is no pod per user. Browsers of different profiles run as different UIDs, so one user's
-  browser cannot read another's profile directory or signal its processes.
-- **Rename** the wrapper's internal `agent mcp-session-broker`
-  (`cmd/passless/src/commands/mcp_session.rs`), so it is not confused with the ADR's session broker.
+**Decided: everything that handles page content runs in a slot.** A slot is a container of the same image with its
+own UID and nothing mounted from `/data` or a Secret. It runs one session at a time: Chromium and its MCP server.
+The gateway and the daemon stay together in the `raa` container, as UID 10001.
 
-**Decision: how the browser gets its own UID in Kubernetes.**
+```text
+container raa (10001)                         container browser-1 (10011), browser-2 (10012), ...
+┌──────────────────────────────┐              ┌──────────────────────────────────────────────┐
+│ raa-gateway                  │  launcher    │ launcher (PID 1), egress proxy               │
+│ passless daemon ◀────────────┼── socket ────┼─┐ starts, kills, wipes                       │
+│   CDP relay + filter         │  (SCM_RIGHTS)│ ▼ own user, network, IPC namespaces for each │
+│   sign transport             │              │ ┌──────────────────────────────────────────┐ │
+│ /data, Secrets               │              │ │ MCP server ──▶ relay socket (daemon)     │ │
+└──────────────────────────────┘              │ │ Chromium ──pipe──▶ daemon                │ │
+                                              │ │   └ extension ──▶ sign socket (daemon)   │ │
+                                              │ │   └ pages ──▶ 127.0.0.1:1080 (proxy)     │ │
+                                              │ └──────────────────────────────────────────┘ │
+                                              └──────────────────────────────────────────────┘
+```
 
 | Option | For | Against |
 |---|---|---|
-| Daemon as root with only `SETUID`/`SETGID`/`KILL`/`CHOWN`/`FOWNER`, spawning the browser as 10002 | One container, closest to the current code | Root in the pod: refused by the `restricted` Pod Security Standard |
-| **Multi-container pod (recommended):** gateway and MCP servers (10001), daemon (10002), a browser launcher (10003). Sockets on a shared `emptyDir`; the launcher starts each Chromium on the daemon's request and passes the CDP pipe to the daemon over the socket (`SCM_RIGHTS`) | No root, passes `restricted`; `/data` and the token Secret are mounted only where needed, so the browser container has neither | New launcher protocol; containers of a pod share loopback, so the gateway's port is reachable from the browser (still behind a token, and loopback navigation stays blocked) |
+| A daemon or launcher that changes UID | One container | Needs root with `SETUID`, `SETGID` and `KILL`: refused by the `restricted` Pod Security Standard. A setuid helper needs `allowPrivilegeEscalation`, refused too |
+| One UID, a sandbox (bubblewrap) per browser | One container, no root | Needs `mount` in the seccomp profile, and a masked `/proc` cannot be mounted again: the browsers would see each other's processes under one UID |
+| One UID; user, PID and network namespaces and Landlock per session | One container, any number of sessions | Between users only Landlock protects the files, on nodes that have it; one memory limit for all |
+| A pod per browser | Separate network and limits | Rights on the Kubernetes API, seconds per start; nothing for compose |
+| **A fixed number of browser containers** | No root, no capability, no setuid; processes, files and memory are separate because the containers are; works in compose | Containers that wait idle (a few MB each, but the scheduler counts what each requests); their number is set at install |
 
-The compose deployment follows the same split with services sharing a socket volume.
+The slots belong to no user, so [V2-G](#v2-g-users-without-a-restart) needs no new container for a new user. An
+earlier plan put the gateway and the daemon in containers of their own as well. With the MCP servers in the slots,
+neither handles page content any more, and the gateway may start a session for any user anyway. It would also need
+root once, to give files in `/data` to another UID. It stays possible later.
+
+### Components and privileges
+
+| | UID | Mounts | May |
+|---|---|---|---|
+| Gateway, daemon | 10001 | `/data`, configuration, Secrets, the launcher socket's directory | Everything, as today. No longer creates namespaces, so the runtime's default seccomp profile should be enough |
+| Launcher | 10011 and up, one per slot | The launcher socket's directory (read-only), memory volumes for `/browser`, `/tmp` and `/dev/shm` | Create namespaces (Chromium's sandbox needs the same seccomp profile already), start and kill the others |
+| Proxy, a new process per session | The slot's | The same | Open connections for the browser. In a user namespace of its own, so it cannot touch the launcher |
+| Chromium, MCP server | The slot's | The same, seen from their own namespaces | Talk to the three sockets above. No network interface but a loopback of their own |
+
+All drop every capability and run with `no-new-privileges` and a read-only root. Chromium keeps its sandbox.
+`fsGroup` 10001 (`group_add` in compose) only lets the slots open the launcher socket.
+
+### The launcher
+
+A small Rust program (`raa-browser`), PID 1 of the slot. It has no configuration but the socket's path, and opens
+no port: it connects to the daemon and waits for work.
+
+- **Before it connects**, it tries what a session needs: the namespaces, with their loopback interface up (some hosts
+  allow the namespace but nothing in it). If that fails it says which host setting is missing and exits. There is no
+  mode without the namespaces. It also empties the volumes, which survive a restart of the container.
+- **One connection, for the launcher's whole life.** The daemon refuses a second one from the same UID
+  (`SO_PEERCRED`) while the first is open, and for a second after it closed unexpectedly. The browser has the same UID:
+  if the connection closed at the end of each session, a browser that was taken over could connect before it is
+  killed, pose as a free slot and get the next user's session. The daemon also refuses its own UID, and 65534, which
+  is how it sees a container of another user namespace.
+- **Start.** The daemon sends the command line, the files (extension with the session's bearer, native messaging
+  manifest, preferences) and its ends of the pipes. The launcher creates the namespaces, and in them three listening
+  sockets: the proxy's, and the relay's and the sign transport's, which it passes to the daemon. The daemon accepts on
+  them from its own container, so no path or port is shared between slots.
+- **The MCP server starts first**, its standard streams connected to the gateway's wrapper by such pipes, and the
+  browser at the first tool call, as today. The seccomp profile refuses `setns`, so the browser gets namespaces of its
+  own: the MCP server's have the relay's port only, the browser's the proxy's only.
+- **Snapshots.** The gateway puts Playwright's snapshot files into its answers. The launcher sends it their content,
+  with today's checks (that one name, a regular file, 4 MB); the gateway opens no path that the MCP server named.
+- **End.** The daemon says so and hands out nothing more. The launcher kills every process but itself, empties the
+  memory volumes, removes its UID's message queues (`/dev/mqueue`, which a pod's containers share), and answers that
+  it is clean. Only then is the slot free. If something is left, it exits, and the container is restarted.
+- **Stop.** Kubernetes and compose send `SIGTERM` to all containers at once. An idle launcher exits; a busy one goes
+  on until its session ends or the daemon is gone. Otherwise [draining](#v2-f3-upgrades-without-cutting-sessions)
+  would end every session at its start.
+- **Limits.** It sets a limit on the processes of its UID, since Kubernetes only limits them per pod, and a small
+  seccomp filter: no sockets but Unix, IP and netlink. VM sockets ignore network namespaces, and the chart's
+  `Unconfined` allows them.
+
+### What the daemon accepts from a slot
+
+A slot is hostile once its browser was taken over, and the daemon holds the passkeys of everyone.
+
+- It creates every pipe itself, so a slot shares no open file with it whose flags it could change. From a slot it
+  takes one descriptor with the start of the MCP server and one with each start of the browser, and checks that it is
+  a listening socket of the expected kind. More, another kind or a truncated message end the session.
+- The slot's socket decides the session, never what arrives on it: a bearer of another session is refused, and the
+  sign transport still checks the UID.
+- Messages have a size limit on the pipe, the relay, the sign transport and the launcher connection, and what waits
+  to be sent has one per slot. Each slot has threads of its own, so one that stalls holds up nobody else.
+
+### The CDP relay
+
+The daemon starts the browser with `--remote-debugging-pipe` and serves one WebSocket client, through the existing
+filter (`cmd/passless/src/agent/cdp_filter.rs`). It requires a secret path and refuses an `Origin` header.
+Playwright MCP gets it as `--cdp-endpoint`, chrome-devtools-mcp as `--wsEndpoint`. The desktop can use the same
+relay on loopback, where it also checks the connecting process as `cdp_owner.rs` does; today both servers refuse
+pipe-mode profiles.
+
+- The filter must let the answer to `Target.getTargetInfo` without a target pass: it describes the browser itself,
+  and Playwright asks for it when it connects.
+- The browser opens `about:blank`. The filter hides Chromium's own new-tab page, so the servers would find no page.
+- `passless_scrape` reads cookies over a second connection today. The daemon asks on the pipe instead, with IDs of
+  its own.
+- `browser_scope = "profile"`, one browser for several sessions, stays with port mode: a relay has one client.
+
+### Failures
+
+| What ends | Then |
+|---|---|
+| Browser or MCP server | The daemon is told; the session ends or starts a browser again, as today |
+| Launcher, or the slot runs out of memory | That container restarts; the daemon sees the connection close and ends that session only |
+| Daemon | Every launcher kills its browser and connects again |
+| No free slot | The session is refused like one over `max_sessions` (503; `pod_full` with several pods) |
+| A slot that restarts often | Kubernetes waits longer each time, up to 5 minutes: one slot fewer meanwhile. There, going over the memory limit always ends the whole slot |
+| The host refuses the namespaces (seccomp, AppArmor on Ubuntu, another runtime) | No slot connects, so no session starts. `/readyz` waits for the first slot, so the install fails visibly |
+| A slot of another version | Refused, and logged |
+
+### Compose, chart and existing installs
+
+- **Chart:** `browsers.count` (8, today's `maxSessions`, which then follows it), and `browsers.resources`,
+  `shmSize` and `extraVolumeMounts` for the slots. `seccomp` applies to the slots only; `env` and `envFrom` do not
+  apply to them. The requests are small, since they count for every slot; `resources` no longer covers the browsers.
+  Compose: four services that share one YAML anchor and differ in `user`, on a network without `raa` and Caddy.
+- **Unchanged:** `/data` and its owner, tokens, passkeys, `docker compose exec raa ...`. Going back to the old
+  version works, with the old configuration: it needs the line below.
+- **Switched on by one setting**, the launcher socket, which the chart and the compose file set. The image alone,
+  or with an old compose file, runs in one container as in V1, in the mode its `config.toml` says, and logs that
+  browsers are not separated.
+- **An own `config.toml`** with `browser_cdp_expose = "port"` is refused with slots, in a message that names the
+  line. Every compose install has it, copied from the shipped file, so removing it is a step of the upgrade guide.
+  Proxy flags in `browser_command` are refused too.
+- **OpenShift** gives all containers of a pod one UID by default, which the daemon refuses. It needs a security
+  context constraint that allows the chart's UIDs and seccomp profile. Not tested.
+
+### What it does not protect
+
+- **The session itself.** A browser that was taken over controls its pages and cookies, and can ask for the
+  sign-ins that its user's rules allow while it runs. It can send what it reads to the Internet.
+- **Against the kernel.** The containers of a pod share one. A `runtimeClassName` with a virtual machine is the
+  answer there; not tested.
+- **The gateway from the daemon.** They share a UID, so a flaw in the gateway reaches the passkeys and their key.
+- **The pod's network from a flaw in the proxy.** A network policy is per pod, so what `extraEgress` opens for the
+  daemon (Vault, an identity provider) is open to the slots' containers too, though not to the browser.
+- **Availability.** A browser can end its own container, and use the node's CPU unless `browsers.resources` limits it.
 
 ## V2-C. Egress control
 
-V1 blocks private and loopback addresses by URL and, in Kubernetes, with a `NetworkPolicy`. Neither
-stops a public name that resolves to a private address (DNS rebinding), nor requests a page makes
-itself.
+V1 blocks private and loopback addresses by URL and, in Kubernetes, with a `NetworkPolicy`. Neither stops a public
+name that resolves to a private address (DNS rebinding), nor requests a page makes itself.
 
-- The browser runs in its own network namespace (bubblewrap `--unshare-net` inside the browser
-  container), whose only way out is a proxy reached through a Unix socket.
-- The proxy resolves names itself, refuses loopback, private, CGNAT, link-local and metadata
-  addresses and the pod's own, and connects to the address it checked. Candidates: smokescreen
-  (whether it pins the checked address must be verified) or a small proxy in the gateway crate.
-- Chromium: `ProxySettings` policy, `--proxy-bypass-list=<-loopback>` (otherwise loopback bypasses
-  the proxy), `WebRtcIPHandling=disable_non_proxied_udp`; Local Network Access policies if Chrome for
-  Testing honours them (to verify).
+**Decided: the browser has no network but a proxy.** In its network namespace there is only a loopback interface,
+where the slot's SOCKS5 proxy listens; the proxy itself runs outside, in the container's network. Chromium's
+sandbox already needs the unprivileged user namespaces that this takes, so it adds no requirement.
+
+- **The proxy** supports only `CONNECT` with TCP. Chromium gives it names, not addresses. It resolves the name,
+  refuses it if any of its addresses is loopback, private, CGNAT, link-local, metadata or the container's own, and
+  connects to an address it checked. The rules are those of the gateway (`tools/raa-gateway/src/navigation.rs`),
+  moved to a place that both use.
+- **`allow_private`** must be the same list in both. The daemon sends it with the start; the chart fills both from
+  one value. The gateway keeps its check, for a clear message to the agent.
+- **More networks to refuse** are a setting too, which the chart fills from `networkPolicy.blockedNetworks` and
+  `blockedNetworks6`. Address ranges alone do not tell a cluster whose nodes, pods or Services have public addresses,
+  which is usual with IPv6. `allow_private` opens parts of them, as with the private ones.
+- **Chromium settings** are not what protects, since a browser that was taken over ignores them. Two make it work
+  well: `--proxy-server` and `--proxy-bypass-list=<-loopback>`, so that loopback URLs get the proxy's refusal.
+- **smokescreen** also connects to the address it checked (read in its code), but is a second program in Go with an
+  HTTP parser. SOCKS5 needs none, and one mechanism covers `http`, `https` and `ws`.
+- **The network policy stays**, for the pod as a whole.
+
+Not covered: what is sent to public addresses, and private sites in `allow_private`, which every user of the
+instance can open. A network whose only way out is an HTTP proxy of its own is not supported with slots: that proxy
+would resolve the names. Such an install stays in one container.
+
+## What was tested for V2-B and V2-C
+
+On 2026-12-23, with a prototype of the launcher, the proxy and the relay (which compiles the real `cdp_filter.rs`),
+the image's Chromium 160, `@playwright/mcp` 0.0.88 and `chrome-devtools-mcp` 1.17.0, in Docker 29 and in a kind
+cluster (Kubernetes 1.37) in a namespace that enforces the `restricted` standard with `seccomp.json` as a
+`Localhost` profile:
+
+| Question | Result |
+|---|---|
+| Do both servers work through a filtered relay to a pipe? | Yes, by WebSocket URL alone: neither fetches `/json/version` nor sends `Origin`. Navigation, snapshots, clicks, screenshots and tabs worked, isolated contexts with chrome-devtools-mcp, after the two changes above |
+| Can the MCP server run in the slot, with the relay in another container? | Yes, both, on a listening socket passed with `SCM_RIGHTS`. 230 to 270 MB for the slot in use |
+| Do descriptors pass between containers? | Yes: pipes and listening sockets. The peer's PID reads as 0 there, so nothing may depend on it |
+| Does the extension reach the daemon? | Its hello, through the real worker and `sign-proxy`, arrives on the passed socket with the slot's UID. A whole ceremony was not tried |
+| Is Chromium's sandbox on? | Yes: renderers have their own user, PID and network namespaces and a second seccomp filter |
+| Can a process change UID without root? | No: not with `SETUID` added for a user that is not root, nor with a second UID in a user namespace |
+| What do containers of one pod share? | Loopback ports, abstract sockets, SysV IPC, `/dev/mqueue` and, unless a volume is mounted there, `/dev/shm`. Processes and files are separate. IPC and `/dev/shm` are then protected by UID only. A message queue outlives its session, and another slot can read it |
+| Can a browser pose as a free slot? | Yes, at the first try, when the connection closes at the end of a session, as in the prototype. Not in three sessions with one connection for the launcher's life, against more than 380,000 attempts |
+| Can it pose as another UID? | No: whatever its user namespace maps, the daemon sees the slot's UID. A daemon in another user namespace sees 65534 for every slot |
+| Can it reach the launcher's process? | No, already because of its user namespace: also with a launcher that is dumpable |
+| What if the host refuses namespaces? | With Docker's default seccomp profile nothing starts, but the prototype still offered itself as a free slot; hence the check before connecting |
+| What does a process in the browser's place reach? | None of those. Not `/data`, the launcher's memory, descriptors or network; a second launcher connection is closed; the socket's directory is read-only |
+| What is left after a session? | Nothing: detached processes are killed and the volumes empty within 40 ms |
+| Failures | A slot over its memory limit restarts alone; killing the daemon's container ends all browsers, and the slots connect again |
+| DNS rebinding | A name that changed to a private address was refused when it changed. The private site saw no request, also by redirect, `fetch` or address |
+| What bypasses the proxy? | In the namespace, with `seccomp.json`, nothing: without any proxy setting Chromium has no network. With `Unconfined`, a VM socket reached the host. Without the namespace, WebRTC sends UDP directly; the policy `WebRtcIPHandling` stops it, the command-line switch did not |
+| Gateway and daemon in separate containers, with today's code | Fails: the daemon ends a session when it cannot see its client's PID |
+
+Not tested: the design's changes to the prototype (separate namespaces for the MCP server and the browser, the proxy
+as a process of its own, pipes made by the daemon, `SIGTERM`), hosts that restrict user namespaces with AppArmor (the
+requirement in [deploy](../raa/deploy.md#requirements) stays), other runtimes than Docker and containerd, arm64, the
+compose file itself, long sessions and large pages (which decide the default memory limit). Local Network Access
+policies and DNS over HTTPS were not looked at separately, since the namespace makes them irrelevant.
+
+## How V2-B and V2-C are built
+
+Each PR leaves master usable; they are released together.
+
+| PR | What | Tests |
+|---|---|---|
+| 3.1 | Rename the wrapper's internal `agent mcp-session-broker` (`cmd/passless/src/commands/mcp_session.rs`), so it is not confused with the ADR's session broker | The present ones |
+| 3.2 | CDP relay in the daemon, and pipe mode for both servers; the image uses it, still in one container | Filter and relay units: wrong path, `Origin`, second client, size limits. E2E with both servers and `passless_scrape`. The smoke finds no DevTools port |
+| 3.3 | Launcher and its protocol, slots in the daemon, MCP server in the slot; off unless the socket is set | A fake launcher for the daemon and a fake daemon for the launcher: each row of the failure table, a browser that keeps connecting while sessions end, `SIGTERM` during a session, wrong or too many descriptors, endless messages, processes, files and queues left behind. A smoke with two slots and a sign-in |
+| 3.4 | Network namespace and proxy | Address rules shared with the gateway, also for IPv6; names that change; the smoke with a page that tries `fetch`, WebSocket, WebRTC and redirects |
+| 3.5 | Compose, chart, documentation, migration, and the gate | Chart unit tests; the gate on kind and with compose; an upgrade from the last release and back |
+
+**The gate.** The tests put a program in the place of Chromium, and then of the MCP server, in one slot (the daemon
+starts what is at the configured path), so it runs exactly where a browser that was taken over would, while another
+user has a session in another slot. It tries to reach:
+
+- `/data`, Secrets, the administrative socket, the gateway's port and the launcher's memory, descriptors and
+  socket;
+- the other slot: its processes, files, `/dev/shm`, IPC, abstract sockets, CDP relay and sign socket;
+- the cluster's API, the node, the other pods, the metadata address and the Internet, without the proxy and with
+  it;
+- the next session of its own slot, with processes and files it leaves behind, and by connecting to the daemon all
+  the time.
+
+It runs with `seccomp.json` and with `Unconfined`, on amd64 and arm64. On a node that refuses user namespaces, no
+session may start. With several pods, the drain test of V2-F is repeated with slots.
+
+The same program runs in the `raa` container as a control, where it must find `/data` and the administrative
+socket: a check that cannot fail proves nothing.
 
 ## V2-D. Gateway tools and sessions
 
@@ -104,11 +298,9 @@ itself.
 - **`sign_in(site)`**: navigates and runs the passkey ceremony, then returns `signed_in`,
   `policy_denied` (with the reason the daemon audited) or `failed`. Today an agent sees a policy
   denial only as a failed WebAuthn call in the page.
-- **Browser sessions owned by the principal**, not by `Mcp-Session-Id`: a client that reconnects, or
-  idles within the profile's TTL, gets its browser back. The 2026-07-28 MCP revision retires
-  `Mcp-Session-Id` and the initialize handshake; the gateway negotiates up to 2025-11-25
-  (`tools/raa-gateway/src/server.rs`) and must support the stateless revision before clients drop
-  the older ones.
+- **Browser sessions owned by the principal**, not by the connection: an agent that reconnects within the
+  idle limit gets its browser back. The 2026-07-28 MCP revision gives this through a handle that stays in
+  the conversation ([V2-F6](#v2-f6-the-next-mcp-revision)).
 - Tell the client when its browser was replaced (TTL expiry, crash), and restart the
   chrome-devtools server's browser after a crash as the Playwright path already does.
 
@@ -187,9 +379,10 @@ is used twice. A site may still see two sign-ins arrive in the other order, whic
 | Shared store (Redis) of sessions | Common pattern | Another service to run, secure and keep available, to store one name per session |
 | **The gateways forward to each other** | Works behind any proxy; nothing else to run | Traffic between pods to protect; a second hop |
 
-**Session handles.** `<owner address>.<random>.<MAC>`, the MAC under a key that all pods share. A gateway
-connects only to an address it can verify, so a client cannot name one, and a session on a pod that started a
-second ago is found without waiting for DNS. A bad MAC is 404. Logs show the random part.
+**Session handles.** One opaque string: the owner's address, 128 random bits, and a MAC over both and the user,
+under a key that all pods share. A gateway connects only to an address it can verify, so a client cannot name
+one, and a session on a pod that started a second ago is found without waiting for DNS. A bad MAC, which includes
+another user's handle, is answered like an unknown session. Logs show the random part. Done; nothing is forwarded yet.
 
 **New sessions** go to the user's pod. A headless `Service` lists the pods, also the ones that are not ready;
 each gateway orders them in a way that depends only on the user (rendezvous hashing on issuer and subject)
@@ -221,8 +414,8 @@ pod still routes new sessions that reach its public port. Tool calls are never s
 - The chart's network policy opens the peer port between the release's own pods.
 
 **The next MCP revision** (2026-07-28) removes `initialize` and `Mcp-Session-Id`. So the route is defined as:
-the owner of the session handle if there is one, else the user's pod. Its design comes in step 0, since it
-decides where the handle travels.
+the owner of the session handle if there is one, else the user's pod. [V2-F6](#v2-f6-the-next-mcp-revision) says
+where the handle travels.
 
 ### V2-F3. Upgrades without cutting sessions
 
@@ -231,8 +424,9 @@ decides where the handle travels.
   is left then ends in parallel. With one pod the default is 0: the new pod waits for the old one, so draining
   would be an outage. If the daemon dies, the gateway stops at once.
 - **`/readyz`:** the daemon answers, the gateway is not draining, and it has had each identity provider's keys
-  once. Not whether Vault or the provider answer now: an outage would take every pod out together. The keys do
-  not count while there are static tokens. Done, except for draining.
+  and, with [slots](#v2-b-process-separation), a slot once. Not whether Vault or the provider answer now: an
+  outage would take every pod out together. The keys do not count while there are static tokens. Done, except for
+  draining and slots.
 - **Chart:** `replicaCount`, `RollingUpdate`, `PodDisruptionBudget`, spread over nodes, a grace period derived
   from the drain limit. Refused at install unless users come from `oidc`, passkeys are in Vault, and the peer
   certificate and key are set. `/data` is an `emptyDir`.
@@ -263,6 +457,104 @@ not end that: a Vault profile belongs to one user, and the daemon cannot add pro
 Several pods do not separate users better than one does. A browser exploit in V2-F can also read the peer
 certificate, and the tokens that pass through its pod. Until [V2-B](#v2-b-process-separation), share an
 instance only between users who trust each other.
+
+### V2-F6. The next MCP revision
+
+The revision [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) has no `initialize`
+and no `Mcp-Session-Id`. State that spans requests "**MUST** be referenced by an explicit identifier the client
+passes on each request" ([Statelessness](https://modelcontextprotocol.io/specification/2026-07-28/basic/index#statelessness)),
+an ordinary tool argument that the model carries
+([Stateful Tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#stateful-tools),
+[SEP-2567](https://modelcontextprotocol.io/seps/2567-sessionless-mcp)).
+
+**Decided: the agent opens its browser and names it in every call.** The gateway adds a tool,
+`passless_open_browser`, which starts a session and returns its handle, and a required argument `browser` to
+every other tool. A call without it, or with a handle that is unknown, ended, forged or another user's, gets a
+tool error that says to open a browser; it is never matched to one that is already open. The result of
+`passless_open_browser` is the handle and nothing else: opencode's model writes code that passes the whole result on.
+
+| Instead | Why not |
+|---|---|
+| The handle in `_meta`, a header or a cookie | A server cannot make clients send one back |
+| What clients put in `_meta` themselves | No common key: opencode names the agent (`ai.opencode/sessionID`), Claude Code only the call |
+| Without a handle, use the user's only browser | Two agents would click in each other's pages: subagents share a connection |
+| Without a handle, open a new one | An agent that ignores the handle opens one per call |
+
+**Several agents of one user** each open a browser, up to `max_sessions_per_token`. Now the model decides when to
+open one, and in a test one agent opened four for one task. So at the limit only a browser idle for 5 minutes is
+replaced, the longest idle first; otherwise the call gets a tool error that says so. Sessions of the older
+revisions are replaced as today. Agents share a browser only if one gives the other its handle, and their calls
+then take turns. There is no `DELETE`: a browser ends by the idle timeout, which the tool's description states.
+
+**Allow-lists.** `passless_open_browser` is always allowed, since an operator's own list does not name it; an MCP
+gateway that filters tools must add it. `browser` is required on the `passless_*` tools too: `passless_scrape`
+reads with that browser's cookies.
+
+**The handle is a name, not a credential.** It will be in transcripts and prompts. Every request still needs the
+user's token, and the session must belong to that user (or static token); with several pods the MAC also refuses
+another user's handle before anything is forwarded. So a page that names a handle cannot lead an agent to another
+user's browser. People who share one static token are one user here, and can use each other's handles. It is the
+handle of V2-F2, short because a model copies it: 48 characters with an IPv4 owner, 22 with one pod. It is not
+mirrored into a header (`x-mcp-header`), which would put it in proxy logs; the gateways read the body anyway.
+
+**Both revisions on `/mcp`**, which
+[Versioning](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#backward-compatibility-with-initialization-based-versions)
+allows. Origin and token are checked first, as today. `initialize` always follows the old rules. Any other request
+follows the new ones if its `MCP-Protocol-Version` is 2026-07-28 or later, or its `_meta` has
+`io.modelcontextprotocol/protocolVersion`; an empty `_meta` does not count, since agentgateway adds one to old
+requests. The rest is served as today. Under the new rules:
+
+| Request | Answer |
+|---|---|
+| `server/discover` | The versions, `tools` as the only capability, and instructions to open a browser. Any pod, no browser |
+| `tools/list` | Any pod, no browser. The list depends only on the browser server, so each pod reads it once from a session that it opens and ends for that, and keeps it |
+| `tools/call` | `passless_open_browser` goes to the user's pod, any other to the owner of its handle |
+| Anything else | 404 with -32601. Without `listChanged`, clients have no reason for `subscriptions/listen` |
+| Headers missing or different from the body; a version not supported; `_meta` incomplete | 400 with -32020; -32022 and the versions; -32602 |
+| `Mcp-Session-Id` | Ignored |
+
+The first two also carry the required `ttlMs` (5 minutes) and `cacheScope` (`private`: the token chooses the browser
+server).
+
+**The gateway translates.** `@playwright/mcp` 0.0.88 and `chrome-devtools-mcp` 1.17.0 answer `server/discover` with
+"method not found", and `initialize` for 2026-07-28 with 2025-11-25. So the gateway opens each session with an
+`initialize` of its own, removes `browser` and the revision's `_meta` fields from a call (chrome-devtools-mcp and
+the `passless_*` tools refuse unknown arguments), and adds `resultType` and the server's name to the result. The
+wrapper does not change.
+
+**Failures.** A lost pod is a tool error too, so recovery no longer depends on the client (V2-F0), only on the
+model. "Result unknown" must be a complete tool result: when a response breaks off, clients "**MUST** re-issue"
+the request (changelog, major change 9), which would repeat a click. If the pod that took the request dies while
+the owner lives, that can still happen. A client that disconnects cancels its request: a call that still waits for its
+turn is dropped, one that has started completes, as today.
+
+**What clients speak** (tested on 2026-12-23 against today's gateway and a stand-in for the new revision):
+
+| | Today's gateway | The new revision |
+|---|---|---|
+| Claude Code 2.1.357 | Tries `server/discover`, falls back to `initialize` | Uses it |
+| opencode 2.6.6 | The same; one session per directory | Uses it; one connection for all directories |
+| agentgateway 1.8.1, one target | Passes both on; the client falls back | Passes it on; a call's arguments arrive unchanged |
+
+So nothing is broken today, and the old revision stays for clients that know no other.
+
+**Do models keep the handle?** In short runs with a stand-in that requires it, yes: Claude Code (Haiku) and
+opencode made about 200 calls, with subagents and one `/compact` in Claude Code. The one wrong handle was the whole
+text of a result that held more than the handle. After their browser was ended, both opened another. Claude Code
+ignored a page that told it to use a different handle.
+
+**What it changes in V2-F2**, so that neither part is built twice:
+
+- *Handles:* the format above, for both revisions. Finding and opening a session take a user and a handle, not
+  headers and an `initialize` message.
+- *Forwarding:* the gateway reads the body before it chooses a pod. A peer gets the body and the MCP headers as they
+  came. What a peer answers is a marker, which the first gateway turns into the client's form: 404 or a tool error.
+- *Release:* together with the first one that has several pods. Clients remember which revision a server speaks, so
+  a rollout must not mix pods with and without it. Later, it would need a setting, turned on once all pods know it.
+
+**Not verified:** hours-long conversations, compaction in opencode (test both before the release); Cursor;
+agentgateway with several targets; whether a pod can read the tool list when it starts. If not, its first
+`tools/list` must not end a browser of the user who asks to make room.
 
 ### V2-F0. Before building: do clients recover?
 
@@ -296,6 +588,9 @@ behind an MCP gateway:
   peer without a certificate or from another CA, and a valid peer without the user's token.
 - Vault sealed, then the identity provider down, a minute each, also during a rollout: ready pods stay ready,
   live pages go on, sign-ins fail clearly, and all recovers without a restart.
+- Both MCP revisions at once, through different pods: two agents of one user have a browser each, a user with
+  another's handle gets the error of an unknown one, an ended browser is a tool error, and an agent that opens too
+  many does not end the browser another one is using.
 - Rotate the encryption key, and renew the peer certificate, during use.
 - From V1 to this release, with its expected interruption. From then on, every release with pods of both.
 
@@ -308,8 +603,7 @@ The rest:
   replaced; once out of the group, their access ends when their token expires. Others are refused.
 - The V1 cross-user negative tests, repeated from a compromised browser's UID: another user's store,
   browser profile, CDP endpoint and session are unreachable. One user's quota does not affect another.
-- E2E: from the browser's UID, `/data`, the token Secret, the administrative socket and the
-  browser's unfiltered CDP pipe are unreachable.
+- The gate of [V2-B and V2-C](#how-v2-b-and-v2-c-are-built), from the place of a browser that was taken over.
 - The RAA smoke's browser-escape checks pass, plus DNS-rebinding checks against the egress proxy.
 - The chart passes the `restricted` Pod Security Standard.
 - Security review of all V2 changes.
@@ -323,7 +617,7 @@ Each step is a release of its own.
 | 0. Close V1 | Security review and its fixes; real clients and V2-F0; design of the next MCP revision | |
 | 1. Foundations | V2-F1; the metrics and audit output of V2-F4; `/readyz` | 0 |
 | 2. High availability | V2-F2, V2-F3, the next MCP revision, the gate above | 1 |
-| 3. Isolation | V2-B pipe relay, then a UID per browser; V2-C egress control | 1 |
+| 3. Isolation | V2-B relay, then slots; V2-C egress control ([PRs](#how-v2-b-and-v2-c-are-built)) | 1 |
 | 4. Users and operations | V2-A claim rules and workload identity; V2-G; V2-D tools; quotas, audit per user, dashboard | 2, 3 |
 
 One-way sync ([V1-O](raa-v1.md#v1-o-one-way-sync-from-the-client)) is independent. Its counters based on the
