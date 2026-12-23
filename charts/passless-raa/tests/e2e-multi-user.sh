@@ -23,6 +23,20 @@ issuer=https://$idp:8443/oauth2/openid/mcp
 
 services() { kubectl -n services "$@"; }
 
+# wait_for_service NAME COMMAND...: until COMMAND, one attempt to connect from a client's pod, succeeds. A
+# Service leads to a pod only a moment after that is ready.
+wait_for_service() {
+	local name=$1 deadline=$((SECONDS + 30)) output
+	shift
+	until output=$("$@" 2>&1); do
+		if [ $SECONDS -ge $deadline ]; then
+			echo "the Service $name does not answer after 30 s, although its pod is ready: $output" >&2
+			return 1
+		fi
+		sleep 0.2
+	done
+}
+
 say "cluster and images"
 create_cluster
 create_namespace services
@@ -103,6 +117,7 @@ forward services pod/kanidm 8443
 users=$(KANIDM_PORT=$port KANIDM_HOST=$idp:8443 KANIDM_EXEC="kubectl -n services exec kanidm --" \
 	KANIDM_CA=$work/ca.crt node "$smoke/kanidm.js" setup)
 stop_forward
+wait_for_service idp services exec vault -- nc -z -w 3 "$idp" 8443
 forward services pod/vault 8200
 VAULT_URL=http://127.0.0.1:$port ISSUER=$issuer ISSUER_CA=$work/ca.crt node "$smoke/vault.js"
 stop_forward
@@ -169,7 +184,13 @@ spec:
   volumes: [{name: app, configMap: {name: agent}}]
 EOT
 kubectl -n agents wait --for=condition=Ready pod/agent --timeout=60s >/dev/null
-drive() { kubectl -n agents exec agent -- env DRIVE_STEPS="$1" node /app/drive-oidc.js; }
+drive() {
+	# Any HTTP answer will do: the gateway is for the sign-in to check.
+	wait_for_service passless-raa kubectl -n agents exec agent -- node -e '
+		fetch(process.env.MCP_URL, { signal: AbortSignal.timeout(3000) }).then(
+			() => process.exit(0), err => { console.error(err.cause?.code || err.message); process.exit(1); });'
+	kubectl -n agents exec agent -- env DRIVE_STEPS="$1" node /app/drive-oidc.js
+}
 
 say "each user creates a passkey and signs in, through the Service"
 drive register,signin
