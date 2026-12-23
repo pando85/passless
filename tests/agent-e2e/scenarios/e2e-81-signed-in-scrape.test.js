@@ -6,6 +6,7 @@ const { scenario, assert } = require('../lib/scenario');
 const { toolText } = require('../lib/adapters');
 const { snapshotRef, snapshotStatus, pressLogin } = require('../lib/gateway');
 const { waitFor } = require('../lib/helpers');
+const { HttpStatusError } = require('../lib/mcp-client');
 
 // ADR 0015 "Session delegation and Firecrawl": `passless_scrape` through the gateway. The agent signs in with a passkey in
 // the managed browser; the wrapper then hands that session's cookie to Firecrawl's REST API with the scrape. Firecrawl is
@@ -116,6 +117,7 @@ scenario({ id: 'E2E-81', title: 'passless_scrape: a page behind a passkey sign-i
 // sites, bob at rp-b only; the operator lists both for Firecrawl. While alice has a session at each, bob's scrape
 //   rp-b   finds no session: his own browser has none, and alice's is not used
 //   rp-a   is refused, although the operator lists the site and alice may use it
+//   rp-b   is refused with alice's session ID and his own token
 // and nothing of it reaches Firecrawl. Once bob has signed in, each one's scrape sends their own cookie and returns their
 // own page.
 scenario({ id: 'E2E-81/cross-user', title: 'passless_scrape: a user never reads a page with another user\'s session, nor at a site that only the other\'s profile allows', ci: true, timeoutMs: 240000 }, async ctx => {
@@ -152,13 +154,18 @@ scenario({ id: 'E2E-81/cross-user', title: 'passless_scrape: a user never reads 
     const aliceSid = await signIn(alice, b, 'alice');
 
     // bob's browser runs and shows the site, so what is missing is his session there.
-    await bob.callTool('browser_navigate', { url: `${b.origin}/login` }, 120000);
+    const shown = await bob.callTool('browser_navigate', { url: `${b.origin}/login` }, 120000);
+    assert.ok(!shown.isError, toolText(shown));
+    assert.match(toolText(await bob.callTool('browser_snapshot', {})), /Passkey sign-in/);
     const none = await scrape(bob, b);
     assert.equal(none.isError, true, toolText(none));
     assert.match(toolText(none), /no session at rp-b\.test/, toolText(none));
     const notHis = await scrape(bob, a);
     assert.equal(notHis.isError, true, toolText(notHis));
     assert.match(toolText(notHis), /the profile's rules do not let it sign in at rp-a\.test/, toolText(notHis));
+    const hijack = gw.client(gw.tokens.bob);
+    hijack.sessionId = alice.sessionId;
+    await assert.rejects(scrape(hijack, b), e => e instanceof HttpStatusError && e.status === 404, 'alice\'s session ID is of no use to bob');
     assert.equal(firecrawl.calls.length, 0, 'nothing of bob\'s reached Firecrawl');
 
     const bobSid = await signIn(bob, b, 'bob');
