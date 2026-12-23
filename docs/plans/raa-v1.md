@@ -324,15 +324,14 @@ V1-A to V1-F are implemented and merged (#677). V1-K to V1-N too: #713 (K), #714
 | Multi-user with Vault (E2E-84) | pass with a real Vault and a stand-in identity provider: two users sign in with their own passkeys after a daemon restart |
 | Security review | 1 critical (agent reaching the loopback CDP port through the browser), 1 high (Playwright `filename` writes under `/data`), 1 medium, 6 low: all fixed or documented in [RAA security](../raa/security.md) |
 | Kanidm, agentgateway and Vault (`contrib/raa/smoke-oidc.sh`) | pass with the published 0.31.0 image: two users sign in through the MCP gateway, neither can use the other's passkeys or session |
+| Chart on kind with several users (`charts/passless-raa/tests/e2e-multi-user.sh`) | pass with Kanidm and Vault behind a private CA: agents in a pod sign in through the `Service`, neither user can use the other's passkeys or session, an unlisted user is refused, and a new pod without a volume finds the passkeys |
 | Claude Code | `initialize` and `tools/list` over HTTP verified; tool calls through a real client still manual |
 
 Open before tagging:
 
 - V1-I, V1-J and V1-O.
-- V1-H on kind with several users: its test has one.
 - ADR 0015 acceptance.
 - First tag run of the image publishing jobs (push by digest, manifest, attestations, signature) and an arm64 smoke run, including the Chromium policy path of the arm64 browser.
-- Manual client matrix (Claude Code tool calls, Cursor, opencode), plus an agent in the same cluster
-  through the chart's `Service`.
+- Manual client matrix (Claude Code tool calls, Cursor, opencode).
 
 Known V1 limitations: the browser runs as the daemon's UID; a DNS name resolving to loopback is not blocked by URL; `pass` concurrency races documented in `contrib/raa/README.md`.
