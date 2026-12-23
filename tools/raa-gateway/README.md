@@ -52,6 +52,7 @@ audit_log = "/var/log/raa-gateway/audit.jsonl"
 audit_max_bytes = 52428800       # 50 MiB; 0: never rotated (see below)
 audit_stdout = false             # true: to standard output too, for a log collector
 listen = "127.0.0.1:8080"
+metrics_listen = "127.0.0.1:9090"  # Prometheus metrics at /metrics, without a token; none by default
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900
 max_sessions_per_token = 4       # over it: the longest idle one is replaced

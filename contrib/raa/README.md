@@ -97,6 +97,7 @@ Tokens: `docker exec raa raa-gateway token create --id laptop --profile remote` 
 | `RAA_GATEWAY_CONFIG` | `/etc/raa-gateway/config.toml` | gateway configuration file |
 | `PASSLESS_AUDIT_STDOUT`, `RAA_GATEWAY_AUDIT_STDOUT` | `false` | `true` writes the daemon's and the gateway's audit to standard output too, for a log collector ([security](../../docs/raa/security.md#the-audit-on-standard-output)) |
 | `POD_NAME` | the host name | the name in those lines |
+| `RAA_GATEWAY_METRICS_LISTEN` | | address for [Prometheus metrics](../../docs/raa/metrics.md), e.g. `0.0.0.0:9090`: do not publish the port |
 | `RAA_GATEWAY_TOKENS` | `/data/tokens.toml` | token file, for `serve` and `token` |
 
 With `RAA_BACKEND=pass`, each start rebuilds `/data/gnupg` from the key and copies the SSH files to

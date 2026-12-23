@@ -196,6 +196,21 @@ audit:
   ## volume is full.
   gatewayMaxBytes: 52428800
 
+## Prometheus metrics, at /metrics on port 9090 of the pod: sessions, refused requests, durations. They name no
+## user or site, and need no token, so the port has a Service of its own (<name>-metrics) that `service`,
+## `ingress` and `httpRoute` do not expose.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/metrics.md
+metrics:
+  enabled: false
+  ## For the Prometheus operator
+  serviceMonitor:
+    enabled: false
+    ## Labels by which your Prometheus finds it
+    labels: {}
+    # release: kube-prometheus-stack
+    ## How often to scrape, e.g. 30s. Empty: as your Prometheus does by default
+    interval: ""
+
 ## Volume for /data: the encrypted passkeys, the access tokens of users without a subject, and the audit
 ## logs. With `vault.enabled` the passkeys are in Vault, so it is optional: without it, tokens and audit logs
 ## are lost with the pod. With `pass.enabled` too: the store is cloned again on each start.
@@ -294,6 +309,11 @@ networkPolicy:
   # - namespaceSelector:
   #     matchLabels:
   #       kubernetes.io/metadata.name: agentgateway-system
+  ## Who may read the metrics (`metrics.enabled`). Empty: nobody if `from` is set, else anyone.
+  metricsFrom: []
+  # - namespaceSelector:
+  #     matchLabels:
+  #       kubernetes.io/metadata.name: monitoring
   ## Networks the pod cannot reach, such as the cluster's and the cloud's metadata service.
   ## 168.63.129.16 is Azure's platform address. The networks in 64:ff9b::/96 are the private IPv4 ones
   ## through NAT64: open an identity provider or Vault reached that way with extraEgress.
