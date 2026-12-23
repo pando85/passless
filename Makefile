@@ -87,6 +87,7 @@ test-agent-fuzz-smoke:	## run bounded agent protocol fuzz smoke tests (requires 
 	cargo +nightly fuzz run agent_protocol_decode -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 	cargo +nightly fuzz run agent_request_validation -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 	cargo +nightly fuzz run raa_gateway_jsonrpc -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
+	cargo +nightly fuzz run raa_gateway_handle -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=256
 
 .PHONY: chart-lint
 chart-lint:	## lint and unit test the Helm chart (requires helm with the unittest plugin)

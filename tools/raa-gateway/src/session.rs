@@ -9,6 +9,7 @@
 //! an environment reduced to [`WRAPPER_ENV`] and the operator's `pass_env` names.
 
 use crate::allowlist::{McpServer, error_response};
+use crate::handle::Handle;
 use crate::token::Principal;
 
 use std::ffi::{OsStr, OsString};
@@ -132,7 +133,10 @@ struct Reader {
 }
 
 pub struct Session {
+    /// The random part of the handle: names the session in the logs and the audit.
     pub id: String,
+    /// What the client names the session by. Never logged.
+    pub handle: String,
     pub principal: Principal,
     /// The browser MCP server the wrapper runs.
     pub server: McpServer,
@@ -160,7 +164,7 @@ impl Session {
     /// command line is `passless agent mcp`'s, and a server that runs as another Unix user (inside
     /// the principal session) could not write to a 0700 directory of the gateway's user anyway.
     pub fn spawn(
-        id: String,
+        handle: Handle,
         principal: Principal,
         server: McpServer,
         wrapper: &Wrapper,
@@ -190,7 +194,8 @@ impl Session {
             .take()
             .ok_or_else(|| std::io::Error::other("wrapper stdout is not piped"))?;
         Ok(Self {
-            id,
+            id: handle.id,
+            handle: handle.text,
             principal,
             server,
             protocol_version: OnceLock::new(),
@@ -423,7 +428,8 @@ fn signal_group(pid: Option<u32>, signal: libc::c_int) {
     }
 }
 
-/// A session ID prefix for logs (the full ID is a credential-like handle).
+/// A prefix of [`Session::id`] for logs; the audit has the whole ID. Never of a handle, which begins with
+/// its owner's address.
 pub fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }

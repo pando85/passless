@@ -9,6 +9,7 @@ pub mod allowlist;
 pub mod audit;
 pub mod backoff;
 pub mod config;
+pub mod handle;
 pub mod navigation;
 pub mod oidc;
 pub mod ready;

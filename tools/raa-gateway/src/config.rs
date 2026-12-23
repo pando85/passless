@@ -15,7 +15,7 @@ use crate::server::normalize_origin;
 use crate::session::check_pass_env;
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 pub const DEFAULT_IDLE_TIMEOUT: u64 = 900;
 pub const DEFAULT_SHUTDOWN_GRACE: u64 = 5;
+/// An agent and its subagents share a token: each can have a browser.
+pub const DEFAULT_MAX_SESSIONS_PER_TOKEN: usize = 4;
 pub const DEFAULT_MAX_SESSIONS: usize = 32;
 
 /// All `serve` options, each optional until defaults are applied.
@@ -60,6 +62,9 @@ pub struct Settings {
     /// Environment variables passed to wrappers besides the built-in list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pass_env: Option<Vec<String>>,
+    /// This gateway's address, as its peers reach it (see [`crate::handle`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_address: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "BackoffSettings::is_empty")]
     pub backoff: BackoffSettings,
     /// Tool allowlist per server name; a listed server's default list is replaced.
@@ -118,6 +123,7 @@ pub struct Resolved {
     pub allowed_origins: Vec<String>,
     pub trusted_proxies: TrustedProxies,
     pub pass_env: Vec<String>,
+    pub peer_address: Option<IpAddr>,
     pub backoff: BackoffConfig,
     pub allowlists: Allowlists,
     pub oidc: Oidc,
@@ -176,6 +182,7 @@ impl Settings {
             trusted_proxies: self.trusted_proxies.or(lower.trusted_proxies),
             allow_private: self.allow_private.or(lower.allow_private),
             pass_env: self.pass_env.or(lower.pass_env),
+            peer_address: self.peer_address.or(lower.peer_address),
             backoff: self.backoff.merge(lower.backoff),
             allowlist,
             oidc: if self.oidc.is_empty() {
@@ -188,7 +195,7 @@ impl Settings {
 
     /// Every unset option at its default (the allowlist of every server included), so that
     /// printing the result shows exactly what `serve` would run with. `tokens` and `audit_log`
-    /// have no default.
+    /// have no default, and `peer_address` is absent without peers.
     pub fn with_defaults(self) -> Self {
         let defaults = BackoffConfig::default();
         let mut allowlist = self.allowlist;
@@ -208,7 +215,9 @@ impl Settings {
             passless: self.passless.or(Some(PathBuf::from("passless"))),
             server: self.server.or(Some(McpServer::default())),
             idle_timeout: self.idle_timeout.or(Some(DEFAULT_IDLE_TIMEOUT)),
-            max_sessions_per_token: self.max_sessions_per_token.or(Some(1)),
+            max_sessions_per_token: self
+                .max_sessions_per_token
+                .or(Some(DEFAULT_MAX_SESSIONS_PER_TOKEN)),
             max_sessions: self.max_sessions.or(Some(DEFAULT_MAX_SESSIONS)),
             with_access_tool: self.with_access_tool.or(Some(false)),
             shutdown_grace: self.shutdown_grace.or(Some(DEFAULT_SHUTDOWN_GRACE)),
@@ -237,7 +246,9 @@ impl Settings {
         if idle_timeout == 0 {
             return Err("idle_timeout must be at least 1".to_string());
         }
-        let max_sessions_per_token = settings.max_sessions_per_token.unwrap_or(1);
+        let max_sessions_per_token = settings
+            .max_sessions_per_token
+            .unwrap_or(DEFAULT_MAX_SESSIONS_PER_TOKEN);
         if max_sessions_per_token == 0 {
             return Err("max_sessions_per_token must be at least 1".to_string());
         }
@@ -254,6 +265,13 @@ impl Settings {
         let pass_env = settings.pass_env.unwrap_or_default();
         for name in &pass_env {
             check_pass_env(name)?;
+        }
+        if let Some(address) = settings.peer_address
+            && (address.is_unspecified() || address.is_multicast())
+        {
+            return Err(format!(
+                "peer_address must be this gateway's own address, not {address}"
+            ));
         }
         let backoff = settings.backoff;
         let defaults = BackoffConfig::default();
@@ -306,6 +324,7 @@ impl Settings {
             allowed_origins,
             trusted_proxies: TrustedProxies::new(settings.trusted_proxies.unwrap_or_default()),
             pass_env,
+            peer_address: settings.peer_address,
             backoff,
             allowlists: Allowlists::new(overrides).allow_private(AllowPrivate::new(
                 settings.allow_private.unwrap_or_default(),
@@ -368,6 +387,7 @@ shutdown_grace = 3
 allowed_origins = ["https://Claude.ai/"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
 pass_env = ["HTTPS_PROXY"]
+peer_address = "10.0.0.7"
 
 [backoff]
 after = 3
@@ -399,6 +419,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.shutdown_grace, Duration::from_secs(3));
         assert_eq!(resolved.allowed_origins, ["https://claude.ai"]);
         assert_eq!(resolved.pass_env, ["HTTPS_PROXY"]);
+        assert_eq!(resolved.peer_address, "10.0.0.7".parse().ok());
         assert_eq!(resolved.backoff.after, 3);
         assert_eq!(resolved.backoff.initial, Duration::from_millis(500));
         assert_eq!(resolved.backoff.max, Duration::from_secs(300));
@@ -433,6 +454,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
             ("server = \"firefox\"", "unknown variant"),
             ("listen = \"localhost\"", "invalid socket address"),
             ("trusted_proxies = [\"10.0.0.0/40\"]", "invalid address"),
+            ("peer_address = \"raa-0.raa\"", "invalid IP address"),
         ] {
             let error = Settings::parse(text).unwrap_err();
             assert!(error.contains(expected), "{text}: {error}");
@@ -455,6 +477,8 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
             ("[allowlist]\nplaywright = [\"\"]", "invalid tool"),
             ("[backoff]\ninitial_ms = 0", "initial_ms"),
             ("pass_env = [\"A=B\"]", "pass_env"),
+            ("peer_address = \"0.0.0.0\"", "own address"),
+            ("peer_address = \"ff02::1\"", "own address"),
             (
                 "pass_env = [\"PASSLESS_AGENT_EXTERNAL_PRINCIPAL\"]",
                 "set by the gateway",
@@ -526,13 +550,14 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.passless, PathBuf::from("passless"));
         assert_eq!(resolved.server, McpServer::Playwright);
         assert_eq!(resolved.idle_timeout, Duration::from_secs(900));
-        assert_eq!(resolved.max_sessions_per_token, 1);
+        assert_eq!(resolved.max_sessions_per_token, 4);
         assert_eq!(resolved.max_sessions, 32);
         assert!(!resolved.with_access_tool);
         assert_eq!(resolved.audit_log, None);
         assert!(resolved.allowed_origins.is_empty());
         assert!(resolved.trusted_proxies.is_empty());
         assert!(resolved.pass_env.is_empty());
+        assert_eq!(resolved.peer_address, None);
         assert_eq!(resolved.backoff, BackoffConfig::default());
         assert_eq!(resolved.allowlists, Allowlists::default());
     }

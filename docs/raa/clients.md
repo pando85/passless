@@ -71,9 +71,8 @@ container itself (`localhost`, `127.0.0.1`), or is on a private network and not 
 
 ## Sessions
 
-- A token has at most `max_sessions_per_token` live sessions: 4 in the image's `gateway.toml` and in the
-  chart, so that an agent and its subagents can each have one, and 1 when it is not set. One more
-  `initialize` replaces the session idle the longest, whose next request gets 404. Give each client its
+- A token has at most `max_sessions_per_token` live sessions, 4 by default, so that an agent and its
+  subagents can each have one. One more `initialize` replaces the session idle the longest, whose next request gets 404. Give each client its
   own token, or they can end each other's sessions.
 - All tokens together have at most `max_sessions` (8 in the image and the chart); over it, 503. A client
   that exits without `DELETE` leaves its session, and its browser, open until `idle_timeout`.

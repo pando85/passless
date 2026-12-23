@@ -9,6 +9,7 @@ use std::time::Duration;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::handle::Handles;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
@@ -140,6 +141,7 @@ impl Gateway {
                 with_access_tool: false,
                 pass_env: Vec::new(),
             },
+            handles: Handles::default(),
             daemon_socket: dir.path().join("admin.sock"),
             server: McpServer::Playwright,
             idle_timeout: Duration::from_secs(600),

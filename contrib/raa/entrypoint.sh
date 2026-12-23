@@ -10,7 +10,7 @@
 # and RAA_GATEWAY_* variables, which win over the file. It is checked before anything starts.
 #
 # PASSLESS_ENCRYPTION_KEY is required except with `pass`: passkeys are encrypted with it on /data and
-# in Vault. Only the daemon gets it.
+# in Vault. Only the daemon gets it, and only the gateway gets RAA_GATEWAY_HANDLE_KEY.
 #
 # Any arguments are run instead (e.g. `docker run ... passless-raa passless config check`).
 set -euo pipefail
@@ -219,7 +219,7 @@ if [ "${RAA_BACKEND:-}" = pass ] && [ -z "${PASSLESS_ENCRYPTION_KEY:-}" ]; then
 	unset PASSLESS_ENCRYPTION_KEY
 fi
 
-passless --agents-only &
+env -u RAA_GATEWAY_HANDLE_KEY -u RAA_GATEWAY_HANDLE_PREVIOUS_KEY passless --agents-only &
 daemon=$!
 unset PASSLESS_ENCRYPTION_KEY PASSLESS_ENCRYPTION_PREVIOUS_KEY
 
