@@ -60,8 +60,7 @@
 //! rollback itself can fail, and on `pass` the Git commit of the operation may already exist.
 //! After any error, check the result with `passless client list`.
 
-use crate::authenticator::credential_ref;
-use crate::storage::CredentialStorage;
+use crate::storage::{CredentialStorage, credential_ref};
 use crate::util::bytes_to_hex;
 
 use soft_fido2::{Credential, Error as SoftFido2Error, StatusCode};

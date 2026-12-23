@@ -16,23 +16,29 @@
 //! envelope is as safe in memory as in Vault, so a repeated sign-in needs no read from Vault while a
 //! private key is only decrypted for the operation that uses it. The list is read again after
 //! [`LIST_TTL`], which bounds how long a passkey deleted, or an access revoked, in Vault still works.
+//!
+//! Other daemons may use the same folder. Vault refuses a write that does not name the version it
+//! replaces, so a signature counter that another daemon took first is read again and counted from there
+//! ([`CredentialStorage::next_counter`]): no counter is signed twice.
 
 use crate::storage::credential::Credential;
 use crate::storage::envelope::{KeyRing, Record, StoreCipher};
 use crate::storage::rp_id::validate_rp_id_for_storage;
-use crate::storage::{CredentialFilter, CredentialStorage};
+use crate::storage::{CredentialFilter, CredentialStorage, following_counter};
 use crate::util::bytes_to_hex;
 
 use passless_core::agent::config::VaultConfig;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use log::{debug, error, info, warn};
+use rand::Rng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -44,6 +50,15 @@ pub const UNLOCK_TTL: Duration = Duration::from_secs(15 * 60);
 /// a revocation at once; with `constant_signature_counter` nothing is written.
 pub const LIST_TTL: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long storing a signature counter may take. The daemon holds its operation lock and its key-use
+/// gate meanwhile, and a revocation waits for them: with [`REVOKE_TIMEOUT`], 10 seconds at most.
+const COUNTER_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long revoking the Vault token may take when the session ends while a counter is stored, even if
+/// nothing is left of [`COUNTER_TIMEOUT`].
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The pause, in milliseconds, before a counter that another daemon took is tried again. Random, so that
+/// two daemons do not keep colliding.
+const COUNTER_PAUSE_MS: Range<u64> = 10..100;
 const MAX_SUBJECT_LEN: usize = 128;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -231,6 +246,11 @@ impl VaultStorage {
     }
 
     fn load(&mut self, id: &[u8]) -> Result<soft_fido2::Credential> {
+        self.load_version(id).map(|(credential, _)| credential)
+    }
+
+    /// The credential, and the version of the envelope it was decrypted from.
+    fn load_version(&mut self, id: &[u8]) -> Result<(soft_fido2::Credential, u64)> {
         self.refresh_names()?;
         let rp_id = self.names.get(id).ok_or(VaultError::NotFound)?.clone();
         self.envelope(id)?;
@@ -242,7 +262,7 @@ impl VaultStorage {
             .open(record, &envelope.bytes)
             .map_err(|e| VaultError::Invalid(format!("{}: {e}", secret_name(&rp_id, id))))?;
         Credential::from_bytes(&plaintext)
-            .map(|credential| credential.to_soft_fido2())
+            .map(|credential| (credential.to_soft_fido2(), envelope.version))
             .map_err(|_| VaultError::Invalid("the stored credential is malformed".to_string()))
     }
 
@@ -253,15 +273,20 @@ impl VaultStorage {
         if known && !self.names.contains_key(&credential.id) {
             return Err(VaultError::NotFound);
         }
-        let rp_id = validate_rp_id_for_storage(&credential.rp.id)
-            .map_err(|e| VaultError::Invalid(e.to_string()))?;
-        let id = &credential.id;
         // Check-and-set: 0 only creates, a version only replaces that version.
-        let version = if self.names.contains_key(id) {
-            self.envelope(id)?.version
+        let version = if self.names.contains_key(&credential.id) {
+            self.envelope(&credential.id)?.version
         } else {
             0
         };
+        self.put(credential, version)
+    }
+
+    /// Write `credential` in place of `version`.
+    fn put(&mut self, credential: &soft_fido2::Credential, version: u64) -> Result<()> {
+        let rp_id = validate_rp_id_for_storage(&credential.rp.id)
+            .map_err(|e| VaultError::Invalid(e.to_string()))?;
+        let id = &credential.id;
         let plaintext = Zeroizing::new(
             Credential::from_soft_fido2(credential)
                 .to_bytes()
@@ -296,6 +321,44 @@ impl VaultStorage {
                 Err(e)
             }
         }
+    }
+
+    /// Store the next counter of `credential` within `limit`, and return it.
+    fn count(&mut self, credential: &soft_fido2::Credential, limit: Duration) -> Result<u32> {
+        let deadline = Instant::now() + limit;
+        self.client.deadline = Some(deadline);
+        let counted = loop {
+            let result = self.try_count(credential);
+            if result != Err(VaultError::Changed) {
+                break result;
+            }
+            let pause = Duration::from_millis(rand::thread_rng().gen_range(COUNTER_PAUSE_MS));
+            if Instant::now() + pause >= deadline {
+                break result;
+            }
+            debug!("another daemon wrote the passkey meanwhile: reading its counter again");
+            std::thread::sleep(pause);
+        };
+        self.client.deadline = None;
+        counted
+    }
+
+    /// The counter and the version it replaces come from one envelope, so a counter that somebody else
+    /// stored since is never overwritten. After [`VaultError::Changed`] the envelope is read again.
+    fn try_count(&mut self, credential: &soft_fido2::Credential) -> Result<u32> {
+        let (mut stored, version) = self.load_version(&credential.id)?;
+        // Vault can hold an older counter than the caller read: a restored backup or `vault kv rollback`.
+        let counter = following_counter(stored.sign_count.max(credential.sign_count));
+        // The caller signs with the key of `credential`, so the rest must still be the same.
+        stored.sign_count = credential.sign_count;
+        if Credential::from_soft_fido2(&stored) != Credential::from_soft_fido2(credential) {
+            return Err(VaultError::Invalid(
+                "the passkey was replaced in Vault meanwhile".to_string(),
+            ));
+        }
+        stored.sign_count = counter;
+        self.put(&stored, version)?;
+        Ok(counter)
     }
 
     fn remove(&mut self, id: &[u8]) -> Result<()> {
@@ -374,6 +437,10 @@ impl CredentialStorage for VaultStorage {
 
     fn write(&mut self, credential: soft_fido2::CredentialRef) -> soft_fido2::Result<()> {
         self.store(&credential.to_owned()).map_err(reported)
+    }
+
+    fn next_counter(&mut self, credential: &soft_fido2::Credential) -> soft_fido2::Result<u32> {
+        self.count(credential, COUNTER_TIMEOUT).map_err(reported)
     }
 
     fn delete(&mut self, id: &[u8]) -> soft_fido2::Result<()> {
@@ -471,6 +538,8 @@ struct Client {
     agent: ureq::Agent,
     base: Url,
     config: VaultConfig,
+    /// When the requests of the present operation must have ended, if it has a limit.
+    deadline: Option<Instant>,
 }
 
 impl Client {
@@ -489,6 +558,7 @@ impl Client {
             agent,
             base,
             config,
+            deadline: None,
         })
     }
 
@@ -519,6 +589,26 @@ impl Client {
         token: Option<&str>,
         body: Option<&Value>,
     ) -> Result<Value> {
+        let timeout = match self.deadline {
+            None => REQUEST_TIMEOUT,
+            Some(deadline) => {
+                REQUEST_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
+            }
+        };
+        if timeout.is_zero() {
+            return Err(VaultError::Unavailable("no time left".to_string()));
+        }
+        self.call_within(timeout, method, url, token, body)
+    }
+
+    fn call_within(
+        &self,
+        timeout: Duration,
+        method: &str,
+        url: &Url,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<Value> {
         let body = Zeroizing::new(body.map(Value::to_string).unwrap_or_default());
         let mut request = ureq::http::Request::builder()
             .method(method)
@@ -536,6 +626,11 @@ impl Client {
         let request = request
             .body(body.as_str())
             .map_err(|e| VaultError::Invalid(e.to_string()))?;
+        let request = self
+            .agent
+            .configure_request(request)
+            .timeout_global(Some(timeout))
+            .build();
         let unavailable = |e: ureq::Error| VaultError::Unavailable(e.to_string());
         let mut response = self.agent.run(request).map_err(unavailable)?;
         let status = response.status().as_u16();
@@ -576,9 +671,13 @@ impl Client {
 
     /// Best effort: an unreachable Vault lets the token expire by itself.
     fn revoke(&self, token: &str) {
+        let timeout = match self.deadline {
+            None => REQUEST_TIMEOUT,
+            Some(_) => REVOKE_TIMEOUT,
+        };
         let revoked = self
             .url("auth/token", &["revoke-self"])
-            .and_then(|url| self.call("POST", &url, Some(token), None));
+            .and_then(|url| self.call_within(timeout, "POST", &url, Some(token), None));
         match revoked {
             // Refused: it had already ended.
             Ok(_) | Err(VaultError::Refused(_)) => {}
@@ -671,6 +770,12 @@ mod tests {
         tokens: Vec<String>,
         requests: Vec<String>,
         down: bool,
+        /// Refuse every replacement, as if somebody else always wrote first.
+        contended: bool,
+        /// Carry out the next replacement, but cut the connection instead of answering.
+        lose_answer: bool,
+        /// Wait before each answer.
+        delay: Duration,
     }
 
     impl FakeVault {
@@ -714,8 +819,13 @@ mod tests {
                         .unwrap();
                     let token = header("x-vault-token").unwrap_or_default();
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let delay = state.lock().unwrap().delay;
+                    std::thread::sleep(delay);
                     let (status, answer) =
                         state.lock().unwrap().answer(method, path, &token, &body);
+                    if method == "PATCH" && std::mem::take(&mut state.lock().unwrap().lose_answer) {
+                        continue;
+                    }
                     let answer = answer.to_string();
                     let _ = write!(
                         stream.get_mut(),
@@ -778,7 +888,7 @@ mod tests {
                 ("PATCH", _) if !self.secrets.contains_key(&key) => (404, json!({ "errors": [] })),
                 ("POST" | "PATCH", _) => {
                     let version = self.secrets.get(&key).map_or(0, |(version, _)| *version);
-                    if body["options"]["cas"] != version {
+                    if body["options"]["cas"] != version || (method == "PATCH" && self.contended) {
                         let error = "check-and-set parameter did not match the current version";
                         return (400, json!({ "errors": [error] }));
                     }
@@ -954,6 +1064,191 @@ mod tests {
             Ok(()),
             "after reading it again"
         );
+    }
+
+    const SECRET: &str = "alice/example.com:01010101";
+
+    /// Two daemons of one Vault, both with alice's passkey `credential(1)` in their cache.
+    fn two_daemons() -> (Arc<Mutex<FakeVault>>, [VaultStorage; 2]) {
+        let (vault, config) = FakeVault::start();
+        let mut first = store(&config);
+        first.unlock(&jwt("alice")).unwrap();
+        first.store(&credential(1)).unwrap();
+        let mut second = store(&config);
+        second.unlock(&jwt("alice")).unwrap();
+        second.load(&[1; 4]).unwrap();
+        requests(&vault);
+        (vault, [first, second])
+    }
+
+    fn version(vault: &Mutex<FakeVault>) -> u64 {
+        vault.lock().unwrap().secrets[SECRET].0
+    }
+
+    /// As a sign-in does: read the passkey, then store its next counter.
+    fn sign_in(store: &mut Box<dyn CredentialStorage>) -> u32 {
+        let credential = store.read(&[1; 4]).unwrap();
+        CredentialStorage::next_counter(store, &credential).unwrap()
+    }
+
+    #[test]
+    fn daemons_that_take_turns_continue_each_others_counter() {
+        let (vault, daemons) = two_daemons();
+        // Boxed, as the agent runtime holds them.
+        let mut daemons = daemons.map(|daemon| Box::new(daemon) as Box<dyn CredentialStorage>);
+        let turns = [0, 1, 0, 0, 1, 1, 0].map(|turn: usize| sign_in(&mut daemons[turn]));
+        assert_eq!(turns, [1, 2, 3, 4, 5, 6, 7]);
+
+        requests(&vault);
+        assert_eq!(sign_in(&mut daemons[0]), 8);
+        assert_eq!(sign_in(&mut daemons[1]), 9);
+        let path = "secret/data/passless/alice/example.com:01010101";
+        let [get, patch] = ["GET", "PATCH"].map(|method| format!("{method} {path}"));
+        assert_eq!(
+            requests(&vault),
+            [&patch, &patch, &get, &patch].map(String::as_str),
+            "only a counter that was taken is read again"
+        );
+    }
+
+    #[test]
+    fn daemons_that_sign_in_at_once_never_use_a_counter_twice() {
+        let (vault, daemons) = two_daemons();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let threads = daemons.map(|daemon| {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                let mut daemon: Box<dyn CredentialStorage> = Box::new(daemon);
+                start.wait();
+                (0..10).map(|_| sign_in(&mut daemon)).collect::<Vec<_>>()
+            })
+        });
+        let mut counters = threads.map(|thread| thread.join().unwrap()).concat();
+        counters.sort();
+        assert_eq!(counters, (1..=20).collect::<Vec<_>>());
+        assert_eq!(version(&vault), 21);
+    }
+
+    #[test]
+    fn a_counter_is_right_when_the_cache_ends_between_the_read_and_the_write() {
+        let (vault, [mut first, mut second]) = two_daemons();
+        let read = first.load(&[1; 4]).unwrap();
+        assert_eq!(second.next_counter(&read).unwrap(), 1);
+        assert_eq!(second.next_counter(&read).unwrap(), 2);
+        // The next access reads the version that `second` wrote, which the old counter must not replace.
+        first.envelopes.get_mut(&read.id).unwrap().read_at =
+            Instant::now().checked_sub(LIST_TTL).unwrap();
+        assert_eq!(first.next_counter(&read).unwrap(), 3);
+        assert_eq!(first.load(&read.id).unwrap().sign_count, 3);
+        assert_eq!(version(&vault), 4);
+    }
+
+    #[test]
+    fn a_counter_goes_on_when_vault_is_put_back_to_an_older_version() {
+        let (vault, [store, _other]) = two_daemons();
+        let mut store: Box<dyn CredentialStorage> = Box::new(store);
+        let backup = vault.lock().unwrap().secrets[SECRET].clone();
+        assert_eq!([(); 3].map(|()| sign_in(&mut store)), [1, 2, 3]);
+        // A restored backup has the old version number, and `vault kv rollback` a new one.
+        for version in [backup.0, 9] {
+            let old = (version, backup.1.clone());
+            vault.lock().unwrap().secrets.insert(SECRET.into(), old);
+            let next = store.read(&[1; 4]).unwrap().sign_count + 1;
+            assert_eq!(sign_in(&mut store), next);
+        }
+        assert_eq!(store.read(&[1; 4]).unwrap().sign_count, 5);
+    }
+
+    #[test]
+    fn a_session_that_ends_when_no_time_is_left_still_revokes_its_token() {
+        let (vault, [mut store, _other]) = two_daemons();
+        let before = vault.lock().unwrap().tokens.len();
+        store.client.deadline = Some(Instant::now());
+        store.log_out();
+        assert_eq!(vault.lock().unwrap().tokens.len(), before - 1);
+    }
+
+    #[test]
+    fn a_counter_whose_write_got_no_answer_is_not_signed() {
+        let (vault, [mut store, _]) = two_daemons();
+        let read = store.load(&[1; 4]).unwrap();
+        requests(&vault);
+        vault.lock().unwrap().lose_answer = true;
+        assert!(matches!(
+            store.count(&read, COUNTER_TIMEOUT),
+            Err(VaultError::Unavailable(_))
+        ));
+        assert_eq!(requests(&vault).len(), 1, "not repeated");
+        assert_eq!(version(&vault), 2, "although it was written");
+        assert_eq!(store.next_counter(&read).unwrap(), 2, "1 may be in use");
+    }
+
+    #[test]
+    fn a_passkey_replaced_or_deleted_meanwhile_is_not_counted() {
+        type Change = fn(&mut soft_fido2::Credential);
+        let changes: [Change; 3] =
+            [
+                |new| {
+                    new.key = soft_fido2_ctap::CredentialKey::software(
+                        soft_fido2_ctap::SecBytes::new(vec![8; 32]),
+                    )
+                },
+                |new| new.user.id = vec![8; 16],
+                |new| new.extensions.cred_protect = Some(3),
+            ];
+        for change in changes {
+            let (vault, [mut first, mut second]) = two_daemons();
+            let read = first.load(&[1; 4]).unwrap();
+            let mut replaced = read.clone();
+            change(&mut replaced);
+            second.store(&replaced).unwrap();
+            // At once from the cached copy, whose version is gone, and again from the new one.
+            for _ in 0..2 {
+                assert!(matches!(
+                    first.count(&read, COUNTER_TIMEOUT),
+                    Err(VaultError::Invalid(_))
+                ));
+            }
+            assert_eq!(version(&vault), 2, "the new passkey is untouched");
+        }
+
+        let (vault, [mut store, _]) = two_daemons();
+        let read = store.load(&[1; 4]).unwrap();
+        vault.lock().unwrap().secrets.clear();
+        assert_eq!(
+            store.count(&read, COUNTER_TIMEOUT),
+            Err(VaultError::NotFound)
+        );
+        assert!(vault.lock().unwrap().secrets.is_empty(), "not brought back");
+    }
+
+    #[test]
+    fn a_counter_has_a_time_limit_for_all_its_requests() {
+        let (vault, [mut store, _]) = two_daemons();
+        let read = store.load(&[1; 4]).unwrap();
+        let limit = Duration::from_millis(500);
+        let timed = |store: &mut VaultStorage| {
+            let start = Instant::now();
+            let result = store.count(&read, limit);
+            let took = start.elapsed();
+            assert!(took < limit + Duration::from_secs(1), "{took:?}");
+            result
+        };
+        vault.lock().unwrap().contended = true;
+        assert!(matches!(
+            timed(&mut store),
+            Err(VaultError::Changed | VaultError::Unavailable(_))
+        ));
+        let tries = requests(&vault);
+        assert!(tries.len() > 4, "it tried again until then: {tries:?}");
+        assert_eq!(version(&vault), 1);
+
+        // One request that would take longer than what is left.
+        vault.lock().unwrap().contended = false;
+        vault.lock().unwrap().delay = Duration::from_secs(2);
+        assert!(matches!(timed(&mut store), Err(VaultError::Unavailable(_))));
+        // Without that limit, other requests have their usual time.
+        assert!(store.load(&read.id).is_ok());
     }
 
     #[test]
