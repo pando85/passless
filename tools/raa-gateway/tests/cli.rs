@@ -338,7 +338,14 @@ fn handles_and_their_key_do_not_leak() {
         .output()
         .unwrap();
     let token = String::from_utf8(created.stdout).unwrap();
-    let mut child = gateway()
+    /// Not left behind when the test fails.
+    struct Killed(std::process::Child);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+        }
+    }
+    let child = gateway()
         .args(["serve", "--listen", "127.0.0.1:0"])
         .args(["--peer-address", "10.0.0.7", "--pass-env"])
         .arg("RAA_GATEWAY_HANDLE_KEY,RAA_GATEWAY_PEER_ADDRESS")
@@ -353,8 +360,9 @@ fn handles_and_their_key_do_not_leak() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut child = Killed(child);
     let mut log = String::new();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
     let addr = loop {
         let mut line = String::new();
         assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "{log}");
@@ -363,7 +371,7 @@ fn handles_and_their_key_do_not_leak() {
             break rest.trim_end().strip_suffix("/mcp").unwrap().to_string();
         }
     };
-    let environment = std::fs::read(format!("/proc/{}/environ", child.id())).unwrap();
+    let environment = std::fs::read(format!("/proc/{}/environ", child.0.id())).unwrap();
     let request = |method: &str, header: &str, body: &str| {
         let mut stream = TcpStream::connect(&addr).unwrap();
         let head = format!(
@@ -388,10 +396,10 @@ fn handles_and_their_key_do_not_leak() {
     assert!(ended.starts_with("HTTP/1.1 204"), "{ended}");
     // SAFETY: kill(2) on our own child's pid; it has no memory effects.
     unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM);
     }
     stderr.read_to_string(&mut log).unwrap();
-    child.wait().unwrap();
+    child.0.wait().unwrap();
 
     // The audit, which goes to standard error here, has the random part; the log its first characters.
     let audited = log

@@ -6,6 +6,7 @@
 use libfuzzer_sys::fuzz_target;
 use raa_gateway::handle::{EnvKeys, Handle, Handles, Place};
 use raa_gateway::token::{Credential, Principal};
+use std::io::Read;
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
@@ -26,16 +27,20 @@ fn user(subject: &str) -> Principal {
 
 /// One gateway without peers, and two peers that share their keys.
 static GATEWAYS: LazyLock<Vec<Gateway>> = LazyLock::new(|| {
-    let key = |seed: u8| {
-        let bytes = (0..32u8).map(|i| seed.wrapping_add(i * 7));
-        Some(bytes.map(|b| format!("{b:02x}")).collect::<String>().into())
-    };
+    // New in each run: the fuzzer sees the issued handles in comparisons and keeps them in its corpus.
+    let keys: [String; 2] = [(); 2].map(|()| {
+        let mut key = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut key))
+            .unwrap();
+        key.iter().map(|b| format!("{b:02x}")).collect()
+    });
     [None, Some("10.0.0.7"), Some("fd00::7")]
         .into_iter()
         .map(|address| {
             let address = address.map(|address| address.parse().unwrap());
             let keys: EnvKeys = match address {
-                Some(_) => [key(1), key(2)],
+                Some(_) => keys.clone().map(|key| Some(key.into())),
                 None => [None, None],
             };
             let handles = Handles::new(address, &keys).unwrap();
@@ -70,6 +75,7 @@ fuzz_target!(|input: &[u8]| {
                 assert_eq!(id, raw);
                 assert_eq!(raw.len(), 22);
             }
+            Some(_) if GATEWAYS.iter().any(|issuer| issuer.issued.text == raw) => {}
             Some(place) => panic!("{raw:?} is not signed, but names {place:?}"),
         }
 

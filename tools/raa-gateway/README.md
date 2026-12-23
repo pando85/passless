@@ -128,7 +128,8 @@ A token at `max_sessions_per_token` that sends `initialize` again gets a new ses
 its longest idle one (audit `session_end`, outcome `replaced`), so a client that exited without
 `DELETE` is not locked out. It gets 429 only while every session of the token has a request in
 flight. Clients that share a token over the limit end each other's sessions: give each its own. The default
-of 4 gives an agent and its subagents a browser each; the profile's `max_concurrent_sessions` applies too.
+of 4 gives an agent and its subagents a browser each. If the profile's `max_concurrent_sessions` is lower, set it to
+that: the browser calls of sessions over the profile's limit are refused.
 
 `Mcp-Session-Id` is an opaque handle of 22 characters. It is a name, not a credential: each request also needs the
 token that opened the session. One that ended, never existed or belongs to another token gets the same 404. In the
