@@ -1043,8 +1043,12 @@ async fn delete_mcp(
     };
     match gateway.owned_session(&principal, session_id, &headers) {
         Ok(session) => {
-            gateway.end(&session, EndReason::Delete).await;
-            StatusCode::NO_CONTENT.into_response()
+            let ending = gateway.clone();
+            let end = async move {
+                ending.end(&session, EndReason::Delete).await;
+                StatusCode::NO_CONTENT.into_response()
+            };
+            gateway.complete(end).await
         }
         Err(response) => response,
     }

@@ -2279,11 +2279,15 @@ async fn abandon(gateway: &Gateway, token: &str) {
 
 /// `headers`: more of them, each with its line end.
 async fn post_and_leave(gateway: &Gateway, token: &str, headers: &str, message: &Value) {
-    let body = message.to_string();
+    let headers = format!("{headers}Content-Type: application/json\r\n");
+    send_and_leave(gateway, "POST", token, &headers, &message.to_string()).await;
+}
+
+async fn send_and_leave(gateway: &Gateway, method: &str, token: &str, headers: &str, body: &str) {
     let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
     let request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n{headers}\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n{headers}\
+         Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -2348,6 +2352,14 @@ async fn requests_count_even_if_the_client_disconnects() {
         .find(|line| line["event"] == "request")
         .unwrap();
     assert_eq!(call["tool"], "browser_wait_for");
+
+    // The session ends when its call does.
+    post_and_leave(&gateway, &gateway.alice, &header, &wait).await;
+    send_and_leave(&gateway, "DELETE", &gateway.alice, &header, "").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let text = gateway.metrics().await;
+    let deleted = "raa_gateway_http_responses_total{code=\"204\"} 1";
+    assert!(text.lines().any(|line| line == deleted), "{text}");
     gateway.stop().await;
 }
 
