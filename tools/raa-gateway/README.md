@@ -56,6 +56,7 @@ max_sessions_per_token = 1       # over it: the longest idle one is replaced
 max_sessions = 32                # all tokens together; over it: 503
 allowed_origins = ["https://claude.ai"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
+allow_private = ["wiki.corp.example"]  # private sites agents may open: addresses, networks, names
 pass_env = ["HTTPS_PROXY"]       # extra variables for the wrappers (see below)
 
 [backoff]
@@ -105,12 +106,18 @@ command line; a name without `SERVER:` belongs to the default server.
   allowlist.
 
 URLs (`browser_navigate.url`, `browser_tabs.url`, `passless_scrape.url`, `navigate_page.url`,
-`new_page.url`) must be `http` or `https` and must not name the gateway host: loopback
-(`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`,
-`fe80::/10`), IPv4-mapped forms of those, `localhost` and `*.localhost`, in any spelling (numeric,
-hex or short IPv4, trailing dots, case, user info). Refused calls get -32602 and an audit
-`refusal` with outcome `url_refused`. The check sees only the URL in the call: a redirect, or a
-DNS name that resolves to a local address, is not caught; block those in the browser policy.
+`new_page.url`) must be `http` or `https`, and neither the address in them nor any that their host
+name resolves to may be:
+
+- the gateway host: loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local
+  (`169.254.0.0/16`, `fe80::/10`), `localhost` and `*.localhost`;
+- private: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`, unless
+  `allow_private` lists the address, its network, or the host name (which includes its subdomains).
+
+Any spelling counts (numeric, hex or short IPv4, IPv4 inside IPv6, trailing dots, case, user info).
+Refused calls get -32602 and an audit `refusal` with outcome `url_refused`. The check sees only the URL
+in the call. A redirect, what a page requests by itself, and a name that resolves differently for the
+browser are not caught: block those with the browser policy and a firewall or `NetworkPolicy`.
 
 ## Sessions
 

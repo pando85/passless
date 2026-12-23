@@ -177,6 +177,18 @@ struct Claims {
 }
 
 impl Oidc {
+    /// Every listed user, as text for a log, with their profile.
+    pub fn profiles(&self) -> impl Iterator<Item = (String, &str)> {
+        self.issuers.iter().flat_map(|issuer| {
+            issuer.settings.users.iter().map(|user| {
+                (
+                    format!("user '{}' of '{}'", user.subject, issuer.settings.name),
+                    user.profile.as_str(),
+                )
+            })
+        })
+    }
+
     pub fn new(issuers: Vec<IssuerSettings>) -> Result<Self, String> {
         let mut names = BTreeSet::new();
         let mut urls = BTreeSet::new();

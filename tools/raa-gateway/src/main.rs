@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::time::SystemTime;
+use std::process::{Command as Process, ExitCode, Stdio};
+use std::time::{Duration, SystemTime};
 
 use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand};
@@ -11,6 +12,7 @@ use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Settings, allow_tool_flags};
+use raa_gateway::navigation::PrivateSite;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::TokenFile;
@@ -133,6 +135,15 @@ struct ServeArgs {
         value_delimiter = ','
     )]
     trusted_proxies: Vec<IpNet>,
+    /// Private site the browser may open (repeatable): an address, a network, or a host name with its
+    /// subdomains. Other private addresses are refused.
+    #[arg(
+        long = "allow-private",
+        value_name = "SITE",
+        env = "RAA_GATEWAY_ALLOW_PRIVATE",
+        value_delimiter = ','
+    )]
+    allow_private: Vec<PrivateSite>,
     /// Environment variable passed to the wrappers (repeatable), besides PATH, HOME, the locale,
     /// XDG_* and the PASSLESS_* / browser variables they need; the rest of the gateway's
     /// environment is not.
@@ -184,6 +195,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 .create_for(&id, &profile, server, rfc3339_seconds(SystemTime::now()))
                 .map_err(|e| e.to_string())?;
             file.store(&tokens).map_err(|e| e.to_string())?;
+            let passless = std::env::var_os("RAA_GATEWAY_PASSLESS")
+                .map_or_else(|| PathBuf::from("passless"), PathBuf::from);
+            if daemon_profiles(&passless).is_some_and(|known| !known.contains(&profile)) {
+                eprintln!(
+                    "raa-gateway: warning: the passless daemon has no profile '{profile}'; the token \
+                     works once it has"
+                );
+            }
             println!("{token}");
             Ok(())
         }
@@ -232,6 +251,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         shutdown_grace: args.shutdown_grace,
         allowed_origins: (!args.allowed_origins.is_empty()).then(|| args.allowed_origins.clone()),
         trusted_proxies: (!args.trusted_proxies.is_empty()).then(|| args.trusted_proxies.clone()),
+        allow_private: (!args.allow_private.is_empty()).then(|| args.allow_private.clone()),
         pass_env: (!args.pass_env.is_empty()).then(|| args.pass_env.clone()),
         backoff: BackoffSettings {
             after: args.auth_backoff_after,
@@ -265,6 +285,20 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
         );
     }
     warn_if_open(&resolved.tokens);
+    if let Some(known) = daemon_profiles(&resolved.passless) {
+        let owners = tokens
+            .tokens
+            .iter()
+            .map(|token| (format!("token '{}'", token.id), token.profile.as_str()));
+        for (owner, profile) in owners.chain(resolved.oidc.profiles()) {
+            if !known.contains(profile) {
+                log::warn!(
+                    "{owner} uses the profile '{profile}', which the passless daemon does not have: \
+                     its sessions will fail"
+                );
+            }
+        }
+    }
     let audit = match &resolved.audit_log {
         Some(path) => Audit::file(path)
             .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?,
@@ -339,14 +373,67 @@ async fn shutdown_signal() {
     log::info!("shutting down");
 }
 
+/// The IDs of the daemon's enabled profiles; `None` when it does not answer.
+fn daemon_profiles(passless: &Path) -> Option<BTreeSet<String>> {
+    let mut child = Process::new(passless)
+        .args(["agent-admin", "profile", "list"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let read = stdout.read_to_string(&mut text);
+        let _ = sender.send(read.map(|_| text));
+    });
+    let text = receiver.recv_timeout(Duration::from_secs(5));
+    let _ = child.kill();
+    let _ = child.wait();
+    let answer: serde_json::Value = serde_json::from_str(&text.ok()?.ok()?).ok()?;
+    let profiles = answer.pointer("/data/profiles")?.as_array()?;
+    Some(
+        profiles
+            .iter()
+            .filter(|profile| profile["enabled"] == true)
+            .filter_map(|profile| Some(profile["profile_id"].as_str()?.to_string()))
+            .collect(),
+    )
+}
+
+/// A Secret mounted in Kubernetes belongs to root and is readable by the gateway's group, which is as
+/// private as it gets there; a file of the gateway's own user must be 0600.
+fn too_open(mode: u32, owned: bool) -> bool {
+    mode & if owned { 0o077 } else { 0o027 } != 0
+}
+
 fn warn_if_open(path: &Path) {
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    let user = unsafe { libc::geteuid() };
     if let Ok(metadata) = std::fs::metadata(path)
-        && metadata.mode() & 0o077 != 0
+        && too_open(metadata.mode(), metadata.uid() == user)
     {
         log::warn!(
             "{} is accessible by other users (mode {:o}); expected 0600",
             path.display(),
             metadata.mode() & 0o777
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mounted_secret_may_be_readable_by_the_group() {
+        assert!(!too_open(0o100600, true));
+        assert!(too_open(0o100640, true), "our own file");
+        assert!(!too_open(0o100440, false));
+        assert!(!too_open(0o100640, false));
+        assert!(too_open(0o100644, false), "anyone can read it");
+        assert!(too_open(0o100660, false), "the group can change it");
     }
 }

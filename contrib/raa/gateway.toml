@@ -51,6 +51,11 @@ allowed_origins = []
 trusted_proxies = []
 # trusted_proxies = ["172.30.80.10"]
 
+# Private sites that agents may open: addresses, networks, or host names with their subdomains. Others
+# are refused, so that an agent cannot reach what else is on your network. Never the container itself.
+allow_private = []
+# allow_private = ["192.168.1.0/24", "wiki.corp.example"]
+
 # Users of an identity provider, by access token (docs/raa/oidc.md), besides the static tokens.
 # [[oidc]]
 # name = "idp"

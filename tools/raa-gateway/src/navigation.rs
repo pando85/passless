@@ -1,15 +1,103 @@
-//! Where a tool call may send the browser: `http` and `https` URLs whose host is not the gateway
-//! machine itself. A navigation to `127.0.0.1`, `localhost` or a link-local address would let a
-//! remote agent reach services that listen on the browser's host only, the browser's own
-//! debugging endpoint among them.
+//! Where a tool call may send the browser: `http` and `https` URLs whose host is neither the gateway
+//! machine itself nor on a private network. A navigation to `127.0.0.1`, `localhost` or a link-local
+//! address would let a remote agent reach services that listen on the browser's host only, the
+//! browser's own debugging endpoint among them; a private address, the services of the network or
+//! cluster the browser runs in. `allow_private` opens the private ones an operator names.
 //!
-//! The check covers the URL the client sends. It cannot see redirects (a public page that
-//! redirects to `http://127.0.0.1`) nor DNS names that resolve to a loopback address; the
-//! browser policy of the deployment is the control for those.
+//! The check covers the URL the client sends, and the addresses its host name resolves to. It cannot
+//! see redirects (a public page that redirects to `http://10.0.0.1`), requests a page makes itself,
+//! nor a name that resolves differently for the browser; the browser policy and the network policy of
+//! the deployment are the control for those.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use crate::backoff::IpNet;
 
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 use url::{Host, ParseError, Url};
+
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// One `allow_private` entry: an address, a network, or a host name with its subdomains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum PrivateSite {
+    Network(IpNet),
+    Name(String),
+}
+
+impl FromStr for PrivateSite {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if let Ok(network) = text.parse() {
+            return Ok(Self::Network(network));
+        }
+        // A mistyped address must not become a name that matches nothing.
+        match Host::parse(text) {
+            Ok(Host::Domain(name)) if !name.contains('*') && !name.starts_with('.') => {
+                Ok(Self::Name(name.trim_end_matches('.').to_string()))
+            }
+            _ => Err(format!(
+                "invalid private site '{text}': use an address, a network or a host name (which \
+                 includes its subdomains)"
+            )),
+        }
+    }
+}
+
+impl TryFrom<String> for PrivateSite {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<PrivateSite> for String {
+    fn from(site: PrivateSite) -> Self {
+        site.to_string()
+    }
+}
+
+impl fmt::Display for PrivateSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Network(network) => network.fmt(f),
+            Self::Name(name) => name.fmt(f),
+        }
+    }
+}
+
+/// The private sites the browser may open. Never the gateway machine itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllowPrivate {
+    networks: Vec<IpNet>,
+    names: Vec<String>,
+}
+
+impl AllowPrivate {
+    pub fn new(sites: Vec<PrivateSite>) -> Self {
+        let mut allow = Self::default();
+        for site in sites {
+            match site {
+                PrivateSite::Network(network) => allow.networks.push(network),
+                PrivateSite::Name(name) => allow.names.push(name),
+            }
+        }
+        allow
+    }
+
+    fn names(&self, host: &str) -> bool {
+        self.names.iter().any(|name| {
+            host.strip_suffix(name.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
+    }
+}
 
 /// Why a navigation URL is refused. The text is shown to the client; it never repeats the URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +106,7 @@ pub enum UrlRefusal {
     Invalid,
     Scheme,
     LocalHost,
+    Private,
 }
 
 impl UrlRefusal {
@@ -29,6 +118,9 @@ impl UrlRefusal {
             Self::LocalHost => {
                 "loopback, link-local and unspecified addresses and localhost are not allowed"
             }
+            Self::Private => {
+                "the site is on a private network (the operator can list it in `allow_private`)"
+            }
         }
     }
 }
@@ -39,7 +131,9 @@ impl UrlRefusal {
 /// WHATWG URL parser (what the browser does with an absolute URL), and, when the text does not
 /// start with `scheme://`, the text with `https://` in front of it (Playwright MCP adds `http://`
 /// or `https://` to such URLs; the host, and so the verdict, is the same for both).
-pub fn check_url(raw: &str) -> Result<(), UrlRefusal> {
+///
+/// Returns the host names whose addresses are still to be checked with [`check_name`].
+pub fn check_url(raw: &str, allow: &AllowPrivate) -> Result<Vec<String>, UrlRefusal> {
     // What a URL parser ignores: leading and trailing C0 controls and spaces, and every tab or
     // newline.
     let text: String = raw
@@ -48,16 +142,17 @@ pub fn check_url(raw: &str) -> Result<(), UrlRefusal> {
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
         .collect();
     let mut readings = 0;
+    let mut names = Vec::new();
     if !has_scheme_prefix(&text) {
         // Without a scheme the host comes first: any reading that parses must be allowed.
         if let Ok(url) = Url::parse(&format!("https://{text}")) {
-            check_parsed(&url)?;
+            names.extend(check_parsed(&url, allow)?);
             readings += 1;
         }
     }
     match Url::parse(&text) {
         Ok(url) => {
-            check_parsed(&url)?;
+            names.extend(check_parsed(&url, allow)?);
             readings += 1;
         }
         Err(ParseError::RelativeUrlWithoutBase) => {}
@@ -66,7 +161,8 @@ pub fn check_url(raw: &str) -> Result<(), UrlRefusal> {
     if readings == 0 {
         return Err(UrlRefusal::Invalid);
     }
-    Ok(())
+    names.dedup();
+    Ok(names)
 }
 
 /// Playwright MCP's test for a URL that already has a scheme: `scheme://`, or one of the
@@ -87,7 +183,7 @@ fn has_scheme_prefix(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
 }
 
-fn check_parsed(url: &Url) -> Result<(), UrlRefusal> {
+fn check_parsed(url: &Url, allow: &AllowPrivate) -> Result<Option<String>, UrlRefusal> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(UrlRefusal::Scheme);
     }
@@ -98,31 +194,200 @@ fn check_parsed(url: &Url) -> Result<(), UrlRefusal> {
             if domain == "localhost" || domain.ends_with(".localhost") || domain.is_empty() {
                 Err(UrlRefusal::LocalHost)
             } else {
-                Ok(())
+                Ok(Some(domain))
             }
         }
-        Some(Host::Ipv4(ip)) if is_local_v4(ip) => Err(UrlRefusal::LocalHost),
-        Some(Host::Ipv6(ip)) if is_local_v6(ip) => Err(UrlRefusal::LocalHost),
-        Some(_) => Ok(()),
+        Some(Host::Ipv4(ip)) => check_address(ip.into(), allow).map(|()| None),
+        Some(Host::Ipv6(ip)) => check_address(ip.into(), allow).map(|()| None),
     }
 }
 
-/// `127.0.0.0/8`, `0.0.0.0/8` and `169.254.0.0/16`.
-fn is_local_v4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.octets()[0] == 0 || ip.is_link_local()
+fn check_address(ip: IpAddr, allow: &AllowPrivate) -> Result<(), UrlRefusal> {
+    let ip = embedded_v4(ip);
+    if is_local(ip) {
+        Err(UrlRefusal::LocalHost)
+    } else if is_private(ip) && !allow.networks.iter().any(|net| net.contains(ip)) {
+        Err(UrlRefusal::Private)
+    } else {
+        Ok(())
+    }
 }
 
-/// `::1`, `::`, `fe80::/10`, and IPv4-mapped or IPv4-compatible forms of a local IPv4 address.
-fn is_local_v6(ip: Ipv6Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || (ip.segments()[0] & 0xffc0) == 0xfe80
-        || ip.to_ipv4().is_some_and(is_local_v4)
+/// Resolve a host name that [`check_url`] returned and check its addresses. One refused address is
+/// enough: the browser may use any of them.
+///
+/// A name that does not resolve passes: the browser cannot open it either, or reaches it through a
+/// proxy that resolves it. The browser resolves the name again, so a DNS server that changes its
+/// answer in between gets past this.
+pub async fn check_name(name: &str, allow: &AllowPrivate) -> Result<(), UrlRefusal> {
+    let lookup = tokio::net::lookup_host((name, 0));
+    let Ok(Ok(addresses)) = tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await else {
+        return Ok(());
+    };
+    check_resolved(name, addresses.map(|address| address.ip()), allow)
+}
+
+fn check_resolved(
+    name: &str,
+    addresses: impl Iterator<Item = IpAddr>,
+    allow: &AllowPrivate,
+) -> Result<(), UrlRefusal> {
+    let listed = allow.names(name);
+    for ip in addresses {
+        match check_address(ip, allow) {
+            Err(UrlRefusal::Private) if listed => {}
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
+/// The IPv4 address inside an IPv4-mapped, IPv4-compatible or NAT64 (`64:ff9b::/96`) address.
+fn embedded_v4(ip: IpAddr) -> IpAddr {
+    let IpAddr::V6(v6) = ip else { return ip };
+    if v6.is_loopback() || v6.is_unspecified() {
+        return ip;
+    }
+    let [a, b, c, d, e, f, high, low] = v6.segments();
+    if [a, b, c, d, e, f] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)).into();
+    }
+    v6.to_ipv4().map_or(ip, IpAddr::V4)
+}
+
+/// `127.0.0.0/8`, `0.0.0.0/8`, `169.254.0.0/16`, `::1`, `::` and `fe80::/10`.
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.octets()[0] == 0 || ip.is_link_local(),
+        IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`.
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_private() || (a == 100 && (b & 0xc0) == 64)
+        }
+        IpAddr::V6(ip) => (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_url(url: &str) -> Result<(), UrlRefusal> {
+        super::check_url(url, &AllowPrivate::default()).map(|_| ())
+    }
+
+    fn allow(sites: &[&str]) -> AllowPrivate {
+        AllowPrivate::new(sites.iter().map(|site| site.parse().unwrap()).collect())
+    }
+
+    #[test]
+    fn refuses_private_addresses_in_every_spelling() {
+        for url in [
+            "http://10.0.0.1/",
+            "http://10.1/",
+            "http://167772161/",
+            "10.96.0.1:443",
+            "http://172.16.0.1/",
+            "http://172.31.255.255/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://100.127.255.255/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[::10.0.0.1]/",
+            "http://[64:ff9b::10.0.0.1]/",
+        ] {
+            assert_eq!(check_url(url), Err(UrlRefusal::Private), "{url}");
+        }
+        assert_eq!(
+            check_url("http://[64:ff9b::127.0.0.1]/"),
+            Err(UrlRefusal::LocalHost)
+        );
+        for url in [
+            "http://172.15.0.1/",
+            "http://172.32.0.1/",
+            "http://100.63.0.1/",
+            "http://100.128.0.1/",
+            "http://[64:ff9b::8.8.8.8]/",
+        ] {
+            assert_eq!(check_url(url), Ok(()), "{url}");
+        }
+    }
+
+    #[test]
+    fn allow_private_opens_what_it_lists_and_never_the_host_itself() {
+        let sites = allow(&["10.1.0.0/16", "fd00::5", "wiki.corp.example", "127.0.0.0/8"]);
+        let check = |url| super::check_url(url, &sites);
+        assert_eq!(check("http://10.1.2.3/"), Ok(vec![]));
+        assert_eq!(check("http://[fd00::5]/"), Ok(vec![]));
+        assert_eq!(check("http://10.2.0.1/"), Err(UrlRefusal::Private));
+        assert_eq!(check("http://127.0.0.1/"), Err(UrlRefusal::LocalHost));
+
+        let resolved =
+            |name, ip: &str| check_resolved(name, [ip.parse().unwrap()].into_iter(), &sites);
+        assert_eq!(resolved("wiki.corp.example", "10.9.9.9"), Ok(()));
+        assert_eq!(resolved("a.wiki.corp.example", "10.9.9.9"), Ok(()));
+        assert_eq!(
+            resolved("other.example", "10.1.2.3"),
+            Ok(()),
+            "a listed network"
+        );
+        assert_eq!(
+            resolved("other.example", "10.9.9.9"),
+            Err(UrlRefusal::Private)
+        );
+        assert_eq!(
+            resolved("evilwiki.corp.example", "10.9.9.9"),
+            Err(UrlRefusal::Private)
+        );
+        assert_eq!(
+            resolved("wiki.corp.example", "127.0.0.1"),
+            Err(UrlRefusal::LocalHost)
+        );
+    }
+
+    #[test]
+    fn every_address_of_a_name_is_checked() {
+        let addresses = ["8.8.8.8", "10.0.0.1"].map(|ip| ip.parse().unwrap());
+        assert_eq!(
+            check_resolved("a.example", addresses.into_iter(), &AllowPrivate::default()),
+            Err(UrlRefusal::Private)
+        );
+    }
+
+    #[test]
+    fn returns_the_names_to_resolve() {
+        let names = |url| super::check_url(url, &AllowPrivate::default()).unwrap();
+        assert_eq!(names("https://Example.COM./x"), ["example.com"]);
+        assert_eq!(names("example.com/x"), ["example.com"]);
+        assert!(names("http://8.8.8.8/").is_empty());
+    }
+
+    #[test]
+    fn parses_private_sites() {
+        for site in ["10.0.0.0/8", "10.0.0.1", "fd00::/8", "grafana", "a.example"] {
+            assert_eq!(site.parse::<PrivateSite>().unwrap().to_string(), site);
+        }
+        for site in [
+            "",
+            "10.0.0.0/33",
+            "*.a.example",
+            ".a.example",
+            "http://a.example",
+            "a b",
+        ] {
+            assert!(site.parse::<PrivateSite>().is_err(), "{site}");
+        }
+    }
 
     #[test]
     fn allows_public_http_urls() {
@@ -133,8 +398,6 @@ mod tests {
             "example.com",
             "rp-a.test/login",
             "https://user:pass@example.com/",
-            "http://10.0.0.1/",
-            "http://192.168.1.1/",
             "http://8.8.8.8/",
             "http://[2001:db8::1]/",
             "http://localhost.example.com/",

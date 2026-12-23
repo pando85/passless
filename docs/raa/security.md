@@ -71,8 +71,8 @@ Three layers close this:
   web page opens to the DevTools port is refused; CDP clients, which send no `Origin`, still
   connect.
 - **The gateway** refuses navigation tool calls (`browser_navigate`, `browser_tabs`,
-  `navigate_page`, `new_page`) whose URL is not `http` or `https` or names a local address, in any
-  spelling ([raa-gateway](../../tools/raa-gateway/README.md#servers-and-allowlists)). It sees only
+  `navigate_page`, `new_page`) whose URL is not `http` or `https`, or whose host is or resolves to a
+  local address, in any spelling ([raa-gateway](../../tools/raa-gateway/README.md#servers-and-allowlists)). It sees only
   the URL in the call: a page that redirects to `http://127.0.0.1:<port>/` gets past it, and the
   policy stops that.
 
@@ -91,6 +91,13 @@ set: it also refuses the CDP sessions of the MCP servers.
 The policy matches URLs as written and applies to navigations. A host name that resolves to
 loopback is not on the list, and requests a page makes itself (`fetch`, WebSocket) are not
 navigations; the daemon's `Origin` check above covers the DevTools WebSocket.
+
+## Your network
+
+The browser runs inside your network or cluster, where services often trust whoever can reach them. The
+gateway refuses navigation tool calls whose host is, or resolves to, a private address, unless
+`allow_private` lists it. Like the check above, it sees only the URL in the call. A redirect and what a
+page requests by itself (`fetch`, images) need a firewall, or in Kubernetes the chart's `networkPolicy`.
 
 ## Rotation and revocation
 

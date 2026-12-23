@@ -64,8 +64,18 @@ pub struct TokenEntry {
     pub server: Option<McpServer>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The token file format this version writes, and the only one it reads.
+const FILE_VERSION: u32 = 1;
+
+fn file_version() -> u32 {
+    FILE_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenFile {
+    /// Older files have none, and are version 1.
+    #[serde(default = "file_version")]
+    version: u32,
     #[serde(default, rename = "token")]
     pub tokens: Vec<TokenEntry>,
 }
@@ -107,6 +117,15 @@ impl Principal {
     }
 }
 
+impl Default for TokenFile {
+    fn default() -> Self {
+        Self {
+            version: FILE_VERSION,
+            tokens: Vec::new(),
+        }
+    }
+}
+
 impl TokenFile {
     /// Read a token file. A missing file is an empty store.
     pub fn load(path: &Path) -> Result<Self, TokenError> {
@@ -128,6 +147,13 @@ impl TokenFile {
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let file: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        if file.version != FILE_VERSION {
+            return Err(format!(
+                "version {} is not supported (expected {FILE_VERSION}): it was written by another \
+                 version of raa-gateway",
+                file.version
+            ));
+        }
         for entry in &file.tokens {
             if decode_digest(&entry.sha256).is_none() {
                 return Err(format!("token '{}' has an invalid sha256", entry.id));
@@ -376,6 +402,7 @@ mod tests {
         let bad = "[[token]]\nid = \"x\"\nsha256 = \"zz\"\nprofile = \"p\"\ncreated = \"c\"\n";
         assert!(TokenFile::parse(bad).is_err());
         let file = TokenFile {
+            version: FILE_VERSION,
             tokens: vec![TokenEntry {
                 id: "x".into(),
                 sha256: "zz".into(),
@@ -438,5 +465,19 @@ mod tests {
 
         // No temporary files are left behind.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_file_has_a_version_and_an_unknown_one_is_refused() {
+        let mut file = TokenFile::default();
+        file.create("a", "p", "2026-01-01T00:00:00Z".into())
+            .unwrap();
+        let text = toml::to_string(&file).unwrap();
+        assert!(text.starts_with("version = 1\n"), "{text}");
+        assert_eq!(TokenFile::parse(&text).unwrap(), file);
+        let older = text.replace("version = 1\n", "");
+        assert_eq!(TokenFile::parse(&older).unwrap(), file);
+        let newer = text.replace("version = 1", "version = 2");
+        assert!(TokenFile::parse(&newer).unwrap_err().contains("version 2"));
     }
 }

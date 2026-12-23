@@ -4,7 +4,7 @@
 //! advertised schema), where that one argument would undo the reason the tool is safe, and URL
 //! arguments it checks (see [`crate::navigation`]).
 
-use crate::navigation::check_url;
+use crate::navigation::{AllowPrivate, UrlRefusal, check_name, check_url};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -187,6 +187,8 @@ pub struct Allowlist {
     denied_arguments: BTreeMap<String, BTreeSet<String>>,
     /// Tool name to its arguments that must be an allowed navigation URL.
     url_arguments: BTreeMap<String, BTreeSet<String>>,
+    /// The private sites those URLs may name.
+    allow_private: AllowPrivate,
 }
 
 impl Default for Allowlist {
@@ -213,6 +215,7 @@ impl Allowlist {
             tools: tools.into_iter().collect(),
             denied_arguments: BTreeMap::new(),
             url_arguments: BTreeMap::new(),
+            allow_private: AllowPrivate::default(),
         }
     }
 
@@ -260,6 +263,29 @@ impl Allowlist {
         self.denied_arguments.get(tool)
     }
 
+    /// [`Self::check_call`], then the addresses that the host names in its URL arguments resolve to.
+    pub async fn check_call_resolved(&self, params: Option<&Value>) -> Result<String, Refusal> {
+        let tool = self.check_call(params)?;
+        let arguments = params
+            .and_then(|params| params.get("arguments"))
+            .and_then(Value::as_object);
+        for argument in self.url_arguments.get(&tool).into_iter().flatten() {
+            let Some(url) = arguments
+                .and_then(|arguments| arguments.get(argument))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let refused = |refusal| url_refusal(&tool, argument, refusal);
+            for name in check_url(url, &self.allow_private).map_err(refused)? {
+                check_name(&name, &self.allow_private)
+                    .await
+                    .map_err(refused)?;
+            }
+        }
+        Ok(tool)
+    }
+
     /// Check the parameters of a `tools/call` request: an allowed tool, none of its refused
     /// arguments, and an allowed URL in each of its URL arguments.
     pub fn check_call(&self, params: Option<&Value>) -> Result<String, Refusal> {
@@ -289,19 +315,11 @@ impl Allowlist {
                     .filter(|(key, _)| urls.is_some_and(|urls| urls.contains(key.as_str())))
                 {
                     let checked = match value {
-                        Value::String(url) => check_url(url),
-                        _ => Err(crate::navigation::UrlRefusal::NotAString),
+                        Value::String(url) => check_url(url, &self.allow_private).map(|_| ()),
+                        _ => Err(UrlRefusal::NotAString),
                     };
                     if let Err(refusal) = checked {
-                        return Err(Refusal {
-                            tool: Some(shorten(name)),
-                            message: format!(
-                                "Argument '{argument}' of tool '{}' is refused by this gateway: {}",
-                                shorten(name),
-                                refusal.reason()
-                            ),
-                            outcome: "url_refused",
-                        });
+                        return Err(url_refusal(name, argument, refusal));
                     }
                 }
                 Ok(name.clone())
@@ -390,10 +408,30 @@ impl Allowlists {
         Self { lists }
     }
 
+    /// Let the browser of every server open these private sites.
+    pub fn allow_private(mut self, allow: AllowPrivate) -> Self {
+        for list in self.lists.values_mut() {
+            list.allow_private = allow.clone();
+        }
+        self
+    }
+
     pub fn get(&self, server: McpServer) -> &Allowlist {
         self.lists
             .get(&server)
             .expect("every server has an allowlist")
+    }
+}
+
+fn url_refusal(tool: &str, argument: &str, refusal: UrlRefusal) -> Refusal {
+    Refusal {
+        tool: Some(shorten(tool)),
+        message: format!(
+            "Argument '{argument}' of tool '{}' is refused by this gateway: {}",
+            shorten(tool),
+            refusal.reason()
+        ),
+        outcome: "url_refused",
     }
 }
 

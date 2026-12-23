@@ -69,3 +69,9 @@ tests:
     set: {existingConfigMap: mine}
     asserts:
       - hasDocuments: {count: 0}
+
+  - it: lists the private sites that agents may open
+    set:
+      gateway.allowPrivate: [10.20.0.0/16, wiki.corp.example]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'allow_private = \["10.20.0.0/16","wiki.corp.example"\]'}

@@ -9,6 +9,7 @@
 
 use crate::allowlist::{Allowlists, McpServer};
 use crate::backoff::{BackoffConfig, IpNet, TrustedProxies};
+use crate::navigation::{AllowPrivate, PrivateSite};
 use crate::oidc::{IssuerSettings, Oidc};
 use crate::server::normalize_origin;
 use crate::session::check_pass_env;
@@ -53,6 +54,9 @@ pub struct Settings {
     pub allowed_origins: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxies: Option<Vec<IpNet>>,
+    /// Private sites the browser may open; the others are refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_private: Option<Vec<PrivateSite>>,
     /// Environment variables passed to wrappers besides the built-in list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pass_env: Option<Vec<String>>,
@@ -170,6 +174,7 @@ impl Settings {
             shutdown_grace: self.shutdown_grace.or(lower.shutdown_grace),
             allowed_origins: self.allowed_origins.or(lower.allowed_origins),
             trusted_proxies: self.trusted_proxies.or(lower.trusted_proxies),
+            allow_private: self.allow_private.or(lower.allow_private),
             pass_env: self.pass_env.or(lower.pass_env),
             backoff: self.backoff.merge(lower.backoff),
             allowlist,
@@ -209,6 +214,7 @@ impl Settings {
             shutdown_grace: self.shutdown_grace.or(Some(DEFAULT_SHUTDOWN_GRACE)),
             allowed_origins: self.allowed_origins.or(Some(Vec::new())),
             trusted_proxies: self.trusted_proxies.or(Some(Vec::new())),
+            allow_private: self.allow_private.or(Some(Vec::new())),
             pass_env: self.pass_env.or(Some(Vec::new())),
             backoff: self.backoff.merge(BackoffSettings {
                 after: Some(defaults.after),
@@ -301,7 +307,9 @@ impl Settings {
             trusted_proxies: TrustedProxies::new(settings.trusted_proxies.unwrap_or_default()),
             pass_env,
             backoff,
-            allowlists: Allowlists::new(overrides),
+            allowlists: Allowlists::new(overrides).allow_private(AllowPrivate::new(
+                settings.allow_private.unwrap_or_default(),
+            )),
             oidc: Oidc::new(settings.oidc)?,
         })
     }

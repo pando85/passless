@@ -137,6 +137,11 @@ async function main() {
     check(!leak.test(out) && refused.test(out), `redirect to ${url}: refused by the browser (${(out.match(/ERR_[A-Z_]+/) || ['block page'])[0]})`);
   }
 
+  // Private addresses, and a name that resolves to one: here the container's own on its network.
+  for (const url of ['http://10.96.0.1/', 'http://[fd00::1]/', `http://${CONTAINER}:8080/healthz`]) {
+    check(/on a private network/.test(await navigate(url)), `${url}: refused by the gateway as private`);
+  }
+
   if (devtools) {
     // new_page is another way to open a URL: directly, and through the redirect.
     const direct = await call('new_page', { url: 'file:///data/' });

@@ -92,7 +92,7 @@ remote agent ─Bearer─▶ raa-gateway ─────────────
 
 ## V1-H. Kubernetes (Helm chart)
 
-- Chart in `charts/passless-raa/`, published on tags as `oci://ghcr.io/pando85/charts/passless-raa`,
+- Chart in `charts/passless-raa/`, published on tags as `oci://ghcr.io/pando85/helm-charts/passless-raa`,
   signed like the image.
 - One `Deployment`, `replicas: 1`, strategy `Recreate`: gateway sessions are in memory, `/data` is
   `ReadWriteOnce`, and two pods would race on the `pass` git remote.
@@ -145,6 +145,8 @@ accepts ingress only from the MCP gateway.
 
 ## V1-I. Gateway fixes for clusters
 
+Implemented, except the image's default of `max_sessions_per_token` (the chart has it).
+
 - **Read-only token file.** `serve` already only reads it and rereads it on every request. Accept a
   root-owned file that the gateway's group can read (a Secret mounted with `fsGroup`): warn only when
   others can read it or anyone but its owner can write it (`tools/raa-gateway/src/main.rs`,
@@ -154,7 +156,7 @@ accepts ingress only from the MCP gateway.
 - **Profile check.** `token create` and `serve` check a token's profile against the daemon's profiles
   instead of failing with 502 at `initialize`.
 - **Private addresses.** The navigation filter also refuses RFC 1918, `100.64.0.0/10` and
-  `fc00::/7` (cluster pod and service ranges fall in these), with an `allow_private` list for sites
+  `fc00::/7` (cluster pod and service ranges fall in these), and names that resolve to them, with an `allow_private` list for sites
   an operator needs on a private network (`tools/raa-gateway/src/navigation.rs`).
 - **Sessions per token.** The image and chart default `max_sessions_per_token` to 4, still bounded by
   `max_sessions`, so an agent with subagents is not refused with 429.

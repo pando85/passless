@@ -1050,7 +1050,7 @@ async fn post_mcp(
 
     let mut tool = None;
     if method == "tools/call" {
-        match allowlist.check_call(message.get("params")) {
+        match allowlist.check_call_resolved(message.get("params")).await {
             Ok(name) => tool = Some(name),
             Err(refusal) => {
                 audit(Event::Refusal, refusal.tool.as_deref(), refusal.outcome);

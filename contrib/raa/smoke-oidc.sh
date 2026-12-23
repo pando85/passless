@@ -160,6 +160,7 @@ EOT
 cat >"$work/gateway.toml" <<EOT
 listen = "0.0.0.0:8080"
 audit_log = "/data/gateway-audit.jsonl"
+allow_private = ["$rp_id"]
 
 [[oidc]]
 name = "kanidm"

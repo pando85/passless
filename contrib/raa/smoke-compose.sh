@@ -124,6 +124,8 @@ chmod 644 "$work/config.toml"
 cat >"$work/compose.smoke.yaml" <<EOF
 services:
   raa:
+    environment:
+      RAA_GATEWAY_ALLOW_PRIVATE: $rp_id
     volumes:
       - $work/config.toml:/etc/passless/config.toml:ro
   rp:
