@@ -6,8 +6,8 @@
 
 #![cfg(feature = "tpm")]
 
-use passless_rs::storage::TpmStorageAdapter;
 use passless_rs::storage::tpm::portable::{PortableParent, TpmCredentialKeyProvider};
+use passless_rs::storage::{CredentialStorage, TpmStorageAdapter};
 use passless_rs::util::atomic_write_in_dir;
 use soft_fido2::CredentialBackupState;
 use soft_fido2_ctap::key_provider::CredentialKeyProvider;
@@ -478,4 +478,34 @@ fn test_5_4_portable_credential_survives_failed_overwrite() {
         .sign(&reloaded.key, -7, message)
         .expect("sign after reload");
     verify_signature(&generated.cose_public_key, message, &sig_after);
+}
+
+#[test]
+fn only_a_file_that_is_gone_is_a_credential_that_does_not_exist() {
+    let swtpm = SwtpmInstance::new((24942, 24941));
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let storage_dir = dir.path().to_path_buf();
+    PortableParent::new(storage_dir.clone(), Some(swtpm.tcti()))
+        .expect("create parent")
+        .provision(&[0x42u8; 32])
+        .expect("provision");
+    let file = storage_dir.join("example.com/aabbccdd.tpm");
+    std::fs::create_dir(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"not opened").unwrap();
+    let mut adapter = TpmStorageAdapter::new_portable(storage_dir, Some(swtpm.tcti()), true)
+        .expect("create portable adapter");
+    let mut read = || {
+        let id = [0xAA, 0xBB, 0xCC, 0xDD];
+        let cached = adapter.read(&id).unwrap_err();
+        let uncached = adapter.read_credential_from_path_no_cache(&file);
+        assert_eq!(cached, uncached.unwrap_err());
+        cached
+    };
+
+    std::fs::remove_file(&file).unwrap();
+    // It does not open, for root neither.
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+    assert_eq!(read(), soft_fido2::Error::Other);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(read(), soft_fido2::Error::DoesNotExist);
 }

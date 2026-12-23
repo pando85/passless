@@ -513,7 +513,7 @@ where the handle travels.
   holds up a signature; a metric counts the lines dropped. Built: `audit_stdout`,
   [the audit on standard output](../raa/security.md#the-audit-on-standard-output).
 - The gateway's audit file is rotated by size. Built: `audit_max_bytes`.
-- Built: the [gateway's metrics](../raa/metrics.md). To come: the daemon's.
+- Built: the [metrics](../raa/metrics.md) of the gateway and of the daemon.
 
 ### V2-F5. Users and restarts
 

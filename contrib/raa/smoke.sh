@@ -152,6 +152,8 @@ say "metrics"
 metrics=$(docker exec "$raa" node -e 'fetch("http://127.0.0.1:9090/metrics").then(r => r.text()).then(t => console.log(t))')
 grep -v _bucket <<<"$metrics"
 grep -qE '^raa_gateway_session_starts_total\{outcome="ok"\} [1-9]' <<<"$metrics"
+grep -qE '^passless_ceremonies_total\{action="authenticate",result="success"\} [1-9]' <<<"$metrics"
+grep -qE '^passless_browser_starts_total [1-9]' <<<"$metrics"
 if grep -E "smoke|remote|$rp_id" <<<"$metrics"; then
 	echo "unexpected: a metric names a token, profile or site" >&2
 	exit 1

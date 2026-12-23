@@ -14,6 +14,7 @@ use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Settings, allow_tool_flags};
+use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
 use raa_gateway::navigation::PrivateSite;
@@ -412,7 +413,12 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
                 .map_err(|e| format!("metrics_listen: cannot listen on {listen}: {e}"))?;
             let local = listener.local_addr().unwrap_or(listen);
             log::info!("metrics on http://{local}/metrics");
-            tokio::spawn(metrics::serve(listener, audit.clone(), config.max_sessions));
+            tokio::spawn(metrics::serve(
+                listener,
+                audit.clone(),
+                Daemon::new(daemon_socket()),
+                config.max_sessions,
+            ));
         }
         serve(config, audit, listener, shutdown_signal())
             .await

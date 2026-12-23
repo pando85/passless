@@ -8,6 +8,7 @@ use passless_core::agent::{
     BrowserLeaseId, CredentialRef, ExternalPrincipal, GrantId, IntentId, PrincipalSessionId,
     ProfileId, SessionEndReason,
 };
+use passless_core::metrics::OperationResult;
 
 use super::grant::{CeremonyId, GrantRequestId};
 use super::granted_rules::{GrantKind, PermittingRule, RequestSource};
@@ -1187,31 +1188,9 @@ pub enum RuleGrantSource {
     Granted,
 }
 
-/// How an operation ended (ADR 0014 section 12, "terminal result").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperationResult {
-    /// The key was used and the outcome returned.
-    Success,
-    /// A duplicate was served the original outcome; no new key use.
-    ReplayServed,
-    /// Refused by policy, validation or a human decision.
-    Denied,
-    /// The browser cancelled the request.
-    Aborted,
-    /// Authority was revoked, expired or changed before the operation finished.
-    Revoked,
-    /// An escalation expired without a decision.
-    Timeout,
-    /// Refused because a capacity limit was reached.
-    Busy,
-    /// An internal failure: audit, storage, key provider or lease activation.
-    Error,
-}
-
-impl OperationResult {
-    /// The result a failure class implies.
-    pub fn of_failure(failure: PolicyDenyReason) -> Self {
+/// The result a failure class implies.
+impl From<PolicyDenyReason> for OperationResult {
+    fn from(failure: PolicyDenyReason) -> Self {
         use PolicyDenyReason as R;
         match failure {
             R::Aborted => Self::Aborted,
@@ -2800,7 +2779,7 @@ impl PolicyDenyBuilder {
         } else {
             self.op
                 .decision(PolicyDecision::Deny, None)
-                .outcome(OperationResult::of_failure(self.reason), Some(self.reason))
+                .outcome(OperationResult::from(self.reason), Some(self.reason))
         };
         let meta = PolicyDenyMeta {
             op: Box::new(op),
@@ -2831,7 +2810,7 @@ impl OperationTerminalBuilder {
     pub fn build(self) -> AuditEvent {
         let result = self
             .failure
-            .map_or(OperationResult::Success, OperationResult::of_failure);
+            .map_or(OperationResult::Success, OperationResult::from);
         AuditEvent::new(AuditPayload::OperationTerminal(OperationTerminalMeta {
             op: Box::new(
                 self.op
@@ -4462,7 +4441,7 @@ mod tests {
             (R::CounterPersistenceFailure, OperationResult::Error),
             (R::Abandoned, OperationResult::Error),
         ] {
-            assert_eq!(OperationResult::of_failure(failure), result, "{failure:?}");
+            assert_eq!(OperationResult::from(failure), result, "{failure:?}");
         }
     }
 
