@@ -447,9 +447,9 @@ mod tests {
             AuditStdout::with_output("gateway", "p".repeat(253), output.clone(), MAX_LINE * 8)
                 .unwrap();
         let audit = Audit::file(&path).unwrap().with_stdout(stdout);
-        let long = "\u{1}".repeat(9000);
+        let long: &'static str = "\u{1}".repeat(9000).leak();
         let mut extra = Extra {
-            client: Some(&long),
+            client: Some(long),
             ..Extra::default()
         };
         audit.log(
@@ -460,9 +460,9 @@ mod tests {
             Some("t"),
             "ok",
         );
-        extra.server = Some(&long);
-        let text = Some(long.as_str());
-        audit.log_with(Event::Request, text, text, text, text, &long, extra);
+        extra.server = Some(long);
+        let text = Some(long);
+        audit.log_with(Event::Request, text, text, text, text, long, extra);
         audit.finish();
         assert_eq!(audit.stdout_dropped(), Some(0));
 
