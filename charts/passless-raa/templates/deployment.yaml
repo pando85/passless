@@ -126,7 +126,7 @@ spec:
             {{- toYaml .Values.startupProbe | nindent 12 }}
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             {{- toYaml .Values.readinessProbe | nindent 12 }}
           livenessProbe:

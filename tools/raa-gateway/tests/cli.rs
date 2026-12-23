@@ -388,3 +388,42 @@ fn token_create_warns_about_an_unknown_profile() {
     // Without a daemon there is nothing to compare with.
     assert_eq!(create("carol", std::path::Path::new("/bin/false")), "");
 }
+
+/// The keys are fetched from the start on: a provider that accepts and never answers must not hold up
+/// the exit.
+#[test]
+fn a_hanging_identity_provider_does_not_delay_the_exit() {
+    let idp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gateway.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "tokens = \"tokens.toml\"\nlisten = \"127.0.0.1:0\"\npassless = \"/bin/false\"\n\
+             [[oidc]]\nname = \"idp\"\nissuer = \"http://{}\"\naudiences = [\"mcp\"]\n",
+            idp.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let mut child = gateway()
+        .args(["serve", "--config"])
+        .arg(&config)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Asked without any token; held open, unanswered.
+    let (mut fetch, _) = idp.accept().unwrap();
+    let mut request = [0; 64];
+    let n = fetch.read(&mut request).unwrap();
+    assert!(request[..n].starts_with(b"GET /.well-known/openid-configuration"));
+    // By then it handles the signal.
+    std::thread::sleep(Duration::from_millis(500));
+    let started = std::time::Instant::now();
+    // SAFETY: kill(2) on our own child's pid; it has no memory effects.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    child.wait().unwrap();
+    // A fetch may take 5 seconds.
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
