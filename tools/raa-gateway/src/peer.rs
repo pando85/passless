@@ -1,7 +1,9 @@
-//! Several gateways behind one address: the port on which a gateway serves its peers.
+//! Several gateways behind one address: the port on which a gateway serves its peers, and the way to them
+//! ([`forward`]).
 //!
-//! A session lives on one gateway, and any gateway may get a request for it. This port is for the one that
-//! got it. It has nothing but [`PATH`], and what arrives here is served here or refused, never sent on.
+//! A session lives on one gateway, and any gateway may get a request for it. That one sends it on to this
+//! port of the other. It has nothing but [`PATH`], and what arrives here is served here or refused, never
+//! sent on.
 //!
 //! - **Mutual TLS** (1.3) on every connection. All peers have the same certificate, from a CA made for them
 //!   alone, so that an address that something else got meanwhile is not taken for a peer. The files are read
@@ -11,12 +13,17 @@
 //! - One request per connection. What is open at once is limited, and so is the time that each step takes; a
 //!   request itself may take long, and keep-alive ends it when the peer is gone.
 
+pub mod forward;
+
+use self::forward::Forwards;
+
 use crate::audit::rfc3339_seconds;
 use crate::refusals::WINDOW;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -27,8 +34,8 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustls::RootCertStore;
-use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
+use rustls::client::{Resumption, WebPkiServerVerifier};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -61,8 +68,11 @@ const RECEIVE_LIMIT: Duration = Duration::from_secs(10);
 const MAX_HANDSHAKES: usize = 256;
 /// Connections in the kernel's queue. When it is full, a peer tries again only after a second.
 const BACKLOG: u32 = 1024;
-/// Requests being served. Further ones are refused with 503, which a peer can tell from a lost gateway.
-const MAX_REQUESTS: usize = 256;
+/// Requests of peers at once, at least; see [`Limits`]. Further ones are refused with 503, which a peer can
+/// tell from a lost gateway.
+const MIN_REQUESTS: usize = 256;
+/// Requests at once for each session that there may be.
+const REQUESTS_PER_SESSION: usize = 8;
 /// A silent connection is probed after the first, then at each second one, and is dead at the third: found
 /// within 20 s in all.
 const KEEPALIVE: [Duration; 3] = [
@@ -71,7 +81,7 @@ const KEEPALIVE: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
-/// The log tells of a certificate that ends in so many days,
+/// The log tells of a certificate that ends this soon, or in the last third of its time if that is shorter,
 const EXPIRY_NOTICE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// so often.
 const EXPIRY_REPEAT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -81,11 +91,92 @@ const MAX_VALIDITY: u64 = 100 * 365 * 24 * 60 * 60;
 /// What a gateway with peers needs, besides the address and the key in [`crate::handle::Handles`].
 #[derive(Debug, Clone)]
 pub struct Peers {
-    /// Where this gateway listens for its peers.
+    /// Where this gateway listens for its peers. They all use the same port.
     pub listen: SocketAddr,
+    pub members: Members,
     pub tls: PeerTls,
     /// How often the certificate files are looked at.
     pub reload: Duration,
+    pub forwards: Arc<Forwards>,
+}
+
+/// Which gateways there are.
+#[derive(Debug, Clone)]
+pub enum Members {
+    /// All that a name stands for: a headless `Service`.
+    Name(String),
+    Fixed(Vec<IpAddr>),
+}
+
+/// How many requests may be on their way between gateways: for peers, and at peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub requests: usize,
+    /// Of these, for one user: calls that queue up for one browser do not keep the others out.
+    pub per_user: usize,
+}
+
+impl Limits {
+    pub fn new(max_sessions: usize, max_sessions_per_token: usize) -> Self {
+        let requests = max_sessions
+            .saturating_mul(REQUESTS_PER_SESSION)
+            .clamp(MIN_REQUESTS, Semaphore::MAX_PERMITS);
+        Self {
+            requests,
+            per_user: max_sessions_per_token
+                .saturating_mul(REQUESTS_PER_SESSION)
+                .min(requests / 2),
+        }
+    }
+}
+
+/// Counts the requests of each user.
+#[derive(Debug, Clone)]
+pub struct Shares {
+    per_user: usize,
+    users: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// One request of a user, until dropped.
+#[derive(Debug)]
+pub struct Share {
+    shares: Shares,
+    user: String,
+}
+
+impl Shares {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            per_user: limits.per_user,
+            users: Arc::default(),
+        }
+    }
+
+    /// `None` if `user` has too many requests already.
+    pub fn take(&self, user: &str) -> Option<Share> {
+        let mut users = self.users.lock().unwrap_or_else(|e| e.into_inner());
+        let open = users.entry(user.to_string()).or_default();
+        if *open >= self.per_user {
+            return None;
+        }
+        *open += 1;
+        Some(Share {
+            shares: self.clone(),
+            user: user.to_string(),
+        })
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut users = self.shares.users.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(open) = users.get_mut(&self.user) {
+            *open -= 1;
+            if *open == 0 {
+                users.remove(&self.user);
+            }
+        }
+    }
 }
 
 /// PEM files: the certificate (with its chain) and key of the peers, and the CA that signs nothing else.
@@ -109,9 +200,10 @@ pub struct PeerTls {
 struct Loaded {
     /// Of the files' content, to see a change.
     digest: [u8; 32],
-    /// Until then peers accept the certificate and its chain.
-    expires: SystemTime,
+    /// From when and until when peers accept the certificate and its chain.
+    valid: (SystemTime, SystemTime),
     server: Arc<rustls::ServerConfig>,
+    client: Arc<rustls::ClientConfig>,
 }
 
 impl fmt::Debug for PeerTls {
@@ -128,7 +220,7 @@ impl PeerTls {
         let host = name.strip_suffix('.').unwrap_or(name);
         let name = match ServerName::try_from(host.to_string()) {
             Ok(name @ ServerName::DnsName(_)) => name,
-            _ => return Err(format!("peers: '{host}' is not a host name")),
+            _ => return Err(format!("peer_service: '{host}' is not a host name")),
         };
         let loaded = Loaded::read(&files, &name, None)?.expect("nothing to be equal to");
         Ok(Self {
@@ -143,6 +235,10 @@ impl PeerTls {
         current.clone()
     }
 
+    fn name(&self) -> &ServerName<'static> {
+        &self.name
+    }
+
     /// Read the files again. New connections use what changed; an error leaves all as it was.
     pub fn reload(&self) -> Result<bool, String> {
         let before = self.current().digest;
@@ -155,13 +251,13 @@ impl PeerTls {
 
     /// Until when peers accept the current certificate. It is still shown after that: refusing is up to them.
     pub fn expires(&self) -> SystemTime {
-        self.current().expires
+        self.current().valid.1
     }
 
     /// Keep the certificate current, and tell in the log when it needs a new one.
     pub async fn watch(&self, interval: Duration) {
         let mut problem = None;
-        let mut told: Option<Instant> = None;
+        let mut told = None;
         loop {
             tokio::time::sleep(interval).await;
             let tls = self.clone();
@@ -184,11 +280,11 @@ impl PeerTls {
                     problem = Some(e);
                 }
             }
-            if told.is_none_or(|at| at.elapsed() >= EXPIRY_REPEAT)
-                && let Some((level, notice)) = self.expiry_notice(SystemTime::now())
+            if let Some((level, notice)) = self.expiry_notice(SystemTime::now())
+                && is_due(told, level, Instant::now())
             {
                 log::log!(level, "peers: {notice}");
-                told = Some(Instant::now());
+                told = Some((level, Instant::now()));
             }
         }
     }
@@ -197,12 +293,13 @@ impl PeerTls {
 impl PeerTls {
     /// What the log should say at `now` about the end of the certificate.
     fn expiry_notice(&self, now: SystemTime) -> Option<(log::Level, String)> {
-        let expires = self.expires();
+        let (begins, expires) = self.current().valid;
+        let lifetime = expires.duration_since(begins).unwrap_or_default();
         let (cert, at) = (self.files.cert.display(), rfc3339_seconds(expires));
         if expires <= now {
             let notice = format!("{cert} has expired ({at}), and no peer accepts this gateway");
             Some((log::Level::Error, notice))
-        } else if expires <= now + EXPIRY_NOTICE {
+        } else if expires <= now + EXPIRY_NOTICE.min(lifetime / 3) {
             Some((log::Level::Warn, format!("{cert} expires soon: {at}")))
         } else {
             None
@@ -270,15 +367,27 @@ impl Loaded {
             )
         })?;
         // Found by asking, so that it is what the peers do, also about the rest of the chain.
-        let (mut good, mut bad) = (now, now + MAX_VALIDITY);
-        while bad - good > 1 {
-            let middle = good + (bad - good) / 2;
-            if accepted(middle).is_ok() {
-                good = middle;
-            } else {
-                bad = middle;
+        let limit = |mut good: u64, mut bad: u64| {
+            while good.abs_diff(bad) > 1 {
+                let middle = good.midpoint(bad);
+                if accepted(middle).is_ok() {
+                    good = middle;
+                } else {
+                    bad = middle;
+                }
             }
-        }
+            SystemTime::UNIX_EPOCH + Duration::from_secs(good)
+        };
+        let valid = (limit(now, 0), limit(now, now + MAX_VALIDITY));
+        let mut client = rustls::ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&TLS13])
+            .and_then(|config| {
+                config
+                    .with_webpki_verifier(servers)
+                    .with_client_auth_cert(chain.clone(), key.clone_key())
+            })
+            .map_err(|e| format!("{}: {e}", files.key.display()))?;
+        client.resumption = Resumption::disabled();
         let mut server = rustls::ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&TLS13])
             .and_then(|config| {
@@ -292,10 +401,16 @@ impl Loaded {
         server.send_tls13_tickets = 0;
         Ok(Some(Self {
             digest,
-            expires: SystemTime::UNIX_EPOCH + Duration::from_secs(good),
+            valid,
             server: Arc::new(server),
+            client: Arc::new(client),
         }))
     }
+}
+
+/// Whether to say something at `now` that was last said as in `told`.
+fn is_due(told: Option<(log::Level, Instant)>, level: log::Level, now: Instant) -> bool {
+    told.is_none_or(|(before, at)| before != level || now.duration_since(at) >= EXPIRY_REPEAT)
 }
 
 /// Named, since another crate in the process may bring a second one.
@@ -349,10 +464,11 @@ pub async fn serve(
     listener: TcpListener,
     tls: PeerTls,
     app: Router,
+    limits: Limits,
     shutdown: impl Future<Output = ()>,
 ) {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
-    let requests = Arc::new(Semaphore::new(MAX_REQUESTS));
+    let requests = Arc::new(Semaphore::new(limits.requests));
     let refused = Arc::new(Rarely::default());
     let mut connections = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
@@ -598,6 +714,7 @@ mod tests {
         assert!(error.contains("peers with the CA of"), "{error}");
         for name in ["10.0.0.7", "", "a b"] {
             let error = PeerTls::load(files.clone(), name).unwrap_err();
+            assert!(error.contains("peer_service: "), "{error}");
             assert!(error.contains("is not a host name"), "{error}");
         }
         std::fs::remove_file(&files.key).unwrap();
@@ -641,7 +758,8 @@ mod tests {
         let (cert, key) = signed(&issuer, |params| params.not_after = end);
         let tls = load(dir.path(), &cert, &key, &ca).unwrap();
         assert_eq!(tls.expires(), SystemTime::from(end));
-        let days = |n: u64| Duration::from_secs(n * 24 * 60 * 60);
+        let hours = |n: u64| Duration::from_secs(n * 60 * 60);
+        let days = |n: u64| hours(24 * n);
         assert_eq!(tls.expiry_notice(SystemTime::now()), None);
         assert_eq!(tls.expiry_notice(tls.expires() - days(8)), None);
         let (level, notice) = tls.expiry_notice(tls.expires() - days(6)).unwrap();
@@ -650,6 +768,45 @@ mod tests {
         let (level, notice) = tls.expiry_notice(tls.expires() + days(1)).unwrap();
         assert_eq!(level, log::Level::Error);
         assert!(notice.contains("has expired (2090-05-17"), "{notice}");
+
+        // One that is renewed every few hours is not always near its end.
+        let (begin, end) = (SystemTime::now() - hours(3), SystemTime::now() + hours(21));
+        let (cert, key) = signed(&issuer, |params| {
+            (params.not_before, params.not_after) = (begin.into(), end.into());
+        });
+        let tls = load(dir.path(), &cert, &key, &ca).unwrap();
+        assert_eq!(tls.expiry_notice(SystemTime::now()), None);
+        assert_eq!(tls.expiry_notice(tls.expires() - hours(9)), None);
+        assert!(tls.expiry_notice(tls.expires() - hours(7)).is_some());
+
+        let now = Instant::now();
+        let (warn, error) = (log::Level::Warn, log::Level::Error);
+        assert!(is_due(None, warn, now));
+        assert!(!is_due(Some((warn, now)), warn, now + hours(23)));
+        assert!(is_due(Some((warn, now)), warn, now + hours(24)));
+        // The end itself is not news from yesterday.
+        assert!(is_due(Some((warn, now)), error, now));
+    }
+
+    #[test]
+    fn a_user_has_a_share_of_the_requests() {
+        let limits = |sessions, per_token| {
+            let limits = Limits::new(sessions, per_token);
+            (limits.requests, limits.per_user)
+        };
+        assert_eq!(limits(32, 4), (256, 32));
+        assert_eq!(limits(1, 1), (256, 8));
+        assert_eq!(limits(100, 100), (800, 400));
+        assert_eq!(limits(usize::MAX, 1), (Semaphore::MAX_PERMITS, 8));
+
+        let shares = Shares::new(Limits::new(1, 1));
+        let mut alice: Vec<_> = (0..8).map(|_| shares.take("alice").unwrap()).collect();
+        assert!(shares.take("alice").is_none());
+        let bob = shares.take("bob").unwrap();
+        alice.pop();
+        assert!(shares.take("alice").is_some());
+        drop((alice, bob));
+        assert!(shares.users.lock().unwrap().is_empty());
     }
 
     /// Too many requests get an answer, so that their sessions do not seem lost.

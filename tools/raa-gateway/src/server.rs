@@ -17,7 +17,8 @@ use crate::backoff::{
 };
 use crate::handle::{Handles, Place};
 use crate::oidc::{Oidc, Refused};
-use crate::peer::{self, Peers};
+use crate::peer::forward::{Failed, Others, Outgoing};
+use crate::peer::{self, Limits, Peers, Shares};
 use crate::ready::Readiness;
 use crate::refusals::{NO_CREDENTIALS, WINDOW};
 use crate::session::{BridgeError, Session, Wrapper, short};
@@ -27,7 +28,7 @@ use crate::unlock::Stores;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::map_response_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -59,6 +60,8 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
+/// The answer for a session that is not there, whatever the reason.
+const UNKNOWN_SESSION: &str = "unknown session";
 
 /// Client requests forwarded to the wrapper; any other gets -32601 (`initialize` only opens a
 /// session).
@@ -171,8 +174,71 @@ impl NotOpened {
     }
 }
 
+/// Who sent a request to this gateway: both with the address of the client.
+#[derive(Debug, Clone, Copy)]
+enum Sender {
+    Client(IpAddr),
+    /// Another gateway, for its client.
+    Peer(IpAddr),
+}
+
+impl Sender {
+    fn client(self) -> IpAddr {
+        match self {
+            Self::Client(address) | Self::Peer(address) => address,
+        }
+    }
+}
+
+/// Why a request is refused before anything else is done.
+enum Denied {
+    /// The token is valid, but this gateway has no profile for its user. Another one may, while a change
+    /// of the configuration is on its way to all of them. Every other refusal is final.
+    Unknown(Refused),
+    Answered(Response),
+}
+
+impl From<Response> for Denied {
+    fn from(response: Response) -> Self {
+        Self::Answered(response)
+    }
+}
+
+/// What a request asks for. It is read before a gateway is chosen, as the choice depends on it.
+enum Ask {
+    /// `POST`
+    Message(Message),
+    /// `DELETE`: end the session.
+    End,
+}
+
+/// A JSON-RPC message.
+struct Message {
+    value: Value,
+    method: Option<String>,
+    /// Without one it is a notification.
+    id: Option<Value>,
+}
+
+impl Ask {
+    /// The session that it is for.
+    fn handle<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        session_header(headers)
+    }
+
+    /// Whether it opens a session, if it is not for one.
+    fn opens_session(&self) -> bool {
+        matches!(self, Self::Message(Message { method: Some(method), id: Some(_), .. })
+            if method == "initialize")
+    }
+}
+
 struct Gateway {
     config: ServeConfig,
+    /// The other gateways, if there are any.
+    others: Option<Others>,
+    /// Of the requests that peers send on.
+    peer_shares: Shares,
     audit: Arc<Audit>,
     backoff: Backoff,
     sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
@@ -269,7 +335,15 @@ pub async fn serve(
         })?),
         None => None,
     };
+    let limits = Limits::new(config.max_sessions, config.max_sessions_per_token);
+    let others = config
+        .handles
+        .address()
+        .zip(config.peers.as_ref())
+        .map(|(own, peers)| Others::new(own, peers, limits));
     let gateway = Arc::new(Gateway {
+        others,
+        peer_shares: Shares::new(limits),
         backoff: Backoff::new(config.backoff),
         config,
         audit: audit.into(),
@@ -314,7 +388,7 @@ pub async fn serve(
         if let (Some(listener), Some(peers)) = (peer_listener, &gateway.config.peers) {
             let app = peer_app(gateway.clone());
             tokio::select! {
-                () = peer::serve(listener, peers.tls.clone(), app, async { _ = stopped.await }) => {}
+                () = peer::serve(listener, peers.tls.clone(), app, limits, async { _ = stopped.await }) => {}
                 () = peers.tls.watch(peers.reload) => {}
             }
         }
@@ -399,7 +473,7 @@ impl Gateway {
     fn find(&self, user: &Principal, handle: &str) -> Option<Arc<Session>> {
         let id = match self.config.handles.locate(user, handle)? {
             Place::Here { id } => id,
-            // Not reached yet: gateways do not forward requests to each other.
+            // A peer sent the request here, but no gateway sends on what it got from a peer.
             Place::Peer(_) => return None,
         };
         let session = self
@@ -575,12 +649,12 @@ impl Gateway {
     }
 
     /// The client a request is attributed to, for the back-off.
-    fn client(&self, peer: SocketAddr, headers: &HeaderMap) -> ClientKey {
+    fn client(&self, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
         let forwarded = headers
             .get_all("x-forwarded-for")
             .iter()
             .filter_map(|value| value.to_str().ok());
-        ClientKey::new(self.config.trusted_proxies.client(peer.ip(), forwarded))
+        self.config.trusted_proxies.client(peer.ip(), forwarded)
     }
 
     /// `403` unless the request has no `Origin` or an allowed one.
@@ -610,7 +684,7 @@ impl Gateway {
         self: &Arc<Self>,
         client: ClientKey,
         headers: &HeaderMap,
-    ) -> Result<Principal, Response> {
+    ) -> Result<Principal, Denied> {
         let client_text = client.to_string();
         // Access tokens stay out of the back-off, in both directions. It slows down guessing, and a
         // signature cannot be guessed; behind an MCP gateway all users share one address, where one
@@ -618,7 +692,10 @@ impl Gateway {
         if let Some(token) = bearer(headers)
             && let Some(verified) = self.config.oidc.verify(token).await
         {
-            return verified.map_err(|refused| self.refuse_access_token(&refused, &client_text));
+            return verified.map_err(|refused| match refused {
+                Refused::Unassigned { .. } => Denied::Unknown(refused),
+                _ => self.refuse_access_token(&refused, client).into(),
+            });
         }
         let throttle = |throttled: Throttled| {
             let secs = retry_after_secs(throttled.retry_after);
@@ -641,7 +718,7 @@ impl Gateway {
         };
         // An early refusal, before the token file is read; `attempt` below decides.
         if let Some(throttled) = self.backoff.check(client, Instant::now()) {
-            return Err(throttle(throttled));
+            return Err(throttle(throttled).into());
         }
         let tokens = self.load_tokens().await?;
         self.end_revoked(&tokens);
@@ -674,9 +751,10 @@ impl Gateway {
                 return Err(plain(
                     StatusCode::FORBIDDEN,
                     "this token's profile belongs to a user of the identity provider",
-                ));
+                )
+                .into());
             }
-            Attempt::Throttled(throttled) => return Err(throttle(throttled)),
+            Attempt::Throttled(throttled) => return Err(throttle(throttled).into()),
             Attempt::Refused { delay } => delay,
         };
         let client_extra = Extra {
@@ -715,12 +793,13 @@ impl Gateway {
                 log::warn!("authentication back-off for {client_text}: {secs} s");
             }
         }
-        Err(unauthorized())
+        Err(unauthorized().into())
     }
 
     /// Audit a refused access token and answer: `401` makes the client get a new one, `403` tells it
     /// that a new one would not help.
-    fn refuse_access_token(&self, refused: &Refused, client: &str) -> Response {
+    fn refuse_access_token(&self, refused: &Refused, client: ClientKey) -> Response {
+        let client = client.to_string();
         let written = self.audit.log_with(
             Event::AuthFailure,
             refused.principal(),
@@ -729,7 +808,7 @@ impl Gateway {
             None,
             refused.outcome(),
             Extra {
-                client: Some(client),
+                client: Some(&client),
                 ..Extra::default()
             },
         );
@@ -772,9 +851,9 @@ impl Gateway {
     }
 
     /// The gate in front of every `/mcp` request but `GET`, before authentication: the origin.
-    fn admit(&self, peer: SocketAddr, headers: &HeaderMap) -> Result<ClientKey, Response> {
+    fn admit(&self, peer: SocketAddr, headers: &HeaderMap) -> Result<Sender, Response> {
         self.check_origin(headers)?;
-        Ok(self.client(peer, headers))
+        Ok(Sender::Client(self.client(peer, headers)))
     }
 
     /// The caller's session, or `404` if [`Self::find`] knows none; `400` if the
@@ -787,7 +866,7 @@ impl Gateway {
     ) -> Result<Arc<Session>, Response> {
         let session = self
             .find(principal, handle)
-            .ok_or_else(|| plain(StatusCode::NOT_FOUND, "unknown session"))?;
+            .ok_or_else(|| plain(StatusCode::NOT_FOUND, UNKNOWN_SESSION))?;
         check_protocol_version(headers, session.protocol_version())?;
         Ok(session)
     }
@@ -933,16 +1012,21 @@ impl Gateway {
     }
 
     /// Complete `answer` in its own task, so that the audit and the metrics have it even if the client
-    /// disconnects meanwhile.
+    /// disconnects meanwhile. A client that gives up while the browser starts leaves a session that can be
+    /// replaced, not one that is initializing for ever. The answer to a peer counts where its client is.
     async fn complete(
         self: &Arc<Self>,
+        sender: Sender,
         answer: impl Future<Output = Response> + Send + 'static,
     ) -> Response {
         let gateway = self.clone();
         tokio::spawn(async move {
             let mut response = answer.await;
-            gateway.audit.metrics().response(response.status());
-            response.extensions_mut().insert(Counted);
+            let counted = response.extensions().get::<Counted>().is_some();
+            if let (Sender::Client(_), false) = (sender, counted) {
+                gateway.audit.metrics().response(response.status());
+                response.extensions_mut().insert(Counted);
+            }
             response
         })
         .await
@@ -1153,7 +1237,7 @@ async fn delete_mcp(
     headers: HeaderMap,
 ) -> Response {
     match gateway.admit(peer, &headers) {
-        Ok(client) => delete(gateway, client, headers).await,
+        Ok(sender) => handle(gateway, sender, headers, None).await,
         Err(response) => response,
     }
 }
@@ -1165,7 +1249,7 @@ async fn post_mcp(
     body: Bytes,
 ) -> Response {
     match gateway.admit(peer, &headers) {
-        Ok(client) => post(gateway, client, headers, body).await,
+        Ok(sender) => handle(gateway, sender, headers, Some(body)).await,
         Err(response) => response,
     }
 }
@@ -1181,130 +1265,281 @@ fn peer_app(gateway: Arc<Gateway>) -> Router {
 
 /// The client whose request a peer passes on. A peer's certificate was checked before, and this is all that
 /// it is believed.
-fn peer_client(headers: &HeaderMap) -> Result<ClientKey, Response> {
+fn peer_client(headers: &HeaderMap) -> Result<Sender, Response> {
     headers
         .get(peer::CLIENT_HEADER)
         .and_then(|address| address.to_str().ok()?.parse().ok())
-        .map(ClientKey::new)
+        .map(Sender::Peer)
         .ok_or_else(|| plain(StatusCode::BAD_REQUEST, "no client address"))
 }
 
 async fn peer_delete(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     match peer_client(&headers) {
-        Ok(client) => delete(gateway, client, headers).await,
+        Ok(sender) => handle(gateway, sender, headers, None).await,
         Err(response) => response,
     }
 }
 
 async fn peer_post(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
     let headers = request.headers().clone();
-    let client = match peer_client(&headers) {
-        Ok(client) => client,
+    let sender = match peer_client(&headers) {
+        Ok(sender) => sender,
         Err(response) => return response,
     };
     match peer::receive(Bytes::from_request(request, &())).await {
-        Ok(Ok(body)) => post(gateway, client, headers, body).await,
+        Ok(Ok(body)) => handle(gateway, sender, headers, Some(body)).await,
         Ok(Err(refused)) => refused.into_response(),
         Err(status) => status.into_response(),
     }
 }
 
-async fn delete(gateway: Arc<Gateway>, client: ClientKey, headers: HeaderMap) -> Response {
-    let handle = session_header(&headers);
-    let principal = match gateway.authenticate(client, &headers).await {
-        Ok(principal) => principal,
-        Err(response) => return response,
-    };
-    let Some(handle) = handle else {
-        return plain(StatusCode::BAD_REQUEST, "Mcp-Session-Id header required");
-    };
-    match gateway.owned_session(&principal, handle, &headers) {
-        Ok(session) => {
-            let ending = gateway.clone();
-            let end = async move {
-                ending.end(&session, EndReason::Delete).await;
-                StatusCode::NO_CONTENT.into_response()
-            };
-            gateway.complete(end).await
-        }
-        Err(response) => response,
+impl Message {
+    fn read(body: &[u8]) -> Result<Self, Response> {
+        let message = match serde_json::from_slice::<Value>(body) {
+            Ok(Value::Object(message)) => message,
+            Ok(Value::Array(_)) => {
+                return Err(jsonrpc_error(
+                    StatusCode::BAD_REQUEST,
+                    &Value::Null,
+                    INVALID_REQUEST,
+                    "JSON-RPC batches are not supported",
+                ));
+            }
+            Ok(_) => {
+                return Err(jsonrpc_error(
+                    StatusCode::BAD_REQUEST,
+                    &Value::Null,
+                    INVALID_REQUEST,
+                    "expected a JSON-RPC message object",
+                ));
+            }
+            Err(_) => {
+                return Err(jsonrpc_error(
+                    StatusCode::BAD_REQUEST,
+                    &Value::Null,
+                    PARSE_ERROR,
+                    "invalid JSON",
+                ));
+            }
+        };
+        let method = match message.get("method") {
+            None => None,
+            Some(Value::String(method)) => Some(method.clone()),
+            Some(_) => {
+                return Err(jsonrpc_error(
+                    StatusCode::BAD_REQUEST,
+                    &Value::Null,
+                    INVALID_REQUEST,
+                    "method must be a string",
+                ));
+            }
+        };
+        let id = match message.get("id") {
+            None => None,
+            Some(Value::String(_) | Value::Number(_)) => message.get("id").cloned(),
+            Some(_) => {
+                return Err(jsonrpc_error(
+                    StatusCode::BAD_REQUEST,
+                    &Value::Null,
+                    INVALID_REQUEST,
+                    "id must be a string or a number",
+                ));
+            }
+        };
+        Ok(Self {
+            value: Value::Object(message),
+            method,
+            id,
+        })
     }
 }
 
-async fn post(
+/// Answer a request at `/mcp`, or one that a peer sent on: `body` is that of a `POST`, and a `DELETE` has
+/// none.
+///
+/// A client's request goes to the owner of the session that it names, or, if it opens one, to the first of
+/// the user's gateways that takes it. One from a peer stays here: so it cannot go round in circles.
+async fn handle(
     gateway: Arc<Gateway>,
-    client: ClientKey,
+    sender: Sender,
+    headers: HeaderMap,
+    body: Option<Bytes>,
+) -> Response {
+    let client = ClientKey::new(sender.client());
+    let others = match sender {
+        Sender::Client(_) => gateway.others.as_ref(),
+        Sender::Peer(_) => None,
+    };
+    let user = match gateway.authenticate(client, &headers).await {
+        Ok(principal) => Ok(principal),
+        Err(Denied::Unknown(refused)) if others.is_some() => Err(refused),
+        Err(Denied::Unknown(refused)) => return gateway.refuse_access_token(&refused, client),
+        Err(Denied::Answered(response)) => return response,
+    };
+    let _share = match (sender, &user) {
+        (Sender::Peer(_), Ok(principal)) => match gateway.peer_shares.take(&principal.external()) {
+            Some(share) => Some(share),
+            None => return unanswered(Failed::Busy),
+        },
+        _ => None,
+    };
+    let ask = match body.as_deref().map(Message::read) {
+        None => Ask::End,
+        Some(Ok(message)) => Ask::Message(message),
+        Some(Err(response)) => return response,
+    };
+    if let Some(others) = others {
+        let name = match &user {
+            Ok(principal) => principal.external(),
+            Err(refused) => refused.principal().unwrap_or_default().to_string(),
+        };
+        match ask.handle(&headers) {
+            Some(handle) => {
+                let place = gateway.config.handles.locate_for(&name, handle);
+                if let Some(Place::Peer(owner)) = place {
+                    let method = match ask {
+                        Ask::Message(_) => Method::POST,
+                        Ask::End => Method::DELETE,
+                    };
+                    let outgoing = Outgoing {
+                        user: &name,
+                        client: sender.client(),
+                        method,
+                        headers: &headers,
+                        body: body.unwrap_or_default(),
+                    };
+                    return others
+                        .forward(owner, outgoing)
+                        .await
+                        .unwrap_or_else(unanswered);
+                }
+            }
+            None if ask.opens_session() => {
+                let open = NewSession {
+                    user,
+                    name,
+                    sender,
+                    headers,
+                    body: body.unwrap_or_default(),
+                    ask,
+                };
+                let asking = gateway.clone();
+                let answer = async move { open.route(&asking).await };
+                return gateway.complete(sender, answer).await;
+            }
+            None => {}
+        }
+    }
+    match user {
+        Ok(principal) => serve_here(gateway, sender, principal, headers, ask).await,
+        Err(refused) => gateway.refuse_access_token(&refused, client),
+    }
+}
+
+/// The answer to a request that another gateway did not answer.
+fn unanswered(failed: Failed) -> Response {
+    match failed {
+        // The owner is gone, and its sessions with it.
+        Failed::NotSent => plain(StatusCode::NOT_FOUND, UNKNOWN_SESSION),
+        Failed::Busy => plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many requests on this gateway",
+        ),
+        Failed::Lost | Failed::TooLarge => plain(
+            StatusCode::BAD_GATEWAY,
+            "the gateway of this session did not answer; the result is unknown",
+        ),
+    }
+}
+
+/// A client's request for a new session, for the gateways of its user.
+struct NewSession {
+    /// As this gateway knows them, or why it does not.
+    user: Result<Principal, Refused>,
+    /// The user's external principal.
+    name: String,
+    sender: Sender,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
-    let handle = session_header(&headers);
-    let principal = match gateway.authenticate(client, &headers).await {
-        Ok(principal) => principal,
-        Err(response) => return response,
-    };
+    ask: Ask,
+}
 
-    let message = match serde_json::from_slice::<Value>(&body) {
-        Ok(Value::Object(message)) => message,
-        Ok(Value::Array(_)) => {
-            return jsonrpc_error(
-                StatusCode::BAD_REQUEST,
-                &Value::Null,
-                INVALID_REQUEST,
-                "JSON-RPC batches are not supported",
-            );
+impl NewSession {
+    /// Ask one gateway after the other, always in the same order for a user. The next one is asked only if
+    /// nothing was sent to the one before.
+    async fn route(self, gateway: &Arc<Gateway>) -> Response {
+        let others = gateway.others.as_ref().expect("asked for others");
+        for address in others.in_order(&self.name).await {
+            if address == others.own() {
+                if let Ok(user) = self.user {
+                    return serve_here(gateway.clone(), self.sender, user, self.headers, self.ask)
+                        .await;
+                }
+                continue;
+            }
+            let outgoing = Outgoing {
+                user: &self.name,
+                client: self.sender.client(),
+                method: Method::POST,
+                headers: &self.headers,
+                body: self.body.clone(),
+            };
+            match others.forward(address, outgoing).await {
+                Ok(answer) => return answer,
+                Err(Failed::NotSent) => {}
+                Err(failed) => return unanswered(failed),
+            }
         }
-        Ok(_) => {
-            return jsonrpc_error(
-                StatusCode::BAD_REQUEST,
-                &Value::Null,
-                INVALID_REQUEST,
-                "expected a JSON-RPC message object",
-            );
+        match self.user {
+            Err(refused) => {
+                gateway.refuse_access_token(&refused, ClientKey::new(self.sender.client()))
+            }
+            // This gateway is one of them.
+            Ok(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
         }
-        Err(_) => {
-            return jsonrpc_error(
-                StatusCode::BAD_REQUEST,
-                &Value::Null,
-                PARSE_ERROR,
-                "invalid JSON",
-            );
+    }
+}
+
+/// Answer a request with the sessions of this gateway.
+async fn serve_here(
+    gateway: Arc<Gateway>,
+    sender: Sender,
+    principal: Principal,
+    headers: HeaderMap,
+    ask: Ask,
+) -> Response {
+    let handle = ask.handle(&headers);
+    let Message {
+        value: message,
+        method,
+        id,
+    } = match ask {
+        Ask::Message(message) => message,
+        Ask::End => {
+            let Some(handle) = handle else {
+                return plain(StatusCode::BAD_REQUEST, "Mcp-Session-Id header required");
+            };
+            return match gateway.owned_session(&principal, handle, &headers) {
+                Ok(session) => {
+                    let ending = gateway.clone();
+                    let end = async move {
+                        ending.end(&session, EndReason::Delete).await;
+                        StatusCode::NO_CONTENT.into_response()
+                    };
+                    gateway.complete(sender, end).await
+                }
+                Err(response) => response,
+            };
         }
     };
-    let method = match message.get("method") {
-        None => None,
-        Some(Value::String(method)) => Some(method.clone()),
-        Some(_) => {
-            return jsonrpc_error(
-                StatusCode::BAD_REQUEST,
-                &Value::Null,
-                INVALID_REQUEST,
-                "method must be a string",
-            );
-        }
-    };
-    let id = match message.get("id") {
-        None => None,
-        Some(Value::String(_) | Value::Number(_)) => message.get("id").cloned(),
-        Some(_) => {
-            return jsonrpc_error(
-                StatusCode::BAD_REQUEST,
-                &Value::Null,
-                INVALID_REQUEST,
-                "id must be a string or a number",
-            );
-        }
-    };
-    let message = Value::Object(message);
 
     let Some(handle) = handle else {
         return match (method.as_deref(), id) {
             (Some("initialize"), Some(id)) => {
-                // In its own task: a client that gives up while the browser starts leaves a session
-                // that can be replaced, not one that is initializing for ever.
                 let starting = gateway.clone();
                 let start =
                     async move { starting.initialize(principal, &headers, message, id).await };
-                gateway.complete(start).await
+                gateway.complete(sender, start).await
             }
             _ => plain(
                 StatusCode::BAD_REQUEST,
@@ -1408,7 +1643,7 @@ async fn post(
             )
             .await
     };
-    gateway.complete(call).await
+    gateway.complete(sender, call).await
 }
 
 /// End idle sessions, sessions of revoked tokens and sessions whose wrapper exited.
