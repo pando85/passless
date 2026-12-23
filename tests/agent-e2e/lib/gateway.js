@@ -219,7 +219,10 @@ function snapshotStatus(text) {
   const m = /- status(?: "[^"]*")? \[ref=[\w-]+\]:\s*(.*)/.exec(text);
   if (!m) return null;
   const status = m[1].trim();
-  return status.startsWith('"') ? JSON.parse(status) : status; // YAML quotes a text with a colon
+  if (status.startsWith('"')) {
+    try { return JSON.parse(status); } catch { return status; } // YAML quotes a text with a colon
+  }
+  return status;
 }
 
 /**
