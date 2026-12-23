@@ -16,8 +16,9 @@ Inside the container:
   store (`pass`), the token hashes and the audit logs. The passkeys need `PASSLESS_ENCRYPTION_KEY` too.
   Whoever controls the Docker daemon on the host has both.
 - **The key stays with the daemon.** The gateway, the browser and the MCP servers do not inherit it.
-  The container's first process (`tini`) and its entrypoint keep it in their environment, which code
-  running as the container's user could read. With [Vault](vault.md) the key alone opens nothing.
+  The container's first process (`tini`) and its entrypoint keep every secret variable of the
+  container, `RAA_GATEWAY_HANDLE_KEY` too, in `/proc/<pid>/environ`, which code running as the
+  container's user can read. With [Vault](vault.md) the key alone opens nothing.
 - **Nothing reaches the host's authenticator.** There is no `/dev/uhid` and no D-Bus: the host sees
   no security key, and the container cannot sign for a browser outside it.
 - **The browser's DevTools port** (`browser_cdp_expose = "port"`) is bound to 127.0.0.1 inside the
