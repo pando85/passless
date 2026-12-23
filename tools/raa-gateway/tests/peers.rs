@@ -1066,6 +1066,7 @@ impl Idp {
             subject: name.to_string(),
             profile: name.to_string(),
             server: None,
+            blocked: false,
         };
         Oidc::new(vec![IssuerSettings {
             name: "idp".into(),
@@ -1075,6 +1076,7 @@ impl Idp {
             jwks_url: Some(format!("{}/keys", self.issuer)),
             unlock_store: false,
             users: users.iter().map(user).collect(),
+            rules: Vec::new(),
         }])
         .unwrap()
     }
