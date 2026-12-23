@@ -14,6 +14,7 @@ hex.workspace = true
 # Both are axum's: to serve the metrics with limits.
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
+hmac = "0.13"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 libc.workspace = true
 log.workspace = true
@@ -30,6 +31,7 @@ tokio = { version = "1.0", features = ["rt", "rt-multi-thread", "macros", "time"
 toml.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 url = "2"
+zeroize.workspace = true
 
 [dev-dependencies]
 p256 = { version = "0.14", features = ["pkcs8"] }
