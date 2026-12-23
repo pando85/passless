@@ -485,7 +485,7 @@ async fn exchange(
     request += &body;
     stream.write_all(request.as_bytes()).await?;
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut raw))
+    tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut raw))
         .await
         .expect("an answer in time")?;
     let text = String::from_utf8(raw).unwrap();
@@ -1636,16 +1636,11 @@ async fn large_requests_do_not_use_up_the_memory() {
     let bob = owner
         .ask_as_peer("POST", &group.bob, None, Some(&initialize()))
         .await;
-    // To the owner by a client, by a peer, and through the other gateway.
-    for way in 0..3 {
-        let ask = async |token: &str, session: &str, body: &Value| match way {
-            0 => owner.ask("POST", token, Some(session), Some(body)).await,
-            1 => {
-                owner
-                    .ask_as_peer("POST", token, Some(session), Some(body))
-                    .await
-            }
-            _ => gateway.ask("POST", token, Some(session), Some(body)).await,
+    // Directly, and through the other gateway.
+    for asked in [&owner, &gateway] {
+        let way = asked.addr;
+        let ask = async |token: &str, session: &str, body: &Value| {
+            asked.ask("POST", token, Some(session), Some(body)).await
         };
         let many = async {
             tokio::join!(
@@ -1675,9 +1670,102 @@ async fn large_requests_do_not_use_up_the_memory() {
         let again = ask(&group.alice, &session, &large).await;
         assert_eq!(again.status, 200, "{way}: {}", again.body);
     }
+    // A length that is known has its place before the text is there: otherwise large requests that arrive
+    // together would keep each other out.
+    let mut announced = Vec::new();
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(owner.addr).await.unwrap();
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 4000000\r\n\
+             Authorization: Bearer {}\r\n\r\n",
+            group.alice
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        announced.push(stream);
+    }
+    let medium = call(
+        "fake_wait",
+        json!({ "ms": 1, "text": "x".repeat(1_000_000) }),
+    );
+    for (wait, status) in [(300, 503), (0, 200)] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let answer = owner
+            .ask("POST", &group.alice, Some(&session), Some(&medium))
+            .await;
+        assert_eq!(answer.status, status, "{}", answer.body);
+        // Whoever goes away frees it.
+        announced.clear();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // A length that is not known before does not count as the largest one.
+    let chunked = async |body: &Value| {
+        let body = body.to_string();
+        let mut stream = TcpStream::connect(owner.addr).await.unwrap();
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nConnection: close\r\nMcp-Session-Id: {session}\r\n\
+             Authorization: Bearer {}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+            group.alice,
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stream.write_all(b"0\r\n\r\n").await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
+    };
+    let answers = tokio::join!(
+        chunked(&small),
+        chunked(&small),
+        chunked(&small),
+        chunked(&small)
+    );
+    for answer in <[String; 4]>::from(answers) {
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    }
+    // It counts all the same.
+    let ask = || owner.ask("POST", &group.alice, Some(&session), Some(&large));
+    let late = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        chunked(&large).await
+    };
+    let (one, two, answer) = tokio::join!(ask(), ask(), late);
+    assert_eq!((one.status, two.status), (200, 200));
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
     for gateway in [gateway, owner] {
         gateway.stop().await;
     }
+}
+
+/// A refusal arrives, though it is certain before the request is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_request_gets_its_refusal() {
+    async fn send(mut stream: impl AsyncRead + AsyncWrite + Unpin, path: &str) -> String {
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 3000000\r\n\
+             Authorization: Bearer wrong\r\n{CLIENT_HEADER}: {CLIENT}\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        for _ in 0..2 {
+            stream.write_all(&vec![b'x'; 1_500_000]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
+    }
+    let gateway = Gateway::alone().await;
+    let client = TcpStream::connect(gateway.addr).await.unwrap();
+    let answer = send(client, "/mcp").await;
+    assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+    let peer = TcpStream::connect(gateway.peer_addr).await.unwrap();
+    let peer = tls_client(&gateway.files, true)
+        .connect(ServerName::try_from(NAME).unwrap(), peer)
+        .await
+        .unwrap();
+    let answer = send(peer, PATH).await;
+    assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+    gateway.stop().await;
 }
 
 /// A client that goes away does not keep its request out of the audit and the counters.

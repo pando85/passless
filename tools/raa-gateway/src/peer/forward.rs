@@ -629,7 +629,7 @@ mod tests {
                     headers: &headers,
                     body: Bytes::new(),
                     last_event: Bytes::new(),
-            knows: |_| false,
+                    knows: |_| false,
                 },
             )
             .await

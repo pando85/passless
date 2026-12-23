@@ -52,7 +52,7 @@ impl Shares {
             user: user.to_string(),
             amount: 0,
         };
-        share.grow(amount)?;
+        share.grow_to(amount)?;
         Ok(share)
     }
 
@@ -76,9 +76,11 @@ impl Shares {
 }
 
 impl Share {
-    pub fn grow(&mut self, amount: usize) -> Result<(), Full> {
-        self.shares.add(&self.user, amount)?;
-        self.amount += amount;
+    /// Have at least `amount`.
+    pub fn grow_to(&mut self, amount: usize) -> Result<(), Full> {
+        let more = amount.saturating_sub(self.amount);
+        self.shares.add(&self.user, more)?;
+        self.amount += more;
         Ok(())
     }
 }
@@ -107,8 +109,9 @@ mod tests {
             per_user: 6,
         });
         let mut first = shares.take("alice", 0).unwrap();
-        first.grow(4).unwrap();
-        assert_eq!(first.grow(3), Err(Full::User));
+        first.grow_to(4).unwrap();
+        first.grow_to(3).unwrap();
+        assert_eq!(first.grow_to(7), Err(Full::User));
         let second = shares.take("alice", 2).unwrap();
         assert_eq!(shares.take("alice", 1).unwrap_err(), Full::User);
         let bob = shares.take("bob", 4).unwrap();

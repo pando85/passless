@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -1338,14 +1338,21 @@ async fn serve_mcp(
     })
 }
 
-/// Read what a message holds. `user` has a share of the memory for it, which grows with what arrives: the
-/// length need not be known before. What is refused stays in `body`.
+/// Read what a message holds. `user` has a share of the memory for it: at once if the length is known, as of
+/// several that arrive together some shall have room for the whole, and otherwise as it arrives. What is
+/// refused stays in `body`.
 async fn read_body(
     gateway: &Gateway,
     user: &str,
     body: &mut Body,
 ) -> Result<Result<(Bytes, Share), Response>, Unserved> {
-    let mut share = gateway.bodies.take(user, 0)?;
+    let too_large = || plain(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
+    let length = body.size_hint().lower();
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    if length > MAX_REQUEST_BYTES {
+        return Ok(Err(too_large()));
+    }
+    let mut share = gateway.bodies.take(user, length)?;
     let mut read = Vec::new();
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
@@ -1356,10 +1363,9 @@ async fn read_body(
             continue;
         };
         if read.len() + data.len() > MAX_REQUEST_BYTES {
-            let response = plain(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
-            return Ok(Err(response));
+            return Ok(Err(too_large()));
         }
-        share.grow(data.len())?;
+        share.grow_to(read.len() + data.len())?;
         read.extend_from_slice(&data);
     }
     Ok(Ok((read.into(), share)))

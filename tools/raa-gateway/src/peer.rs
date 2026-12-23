@@ -816,7 +816,10 @@ mod tests {
             .await
             .unwrap();
         // Read to the end, though nothing is done with it: otherwise the answer is lost.
-        stream.write_all(&vec![b'x'; 3_000_000]).await.unwrap();
+        let half = vec![b'x'; 1_500_000];
+        stream.write_all(&half).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stream.write_all(&half).await.unwrap();
         let mut answer = String::new();
         stream.read_to_string(&mut answer).await.unwrap();
         assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
