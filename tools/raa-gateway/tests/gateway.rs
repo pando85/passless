@@ -293,6 +293,7 @@ impl Gateway {
         tokio::spawn(metrics::serve(
             metrics_listener,
             audit_log.clone(),
+            None,
             Daemon::new(dir.path().join("admin.sock")),
             options.max_sessions,
         ));

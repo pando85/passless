@@ -7,6 +7,7 @@
 
 use crate::audit::{Audit, Event};
 use crate::daemon::Daemon;
+use crate::peer::forward::Forwards;
 
 use passless_core::metrics::{Calls, DaemonMetrics};
 
@@ -194,6 +195,16 @@ impl Metrics {
     }
 }
 
+fn write_forwards(out: &mut String, forwards: &Forwards) -> fmt::Result {
+    let name = "raa_gateway_forwards_total";
+    let help = "Requests sent on to other gateways, by how that ended.";
+    describe(out, name, "counter", help)?;
+    for (outcome, count) in forwards.counts() {
+        sample(out, name, &[("outcome", &outcome)], count)?;
+    }
+    Ok(())
+}
+
 /// `daemon`: its numbers, if it gave any.
 fn write_daemon(out: &mut String, daemon: Option<DaemonMetrics>) -> fmt::Result {
     let name = "passless_up";
@@ -307,17 +318,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 const MAX_CONNECTIONS: usize = 8;
 const CONNECTION_LIMIT: Duration = Duration::from_secs(5);
 
-/// Serve what `audit` and `daemon` count at `/metrics`, to whoever reaches `listener`. Each connection
-/// gets one answer.
+/// Serve what `audit` and `daemon` count at `/metrics`, and `forwards` if there are other gateways, to whoever
+/// reaches `listener`. Each connection gets one answer.
 pub async fn serve(
     listener: TcpListener,
     audit: Arc<Audit>,
+    forwards: Option<Arc<Forwards>>,
     daemon: Arc<Daemon>,
     max_sessions: usize,
 ) {
     let metrics = move || async move {
         let mut text = audit.metrics().render(max_sessions, audit.stdout_dropped());
         // Writing to a string does not fail.
+        if let Some(forwards) = forwards {
+            let _ = write_forwards(&mut text, &forwards);
+        }
         let _ = write_daemon(&mut text, daemon.metrics().await);
         ([(header::CONTENT_TYPE, CONTENT_TYPE)], text)
     };

@@ -296,6 +296,7 @@ impl Group {
         tokio::spawn(metrics::serve(
             metrics_listener,
             audit.clone(),
+            Some(forwards.clone()),
             Daemon::new(dir.path().join("admin.sock")),
             32,
         ));
@@ -927,8 +928,8 @@ async fn metrics_count_a_forwarded_request_once() {
         .await;
     let session = opened.session();
     assert_eq!(owner.metric(ok).await, None);
-    let call = call("fake_wait", json!({ "ms": 1 }));
-    let called = gateway.ask("POST", &group.alice, Some(session), Some(&call));
+    let quick = call("fake_wait", json!({ "ms": 1 }));
+    let called = gateway.ask("POST", &group.alice, Some(session), Some(&quick));
     assert_eq!(called.await.status, 200);
     let ended = gateway.ask("DELETE", &group.alice, Some(session), None);
     assert_eq!(ended.await.status, 204);
@@ -939,10 +940,40 @@ async fn metrics_count_a_forwarded_request_once() {
     }
     assert_eq!(owner.metric(requests).await, Some(1));
     assert_eq!(gateway.metric(requests).await, None);
+    for (outcome, expected) in [
+        ("answered", 2),
+        ("refused", 0),
+        ("overloaded", 0),
+        ("given_up", 0),
+    ] {
+        let name = format!("raa_gateway_forwards_total{{outcome=\"{outcome}\"}}");
+        assert_eq!(gateway.metric(&name).await, Some(expected), "{outcome}");
+        assert_eq!(owner.metric(&name).await, Some(0), "{outcome}");
+    }
+
+    // Also if its client does not wait for the answer.
+    let opened = owner
+        .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
+        .await;
+    let headers = [
+        format!("Authorization: Bearer {}", group.alice),
+        format!("Mcp-Session-Id: {}", opened.session()),
+    ];
+    let slow = call("fake_wait", json!({ "ms": 1500 }));
+    let stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let asked = exchange(stream, "POST", "/mcp", &headers, Some(&slow));
+    let gone = tokio::time::timeout(Duration::from_millis(500), asked).await;
+    assert!(gone.is_err());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while gateway.metric(ok).await != Some(2) {
+        assert!(tokio::time::Instant::now() < deadline, "never counted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(owner.metric(ok).await, None);
 
     // Wherever it opens.
     gateway.open().await;
-    assert_eq!(gateway.metric(ok).await, Some(2));
+    assert_eq!(gateway.metric(ok).await, Some(3));
     assert_eq!(owner.metric(ok).await, None);
     for gateway in [gateway, owner] {
         gateway.stop().await;
