@@ -20,6 +20,7 @@ use passless_core::agent::{
     AgentConfig, AgentMode, AgentProfileConfig, BrowserLeaseId, BrowserScope, DaemonStatus,
     ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId, SessionEndReason,
 };
+use passless_core::audit_stdout::AuditStdout;
 use passless_core::config::SecurityConfig;
 
 use super::account_selection::AccountSelections;
@@ -78,6 +79,8 @@ pub struct RuntimeStartParams<'a> {
     /// The daemon runs agents-only (ADR 0015): no human authenticator and no one to ask, so every
     /// escalation is refused with `headless`.
     pub agents_only: bool,
+    /// Write each audit record to standard output too.
+    pub audit_stdout: bool,
 }
 
 /// The configuration file a policy reload re-reads and validates (ADR 0014 section 6.4).
@@ -1162,6 +1165,7 @@ impl AgentRuntime {
         config_source: Option<AgentConfigSource>,
         human_path_automatic: bool,
         agents_only: bool,
+        audit_stdout: bool,
     ) -> Result<Arc<Self>, RuntimeError> {
         Self::start_with_factories(RuntimeStartParams {
             human_storage,
@@ -1175,6 +1179,7 @@ impl AgentRuntime {
             config_source,
             human_path_automatic,
             agents_only,
+            audit_stdout,
         })
     }
 
@@ -1191,6 +1196,7 @@ impl AgentRuntime {
             config_source,
             human_path_automatic,
             agents_only,
+            audit_stdout,
         } = params;
         let encryption_keys = crate::storage::envelope::KeyRing::load(&security_config)
             .map_err(|e| RuntimeError::Config(e.to_string()))?;
@@ -1215,8 +1221,15 @@ impl AgentRuntime {
         let audit_path = agent_config.audit_path.as_ref().ok_or_else(|| {
             RuntimeError::Config("agents.audit_path is required when agent is enabled".into())
         })?;
+        let stdout = if audit_stdout {
+            let stdout = AuditStdout::start("daemon")
+                .map_err(|e| RuntimeError::Audit(format!("audit_stdout: {e}")))?;
+            Some(stdout)
+        } else {
+            None
+        };
         let audit_gate = Arc::new(
-            AuditGate::open(audit_path)
+            AuditGate::open_with_stdout(audit_path, stdout)
                 .map_err(|e| RuntimeError::Audit(format!("failed to open audit gate: {}", e)))?,
         );
 
@@ -2128,6 +2141,7 @@ impl AgentRuntime {
 
         let stop_event = DaemonStopBuilder::new(StopReason::GracefulShutdown, 0).build();
         let _ = self.audit_gate.record(stop_event);
+        self.audit_gate.flush_stdout();
 
         // Every listener user has stopped: take the sockets and directories away, so that the
         // next start does not find them (the drop of the server may never run).
@@ -4437,6 +4451,7 @@ impl AgentRuntime {
                 enabled: !broken,
                 entry_count: seq,
                 latest_entry_at: if seq > 0 { Some(seq) } else { None },
+                stdout_dropped: self.audit_gate.stdout_dropped(),
             },
         ))
     }

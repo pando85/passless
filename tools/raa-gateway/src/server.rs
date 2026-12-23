@@ -292,7 +292,7 @@ pub async fn serve(
         gateway.end(&session, EndReason::Shutdown).await;
     }
     gateway.stores.stop(&gateway.config.wrapper).await;
-    gateway.audit.flush();
+    gateway.audit.finish();
     result
 }
 
