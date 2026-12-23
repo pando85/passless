@@ -1669,8 +1669,10 @@ pub enum AgentCommand {
     /// Started by `agent mcp playwright` through the admin socket, never by hand. It holds the
     /// principal session's capability descriptor and answers one request on its stdin, "ensure
     /// the browser", with the CDP endpoint. It exits when its stdin closes.
-    #[command(hide = true)]
-    McpSessionBroker {
+    // The alias is its name up to 0.32: a wrapper that started before an upgrade runs the new
+    // executable by the name it knows when it launches its session again.
+    #[command(hide = true, alias = "mcp-session-broker")]
+    McpSessionHolder {
         /// Profile of the principal session
         #[arg(long, value_name = "PROFILE")]
         profile: String,
@@ -2199,6 +2201,24 @@ mod tests {
     }
 
     #[cfg(feature = "agent")]
+    #[test]
+    fn test_mcp_session_holder_keeps_its_old_name() {
+        for name in ["mcp-session-holder", "mcp-session-broker"] {
+            let args =
+                Args::try_parse_from(["passless", "agent", name, "--profile", "coding"]).unwrap();
+            assert!(
+                matches!(
+                    &args.command,
+                    Some(Commands::Agent {
+                        action: AgentCommand::McpSessionHolder { profile, url: None },
+                        ..
+                    }) if profile == "coding"
+                ),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn test_agent_doctor_parses() {
         let args = Args::try_parse_from(["passless", "agent", "doctor"]).unwrap();

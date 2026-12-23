@@ -61,7 +61,7 @@ scenario({ id: 'E2E-68', title: 'raa-gateway: bearer tokens, token-bound session
   const get = await one.raw('GET');
   assert.equal(get.status, 405, `GET /mcp: no server-initiated stream (${get.status})`);
   const fp = await footprint(stack, gw, 'remote');
-  assert.ok(fp.wrappers.length === 1 && fp.brokers.length === 1 && fp.browsers.length >= 1 && fp.sessions.length === 1 && fp.leases.length === 1,
+  assert.ok(fp.wrappers.length === 1 && fp.holders.length === 1 && fp.browsers.length >= 1 && fp.sessions.length === 1 && fp.leases.length === 1,
     `agent1's session runs a wrapper, a principal session and a browser: ${JSON.stringify(fp)}`);
 
   // ---- R3: agent2 cannot use agent1's session.
