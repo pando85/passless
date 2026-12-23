@@ -1,10 +1,15 @@
 //! Prometheus metrics, served on a port of their own ([`serve`]).
 //!
 //! They name no user, site, token or session: that is what the audit is for, and it keeps the number of
-//! series bounded. The types see to it: a label value is a `&'static str` or a status code, so nothing
-//! that a client or the configuration chose can become one.
+//! series bounded. The types see to it: a label value is a `&'static str`, a status code or, in the
+//! numbers of the daemon, a variant of an enum. Nothing that a client or the configuration chose can
+//! become one.
 
 use crate::audit::{Audit, Event};
+use crate::daemon::Daemon;
+use crate::peer::forward::Forwards;
+
+use passless_core::metrics::{Calls, DaemonMetrics};
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Write};
@@ -190,6 +195,100 @@ impl Metrics {
     }
 }
 
+fn write_forwards(out: &mut String, forwards: &Forwards) -> fmt::Result {
+    let name = "raa_gateway_forwards_total";
+    let help = "Requests sent on to other gateways, by how that ended.";
+    describe(out, name, "counter", help)?;
+    for (outcome, count) in forwards.counts() {
+        sample(out, name, &[("outcome", &outcome)], count)?;
+    }
+    Ok(())
+}
+
+/// `daemon`: its numbers, if it gave any.
+fn write_daemon(out: &mut String, daemon: Option<DaemonMetrics>) -> fmt::Result {
+    let name = "passless_up";
+    describe(out, name, "gauge", "Whether the daemon told its numbers.")?;
+    sample(out, name, &[], u8::from(daemon.is_some()))?;
+    let Some(daemon) = daemon else {
+        return Ok(());
+    };
+
+    let name = "passless_ceremonies_total";
+    let help = "Sign-ins and registrations that sites asked agents for, by result.";
+    describe(out, name, "counter", help)?;
+    for (action, results) in &daemon.ceremonies {
+        for (result, count) in results {
+            sample(out, name, &[("action", action), ("result", result)], count)?;
+        }
+    }
+    let help = "What ceremonies did in the credential storage";
+    write_calls(out, "passless_storage_operations", help, &daemon.storage)?;
+    let help = "Requests to Vault";
+    write_calls(out, "passless_vault_requests", help, &daemon.vault)?;
+
+    for (name, help, count) in [
+        (
+            "passless_sign_count_conflicts_total",
+            "Signature counters that another daemon took first.",
+            Some(daemon.counter_conflicts),
+        ),
+        (
+            "passless_browser_starts_total",
+            "Browsers started for agents.",
+            Some(daemon.browser_starts),
+        ),
+        (
+            "passless_browser_start_failures_total",
+            "Browsers that did not run, or were not ready in time.",
+            Some(daemon.browser_start_failures),
+        ),
+        (
+            "passless_browser_crashes_total",
+            "Browsers that exited by themselves.",
+            Some(daemon.browser_crashes),
+        ),
+        (
+            "passless_audit_dropped_total",
+            "Audit records that standard output did not get; the file has them.",
+            daemon.audit_stdout_dropped,
+        ),
+    ] {
+        if let Some(count) = count {
+            describe(out, name, "counter", help)?;
+            sample(out, name, &[], count)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_calls<O: Display, R: Display>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    calls: &BTreeMap<O, Calls<R>>,
+) -> fmt::Result {
+    let total = format!("{name}_total");
+    describe(out, &total, "counter", &format!("{help}, by result."))?;
+    for (operation, calls) in calls {
+        for (result, count) in &calls.results {
+            let labels: [(&str, &dyn Display); 2] = [("operation", operation), ("result", result)];
+            sample(out, &total, &labels, count)?;
+        }
+    }
+    let seconds = format!("{name}_seconds_total");
+    describe(
+        out,
+        &seconds,
+        "counter",
+        &format!("{help}: the time they took."),
+    )?;
+    for (operation, calls) in calls {
+        sample(out, &seconds, &[("operation", operation)], calls.seconds)?;
+    }
+    Ok(())
+}
+
 fn describe(out: &mut String, name: &str, kind: &str, help: &str) -> fmt::Result {
     writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}")
 }
@@ -219,11 +318,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 const MAX_CONNECTIONS: usize = 8;
 const CONNECTION_LIMIT: Duration = Duration::from_secs(5);
 
-/// Serve what `audit` counts at `/metrics`, to whoever reaches `listener`. Each connection gets one
-/// answer.
-pub async fn serve(listener: TcpListener, audit: Arc<Audit>, max_sessions: usize) {
+/// Serve what `audit` and `daemon` count at `/metrics`, and `forwards` if there are other gateways, to whoever
+/// reaches `listener`. Each connection gets one answer.
+pub async fn serve(
+    listener: TcpListener,
+    audit: Arc<Audit>,
+    forwards: Option<Arc<Forwards>>,
+    daemon: Arc<Daemon>,
+    max_sessions: usize,
+) {
     let metrics = move || async move {
-        let text = audit.metrics().render(max_sessions, audit.stdout_dropped());
+        let mut text = audit.metrics().render(max_sessions, audit.stdout_dropped());
+        // Writing to a string does not fail.
+        if let Some(forwards) = forwards {
+            let _ = write_forwards(&mut text, &forwards);
+        }
+        let _ = write_daemon(&mut text, daemon.metrics().await);
         ([(header::CONTENT_TYPE, CONTENT_TYPE)], text)
     };
     let service = TowerToHyperService::new(Router::new().route("/metrics", get(metrics)));
@@ -251,6 +361,8 @@ pub async fn serve(listener: TcpListener, audit: Arc<Audit>, max_sessions: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use passless_core::metrics::{CeremonyAction, OperationResult, VaultOperation, VaultResult};
 
     #[test]
     fn renders_the_text_format() {
@@ -285,5 +397,40 @@ mod tests {
         }
         // Without lines on standard output none can be lost.
         assert!(!metrics.render(8, None).contains("audit_dropped"));
+    }
+
+    #[test]
+    fn renders_the_numbers_of_the_daemon() {
+        let mut daemon = DaemonMetrics {
+            counter_conflicts: 4,
+            ..DaemonMetrics::default()
+        };
+        let sign_ins = daemon
+            .ceremonies
+            .entry(CeremonyAction::Authenticate)
+            .or_default();
+        sign_ins.insert(OperationResult::ReplayServed, 2);
+        let reads = daemon.vault.entry(VaultOperation::Read).or_default();
+        reads.results.insert(VaultResult::Unavailable, 3);
+        reads.seconds = 1.5;
+        let render = |daemon| {
+            let mut text = String::new();
+            write_daemon(&mut text, daemon).unwrap();
+            text
+        };
+        let text = render(Some(daemon));
+        for expected in [
+            "passless_up 1\n",
+            "passless_ceremonies_total{action=\"authenticate\",result=\"replay_served\"} 2\n",
+            "# TYPE passless_vault_requests_total counter\n\
+             passless_vault_requests_total{operation=\"read\",result=\"unavailable\"} 3\n",
+            "passless_vault_requests_seconds_total{operation=\"read\"} 1.5\n",
+            "\npassless_sign_count_conflicts_total 4\n",
+            "\npassless_browser_starts_total 0\n",
+        ] {
+            assert!(text.contains(expected), "{expected}\nin\n{text}");
+        }
+        assert!(!text.contains("audit_dropped"));
+        assert!(render(None).ends_with("passless_up 0\n"));
     }
 }

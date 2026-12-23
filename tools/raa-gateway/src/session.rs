@@ -124,6 +124,8 @@ impl Wrapper {
 pub enum BridgeError {
     /// The wrapper is gone (exited, closed its stdout or ended by the gateway).
     Lost,
+    /// The same after the request was written: it may have been carried out.
+    BrokeOff,
     /// A line from the wrapper exceeded the size bound while a response was awaited.
     TooLarge,
 }
@@ -308,6 +310,7 @@ impl Session {
             return Err(BridgeError::Lost);
         }
         self.touch();
+        // If this fails, the server has no whole line.
         self.write(message).await?;
         let result = self.read_response(&mut reader, id).await;
         self.touch();
@@ -332,7 +335,7 @@ impl Session {
         loop {
             buf.clear();
             match read_line(&mut reader.stdout, &mut buf, self.max_line).await {
-                Line::Eof => return Err(BridgeError::Lost),
+                Line::Eof => return Err(BridgeError::BrokeOff),
                 Line::Oversize => {
                     // One request is in flight, so this is almost certainly its response; it
                     // cannot be inspected (and filtered), so it is not returned.

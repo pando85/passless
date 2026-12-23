@@ -3,6 +3,7 @@ pub mod agent;
 pub mod audit_stdout;
 pub mod config;
 pub mod error;
+pub mod metrics;
 
 #[cfg(feature = "agent")]
 pub use agent::{

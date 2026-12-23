@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
@@ -270,6 +271,7 @@ impl Gateway {
                 pass_env: options.pass_env,
             },
             handles: options.handles,
+            peers: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: options.server,
             idle_timeout: options.idle_timeout,
@@ -291,6 +293,8 @@ impl Gateway {
         tokio::spawn(metrics::serve(
             metrics_listener,
             audit_log.clone(),
+            None,
+            Daemon::new(dir.path().join("admin.sock")),
             options.max_sessions,
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1102,7 +1106,8 @@ async fn wrapper_exit_ends_the_session() {
             &call(2, "fake_exit", json!({})),
         )
         .await;
-    assert_eq!(exiting.status, 404);
+    assert_eq!(exiting.status, 200);
+    assert!(exiting.text().contains("the result is unknown"));
     assert!(wait_gone(pid, Duration::from_secs(5)).await);
     let after = gateway
         .post(Some(&gateway.alice), Some(&session), &tools_list(3))
@@ -2731,6 +2736,8 @@ async fn metrics_count_without_naming_anyone() {
     let text = gateway.metrics().await;
     for expected in [
         "raa_gateway_sessions 1",
+        // The tests have no daemon.
+        "passless_up 0",
         "raa_gateway_sessions_limit 32",
         "raa_gateway_session_starts_total{outcome=\"ok\"} 2",
         "raa_gateway_session_ends_total{reason=\"deleted\"} 1",
@@ -2890,7 +2897,6 @@ async fn a_request_does_not_wait_for_the_end_of_a_revoked_session() {
             gateway
                 .post(Some(&gateway.alice), Some(&session), &hang)
                 .await
-                .status
         })
     };
     // By then the wrapper hangs, and only a signal after the grace of 2 seconds ends it.
@@ -2904,7 +2910,10 @@ async fn a_request_does_not_wait_for_the_end_of_a_revoked_session() {
     assert_eq!(foreign.status, 404);
     assert!(took < Duration::from_secs(1), "{took:?}");
     assert!(wait_gone(pid, Duration::from_secs(10)).await);
-    assert_eq!(hanging.await.unwrap(), 404);
+    // It had begun: its result is unknown, and that is all the client learns.
+    let hanging = hanging.await.unwrap();
+    assert_eq!(hanging.status, 200);
+    assert!(hanging.text().contains("the result is unknown"));
     Arc::into_inner(gateway).unwrap().stop().await;
 }
 

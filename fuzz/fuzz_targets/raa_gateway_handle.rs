@@ -85,11 +85,15 @@ fuzz_target!(|input: &[u8]| {
             let place = gateway.handles.locate(&alice, &text);
             if gateway.address.is_none() || text != issuer.issued.text {
                 assert_eq!(place, None);
-            } else if gateway.address == issuer.address {
-                let id = issuer.issued.id.clone();
-                assert_eq!(place, Some(Place::Here { id }));
             } else {
-                assert_eq!(place, issuer.address.map(Place::Peer));
+                let id = issuer.issued.id.clone();
+                let expected = match issuer.address {
+                    Some(address) if gateway.address != issuer.address => {
+                        Place::Peer { address, id }
+                    }
+                    _ => Place::Here { id },
+                };
+                assert_eq!(place, Some(expected));
             }
             if gateway.address.is_some() {
                 assert_eq!(gateway.handles.locate(&user("bob"), &text), None);

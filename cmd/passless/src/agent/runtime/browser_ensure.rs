@@ -9,7 +9,9 @@ use passless_core::agent::{
     BrowserLeaseId, BrowserScope, ExternalPrincipal, PrincipalSessionId, ProfileId,
 };
 
-use super::{ActiveBrowserLease, AgentRuntime, ProfileRuntime, SharedBrowserLease, gates};
+use super::{
+    ActiveBrowserLease, AgentRuntime, ProfileRuntime, SharedBrowserLease, gates, launch_failed,
+};
 use crate::agent::audit_events::RevokeReason;
 use crate::agent::browser::{
     BrowserConfig, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState, LeaseState,
@@ -295,12 +297,8 @@ impl AgentRuntime {
         ) {
             Ok(id) => id,
             Err(e) => {
-                self.sign_registry.revoke_registration(&bearer_token);
-                return Err(ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to launch browser: {e}"),
-                    RecommendedAction::FixRequest,
-                ));
+                let registry = &self.sign_registry;
+                return Err(launch_failed(&self.audit_gate, registry, &bearer_token, &e));
             }
         };
         browser_manager.set_external_principal(&lease_id, external_principal);
