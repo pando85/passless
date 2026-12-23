@@ -15,8 +15,8 @@ use tokio::time::timeout;
 
 /// How long a reader of the metrics waits for the daemon.
 const PATIENCE: Duration = Duration::from_secs(2);
-/// How long a question may take. A daemon that is starting a browser may answer after that only: its
-/// limits add up to about 85 s.
+/// How long a question may take. A daemon from before protocol 1.5 that is starting a browser may
+/// answer after that only: its limits add up to about 85 s.
 const ANSWER_LIMIT: Duration = Duration::from_secs(90);
 /// How long an answer stands in for the next one.
 const SHELF_LIFE: Duration = ANSWER_LIMIT;

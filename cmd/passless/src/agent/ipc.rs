@@ -6,13 +6,14 @@ use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use passless_core::agent::ProfileId;
 use passless_core::agent::protocol::{
     AdminRequest, AdminRequestFrame, AdminResponse, AdminResponseFrame, CodecError, ErrorCode,
-    PeerCred, PrincipalRequest, PrincipalResponse, PrincipalResponseFrame, ProtocolError,
-    ProtocolVersion, RecommendedAction, RequestFrame, ResponseFrame, Role, SeqpacketCodec,
-    Validate,
+    PeerCred, PrincipalRequest, PrincipalResponse, PrincipalResponseFrame, PrincipalWaitResponse,
+    ProtocolError, ProtocolVersion, RecommendedAction, RequestFrame, ResponseFrame, Role,
+    SeqpacketCodec, Validate,
 };
 
 use super::deployment::{PrincipalUidError, validate_principal_uid};
@@ -29,7 +30,18 @@ const PRINCIPAL_ROOT_DIR_MODE: u32 = 0o711;
 const PROFILE_DIR_MODE: u32 = 0o710;
 const ADMIN_SOCK_MODE: u32 = 0o600;
 const PROFILE_SOCK_MODE: u32 = 0o660;
-const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+/// Administrative requests handled at once.
+pub(crate) const ADMIN_CONNECTIONS: usize = 48;
+/// How many of them are kept for requests that take authority away ([`is_reserved`]), whatever the
+/// others wait for (Vault, a browser).
+const RESERVED_ADMIN_CONNECTIONS: usize = 16;
+/// The longest `WaitPrincipal`.
+const MAX_WAIT: Duration = Duration::from_secs(30);
+/// How long a connection may take to send its request, or to read the answer.
+const PEER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an administrative connection may take to send its request. Short: until then it is not
+/// known whether the request is a reserved one, so it takes any free connection.
+const ADMIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const LISTEN_BACKLOG: i32 = 8;
 
 #[derive(Debug, Clone)]
@@ -657,7 +669,61 @@ fn accept_nonblocking(listener: &OwnedFd) -> Result<Option<OwnedFd>, IpcError> {
         }
         return Err(IpcError::Io(err));
     }
-    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_peer_timeout(&fd)?;
+    Ok(Some(fd))
+}
+
+/// A peer that sends nothing, or does not read, must not keep a connection slot.
+fn set_peer_timeout(fd: &OwnedFd) -> Result<(), IpcError> {
+    let timeout = libc::timeval {
+        tv_sec: PEER_TIMEOUT.as_secs() as libc::time_t,
+        tv_usec: 0,
+    };
+    for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        let ret = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                &timeout as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            return Err(IpcError::Io(io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+/// Wait until the peer sent something, for at most `timeout`. The shutdown ends the wait.
+fn await_request(fd: RawFd, timeout: Duration, cancel: &AtomicBool) -> Result<(), IpcError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(IpcError::Shutdown);
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        match unsafe { libc::poll(&mut poll, 1, 100) } {
+            0 => {}
+            ready if ready > 0 => return Ok(()),
+            _ => {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(IpcError::Io(err));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(IpcError::Io(io::ErrorKind::TimedOut.into()));
+        }
+    }
 }
 
 fn validate_peer_cred(
@@ -736,6 +802,80 @@ pub trait PrincipalHandler: Send + Sync {
     ) -> Result<PrincipalResponse, ProtocolError>;
 }
 
+/// Requests that may use the connections kept by [`RESERVED_ADMIN_CONNECTIONS`]: those that end a
+/// session, lock a store or withdraw a permission, the lists of profiles and sessions one needs for
+/// them, `SessionEnd` and `Metrics`, which only read memory too, and `WaitPrincipal`, which leaves at
+/// once.
+fn is_reserved(request: &AdminRequest) -> bool {
+    matches!(
+        request,
+        AdminRequest::TerminatePrincipal { .. }
+            | AdminRequest::RevokeSession { .. }
+            | AdminRequest::DisableProfile { .. }
+            | AdminRequest::LockProfile { .. }
+            | AdminRequest::ListProfiles
+            | AdminRequest::ListSessions { .. }
+            | AdminRequest::SessionEnd { .. }
+            | AdminRequest::Metrics
+            | AdminRequest::ReloadPolicy { .. }
+            | AdminRequest::RevokeGrant { .. }
+            | AdminRequest::RevokeDelegation { .. }
+            | AdminRequest::RevokeGrantedRule { .. }
+            | AdminRequest::ClearGrantedRules { .. }
+            | AdminRequest::RevokeCredential { .. }
+            | AdminRequest::DeleteCredential { .. }
+            | AdminRequest::Shutdown
+            | AdminRequest::WaitPrincipal { .. }
+    )
+}
+
+/// A `WaitPrincipal`, answered later: it holds neither a thread nor a connection slot, as every
+/// `passless agent run` has one open as long as its session lives.
+pub struct PendingWait {
+    client_fd: OwnedFd,
+    seq: u64,
+    request: AdminRequest,
+    cred: PeerCred,
+    deadline: Instant,
+}
+
+impl PendingWait {
+    /// Ask `handler` again. Answers the client and returns `None` once the session ended, the
+    /// wait is over, or `last` is set; otherwise returns the wait.
+    pub fn poll<A: AdminHandler>(self, handler: &A, last: bool) -> Option<Self> {
+        let ctx = AdminRequestContext { stdio_fds: None };
+        let result = handler.handle_admin(&self.request, &self.cred, &ctx);
+        if is_running(&result) && !last && Instant::now() < self.deadline {
+            return Some(self);
+        }
+        let response = match result {
+            Ok(response) => AdminResponseFrame::ok(self.seq, response),
+            Err(error) => AdminResponseFrame::error(self.seq, error),
+        };
+        self.answer(response);
+        None
+    }
+
+    /// Answer that the session still runs without asking, so that the client waits again.
+    pub fn answer_running(self) {
+        let running = AdminResponse::PrincipalWait(PrincipalWaitResponse {
+            running: true,
+            exit_code: None,
+            signal: None,
+        });
+        self.answer(AdminResponseFrame::ok(self.seq, running));
+    }
+
+    fn answer(&self, response: AdminResponseFrame) {
+        // The client may have gone meanwhile.
+        let _ = send_response(self.client_fd.as_raw_fd(), &ResponseFrame::Admin(response));
+    }
+}
+
+fn is_running(result: &Result<AdminResponse, ProtocolError>) -> bool {
+    matches!(result, Ok(AdminResponse::PrincipalWait(wait)) if wait.running)
+}
+
 struct ConnectionCounter {
     current: AtomicUsize,
     max: usize,
@@ -787,7 +927,8 @@ pub struct IpcServer {
     daemon_uid: u32,
     profile_access: BTreeMap<String, ProfileAccess>,
     cancel: Arc<AtomicBool>,
-    conn_counter: ConnectionCounter,
+    /// Administrative requests that are not [`is_reserved`].
+    unreserved_admin: ConnectionCounter,
     proc_root: PathBuf,
 }
 
@@ -810,7 +951,9 @@ impl IpcServer {
             daemon_uid: 0,
             profile_access: BTreeMap::new(),
             cancel: Arc::new(AtomicBool::new(false)),
-            conn_counter: ConnectionCounter::new(MAX_CONCURRENT_CONNECTIONS),
+            unreserved_admin: ConnectionCounter::new(
+                ADMIN_CONNECTIONS - RESERVED_ADMIN_CONNECTIONS,
+            ),
             proc_root: PathBuf::from("/proc"),
         }
     }
@@ -876,7 +1019,9 @@ impl IpcServer {
             daemon_uid,
             profile_access,
             cancel,
-            conn_counter: ConnectionCounter::new(MAX_CONCURRENT_CONNECTIONS),
+            unreserved_admin: ConnectionCounter::new(
+                ADMIN_CONNECTIONS - RESERVED_ADMIN_CONNECTIONS,
+            ),
             proc_root,
         })
     }
@@ -903,7 +1048,7 @@ impl IpcServer {
         &self,
         client_fd: OwnedFd,
         handler: &A,
-    ) -> Result<Option<libc::pid_t>, IpcError> {
+    ) -> Result<Option<PendingWait>, IpcError> {
         self.handle_one_admin_inner(client_fd, handler)
     }
 
@@ -911,14 +1056,11 @@ impl IpcServer {
         &self,
         client_fd: OwnedFd,
         handler: &A,
-    ) -> Result<Option<libc::pid_t>, IpcError> {
-        let _guard = self
-            .conn_counter
-            .try_acquire()
-            .ok_or(IpcError::ConnectionLimit)?;
-
+    ) -> Result<Option<PendingWait>, IpcError> {
         let raw_fd = client_fd.as_raw_fd();
-        let _cred = validate_peer_cred(raw_fd, self.daemon_uid, None)?;
+        let cred = validate_peer_cred(raw_fd, self.daemon_uid, None)?;
+
+        await_request(raw_fd, ADMIN_REQUEST_TIMEOUT, &self.cancel)?;
 
         const EXPECTED_STDIO_FDS: usize = 3;
         let (frame, received_fds): (RequestFrame, Vec<RawFd>) =
@@ -1039,18 +1181,37 @@ impl IpcServer {
             AdminRequestContext { stdio_fds: None }
         };
 
-        match handler.handle_admin(&admin_frame.action, &_cred, &ctx) {
+        let _unreserved = if is_reserved(&admin_frame.action) {
+            None
+        } else {
+            let Some(guard) = self.unreserved_admin.try_acquire() else {
+                let busy = ProtocolError::new(
+                    ErrorCode::Busy,
+                    "the daemon is handling too many administrative requests; try again",
+                    RecommendedAction::RetryWithBackoff,
+                );
+                let _ = send_error_responses(raw_fd, Role::Admin, admin_frame.seq, busy);
+                return Err(IpcError::ConnectionLimit);
+            };
+            Some(guard)
+        };
+
+        // Not answered here: all the waits together would fill the socket's slots.
+        if let AdminRequest::WaitPrincipal { timeout_ms, .. } = &admin_frame.action {
+            let timeout = Duration::from_millis(u64::from(*timeout_ms)).min(MAX_WAIT);
+            return Ok(Some(PendingWait {
+                client_fd,
+                seq: admin_frame.seq,
+                request: admin_frame.action.clone(),
+                cred,
+                deadline: Instant::now() + timeout,
+            }));
+        }
+        match handler.handle_admin(&admin_frame.action, &cred, &ctx) {
             Ok(response_action) => {
-                let child_pid =
-                    if let AdminResponse::PrincipalLaunched(ref launched) = response_action {
-                        Some(launched.pid as libc::pid_t)
-                    } else {
-                        None
-                    };
                 let response =
                     ResponseFrame::Admin(AdminResponseFrame::ok(admin_frame.seq, response_action));
                 send_response(raw_fd, &response)?;
-                return Ok(child_pid);
             }
             Err(pe) => {
                 let _ = send_error_responses(raw_fd, Role::Admin, admin_frame.seq, pe);
@@ -1075,11 +1236,6 @@ impl IpcServer {
         profile_id: &ProfileId,
         handler: &P,
     ) -> Result<(), IpcError> {
-        let _guard = self
-            .conn_counter
-            .try_acquire()
-            .ok_or(IpcError::ConnectionLimit)?;
-
         let access = self
             .profile_access
             .get(profile_id.as_str())
@@ -1121,6 +1277,8 @@ impl IpcServer {
             uid: identity.uid,
             gid: identity.gid,
         };
+
+        await_request(raw_fd, PEER_TIMEOUT, &self.cancel)?;
 
         let frame: RequestFrame = match SeqpacketCodec::recv_msg(raw_fd) {
             Ok(f) => f,
@@ -1949,8 +2107,10 @@ mod tests {
     }
 
     #[test]
-    fn test_connection_limit_enforced() {
+    fn a_full_admin_socket_answers_busy_but_still_revokes() {
         use std::sync::atomic::AtomicUsize;
+
+        const UNRESERVED: usize = ADMIN_CONNECTIONS - RESERVED_ADMIN_CONNECTIONS;
 
         struct BlockingHandler {
             gate: Arc<AtomicUsize>,
@@ -1959,10 +2119,13 @@ mod tests {
         impl AdminHandler for BlockingHandler {
             fn handle_admin(
                 &self,
-                _request: &AdminRequest,
+                request: &AdminRequest,
                 _cred: &PeerCred,
                 _ctx: &super::AdminRequestContext,
             ) -> Result<AdminResponse, ProtocolError> {
+                if matches!(request, AdminRequest::LockProfile { .. }) {
+                    return Ok(AdminResponse::ProfileLocked);
+                }
                 while self.gate.load(Ordering::Acquire) == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -1975,7 +2138,7 @@ mod tests {
         let gate = Arc::new(AtomicUsize::new(0));
 
         let mut pairs = Vec::new();
-        for _ in 0..MAX_CONCURRENT_CONNECTIONS {
+        for _ in 0..UNRESERVED {
             pairs.push(create_seqpacket_pair());
         }
 
@@ -1994,10 +2157,10 @@ mod tests {
             }));
         }
 
-        // Every handler thread holds a slot (acquired before it reads its request) and then blocks
+        // Every handler thread takes a slot once it has read its request, and then blocks
         // on the gate; wait for that instead of guessing how long the threads take to start.
         let started = std::time::Instant::now();
-        while server.conn_counter.current.load(Ordering::Acquire) < MAX_CONCURRENT_CONNECTIONS {
+        while server.unreserved_admin.current.load(Ordering::Acquire) < UNRESERVED {
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(10),
                 "the handlers never took their connection slots"
@@ -2012,9 +2175,25 @@ mod tests {
         let overflow_result = server.handle_one_admin(extra_pair.1, &overflow_handler);
         assert!(
             matches!(overflow_result, Err(IpcError::ConnectionLimit)),
-            "expected ConnectionLimit, got {:?}",
-            overflow_result
+            "expected ConnectionLimit"
         );
+        let answer: ResponseFrame = SeqpacketCodec::recv_msg(extra_pair.0.as_raw_fd()).unwrap();
+        let ResponseFrame::Admin(AdminResponseFrame::Error { error, .. }) = answer else {
+            panic!("expected an error");
+        };
+        assert_eq!(error.code, ErrorCode::Busy);
+
+        let lock_pair = create_seqpacket_pair();
+        let lock = AdminRequest::LockProfile {
+            profile_id: pid("p"),
+        };
+        let frame = RequestFrame::Admin(AdminRequestFrame::new(1, lock));
+        SeqpacketCodec::send_msg(lock_pair.0.as_raw_fd(), &frame).unwrap();
+        server
+            .handle_one_admin(lock_pair.1, &overflow_handler)
+            .unwrap();
+        let answer: ResponseFrame = SeqpacketCodec::recv_msg(lock_pair.0.as_raw_fd()).unwrap();
+        assert!(answer.is_ok());
 
         gate.store(1, Ordering::Release);
 

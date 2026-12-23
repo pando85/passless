@@ -1,5 +1,6 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use passless_core::agent::config::CdpExposeMode;
 use passless_core::agent::protocol::{
@@ -9,20 +10,33 @@ use passless_core::agent::{
     BrowserLeaseId, BrowserScope, ExternalPrincipal, PrincipalSessionId, ProfileId,
 };
 
+use super::launches::{LaunchTurn, WaitsFor};
 use super::{
-    ActiveBrowserLease, AgentRuntime, ProfileRuntime, SharedBrowserLease, gates, launch_failed,
+    ActiveBrowserLease, AgentRuntime, ProfileRuntime, SharedBrowserLease, check_descriptors, gates,
+    launch_failed, require_enabled,
 };
 use crate::agent::audit_events::RevokeReason;
 use crate::agent::browser::{
-    BrowserConfig, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState, LeaseState,
+    BrowserConfig, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState, LeaseState, await_interception,
 };
 use crate::agent::identity::ProcessIdentityDigest;
+use crate::agent::lock_order::{LockLevel, Tracked, lock};
 use crate::agent::sign::BrowserLeaseActivation;
 use crate::storage::CredentialFilter;
 
 const BROWSER_TTL: Duration = Duration::from_secs(3600);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ACTIVE_TTL_SECS: u64 = 86_400;
+/// How long a launch waits for the one before it.
+const LAUNCH_TURN_TIMEOUT: Duration = Duration::from_secs(40);
+
+fn poisoned(what: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        format!("{what} lock poisoned"),
+        RecommendedAction::Abort,
+    )
+}
 
 impl AgentRuntime {
     /// Ensure that the verified principal owns a live managed browser, in the profile's CDP mode.
@@ -36,7 +50,10 @@ impl AgentRuntime {
     ///
     /// For session-scoped profiles, each session gets its own browser lease.
     /// For profile-scoped profiles, sessions on the same profile share a single browser.
-    /// The lifecycle lock makes concurrent Playwright discovery requests single-flight.
+    /// The launch turn makes concurrent Playwright discovery requests single-flight.
+    ///
+    /// It holds no lock while it waits (LOCKING.md, "Browser launch"): the session can end and
+    /// the profile can be disabled meanwhile, which cancels the launch.
     ///
     /// `direct_cdp` is set by callers that can only use an endpoint; a pipe-mode profile refuses
     /// them before anything is started.
@@ -52,80 +69,58 @@ impl AgentRuntime {
         direct_cdp: bool,
         profile: &ProfileRuntime,
     ) -> Result<PrincipalResponse, ProtocolError> {
+        let turn = self.launch_turn(profile_id, profile, Some(session_id))?;
+
         // Rules, limits, the CDP mode and the session TTL come from the configuration in force,
-        // which a policy reload may have replaced since the daemon started (ADR 0014 section 6.4).
+        // which a policy reload may have replaced since the daemon started, or while this waited for
+        // its turn (ADR 0014 section 6.4).
         let live_config = self.live_profile_config(profile);
         let profile_config = &live_config;
         let mode = profile_config.browser_cdp_expose.unwrap_or_default();
         gates::check_ensure_browser_mode(mode, direct_cdp)?;
 
-        let _lifecycle = crate::agent::lock_order::lock(
-            &profile.lifecycle_lock,
-            crate::agent::lock_order::LockLevel::ProfileLifecycle,
-        );
-
-        let mut browser_manager = crate::agent::lock_order::lock(
-            &self.browser_manager,
-            crate::agent::lock_order::LockLevel::BrowserManager,
-        );
-
         if profile.profile_config.browser_scope == BrowserScope::Profile {
             let shared_lease_id = profile
                 .shared_browsers
                 .lock()
-                .map_err(|_| {
-                    ProtocolError::new(
-                        ErrorCode::Internal,
-                        "shared browser lock poisoned",
-                        RecommendedAction::Abort,
-                    )
-                })?
+                .map_err(|_| poisoned("shared browser"))?
                 .get(profile_id)
                 .map(|lease| lease.lease_id.clone());
 
             if let Some(lease_id) = shared_lease_id {
-                if let Some(snapshot) = browser_manager.snapshot(&lease_id)
-                    && matches!(
-                        snapshot.state,
-                        LeaseState::Active | LeaseState::AuthenticationPending
-                    )
-                    && let Some(endpoint) = lease_cdp_access(&browser_manager, &lease_id, mode)
-                {
+                if let Some((state, endpoint)) = self.open_lease(&lease_id, mode) {
                     // A degraded lease is withheld until its worker re-attaches.
                     let (interception, incognito_allowed) =
-                        self.require_attached_interception(&mut browser_manager, &lease_id)?;
-                    {
-                        let mut shared = profile.shared_browsers.lock().map_err(|_| {
-                            ProtocolError::new(
-                                ErrorCode::Internal,
-                                "shared browser lock poisoned",
-                                RecommendedAction::Abort,
-                            )
-                        })?;
-                        let lease = shared.get_mut(profile_id).unwrap();
-                        if lease.attach(session_id) {
-                            lease.sync_ref_count();
+                        self.require_attached_interception(&lease_id)?;
+                    self.while_wanted(profile_id, profile, session_id, &turn, || {
+                        {
+                            let mut shared = profile
+                                .shared_browsers
+                                .lock()
+                                .map_err(|_| poisoned("shared browser"))?;
+                            let lease = shared
+                                .get_mut(profile_id)
+                                .filter(|lease| lease.lease_id == lease_id)
+                                .ok_or_else(launch_cancelled)?;
+                            if lease.attach(session_id) {
+                                lease.sync_ref_count();
+                            }
                         }
-                    }
-                    profile
-                        .active_browser
-                        .lock()
-                        .map_err(|_| {
-                            ProtocolError::new(
-                                ErrorCode::Internal,
-                                "active browser lock poisoned",
-                                RecommendedAction::Abort,
-                            )
-                        })?
-                        .insert(
-                            session_id.clone(),
-                            ActiveBrowserLease {
-                                lease_id: lease_id.clone(),
-                                session_id: session_id.clone(),
-                            },
-                        );
+                        profile
+                            .active_browser
+                            .lock()
+                            .map_err(|_| poisoned("active browser"))?
+                            .insert(
+                                session_id.clone(),
+                                ActiveBrowserLease {
+                                    lease_id: lease_id.clone(),
+                                    session_id: session_id.clone(),
+                                },
+                            );
+                        Ok(())
+                    })?;
                     return Ok(browser_ensured(
-                        snapshot.state.to_string(),
+                        state.to_string(),
                         endpoint,
                         mode,
                         true,
@@ -134,47 +129,35 @@ impl AgentRuntime {
                     ));
                 }
 
-                self.close_lease(&mut browser_manager, &lease_id, RevokeReason::Superseded);
-                profile
+                self.close_leases(std::slice::from_ref(&lease_id), RevokeReason::Superseded);
+                let mut shared = profile
                     .shared_browsers
                     .lock()
-                    .map_err(|_| {
-                        ProtocolError::new(
-                            ErrorCode::Internal,
-                            "shared browser lock poisoned",
-                            RecommendedAction::Abort,
-                        )
-                    })?
-                    .remove(profile_id);
+                    .map_err(|_| poisoned("shared browser"))?;
+                if shared
+                    .get(profile_id)
+                    .is_some_and(|lease| lease.lease_id == lease_id)
+                {
+                    shared.remove(profile_id);
+                }
             }
         }
 
         let active_lease_id = profile
             .active_browser
             .lock()
-            .map_err(|_| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    "active browser lock poisoned",
-                    RecommendedAction::Abort,
-                )
-            })?
+            .map_err(|_| poisoned("active browser"))?
             .get(session_id)
             .map(|active| active.lease_id.clone());
 
         if let Some(lease_id) = active_lease_id {
-            if let Some(snapshot) = browser_manager.snapshot(&lease_id)
-                && matches!(
-                    snapshot.state,
-                    LeaseState::Active | LeaseState::AuthenticationPending
-                )
-                && let Some(endpoint) = lease_cdp_access(&browser_manager, &lease_id, mode)
-            {
+            if let Some((state, endpoint)) = self.open_lease(&lease_id, mode) {
                 // A degraded lease is withheld until its worker re-attaches.
                 let (interception, incognito_allowed) =
-                    self.require_attached_interception(&mut browser_manager, &lease_id)?;
+                    self.require_attached_interception(&lease_id)?;
+                self.while_wanted(profile_id, profile, session_id, &turn, || Ok(()))?;
                 return Ok(browser_ensured(
-                    snapshot.state.to_string(),
+                    state.to_string(),
                     endpoint,
                     mode,
                     false,
@@ -185,22 +168,18 @@ impl AgentRuntime {
 
             // The profile bookkeeping is stale. Revoke any sign token bound to the old lease
             // before allowing a replacement browser to be created.
-            self.close_lease(&mut browser_manager, &lease_id, RevokeReason::Superseded);
+            self.close_leases(&[lease_id], RevokeReason::Superseded);
             profile
                 .active_browser
                 .lock()
-                .map_err(|_| {
-                    ProtocolError::new(
-                        ErrorCode::Internal,
-                        "active browser lock poisoned",
-                        RecommendedAction::Abort,
-                    )
-                })?
+                .map_err(|_| poisoned("active browser"))?
                 .remove(session_id);
         }
 
         // Other sessions (and admin-launched browsers) may have live leases for the same
         // authority profile. They are intentionally outside this principal's ownership namespace.
+
+        check_descriptors()?;
 
         // The browser binary: the profile's `browser_command`, else `agents.browser_path`, else
         // auto-detection. Branded Google Chrome and chrome-headless-shell are refused (R14), and a
@@ -272,56 +251,195 @@ impl AgentRuntime {
             escalation: self.escalation.clone(),
             audit_deployment: profile.audit_deployment(),
         });
-        self.sign_registry
-            .register_pending_registration(
-                bearer_token.clone(),
-                registration_ctx,
-                registration_handler,
-            )
-            .map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to register browser registration context: {e}"),
-                    RecommendedAction::Abort,
+        self.while_wanted(profile_id, profile, session_id, &turn, || {
+            turn.set_bearer(&bearer_token);
+            self.sign_registry
+                .register_pending_registration(
+                    bearer_token.clone(),
+                    registration_ctx,
+                    registration_handler,
                 )
-            })?;
+                .map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Internal,
+                        format!("failed to register browser registration context: {e}"),
+                        RecommendedAction::Abort,
+                    )
+                })
+        })?;
 
         let metadata = crate::agent::browser::AgentEndpointMetadata {
             socket_path: sign_socket.to_string_lossy().into_owned(),
             bearer_token: bearer_token.clone(),
         };
-        let lease_id = match browser_manager.launch_pending_with_agent_endpoint(
-            &config,
-            profile_id.clone(),
-            Some(&metadata),
-        ) {
+        let started = self.start_browser(&config, profile_id, external_principal, &metadata, &turn);
+        let lease_id = match started {
             Ok(id) => id,
             Err(e) => {
                 let registry = &self.sign_registry;
+                if turn.is_cancelled() {
+                    registry.revoke_registration(&bearer_token);
+                    return Err(launch_cancelled());
+                }
                 return Err(launch_failed(&self.audit_gate, registry, &bearer_token, &e));
             }
         };
-        browser_manager.set_external_principal(&lease_id, external_principal);
-        self.audit_launch(&lease_id, profile_id, &config, external_principal);
-
-        let result = self.finish_principal_browser_launch(
-            profile_id,
-            session_id,
-            process_digest,
-            &session,
-            profile,
-            &config,
-            &bearer_token,
-            &lease_id,
-            &mut browser_manager,
-        );
+        let result = self
+            .finish_principal_browser_launch(
+                profile_id,
+                session_id,
+                process_digest,
+                &session,
+                profile,
+                &config,
+                &bearer_token,
+                &lease_id,
+                &turn,
+            )
+            .and_then(|response| {
+                // The start URL is opened only now that interception is attached and the bearer's
+                // contexts are registered (defect B2).
+                self.open_deferred_start_url(&lease_id);
+                self.while_wanted(profile_id, profile, session_id, &turn, || Ok(response))
+            });
 
         if result.is_err() {
             self.sign_registry.revoke(&bearer_token);
             self.sign_registry.revoke_registration(&bearer_token);
-            self.close_lease(&mut browser_manager, &lease_id, RevokeReason::LaunchFailed);
+            self.close_failed_launch(&lease_id, &turn);
+            self.forget_lease_in_profiles(&lease_id);
+            if turn.is_cancelled() {
+                return Err(launch_cancelled());
+            }
         }
         result
+    }
+
+    pub(super) fn manager(
+        &self,
+    ) -> Tracked<std::sync::MutexGuard<'_, crate::agent::browser::BrowserProcessManager>> {
+        lock(&self.browser_manager, LockLevel::BrowserManager)
+    }
+
+    /// Wait, holding no lock, until this session (an administrator, without one) may launch a
+    /// browser: until the launch before it finished. Refused once the session ended or the profile
+    /// was disabled.
+    pub(super) fn launch_turn<'a>(
+        &self,
+        profile_id: &ProfileId,
+        profile: &'a ProfileRuntime,
+        session_id: Option<&PrincipalSessionId>,
+    ) -> Result<LaunchTurn<'a>, ProtocolError> {
+        let shared = profile.profile_config.browser_scope == BrowserScope::Profile;
+        let waits_for = match session_id {
+            Some(_) if !shared => WaitsFor::SameSession,
+            // A shared browser is launched once, and an administrator is given the browser that
+            // is being launched.
+            _ => WaitsFor::Any,
+        };
+        let deadline = Instant::now() + LAUNCH_TURN_TIMEOUT;
+        loop {
+            let turn = {
+                let _slot = match session_id {
+                    Some(session_id) => {
+                        Some(self.live_session_slot(profile_id, profile, session_id)?)
+                    }
+                    None => None,
+                };
+                let _lifecycle = lock(&profile.lifecycle_lock, LockLevel::ProfileLifecycle);
+                if self.shutdown.load(Ordering::Acquire) {
+                    return Err(launch_cancelled());
+                }
+                // Under the lifecycle lock: disabling the profile cancels what begins before it.
+                require_enabled(profile_id, profile)?;
+                profile.launches.try_begin(session_id, waits_for)
+            };
+            if let Some(turn) = turn {
+                return Ok(turn);
+            }
+            if Instant::now() >= deadline {
+                return Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "another browser launch of this profile is not finished",
+                    RecommendedAction::RetryWithBackoff,
+                ));
+            }
+            profile.launches.wait(Duration::from_millis(250));
+        }
+    }
+
+    /// The profile's session slot, locked, if `session_id` is live in it and the profile enabled.
+    pub(super) fn live_session_slot(
+        &self,
+        profile_id: &ProfileId,
+        profile: &ProfileRuntime,
+        session_id: &PrincipalSessionId,
+    ) -> Result<impl Sized + '_, ProtocolError> {
+        self.managed_sessions
+            .get(profile_id)
+            .map(|slot| lock(slot, LockLevel::ManagedSession))
+            .filter(|sessions| {
+                profile.enabled.load(Ordering::Acquire)
+                    && sessions.iter().any(|s| s.session_id == *session_id)
+            })
+            .ok_or_else(session_ended)
+    }
+
+    /// Run `commit` unless the launch is no longer wanted. The locks it holds make the two
+    /// exclusive: whoever ends the session, disables the profile or cancels its launches either
+    /// did so before, or finds what `commit` recorded.
+    fn while_wanted<T>(
+        &self,
+        profile_id: &ProfileId,
+        profile: &ProfileRuntime,
+        session_id: &PrincipalSessionId,
+        turn: &LaunchTurn<'_>,
+        commit: impl FnOnce() -> Result<T, ProtocolError>,
+    ) -> Result<T, ProtocolError> {
+        let _slot = self.live_session_slot(profile_id, profile, session_id)?;
+        let _lifecycle = lock(&profile.lifecycle_lock, LockLevel::ProfileLifecycle);
+        if turn.is_cancelled() {
+            return Err(launch_cancelled());
+        }
+        commit()
+    }
+
+    /// Start a browser without any lock, audit it and hand it to the manager.
+    pub(super) fn start_browser(
+        &self,
+        config: &BrowserConfig,
+        profile_id: &ProfileId,
+        external_principal: Option<&ExternalPrincipal>,
+        metadata: &crate::agent::browser::AgentEndpointMetadata,
+        turn: &LaunchTurn<'_>,
+    ) -> Result<BrowserLeaseId, crate::agent::browser::LaunchError> {
+        let launcher = self.manager().launcher();
+        let mut lease = launcher.launch(config, profile_id.clone(), Some(metadata), &|| {
+            turn.is_cancelled() || self.shutdown.load(Ordering::Acquire)
+        })?;
+        lease.set_external_principal(external_principal);
+        self.audit_launch(&lease.id, profile_id, config, external_principal);
+        let lease_id = self.manager().adopt(lease);
+        // Cancelled just before: the caller sees it at its next step, and closes the lease.
+        turn.set_lease(&lease_id);
+        Ok(lease_id)
+    }
+
+    /// The state and the CDP channel of a lease that can still be used in `mode`.
+    fn open_lease(
+        &self,
+        lease_id: &BrowserLeaseId,
+        mode: CdpExposeMode,
+    ) -> Option<(LeaseState, Option<String>)> {
+        let manager = self.manager();
+        let state = manager.snapshot(lease_id)?.state;
+        if !matches!(
+            state,
+            LeaseState::Active | LeaseState::AuthenticationPending
+        ) {
+            return None;
+        }
+        Some((state, lease_cdp_access(&manager, lease_id, mode)?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -335,7 +453,7 @@ impl AgentRuntime {
         config: &BrowserConfig,
         bearer_token: &str,
         lease_id: &BrowserLeaseId,
-        browser_manager: &mut crate::agent::browser::BrowserProcessManager,
+        turn: &LaunchTurn<'_>,
     ) -> Result<PrincipalResponse, ProtocolError> {
         let live_config = self.live_profile_config(profile);
         let profile_config = &live_config;
@@ -352,16 +470,20 @@ impl AgentRuntime {
         // worker said hello with `attached = true`. The registration bearer was registered before
         // the spawn, so the transport accepts that hello even before the binding above. On a
         // timeout the caller stops the browser and revokes the bearer.
-        let readiness = browser_manager
-            .await_interception(lease_id, &self.sign_readiness, INTERCEPTION_ATTACH_TIMEOUT)
-            .map_err(|e| {
-                log::warn!("browser launch for profile={profile_id} failed: {e}");
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to launch browser: {e}"),
-                    RecommendedAction::FixRequest,
-                )
-            })?;
+        let readiness = await_interception(
+            &self.browser_manager,
+            lease_id,
+            &self.sign_readiness,
+            INTERCEPTION_ATTACH_TIMEOUT,
+        )
+        .map_err(|e| {
+            log::warn!("browser launch for profile={profile_id} failed: {e}");
+            ProtocolError::new(
+                ErrorCode::Internal,
+                format!("failed to launch browser: {e}"),
+                RecommendedAction::FixRequest,
+            )
+        })?;
         let mut credential_refs = Vec::new();
         let mut storage = crate::agent::lock_order::lock(
             &profile.backend.credential_storage,
@@ -394,186 +516,176 @@ impl AgentRuntime {
         }
         drop(storage);
 
-        let dynamic_credential_scope = profile_config.credential_refs.is_none();
-        // With a `*` rule the pins constrain exact-rule matches only and the sign path reads them
-        // from the live policy, so the grant is created even when no pinned credential is in the
-        // store; its credential list is for audit and `sessions show` only (ADR 0014 amendment
-        // 2.1). Without `*`, as before: pins with no stored credential create no grant.
-        let wildcard_scope = config
-            .rp_ids
-            .iter()
-            .any(|rp| rp == passless_core::agent::config::ANY_RP_ID);
-        let empty_credentials_allowed = dynamic_credential_scope || wildcard_scope;
-        if !config.rp_ids.is_empty() && (empty_credentials_allowed || !credential_refs.is_empty()) {
-            let params = crate::agent::grant::GrantRequestParams {
-                profile_id: profile_id.clone(),
-                session_id: session_id.clone(),
-                principal_digest: *process_digest.as_bytes(),
-                rp_ids: config.rp_ids.clone(),
-                credentials: if dynamic_credential_scope {
-                    Vec::new()
-                } else {
-                    credential_refs
-                },
-                requested_ttl_secs: profile_config
+        // Nothing below waits. From here on the end of the session finds the lease and its grant in
+        // the bookkeeping, or this finds the session gone and grants nothing.
+        self.while_wanted(profile_id, profile, session_id, turn, || {
+            let dynamic_credential_scope = profile_config.credential_refs.is_none();
+            // With a `*` rule the pins constrain exact-rule matches only and the sign path reads them
+            // from the live policy, so the grant is created even when no pinned credential is in the
+            // store; its credential list is for audit and `sessions show` only (ADR 0014 amendment
+            // 2.1). Without `*`, as before: pins with no stored credential create no grant.
+            let wildcard_scope = config
+                .rp_ids
+                .iter()
+                .any(|rp| rp == passless_core::agent::config::ANY_RP_ID);
+            let empty_credentials_allowed = dynamic_credential_scope || wildcard_scope;
+            if !config.rp_ids.is_empty()
+                && (empty_credentials_allowed || !credential_refs.is_empty())
+            {
+                let params = crate::agent::grant::GrantRequestParams {
+                    profile_id: profile_id.clone(),
+                    session_id: session_id.clone(),
+                    principal_digest: *process_digest.as_bytes(),
+                    rp_ids: config.rp_ids.clone(),
+                    credentials: if dynamic_credential_scope {
+                        Vec::new()
+                    } else {
+                        credential_refs
+                    },
+                    requested_ttl_secs: profile_config
+                        .max_session_ttl
+                        .as_ref()
+                        .map(|ttl| ttl.as_secs())
+                        .unwrap_or(300),
+                    external_principal: session.external_principal().cloned(),
+                };
+                // The session grant is bounded by `max_session_ttl`, not `max_grant_ttl` (defect B5).
+                let request_id = self
+                    .policy_runtime
+                    .admin_request_session_grant(params, empty_credentials_allowed)
+                    .map_err(|e| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            format!("failed to prepare browser authentication grant: {e}"),
+                            RecommendedAction::Abort,
+                        )
+                    })?;
+                // This is an internal approval, not admin IPC. The request reached this point only
+                // after principal capability/peer/process verification. Pipe mode mediates every CDP
+                // command (`browser-control`); port mode is the explicitly trusted mode.
+                let grant_id = self
+                    .policy_runtime
+                    .admin_approve_grant(&request_id, &crate::agent::identity::admin_authority())
+                    .map_err(|e| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            format!("failed to activate browser authentication grant: {e}"),
+                            RecommendedAction::Abort,
+                        )
+                    })?;
+
+                let _ = session.bind_grant(grant_id.clone());
+                let active_ttl = profile_config
                     .max_session_ttl
                     .as_ref()
                     .map(|ttl| ttl.as_secs())
-                    .unwrap_or(300),
-                external_principal: session.external_principal().cloned(),
-            };
-            // The session grant is bounded by `max_session_ttl`, not `max_grant_ttl` (defect B5).
-            let request_id = self
-                .policy_runtime
-                .admin_request_session_grant(params, empty_credentials_allowed)
-                .map_err(|e| {
-                    ProtocolError::new(
+                    .unwrap_or(300)
+                    .clamp(1, MAX_ACTIVE_TTL_SECS);
+                // The lease is activated after the first assertion, outside every backend lock
+                // (review H1).
+                let lease_activation = BrowserLeaseActivation::new(
+                    self.browser_manager.clone(),
+                    lease_id.clone(),
+                    Duration::from_secs(active_ttl),
+                );
+                let sign_ctx = crate::agent::sign::SignContext {
+                    profile_id: profile_id.clone(),
+                    active_grant_id: grant_id.clone(),
+                    session: session.clone(),
+                    lease_activation: Some(lease_activation),
+                };
+                let sign_handler = Arc::new(crate::agent::sign::SignHandler {
+                    credential_storage: profile.backend.credential_storage.clone(),
+                    policy_runtime: self.policy_runtime.clone(),
+                    audit_gate: self.audit_gate.clone(),
+                    security_config: profile.security_config.clone(),
+                    key_provider: profile.backend.key_provider.clone(),
+                    operation_lock: profile.backend.operation_lock.clone(),
+                    escalation: self.escalation.clone(),
+                    audit_deployment: profile.audit_deployment(),
+                    account_selections: self.account_selections.clone(),
+                });
+                if let Err(e) = self.sign_registry.register_pending(
+                    bearer_token.to_string(),
+                    sign_ctx,
+                    sign_handler,
+                ) {
+                    let _ = self
+                        .policy_runtime
+                        .admin_revoke_grant(&grant_id, &crate::agent::identity::admin_authority());
+                    return Err(ProtocolError::new(
                         ErrorCode::Internal,
-                        format!("failed to prepare browser authentication grant: {e}"),
+                        format!("failed to register browser sign context: {e}"),
                         RecommendedAction::Abort,
-                    )
-                })?;
-            // This is an internal approval, not admin IPC. The request reached this point only
-            // after principal capability/peer/process verification. Pipe mode mediates every CDP
-            // command (`browser-control`); port mode is the explicitly trusted mode.
-            let grant_id = self
-                .policy_runtime
-                .admin_approve_grant(&request_id, &crate::agent::identity::admin_authority())
-                .map_err(|e| {
-                    ProtocolError::new(
+                    ));
+                }
+                if let Err(e) = self
+                    .sign_registry
+                    .bind_lease(bearer_token, lease_id.to_string())
+                {
+                    self.sign_registry.revoke(bearer_token);
+                    let _ = self
+                        .policy_runtime
+                        .admin_revoke_grant(&grant_id, &crate::agent::identity::admin_authority());
+                    return Err(ProtocolError::new(
                         ErrorCode::Internal,
-                        format!("failed to activate browser authentication grant: {e}"),
+                        format!("failed to bind browser sign context: {e}"),
                         RecommendedAction::Abort,
-                    )
-                })?;
-
-            let _ = session.bind_grant(grant_id.clone());
-            let active_ttl = profile_config
-                .max_session_ttl
-                .as_ref()
-                .map(|ttl| ttl.as_secs())
-                .unwrap_or(300)
-                .clamp(1, MAX_ACTIVE_TTL_SECS);
-            // The lease is activated after the first assertion, outside every backend lock
-            // (review H1): the browser manager is global and may be held by another launch.
-            let lease_activation = BrowserLeaseActivation::new(
-                self.browser_manager.clone(),
-                lease_id.clone(),
-                Duration::from_secs(active_ttl),
-            );
-            let sign_ctx = crate::agent::sign::SignContext {
-                profile_id: profile_id.clone(),
-                active_grant_id: grant_id.clone(),
-                session: session.clone(),
-                lease_activation: Some(lease_activation),
-            };
-            let sign_handler = Arc::new(crate::agent::sign::SignHandler {
-                credential_storage: profile.backend.credential_storage.clone(),
-                policy_runtime: self.policy_runtime.clone(),
-                audit_gate: self.audit_gate.clone(),
-                security_config: profile.security_config.clone(),
-                key_provider: profile.backend.key_provider.clone(),
-                operation_lock: profile.backend.operation_lock.clone(),
-                escalation: self.escalation.clone(),
-                audit_deployment: profile.audit_deployment(),
-                account_selections: self.account_selections.clone(),
-            });
-            if let Err(e) = self.sign_registry.register_pending(
-                bearer_token.to_string(),
-                sign_ctx,
-                sign_handler,
-            ) {
-                let _ = self
-                    .policy_runtime
-                    .admin_revoke_grant(&grant_id, &crate::agent::identity::admin_authority());
-                return Err(ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to register browser sign context: {e}"),
-                    RecommendedAction::Abort,
-                ));
+                    ));
+                }
             }
-            if let Err(e) = self
-                .sign_registry
-                .bind_lease(bearer_token, lease_id.to_string())
-            {
-                self.sign_registry.revoke(bearer_token);
-                let _ = self
-                    .policy_runtime
-                    .admin_revoke_grant(&grant_id, &crate::agent::identity::admin_authority());
-                return Err(ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to bind browser sign context: {e}"),
-                    RecommendedAction::Abort,
-                ));
-            }
-        }
 
-        let mode = config.cdp_expose;
-        let endpoint = lease_cdp_access(browser_manager, lease_id, mode).ok_or_else(|| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                match mode {
-                    CdpExposeMode::Port => "port-mode browser did not expose a CDP endpoint",
-                    CdpExposeMode::Pipe => "pipe-mode browser did not open its CDP pipes",
-                },
-                RecommendedAction::Abort,
-            )
-        })?;
-
-        profile
-            .active_browser
-            .lock()
-            .map_err(|_| {
+            let mode = config.cdp_expose;
+            let endpoint = lease_cdp_access(&self.manager(), lease_id, mode).ok_or_else(|| {
                 ProtocolError::new(
                     ErrorCode::Internal,
-                    "active browser lock poisoned",
+                    match mode {
+                        CdpExposeMode::Port => "port-mode browser did not expose a CDP endpoint",
+                        CdpExposeMode::Pipe => "pipe-mode browser did not open its CDP pipes",
+                    },
                     RecommendedAction::Abort,
                 )
-            })?
-            .insert(
-                session_id.clone(),
-                ActiveBrowserLease {
-                    lease_id: lease_id.clone(),
-                    session_id: session_id.clone(),
-                },
-            );
+            })?;
 
-        if profile_config.browser_scope == BrowserScope::Profile {
-            let mut attached = std::collections::HashSet::new();
-            attached.insert(session_id.clone());
             profile
-                .shared_browsers
+                .active_browser
                 .lock()
-                .map_err(|_| {
-                    ProtocolError::new(
-                        ErrorCode::Internal,
-                        "shared browser lock poisoned",
-                        RecommendedAction::Abort,
-                    )
-                })?
+                .map_err(|_| poisoned("active browser"))?
                 .insert(
-                    profile_id.clone(),
-                    SharedBrowserLease {
+                    session_id.clone(),
+                    ActiveBrowserLease {
                         lease_id: lease_id.clone(),
-                        owner_session: session_id.clone(),
-                        ref_count: 1,
-                        attached_sessions: attached,
+                        session_id: session_id.clone(),
                     },
                 );
-        }
 
-        // The start URL is opened only now that interception is attached and the bearer's
-        // contexts are registered (defect B2).
-        self.open_deferred_start_url(browser_manager, lease_id);
+            if profile_config.browser_scope == BrowserScope::Profile {
+                let mut attached = std::collections::HashSet::new();
+                attached.insert(session_id.clone());
+                profile
+                    .shared_browsers
+                    .lock()
+                    .map_err(|_| poisoned("shared browser"))?
+                    .insert(
+                        profile_id.clone(),
+                        SharedBrowserLease {
+                            lease_id: lease_id.clone(),
+                            owner_session: session_id.clone(),
+                            ref_count: 1,
+                            attached_sessions: attached,
+                        },
+                    );
+            }
 
-        Ok(browser_ensured(
-            LeaseState::AuthenticationPending.to_string(),
-            endpoint,
-            mode,
-            profile_config.browser_scope == BrowserScope::Profile,
-            InterceptionState::Attached,
-            readiness.incognito_allowed,
-        ))
+            Ok(browser_ensured(
+                LeaseState::AuthenticationPending.to_string(),
+                endpoint,
+                mode,
+                profile_config.browser_scope == BrowserScope::Profile,
+                InterceptionState::Attached,
+                readiness.incognito_allowed,
+            ))
+        })
     }
 }
 
@@ -588,6 +700,23 @@ pub(super) fn lease_cdp_access(
         mode,
         browser_manager.lease_cdp_endpoint(lease_id).flatten(),
         browser_manager.lease_has_cdp_pipes(lease_id),
+    )
+}
+
+fn session_ended() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Unauthorized,
+        "the principal session ended or its profile was disabled",
+        RecommendedAction::Abort,
+    )
+}
+
+pub(super) fn launch_cancelled() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Conflict,
+        "the browser was closed while it was launched: its session ended, its profile was disabled \
+         or the policy changed",
+        RecommendedAction::Retry,
     )
 }
 

@@ -245,7 +245,7 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   every `[[oidc]]` provider were fetched once. They are fetched at start, and retried until then; while the
   token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
   asked every 5 seconds: `/readyz` changes at once if nobody listens on its socket, and after 90 seconds without an
-  answer, since it may be busy starting a browser. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
+  answer. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
   looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
 - A request has at most 4 MB (else 413) and arrives within 30 seconds (else 408). The requests that are being answered, or

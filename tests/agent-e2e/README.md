@@ -182,6 +182,9 @@ E2E-76 (port mode) checks that the managed browser runs without `--remote-allow-
 `Origin` (CDP clients) is accepted, one with a page origin is refused, and pages on another loopback port or at the RP
 cannot open the browser endpoint.
 
+E2E-87 checks that disabling a profile ends a browser that `agent-admin browser launch` started for it, and that none is
+launched until the profile is enabled again.
+
 ## Agents-only daemon (ADR 0015, RAA W1)
 
 `ctx.stack({ agentsOnly: true, ... })` starts the daemon with `--agents-only`: no UHID device, so `stack.daemon.hidraw` is null,
