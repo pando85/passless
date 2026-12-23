@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use url::{Host, ParseError, Url};
 
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One `allow_private` entry: an address, a network, or a host name with its subdomains.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
