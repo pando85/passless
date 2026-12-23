@@ -19,6 +19,10 @@
 //!   take. A message over the limit ends the client, or the relay if it is the browser's.
 //! - Logs name methods at most, never a message, the path or a cookie.
 //!
+//! Clients connect to a listener of the relay's own, so they take no connection of the administrative
+//! or the principal sockets. They do use descriptors of the daemon: close to its limit new ones wait,
+//! like those of agents elsewhere (`capacity::descriptors_low`).
+//!
 //! One thread per relay does all the work, holds no lock of the daemon and waits in `poll`. It ends
 //! with the lease ([`CdpRelay`] is dropped) or with the browser; the daemon then launches a new
 //! browser on the next `EnsureBrowser`.
@@ -130,6 +134,9 @@ pub struct RelayOptions {
     pub client_check: ClientCheck,
     /// Called with the method of every request the filter refused, from the relay's thread.
     pub on_refused: Box<dyn Fn(&str) + Send>,
+    /// Whether the daemon has only the descriptors left that it keeps for administrative requests.
+    /// New connections wait then.
+    pub descriptors_low: fn() -> bool,
     pub limits: Limits,
 }
 
@@ -258,6 +265,8 @@ impl CdpRelay {
             scanned: 0,
             filter: pipes.filter,
             handshakes: Vec::new(),
+            knocked: false,
+            accept_from: Instant::now(),
             taken: Arc::new(AtomicBool::new(false)),
             client: Client::None,
             logged_refusals: 0,
@@ -459,6 +468,9 @@ struct Relay {
     /// The filter for the next client.
     filter: ExtensionCdpFilter,
     handshakes: Vec<Handshake>,
+    /// A connection waits to be accepted.
+    knocked: bool,
+    accept_from: Instant,
     /// Someone is the client, or is becoming it.
     taken: Arc<AtomicBool>,
     client: Client,
@@ -562,9 +574,10 @@ impl Relay {
         if !self.outgoing.is_empty() {
             fds.push(entry(self.to_browser.as_raw_fd(), libc::POLLOUT));
         }
-        if self.may_accept() {
+        let listener = self.may_accept().then(|| {
             fds.push(entry(self.listener.as_raw_fd(), libc::POLLIN));
-        }
+            fds.len() - 1
+        });
         if self.may_shake_hands() {
             for handshake in &self.handshakes {
                 fds.push(entry(handshake.fd, libc::POLLIN));
@@ -595,6 +608,7 @@ impl Relay {
                 return Err(format!("poll: {e}"));
             }
         }
+        self.knocked = listener.is_some_and(|index| fds[index].revents != 0);
         if fds[0].revents != 0 {
             let mut count = [0u8; 8];
             // SAFETY: the descriptor is owned and the buffer is 8 bytes.
@@ -879,13 +893,18 @@ impl Relay {
 
     fn may_accept(&self) -> bool {
         self.handshakes.iter().filter(|h| !h.stranger).count() < MAX_HANDSHAKES
+            && Instant::now() >= self.accept_from
     }
 
     /// Take one connection. Its process is checked before anything is read, so that another one
     /// cannot keep the client out by saying nothing. One a turn: the check reads `/proc`, and the
     /// messages of the client go on in between.
     fn accept(&mut self) {
-        if self.may_accept() {
+        if std::mem::take(&mut self.knocked) {
+            if (self.options.descriptors_low)() {
+                self.accept_from = Instant::now() + TICK;
+                return;
+            }
             let Ok((socket, peer)) = self.listener.accept() else {
                 return;
             };

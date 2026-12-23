@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
+use raa_gateway::metrics;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::refusals::WINDOW;
 use raa_gateway::server::{ServeConfig, serve};
@@ -141,6 +143,7 @@ fn fake_mcp_child() {
                         continue;
                     }
                     "fake_exit" => std::process::exit(3),
+                    "browser_wait_for" => std::thread::sleep(Duration::from_millis(300)),
                     "fake_hang" => std::thread::sleep(Duration::from_secs(20)),
                     _ => {}
                 }
@@ -213,6 +216,7 @@ impl Default for Options {
 
 struct Gateway {
     addr: std::net::SocketAddr,
+    metrics: std::net::SocketAddr,
     tokens: PathBuf,
     audit: PathBuf,
     alice: String,
@@ -279,21 +283,27 @@ impl Gateway {
             shutdown_grace: Duration::from_secs(2),
             max_line: 64 * 1024,
         };
+        let audit_log = Audit::file(&audit)
+            .unwrap()
+            .with_window(options.refusal_window);
+        let audit_log = Arc::new(audit_log);
+        let metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let metrics = metrics_listener.local_addr().unwrap();
+        tokio::spawn(metrics::serve(
+            metrics_listener,
+            audit_log.clone(),
+            Daemon::new(dir.path().join("admin.sock")),
+            options.max_sessions,
+        ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = oneshot::channel();
-        let task = tokio::spawn(serve(
-            config,
-            Audit::file(&audit)
-                .unwrap()
-                .with_window(options.refusal_window),
-            listener,
-            async move {
-                let _ = rx.await;
-            },
-        ));
+        let task = tokio::spawn(serve(config, audit_log, listener, async move {
+            let _ = rx.await;
+        }));
         Self {
             addr,
+            metrics,
             tokens,
             audit,
             alice,
@@ -369,6 +379,12 @@ impl Gateway {
             .await;
         assert_eq!(notified.status, 202);
         (session, pid, info)
+    }
+
+    async fn metrics(&self) -> String {
+        let reply = http(self.metrics, "GET", "/metrics", &[], None).await;
+        assert_eq!(reply.status, 200);
+        reply.text()
     }
 
     fn audit_lines(&self) -> Vec<Value> {
@@ -1773,6 +1789,7 @@ impl Idp {
             subject: subject.into(),
             profile: profile.into(),
             server: None,
+            blocked: false,
         };
         Oidc::new(vec![IssuerSettings {
             name: "idp".into(),
@@ -1782,6 +1799,7 @@ impl Idp {
             jwks_url: None,
             unlock_store: false,
             users: vec![user("alice-id", "alice"), user("bob-id", "bob")],
+            rules: Vec::new(),
         }])
         .unwrap()
     }
@@ -1870,12 +1888,76 @@ async fn access_tokens_select_the_users_profile_and_keep_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn claim_rules_share_a_profile_but_not_a_session() {
+    let idp = Idp::start().await;
+    let settings = format!(
+        "name = \"idp\"\nissuer = \"{}\"\naudiences = [\"mcp-gateway\"]\nrequired_scopes = [\"mcp_passless\"]\n\
+         [[users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n\
+         [[users]]\nsubject = \"mallory-id\"\nblocked = true\n\
+         [[rules]]\nclaims = {{ \"/realm/roles\" = [\"ops\", \"staff\"] }}\nprofile = \"team\"\nshared = true\n\
+         [[rules]]\nclaims = {{ \"/realm/roles\" = \"guest\" }}\nprofile = \"guests\"\nshared = true\n",
+        idp.issuer
+    );
+    let gateway = Gateway::start(Options {
+        oidc: Oidc::new(vec![toml::from_str(&settings).unwrap()]).unwrap(),
+        ..Options::default()
+    })
+    .await;
+    let token = |sub: &str, roles: &[&str]| idp.token(sub, json!({ "realm": { "roles": roles } }));
+    let list = |token: String, session: String| {
+        let gateway = &gateway;
+        async move {
+            let message = tools_list(2);
+            let reply = gateway.post(Some(&token), Some(&session), &message);
+            reply.await.status
+        }
+    };
+
+    let (dave, _, info) = gateway.initialize(&token("dave-id", &["x", "staff"])).await;
+    assert_eq!(info["argv"], "agent mcp playwright --profile team");
+    assert_eq!(info["principal"], "oidc:idp:dave-id");
+    let (erin, _, info) = gateway.initialize(&token("erin-id", &["ops"])).await;
+    assert_eq!(info["argv"], "agent mcp playwright --profile team");
+    assert_eq!(info["principal"], "oidc:idp:erin-id");
+    let (_, _, info) = gateway.initialize(&token("alice-id", &["staff"])).await;
+    assert_eq!(info["argv"], "agent mcp playwright --profile alice");
+
+    // One profile, but each has their own sessions. Another role of the same rule changes nothing.
+    assert_eq!(list(token("erin-id", &["ops"]), dave.clone()).await, 404);
+    assert_eq!(list(token("dave-id", &["ops"]), dave.clone()).await, 200);
+    assert_eq!(list(token("erin-id", &["ops"]), erin).await, 200);
+
+    // Decided again for every request: mapped to something else, or to nothing.
+    assert_eq!(list(token("dave-id", &["guest"]), dave.clone()).await, 404);
+    let refused = |token: String, outcome: &'static str| {
+        let (gateway, dave) = (&gateway, dave.clone());
+        async move {
+            for session in [None, Some(dave.as_str())] {
+                let reply = gateway.post(Some(&token), session, &initialize(1)).await;
+                assert_eq!(reply.status, 403, "{outcome}");
+                assert_eq!(gateway.audit_lines().last().unwrap()["outcome"], outcome);
+            }
+        }
+    };
+    refused(token("dave-id", &["former-staff"]), "unassigned_subject").await;
+    refused(idp.token("dave-id", json!({})), "unassigned_subject").await;
+    refused(token("mallory-id", &["staff"]), "blocked_subject").await;
+    assert_eq!(list(token("dave-id", &["staff"]), dave).await, 200);
+
+    let audit = std::fs::read_to_string(&gateway.audit).unwrap();
+    assert!(audit.contains("\"token_id\":\"oidc:idp:mallory-id\""));
+    assert!(!audit.contains("staff"), "no claim but the subject");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn access_tokens_open_the_users_store_while_they_have_sessions() {
     let idp = Idp::start().await;
     let user = |subject: &str, profile: &str| UserSettings {
         subject: subject.into(),
         profile: profile.into(),
         server: None,
+        blocked: false,
     };
     let gateway = Gateway::start(Options {
         oidc: Oidc::new(vec![IssuerSettings {
@@ -1890,6 +1972,7 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
                 user("mallory-id", "mallory"),
                 user("carol-id", "remote"),
             ],
+            rules: Vec::new(),
         }])
         .unwrap(),
         ..Options::default()
@@ -2244,6 +2327,7 @@ async fn an_unreachable_identity_provider_fails_closed() {
             jwks_url: Some(format!("http://127.0.0.1:{port}/keys")),
             unlock_store: false,
             users: Vec::new(),
+            rules: Vec::new(),
         }])
         .unwrap(),
         ..Options::default()
@@ -2265,11 +2349,20 @@ async fn an_unreachable_identity_provider_fails_closed() {
 async fn abandon(gateway: &Gateway, token: &str) {
     let mut message = initialize(1);
     message["params"]["clientInfo"]["name"] = json!("slow");
-    let body = message.to_string();
+    post_and_leave(gateway, token, "", &message).await;
+}
+
+/// `headers`: more of them, each with its line end.
+async fn post_and_leave(gateway: &Gateway, token: &str, headers: &str, message: &Value) {
+    let headers = format!("{headers}Content-Type: application/json\r\n");
+    send_and_leave(gateway, "POST", token, &headers, &message.to_string()).await;
+}
+
+async fn send_and_leave(gateway: &Gateway, method: &str, token: &str, headers: &str, body: &str) {
     let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
     let request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n{headers}\
+         Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -2302,6 +2395,140 @@ async fn a_client_that_disconnects_while_initializing_does_not_lock_its_token_ou
     abandon(&gateway, &gateway.alice).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     gateway.initialize(&gateway.alice).await;
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_count_even_if_the_client_disconnects() {
+    let gateway = Gateway::start(Options::default()).await;
+    abandon(&gateway, &gateway.alice).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let header = format!("Mcp-Session-Id: {session}\r\n");
+    let wait = call(2, "browser_wait_for", json!({ "time": 1 }));
+    post_and_leave(&gateway, &gateway.alice, &header, &wait).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let text = gateway.metrics().await;
+    for expected in [
+        "raa_gateway_session_starts_total{outcome=\"ok\"} 2",
+        "raa_gateway_requests_total{outcome=\"ok\"} 1",
+        "raa_gateway_request_duration_seconds_count{method=\"tools/call\"} 1",
+        // The two that start a session, one `notifications/initialized` with 202, and the call.
+        "raa_gateway_http_responses_total{code=\"200\"} 3",
+    ] {
+        assert!(
+            text.lines().any(|line| line == expected),
+            "{expected}\n{text}"
+        );
+    }
+    let lines = gateway.audit_lines();
+    let call = lines
+        .iter()
+        .find(|line| line["event"] == "request")
+        .unwrap();
+    assert_eq!(call["tool"], "browser_wait_for");
+
+    // The session ends when its call does.
+    post_and_leave(&gateway, &gateway.alice, &header, &wait).await;
+    send_and_leave(&gateway, "DELETE", &gateway.alice, &header, "").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let text = gateway.metrics().await;
+    let deleted = "raa_gateway_http_responses_total{code=\"204\"} 1";
+    assert!(text.lines().any(|line| line == deleted), "{text}");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_connections_do_not_keep_the_metrics() {
+    let gateway = Gateway::start(Options::default()).await;
+    let mut idle = Vec::new();
+    // More than get a place.
+    for _ in 0..12 {
+        idle.push(TcpStream::connect(gateway.metrics).await.unwrap());
+    }
+    let mut closed = [0; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), idle[0].read(&mut closed));
+    assert_eq!(read.await.unwrap().unwrap(), 0);
+    let text = tokio::time::timeout(Duration::from_secs(10), gateway.metrics()).await;
+    assert!(text.unwrap().contains("raa_gateway_sessions 0"));
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_count_without_naming_anyone() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let alice = Some(gateway.alice.as_str());
+    let of_session = Some(session.as_str());
+    let site = json!({ "url": format!("{PUBLIC_URL}page") });
+    let unknown_method = json!({ "jsonrpc": "2.0", "id": 9, "method": "odd/method" });
+    for body in [
+        call(2, "browser_navigate", site),
+        call(3, "odd_tool", json!({})),
+        unknown_method,
+        tools_list(5),
+    ] {
+        assert_eq!(gateway.post(alice, of_session, &body).await.status, 200);
+    }
+    let (bobs, _, _) = gateway.initialize(&gateway.bob).await;
+    let deleted = gateway
+        .request("DELETE", Some(&gateway.bob), Some(&bobs), None)
+        .await;
+    assert_eq!(deleted.status, 204);
+    let stranger = idp.token("mallory-id", json!({}));
+    for token in [None, Some("raa_wrong"), Some(&stranger)] {
+        gateway.post(token, None, &initialize(1)).await;
+    }
+
+    let text = gateway.metrics().await;
+    for expected in [
+        "raa_gateway_sessions 1",
+        // The tests have no daemon.
+        "passless_up 0",
+        "raa_gateway_sessions_limit 32",
+        "raa_gateway_session_starts_total{outcome=\"ok\"} 2",
+        "raa_gateway_session_ends_total{reason=\"deleted\"} 1",
+        "raa_gateway_requests_total{outcome=\"ok\"} 2",
+        "raa_gateway_refusals_total{reason=\"method_not_allowed\"} 1",
+        "raa_gateway_refusals_total{reason=\"refused\"} 1",
+        "raa_gateway_auth_failures_total{reason=\"unauthorized\"} 1",
+        "raa_gateway_auth_failures_total{reason=\"no_credentials\"} 1",
+        "raa_gateway_http_responses_total{code=\"401\"} 2",
+        "raa_gateway_request_duration_seconds_count{method=\"initialize\"} 2",
+        "raa_gateway_request_duration_seconds_count{method=\"tools/call\"} 1",
+    ] {
+        assert!(
+            text.lines().any(|line| line == expected),
+            "{expected}\n{text}"
+        );
+    }
+    // Users, profiles, tokens, sessions, clients, sites, and what they called.
+    for secret in [
+        "alice",
+        "bob",
+        "mallory",
+        "remote",
+        "other",
+        "raa_",
+        "127.0.0.1",
+        "192.0.2.1",
+        "odd",
+        "browser_",
+        &session,
+        &bobs,
+        &gateway.alice,
+    ] {
+        let named = text.replace("raa_gateway_", "").contains(secret);
+        assert!(!named, "{secret} in\n{text}");
+    }
+    // Not at the address that agents reach.
+    let reply = http(gateway.addr, "GET", "/metrics", &[], None).await;
+    assert_eq!(reply.status, 404);
     gateway.stop().await;
 }
 

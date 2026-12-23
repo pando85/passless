@@ -104,6 +104,7 @@ docker run -d --name "$raa" --network "$net" \
 	-v "$work/config.toml:/etc/passless/config.toml:ro" \
 	-e PASSLESS_ENCRYPTION_KEY="$(openssl rand -base64 32)" -e RAA_GATEWAY_ALLOW_PRIVATE="$rp_id" \
 	-e PASSLESS_AUDIT_STDOUT=true -e RAA_GATEWAY_AUDIT_STDOUT=true -e POD_NAME=smoke-pod \
+	-e RAA_GATEWAY_METRICS_LISTEN=127.0.0.1:9090 \
 	"$image" >/dev/null
 gateway_port=$(docker port "$raa" 8080/tcp | head -n1 | sed 's/.*://')
 rp_port=$(docker port "$rp" 443/tcp | head -n1 | sed 's/.*://')
@@ -148,6 +149,17 @@ RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$devtools_token" RAA_CON
 say "audit"
 docker exec "$raa" cat /data/gateway-audit.jsonl
 docker exec "$raa" passless agent-admin audit verify 2>&1 | tail -n 3 || true
+
+say "metrics"
+metrics=$(docker exec "$raa" node -e 'fetch("http://127.0.0.1:9090/metrics").then(r => r.text()).then(t => console.log(t))')
+grep -v _bucket <<<"$metrics"
+grep -qE '^raa_gateway_session_starts_total\{outcome="ok"\} [1-9]' <<<"$metrics"
+grep -qE '^passless_ceremonies_total\{action="authenticate",result="success"\} [1-9]' <<<"$metrics"
+grep -qE '^passless_browser_starts_total [1-9]' <<<"$metrics"
+if grep -E "smoke|remote|$rp_id" <<<"$metrics"; then
+	echo "unexpected: a metric names a token, profile or site" >&2
+	exit 1
+fi
 
 # Both processes write there, and nothing else does. The last records are out when the
 # container stops, within the 10 s that Compose gives it.

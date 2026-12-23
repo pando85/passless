@@ -10,6 +10,8 @@ const { toolText, evalJson, authenticateFn, browserProcesses } = require('../lib
 const profiles = { agent: { mode: 'same-user', rules: [{ rp: 'rp-a.test', authenticate: 'allow', register: 'deny' }] } };
 /** A browser tool call while the daemon is down must fail within this bound, never wait out a connect timeout. */
 const FAST_MS = 10000;
+/** Playwright MCP's answer when it has not noticed yet that its browser is gone: it asks for a new one from the next call on. */
+const BROWSER_GONE = '### Error\nError: browserBackend.callTool: Target page, context or browser has been closed';
 
 const readLink = p => { try { return fs.readlinkSync(p); } catch { return null; } };
 
@@ -115,6 +117,7 @@ scenario({ id: 'E2E-57', exposeModes: ['port', 'pipe'], relay: true, title: 'age
       const took = Date.now() - t0;
       assert.equal(down.isError, true, `${signal}: a browser tool call must fail while the daemon is down: ${toolText(down).slice(0, 400)}`);
       assert.ok(took < FAST_MS, `${signal}: the failure took ${took} ms`);
+      if (i === 0 && toolText(down).trim() === BROWSER_GONE) continue;
       assert.match(toolText(down), /passless daemon unavailable, retrying/, `${signal}: a clear error: ${toolText(down).slice(0, 600)}`);
       if (i === 0) ctx.t.diagnostic(`${signal}: tool error while the daemon is down (${took} ms): ${toolText(down).split('\n').slice(0, 4).join(' | ')}`);
     }

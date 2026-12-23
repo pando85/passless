@@ -3,6 +3,7 @@
 //! standard output too, for a log collector ([`AuditStdout`]).
 
 use crate::logfile::LogFile;
+use crate::metrics::Metrics;
 use crate::refusals::{Key, Refusals, Suppressed, WINDOW};
 
 use std::io::Write;
@@ -67,6 +68,7 @@ pub struct Audit {
     sink: Mutex<Sink>,
     refusals: Mutex<Refusals>,
     stdout: Option<AuditStdout>,
+    metrics: Metrics,
 }
 
 impl Audit {
@@ -75,6 +77,7 @@ impl Audit {
             sink: Mutex::new(Sink::Stderr),
             refusals: Mutex::new(Refusals::new(WINDOW)),
             stdout: None,
+            metrics: Metrics::default(),
         }
     }
 
@@ -84,6 +87,7 @@ impl Audit {
             sink: Mutex::new(Sink::File(LogFile::open(path, 0)?)),
             refusals: Mutex::new(Refusals::new(WINDOW)),
             stdout: None,
+            metrics: Metrics::default(),
         })
     }
 
@@ -112,6 +116,10 @@ impl Audit {
         self.stdout.as_ref().map(AuditStdout::dropped)
     }
 
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
     pub fn log(
         &self,
         event: Event,
@@ -119,7 +127,7 @@ impl Audit {
         session_id: Option<&str>,
         method: Option<&str>,
         tool: Option<&str>,
-        outcome: &str,
+        outcome: &'static str,
     ) -> bool {
         self.log_with(
             event,
@@ -132,7 +140,8 @@ impl Audit {
         )
     }
 
-    /// Returns whether the event was written: refusals beyond a limit are only counted.
+    /// Returns whether the event was written: refusals beyond a limit are only counted. The metrics
+    /// have them all, and `outcome` as a label: hence `'static`.
     #[allow(clippy::too_many_arguments)]
     pub fn log_with(
         &self,
@@ -141,9 +150,10 @@ impl Audit {
         session_id: Option<&str>,
         method: Option<&str>,
         tool: Option<&str>,
-        outcome: &str,
+        outcome: &'static str,
         extra: Extra<'_>,
     ) -> bool {
+        self.metrics.event(event, outcome);
         if matches!(
             event,
             Event::Refusal | Event::AuthFailure | Event::AuthBackoff
@@ -437,9 +447,9 @@ mod tests {
             AuditStdout::with_output("gateway", "p".repeat(253), output.clone(), MAX_LINE * 8)
                 .unwrap();
         let audit = Audit::file(&path).unwrap().with_stdout(stdout);
-        let long = "\u{1}".repeat(9000);
+        let long: &'static str = "\u{1}".repeat(9000).leak();
         let mut extra = Extra {
-            client: Some(&long),
+            client: Some(long),
             ..Extra::default()
         };
         audit.log(
@@ -450,9 +460,9 @@ mod tests {
             Some("t"),
             "ok",
         );
-        extra.server = Some(&long);
-        let text = Some(long.as_str());
-        audit.log_with(Event::Request, text, text, text, text, &long, extra);
+        extra.server = Some(long);
+        let text = Some(long);
+        audit.log_with(Event::Request, text, text, text, text, long, extra);
         audit.finish();
         assert_eq!(audit.stdout_dropped(), Some(0));
 

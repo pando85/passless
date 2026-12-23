@@ -202,6 +202,99 @@
         "jwksUrl": {
           "type": "string",
           "description": "URL of the keys, found through discovery when empty."
+        },
+        "rules": {
+          "type": "array",
+          "description": "Profiles for users who are not in `users`, by the claims of their tokens. The first that matches decides.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Name of the profile. Several entries may name the same one.",
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+              },
+              "claims": {
+                "type": "object",
+                "description": "Claims a token needs, all of them, each with one of its values.",
+                "minProperties": 1,
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^[^*]+$"
+                    },
+                    {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "pattern": "^[^*]+$"
+                      }
+                    }
+                  ]
+                }
+              },
+              "shared": {
+                "type": "boolean",
+                "description": "Confirms that everyone who matches uses the same passkeys.",
+                "enum": [
+                  true
+                ]
+              },
+              "server": {
+                "type": "string",
+                "description": "Browser MCP server; `gateway.server` when absent.",
+                "enum": [
+                  "playwright",
+                  "chrome-devtools"
+                ]
+              },
+              "rules": {
+                "type": "array",
+                "description": "Sites for this profile only. They belong to the profile, whichever entry holds them: only one of the entries with the same name may set them.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "rpId": {
+                      "type": "string",
+                      "description": "Domain of the site (WebAuthn RP ID), or `*` for every site without its own rule.",
+                      "minLength": 1,
+                      "pattern": "^(\\*|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)$"
+                    },
+                    "authenticate": {
+                      "type": "string",
+                      "description": "Sign in with a passkey.",
+                      "enum": [
+                        "allow",
+                        "deny"
+                      ]
+                    },
+                    "register": {
+                      "type": "string",
+                      "description": "Create a passkey. `request` rules cannot be answered in a container.",
+                      "enum": [
+                        "allow",
+                        "deny"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "rpId"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "name",
+              "claims",
+              "shared"
+            ]
+          }
         }
       }
     },
@@ -431,6 +524,38 @@
           "type": "integer",
           "anyOf": [{ "const": 0 }, { "minimum": 1048576, "maximum": 1099511627776 }],
           "description": "Bytes after which the gateway's audit log is rotated; 0: never."
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Serve Prometheus metrics on a port of their own."
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Create a ServiceMonitor for the Prometheus operator."
+            },
+            "labels": {
+              "type": "object",
+              "description": "Labels by which Prometheus finds it.",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "interval": {
+              "type": "string",
+              "description": "How often to scrape; empty: Prometheus' default.",
+              "pattern": "^([0-9]+(ms|s|m|h))*$"
+            }
+          }
         }
       }
     },
@@ -703,6 +828,13 @@
         "from": {
           "type": "array",
           "description": "Peers that may connect; empty: anyone.",
+          "items": {
+            "type": "object"
+          }
+        },
+        "metricsFrom": {
+          "type": "array",
+          "description": "Peers that may read the metrics; empty: nobody if `from` is set, else anyone. Set it to your Prometheus.",
           "items": {
             "type": "object"
           }

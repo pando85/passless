@@ -127,6 +127,15 @@ fn following_counter(counter: u32) -> u32 {
     counter.saturating_add(1)
 }
 
+/// Why the file of a credential did not open. Only a file that is gone is a credential that does not
+/// exist: one that this process may not read, for example, is a store that does not work.
+fn open_error(error: &std::io::Error) -> soft_fido2::Error {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => soft_fido2::Error::DoesNotExist,
+        _ => soft_fido2::Error::Other,
+    }
+}
+
 /// Trait defining the storage interface for credentials
 ///
 /// Any storage backend must implement this trait.

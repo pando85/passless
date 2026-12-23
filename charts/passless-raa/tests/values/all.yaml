@@ -22,6 +22,9 @@ vault:
   namespace: agents
 caBundle: {configMap: corporate-ca}
 audit: {stdout: true}
+metrics:
+  enabled: true
+  serviceMonitor: {enabled: true, labels: {release: prometheus}, interval: 1m}
 seccomp:
   type: Localhost
   installer: {enabled: true}
@@ -40,6 +43,8 @@ networkPolicy:
   enabled: true
   from:
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agentgateway-system}}
+  metricsFrom:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
   extraEgress:
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault}}}]
       ports: [{port: 8200, protocol: TCP}]

@@ -69,6 +69,22 @@ rules:
     authenticate: allow
 ```
 
+To give one profile, with the same passkeys, to a whole group, use
+[`oidc.rules`](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#one-profile-for-a-group). Not together with
+Vault:
+
+```yaml
+oidc:
+  rules:
+    - name: team
+      claims:
+        /realm_access/roles: [raa-staff, raa-admins]
+      shared: true
+```
+
+Several entries may name the same profile. Sites for that profile only go into the `rules` of one of them: they belong
+to the profile, whichever entry holds them, and so to everyone who gets it.
+
 ## Reading signed-in pages with Firecrawl
 
 `firecrawl.url` and `firecrawl.sites` add a tool that returns pages behind a login as Markdown, read by a
@@ -131,6 +147,10 @@ clients as one, and one client's wrong tokens make all of them wait.
   `audit.stdout: true` also writes both to the pod's standard output for your log collector, which you want to
   keep every line, and without `persistence`. It names users and the sites they sign in to, so it is off by default
   ([details](https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-audit-on-standard-output)).
+
+- **Metrics** for Prometheus: `metrics.enabled`, and `metrics.serviceMonitor` for its operator. They name nobody
+  and need no token; with the network policy, `metricsFrom` says who reads them (nobody, if only `from` is set)
+  ([details](https://github.com/pando85/passless/blob/master/docs/raa/metrics.md)).
 
 There is always one pod: it holds the browser sessions, which end when it is replaced.
 

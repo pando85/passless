@@ -52,6 +52,7 @@ audit_log = "/var/log/raa-gateway/audit.jsonl"
 audit_max_bytes = 52428800       # 50 MiB; 0: never rotated (see below)
 audit_stdout = false             # true: to standard output too, for a log collector
 listen = "127.0.0.1:8080"
+metrics_listen = "127.0.0.1:9090"  # Prometheus metrics at /metrics, without a token; none by default
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900
 max_sessions_per_token = 4       # over it: the longest idle one is replaced
@@ -88,7 +89,8 @@ holds the file's lock for a minute, it goes on in the same file, logs an error a
 A symbolic link or a device is not rotated. Set 0 if
 something else rotates the log. Lines on standard output do not depend on any of this.
 
-`[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md). In the audit
+`[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md), also `[[oidc.rules]]`, which gives
+[one profile to a group](../../docs/raa/oidc.md#one-profile-for-a-group). In the audit
 log its users appear in `token_id` as `oidc:<name>:<subject>`; "token" below means them too.
 
 `--allow-tool [SERVER:]NAME` (`RAA_GATEWAY_ALLOW_TOOLS`, comma-separated) does the same from the
@@ -193,7 +195,7 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   every `[[oidc]]` provider were fetched once. They are fetched at start, and retried until then; while the
   token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
   asked every 5 seconds: `/readyz` changes at once if nobody listens on its socket, and after 90 seconds without an
-  answer, since it may be busy starting a browser. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
+  answer. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
   looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
 - Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the

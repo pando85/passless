@@ -17,16 +17,23 @@ Outside:
   kubectl -n {{ $.Release.Namespace }} exec deploy/{{ $name }} -- raa-gateway token create --id laptop --profile {{ .name }}
 {{- end }}
 {{- end }}
-{{- range .Values.users }}
+{{- range include "passless-raa.profiles" . | fromJsonArray }}
 {{- if not (concat $.Values.rules (.rules | default list)) }}
 
-{{ .name }} has no rules: their agents sign in at every site where they have a passkey, and create none.
+{{ .name }} has no rules: its agents sign in at every site where it has a passkey, and create none.
 {{- end }}
 {{- end }}
 {{- end }}
 {{- if eq .Values.seccomp.type "Unconfined" }}
 
 The container runs without a seccomp profile. For a stricter setup, set seccomp.type=Localhost (see values.yaml).
+{{- end }}
+{{- with .Values.networkPolicy }}
+{{- if and .enabled $.Values.metrics.enabled .from (not .metricsFrom) }}
+
+Nobody can read the metrics yet: networkPolicy.from limits who may connect. Name your Prometheus in
+networkPolicy.metricsFrom.
+{{- end }}
 {{- end }}
 {{- if not .Values.networkPolicy.enabled }}
 

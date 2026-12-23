@@ -66,6 +66,15 @@ struct Setup {
 }
 
 fn start_with(limits: Limits, client_check: ClientCheck, filter: ExtensionCdpFilter) -> Setup {
+    start_short_of_descriptors(limits, client_check, filter, || false)
+}
+
+fn start_short_of_descriptors(
+    limits: Limits,
+    client_check: ClientCheck,
+    filter: ExtensionCdpFilter,
+    descriptors_low: fn() -> bool,
+) -> Setup {
     let (from_daemon, to_browser) = pipe();
     let (from_browser, to_daemon) = pipe();
     let seen = Log::default();
@@ -84,6 +93,7 @@ fn start_with(limits: Limits, client_check: ClientCheck, filter: ExtensionCdpFil
             label: "test".to_string(),
             client_check,
             on_refused: Box::new(move |method| on_refused.lock().unwrap().push(method.into())),
+            descriptors_low,
             limits,
         },
     )
@@ -442,6 +452,37 @@ fn processes_that_may_not_be_the_client_do_not_keep_it_out() {
     call(&mut client, 1, "Browser.getVersion", json!({}));
     assert!(start.elapsed() < HANDSHAKE_TIMEOUT / 2);
     drop(idle);
+}
+
+#[test]
+fn a_connection_waits_while_the_daemon_is_short_of_descriptors() {
+    static LOW: AtomicBool = AtomicBool::new(false);
+    let checked = Arc::new(Mutex::new(0));
+    let checks = Arc::clone(&checked);
+    let setup = start_short_of_descriptors(
+        Limits::default(),
+        Arc::new(move |_, _| {
+            *checks.lock().unwrap() += 1;
+            Ok(())
+        }),
+        ExtensionCdpFilter::new(EXTENSION),
+        || LOW.load(Ordering::Acquire),
+    );
+    let endpoint = setup.relay.endpoint();
+    let mut client = connect(endpoint, None).unwrap();
+    LOW.store(true, Ordering::Release);
+    let waiting = TcpStream::connect(address(endpoint)).unwrap();
+    // The client that is there is served meanwhile.
+    std::thread::sleep(2 * TICK);
+    call(&mut client, 1, "Browser.getVersion", json!({}));
+    assert_eq!(*checked.lock().unwrap(), 1);
+    LOW.store(false, Ordering::Release);
+    let start = Instant::now();
+    while *checked.lock().unwrap() < 2 {
+        assert!(start.elapsed() < WAIT, "it is never accepted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(waiting);
 }
 
 /// Send `message` again and again without reading, until the relay reads no more of it or

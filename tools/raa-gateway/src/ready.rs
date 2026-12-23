@@ -23,8 +23,8 @@ use tokio::net::UnixStream;
 use tokio::time::Instant;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// How long after its last answer a silent daemon counts as dead. It accepts no connection during a
-/// browser launch, whose limits add up to about 85 s, while its other sessions go on.
+/// How long after its last answer a silent daemon counts as dead. Long, as the sessions it has may go
+/// on meanwhile.
 const DAEMON_SILENCE: Duration = Duration::from_secs(90);
 /// How long the token file may take to read.
 const TOKENS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -249,6 +249,7 @@ mod tests {
             jwks_url: None,
             unlock_store: false,
             users: Vec::new(),
+            rules: Vec::new(),
         };
         let oidc = Oidc::new(vec![provider]).unwrap();
         let readiness = readiness();

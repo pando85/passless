@@ -27,6 +27,7 @@ pub mod granted_rules;
 mod grants_invariants;
 pub mod identity;
 pub mod ipc;
+pub mod launched;
 pub mod launcher;
 pub mod lock_order;
 pub mod mcp_clients;

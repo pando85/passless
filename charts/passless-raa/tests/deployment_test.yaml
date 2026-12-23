@@ -64,6 +64,17 @@ tests:
       - contains: {path: 'spec.template.spec.containers[0].env', content: {name: PASSLESS_AUDIT_STDOUT, value: "true"}}
       - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_AUDIT_STDOUT, value: "true"}}
       - contains: {path: 'spec.template.spec.containers[0].env', content: {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}}
+  - it: Serves metrics only when asked
+    template: templates/deployment.yaml
+    asserts:
+      - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_METRICS_LISTEN}, any: true}
+      - lengthEqual: {path: 'spec.template.spec.containers[0].ports', count: 1}
+  - it: Serves metrics on a port of their own
+    template: templates/deployment.yaml
+    set: {metrics.enabled: true}
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_METRICS_LISTEN, value: "0.0.0.0:9090"}}
+      - contains: {path: 'spec.template.spec.containers[0].ports', content: {name: metrics, containerPort: 9090, protocol: TCP}}
   - it: Mounts the password store's keys
     template: templates/deployment.yaml
     set:

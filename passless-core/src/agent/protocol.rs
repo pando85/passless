@@ -3,6 +3,8 @@ use std::fmt;
 
 use super::ids::{CredentialRef, ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId};
 
+use crate::metrics::DaemonMetrics;
+
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
 
@@ -16,9 +18,10 @@ const MAX_START_URL_LEN: usize = 2048;
 
 /// Minor 3 (ADR 0014 amendment section 2.3): `PrincipalRequest::RequestAccess`.
 /// Minor 4: `RequestAccess.account` and `ListCredentials.rp_id` (session account selection).
-/// Minor 5: `BrowserCookies`, and `EnsureBrowser { direct_cdp }` for a pipe-mode profile, which
+/// Minor 5: `ListSessions.after` (pages).
+/// Minor 6: `BrowserCookies`, and `EnsureBrowser { direct_cdp }` for a pipe-mode profile, which
 /// earlier daemons refuse.
-pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
+pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 6 };
 
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_USER_NAME_LEN: usize = 256;
@@ -366,6 +369,9 @@ pub enum AdminRequest {
     ListSessions {
         #[serde(skip_serializing_if = "Option::is_none")]
         profile_id: Option<ProfileId>,
+        /// The last session of the page before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<PrincipalSessionId>,
     },
     ShowSession {
         session_id: PrincipalSessionId,
@@ -465,6 +471,9 @@ pub enum AdminRequest {
     SessionEnd {
         session_id: PrincipalSessionId,
     },
+    /// What the daemon counted since it started. It waits for nothing. A daemon that predates it
+    /// refuses the request as malformed.
+    Metrics,
 }
 
 /// Why a principal session ended, as the daemon that ended it recorded it.
@@ -541,6 +550,7 @@ pub enum AdminResponse {
     GrantedRulesRevoked { revoked: u32 },
     ShutdownAccepted,
     SessionEnd(SessionEndResponse),
+    Metrics(DaemonMetrics),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1034,8 +1044,35 @@ pub struct SessionInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionList {
+    /// Ordered by session ID. A message holds only so many: if the first one has fewer than `total`,
+    /// ask again with `after` until none is returned. Sessions end meanwhile, and `total` with them.
     pub sessions: Vec<SessionInfo>,
+    /// All sessions, not only those of this page.
     pub total: u32,
+}
+
+impl SessionList {
+    /// The sessions after `after` that fit into one message.
+    pub fn page(mut sessions: Vec<SessionInfo>, after: Option<&PrincipalSessionId>) -> Self {
+        /// Left for the rest of the response.
+        const ENVELOPE: usize = 512;
+
+        let total = u32::try_from(sessions.len()).unwrap_or(u32::MAX);
+        sessions.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
+        if let Some(after) = after {
+            sessions.retain(|session| session.session_id.as_str() > after.as_str());
+        }
+        let mut size = ENVELOPE;
+        let fitting = sessions
+            .iter()
+            .take_while(|session| {
+                size += serde_json::to_vec(session).map_or(MAX_MESSAGE_SIZE, |json| json.len() + 1);
+                size <= MAX_MESSAGE_SIZE
+            })
+            .count();
+        sessions.truncate(fitting);
+        Self { sessions, total }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1487,7 +1524,12 @@ impl Validate for AdminRequest {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = Vec::new();
         match self {
-            Self::Ping | Self::Status | Self::Shutdown | Self::AuditStatus | Self::AuditVerify => {}
+            Self::Ping
+            | Self::Status
+            | Self::Shutdown
+            | Self::AuditStatus
+            | Self::AuditVerify
+            | Self::Metrics => {}
             Self::ListCredentials { rp_id } => {
                 if let Some(id) = rp_id {
                     check_str(id, "rp_id", MAX_RP_ID_LEN, &mut errors);
@@ -3740,5 +3782,35 @@ mod tests {
             "expires_in_secs": null, "retry_after_secs": null, "message": "m", "extra": true
         });
         assert!(serde_json::from_value::<AccessRequestStatus>(unknown).is_err());
+    }
+
+    #[test]
+    fn the_pages_of_a_session_list_fit_into_a_message_and_are_complete() {
+        let sessions: Vec<SessionInfo> = (0..500)
+            .map(|pid| SessionInfo {
+                session_id: PrincipalSessionId::new(),
+                profile_id: "a-profile".to_string(),
+                pid,
+                created_at: 1,
+                expires_at: 2,
+                external_principal: None,
+            })
+            .collect();
+        let mut found: Vec<SessionInfo> = Vec::new();
+        loop {
+            let after = found.last().map(|session| session.session_id.clone());
+            let page = SessionList::page(sessions.clone(), after.as_ref());
+            assert_eq!(page.total, 500);
+            let response = AdminResponse::SessionList(page.clone());
+            let frame = ResponseFrame::Admin(AdminResponseFrame::ok(u64::MAX, response));
+            SeqpacketCodec::encode(&frame).expect("a page fits into a message");
+            if page.sessions.is_empty() {
+                break;
+            }
+            found.extend(page.sessions);
+        }
+        let mut pids: Vec<u32> = found.iter().map(|session| session.pid).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, (0..500).collect::<Vec<_>>());
     }
 }

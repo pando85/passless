@@ -262,6 +262,8 @@ fn dispatch_profile(output: OutputFormat, action: &AdminProfileAction) -> Result
                 .take(passless_core::agent::protocol::MAX_USER_TOKEN_LEN as u64 + 2)
                 .read_to_string(&mut token)
                 .map_err(|e| Error::Other(format!("cannot read the token: {e}")))?;
+            // The daemon closes a connection that stays silent, as this one did meanwhile.
+            client = connect_admin_client()?;
             let request = AdminRequest::UnlockProfile {
                 profile_id: parse_profile_id(profile)?,
                 user_token: passless_core::agent::protocol::UserToken::new(token.trim().into()),
@@ -857,6 +859,52 @@ fn dispatch_admin_sessions(output: OutputFormat, action: &AdminSessionsAction) -
     }
 }
 
+/// Every page of the principal sessions. The daemon answers one request on a connection.
+fn list_sessions(
+    client: AdminClient,
+    profile_id: Option<ProfileId>,
+) -> Result<passless_core::agent::SessionList> {
+    let mut client = Some(client);
+    all_sessions(|after| {
+        let mut client = match client.take() {
+            Some(client) => client,
+            None => connect_admin_client()?,
+        };
+        let req = AdminRequest::ListSessions {
+            profile_id: profile_id.clone(),
+            after,
+        };
+        match client
+            .request(req)
+            .map_err(|e| Error::Other(e.to_string()))?
+        {
+            passless_core::agent::AdminResponse::SessionList(page) => Ok(page),
+            _ => Err(Error::Other("unexpected response".to_string())),
+        }
+    })
+}
+
+fn all_sessions(
+    mut page_after: impl FnMut(
+        Option<passless_core::agent::PrincipalSessionId>,
+    ) -> Result<passless_core::agent::SessionList>,
+) -> Result<passless_core::agent::SessionList> {
+    let first = page_after(None)?;
+    let mut complete = first.sessions.len() >= first.total as usize;
+    let mut sessions = first.sessions;
+    while !complete {
+        let after = sessions.last().map(|session| session.session_id.clone());
+        let page = page_after(after)?;
+        complete = page.sessions.is_empty();
+        sessions.extend(page.sessions);
+    }
+    sessions.sort_by(|a, b| {
+        (&a.profile_id, a.created_at, a.pid).cmp(&(&b.profile_id, b.created_at, b.pid))
+    });
+    let total = u32::try_from(sessions.len()).unwrap_or(u32::MAX);
+    Ok(passless_core::agent::SessionList { sessions, total })
+}
+
 /// `agent-admin principals` (formerly `session`): principal sessions.
 fn dispatch_admin_principals(output: OutputFormat, action: &AdminPrincipalsAction) -> Result<()> {
     let mut client = connect_admin_client()?;
@@ -888,31 +936,25 @@ fn dispatch_admin_principals(output: OutputFormat, action: &AdminPrincipalsActio
         }
         AdminPrincipalsAction::List { profile } => {
             let profile_id = profile.as_deref().map(parse_profile_id).transpose()?;
-            let req = AdminRequest::ListSessions { profile_id };
-            let resp = client
-                .request(req)
-                .map_err(|e| Error::Other(e.to_string()))?;
-            match resp {
-                passless_core::agent::AdminResponse::SessionList(list) => match output {
-                    OutputFormat::Json => admin_output_json(&list),
-                    OutputFormat::Plain => {
-                        println!("total: {}", list.total);
-                        for s in &list.sessions {
-                            match &s.external_principal {
-                                Some(external) => println!(
-                                    "  {} profile={} pid={} external_principal={}",
-                                    s.session_id, s.profile_id, s.pid, external
-                                ),
-                                None => println!(
-                                    "  {} profile={} pid={}",
-                                    s.session_id, s.profile_id, s.pid
-                                ),
-                            }
+            let list = list_sessions(client, profile_id)?;
+            match output {
+                OutputFormat::Json => admin_output_json(&list),
+                OutputFormat::Plain => {
+                    println!("total: {}", list.total);
+                    for s in &list.sessions {
+                        match &s.external_principal {
+                            Some(external) => println!(
+                                "  {} profile={} pid={} external_principal={}",
+                                s.session_id, s.profile_id, s.pid, external
+                            ),
+                            None => println!(
+                                "  {} profile={} pid={}",
+                                s.session_id, s.profile_id, s.pid
+                            ),
                         }
-                        Ok(())
                     }
-                },
-                _ => Err(Error::Other("unexpected response".to_string())),
+                    Ok(())
+                }
             }
         }
         AdminPrincipalsAction::Revoke {
@@ -1355,6 +1397,40 @@ mod tests {
             credential_ref: credential.map(str::to_string),
             source: None,
         }
+    }
+
+    /// Sessions that end between two pages make `total` smaller, not the list shorter.
+    #[test]
+    fn sessions_that_end_do_not_cut_the_list_short() {
+        use passless_core::agent::{PrincipalSessionId, SessionInfo, SessionList};
+
+        const PAGE: usize = 10;
+        let mut live: Vec<PrincipalSessionId> =
+            (0..45).map(|_| PrincipalSessionId::new()).collect();
+        live.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let list = all_sessions(|after| {
+            if after.is_some() {
+                // The first ones, which were listed already.
+                live.drain(..5);
+            }
+            let after = after.as_ref().map_or("", |id| id.as_str());
+            let sessions = live.iter().filter(|id| id.as_str() > after).take(PAGE);
+            Ok(SessionList {
+                sessions: sessions
+                    .map(|id| SessionInfo {
+                        session_id: id.clone(),
+                        profile_id: "p".into(),
+                        pid: 1,
+                        created_at: 0,
+                        expires_at: 0,
+                        external_principal: None,
+                    })
+                    .collect(),
+                total: live.len() as u32,
+            })
+        })
+        .unwrap();
+        assert_eq!(list.sessions.len(), 45);
     }
 
     #[test]

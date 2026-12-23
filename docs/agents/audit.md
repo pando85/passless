@@ -140,8 +140,11 @@ profile-wide cooldown). The reasons of a refused pre-request (see [Asking in adv
 are `not_requestable` (the live rules do not resolve the action at the site to `request`, or this session
 does not own the browser), `pre_request_rate_limited` (the session has a request pending or asked too
 often) and `pre_request_not_enabled` (the profile does not list the action in `pre_request_actions`).
-`headless` is a `request` (a ceremony or a pre-request) refused by an agents-only daemon, which has no
-human to ask and shows no prompt (see [Agents-only daemon](operations.md#agents-only-daemon)). A page can loop a
+`credential_unavailable` (result `error`) is a sign-in that failed because the passkey store did not answer or
+could not read a passkey. With `credential_not_match` and `allow_credentials_mismatch` (result `denied`) the store
+answered: it has no passkey that this sign-in may use, or several and no rule to choose one. `headless` is a
+`request` (a ceremony or a pre-request) refused by an agents-only daemon, which has no human to ask and shows no
+prompt (see [Agents-only daemon](operations.md#agents-only-daemon)). A page can loop a
 refused request, so refusals are coalesced per session, RP, action and reason: the first 16 in a
 60 second window are written in full, and the rest are counted. The count is written as one
 `policy.deny` with `suppressed` set to the number of refusals it stands for (its `origin` fields are
