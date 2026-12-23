@@ -112,8 +112,9 @@ name resolves to may be:
 - the gateway host: loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local
   (`169.254.0.0/16`, `fe80::/10`), `localhost` and `*.localhost`;
 - private: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7` and the other networks
-  outside the public Internet (`192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/3`, `fec0::/10`, `ff00::/8`), unless
-  `allow_private` lists the address, its network, or the host name (which includes its subdomains).
+  outside the public Internet (`192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/3`, `fec0::/10`, `ff00::/8`), and
+  Azure's platform address (`168.63.129.16`), unless `allow_private` lists the address, its network, or the host
+  name (which includes its subdomains).
 
 Any spelling counts (numeric, hex or short IPv4, IPv4 inside IPv6, trailing dots, case, user info). A name
 that does not resolve passes; one whose lookup takes over 3 seconds is refused.
@@ -170,8 +171,20 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   or non-Bearer credentials do not count. IPv6 clients are grouped by /64. `X-Forwarded-For` is used only when the
   connection comes from a `trusted_proxies` address (the rightmost untrusted address is the
   client). At most 4096 clients are tracked; when full, the stalest entry is dropped first. The
-  audit log records `auth_failure` (with `client`) and `auth_backoff` (`blocked` when a wait
+  audit log records `auth_failure` (with `client`; `no_credentials` or `unauthorized`) and `auth_backoff` (`blocked` when a wait
   starts, `throttled` on its first refused request).
+- Refusals cannot fill the audit log. Per minute it gets at most:
+  - 30 lines for requests without a token, 30 for wrong tokens and 30 for `auth_backoff`, all clients together;
+  - 60 lines for each user that a token proved, for the first 50 such users with a refusal;
+  - within these, 10 lines with the same event, outcome, client and user, or 30 `refusal` lines with the same
+    outcome in one session;
+  - and one line for each of the first 10 tool names refused to each of these users, also past the other limits.
+
+  The rest, and all those of further users, are counted: when the minute is over, and when the gateway stops, lines
+  with `suppressed` say how many.
+  A count has the event, the outcome and the user, but no method and no tool; it has the client and the session only if a
+  refusal like it was written. After 1,000 counts in a minute, new users are counted together, without a name.
+  If the gateway is killed, the counts of the last minute are lost. Requests are answered all the same.
 
 ## Client compatibility
 

@@ -138,6 +138,16 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH="$GITHUB_WORKSPACE/target/agent-e2e-cache/ms-playwright" \
             node node_modules/playwright-core/cli.js install --with-deps chromium
 
+      - name: Install Vault (E2E-84)
+        env:
+          VERSION: 2.2.3
+          SHA256: 20510e55f84c231b78d216539fa0fc8e0116ce1e67ddd6b0f6d57eb730fc3216
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/vault.zip" "https://releases.hashicorp.com/vault/$VERSION/vault_${VERSION}_linux_amd64.zip"
+          echo "$SHA256  $RUNNER_TEMP/vault.zip" | sha256sum -c
+          sudo unzip -q "$RUNNER_TEMP/vault.zip" vault -d /usr/local/bin
+          vault version
+
       - name: Run agent E2E (CI subset)
         run: make test-agent-e2e
 
@@ -402,6 +412,53 @@ jobs:
         if: failure()
         run: sudo dmesg 2>/dev/null | grep -i 'apparmor=.*DENIED' | tail -n 40 || true
 
+  # The arm64 image, whose Chromium is another build: a sign-in and the browser policy. The backends and the
+  # chart do not depend on the architecture, so the job above tests them for both.
+  raa-image-arm64:
+    name: RAA image (linux/arm64, smoke test)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Allow unprivileged user namespaces (Chromium sandbox in the container)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the image (not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: contrib/raa/Dockerfile
+          platforms: linux/arm64
+          build-args: |
+            REVISION=${{ github.sha }}
+          tags: passless-raa:smoke
+          load: true
+          push: false
+          cache-from: type=gha,scope=raa-linux-arm64
+          cache-to: type=gha,scope=raa-linux-arm64,mode=max
+
+      - name: Build the test relying party
+        run: docker build -q -f contrib/raa/smoke/rp.Dockerfile -t passless-raa-smoke-rp:smoke .
+
+      - name: Smoke test (local backend)
+        env:
+          SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke.sh
+
+      - name: Show AppArmor denials
+        if: failure()
+        run: sudo dmesg 2>/dev/null | grep -i 'apparmor=.*DENIED' | tail -n 40 || true
+
   # Release: one image per platform on a native runner, pushed by digest, then one multi-platform
   # index with the version tags, signed by digest (keyless: GitHub OIDC, Sigstore).
   # Built without the test job's cache: that job runs third-party code, and what is signed must not
@@ -410,7 +467,7 @@ jobs:
   # (Renovate keeps the digests and the version comments current).
   raa-image-build:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [fmt, clippy, agent-validation, agent-e2e, agent-fuzz, build, raa-image]
+    needs: [fmt, clippy, agent-validation, agent-e2e, agent-fuzz, build, raa-image, raa-image-arm64]
     strategy:
       fail-fast: true
       matrix:
