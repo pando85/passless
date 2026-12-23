@@ -319,8 +319,8 @@ fn holder_request_access(
     }
 }
 
-/// `ListCredentials { rp_id }` over this session's capability: the accounts this profile may sign
-/// in as at `rp_id`.
+/// `BrowserCookies { url }` over this session's capability: the cookies this profile's browser
+/// sends to `url`.
 fn holder_cookies(profile: &str, url: String) -> HolderMessage {
     let result = resolve_runtime_base()
         .and_then(|base| PrincipalClient::connect_launched(&base, profile))
@@ -335,7 +335,8 @@ fn holder_cookies(profile: &str, url: String) -> HolderMessage {
     }
 }
 
-
+/// `ListCredentials { rp_id }` over this session's capability: the accounts this profile may sign
+/// in as at `rp_id`.
 fn holder_list_accounts(profile: &str, rp_id: String) -> HolderMessage {
     // The daemon answers for the session's own profile; the id only names it.
     let profile_id = match ProfileId::new(profile) {
@@ -2567,7 +2568,6 @@ mod tests {
                 .all(|call| call.starts_with("cookies@") && call.ends_with(url))
         );
     }
-
 
     /// A holder of protocol 1 (an older passless under a running MCP server, or the reverse) is
     /// refused for good with a message that says what to do; so is a foreign Unix user.
