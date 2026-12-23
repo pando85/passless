@@ -4079,58 +4079,16 @@ impl AgentRuntime {
         &self,
         credential_ref: &passless_core::agent::CredentialRef,
     ) -> Result<AdminResponse, ProtocolError> {
-        for profile in self.profiles.values() {
-            if profile.mode != AgentMode::Isolated {
-                continue;
-            }
-
-            let _op = super::lock_order::lock(
-                &profile.operation_lock,
-                super::lock_order::LockLevel::Operation,
-            );
-
-            let mut storage = super::lock_order::lock(
-                &profile.credential_storage,
-                super::lock_order::LockLevel::Storage,
-            );
-
-            let found = find_credential_by_ref(&mut **storage, credential_ref).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!(
-                        "failed to read the credential store of profile '{}': {}",
-                        profile.profile_id, e
-                    ),
-                    RecommendedAction::Retry,
-                )
-            })?;
-            let Some(cred) = found else {
-                continue;
-            };
-            storage.delete(&cred.id).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to delete credential: {}", e),
-                    RecommendedAction::Retry,
-                )
-            })?;
-
-            let delete_event = super::audit_events::AdminCredentialDeleteBuilder::new(
-                profile.profile_id.clone(),
-                credential_ref.clone(),
-                &cred.rp.id,
-            )
-            .build();
-            let _ = self.audit_gate.record(delete_event);
-
-            return Ok(AdminResponse::Deleted);
-        }
-
-        Err(ProtocolError::new(
-            ErrorCode::NotFound,
-            "credential not found in any isolated profile",
-            RecommendedAction::FixRequest,
-        ))
+        let isolated = self
+            .profiles
+            .values()
+            .filter(|profile| profile.mode == AgentMode::Isolated);
+        let stores = isolated.map(|profile| ProfileStore {
+            profile_id: &profile.profile_id,
+            operation_lock: &profile.operation_lock,
+            storage: &profile.credential_storage,
+        });
+        delete_credential(stores, &self.audit_gate, credential_ref)
     }
 
     fn handle_admin_rename_credential(
@@ -5236,6 +5194,68 @@ impl PrincipalHandler for AgentRuntime {
     }
 }
 
+/// The credentials of one profile, with their locks in the order to take them.
+struct ProfileStore<'a> {
+    profile_id: &'a ProfileId,
+    operation_lock: &'a Mutex<()>,
+    storage: &'a Mutex<Box<dyn CredentialStorage>>,
+}
+
+/// Delete a credential from the first of `stores` that has it. One that cannot be read does not keep the
+/// others from being searched, and is the error if none has it: it may be there.
+fn delete_credential<'a>(
+    stores: impl Iterator<Item = ProfileStore<'a>>,
+    audit_gate: &AuditGate,
+    credential_ref: &passless_core::agent::CredentialRef,
+) -> Result<AdminResponse, ProtocolError> {
+    use super::lock_order::{LockLevel, lock};
+
+    let mut unreadable = None;
+    for store in stores {
+        let _op = lock(store.operation_lock, LockLevel::Operation);
+        let mut storage = lock(store.storage, LockLevel::Storage);
+        let cred = match find_credential_by_ref(&mut **storage, credential_ref) {
+            Ok(Some(cred)) => cred,
+            Ok(None) => continue,
+            Err(e) => {
+                let message = format!(
+                    "failed to read the credential store of profile '{}': {e}",
+                    store.profile_id
+                );
+                warn!("{message}");
+                unreadable.get_or_insert(message);
+                continue;
+            }
+        };
+        storage.delete(&cred.id).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                format!("failed to delete credential: {e}"),
+                RecommendedAction::Retry,
+            )
+        })?;
+
+        let delete_event = super::audit_events::AdminCredentialDeleteBuilder::new(
+            store.profile_id.clone(),
+            credential_ref.clone(),
+            &cred.rp.id,
+        )
+        .build();
+        let _ = audit_gate.record(delete_event);
+
+        return Ok(AdminResponse::Deleted);
+    }
+
+    Err(match unreadable {
+        Some(message) => ProtocolError::new(ErrorCode::Internal, message, RecommendedAction::Retry),
+        None => ProtocolError::new(
+            ErrorCode::NotFound,
+            "credential not found in any isolated profile",
+            RecommendedAction::FixRequest,
+        ),
+    })
+}
+
 /// The credential of `storage` whose reference is `credential_ref`. `DoesNotExist` ends the
 /// iteration (an empty store has no first credential); any other storage error is returned, never
 /// mistaken for "not found".
@@ -5632,6 +5652,46 @@ mod tests {
             find_credential_by_ref(&mut broken, &reference),
             Err(soft_fido2::Error::Other)
         ));
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_does_not_keep_a_credential_of_another_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_gate, audit_dir) = lease_audit_gate(dir.path());
+        let credential = crate::storage::local::tests::credential(1);
+        let reference = passless_core::agent::CredentialRef::with_default_domain(&credential.id);
+        let mut local =
+            crate::storage::LocalStorageAdapter::new(dir.path().join("credentials")).unwrap();
+        local
+            .write(crate::storage::credential_ref(&credential))
+            .unwrap();
+        let broken: Box<dyn CredentialStorage> = Box::new(FailingStorage { empty: false });
+        let profiles = [("a", broken), ("b", Box::new(local))].map(|(name, storage)| {
+            let id = ProfileId::new(name).unwrap();
+            (id, Mutex::new(()), Mutex::new(storage))
+        });
+        let delete = |count| {
+            let stores = profiles[..count]
+                .iter()
+                .map(|(id, lock, storage)| ProfileStore {
+                    profile_id: id,
+                    operation_lock: lock,
+                    storage,
+                });
+            delete_credential(stores, &audit_gate, &reference)
+        };
+
+        assert_eq!(delete(0).unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(delete(2).unwrap(), AdminResponse::Deleted);
+        assert_eq!(profiles[1].2.lock().unwrap().count_credentials(), 0);
+        let deletes = lease_records(&audit_dir, "admin.credential_delete");
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0]["profile_id"], "b");
+
+        // Now nobody has it, or "a" does.
+        let error = delete(2).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.message.contains("profile 'a'"), "{}", error.message);
     }
 
     // --- P5: reload re-reads and validates the configuration file (ADR 0014 section 6.4) ---
