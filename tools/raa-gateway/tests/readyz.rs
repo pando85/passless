@@ -112,7 +112,9 @@ impl Idp {
                 subject: "alice-id".into(),
                 profile: "alice".into(),
                 server: None,
+                blocked: false,
             }],
+            rules: Vec::new(),
         }])
         .unwrap()
     }

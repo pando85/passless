@@ -99,6 +99,10 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - name: RAA_GATEWAY_METRICS_LISTEN
+              value: 0.0.0.0:9090
+            {{- end }}
             {{- if .Values.caBundle.configMap }}
             - name: SSL_CERT_FILE
               value: /etc/passless-ca/{{ .Values.caBundle.key }}
@@ -130,6 +134,11 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+            {{- end }}
           startupProbe:
             httpGet:
               path: /healthz

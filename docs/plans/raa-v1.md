@@ -326,6 +326,7 @@ V1-G gate results so far:
 | arm64 image (`contrib/raa/smoke.sh` on an arm64 runner, in CI) | pass, incl. the Chromium policy; the test fails without it |
 | Multi-user with Vault (E2E-84) | pass with a real Vault and a stand-in identity provider: two users sign in with their own passkeys after a daemon restart |
 | Chart on kind with several users (`charts/passless-raa/tests/e2e-multi-user.sh`) | pass with Kanidm and Vault behind a private CA: agents in a pod sign in through the `Service`, neither user can use the other's passkeys or session, an unlisted user is refused, and a new pod without a volume finds the passkeys |
+| Cross-user grants and `passless_scrape` (E2E-85, E2E-81/cross-user) | pass: a user cannot use, see or withdraw another's grants and requests, nor read a page with another's session. Grants are tested next to a human authenticator, as in the container nobody can approve a request; Firecrawl is a stand-in |
 | OIDC refusals (gateway tests) | pass: wrong issuer, audience, scope, signature and algorithm, expired token, unlisted subject |
 | Security review | 1 critical (agent reaching the loopback CDP port through the browser), 1 high (Playwright `filename` writes under `/data`), 1 medium, 6 low: all fixed or documented in [RAA security](../raa/security.md) |
 | Security review of 0.32.0 | 2 medium, 6 low: fixed (#729, #730, #731, #733, #734) or documented (#737) |
@@ -339,8 +340,6 @@ Open before tagging:
 - V1-O.
 - The full E2E matrix (`make test-agent-e2e-full`) on the release candidate. The results above are of the CI subset.
 - A security review of the changes since 0.32.0 as a whole.
-- Cross-user tests for two items of the gate: grants, and `passless_scrape` with another user's session. Passkeys
-  and gateway sessions are tested. In the container nobody can approve a request, so no grant is made there.
 - Cursor in the manual client matrix.
 
 Known V1 limitations: the browser runs as the daemon's UID; the gateway checks only the URL of a navigation call, so a redirect, or a name that resolves differently for the browser, gets past it; `pass` concurrency races documented in `contrib/raa/README.md`.

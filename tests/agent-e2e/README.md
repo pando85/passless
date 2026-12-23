@@ -192,6 +192,7 @@ whether a human node appeared anyway.
 | E2E-82 | Two people in one agents-only daemon: same-user profiles `alice` and `bob` with their own `storage` register at the same RP; each passkey is in its own store and the daemon's backend stays empty; each discoverable sign-in (`single`) finds only its own passkey; signing in with the other's credential is a `NotAllowedError` and an audited deny; `passless_list_accounts` returns the own account only and the other's reference is a `bad_request` (port). E2E-82/refused: the same profile without `--agents-only` refuses to start |
 | E2E-83 | `PASSLESS_ENCRYPTION_KEY` with a profile's own `local` store: the passkey file is ciphertext without the account name; no process has the key in its environment; it signs in after a daemon restart; with another key the daemon refuses to start |
 | E2E-84 | Multi-user sign-in with `storage.vault`: a real Vault (`vault` binary, else skipped), an identity provider and two users with only their OIDC tokens through `raa-gateway`. Each creates a passkey, which lands encrypted in their own Vault folder; after a daemon restart each signs in with their own; a repeated sign-in reads nothing from Vault; the store locks with the last session; a user unknown to Vault gets no session; no process has the key and no log has a token. `/two-daemons`: two daemons and gateways on one Vault sign in with one passkey, in turns and at once, and never use a counter twice |
+| E2E-86 | Claim rules of `raa-gateway` (`[[oidc.rules]]`), with a stand-in identity provider: two people of a group share the profile `team`; one creates its passkey and both sign in with it, each in their own session and under their own name in the daemon's audit; a listed user of that group keeps their own profile and cannot use the team's passkey, nor the team hers; without the claim, blocked, or with another's session nobody gets in |
 
 ## Agent-browser easy path (P10b)
 
@@ -238,6 +239,14 @@ refusal; an `initialize` advertising roots, sampling and elicitation still opens
 E2E-81 (ADR 0015, Firecrawl): with `[agents.firecrawl]` the gateway lists `passless_scrape`; it is refused before a sign-in,
 at a site outside `sites` and at local URLs without a request to Firecrawl; after a passkey sign-in it returns the private
 page, and the session cookie reaches Firecrawl only, never the result, the gateway's log or its audit.
+E2E-81/cross-user: tokens `alice` and `bob` with their own profiles and stores, in one agents-only daemon; `bob`'s
+`passless_scrape` finds no session at a site where only `alice` has signed in, and is refused at a site only her profile allows,
+and is refused with `alice`'s session ID, all with no request to Firecrawl; once both have signed in, each scrape sends its own
+user's cookie and returns their page.
+E2E-85: tokens `alice` and `bob` with the same `request` rules, in one daemon and gateway. An approval for `alice` does not let
+`bob` sign in, and his requests get prompts and answers of their own; his deny, his cooldown and the end of his session leave
+her pending request alone; his registration does not use the one she holds an approval for; his token with her session ID asks for
+nothing. E2E-85/revoke: both hold a grant for the same site; revoking one leaves the other signing in without a prompt, both ways.
 
 ## Expected failures
 

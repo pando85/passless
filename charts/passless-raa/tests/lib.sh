@@ -54,6 +54,8 @@ create_cluster() {
 create_namespace() {
 	kubectl create namespace "$1" >/dev/null
 	namespaces+=("$1")
+	# A moment later, and until then no pod can be created.
+	kubectl -n "$1" wait --for=create serviceaccount/default --timeout=30s >/dev/null
 }
 
 # forward NAMESPACE RESOURCE PORT: port-forward in the background; sets `port`, the local one, and

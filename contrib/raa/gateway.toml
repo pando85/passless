@@ -21,6 +21,9 @@ audit_max_bytes = 52428800
 # Write it to standard output too, for a log collector (docs/raa/security.md).
 # audit_stdout = true
 
+# Prometheus metrics at /metrics, without a token: do not publish this port (docs/raa/metrics.md).
+# metrics_listen = "0.0.0.0:9090"
+
 # Browser MCP server of the tokens that do not name one (`token create --server`):
 # "playwright" (@playwright/mcp) or "chrome-devtools" (chrome-devtools-mcp).
 server = "playwright"
