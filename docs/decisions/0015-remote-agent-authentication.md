@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-09
 - **Decision owners:** Passless maintainers
-- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented; OIDC behind an MCP gateway (4a) and a credential store per user (8a) in progress; see [RAA V1](../plans/raa-v1.md). Process separation and the rest of phases 4 and 8 are planned in [RAA V2](../plans/raa-v2.md)
+- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented; so are OIDC behind an MCP gateway (4a), signed-in scraping (7a), a credential store per user (8a), and encrypted stores and Vault; the Kubernetes chart is in review; see [RAA V1](../plans/raa-v1.md). Process separation and the rest of phases 4 and 8 are planned in [RAA V2](../plans/raa-v2.md)
 
 ## Context
 
@@ -292,12 +292,12 @@ Phase numbers name the work; the order is the one of this table.
 | Done | 1. Headless mode | Agents-only daemon: no UHID device, no D-Bus; escalation fails closed. | Existing agent E2E scenarios pass without UHID and without a notification server. |
 | Done | 2. Remote identity | Static tokens, token administration and audit; the gateway asserts the token as the session's external principal over the administrative interface. | A token maps to the right profile; missing, wrong and revoked tokens are refused; the daemon audit names the token on every record of its sessions. |
 | Done | 3. MCP gateway | Host browser MCP servers over HTTP behind the gateway, with a tool allowlist; container packaging. | **MVP:** a remote MCP client signs in with an existing passkey; policy and audit apply. |
-| Now | 4a. OIDC behind an MCP gateway | Validate the forwarded access token: JWKS, issuer, audience, expiry, scope; listed subjects. | Two users connect through a real MCP gateway, each with their own profile; every invalid token is refused; a refresh keeps the browser. |
-| Now | 8a. Store per user | A credential store per `same-user` profile in agents-only mode. | Negative tests: no user can reach another's passkeys, sessions or grants through the gateway. |
-| Now | 7a. Signed-in scraping | `passless_scrape` through Firecrawl for listed sites. | The page text is returned; no cookie reaches the agent, a log or another host. |
-| Now | Encrypted stores and Vault (V1-N) | One envelope for `local` and Vault KV v2; Vault unlocked by the user's login. | A copied volume, or a user's token used directly against Vault, yields no passkey. |
+| Done | 4a. OIDC behind an MCP gateway | Validate the forwarded access token: JWKS, issuer, audience, expiry, scope; listed subjects. | Two users connect through a real MCP gateway, each with their own profile; every invalid token is refused; a refresh keeps the browser. |
+| Done | 8a. Store per user | A credential store per `same-user` profile in agents-only mode. | Negative tests: no user can reach another's passkeys, sessions or grants through the gateway. |
+| Done | 7a. Signed-in scraping | `passless_scrape` through Firecrawl for listed sites. | The page text is returned; no cookie reaches the agent, a log or another host. |
+| Done | Encrypted stores and Vault (V1-N) | One envelope for `local` and Vault KV v2; Vault unlocked by the user's login. | A copied volume, or a user's token used directly against Vault, yields no passkey. |
 | Next | One-way sync (V1-O) | The user's client pushes chosen passkeys to the gateway. | A passkey made on a desktop signs in remotely; an agent's token can neither push nor read one. |
-| Next | Kubernetes chart (V1-H) | One pod: single-user, or multi-user listing its users. | Both modes install on kind and pass the smoke checks; the multi-user one passes the cross-user tests. |
+| Now | Kubernetes chart (V1-H) | One pod: single-user, or multi-user listing its users. | Both modes install on kind and pass the smoke checks; the multi-user one passes the cross-user tests. |
 | Next | Process separation (V2-B, V2-C) | Pipe-mode CDP behind a filtering relay; a UID per user's browser; own network namespace. | From a browser's UID, every store, the administrative socket and other browsers are unreachable. |
 | Next | 4b. Identity without listed subjects | Claim and group rules, workload identity, RFC 9728 metadata, token exchange. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
 | Next | 9a. Metrics (V2-E) | Prometheus metrics of the gateway and the daemon on their own port; `ServiceMonitor`, alerts and a dashboard in the chart. | A scrape on kind shows a sign-in, a refusal and a failed login; no metric names a user, a site or a session. |
@@ -308,7 +308,7 @@ Phase numbers name the work; the order is the one of this table.
 | Later | 6. Password and TOTP | Credential providers and policy for passwords and TOTP; broker-controlled login context; Password Store interoperability. | Authorized password and TOTP login without exposing secrets to the agent. |
 | Later | 7b. Platform | Remote approvals, management API, dynamic provisioning, further consumers. | A platform such as Forkline provisions instances and approves escalations remotely. |
 
-Phases 1–3 form the remote passkey MVP. V1 adds the "Now" rows, sync and the chart; V2
+Phases 1–3 form the remote passkey MVP. V1 adds the rows from 4a to the chart; V2
 is the remaining "Next" rows. Cross-user negative tests are a release gate from V1
 on. 8c needs process separation first: it lets anyone the IdP accepts into the
 instance, and the daemon must learn to add profiles without a restart.

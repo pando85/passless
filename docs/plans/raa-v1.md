@@ -92,7 +92,7 @@ remote agent ─Bearer─▶ raa-gateway ─────────────
 
 ## V1-H. Kubernetes (Helm chart)
 
-- Chart in `contrib/raa/chart/`, published on tags as `oci://ghcr.io/pando85/charts/passless-raa`,
+- Chart in `charts/passless-raa/`, published on tags as `oci://ghcr.io/pando85/charts/passless-raa`,
   signed like the image.
 - One `Deployment`, `replicas: 1`, strategy `Recreate`: gateway sessions are in memory, `/data` is
   `ReadWriteOnce`, and two pods would race on the `pass` git remote.
@@ -117,7 +117,7 @@ remote agent ─Bearer─▶ raa-gateway ─────────────
 - Liveness and readiness on `/healthz`.
 - CI: `helm lint`, template tests, and an install on kind that runs the `smoke.sh` checks through the
   `Service`.
-- `docs/raa/kubernetes.md`: install, the node requirements, the token workflow (below), in-cluster
+- The chart's README: install, the node requirements, the token workflow (below), in-cluster
   agent configuration, upgrades and backups of the PVC.
 
 **Tokens from a Secret.** The operator runs `raa-gateway token create` against a local file and
@@ -214,7 +214,7 @@ In progress on `feat/agent-profile-storage`.
 
 ## V1-M. Signed-in pages through Firecrawl
 
-Implemented on `feat/firecrawl-signed-in-scrape`: `passless_scrape` reads one page as Markdown with
+Implemented: `passless_scrape` reads one page as Markdown with
 the browser's session, for sites the operator lists. The agent never sees the session. It stores
 nothing and needs no session broker, which stays in phase 5. In a shared instance, whoever runs
 Firecrawl can see every user's sessions.
@@ -311,8 +311,8 @@ V1-N ─▶ V1-O ─────────────────────
 
 ## Status
 
-V1-A to V1-F are implemented and merged (#677). V1-K to V1-N are implemented and in review: #713 (K),
-#714 (L), #715 (M), #717 and #718 (N). V1-H to V1-J and V1-O are planned. V1-G gate results so far:
+V1-A to V1-F are implemented and merged (#677). V1-K to V1-N too: #713 (K), #714 (L),
+#715 (M), #717 and #718 (N). V1-H is in review: #723. V1-I, V1-J and V1-O are planned. V1-G gate results so far:
 
 | Check | Result |
 |---|---|
@@ -321,11 +321,13 @@ V1-A to V1-F are implemented and merged (#677). V1-K to V1-N are implemented and
 | `contrib/raa/smoke.sh`, `smoke-pass.sh`, `smoke-compose.sh` | pass, incl. 120 browser-escape checks (direct and through redirects) |
 | Multi-user with Vault (E2E-84) | pass with a real Vault and a stand-in identity provider: two users sign in with their own passkeys after a daemon restart |
 | Security review | 1 critical (agent reaching the loopback CDP port through the browser), 1 high (Playwright `filename` writes under `/data`), 1 medium, 6 low: all fixed or documented in [RAA security](../raa/security.md) |
+| Kanidm, agentgateway and Vault (`contrib/raa/smoke-oidc.sh`) | pass with the published 0.31.0 image: two users sign in through the MCP gateway, neither can use the other's passkeys or session |
 | Claude Code | `initialize` and `tools/list` over HTTP verified; tool calls through a real client still manual |
 
 Open before tagging:
 
-- V1-H to V1-O.
+- V1-H, V1-I, V1-J and V1-O.
+- V1-H on kind with several users: its test has one.
 - ADR 0015 acceptance.
 - First tag run of the image publishing jobs (push by digest, manifest, attestations, signature) and an arm64 smoke run, including the Chromium policy path of the arm64 browser.
 - Manual client matrix (Claude Code tool calls, Cursor, opencode), plus an agent in the same cluster
