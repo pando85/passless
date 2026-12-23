@@ -557,14 +557,80 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
         printed["oidc"][0]["users"][0]["profile"].as_str(),
         Some("alice")
     );
-    std::fs::write(&config, text.replace("https:", "http:")).unwrap();
+    assert!(printed["oidc"][0].get("rules").is_none(), "{printed}");
+
+    let rule = "[[oidc.users]]\nsubject = \"m\"\nblocked = true\n\
+                [[oidc.rules]]\nclaims = { \"/a.b/c\" = [\"x\", \"y\"], ref = \"main\" }\n\
+                profile = \"team\"\nshared = true\nserver = \"chrome-devtools\"\n";
+    std::fs::write(&config, format!("{text}{rule}")).unwrap();
+    let printed = print_config(gateway().arg("serve").arg("--config").arg(&config));
+    assert_eq!(printed["oidc"][0]["users"][1]["blocked"], true.into());
+    let expected: toml::Value = toml::from_str(&format!("{text}{rule}")).unwrap();
+    assert_eq!(printed["oidc"][0]["rules"], expected["oidc"][0]["rules"]);
+    // What was printed is a configuration again.
+    std::fs::write(&config, toml::to_string(&printed).unwrap()).unwrap();
+    print_config(gateway().arg("serve").arg("--config").arg(&config));
+
+    for (text, expected) in [
+        (text.replace("https:", "http:"), "must be an https URL"),
+        (
+            format!("{text}{}", rule.replace("shared = true", "")),
+            "rule 1: everyone who matches",
+        ),
+        (
+            format!("{text}{}", rule.replace("profile", "template")),
+            "unknown field `template`",
+        ),
+    ] {
+        std::fs::write(&config, text).unwrap();
+        let output = gateway()
+            .args(["serve", "--print-config", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+/// A static token may use the profile of a rule, but whoever starts the gateway should know.
+#[test]
+fn serve_warns_of_a_token_with_the_profile_of_a_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path().join("tokens.toml");
+    for profile in ["team", "alone"] {
+        let created = gateway()
+            .args(["token", "create", "--id", &format!("t-{profile}")])
+            .args(["--profile", profile, "--tokens"])
+            .arg(&tokens)
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+    }
+    // Its address is taken, so it ends after the checks at start.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = dir.path().join("gateway.toml");
+    let text = format!(
+        "tokens = \"tokens.toml\"\nlisten = \"{}\"\npassless = \"/bin/false\"\n\
+         [[oidc]]\nname = \"idp\"\nissuer = \"https://idp.example\"\naudiences = [\"mcp\"]\n\
+         [[oidc.rules]]\nclaims = {{ role = \"staff\" }}\nprofile = \"team\"\nshared = true\n",
+        taken.local_addr().unwrap()
+    );
+    std::fs::write(&config, text).unwrap();
     let output = gateway()
-        .args(["serve", "--print-config", "--config"])
+        .args(["serve", "--config"])
         .arg(&config)
+        .env("RUST_LOG", "warn")
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("must be an https URL"));
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("cannot listen"), "{log}");
+    assert!(
+        log.contains("token 't-team' uses the profile 'team' of rule 1 of 'idp'"),
+        "{log}"
+    );
+    assert!(!log.contains("t-alone"), "{log}");
 }
 
 /// A profile the daemon does not have is reported when the token is created, not only when an agent

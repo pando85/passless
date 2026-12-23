@@ -89,7 +89,8 @@ holds the file's lock for a minute, it goes on in the same file, logs an error a
 A symbolic link or a device is not rotated. Set 0 if
 something else rotates the log. Lines on standard output do not depend on any of this.
 
-`[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md). In the audit
+`[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md), also `[[oidc.rules]]`, which gives
+[one profile to a group](../../docs/raa/oidc.md#one-profile-for-a-group). In the audit
 log its users appear in `token_id` as `oidc:<name>:<subject>`; "token" below means them too.
 
 `--allow-tool [SERVER:]NAME` (`RAA_GATEWAY_ALLOW_TOOLS`, comma-separated) does the same from the

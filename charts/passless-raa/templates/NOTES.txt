@@ -17,10 +17,10 @@ Outside:
   kubectl -n {{ $.Release.Namespace }} exec deploy/{{ $name }} -- raa-gateway token create --id laptop --profile {{ .name }}
 {{- end }}
 {{- end }}
-{{- range .Values.users }}
+{{- range include "passless-raa.profiles" . | fromJsonArray }}
 {{- if not (concat $.Values.rules (.rules | default list)) }}
 
-{{ .name }} has no rules: their agents sign in at every site where they have a passkey, and create none.
+{{ .name }} has no rules: its agents sign in at every site where it has a passkey, and create none.
 {{- end }}
 {{- end }}
 {{- end }}

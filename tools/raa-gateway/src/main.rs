@@ -326,6 +326,14 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         );
     }
     warn_if_open(&resolved.tokens);
+    for (rule, profile) in resolved.oidc.rule_profiles() {
+        for token in tokens.tokens.iter().filter(|t| t.profile == profile) {
+            log::warn!(
+                "token '{}' uses the profile '{profile}' of {rule}: they share its passkeys",
+                token.id
+            );
+        }
+    }
     if let Some(known) = daemon_profiles(&resolved.passless) {
         let owners = tokens
             .tokens

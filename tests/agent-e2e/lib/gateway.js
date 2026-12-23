@@ -12,7 +12,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const { ensureBuilt } = require('./build');
 const { descendants, processesMentioning } = require('./env');
 const { HttpMcpClient } = require('./mcp-client');
-const { npxOnPath, holderProcesses, browserProcesses } = require('./adapters');
+const { npxOnPath, toolText, holderProcesses, browserProcesses } = require('./adapters');
 const { auditEvents, waitFor } = require('./helpers');
 const { REPO_ROOT } = require('./paths');
 
@@ -217,7 +217,37 @@ function snapshotRef(text, role, name) {
 /** The text of the page's `role="status"` element in a snapshot (`- status [ref=e9]: Signed in as alice`). */
 function snapshotStatus(text) {
   const m = /- status(?: "[^"]*")? \[ref=[\w-]+\]:\s*(.*)/.exec(text);
-  return m ? m[1].trim() : null;
+  if (!m) return null;
+  const status = m[1].trim();
+  if (status.startsWith('"')) {
+    try { return JSON.parse(status); } catch { return status; } // YAML quotes a text with a colon
+  }
+  return status;
 }
 
-module.exports = { startGateway, footprint, assertEnded, snapshotRef, snapshotStatus, DEFAULT_TOOLS, PLAYWRIGHT_TOOLS, CHROME_DEVTOOLS_TOOLS };
+/**
+ * Press `button` at `rp`'s login page as `username`, with allowlisted tools only: the settled status line and how long it
+ * took.
+ */
+async function pressLogin(client, rp, username, button) {
+  const call = async (name, args) => {
+    const res = await client.callTool(name, args, 120000);
+    if (res.isError) throw new Error(`${name}: ${toolText(res).slice(0, 800)}`);
+    return toolText(res);
+  };
+  client.refKey ||= 'target' in ((await client.listTools()).find(t => t.name === 'browser_click').inputSchema.properties) ? 'target' : 'ref';
+  await call('browser_navigate', { url: `${rp.origin}/login` });
+  const page = await call('browser_snapshot', {});
+  const el = (role, name) => ({ element: name, [client.refKey]: snapshotRef(page, role, name) });
+  await call('browser_type', { ...el('textbox', 'Username'), text: username });
+  const start = Date.now();
+  await call('browser_click', el('button', button));
+  let status;
+  await waitFor(`${username}: ${button}`, async () => {
+    status = snapshotStatus(await call('browser_snapshot', {}));
+    return status !== null && !/^Working/.test(status);
+  }, { timeoutMs: 45000, intervalMs: 100 });
+  return { status, ms: Date.now() - start };
+}
+
+module.exports = { startGateway, footprint, assertEnded, snapshotRef, snapshotStatus, pressLogin, DEFAULT_TOOLS, PLAYWRIGHT_TOOLS, CHROME_DEVTOOLS_TOOLS };

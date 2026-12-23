@@ -4,8 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { scenario, skipOptional, assert } = require('../lib/scenario');
 const { assertVerifiedAssertion, auditEvents, waitFor } = require('../lib/helpers');
-const { toolText } = require('../lib/adapters');
-const { snapshotRef, snapshotStatus } = require('../lib/gateway');
+const { pressLogin } = require('../lib/gateway');
 const { HttpStatusError } = require('../lib/mcp-client');
 const { vaultInstalled } = require('../lib/vault');
 
@@ -23,28 +22,6 @@ required_scopes = ["mcp_passless"]
 unlock_store = true
 ${[...USERS, 'carol'].map(u => `[[oidc.users]]\nsubject = "${u}-id"\nprofile = "${u}"`).join('\n')}
 `;
-
-/** Press `button` at the test site's login page as `username`, with allowlisted tools only; how long until the page settled. */
-async function press(client, rp, username, button) {
-  const call = async (name, args) => {
-    const res = await client.callTool(name, args, 120000);
-    assert.ok(!res.isError, `${name}: ${toolText(res).slice(0, 800)}`);
-    return toolText(res);
-  };
-  client.refKey ||= 'target' in ((await client.listTools()).find(t => t.name === 'browser_click').inputSchema.properties) ? 'target' : 'ref';
-  await call('browser_navigate', { url: `${rp.origin}/login` });
-  const page = await call('browser_snapshot', {});
-  const el = (role, name) => ({ element: name, [client.refKey]: snapshotRef(page, role, name) });
-  await call('browser_type', { ...el('textbox', 'Username'), text: username });
-  const start = Date.now();
-  await call('browser_click', el('button', button));
-  let status;
-  await waitFor(`${username}: ${button}`, async () => {
-    status = snapshotStatus(await call('browser_snapshot', {}));
-    return status !== null && !/^Working/.test(status);
-  }, { timeoutMs: 45000, intervalMs: 100 });
-  return { status, ms: Date.now() - start };
-}
 
 // Multi-user sign-in with the users' passkeys in Vault (docs/raa/vault.md): the users have nothing but the access tokens of
 // their identity provider. Vault gives each token its user's folder only; passless encrypts every passkey with
@@ -69,7 +46,7 @@ scenario({ id: 'E2E-84', exposeModes: ['port'], title: 'Vault: two OIDC users si
   // ---- both at once: each creates a passkey, stored encrypted in their own folder.
   assert.deepEqual(vault.requests(), [], 'nothing is asked of Vault before a user comes');
   let clients = await Promise.all(USERS.map(session));
-  const created = await Promise.all(clients.map((c, i) => press(c, rp, USERS[i], 'Create passkey')));
+  const created = await Promise.all(clients.map((c, i) => pressLogin(c, rp, USERS[i], 'Create passkey')));
   assert.deepEqual(created.map(c => c.status), USERS.map(u => `Passkey created for ${u}`));
   for (const user of USERS) {
     const { keys } = (await vault.root('GET', `secret/metadata/passless/${user}-id?list=true`)).data;
@@ -91,12 +68,12 @@ scenario({ id: 'E2E-84', exposeModes: ['port'], title: 'Vault: two OIDC users si
   clients = await Promise.all(USERS.map(session));
   vault.requests();
   for (const [i, user] of USERS.entries()) {
-    const first = await press(clients[i], rp, user, 'Sign in with passkey');
+    const first = await pressLogin(clients[i], rp, user, 'Sign in with passkey');
     assert.equal(first.status, `Signed in as ${user}`);
     assertVerifiedAssertion(rp, rp.authentications.at(-1), { username: user });
     const cold = vault.requests();
     assert.ok(cold.every(r => r.includes(`passless/${user}-id/`)), `only ${user}'s folder: ${cold}`);
-    const again = await press(clients[i], rp, user, 'Sign in with passkey');
+    const again = await pressLogin(clients[i], rp, user, 'Sign in with passkey');
     assert.equal(again.status, `Signed in as ${user}`);
     const warm = vault.requests();
     assert.deepEqual(warm.filter(r => /^(read|list)/.test(r)), [], 'a repeated sign-in reads nothing from Vault');
@@ -104,7 +81,7 @@ scenario({ id: 'E2E-84', exposeModes: ['port'], title: 'Vault: two OIDC users si
   }
   // Signing in with the other's account finds no passkey.
   const failures = rp.authentications.length;
-  assert.doesNotMatch((await press(clients[1], rp, 'alice', 'Sign in with passkey')).status, /^Signed in/);
+  assert.doesNotMatch((await pressLogin(clients[1], rp, 'alice', 'Sign in with passkey')).status, /^Signed in/);
   assert.equal(rp.authentications.slice(failures).filter(a => a.ok).length, 0);
 
   // ---- a user's own Vault token opens their folder only, and holds nothing readable.
@@ -114,11 +91,11 @@ scenario({ id: 'E2E-84', exposeModes: ['port'], title: 'Vault: two OIDC users si
   assert.equal((await vault.call('GET', 'secret/metadata/passless/alice-id?list=true', undefined, bob)).status, 403);
 
   // ---- a passkey deleted with `vault kv delete` stops working at once, and the sign-in does not bring it back.
-  assert.equal((await press(clients[0], rp, 'alice', 'Sign in with passkey')).status, 'Signed in as alice');
+  assert.equal((await pressLogin(clients[0], rp, 'alice', 'Sign in with passkey')).status, 'Signed in as alice');
   const [deleted] = (await vault.root('GET', 'secret/metadata/passless/alice-id?list=true')).data.keys;
   await vault.root('DELETE', `secret/data/passless/alice-id/${deleted}`);
   const verified = rp.authentications.filter(a => a.ok).length;
-  assert.doesNotMatch((await press(clients[0], rp, 'alice', 'Sign in with passkey')).status, /^Signed in/);
+  assert.doesNotMatch((await pressLogin(clients[0], rp, 'alice', 'Sign in with passkey')).status, /^Signed in/);
   assert.equal(rp.authentications.filter(a => a.ok).length, verified);
   assert.equal((await vault.call('GET', `secret/data/passless/alice-id/${deleted}`)).status, 404, 'still deleted');
 
@@ -146,7 +123,7 @@ scenario({ id: 'E2E-84', exposeModes: ['port'], title: 'Vault: two OIDC users si
   vault.requests();
   assert.equal(await clients[0].close(), 204);
   await waitFor("alice's Vault token to be revoked", () => vault.requests().some(r => r === 'update auth/token/revoke-self'), { timeoutMs: 15000, intervalMs: 200 });
-  assert.equal((await press(clients[1], rp, 'bob', 'Sign in with passkey')).status, 'Signed in as bob', "bob's store stays open");
+  assert.equal((await pressLogin(clients[1], rp, 'bob', 'Sign in with passkey')).status, 'Signed in as bob', "bob's store stays open");
 });
 
 // Two daemons, each behind its own gateway, open the store of one user, as two pods of one deployment do. Each keeps its own copy of
@@ -163,14 +140,14 @@ scenario({ id: 'E2E-84/two-daemons', exposeModes: ['port'], title: 'Vault: two d
     return client;
   };
   const clients = [await session(first)];
-  assert.equal((await press(clients[0], rp, 'alice', 'Create passkey')).status, 'Passkey created for alice');
+  assert.equal((await pressLogin(clients[0], rp, 'alice', 'Create passkey')).status, 'Passkey created for alice');
   // Only now: an open store lists its passkeys again after a minute.
   clients.push(await session(second));
 
   // ---- in turns: every sign-in works at the first try, with the counter after the other daemon's.
   const turns = [0, 1, 0, 1, 1, 0];
   for (const [i, turn] of turns.entries()) {
-    assert.equal((await press(clients[turn], rp, 'alice', 'Sign in with passkey')).status, 'Signed in as alice', `sign-in ${i + 1}, daemon ${turn + 1}`);
+    assert.equal((await pressLogin(clients[turn], rp, 'alice', 'Sign in with passkey')).status, 'Signed in as alice', `sign-in ${i + 1}, daemon ${turn + 1}`);
     assertVerifiedAssertion(rp, rp.authentications.at(-1), { username: 'alice' });
     assert.equal(rp.authentications.at(-1).counter, i + 1);
   }
@@ -178,7 +155,7 @@ scenario({ id: 'E2E-84/two-daemons', exposeModes: ['port'], title: 'Vault: two d
   // ---- at once: the site may see the higher counter first and refuse the other, but both daemons sign, each its own counter.
   const rounds = 5;
   for (let i = 0; i < rounds; i++) {
-    const both = await Promise.all(clients.map(c => press(c, rp, 'alice', 'Sign in with passkey')));
+    const both = await Promise.all(clients.map(c => pressLogin(c, rp, 'alice', 'Sign in with passkey')));
     assert.ok(both.some(b => b.status === 'Signed in as alice'), `round ${i + 1}: ${both.map(b => b.status)}`);
   }
   const signed = [];

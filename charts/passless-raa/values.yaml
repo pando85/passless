@@ -67,6 +67,20 @@ oidc:
   requiredScopes: []
   ## Found through discovery when empty
   jwksUrl: ""
+  ## Profiles for users who are not in `users`, by the claims of their tokens; the first that matches decides.
+  ## Everyone who matches uses the same passkeys, which `shared: true` confirms. Not with `vault.enabled`.
+  ## Match only claims that users cannot change themselves, such as groups and roles.
+  rules: []
+  # - name: team
+  #   ## All of these, compared exactly, and one value of each list. "/a/b" is the claim b inside a.
+  #   claims:
+  #     /realm_access/roles: [raa-staff, raa-admins]
+  #   shared: true
+  #   ## playwright or chrome-devtools; `gateway.server` when absent
+  #   server: playwright
+  #   ## Sites for this profile only, besides the shared `rules` above. Several entries may name one profile, but
+  #   ## only one may set its sites: they belong to the profile, and so to everyone who gets it by any entry.
+  #   rules: []
 
 ## Keep each user's passkeys in HashiCorp Vault instead of on the volume. Needs `oidc.enabled`.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/vault.md
