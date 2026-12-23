@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
@@ -270,6 +271,7 @@ impl Gateway {
                 pass_env: options.pass_env,
             },
             handles: options.handles,
+            peers: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: options.server,
             idle_timeout: options.idle_timeout,
@@ -291,6 +293,7 @@ impl Gateway {
         tokio::spawn(metrics::serve(
             metrics_listener,
             audit_log.clone(),
+            Daemon::new(dir.path().join("admin.sock")),
             options.max_sessions,
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2486,6 +2489,8 @@ async fn metrics_count_without_naming_anyone() {
     let text = gateway.metrics().await;
     for expected in [
         "raa_gateway_sessions 1",
+        // The tests have no daemon.
+        "passless_up 0",
         "raa_gateway_sessions_limit 32",
         "raa_gateway_session_starts_total{outcome=\"ok\"} 2",
         "raa_gateway_session_ends_total{reason=\"deleted\"} 1",

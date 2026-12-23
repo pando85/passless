@@ -1,6 +1,7 @@
 # Metrics
 
-`raa-gateway` can count what it does for [Prometheus](https://prometheus.io/). It is off by default.
+`raa-gateway` can serve what it and the `passless` daemon beside it count, for
+[Prometheus](https://prometheus.io/). It is off by default.
 
 - **Helm chart:** `metrics.enabled: true` serves them at `/metrics` on port 9090 of the pod, in a Service of
   their own, `<release>-metrics`. With the Prometheus operator, also set `metrics.serviceMonitor.enabled: true`
@@ -26,6 +27,30 @@ user, site, tool, token or session. The [audit](security.md#the-audit-trail) doe
 | `raa_gateway_http_responses_total` | `code` | Every answer at `/mcp`, also to clients that did not wait for it. 404: a session that has ended, or was another pod's |
 | `raa_gateway_audit_dropped_total` | | Audit records that [standard output](security.md#the-audit-on-standard-output) did not take. Only with `audit_stdout` |
 
+The daemon's numbers, which the gateway asks for:
+
+| Metric | Labels | |
+| --- | --- | --- |
+| `passless_up` | | 0: no daemon gives its numbers, and the rest of this table is missing |
+| `passless_ceremonies_total` | `action`, `result` | `authenticate` or `register`. `success`, `replay_served` (the same request twice), `denied` by policy, `aborted` by the browser, `revoked`, `timeout`, `busy` (a limit), `error` |
+| `passless_storage_operations_total` | `operation`, `result` | What ceremonies did in the credential storage: `find` the passkeys that a sign-in may use (`ok` also if there are none), `read` the one it uses, `count` (store its next signature counter), `create`. `ok` or `error` |
+| `passless_storage_operations_seconds_total` | `operation` | The time that took: divide by the number for the average |
+| `passless_vault_requests_total` | `operation`, `result` | Requests to Vault: `login`, `revoke` (the token), `list`, `read`, `write`, `delete`. `ok`, `not_found` (also a user without passkeys), `refused`, `conflict` (somebody else wrote first), `unavailable`, `invalid` |
+| `passless_vault_requests_seconds_total` | `operation` | The time they took |
+| `passless_sign_count_conflicts_total` | | Signature counters that another daemon with the same store took first, so that this one tried the next |
+| `passless_browser_starts_total` | | Browsers started |
+| `passless_browser_start_failures_total` | | Starts that failed: the browser did not run (the number above leaves it out), or was not ready in time |
+| `passless_browser_crashes_total` | | Browsers that exited by themselves |
+| `passless_audit_dropped_total` | | As above, for the daemon's audit |
+
+A daemon that is busy, such as with starting a browser, may answer late: after 2 seconds a reader gets its last
+numbers instead, if they are less than 90 seconds old. Otherwise `passless_up` is 0 and the other numbers of the
+daemon are absent.
+
+The gateway and the daemon may be of different versions, as during an update: a number that the gateway does not
+know is left out, and one that the daemon does not know is 0. A `result`, `operation` or `action` that the gateway
+does not know makes `passless_up` 0, and so does a daemon from before these metrics.
+
 A series with a label appears the first time that it counts something. All start at zero with the process.
 
 Worth an alert:
@@ -38,5 +63,9 @@ sum by (outcome) (rate(raa_gateway_session_starts_total{outcome!="ok"}[10m])) > 
 # Somebody tries tokens
 rate(raa_gateway_auth_backoffs_total{outcome="blocked"}[10m]) > 0
 # The log collector misses audit records
-increase(raa_gateway_audit_dropped_total[1h]) > 0
+increase(raa_gateway_audit_dropped_total[1h]) > 0 or increase(passless_audit_dropped_total[1h]) > 0
+# Vault fails
+sum by (result) (rate(passless_vault_requests_total{result=~"refused|unavailable"}[10m])) > 0
+# Sign-ins fail for a reason of passless
+rate(passless_ceremonies_total{result="error"}[10m]) > 0
 ```
