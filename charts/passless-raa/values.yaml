@@ -160,6 +160,14 @@ caBundle:
   configMap: ""
   key: ca.crt
 
+## The audit: who connected, what they called, and what was signed in with which passkey.
+audit:
+  ## Write it to standard output too, as JSON lines for a log collector; the pod's messages for people are
+  ## on standard error. Off by default: the lines name users and the sites they sign in to, for everyone who
+  ## may read the pod's logs. Turn it on without `persistence`, since the files are then lost with the pod.
+  ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-audit-on-standard-output
+  stdout: false
+
 ## Volume for /data: the encrypted passkeys, the access tokens of users without a subject, and the audit
 ## logs. With `vault.enabled` the passkeys are in Vault, so it is optional: without it, tokens and audit logs
 ## are lost with the pod. With `pass.enabled` too: the store is cloned again on each start.
@@ -326,6 +334,7 @@ startupProbe:
   timeoutSeconds: 2
   ## The first start with `pass` clones the store
   failureThreshold: 90
+## On /readyz: the daemon answers and the identity provider's keys were fetched once
 readinessProbe:
   periodSeconds: 10
   timeoutSeconds: 2

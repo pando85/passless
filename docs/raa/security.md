@@ -146,6 +146,37 @@ docker compose exec raa cat /data/agent-audit/audit-export-<time>.jsonl \
 The label is the gateway's word: the daemon records it as asserted over its administrative socket.
 Keep both logs if you keep either; back them up with the volume ([deploy](deploy.md#backups)).
 
+### The audit on standard output
+
+For a log collector, both processes can also write their audit to the container's standard output, as JSON
+lines. It is off by default. Set `audit.stdout: true` in the Helm chart; elsewhere `audit_stdout = true` in
+each configuration file (in `config.toml` above the first `[table]`), or `PASSLESS_AUDIT_STDOUT=true` and
+`RAA_GATEWAY_AUDIT_STDOUT=true`.
+
+- **Standard output has only these lines; messages for people are on standard error.** Every line is a JSON
+  object that starts with `audit`, the process that wrote it (`daemon` or `gateway`), and `pod`, the pod's or
+  container's name. In a collector that mixes both streams, keep the lines that start with `{"audit":"`.
+- **The files stay authoritative.** Nothing is signed without a record in the daemon's file, and the
+  daemon writes a line only for a record that its file has. The gateway also writes the line when its file could
+  not be written. Standard output delays neither a signature nor a request: when it blocks, up to 4 MiB wait in memory and later lines are
+  dropped. A line with `dropped` then says how many, once the output goes on; `passless agent-admin audit
+  status` shows the daemon's total (`stdout_dropped`).
+- **Lines can be lost** that way, on their way to the collector, or with a node that dies. Where the files do
+  not outlive the pod, those records are gone.
+- **More people read logs than `/data`.** The lines have what the files have, no more: no token, cookie or key,
+  but the names of users, the sites they sign in to, and the notes of agents.
+- No line is longer than 4096 bytes, since longer ones of two processes would mix. The daemon splits a longer
+  record into `parts`; the gateway cuts long names and adds `truncated`.
+
+The daemon's lines carry its hash chain, so what was collected can be [verified](../agents/audit.md#collected-lines):
+
+```bash
+docker compose logs raa | docker compose exec -T raa passless agent-admin --output plain audit verify-lines
+```
+
+The check holds the lines in memory. For large logs run it elsewhere, not in the container that serves agents:
+`docker run --rm -i --network none <image> passless agent-admin --output plain audit verify-lines <collected.log`.
+
 ## Headless means fail-closed
 
 The container runs the daemon with `--agents-only`: there is no human to ask. A ceremony or pre-request

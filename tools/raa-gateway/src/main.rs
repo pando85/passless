@@ -8,11 +8,13 @@ use std::time::{Duration, SystemTime};
 
 use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand};
+use passless_core::audit_stdout::AuditStdout;
 use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Settings, allow_tool_flags};
 use raa_gateway::navigation::PrivateSite;
+use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::TokenFile;
@@ -118,6 +120,16 @@ struct ServeArgs {
     /// Audit log file (JSON lines, appended). Standard error when absent.
     #[arg(long, env = "RAA_GATEWAY_AUDIT_LOG")]
     audit_log: Option<PathBuf>,
+    /// Write the audit to standard output too, as JSON lines for a log collector [default: false].
+    #[arg(
+        long,
+        env = "RAA_GATEWAY_AUDIT_STDOUT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = BoolishValueParser::new()
+    )]
+    audit_stdout: Option<bool>,
     /// Accepted `Origin` header value (repeatable). Requests without `Origin` are accepted;
     /// requests with any other origin get 403.
     #[arg(
@@ -248,6 +260,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         max_sessions: args.max_sessions,
         with_access_tool: args.with_access_tool,
         audit_log: args.audit_log.clone(),
+        audit_stdout: args.audit_stdout,
         shutdown_grace: args.shutdown_grace,
         allowed_origins: (!args.allowed_origins.is_empty()).then(|| args.allowed_origins.clone()),
         trusted_proxies: (!args.trusted_proxies.is_empty()).then(|| args.trusted_proxies.clone()),
@@ -299,11 +312,15 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
             }
         }
     }
-    let audit = match &resolved.audit_log {
+    let mut audit = match &resolved.audit_log {
         Some(path) => Audit::file(path)
             .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?,
         None => Audit::stderr(),
     };
+    if resolved.audit_stdout {
+        let stdout = AuditStdout::start("gateway").map_err(|e| format!("audit_stdout: {e}"))?;
+        audit = audit.with_stdout(stdout);
+    }
     log::info!("default server: {}", resolved.server);
     for server in McpServer::ALL {
         log::info!(
@@ -328,6 +345,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
             with_access_tool: resolved.with_access_tool,
             pass_env: resolved.pass_env,
         },
+        daemon_socket: daemon_socket(),
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
         max_sessions_per_token: resolved.max_sessions_per_token,
@@ -343,7 +361,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(async move {
+    let served = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(listen)
             .await
             .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -353,7 +371,10 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
         serve(config, audit, listener, shutdown_signal())
             .await
             .map_err(|e| e.to_string())
-    })
+    });
+    // Everything has ended but perhaps a fetch from an identity provider that hangs.
+    runtime.shutdown_background();
+    served
 }
 
 /// Ctrl+C or SIGTERM.

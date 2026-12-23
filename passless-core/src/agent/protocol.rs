@@ -1044,6 +1044,9 @@ pub struct AuditStatusResponse {
     pub enabled: bool,
     pub entry_count: u64,
     pub latest_entry_at: Option<u64>,
+    /// Records that standard output did not get; absent when they are not written there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_dropped: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2058,6 +2061,17 @@ mod tests {
 
     fn test_capability_proof() -> PrincipalCapabilityProof {
         PrincipalCapabilityProof::from_bytes([0x42u8; CAPABILITY_PROOF_BYTES])
+    }
+
+    /// `raa-gateway` does not link this crate: its `/readyz` sends this text (`PING` in `ready.rs`).
+    #[test]
+    fn the_ping_of_raa_gateway_is_valid() {
+        let ping = r#"{"role":"admin","v":{"major":1,"minor":0},"seq":1,"action":"ping"}"#;
+        let RequestFrame::Admin(frame) = serde_json::from_str(ping).unwrap() else {
+            panic!("not an administrative request");
+        };
+        assert_eq!(frame.action, AdminRequest::Ping);
+        assert!(ProtocolVersion::negotiate(frame.v).is_ok());
     }
 
     fn json_roundtrip<T>(val: &T) -> T

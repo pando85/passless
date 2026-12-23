@@ -8,7 +8,7 @@
 }
 
 {$RAA_DOMAIN} {
-	# Everything goes to the gateway (/mcp, /healthz). It sees Caddy's fixed address and believes
+	# Everything goes to the gateway (/mcp, /healthz, /readyz). It sees Caddy's fixed address and believes
 	# its X-Forwarded-For (RAA_GATEWAY_TRUSTED_PROXIES in compose.yaml). Caddy sets that header to
 	# the client's address and drops one the client sent.
 	reverse_proxy raa:8080 {
