@@ -301,6 +301,10 @@ fn an_answer_needs_the_session_of_its_request() {
             json!({"result": {"cookies": "secret"}}),
             json!({"error": {"code": -32000, "message": "secret"}}),
         ] {
+            // An error without a session is the browser's word on that ID.
+            if on.is_none() && body.get("error").is_some() {
+                continue;
+            }
             let mut answer = body;
             answer["id"] = json!(id);
             if let Some(on) = on {
@@ -320,6 +324,94 @@ fn an_answer_needs_the_session_of_its_request() {
             json!({"id": 2, "result": {}, "sessionId": "S"})
         ]
     );
+}
+
+#[test]
+fn an_error_without_a_session_answers_the_request_with_its_id() {
+    let mut s = session();
+    attach_page(&mut s);
+    ask(&mut s, json!({"id": 1, "method": "Browser.getVersion"}));
+    ask(
+        &mut s,
+        json!({"id": 2, "method": "Runtime.evaluate", "sessionId": "S"}),
+    );
+    let failed = |id: u64| json!({"id": id, "error": {"code": -32600, "message": "bad"}});
+    let lookups = sent(&mut s);
+    // The browser does not have the second one yet, and never got a third.
+    for id in [2, 3] {
+        tell(&mut s, failed(id));
+        assert!(received(&mut s).is_empty(), "{id}");
+    }
+    answer_lookups(&mut s, &lookups);
+    tell(&mut s, failed(1));
+    tell(&mut s, failed(2));
+    // The client looks for it on the session of the request.
+    let mut second = failed(2);
+    second["sessionId"] = json!("S");
+    assert_eq!(received(&mut s), [failed(1), second]);
+    assert!(s.in_flight.is_empty());
+}
+
+#[test]
+fn a_page_that_turns_internal_leaves_no_request_without_an_answer() {
+    let mut s = session();
+    attach_page(&mut s);
+    let on_page =
+        |id: u64| json!({"id": id, "method": "Runtime.evaluate", "params": {}, "sessionId": "S"});
+    ask(&mut s, on_page(1));
+    let lookups = sent(&mut s);
+    answer_lookups(&mut s, &lookups);
+    ask(&mut s, on_page(2));
+    s.output.client.clear();
+    // The filter hides that the page changed, and that its session ended.
+    let mut internal = info("P");
+    internal["url"] = json!("chrome://version/");
+    tell(
+        &mut s,
+        json!({"method": "Target.targetInfoChanged", "sessionId": ROOT,
+               "params": {"targetInfo": internal}}),
+    );
+    assert!(
+        sent(&mut s)
+            .iter()
+            .any(|m| m["method"] == "Target.detachFromTarget")
+    );
+    tell(
+        &mut s,
+        json!({"method": "Target.detachedFromTarget", "sessionId": ROOT,
+               "params": {"sessionId": "S", "targetId": "P"}}),
+    );
+    ask(&mut s, on_page(3));
+    let mut answers = received(&mut s);
+    answers.sort_by_key(|answer| answer["id"].as_u64());
+    let expected = [1, 2, 3].map(|id| {
+        json!({"id": id, "sessionId": "S", "error": {"code": -32000, "message": SESSION_DENIED}})
+    });
+    assert_eq!(answers, expected);
+    assert!(s.in_flight.is_empty());
+    assert_eq!((s.waiting(), s.waiting_bytes()), (0, 0));
+}
+
+#[test]
+fn the_id_of_a_request_whose_page_closed_can_be_used_again() {
+    let mut s = session();
+    attach_page(&mut s);
+    ask(
+        &mut s,
+        json!({"id": 1, "method": "Runtime.evaluate", "sessionId": "S"}),
+    );
+    let lookups = sent(&mut s);
+    let closed = json!({"method": "Target.detachedFromTarget",
+                        "params": {"sessionId": "S", "targetId": "P"}});
+    let mut on_root = closed.clone();
+    on_root["sessionId"] = json!(ROOT);
+    tell(&mut s, on_root);
+    ask(&mut s, json!({"id": 1, "method": "Browser.getVersion"}));
+    answer_lookups(&mut s, &lookups);
+    tell(&mut s, json!({"id": 1, "result": {}, "sessionId": ROOT}));
+    // The client knows that the page closed, so the first request needs no answer.
+    assert_eq!(received(&mut s), [closed, json!({"id": 1, "result": {}})]);
+    assert_eq!((s.waiting(), s.waiting_bytes()), (0, 0));
 }
 
 #[test]

@@ -7,7 +7,9 @@
 //! So the daemon's own commands, which run on the real root session, and what an earlier client left
 //! behind, never mix with this client's messages.
 
-use crate::agent::cdp_filter::{ExtensionCdpFilter, Inspected, RequestVerdict, TARGET_DENIED};
+use crate::agent::cdp_filter::{
+    ExtensionCdpFilter, Inspected, RequestVerdict, SESSION_DENIED, TARGET_DENIED,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -44,6 +46,12 @@ struct Waiting {
     lookups: Vec<u64>,
     hostile: bool,
     since: Instant,
+}
+
+impl Waiting {
+    fn id(&self) -> Option<u64> {
+        self.request.get("id").and_then(Value::as_u64)
+    }
 }
 
 /// What the session wants done, collected by the relay after every call.
@@ -193,7 +201,7 @@ impl ClientSession {
                     self.send_value_to_browser(ready.request);
                 }
                 Err(reason) => {
-                    if let Some(id) = ready.request.get("id").and_then(Value::as_u64) {
+                    if let Some(id) = ready.id() {
                         self.in_flight.remove(&id);
                     }
                     self.refuse(&ready.request, reason);
@@ -218,23 +226,49 @@ impl ClientSession {
                 message.get("method").and_then(Value::as_str),
                 Some("Target.detachedFromTarget" | "Target.targetDestroyed")
             );
-            if self.filter.inspect(&mut message) != Inspected::Drop {
+            let hidden = self.filter.inspect(&mut message) == Inspected::Drop;
+            if !hidden {
                 self.output.client.push(message.to_string());
             }
             if ends_sessions {
-                // The browser answers nothing on a session that is gone.
-                let filter = &self.filter;
-                self.in_flight.retain(|_, session| {
-                    session
-                        .as_deref()
-                        .is_none_or(|session| filter.session_is_live(session))
-                });
+                self.end_requests(hidden);
             }
         }
         for command in self.filter.take_commands() {
             self.send_to_browser(&command);
         }
         self.forward_ready(now);
+    }
+
+    /// Let go of the requests on sessions that are gone: the browser answers them no more. A client
+    /// that was not told (`hidden`) would wait for ever, so it gets an error for each.
+    fn end_requests(&mut self, hidden: bool) {
+        let ended: Vec<(u64, String)> = self
+            .in_flight
+            .iter()
+            .filter_map(|(id, session)| Some((*id, session.clone()?)))
+            .filter(|(_, session)| !self.filter.session_is_live(session))
+            .collect();
+        for (id, session) in ended {
+            self.in_flight.remove(&id);
+            let waiting = self
+                .waiting
+                .iter()
+                .position(|waiting| waiting.id() == Some(id))
+                .and_then(|index| self.waiting.remove(index));
+            if let Some(waiting) = &waiting {
+                self.waiting_bytes -= waiting.bytes;
+            }
+            match waiting {
+                _ if !hidden => {}
+                Some(waiting) => self.refuse(&waiting.request, SESSION_DENIED),
+                None => self.output.client.push(
+                    json!({"id": id, "sessionId": session,
+                           "error": {"code": -32000, "message": SESSION_DENIED}})
+                    .to_string(),
+                ),
+            }
+        }
     }
 
     /// Whether `message` is for this client; the ID of its browser session is taken out.
@@ -246,13 +280,13 @@ impl ClientSession {
         }
         if message.get("id").is_some() {
             // An answer belongs to a request with its ID on its session: IDs alone repeat, in what
-            // was asked before this client came. Only the answer for a session that is gone comes
-            // without a session.
-            let gone = on_no_session
-                && message.pointer("/error/code").and_then(Value::as_i64)
-                    == Some(SESSION_NOT_FOUND);
+            // was asked before this client came. Only an error may come without a session, as for one
+            // that is gone, and only for a request that the browser has.
+            let failed = on_no_session
+                && message.get("error").is_some()
+                && !self.waiting.iter().any(|waiting| waiting.id() == id);
             let answered = |asked: &Option<String>| match asked {
-                _ if gone => true,
+                _ if failed => true,
                 None => on_own_root,
                 Some(asked) => {
                     message.get("sessionId").and_then(Value::as_str) == Some(asked.as_str())
@@ -261,7 +295,10 @@ impl ClientSession {
             let Some(id) = id.filter(|id| self.in_flight.get(id).is_some_and(answered)) else {
                 return false;
             };
-            self.in_flight.remove(&id);
+            // The client looks for its request on the session it was sent on.
+            if let Some(Some(asked)) = self.in_flight.remove(&id) {
+                message["sessionId"] = Value::String(asked);
+            }
             return true;
         }
         on_own_root
@@ -272,8 +309,8 @@ impl ClientSession {
     }
 
     /// Answer `request` with an error. Its size does not depend on what the client sent: a session
-    /// ID is repeated only if it is one of the browser's. For any other the answer is Chromium's
-    /// own, which names no session.
+    /// ID is repeated only if it is one of the browser's, also after its page was refused. For any
+    /// other the answer is Chromium's own, which names no session.
     fn refuse(&mut self, request: &Value, reason: &str) {
         let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
         let mut answer = json!({"error": {"code": -32000, "message": reason}});
@@ -283,7 +320,7 @@ impl ClientSession {
         if let Some(session) = request.get("sessionId") {
             if session
                 .as_str()
-                .is_some_and(|session| self.filter.tracks_session(session))
+                .is_some_and(|session| self.filter.knows_session(session))
             {
                 answer["sessionId"] = session.clone();
             } else {

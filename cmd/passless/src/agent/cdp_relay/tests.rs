@@ -491,6 +491,7 @@ fn a_client_that_reads_too_slowly_goes() {
     let setup = start_with(
         Limits {
             stall,
+            pace: 16 * 1024 * 1024,
             ..Limits::default()
         },
         Arc::new(|_, _| Ok(())),
@@ -511,6 +512,34 @@ fn a_client_that_reads_too_slowly_goes() {
     }
     assert!(next.is_some(), "it is still the client");
     assert!(start.elapsed() >= stall);
+}
+
+#[test]
+fn a_large_message_gets_more_time() {
+    let stall = Duration::from_millis(500);
+    let setup = start_with(
+        Limits {
+            stall,
+            pace: 1024 * 1024,
+            ..Limits::default()
+        },
+        Arc::new(|_, _| Ok(())),
+        ExtensionCdpFilter::new(EXTENSION),
+    );
+    let mut client = connect(setup.relay.endpoint(), None).unwrap();
+    let size = 32 * 1024 * 1024;
+    let request = json!({"id": 1, "method": "Test.big", "params": {"size": size}});
+    client.send(Message::text(request.to_string())).unwrap();
+    let start = Instant::now();
+    let mut buffer = vec![0; 128 * 1024];
+    let mut taken = 0;
+    while taken < size {
+        let read = client.get_mut().read(&mut buffer).unwrap();
+        assert!(read > 0, "closed after {taken} bytes");
+        taken += read;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(start.elapsed() > 3 * stall, "{:?}", start.elapsed());
 }
 
 /// The memory of a relay whose client only sends. In a process of its own: the other tests use

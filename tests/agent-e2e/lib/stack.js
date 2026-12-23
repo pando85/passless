@@ -45,6 +45,7 @@ async function waitForPage(context, url, timeoutMs = 15000) {
  *                                             of one deployment would (no `rps` or `vault` of its own; E2E-84)
  * @param {string} [o.browserScope]            `browser_scope` of every profile (default "profile")
  * @param {boolean} [o.noBrowserCommand]       profiles get no `browser_command`: the daemon picks the browser (`agents.browser_path`)
+ * @param {string} [o.browserExe]              the executable of `browser_command` in place of the variant's (a script that starts it)
  * @param {object} [o.daemonEnv]
  * @param {boolean} [o.agentsOnly]             start the daemon with `--agents-only` (no UHID device, no seedHuman)
  */
@@ -79,7 +80,7 @@ async function createStack(label, variant, o) {
       browserScope: o.browserScope || (variant.relay && variant.expose === 'pipe' ? 'session' : undefined),
       noBrowserCommand: o.noBrowserCommand,
       agentsOnly: o.agentsOnly,
-      browserExe: variant.browser.exe,
+      browserExe: o.browserExe || variant.browser.exe,
       browserArgs: [...variantArgs(variant), ...rpBrowserArgs(rpList)],
       // The principal sessions the daemon starts inherit its environment: the npx shim logs here.
       env: { AGENT_E2E_NPX_LOG: path.join(env.dirs.logs, 'npx.jsonl'), ...(o.daemonEnv || {}) },

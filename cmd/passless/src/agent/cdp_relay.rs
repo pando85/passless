@@ -78,9 +78,10 @@ pub struct Limits {
     /// A side is not read while more than this waits for the other one, and the client neither
     /// while more than this waits for itself.
     pub queue: usize,
-    /// How long the client may take to read what is queued for it. What comes meanwhile gets its
-    /// own time.
+    /// How long the client may take to read what is queued for it, plus a second for every `pace`
+    /// bytes of it. What comes meanwhile gets its own time.
     pub stall: Duration,
+    pub pace: u32,
 }
 
 impl Default for Limits {
@@ -89,7 +90,15 @@ impl Default for Limits {
             message: 64 * 1024 * 1024,
             queue: 4 * 1024 * 1024,
             stall: Duration::from_secs(30),
+            pace: 256 * 1024,
         }
+    }
+}
+
+impl Limits {
+    /// How long the client may take to read `bytes`.
+    fn time_for(&self, bytes: usize) -> Duration {
+        self.stall + Duration::from_secs(bytes as u64 / u64::from(self.pace))
     }
 }
 
@@ -401,10 +410,12 @@ struct OpenClient {
     session: ClientSession,
     /// The session's ID, to detach it.
     session_id: String,
-    /// How far the socket has to take the queue ([`Connection::end`]) within [`Limits::stall`] of
-    /// `due_since`. A client that takes a little now and then does not move the deadline.
+    /// How far the socket has to take the queue ([`Connection::end`]) within `due_in` of
+    /// `due_since` ([`Limits::time_for`]). A client that takes a little now and then does not move
+    /// the deadline.
     due: u64,
     due_since: Instant,
+    due_in: Duration,
     /// Messages may be waiting inside `socket`, which `poll` does not see.
     unread: bool,
 }
@@ -662,6 +673,7 @@ impl Relay {
                             session_id: session,
                             due: 0,
                             due_since: Instant::now(),
+                            due_in: self.options.limits.stall,
                             unread: true,
                         }));
                     }
@@ -831,6 +843,7 @@ impl Relay {
         if connection.queue.is_empty() || connection.taken >= client.due {
             client.due = connection.end();
             client.due_since = Instant::now();
+            client.due_in = self.options.limits.time_for(connection.queue.len());
         }
         if result.is_err() {
             self.close_client("its connection broke", None);
@@ -997,7 +1010,7 @@ impl Relay {
             Client::Open(client) => {
                 client.session.suspended = self.shared.suspended.load(Ordering::Acquire);
                 client.session.forward_ready(now);
-                stalled = client.queued() > 0 && past(client.due_since, self.options.limits.stall);
+                stalled = client.queued() > 0 && past(client.due_since, client.due_in);
             }
             _ => {}
         }

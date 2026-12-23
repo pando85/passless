@@ -252,12 +252,14 @@ port, and returns its URL.
 - **Bounds:** 64 MiB for a message (a larger one ends the client, or the browser if it sent it), 4 MiB
   of queued data per direction before the sender is no longer read, 256 requests waiting for a target
   lookup, 4096 without an answer (those on a session that ends are dropped with it), 8 handshakes of
-  5 s. A client whose own queue is over the 4 MiB is not read either, and one that has not taken within
-  30 s what was queued for it is closed; taking a little now and then does not extend that. A refusal has a
-  bounded size: it repeats a session ID only if the browser gave it out.
+  5 s. A client whose own queue is over the 4 MiB is not read either. It has 30 s, and a second more for
+  every 256 KiB, to take what was queued for it, or it is closed; taking a little now and then does not
+  extend that. A refusal has a bounded size: it repeats a session ID only if the browser gave it out.
 - **The process check comes first**, when a connection is accepted, before anything is read. A
   connection of another process takes none of the 8 places; at most 8 more wait for their refusal.
-- An answer reaches the client only if its session is that of the request with its ID.
+- An answer reaches the client only if its session is that of the request with its ID, or if it is an
+  error without a session. When a page turns into an internal one, the client is not told that its session
+  ended, so the relay answers what was still open on it with an error.
 - The relay owns the pipes from its start to the end of the lease, so `browser-control` is refused for
   that lease. While the interception is degraded the relay refuses requests.
 - Refused commands are audited as `denied` browser-control records, the first 64 of a relay; forwarded

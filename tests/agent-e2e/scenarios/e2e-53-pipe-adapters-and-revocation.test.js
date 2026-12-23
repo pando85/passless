@@ -1,6 +1,8 @@
 'use strict';
 const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 const { scenario, assert } = require('../lib/scenario');
 const {
   authenticate, auditEvents, grantedRuleEvents, escalationEvents, assertVerifiedAssertion, assertInterceptionActive, waitFor,
@@ -162,4 +164,72 @@ scenario({
   assert.equal(launches.length, 2, 'a second lease for the new session');
   assert.notEqual(launches[1].lease_id, leaseId, 'a fresh lease, not the revoked one');
   assert.equal(escalationEvents(await stack.daemon.audit(), 'approved').length, 3);
+});
+
+/**
+ * A script that starts `exe` with one more extension, which takes a tab to an internal page when its URL ends in
+ * `#internal`. No page and no CDP client can do that, but a user can, in a browser with a window.
+ */
+function browserWithNavigator(dir, exe) {
+  const extension = path.join(dir, 'navigator');
+  fs.mkdirSync(extension, { recursive: true });
+  fs.writeFileSync(path.join(extension, 'manifest.json'), JSON.stringify({
+    manifest_version: 3, name: 'navigator', version: '1', permissions: ['tabs'], background: { service_worker: 'worker.js' },
+  }));
+  fs.writeFileSync(path.join(extension, 'worker.js'),
+    "chrome.tabs.onUpdated.addListener((id, change) => { if (/#internal$/.test(change.url || '')) chrome.tabs.update(id, { url: 'chrome://version/' }); });\n");
+  const script = path.join(dir, 'chromium-with-navigator');
+  fs.writeFileSync(script, `#!/bin/bash
+args=()
+for arg in "$@"; do
+  case "$arg" in --load-extension=*) arg="$arg,${extension}" ;; esac
+  args+=("$arg")
+done
+exec ${JSON.stringify(exe)} "\${args[@]}"
+`, { mode: 0o755 });
+  return script;
+}
+
+// A page that turns into an internal one is taken from the MCP server: the filter ends its session and hides that. Playwright
+// has to get an answer to what it still asks on that session, or its call hangs.
+scenario({
+  id: 'E2E-53/internal', title: 'pipe mode: Playwright MCP gets an error, and does not hang, on a page that turned internal',
+  pinsExpose: 'pipe', timeoutMs: 180000,
+}, async ctx => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'navigator-'));
+  try {
+    const stack = await ctx.stack({
+      rps: { a: { host: 'rp-a.test' } },
+      browserExe: browserWithNavigator(dir, ctx.variant.browser.exe),
+      profiles: { agent: { mode: 'same-user', cdpExpose: 'pipe', browserScope: 'session', rules: PIPE_RULES } },
+    });
+    const rp = stack.rp.a;
+    const playwright = stack.adapter('playwright', { profile: 'agent' });
+    await playwright.client.initialize();
+    const opened = await playwright.client.callTool('browser_navigate', { url: `${rp.origin}/raw` }, 120000);
+    assert.ok(!opened.isError, toolText(opened));
+
+    // Neither call has a time limit: without an answer it never settles.
+    const code = `async page => {
+      const settled = call => Promise.race([
+        call.then(() => 'done', e => 'error: ' + e.message),
+        new Promise(resolve => setTimeout(resolve, 15000, 'hangs')),
+      ]);
+      await page.evaluate(() => { location.hash = 'internal'; });
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      return { reload: await settled(page.reload({ timeout: 0 })), goto: await settled(page.goto(${JSON.stringify(`${rp.origin}/raw`)}, { timeout: 0 })) };
+    }`;
+    const answer = toolText(await playwright.client.callTool('browser_run_code_unsafe', { code }, 60000));
+    assert.match(answer, /"reload":\s*"error: [^"]*browser-internal target/, answer);
+    assert.match(answer, /"goto":\s*"error: [^"]*browser-internal target/, answer);
+    assert.match(stack.daemon.log(), /cdp filter: hid browser-internal target/);
+
+    // The relay and the browser still work: another tab opens.
+    const tab = await playwright.client.callTool('browser_run_code_unsafe', {
+      code: `async page => { const p = await page.context().newPage(); await p.goto(${JSON.stringify(`${rp.origin}/raw`)}); return p.url(); }`,
+    }, 60000);
+    assert.match(toolText(tab), /rp-a\.test/, toolText(tab));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

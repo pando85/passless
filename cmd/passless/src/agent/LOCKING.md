@@ -298,7 +298,8 @@ held across another, and the order of the table above is unchanged.
   The manager talks to it through atomics and an eventfd, and never waits for it. `BrowserCookies`
   (`handle_browser_cookies`) releases the session table, takes `agent_config`, `active_browser` and
   `browser_manager` one after the other, and waits for the browser's answer (at most
-  `COOKIES_TIMEOUT`, 5 s) holding nothing.
+  `COOKIES_TIMEOUT`, 5 s) holding nothing. Then it takes the audit gate (90) with nothing held, also
+  for a refusal, and answers with cookies only after `browser_cookies.read` is written.
 - Opening a deferred start URL (`daemon_cdp_round_trip`) holds `browser_manager` until the browser
   answers, at most `START_URL_OPEN_TIMEOUT`, 5 s.
 - The human CTAP path holds the operation lock across a whole CTAP command, including its

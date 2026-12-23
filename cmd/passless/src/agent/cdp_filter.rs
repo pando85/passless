@@ -81,7 +81,7 @@ const MAX_PENDING_ATTACHES: usize = 64;
 /// How deep a JSON document inside a string is searched.
 const MAX_NESTED_JSON_DEPTH: usize = 4;
 
-const SESSION_DENIED: &str =
+pub const SESSION_DENIED: &str =
     "the session belongs to the Passless extension or a browser-internal target";
 /// Also the text `browser.rs` gives when a lookup finds the target hostile.
 pub const TARGET_DENIED: &str = "the target is the Passless extension or a browser-internal target";
@@ -263,6 +263,12 @@ impl ExtensionCdpFilter {
     /// Whether `session` is one the filter saw being created and still tracks.
     pub fn tracks_session(&self, session: &str) -> bool {
         self.sessions.contains_key(session)
+    }
+
+    /// Whether `session` is tracked or was refused: the client may still use one whose end was hidden
+    /// from it.
+    pub fn knows_session(&self, session: &str) -> bool {
+        self.tracks_session(session) || self.denied_sessions.contains(session)
     }
 
     /// Whether `session` and the sessions it was attached through are all tracked: the browser ends
