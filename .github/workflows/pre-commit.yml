@@ -6,6 +6,11 @@ name: Pre-commit
   pull_request:
     branches: [master]
 
+# A new push to a pull request cancels its older run. On master only the newest waiting run is kept.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   pre-commit:
     runs-on: ubuntu-latest
