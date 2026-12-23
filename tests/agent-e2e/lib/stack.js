@@ -17,6 +17,7 @@ const { openPipe, serveLines } = require('./pipe-driver');
 const { sessionRunner, ownedSessionScript } = require('./agent-session');
 const { startGateway } = require('./gateway');
 const { startIdp, startVault } = require('./vault');
+const { SEED, seedStore } = require('./seed-store');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -264,6 +265,7 @@ async function createStack(label, variant, o) {
       return { ...res, username };
     } finally { plain.kill(); }
   };
+  if (SEED === 'store') stack.seedHuman = (rp, username) => seedStore(stack, rp, username);
   return stack;
 }
 
