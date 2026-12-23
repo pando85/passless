@@ -1,8 +1,9 @@
 'use strict';
-// Kanidm for contrib/raa/smoke-oidc.sh, over its HTTP API: creates the users, the group and the
-// OAuth2 client, and logs users in with the authorization code flow and PKCE, as an MCP client does.
+// Kanidm for contrib/raa/smoke-oidc.sh and the chart's multi-user test, over its HTTP API: creates the
+// users, the group and the OAuth2 client, and logs users in with the authorization code flow and PKCE, as
+// an MCP client does.
 //
-//   node kanidm.js setup   prints {"<user>": {"password", "sub"}} for alice, bob and mallory
+//   node kanidm.js setup   prints {"<user>": {"password", "sub"}} for alice, bob, carol and mallory
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -10,8 +11,9 @@ const https = require('node:https');
 const { execFileSync } = require('node:child_process');
 
 const HOST = process.env.KANIDM_HOST;            // as in its origin, e.g. idp.test:8443
-const PORT = process.env.KANIDM_PORT;            // published on 127.0.0.1
-const CONTAINER = process.env.KANIDM_CONTAINER;
+const ADDRESS = process.env.KANIDM_ADDRESS || '127.0.0.1';   // where it is reached from here
+const PORT = process.env.KANIDM_PORT;
+const EXEC = process.env.KANIDM_EXEC;            // for the setup, e.g. docker exec NAME
 const CA = fs.readFileSync(process.env.KANIDM_CA);
 const CLIENT = 'mcp';
 const REDIRECT = 'http://localhost:9999/callback';
@@ -20,7 +22,7 @@ function request(method, path, { token, body, form, headers = {} } = {}) {
   const data = form ? new URLSearchParams(form).toString() : body === undefined ? '' : JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const req = https.request({
-      host: '127.0.0.1', port: PORT, servername: HOST.split(':')[0], ca: CA, method, path,
+      host: ADDRESS, port: PORT, servername: HOST.split(':')[0], ca: CA, method, path,
       headers: {
         host: HOST,
         accept: 'application/json',
@@ -51,7 +53,8 @@ async function api(method, path, options) {
 
 /** Sets a new random password, also for people: what an administrator does on the server. */
 function resetPassword(name) {
-  const out = execFileSync('docker', ['exec', CONTAINER, '/sbin/kanidmd', 'scripting', 'recover-account',
+  const [command, ...args] = EXEC.split(' ');
+  const out = execFileSync(command, [...args, '/sbin/kanidmd', 'scripting', 'recover-account',
     '-c', '/data/server.toml', name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   return JSON.parse(out.trim().split('\n').pop()).output;
 }
@@ -73,15 +76,15 @@ async function logIn(username, password) {
   return res.body.state.success;
 }
 
-/** alice and bob are in the group that gets the scope `mcp_passless`; mallory is not. */
+/** alice, bob and carol are in the group that gets the scope `mcp_passless`; mallory is not. */
 async function setup() {
   const token = await logIn('idm_admin', resetPassword('idm_admin'));
-  const names = ['alice', 'bob', 'mallory'];
+  const names = ['alice', 'bob', 'carol', 'mallory'];
   await api('POST', '/v1/group', { token, body: { attrs: { name: ['passless_users'] } } });
   for (const name of names) {
     await api('POST', '/v1/person', { token, body: { attrs: { name: [name], displayname: [name] } } });
   }
-  await api('POST', '/v1/group/passless_users/_attr/member', { token, body: ['alice', 'bob'] });
+  await api('POST', '/v1/group/passless_users/_attr/member', { token, body: ['alice', 'bob', 'carol'] });
   await api('POST', '/v1/oauth2/_public', { token, body: { attrs: {
     name: [CLIENT], displayname: ['MCP gateway'],
     oauth2_rs_origin_landing: ['http://localhost:9999/'], oauth2_allow_localhost_redirect: ['true'],

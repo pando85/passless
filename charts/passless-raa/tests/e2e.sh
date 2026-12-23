@@ -3,87 +3,26 @@
 # party and a stand-in for Firecrawl, creates a passkey, signs in and reads a signed-in page through the
 # gateway, then replaces the pod and signs in again.
 #
-# Needs docker, kind, kubectl, helm, node (>= 20) and openssl, and the images passless-raa:smoke and
-# passless-raa-smoke-rp:smoke (contrib/raa/smoke.sh builds them). Uses its own kubeconfig, never yours.
+# Needs docker, kind, kubectl, helm, node (>= 20) and openssl, and the images of lib.sh.
 #   charts/passless-raa/tests/e2e.sh
-set -euo pipefail
-
-chart=$(cd "$(dirname "$0")/.." && pwd)
-smoke=$(cd "$chart/../../contrib/raa/smoke" && pwd)
-cluster=passless-raa-$$
-work=$(mktemp -d "${TMPDIR:-/tmp}/raa-chart.XXXXXX")
-export KUBECONFIG=$work/kubeconfig
-ns=raa
-rp=rp.$ns.svc.cluster.local
-
-say() { printf '\n== %s\n' "$*"; }
-k() { kubectl -n "$ns" "$@"; }
-
-cleanup() {
-	local status=$?
-	if [ "$status" != 0 ]; then
-		k get pods,events >&2 || true
-		k logs deploy/passless-raa --all-containers --tail=60 >&2 || true
-	fi
-	jobs -p | xargs -r kill 2>/dev/null || true
-	kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
-	rm -rf "$work"
-	exit "$status"
-}
-trap cleanup EXIT
-
-# forward RESOURCE LOCAL:REMOTE: port-forward in the background, once it listens.
-forward() {
-	kubectl -n "$ns" port-forward "$1" "$2" >"$work/forward.log" 2>&1 &
-	forwarded=$!
-	for _ in $(seq 1 50); do
-		if grep -q Forwarding "$work/forward.log"; then return; fi
-		sleep 0.1
-	done
-	cat "$work/forward.log" >&2
-	return 1
-}
+# shellcheck source=SCRIPTDIR/lib.sh
+source "$(dirname "$0")/lib.sh"
 
 drive() {
-	forward deploy/passless-raa 18080:8080
-	RAA_URL=http://127.0.0.1:18080/mcp RAA_TOKEN=$token RP_ORIGIN=https://$rp RP_ID=$rp RP_CA=$work/cert.pem \
-		RP_STATE_URL=https://127.0.0.1:18443/api/state DRIVE_STEPS=$1 node "$smoke/drive.js"
-	kill "$forwarded"
-	wait "$forwarded" 2>/dev/null || true
+	forward "$ns" deploy/passless-raa 8080
+	RAA_URL=http://127.0.0.1:$port/mcp RAA_TOKEN=$token RP_ORIGIN=https://$rp RP_ID=$rp RP_CA=$work/cert.pem \
+		RP_STATE_URL=https://127.0.0.1:$rp_port/api/state DRIVE_STEPS=$1 node "$smoke/drive.js"
+	stop_forward
 }
 
 say "cluster and images"
-kind create cluster --name "$cluster" --wait 90s >/dev/null 2>&1
-kind load docker-image --name "$cluster" passless-raa:smoke passless-raa-smoke-rp:smoke >/dev/null 2>&1
-kubectl create namespace "$ns" >/dev/null
+create_cluster
 
 say "relying party https://$rp"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=rp \
-	-addext "subjectAltName=DNS:$rp" -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
-spki=$(openssl x509 -in "$work/cert.pem" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)
-k create secret tls rp --cert "$work/cert.pem" --key "$work/key.pem" >/dev/null
-k apply -f - >/dev/null <<EOT
-apiVersion: v1
-kind: Pod
-metadata: {name: rp, labels: {app: rp}}
-spec:
-  containers:
-    - name: rp
-      image: passless-raa-smoke-rp:smoke
-      args: ["$rp", /tls/tls.key, /tls/tls.crt]
-      volumeMounts: [{name: tls, mountPath: /tls}]
-      readinessProbe: {tcpSocket: {port: 443}, periodSeconds: 1}
-  volumes: [{name: tls, secret: {secretName: rp}}]
----
-apiVersion: v1
-kind: Service
-metadata: {name: rp}
-spec: {selector: {app: rp}, ports: [{port: 443}]}
-EOT
-k wait --for=condition=Ready pod/rp --timeout=60s >/dev/null
+start_relying_party
 
 say "Firecrawl stand-in, in its own namespace"
-kubectl create namespace firecrawl >/dev/null
+create_namespace firecrawl
 api_key=$(openssl rand -hex 16)
 kubectl -n firecrawl create configmap firecrawl --from-file="$smoke/firecrawl.js" --from-file="$work/cert.pem" >/dev/null
 kubectl -n firecrawl create secret generic firecrawl --from-literal=api-key="$api_key" >/dev/null
@@ -95,7 +34,7 @@ metadata: {name: firecrawl, labels: {app: firecrawl-api}}
 spec:
   containers:
     - name: firecrawl
-      image: passless-raa-smoke-rp:smoke
+      image: $rp_image
       command: [node, /app/firecrawl.js]
       env:
         - {name: NODE_EXTRA_CA_CERTS, value: /app/cert.pem}
@@ -114,7 +53,7 @@ kubectl -n firecrawl wait --for=condition=Ready pod/firecrawl --timeout=60s >/de
 say "install, with the seccomp profile on the nodes and the network policy"
 k create secret generic raa-key --from-literal=encryption-key="$(openssl rand -base64 32)" >/dev/null
 cat >"$work/values.yaml" <<EOT
-image: {repository: passless-raa, tag: smoke, pullPolicy: Never}
+image: {repository: "${image%:*}", tag: "${image##*:}", pullPolicy: Never}
 encryption: {existingSecret: raa-key}
 users: [{name: alice}]
 rules: [{rpId: $rp, authenticate: allow, register: allow}]
@@ -144,7 +83,8 @@ grep -q Succeeded "$work/test.log"
 
 say "create a passkey, sign in and read a signed-in page through Firecrawl"
 token=$(k exec deploy/passless-raa -c raa -- raa-gateway token create --id e2e --profile alice)
-forward pod/rp 18443:443
+forward "$ns" pod/rp 443
+rp_port=$port
 drive register,signin,scrape
 
 say "the audit on standard output verifies and names the pod"

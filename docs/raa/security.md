@@ -125,18 +125,24 @@ Two logs, both in the volume:
 - **The gateway's**, `/data/gateway-audit.jsonl`: one JSON line per session start and end, request,
   tool refusal and authentication failure, with `token_id`, the gateway's `session_id`, method and
   tool. Failures carry the `client` address. Repeated refusals are counted instead of written, so that nobody
-  fills the volume with them: `suppressed` says how many.
+  fills the volume with them: `suppressed` says how many. At 50 MiB (`audit_max_bytes`) the file becomes
+  `gateway-audit.jsonl.1`, and so on up to `.3`: four files, 200 MiB. A log that was larger before an upgrade
+  is kept until the third rotation after its own. Older lines are deleted. Requests that succeed are not limited,
+  so one busy user can push out the lines of the others: to keep them all, collect [standard
+  output](#the-audit-on-standard-output) elsewhere.
 - **The daemon's**, `/data/agent-audit/`: hash-chained records of every policy decision, ceremony,
   browser lease and principal session ([audit](../agents/audit.md)). The gateway launches each
   session with the external principal `token:<token id>` (`oidc:<name>:<subject>` for [OIDC
   users](oidc.md)), and every record of that session carries
-  it as `external_principal` ([external principal](../agents/audit.md#external-principal)).
+  it as `external_principal` ([external principal](../agents/audit.md#external-principal)). It starts a new file
+  every 64 MiB and never deletes one, since the hash chain covers them all. When the volume is full, nothing is
+  signed any more: watch its free space.
 
 So the token ID joins the two: what a client asked for in the gateway log, what it signed in the
 daemon log.
 
 ```bash
-docker compose exec raa grep '"token_id":"laptop"' /data/gateway-audit.jsonl
+docker compose exec raa sh -c "grep -h '\"token_id\":\"laptop\"' /data/gateway-audit.jsonl*" | sort  # by time
 docker compose exec raa passless agent-admin audit verify
 docker compose exec raa passless agent-admin --output json audit export --format json  # prints the export's path
 docker compose exec raa cat /data/agent-audit/audit-export-<time>.jsonl \
