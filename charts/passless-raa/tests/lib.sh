@@ -73,7 +73,7 @@ forward() {
 }
 
 stop_forward() {
-	kill "$forwarded"
+	kill "$forwarded" 2>/dev/null || true
 	wait "$forwarded" 2>/dev/null || true
 }
 

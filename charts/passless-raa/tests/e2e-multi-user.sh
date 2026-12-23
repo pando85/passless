@@ -183,14 +183,21 @@ for user in alice bob; do
 done
 
 say "only the agents' namespace reaches the gateway"
-# shellcheck disable=SC2016 # JavaScript
-if k exec rp -- node -e '
-	require("net").connect({ host: process.argv[1], port: 8080, timeout: 3000 })
-		.on("connect", () => process.exit(0)).on("error", () => process.exit(1)).on("timeout", () => process.exit(1));
-	' passless-raa 2>/dev/null; then
-	echo "the relying party's pod reaches the gateway" >&2
-	exit 1
-fi
+# reach NAMESPACE POD: what a connection from there to the gateway's Service ends in.
+reach() {
+	# shellcheck disable=SC2016 # JavaScript
+	kubectl -n "$1" exec "$2" -- node -e '
+		const socket = require("net").connect({ host: process.argv[1], port: 8080, timeout: 3000 });
+		const end = result => { console.log(result); process.exit(0); };
+		socket.on("connect", () => end("connected")).on("error", err => end(err.code)).on("timeout", () => end("timeout"));
+		' "passless-raa.$ns.svc.cluster.local"
+}
+from_agents=$(reach agents agent)
+from_rp=$(reach "$ns" rp)
+echo "agents: $from_agents, relying party: $from_rp"
+# Not just any failure: a wrong name would be ENOTFOUND.
+[ "$from_agents" = connected ]
+[[ $from_rp == timeout || $from_rp == ECONNREFUSED ]]
 
 say "replace the pod, which has no volume: the passkeys are in Vault"
 k delete pod -l app.kubernetes.io/instance=passless-raa >/dev/null
