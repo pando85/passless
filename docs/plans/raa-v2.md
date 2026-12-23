@@ -270,6 +270,10 @@ started to, and not all do. Check Claude Code, opencode, Cursor and an MCP gatew
 each. **If one that matters does not recover**, the gateway opens the new session itself and tells the agent
 that its browser is new; that work then joins step 2.
 
+Result (2026-12-23): Claude Code 2.1.357 and opencode 2.6.6 recover by themselves, directly and behind agentgateway
+1.8.1, which passes the 404 on ([details](../raa/clients.md#when-a-session-ends-under-a-running-client)). So the
+gateway does not open sessions itself. Cursor is not tested yet. Agents are not told that the browser is new.
+
 ## V2-G. Users without a restart
 
 Decided: this was "Later" (phase 8c), and is the last part of V2. A valid token of a user in an allowed group gets a profile from a
