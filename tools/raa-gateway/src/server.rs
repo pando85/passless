@@ -714,7 +714,7 @@ impl Gateway {
                 Some("Bearer error=\"insufficient_scope\""),
                 refused.to_string(),
             ),
-            Refused::Unassigned { .. } | Refused::Blocked { .. } => {
+            Refused::Unassigned { .. } | Refused::Unusable { .. } | Refused::Blocked { .. } => {
                 (StatusCode::FORBIDDEN, None, refused.to_string())
             }
             Refused::Unavailable(_) => (

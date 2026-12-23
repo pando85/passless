@@ -115,6 +115,8 @@ pub enum Refused {
     Scope { principal: String, scope: String },
     /// Valid, but its subject has no profile, and no rule matches.
     Unassigned { principal: String, subject: String },
+    /// Valid, but its subject cannot be a principal, so nobody can assign it either.
+    Unusable { principal: String, subject: String },
     /// Valid, but the operator has blocked its subject.
     Blocked { principal: String },
     /// The provider's keys could not be fetched.
@@ -127,6 +129,7 @@ impl Refused {
             Self::Invalid(reason) => reason,
             Self::Scope { .. } => "insufficient_scope",
             Self::Unassigned { .. } => "unassigned_subject",
+            Self::Unusable { .. } => "unusable_subject",
             Self::Blocked { .. } => "blocked_subject",
             Self::Unavailable(_) => "issuer_unavailable",
         }
@@ -137,6 +140,7 @@ impl Refused {
         match self {
             Self::Scope { principal, .. }
             | Self::Unassigned { principal, .. }
+            | Self::Unusable { principal, .. }
             | Self::Blocked { principal } => Some(principal),
             Self::Invalid(_) | Self::Unavailable(_) => None,
         }
@@ -152,6 +156,12 @@ impl fmt::Display for Refused {
                 f,
                 "signed in, but no Passless profile is assigned to subject '{subject}'; ask the \
                  operator to add it"
+            ),
+            Self::Unusable { subject, .. } => write!(
+                f,
+                "signed in, but the subject '{subject}' cannot be used: it is empty, too long, or has a \
+                 space or a character outside ASCII (shown as '?'); the identity provider must issue \
+                 another one"
             ),
             Self::Blocked { .. } => write!(f, "signed in, but the operator has blocked this user"),
             Self::Unavailable(error) => write!(f, "cannot fetch the issuer's keys: {error}"),
@@ -202,14 +212,15 @@ impl Oidc {
                     user.profile.as_str(),
                 )
             });
-            let rules = issuer.settings.rules.iter().enumerate();
-            users.chain(rules.map(move |(index, rule)| {
-                (
-                    format!("rule {} of '{name}'", index + 1),
-                    rule.profile.as_str(),
-                )
-            }))
+            users.chain(issuer.settings.rule_profiles())
         })
+    }
+
+    /// Every rule, as text for a log, with its profile.
+    pub fn rule_profiles(&self) -> impl Iterator<Item = (String, &str)> {
+        self.issuers
+            .iter()
+            .flat_map(|issuer| issuer.settings.rule_profiles())
     }
 
     pub fn new(issuers: Vec<IssuerSettings>) -> Result<Self, String> {
@@ -224,12 +235,14 @@ impl Oidc {
                 return Err(format!("oidc: issuer {} is listed twice", issuer.issuer));
             }
         }
-        // An open store serves its profile, so nobody else may use that profile.
+        // An open store serves its profile, so nobody else may use that profile. One who is blocked may
+        // have none.
         let users = || issuers.iter().flat_map(|issuer| &issuer.users);
         for user in issuers
             .iter()
             .filter(|i| i.unlock_store)
             .flat_map(|i| &i.users)
+            .filter(|user| !user.profile.is_empty())
         {
             if users()
                 .filter(|other| other.profile == user.profile)
@@ -394,6 +407,15 @@ impl IssuerSettings {
         rules::validate(&self.rules, self.unlock_store).map_err(|e| format!("oidc '{name}': {e}"))
     }
 
+    fn rule_profiles(&self) -> impl Iterator<Item = (String, &str)> {
+        self.rules.iter().enumerate().map(|(index, rule)| {
+            (
+                format!("rule {} of '{}'", index + 1, self.name),
+                rule.profile.as_str(),
+            )
+        })
+    }
+
     /// Whether `subject` can be a principal as it is, so that two users never become one.
     fn usable(&self, subject: &str) -> bool {
         !subject.is_empty()
@@ -452,9 +474,11 @@ impl Issuer {
         }
         let assigned = match user {
             Some(user) => Some((&user.profile, user.server)),
-            None if self.settings.usable(sub) => rules::first_match(&self.settings.rules, claims)
+            None if !self.settings.usable(sub) => {
+                return Err(Refused::Unusable { principal, subject });
+            }
+            None => rules::first_match(&self.settings.rules, claims)
                 .map(|rule| (&rule.profile, rule.server)),
-            None => None,
         };
         let Some((profile, server)) = assigned else {
             return Err(Refused::Unassigned { principal, subject });
@@ -871,8 +895,35 @@ mod tests {
         );
         for sub in ["", "a b", "a\nb", "é", &format!("{longest}x")] {
             let refused = assign(sub).unwrap_err();
-            assert_eq!(refused.outcome(), "unassigned_subject", "{sub:?}");
+            assert_eq!(refused.outcome(), "unusable_subject", "{sub:?}");
+            assert!(refused.principal().unwrap().starts_with("oidc:idp:"));
+            let text = refused.to_string();
+            assert!(!text.contains("ask the operator"), "{text}");
+            assert!(text.is_ascii() && !text.contains('\n'), "{text}");
         }
+    }
+
+    #[test]
+    fn several_users_may_be_blocked_beside_stores() {
+        let mut settings = settings();
+        settings.unlock_store = true;
+        for subject in ["mallory-id", "trudy-id"] {
+            settings.users.push(UserSettings {
+                subject: subject.into(),
+                profile: String::new(),
+                server: None,
+                blocked: true,
+            });
+        }
+        assert!(Oidc::new(vec![settings.clone()]).is_ok());
+        // A blocked user's own profile stays theirs.
+        settings.users[1].profile = "alice".into();
+        let error = Oidc::new(vec![settings.clone()]).unwrap_err();
+        assert!(error.contains("'alice' has more than one user"), "{error}");
+        settings.users[1].profile = "mallory".into();
+        assert!(Oidc::new(vec![settings.clone()]).is_ok());
+        settings.users[2].profile = "mallory".into();
+        assert!(Oidc::new(vec![settings]).is_err());
     }
 
     #[test]

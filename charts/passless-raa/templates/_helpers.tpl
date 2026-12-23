@@ -63,9 +63,26 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- $rules | default (list (dict "rpId" "*" "authenticate" "allow")) | toJson -}}
 {{- end }}
 
-{{/* The profiles as JSON, each with a name and rules: one for each user, and the shared ones of `oidc.rules`. */}}
+{{/*
+The profiles as JSON, each with a name and rules: one for each user, and one for each name in `oidc.rules`, where
+several entries may lead to the same profile.
+*/}}
 {{- define "passless-raa.profiles" -}}
-{{- concat (.Values.users | default list) (.Values.oidc.rules | default list) | toJson -}}
+{{- $profiles := .Values.users | default list -}}
+{{- $shared := list -}}
+{{- range $entry := .Values.oidc.rules -}}
+{{- if not (has $entry.name $shared) -}}
+{{- $shared = append $shared $entry.name -}}
+{{- $rules := list -}}
+{{- range $.Values.oidc.rules -}}
+{{- if eq .name $entry.name -}}
+{{- $rules = concat $rules (.rules | default list) | uniq -}}
+{{- end -}}
+{{- end -}}
+{{- $profiles = append $profiles (dict "name" $entry.name "rules" $rules) -}}
+{{- end -}}
+{{- end -}}
+{{- $profiles | toJson -}}
 {{- end }}
 
 {{/* Combinations that cannot work, or would not do what they seem to. */}}

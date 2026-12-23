@@ -130,10 +130,10 @@ impl RuleSettings {
     /// Whether every token that `later` matches is matched by this rule too.
     fn covers(&self, later: &Self) -> bool {
         self.claims.iter().all(|(name, wanted)| {
-            later
-                .claims
-                .get(name)
-                .is_some_and(|other| other.values().iter().all(|value| wanted.accepts(value)))
+            let path = path(name);
+            later.claims.iter().any(|(other, values)| {
+                self::path(other) == path && values.values().iter().all(|v| wanted.accepts(v))
+            })
         })
     }
 }
@@ -162,12 +162,17 @@ fn is_scopes(name: &str) -> bool {
 
 /// Goes through objects only: the order of a list means nothing.
 fn find<'a>(claims: &'a Claims, name: &str) -> Option<&'a Value> {
-    let Some(pointer) = name.strip_prefix('/') else {
-        return claims.get(name);
-    };
-    let mut keys = pointer.split('/').map(unescape);
+    let mut keys = path(name).into_iter();
     let first = claims.get(&keys.next()?)?;
     keys.try_fold(first, |value, key| value.as_object()?.get(&key))
+}
+
+/// The keys that lead to a claim: `a` and `/a` name the same one.
+fn path(name: &str) -> Vec<String> {
+    match name.strip_prefix('/') {
+        Some(pointer) => pointer.split('/').map(unescape).collect(),
+        None => vec![name.to_string()],
+    }
 }
 
 /// A key of a JSON Pointer (RFC 6901).
@@ -408,6 +413,12 @@ mod tests {
             &[r#"{ a = ["x", "y"] }"#, r#"{ b = "z", a = "y" }"#],
             "rule 2 can never decide: rule 1",
         );
+        for (first, second) in [("scope", "/scope"), ("/a", "a"), ("a/b", "/a~1b")] {
+            let claims = [first, second].map(|name| format!("{{ \"{name}\" = \"x\" }}"));
+            refused(&[&claims[0], &claims[1]], "rule 2 can never decide");
+        }
+        let nested = rules(&[r#"{ "a/b" = "x" }"#, r#"{ "/a/b" = "x" }"#]);
+        validate(&nested, false).unwrap();
         let fine = rules(&[r#"{ a = "x" }"#, r#"{ a = ["x", "y"] }"#, r#"{ b = "x" }"#]);
         validate(&fine, false).unwrap();
 

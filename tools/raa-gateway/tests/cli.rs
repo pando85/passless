@@ -589,6 +589,45 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
     }
 }
 
+/// A static token may use the profile of a rule, but whoever starts the gateway should know.
+#[test]
+fn serve_warns_of_a_token_with_the_profile_of_a_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path().join("tokens.toml");
+    for profile in ["team", "alone"] {
+        let created = gateway()
+            .args(["token", "create", "--id", &format!("t-{profile}")])
+            .args(["--profile", profile, "--tokens"])
+            .arg(&tokens)
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+    }
+    // Its address is taken, so it ends after the checks at start.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = dir.path().join("gateway.toml");
+    let text = format!(
+        "tokens = \"tokens.toml\"\nlisten = \"{}\"\npassless = \"/bin/false\"\n\
+         [[oidc]]\nname = \"idp\"\nissuer = \"https://idp.example\"\naudiences = [\"mcp\"]\n\
+         [[oidc.rules]]\nclaims = {{ role = \"staff\" }}\nprofile = \"team\"\nshared = true\n",
+        taken.local_addr().unwrap()
+    );
+    std::fs::write(&config, text).unwrap();
+    let output = gateway()
+        .args(["serve", "--config"])
+        .arg(&config)
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("cannot listen"), "{log}");
+    assert!(
+        log.contains("token 't-team' uses the profile 'team' of rule 1 of 'idp'"),
+        "{log}"
+    );
+    assert!(!log.contains("t-alone"), "{log}");
+}
+
 /// A profile the daemon does not have is reported when the token is created, not only when an agent
 /// connects.
 #[test]

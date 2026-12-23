@@ -79,8 +79,9 @@ blocked = true                     # refused, whatever the rules say
   is the claim of exactly that name.
 - A missing claim never matches. Entra ID leaves out `groups` for people in more than 200: use `roles` there.
 - Use only claims that users cannot change themselves: groups, roles or scopes, not `email` or
-  `preferred_username`. With an issuer that anyone can use, such as GitHub's, match the owner, for example with
-  `repository_id`.
+  `preferred_username`. With an issuer that anyone can use, such as GitHub's, the rule itself must name the owner.
+- For GitHub Actions, match `repository_id` and `ref`: without `ref`, a workflow on any branch gets the passkeys, and
+  `repository` is a name that somebody else can take once it is free.
 - Each user keeps their own sessions, and the audit names each. The limits of the profile, such as
   `max_concurrent_sessions`, are for all of them together. With `browser_scope = "profile"` they also share one
   browser and its sign-ins, which the audit then records under the name of the user who started it.
@@ -123,6 +124,7 @@ backends:
 | 401 | `expired_token`, `bad_signature`, `wrong_audience`, `unknown_issuer`, ... | not a valid token for this server; the client should get a new one |
 | 403 | `insufficient_scope` | the user or the client did not get the required scope |
 | 403 | `unassigned_subject` | the subject is not in `[[oidc.users]]`, and no rule matches |
+| 403 | `unusable_subject` | the `sub` has a space or a character outside ASCII, or is longer than 128 characters together with `oidc:<name>:`; it can be neither listed nor matched by a rule, so configure another `sub` at the provider |
 | 403 | `blocked_subject` | the subject is `blocked` in `[[oidc.users]]` |
 | 503 | `issuer_unavailable` | the provider's keys cannot be fetched |
 | 502 | `unlock_failed` | the user's [Vault store](vault.md) did not open; the gateway's log has the reason |
