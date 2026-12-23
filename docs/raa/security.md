@@ -111,7 +111,8 @@ stop the service (`docker compose stop raa`).
 
 If you suspect a token leaked, revoke it, then read the audit trail below for what it did. To take
 a passkey away from the agent, remove its rule from `config.toml` and restart, or delete the
-passkey at the site.
+passkey at the site. With the Helm chart, add a rule with `authenticate: deny` for the site instead: a
+user without any rule may sign in at every site.
 
 ## The audit trail
 

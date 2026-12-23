@@ -92,6 +92,7 @@ impl AllowPrivate {
     }
 
     fn names(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.');
         self.names.iter().any(|name| {
             host.strip_suffix(name.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
@@ -107,6 +108,7 @@ pub enum UrlRefusal {
     Scheme,
     LocalHost,
     Private,
+    LookupTimeout,
 }
 
 impl UrlRefusal {
@@ -121,6 +123,7 @@ impl UrlRefusal {
             Self::Private => {
                 "the site is on a private network (the operator can list it in `allow_private`)"
             }
+            Self::LookupTimeout => "the address of the site could not be checked in time",
         }
     }
 }
@@ -190,10 +193,13 @@ fn check_parsed(url: &Url, allow: &AllowPrivate) -> Result<Option<String>, UrlRe
     match url.host() {
         None => Err(UrlRefusal::Invalid),
         Some(Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            if domain == "localhost" || domain.ends_with(".localhost") || domain.is_empty() {
+            let domain = domain.to_ascii_lowercase();
+            let host = domain.trim_end_matches('.');
+            if host == "localhost" || host.ends_with(".localhost") || host.is_empty() {
                 Err(UrlRefusal::LocalHost)
             } else {
+                // With its final dot, which keeps the resolver from trying its search domains: the
+                // browser would look up another name than the one checked.
                 Ok(Some(domain))
             }
         }
@@ -217,14 +223,15 @@ fn check_address(ip: IpAddr, allow: &AllowPrivate) -> Result<(), UrlRefusal> {
 /// enough: the browser may use any of them.
 ///
 /// A name that does not resolve passes: the browser cannot open it either, or reaches it through a
-/// proxy that resolves it. The browser resolves the name again, so a DNS server that changes its
-/// answer in between gets past this.
+/// proxy that resolves it. One that takes too long is refused, as it may still resolve for the
+/// browser, which looks it up again: a DNS server that changes its answer in between gets past this.
 pub async fn check_name(name: &str, allow: &AllowPrivate) -> Result<(), UrlRefusal> {
     let lookup = tokio::net::lookup_host((name, 0));
-    let Ok(Ok(addresses)) = tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await else {
-        return Ok(());
-    };
-    check_resolved(name, addresses.map(|address| address.ip()), allow)
+    match tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await {
+        Ok(Ok(addresses)) => check_resolved(name, addresses.map(|address| address.ip()), allow),
+        Ok(Err(_)) => Ok(()),
+        Err(_) => Err(UrlRefusal::LookupTimeout),
+    }
 }
 
 fn check_resolved(
@@ -242,7 +249,8 @@ fn check_resolved(
     Ok(())
 }
 
-/// The IPv4 address inside an IPv4-mapped, IPv4-compatible or NAT64 (`64:ff9b::/96`) address.
+/// The IPv4 address inside an IPv4-mapped, IPv4-compatible, NAT64 (`64:ff9b::/96`) or 6to4
+/// (`2002::/16`) address.
 fn embedded_v4(ip: IpAddr) -> IpAddr {
     let IpAddr::V6(v6) = ip else { return ip };
     if v6.is_loopback() || v6.is_unspecified() {
@@ -251,6 +259,9 @@ fn embedded_v4(ip: IpAddr) -> IpAddr {
     let [a, b, c, d, e, f, high, low] = v6.segments();
     if [a, b, c, d, e, f] == [0x64, 0xff9b, 0, 0, 0, 0] {
         return Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)).into();
+    }
+    if a == 0x2002 {
+        return Ipv4Addr::from((u32::from(b) << 16) | u32::from(c)).into();
     }
     v6.to_ipv4().map_or(ip, IpAddr::V4)
 }
@@ -265,14 +276,26 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
-/// `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`.
+/// Networks that are not part of the public Internet: private use, shared address space, protocol
+/// assignments, benchmarking, multicast, reserved, unique local, site-local and local NAT64. Some
+/// clusters number their pods from the less usual ones.
 fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            ip.is_private() || (a == 100 && (b & 0xc0) == 64)
+            let [a, b, c, _] = ip.octets();
+            ip.is_private()
+                || (a == 100 && (b & 0xc0) == 64)
+                || [a, b, c] == [192, 0, 0]
+                || (a == 198 && (b & 0xfe) == 18)
+                || a >= 224
         }
-        IpAddr::V6(ip) => (ip.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V6(ip) => {
+            let [a, b, c, ..] = ip.segments();
+            (a & 0xfe00) == 0xfc00
+                || (a & 0xffc0) == 0xfec0
+                || (a & 0xff00) == 0xff00
+                || [a, b, c] == [0x64, 0xff9b, 1]
+        }
     }
 }
 
@@ -305,6 +328,16 @@ mod tests {
             "http://[::ffff:10.0.0.1]/",
             "http://[::10.0.0.1]/",
             "http://[64:ff9b::10.0.0.1]/",
+            "http://192.0.0.8/",
+            "http://198.18.0.1/",
+            "http://198.19.255.255/",
+            "http://224.0.0.1/",
+            "http://240.10.0.1/",
+            "http://255.255.255.255/",
+            "http://[fec0::1]/",
+            "http://[ff02::1]/",
+            "http://[2002:a00:1::]/",
+            "http://[64:ff9b:1::a00:1]/",
         ] {
             assert_eq!(check_url(url), Err(UrlRefusal::Private), "{url}");
         }
@@ -318,6 +351,11 @@ mod tests {
             "http://100.63.0.1/",
             "http://100.128.0.1/",
             "http://[64:ff9b::8.8.8.8]/",
+            "http://[2002:808:808::]/",
+            "http://192.0.1.1/",
+            "http://198.17.0.1/",
+            "http://198.20.0.1/",
+            "http://223.255.255.255/",
         ] {
             assert_eq!(check_url(url), Ok(()), "{url}");
         }
@@ -336,6 +374,7 @@ mod tests {
             |name, ip: &str| check_resolved(name, [ip.parse().unwrap()].into_iter(), &sites);
         assert_eq!(resolved("wiki.corp.example", "10.9.9.9"), Ok(()));
         assert_eq!(resolved("a.wiki.corp.example", "10.9.9.9"), Ok(()));
+        assert_eq!(resolved("wiki.corp.example.", "10.9.9.9"), Ok(()));
         assert_eq!(
             resolved("other.example", "10.1.2.3"),
             Ok(()),
@@ -367,7 +406,7 @@ mod tests {
     #[test]
     fn returns_the_names_to_resolve() {
         let names = |url| super::check_url(url, &AllowPrivate::default()).unwrap();
-        assert_eq!(names("https://Example.COM./x"), ["example.com"]);
+        assert_eq!(names("https://Example.COM./x"), ["example.com."]);
         assert_eq!(names("example.com/x"), ["example.com"]);
         assert!(names("http://8.8.8.8/").is_empty());
     }

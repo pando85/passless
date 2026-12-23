@@ -111,10 +111,12 @@ name resolves to may be:
 
 - the gateway host: loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local
   (`169.254.0.0/16`, `fe80::/10`), `localhost` and `*.localhost`;
-- private: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`, unless
+- private: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7` and the other networks
+  outside the public Internet (`192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/3`, `fec0::/10`, `ff00::/8`), unless
   `allow_private` lists the address, its network, or the host name (which includes its subdomains).
 
-Any spelling counts (numeric, hex or short IPv4, IPv4 inside IPv6, trailing dots, case, user info).
+Any spelling counts (numeric, hex or short IPv4, IPv4 inside IPv6, trailing dots, case, user info). A name
+that does not resolve passes; one whose lookup takes over 3 seconds is refused.
 Refused calls get -32602 and an audit `refusal` with outcome `url_refused`. The check sees only the URL
 in the call. A redirect, what a page requests by itself, and a name that resolves differently for the
 browser are not caught: block those with the browser policy and a firewall or `NetworkPolicy`.
