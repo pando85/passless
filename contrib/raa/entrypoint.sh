@@ -10,7 +10,8 @@
 # and RAA_GATEWAY_* variables, which win over the file. It is checked before anything starts.
 #
 # PASSLESS_ENCRYPTION_KEY is required except with `pass`: passkeys are encrypted with it on /data and
-# in Vault. Only the daemon gets it.
+# in Vault. Of the programs started here only the daemon gets it, and only the gateway gets
+# RAA_GATEWAY_HANDLE_KEY. This shell and tini keep both in /proc/<pid>/environ (docs/raa/security.md).
 #
 # Any arguments are run instead (e.g. `docker run ... passless-raa passless config check`).
 set -euo pipefail
@@ -20,6 +21,11 @@ if [ $# -gt 0 ]; then
 fi
 
 umask 077
+
+# From here on they are variables of this shell, which no program inherits.
+daemon_keys=(PASSLESS_ENCRYPTION_KEY PASSLESS_ENCRYPTION_PREVIOUS_KEY)
+gateway_keys=(RAA_GATEWAY_HANDLE_KEY RAA_GATEWAY_HANDLE_PREVIOUS_KEY)
+export -n "${daemon_keys[@]}" "${gateway_keys[@]}"
 
 log() { echo "raa-entrypoint: $*" >&2; }
 die() {
@@ -196,7 +202,8 @@ setup_pass() {
 find /data -mindepth 1 -user "$(id -u)" -perm /077 ! -type l -exec chmod go= {} +
 
 # Fail before the daemon starts on a missing or invalid gateway configuration.
-raa-gateway serve --print-config >/dev/null || die "invalid raa-gateway configuration (RAA_GATEWAY_CONFIG=${RAA_GATEWAY_CONFIG:-unset}, RAA_GATEWAY_* variables): see the message above"
+(export "${gateway_keys[@]}" && exec raa-gateway serve --print-config) >/dev/null \
+	|| die "invalid raa-gateway configuration (RAA_GATEWAY_CONFIG=${RAA_GATEWAY_CONFIG:-unset}, RAA_GATEWAY_* variables): see the message above"
 
 mkdir -p /data/agent-audit /data/agent-state
 case ${RAA_BACKEND:-} in
@@ -219,9 +226,9 @@ if [ "${RAA_BACKEND:-}" = pass ] && [ -z "${PASSLESS_ENCRYPTION_KEY:-}" ]; then
 	unset PASSLESS_ENCRYPTION_KEY
 fi
 
-passless --agents-only &
+(export "${daemon_keys[@]}" && exec passless --agents-only) &
 daemon=$!
-unset PASSLESS_ENCRYPTION_KEY PASSLESS_ENCRYPTION_PREVIOUS_KEY
+unset "${daemon_keys[@]}"
 
 # The gateway needs the daemon from its first session on, so it only listens once the daemon answers.
 ready=0
@@ -235,8 +242,9 @@ for _ in $(seq 1 100); do
 done
 [ "$ready" = 1 ] || die "the passless daemon did not start: see the messages above"
 
-raa-gateway serve --passless /usr/local/bin/passless &
+(export "${gateway_keys[@]}" && exec raa-gateway serve --passless /usr/local/bin/passless) &
 gateway=$!
+unset "${gateway_keys[@]}"
 
 stopping=0
 stop() {
