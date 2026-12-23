@@ -28,6 +28,7 @@ use serde_json;
 
 use super::cdp_filter::{ExtensionCdpFilter, Inbound, RequestVerdict, TARGET_DENIED};
 use super::containment::{ContainmentPlan, ContainmentPolicy, refuse_if_hidraw_accessible};
+use super::launched::{LAUNCHED, Launched};
 use super::launcher::{
     DEFAULT_RLIMIT_CORE, HardenedChildSetup, bind_parent_death, cloexec_except,
     spawn_on_launcher_thread,
@@ -1026,6 +1027,7 @@ pub struct BrowserProcessManager {
     /// Native-path containment of the browsers it launches (ADR 0014 section 7). Production
     /// managers use `Auto`; the test constructors turn it off for their fake browsers.
     containment: ContainmentPolicy,
+    launched: &'static Launched,
 }
 
 #[allow(dead_code)]
@@ -1041,6 +1043,7 @@ impl BrowserProcessManager {
             start_url_opener: Arc::new(CdpStartUrlOpener),
             sign_proxy_path: Some(tests::test_sign_proxy_path()),
             containment: ContainmentPolicy::Off,
+            launched: Launched::for_test(),
         }
     }
 
@@ -1055,6 +1058,7 @@ impl BrowserProcessManager {
             start_url_opener: Arc::new(CdpStartUrlOpener),
             sign_proxy_path: Some(tests::test_sign_proxy_path()),
             containment: ContainmentPolicy::Off,
+            launched: Launched::for_test(),
         }
     }
 
@@ -1073,6 +1077,7 @@ impl BrowserProcessManager {
             start_url_opener: Arc::new(CdpStartUrlOpener),
             sign_proxy_path: Some(tests::test_sign_proxy_path()),
             containment: ContainmentPolicy::Off,
+            launched: Launched::for_test(),
         }
     }
 
@@ -1086,6 +1091,7 @@ impl BrowserProcessManager {
             start_url_opener: Arc::new(CdpStartUrlOpener),
             sign_proxy_path: None,
             containment: ContainmentPolicy::Auto,
+            launched: &LAUNCHED,
         }
     }
 
@@ -1281,6 +1287,7 @@ impl BrowserProcessManager {
 
         let (cdp_pipes, mut child, cdp_endpoint_url) = if is_port_mode {
             let mut child = spawn_browser_port_mode(config, &profile_dir, &containment)?;
+            self.launched.add(child.id());
             // Never an endpoint the launched browser is not proven to own: a fixed port is
             // verified through the socket tables alone (Chromium writes no `DevToolsActivePort`
             // for it), an ephemeral one also against the browser's own `DevToolsActivePort`.
@@ -1340,6 +1347,7 @@ impl BrowserProcessManager {
             let child = self
                 .spawner
                 .spawn_browser(config, &profile_dir, &cdp, &containment)?;
+            self.launched.add(child.id());
             (Some(cdp), child, None)
         };
 
@@ -3722,7 +3730,7 @@ fn write_cdp_endpoint(
     chown_file(&file, target_uid, target_gid).map_err(fail)
 }
 
-fn read_process_identity(pid: u32) -> Option<ProcessIdentity> {
+pub(super) fn read_process_identity(pid: u32) -> Option<ProcessIdentity> {
     let stat_path = format!("/proc/{}/stat", pid);
     let stat_content = fs::read_to_string(&stat_path).ok()?;
     let start_time_ticks = parse_start_time_from_stat(&stat_content)?;
@@ -3783,7 +3791,7 @@ fn extract_scope(cgroup: &str) -> Option<&str> {
     None
 }
 
-fn reverify_identity(pid: u32, expected: &ProcessIdentity) -> bool {
+pub(super) fn reverify_identity(pid: u32, expected: &ProcessIdentity) -> bool {
     if !expected.is_valid() {
         return false;
     }
@@ -3845,14 +3853,14 @@ fn try_open_pidfd(pid: u32) -> Option<RawFd> {
     if fd < 0 { None } else { Some(fd as RawFd) }
 }
 
-fn signal_process_group(pgid: u32, sig: libc::c_int) {
+pub(super) fn signal_process_group(pgid: u32, sig: libc::c_int) {
     unsafe { libc::kill(-(pgid as i32), sig) };
 }
 
 /// Kill all descendant processes of `pid` by reading `/proc/<pid>/task/<tid>/children` recursively.
 /// This ensures that child processes (like Chrome's zygote) are killed even if they're in a
 /// different process group or have been reparented.
-fn kill_descendants(pid: u32, sig: libc::c_int) {
+pub(super) fn kill_descendants(pid: u32, sig: libc::c_int) {
     let mut stack = vec![pid];
     let mut visited = std::collections::HashSet::new();
     visited.insert(pid);

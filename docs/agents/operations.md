@@ -119,8 +119,8 @@ No UHID device is created, so browsers and `passless client` see no authenticato
 to start unless `[agents] enabled = true` and at least one profile is configured. `allow` and `deny`
 rules work as usual; a `request` rule (a ceremony or `request-access`) is refused without a prompt or
 session bus access and audited as `policy.deny` with reason `headless`, so use `allow` rules. Stop it
-with Ctrl+C or SIGTERM as usual: it ends the sessions and records the stop in the audit log. After 5 seconds
-it is killed (SIGALRM), finished or not.
+with Ctrl+C or SIGTERM as usual: it ends the sessions and their browsers, and records the stop in the audit
+log. A browser that has not ended after 2 seconds is killed, and so is the daemon itself after 5 (SIGALRM).
 
 ## Audit
 
