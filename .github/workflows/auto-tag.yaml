@@ -13,11 +13,11 @@ jobs:
         with:
           token: ${{ secrets.PAT }}
           fetch-depth: 0
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Get last changelog version
         id: changelog_reader
-        uses: mindsers/changelog-reader-action@v2
+        uses: mindsers/changelog-reader-action@1faaf50aa09d5793d9a100819973df801febfb31 # v2.4.0
         with:
           path: ./CHANGELOG.md
 
