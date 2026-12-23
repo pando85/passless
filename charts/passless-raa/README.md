@@ -82,6 +82,9 @@ oidc:
       shared: true
 ```
 
+Several entries may name the same profile. Sites for that profile only go into the `rules` of one of them: they belong
+to the profile, whichever entry holds them, and so to everyone who gets it.
+
 ## Reading signed-in pages with Firecrawl
 
 `firecrawl.url` and `firecrawl.sites` add a tool that returns pages behind a login as Markdown, read by a

@@ -55,15 +55,16 @@ tests:
         audiences: [mcp]
         requiredScopes: [s]
         rules:
-          - {name: team, claims: {role: staff}, shared: true, rules: [{rpId: a.example, authenticate: allow}]}
-          - {name: team, claims: {role: ops}, shared: true, rules: [{rpId: a.example, authenticate: allow}, {rpId: b.example, authenticate: allow}]}
+          - {name: team, claims: {role: staff}, shared: true}
+          - {name: team, claims: {role: ops}, shared: true, rules: [{rpId: a.example, authenticate: allow}]}
+          - {name: team, claims: {role: dev}, shared: true, rules: []}
       users: []
     asserts:
       - matchRegex: {path: 'data["gateway.toml"]', pattern: 'claims = \{ "role" = "staff" \}\nprofile = "team"\nshared = true\n\n\[\[oidc.rules\]\]\nclaims = \{ "role" = "ops" \}\nprofile = "team"\n'}
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."team"\]\n'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)\[agents.profiles."team"\]\n.*\[agents.profiles."team"\]\n'}
-      - matchRegex: {path: 'data["config.toml"]', pattern: '(?s)rp_id = "a.example".*rp_id = "b.example"'}
-      - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)rp_id = "a.example".*rp_id = "a.example"'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."team".rules\]\]\nrp_id = "a.example"\nauthenticate = "allow"\n'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)rp_id = .*rp_id = '}
   - it: Needs no users beside claim rules
     set:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true}]}

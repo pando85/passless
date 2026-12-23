@@ -78,8 +78,8 @@ oidc:
   #   shared: true
   #   ## playwright or chrome-devtools; `gateway.server` when absent
   #   server: playwright
-  #   ## Rules for this profile only, besides the shared `rules` above. Entries with the same name are one
-  #   ## profile, with the rules of all of them.
+  #   ## Sites for this profile only, besides the shared `rules` above. Several entries may name one profile, but
+  #   ## only one may set its sites: they belong to the profile, and so to everyone who gets it by any entry.
   #   rules: []
 
 ## Keep each user's passkeys in HashiCorp Vault instead of on the volume. Needs `oidc.enabled`.

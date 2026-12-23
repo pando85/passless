@@ -49,6 +49,18 @@ tests:
     set:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true, rules: [{rpId: "*", register: allow}]}]}
     asserts: [{failedTemplate: {errorPattern: "cannot have register=allow"}}]
+  - it: Refuses the sites of one profile in two claim rules
+    set:
+      oidc:
+        enabled: true
+        issuer: https://idp.example
+        audiences: [mcp]
+        requiredScopes: [s]
+        rules:
+          - {name: team, claims: {role: staff}, shared: true, rules: [{rpId: a.example, authenticate: allow}]}
+          - {name: other, claims: {role: guest}, shared: true, rules: [{rpId: a.example, authenticate: allow}]}
+          - {name: team, claims: {role: ops}, shared: true, rules: [{rpId: a.example, authenticate: deny}]}
+    asserts: [{failedTemplate: {errorPattern: "more than one entry sets the rules of the profile .team."}}]
   - it: Refuses claim rules with Vault
     set:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true}]}

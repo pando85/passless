@@ -65,7 +65,7 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 
 {{/*
 The profiles as JSON, each with a name and rules: one for each user, and one for each name in `oidc.rules`, where
-several entries may lead to the same profile.
+several entries may lead to the same profile and one of them may have its rules.
 */}}
 {{- define "passless-raa.profiles" -}}
 {{- $profiles := .Values.users | default list -}}
@@ -75,8 +75,8 @@ several entries may lead to the same profile.
 {{- $shared = append $shared $entry.name -}}
 {{- $rules := list -}}
 {{- range $.Values.oidc.rules -}}
-{{- if eq .name $entry.name -}}
-{{- $rules = concat $rules (.rules | default list) | uniq -}}
+{{- if and (eq .name $entry.name) .rules -}}
+{{- $rules = .rules -}}
 {{- end -}}
 {{- end -}}
 {{- $profiles = append $profiles (dict "name" $entry.name "rules" $rules) -}}
@@ -110,6 +110,15 @@ several entries may lead to the same profile.
 {{- end -}}
 {{- if and $v.oidc.rules $v.vault.enabled -}}
 {{- fail "oidc.rules cannot be used with vault.enabled: a store in Vault belongs to one user, and the profile of a rule is shared" -}}
+{{- end -}}
+{{- $withRules := list -}}
+{{- range $v.oidc.rules -}}
+{{- if .rules -}}
+{{- if has .name $withRules -}}
+{{- fail (printf "oidc.rules: more than one entry sets the rules of the profile %q. They belong to the profile: put them all in one entry" .name) -}}
+{{- end -}}
+{{- $withRules = append $withRules .name -}}
+{{- end -}}
 {{- end -}}
 {{- if and $v.pass.enabled (gt (len $profiles) 1) -}}
 {{- fail "pass.enabled serves one user: a password store cannot be shared" -}}
