@@ -7,6 +7,7 @@ use std::io::{BufRead, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -202,11 +203,13 @@ impl Group {
         let [alice, bob] =
             ["alice", "bob"].map(|name| tokens.create(name, name, "now".into()).unwrap());
         let members: Vec<_> = (0..size).map(address).collect();
-        // A port that was free on all addresses a moment ago.
+        // A port that is free on all addresses, and that no connection of another test takes: those have
+        // higher ones.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         let port = 'port: loop {
-            let first = TcpListener::bind((members[0], 0)).await.unwrap();
-            let port = first.local_addr().unwrap().port();
-            for member in &members[1..] {
+            let n = std::process::id() * 64 + NEXT.fetch_add(1, Ordering::Relaxed);
+            let port = 10_000 + (n % 20_000) as u16;
+            for member in &members {
                 if TcpListener::bind((*member, port)).await.is_err() {
                     continue 'port;
                 }
@@ -317,7 +320,7 @@ impl Group {
         };
         let others = Others::new(address(n), &peers, limits(1, 1));
         for name in names {
-            if others.in_order(&format!("oidc:idp:{name}")).await[0] == address(n) {
+            if others.in_order(&format!("oidc:idp:{name}")).await.0[0] == address(n) {
                 return name;
             }
         }
@@ -428,6 +431,16 @@ impl Gateway {
     fn forwarded(&self, outcome: &str) -> u64 {
         let counts = self.forwards.counts();
         counts.iter().find(|(name, _)| *name == outcome).unwrap().1
+    }
+
+    /// Whom this gateway refused, and why.
+    fn refused(&self) -> Vec<(String, String)> {
+        let audit = self.audit();
+        let refused = audit.iter().filter(|line| line["event"] == "auth_failure");
+        let text = |line: &Value, name: &str| line[name].as_str().unwrap_or_default().to_string();
+        refused
+            .map(|line| (text(line, "token_id"), text(line, "outcome")))
+            .collect()
     }
 
     async fn ask_as_client(&self, method: &str, path: &str, headers: &[String]) -> Reply {
@@ -1213,7 +1226,7 @@ async fn a_new_session_goes_on_only_to_who_may_take_it() {
     let token = idp.token(user);
     let at = SocketAddr::new(address(1), group.port);
     let refusal = |verdict| vec![(0, http("503 Service Unavailable", Some(verdict), "no"))];
-    let unknown = "its result is unknown";
+    let unknown = "the result is unknown";
     for (what, script, status, expected) in [
         ("draining", refusal("draining"), 200, "serverInfo"),
         ("pod_full", refusal("pod_full"), 200, "serverInfo"),
@@ -1395,7 +1408,8 @@ async fn a_call_is_sent_once_whatever_becomes_of_it() {
             "result_unknown",
             "result_unknown",
             "result_unknown",
-            "response_too_large"
+            "response_too_large",
+            "unassigned_subject"
         ]
     );
     assert_eq!(audit[0]["tool"], "browser_click");
@@ -1553,6 +1567,13 @@ async fn whom_nobody_knows_is_asked_for_once() {
         assert_eq!(gateways[0].forwarded("refused"), 2);
         assert_eq!(gateways[0].forwarded("answered"), 0);
     }
+    // Written down where the client asked.
+    let eve = ("oidc:idp:eve".to_string(), "unassigned_subject".to_string());
+    let refused = vec![eve; 3];
+    assert_eq!(
+        gateways.each_ref().map(Gateway::refused),
+        [refused.clone(), vec![], vec![]]
+    );
     // Wherever the one that knows a user is in their order.
     let zoe = idp.token("zoe");
     for gateway in &gateways {
@@ -1560,6 +1581,11 @@ async fn whom_nobody_knows_is_asked_for_once() {
         assert_eq!(opened.status, 200, "{}", opened.body);
     }
     assert_eq!(gateways.each_ref().map(Gateway::started), [0, 0, 3]);
+    // Who is served was not refused.
+    assert_eq!(
+        gateways.each_ref().map(Gateway::refused),
+        [refused, vec![], vec![]]
+    );
     for gateway in gateways {
         gateway.stop().await;
     }
@@ -1670,8 +1696,7 @@ async fn large_requests_do_not_use_up_the_memory() {
         let again = ask(&group.alice, &session, &large).await;
         assert_eq!(again.status, 200, "{way}: {}", again.body);
     }
-    // A length that is known has its place before the text is there: otherwise large requests that arrive
-    // together would keep each other out.
+    // What is only announced takes nothing.
     let mut announced = Vec::new();
     for _ in 0..2 {
         let mut stream = TcpStream::connect(owner.addr).await.unwrap();
@@ -1687,16 +1712,19 @@ async fn large_requests_do_not_use_up_the_memory() {
         "fake_wait",
         json!({ "ms": 1, "text": "x".repeat(1_000_000) }),
     );
-    for (wait, status) in [(300, 503), (0, 200)] {
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        let answer = owner
-            .ask("POST", &group.alice, Some(&session), Some(&medium))
-            .await;
-        assert_eq!(answer.status, status, "{}", answer.body);
-        // Whoever goes away frees it.
-        announced.clear();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ask_medium = || owner.ask("POST", &group.alice, Some(&session), Some(&medium));
+    assert_eq!(ask_medium().await.status, 200);
+    // What has arrived does, until its sender goes away.
+    for stream in &mut announced {
+        stream.write_all(&[b' '; 3_900_000]).await.unwrap();
     }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let busy = ask_medium().await;
+    assert_eq!(busy.status, 503, "{}", busy.body);
+    drop(announced);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(ask_medium().await.status, 200);
     // A length that is not known before does not count as the largest one.
     let chunked = async |body: &Value| {
         let body = body.to_string();
@@ -1796,4 +1824,198 @@ async fn a_request_without_its_client_is_counted_once() {
     for gateway in [gateway, owner] {
         gateway.stop().await;
     }
+}
+
+/// Calls whose clients have gone go on, but they do not keep the user out: not from other sessions, and above all
+/// not from ending the one that hangs.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_that_were_given_up_do_not_shut_the_user_out() {
+    let group = Group::new(2).await;
+    let (gateway, owner) = (group.start(0).await, group.start(1).await);
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let opened = owner
+            .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
+            .await;
+        sessions.push(opened.session().to_string());
+    }
+    let [stuck, other] = sessions.try_into().unwrap();
+    let hang = call("fake_wait", json!({ "ms": 60_000 }));
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+    let give_up = async |calls: usize| {
+        let mut asked = tokio::task::JoinSet::new();
+        for _ in 0..calls {
+            let headers = [
+                format!("Authorization: Bearer {}", group.alice),
+                format!("Mcp-Session-Id: {stuck}"),
+            ];
+            let (at, hang) = (gateway.addr, hang.clone());
+            asked.spawn(async move {
+                let stream = TcpStream::connect(at).await.unwrap();
+                exchange(stream, "POST", "/mcp", &headers, Some(&hang)).await
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        asked.shutdown().await;
+    };
+    let ask = async |method: &str, session: &str, body: Option<&Value>| {
+        gateway
+            .ask(method, &group.alice, Some(session), body)
+            .await
+            .status
+    };
+    // As many as a user may have on their way.
+    give_up(32).await;
+    assert_eq!(ask("POST", &other, Some(&list)).await, 503);
+    tokio::time::sleep(Duration::from_millis(6000)).await;
+    assert_eq!(ask("POST", &other, Some(&list)).await, 200);
+    assert_eq!(gateway.forwarded("given_up"), 32);
+    give_up(32).await;
+    assert_eq!(ask("POST", &other, Some(&list)).await, 503);
+    assert_eq!(ask("DELETE", &stuck, None).await, 204);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(ask("POST", &other, Some(&list)).await, 200);
+    assert_eq!(ask("POST", &stuck, Some(&list)).await, 404);
+    for gateway in [gateway, owner] {
+        gateway.stop().await;
+    }
+}
+
+/// A call that has reached the MCP server may have been carried out when that ends. One that has not is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_was_under_way_when_its_session_ended_has_an_unknown_result() {
+    let group = Group::new(2).await;
+    let (gateway, owner) = (group.start(0).await, group.start(1).await);
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+    let hang = call("fake_wait", json!({ "ms": 60_000 }));
+    // Directly, and through the other gateway.
+    for asked in [&owner, &gateway] {
+        let opened = owner
+            .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
+            .await;
+        let session = opened.session();
+        let ask = async |wait: u64, method: &str, body: Option<&Value>| {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            asked.ask(method, &group.alice, Some(session), body).await
+        };
+        let (under_way, queued, ended) = tokio::join!(
+            ask(0, "POST", Some(&hang)),
+            ask(500, "POST", Some(&hang)),
+            ask(1000, "DELETE", None)
+        );
+        assert_eq!(ended.status, 204);
+        assert_eq!(under_way.status, 200, "{}", under_way.body);
+        let result: Value = serde_json::from_str(&under_way.body).unwrap();
+        assert_eq!(result["id"], hang["id"]);
+        assert_eq!(result["result"]["isError"], true);
+        assert!(under_way.body.contains("the result is unknown"));
+        assert_eq!(queued.status, 404, "{}", queued.body);
+        assert_eq!(ask(0, "POST", Some(&list)).await.status, 404);
+    }
+    for gateway in [gateway, owner] {
+        gateway.stop().await;
+    }
+}
+
+/// A gateway that does not answer may be the one that knows the user.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_is_refused_only_when_all_gateways_have_answered() {
+    let (group, idp) = (Group::new(3).await, Idp::start().await);
+    let start = async |n, users: &[&str]| {
+        let options = Options {
+            oidc: idp.oidc(users),
+            ..Options::default()
+        };
+        group.start_with(n, options).await
+    };
+    let gateway = start(0, &["alice"]).await;
+    let other = start(1, &["alice"]).await;
+    let zoe = idp.token("zoe");
+    let open = initialize();
+    let ask = || gateway.ask("POST", &zoe, None, Some(&open));
+    // It is asked, and then left out for a while.
+    for _ in 0..2 {
+        let answer = ask().await;
+        assert_eq!(answer.status, 503, "{}", answer.body);
+        assert!(answer.body.contains("retry later"), "{}", answer.body);
+    }
+    assert_eq!(gateway.forwarded("not_sent"), 1);
+    let last = start(2, &["alice", "zoe"]).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while ask().await.status != 200 {
+        assert!(tokio::time::Instant::now() < deadline, "never asked again");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(last.started(), 1);
+    for gateway in [gateway, other, last] {
+        assert_eq!(gateway.refused(), []);
+        gateway.stop().await;
+    }
+}
+
+/// The beginning of a request with `length` bytes, of which `sent` are there.
+async fn begin(at: SocketAddr, token: &str, length: usize, sent: usize) -> TcpStream {
+    let mut stream = TcpStream::connect(at).await.unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {length}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&vec![b' '; sent]).await.unwrap();
+    stream
+}
+
+/// Anyone at the identity provider can send something. It does not take the memory of the users.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_whom_the_gateway_does_not_know_get_little_memory() {
+    let (group, idp) = (Group::new(2).await, Idp::start().await);
+    let options = Options {
+        oidc: idp.oidc(&["alice"]),
+        ..Options::default()
+    };
+    let gateway = group.start_with(0, options).await;
+    let answer = async |mut stream: TcpStream| {
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer
+    };
+    let large = begin(gateway.addr, &idp.token("eve"), 65_537, 65_537).await;
+    assert!(answer(large).await.starts_with("HTTP/1.1 413 "));
+    // As much as they all may have.
+    let mut stalled = Vec::new();
+    for n in 0..16 {
+        let token = idp.token(&format!("stranger{n}"));
+        stalled.push(begin(gateway.addr, &token, 65_536, 65_535).await);
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let ask = async |user: &str| {
+        let token = idp.token(user);
+        gateway.ask("POST", &token, None, Some(&initialize())).await
+    };
+    let full = ask("eve").await;
+    assert_eq!(full.status, 503);
+    assert!(full.body.contains("on this gateway"), "{}", full.body);
+    let mut large = initialize();
+    large["params"]["text"] = "x".repeat(4_000_000).into();
+    let alice = idp.token("alice");
+    let opened = gateway.ask("POST", &alice, None, Some(&large)).await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    drop(stalled);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The other gateway is not there.
+    assert!(ask("eve").await.body.contains("retry later"));
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_must_arrive_in_time() {
+    let gateway = Gateway::alone().await;
+    let started = std::time::Instant::now();
+    let mut stalled = begin(gateway.addr, &gateway.alice, 1000, 500).await;
+    let mut answer = String::new();
+    let read = stalled.read_to_string(&mut answer);
+    let read = tokio::time::timeout(Duration::from_secs(35), read).await;
+    read.expect("an answer").unwrap();
+    assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+    assert!(started.elapsed() >= Duration::from_secs(29));
+    gateway.stop().await;
 }

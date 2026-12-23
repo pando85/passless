@@ -56,45 +56,49 @@ impl Shares {
         Ok(share)
     }
 
-    fn add(&self, user: &str, amount: usize) -> Result<(), Full> {
-        let mut used = self.lock();
-        let own = used.users.get(user).copied().unwrap_or_default();
-        if own.saturating_add(amount) > self.limits.per_user {
-            return Err(Full::User);
-        }
-        if used.all.saturating_add(amount) > self.limits.all {
-            return Err(Full::All);
-        }
-        used.all += amount;
-        used.users.insert(user.to_string(), own + amount);
-        Ok(())
-    }
-
     fn lock(&self) -> MutexGuard<'_, Used> {
         self.used.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Share {
-    /// Have at least `amount`.
+    /// Have at least `amount`. If there is no room for it, nothing is kept either, from the same moment on: of
+    /// several that grow together, those that are left have room then, and do not all fail.
     pub fn grow_to(&mut self, amount: usize) -> Result<(), Full> {
+        let shares = self.shares.clone();
+        let mut used = shares.lock();
         let more = amount.saturating_sub(self.amount);
-        self.shares.add(&self.user, more)?;
-        self.amount += more;
-        Ok(())
+        let own = used.users.get(&self.user).copied().unwrap_or_default();
+        let full = if own.saturating_add(more) > shares.limits.per_user {
+            Full::User
+        } else if used.all.saturating_add(more) > shares.limits.all {
+            Full::All
+        } else {
+            used.all += more;
+            used.users.insert(self.user.clone(), own + more);
+            self.amount += more;
+            return Ok(());
+        };
+        used.release(&self.user, std::mem::take(&mut self.amount));
+        Err(full)
+    }
+}
+
+impl Used {
+    fn release(&mut self, user: &str, amount: usize) {
+        self.all -= amount;
+        if let Some(own) = self.users.get_mut(user) {
+            *own -= amount;
+            if *own == 0 {
+                self.users.remove(user);
+            }
+        }
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
-        let mut used = self.shares.lock();
-        used.all -= self.amount;
-        let own = used.users.get(&self.user).copied().unwrap_or_default();
-        if own > self.amount {
-            used.users.insert(self.user.clone(), own - self.amount);
-        } else {
-            used.users.remove(&self.user);
-        }
+        self.shares.lock().release(&self.user, self.amount);
     }
 }
 
@@ -111,7 +115,6 @@ mod tests {
         let mut first = shares.take("alice", 0).unwrap();
         first.grow_to(4).unwrap();
         first.grow_to(3).unwrap();
-        assert_eq!(first.grow_to(7), Err(Full::User));
         let second = shares.take("alice", 2).unwrap();
         assert_eq!(shares.take("alice", 1).unwrap_err(), Full::User);
         let bob = shares.take("bob", 4).unwrap();
@@ -119,7 +122,17 @@ mod tests {
         assert_eq!(shares.take("eve", usize::MAX).unwrap_err(), Full::User);
         drop(second);
         assert!(shares.take("alice", 2).is_ok());
-        drop((first, bob));
+        // What does not fit gives back what it has.
+        assert_eq!(first.grow_to(7), Err(Full::User));
+        let mut second = shares.take("alice", 6).unwrap();
+        assert_eq!(second.grow_to(7), Err(Full::User));
+        let mut eve = shares.take("eve", 5).unwrap();
+        assert_eq!(eve.grow_to(6).and(eve.grow_to(7)), Err(Full::User));
+        let mut eve = shares.take("eve", 5).unwrap();
+        let mallory = shares.take("mallory", 1).unwrap();
+        assert_eq!(eve.grow_to(6), Err(Full::All));
+        assert!(shares.take("alice", 5).is_ok());
+        drop((first, second, eve, mallory, bob));
         let used = shares.lock();
         assert_eq!((used.all, used.users.len()), (0, 0));
     }

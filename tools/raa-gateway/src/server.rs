@@ -43,7 +43,7 @@ use axum::routing::get;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 pub const SESSION_HEADER: &str = "mcp-session-id";
 pub const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
@@ -60,6 +60,17 @@ const BODIES: Limits = Limits {
     all: 32 * 1024 * 1024,
     per_user: 8 * 1024 * 1024,
 };
+/// A client has this long to send the body of a request.
+const BODY_LIMIT: Duration = Duration::from_secs(30);
+/// The same for users whom this gateway does not know. Anyone at the identity provider can be one, and all that
+/// they can ask for is a session at another gateway, which takes a short message.
+const STRANGERS: Limits = Limits {
+    all: 1024 * 1024,
+    per_user: 64 * 1024,
+};
+/// How long a request at another gateway goes on when the client is gone: long enough to have been sent, and
+/// for most answers. The other gateway deals with it in any case.
+const GIVEN_UP: Duration = Duration::from_secs(5);
 /// Largest wrapper line inspected (screenshots arrive base64-encoded).
 pub const DEFAULT_MAX_LINE: usize = 32 * 1024 * 1024;
 /// JSON-RPC codes used by the gateway itself.
@@ -67,9 +78,9 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
-/// Instead of the result of a request whose gateway broke off.
-const RESULT_UNKNOWN: &str = "The gateway that runs this browser stopped answering during the request, so \
-    its result is unknown: it may have been carried out or not. Look before you repeat it.";
+/// Instead of the result of a request whose gateway or MCP server broke off.
+const RESULT_UNKNOWN: &str = "The browser session broke off during the request, so the result is unknown: it \
+    may have been carried out or not. Look before you repeat it.";
 const TOO_LARGE: &str = "The MCP server's response exceeds the gateway's size limit";
 
 /// Client requests forwarded to the wrapper; any other gets -32601 (`initialize` only opens a
@@ -258,6 +269,13 @@ impl Ask {
     }
 }
 
+/// The answer to a tool call whose result is not known: a complete result, which no client repeats by itself, and
+/// the agent reads it.
+fn call_unknown(id: &Value) -> Value {
+    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
+        "content": [{ "type": "text", "text": RESULT_UNKNOWN }], "isError": true } })
+}
+
 /// Of a JSON-RPC message, or of none.
 #[derive(Default)]
 struct Outline {
@@ -268,13 +286,11 @@ struct Outline {
 }
 
 impl Outline {
-    /// What to answer when the result is not known, if it is a JSON-RPC request. For a tool this is a
-    /// complete result, which no client repeats by itself, and the agent reads it.
+    /// What to answer when the result is not known, if it is a JSON-RPC request.
     fn result_unknown(&self) -> Option<Value> {
         let id = self.id.as_ref()?;
         Some(if self.method.as_deref() == Some("tools/call") {
-            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
-                "content": [{ "type": "text", "text": RESULT_UNKNOWN }], "isError": true } })
+            call_unknown(id)
         } else {
             error_response(id, INTERNAL_ERROR, RESULT_UNKNOWN)
         })
@@ -282,6 +298,7 @@ impl Outline {
 }
 
 /// Why a gateway did not serve a request. Nothing was started for it, unless its session ended meanwhile.
+/// A tool call that may have begun is served ([`call_unknown`]).
 /// Another gateway gets this as a verdict ([`peer::VERDICT_HEADER`]), and a client as [`Self::response`].
 #[derive(Debug, Clone, Copy)]
 enum Unserved {
@@ -398,6 +415,8 @@ struct Gateway {
     peer_shares: Shares,
     /// The bytes of request bodies in memory.
     bodies: Shares,
+    /// Those of users whom this gateway does not know.
+    strangers: Shares,
     audit: Audit,
     backoff: Backoff,
     sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
@@ -504,6 +523,7 @@ pub async fn serve(
         others,
         peer_shares: Shares::new(limits),
         bodies: Shares::new(BODIES),
+        strangers: Shares::new(STRANGERS),
         backoff: Backoff::new(config.backoff),
         config,
         audit,
@@ -1072,7 +1092,7 @@ impl Gateway {
             Ok(response) if response.get("result").is_some() => "ok",
             Ok(_) => "error",
             Err(BridgeError::TooLarge) => "response_too_large",
-            Err(BridgeError::Lost) => "wrapper_exited",
+            Err(BridgeError::Lost | BridgeError::BrokeOff) => "wrapper_exited",
         };
         self.audit.log_with(
             Event::SessionStart,
@@ -1156,7 +1176,7 @@ impl Gateway {
         let session = session.clone();
         tokio::spawn(async move { session.request(&message, &id).await })
             .await
-            .unwrap_or(Err(BridgeError::Lost))
+            .unwrap_or(Err(BridgeError::BrokeOff))
     }
 }
 
@@ -1315,16 +1335,19 @@ async fn peer_post(State(gateway): State<Arc<Gateway>>, request: Request) -> Res
 ///
 /// In a task of its own, to the end also if the sender goes away: the audit has what became of the request, it
 /// keeps its share of the memory for as long as it needs it, and a client that gives up while the browser
-/// starts leaves a session that can be replaced, not one that is initializing for ever.
+/// starts leaves a session that can be replaced, not one that is initializing for ever. Its place among those of
+/// other gateways is free as soon as nobody waits: many calls to a browser that hangs do not shut the user out.
 async fn serve_mcp(
     gateway: Arc<Gateway>,
     sender: Result<Sender, Response>,
     headers: HeaderMap,
     mut unread: Option<Body>,
 ) -> Result<Response, Unserved> {
+    // Dropped with this future, and then `waiter` is closed.
+    let (waiter, _place) = mpsc::channel(1);
     let answer = async move {
         let served = match sender {
-            Ok(sender) => handle(gateway, sender, headers, &mut unread).await,
+            Ok(sender) => handle(gateway, sender, headers, &mut unread, waiter).await,
             Err(response) => Ok(response),
         };
         if let Some(body) = unread {
@@ -1338,21 +1361,21 @@ async fn serve_mcp(
     })
 }
 
-/// Read what a message holds. `user` has a share of the memory for it: at once if the length is known, as of
-/// several that arrive together some shall have room for the whole, and otherwise as it arrives. What is
-/// refused stays in `body`.
+/// Read what a message holds, `most` bytes. `user` has a share of the memory for it, which grows as it arrives: what
+/// is only announced takes nothing from others. What is refused stays in `body`.
 async fn read_body(
-    gateway: &Gateway,
+    memory: &Shares,
+    most: usize,
     user: &str,
     body: &mut Body,
 ) -> Result<Result<(Bytes, Share), Response>, Unserved> {
     let too_large = || plain(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
     let length = body.size_hint().lower();
     let length = usize::try_from(length).unwrap_or(usize::MAX);
-    if length > MAX_REQUEST_BYTES {
+    if length > most {
         return Ok(Err(too_large()));
     }
-    let mut share = gateway.bodies.take(user, length)?;
+    let mut share = memory.take(user, 0)?;
     let mut read = Vec::new();
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
@@ -1362,7 +1385,7 @@ async fn read_body(
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        if read.len() + data.len() > MAX_REQUEST_BYTES {
+        if read.len() + data.len() > most {
             return Ok(Err(too_large()));
         }
         share.grow_to(read.len() + data.len())?;
@@ -1432,6 +1455,9 @@ impl Message {
     }
 }
 
+/// Whoever waits for an answer: closed when they are gone. A share that they are given is theirs until then.
+type Waiter = mpsc::Sender<Share>;
+
 /// Answer a request at `/mcp`, or one that a peer sent on. `unread` is the body of a `POST`; it is read only for
 /// users who are known, or may be elsewhere. A `DELETE` has none.
 ///
@@ -1442,6 +1468,7 @@ async fn handle(
     sender: Sender,
     headers: HeaderMap,
     unread: &mut Option<Body>,
+    waiter: Waiter,
 ) -> Result<Response, Unserved> {
     let client = ClientKey::new(sender.client());
     let others = match sender {
@@ -1452,9 +1479,9 @@ async fn handle(
         Ok(principal) => Ok(principal),
         Err(Denied::Unknown(refused)) if others.is_some() => Err(refused),
         Err(Denied::Unknown(refused)) => {
-            let response = gateway.refuse_access_token(&refused, client);
             return match sender {
-                Sender::Client(_) => Ok(response),
+                Sender::Client(_) => Ok(gateway.refuse_access_token(&refused, client)),
+                // The one that sent it on may find who serves them, and writes it down if nobody does.
                 Sender::Peer(_) => Err(Unserved::UnknownUser),
             };
         }
@@ -1464,20 +1491,39 @@ async fn handle(
         Ok(principal) => principal.external(),
         Err(refused) => refused.principal().unwrap_or_default().to_string(),
     };
-    let _share = match sender {
-        Sender::Client(_) => None,
-        Sender::Peer(_) => Some(gateway.peer_shares.take(&name, 1)?),
-    };
+    let owner = session_header(&headers)
+        .filter(|_| others.is_some())
+        .map(|handle| gateway.config.handles.locate_for(&name, handle));
+    let mut memory = (&gateway.bodies, MAX_REQUEST_BYTES);
+    // Whoever has another gateway's handle was known there.
+    if let (Err(refused), Some(others)) = (&user, others)
+        && !matches!(owner, Some(Some(Place::Peer { .. })))
+    {
+        // All that is left is to open a session elsewhere.
+        if owner.is_some() || unread.is_none() || others.was_refused(&name) {
+            return Ok(gateway.refuse_access_token(refused, client));
+        }
+        memory = (&gateway.strangers, STRANGERS.per_user);
+    }
+    // The end of a session always gets through: it also ends the calls that wait there.
+    if let (Sender::Peer(_), Some(_)) = (&sender, &unread) {
+        let share = gateway.peer_shares.take(&name, 1)?;
+        // Or they are gone already.
+        let _ = waiter.try_send(share);
+    }
     let (ask, body, memory) = match unread {
         None => (Ask::End, Bytes::new(), None),
         Some(body) => {
-            let read = read_body(&gateway, &name, body);
-            let read = match sender {
-                Sender::Client(_) => read.await,
-                Sender::Peer(_) => match peer::receive(read).await {
-                    Ok(read) => read,
-                    Err(status) => return Ok(status.into_response()),
-                },
+            let (memory, most) = memory;
+            let limit = match sender {
+                Sender::Client(_) => BODY_LIMIT,
+                Sender::Peer(_) => peer::RECEIVE_LIMIT,
+            };
+            let read = read_body(memory, most, &name, body);
+            let Ok(read) = tokio::time::timeout(limit, read).await else {
+                // Nothing more is waited for.
+                *unread = None;
+                return Ok(StatusCode::REQUEST_TIMEOUT.into_response());
             };
             let (body, memory) = match read? {
                 Ok(read) => read,
@@ -1491,9 +1537,6 @@ async fn handle(
         }
     };
     if others.is_some() {
-        let owner = ask
-            .handle(&headers)
-            .map(|handle| gateway.config.handles.locate_for(&name, handle));
         let place = match owner {
             Some(Some(Place::Peer { address, id })) => Some((address, id)),
             None if ask.opens_session() => None,
@@ -1508,6 +1551,7 @@ async fn handle(
             body,
             _memory: memory,
             ask: ask.into_outline(),
+            waiter,
         };
         return Ok(match place {
             Some((address, id)) => request.ask_owner(&gateway, address, &id).await,
@@ -1543,6 +1587,7 @@ struct Routed {
     body: Bytes,
     _memory: Option<Share>,
     ask: Outline,
+    waiter: Waiter,
 }
 
 impl Routed {
@@ -1550,6 +1595,22 @@ impl Routed {
     async fn ask_owner(self, gateway: &Gateway, address: IpAddr, id: &str) -> Response {
         match (self.send(gateway, address, Some(id)).await, &self.user) {
             (Err(Unserved::UnknownUser), Err(refused)) => self.refuse(gateway, refused),
+            (Err(reason @ Unserved::UnknownUser), Ok(user)) => {
+                let client = ClientKey::new(self.client).to_string();
+                gateway.audit.log_with(
+                    Event::AuthFailure,
+                    Some(&user.token_id),
+                    Some(id),
+                    None,
+                    None,
+                    "unassigned_subject",
+                    Extra {
+                        client: Some(&client),
+                        ..Extra::default()
+                    },
+                );
+                reason.response()
+            }
             (served, _) => for_client(served),
         }
     }
@@ -1558,14 +1619,10 @@ impl Routed {
     /// asked only if the one before says that it did not begin.
     async fn ask_users_gateway(self, gateway: &Arc<Gateway>) -> Response {
         let others = gateway.others.as_ref().expect("routed only with others");
-        if let Err(refused) = &self.user
-            && others.was_refused(&self.name)
-        {
-            return self.refuse(gateway, refused);
-        }
         // Of a gateway that would have taken the user.
         let mut refusal = None;
-        for address in others.in_order(&self.name).await {
+        let (addresses, mut all_asked) = others.in_order(&self.name).await;
+        for address in addresses {
             let served = if address != others.own() {
                 self.send(gateway, address, None).await
             } else if let Ok(user) = &self.user {
@@ -1580,7 +1637,8 @@ impl Routed {
                 Err(Unserved::UnknownUser)
             };
             match served {
-                Err(Unserved::UnknownUser | Unserved::Unreachable) => {}
+                Err(Unserved::UnknownUser) => {}
+                Err(Unserved::Unreachable) => all_asked = false,
                 Err(reason) if reason.try_next() => {
                     refusal.get_or_insert(reason);
                 }
@@ -1588,6 +1646,13 @@ impl Routed {
             }
         }
         match (refusal, &self.user) {
+            (None, Err(refused)) if !all_asked => {
+                log::debug!("not every gateway could be asked: {refused}");
+                plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "signed in, but the gateways that may know you cannot be reached; retry later",
+                )
+            }
             (None, Err(refused)) => {
                 others.refused_by_all(&self.name);
                 self.refuse(gateway, refused)
@@ -1626,7 +1691,11 @@ impl Routed {
             last_event,
             knows: |verdict| Unserved::known(verdict).is_some(),
         };
-        let failed = match others.forward(to, outgoing).await {
+        let given_up = async {
+            self.waiter.closed().await;
+            tokio::time::sleep(GIVEN_UP).await;
+        };
+        let failed = match others.forward(to, outgoing, given_up).await {
             Ok(mut answer) => {
                 let verdict = answer.headers_mut().remove(peer::VERDICT_HEADER);
                 let verdict = verdict.as_ref().and_then(|text| text.to_str().ok());
@@ -1639,6 +1708,8 @@ impl Routed {
             Failed::NotSent => return Err(Unserved::Unreachable),
             Failed::Busy => return Err(Unserved::Busy),
             Failed::Overloaded => return Err(Unserved::Overloaded),
+            // Nobody gets this, and the other gateway has the result.
+            Failed::GivenUp => return Ok(plain(StatusCode::BAD_GATEWAY, RESULT_UNKNOWN)),
             Failed::Lost => ("result_unknown", unknown),
             Failed::TooLarge => (
                 "response_too_large",
@@ -1838,9 +1909,13 @@ async fn serve_here(
                 TOO_LARGE,
             ))
         }
-        Err(BridgeError::Lost) => {
+        Err(lost @ (BridgeError::Lost | BridgeError::BrokeOff)) => {
             audit(Event::Request, tool.as_deref(), "wrapper_exited");
             gateway.end(&session, EndReason::Exited).await;
+            // The next request finds out that the session has ended.
+            if tool.is_some() && matches!(lost, BridgeError::BrokeOff) {
+                return Ok(json_response(StatusCode::OK, &call_unknown(&id)));
+            }
             Err(Unserved::SessionEnded)
         }
     }

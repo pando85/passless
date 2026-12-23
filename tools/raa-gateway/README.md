@@ -177,7 +177,8 @@ several gateways are meant for `[[oidc]]` users with passkeys in Vault.
   gateway would only multiply the limit, or the outage. The limits are per gateway, not for all together. The name is looked up at
   most every 5 seconds.
 - **A user whom this gateway does not know**, with a valid token, may be known to another one while a change of the configuration
-  is on its way to all of them. So all are asked before the user is refused, and then not again for 10 seconds.
+  is on its way to all of them. So all are asked before the user is refused, and then not again for 10 seconds. If not all
+  can be asked, the answer is 503. The audit has one `auth_failure`, on the gateway that got the request.
   A removed user in turn keeps their access until the last gateway with the old configuration is gone:
   [how to cut it at once](../../docs/raa/oidc.md#removing-a-user).
 - **If a gateway breaks off during a request**, the client is told that the result is unknown: for a tool call this is
@@ -186,7 +187,8 @@ several gateways are meant for `[[oidc]]` users with passkeys in Vault.
   got the request.
 - What a gateway gets from another one it never sends on.
 - **503** means that nothing was started, and that the client may try again: the gateway, or the session's owner, has too
-  many requests, or the user has too many or too large ones at once.
+  many requests, or the user has too many or too large ones at once. A user can have 8 times `max_sessions_per_token` requests
+  at other gateways. One whose client is gone counts for 5 seconds more, and `DELETE` always gets through.
 
 With `peer_address`, handles also hold that address and a MAC over it and the user: 48 characters, or 64 with
 IPv6. `session_id` in the audit is then only the random part of the handle.
@@ -244,6 +246,11 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   answer, since it may be busy starting a browser. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
   looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
+- A request has at most 4 MB (else 413) and arrives within 30 seconds (else 408). The requests that are being answered, or
+  wait for their session, have at most 8 MB per user and 32 MB in all; over it: 503, and nothing was started. Agents that share a static token
+  are one user here.
+- If the MCP server ends during a tool call, or the session does, the answer is a result with `isError` that says that the result is unknown:
+  the call may have been carried out. The next request gets 404.
 - Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the
   server; any other request gets -32601 (a second `initialize`, -32600). Only
   `notifications/initialized` is forwarded; other notifications get 202 and are dropped. A message

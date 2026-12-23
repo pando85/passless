@@ -82,6 +82,8 @@ pub enum Failed {
     Lost,
     /// It answered, with more than a gateway may send.
     TooLarge,
+    /// Nobody waits for the answer any more.
+    GivenUp,
 }
 
 /// How often requests went to other gateways, by how that ended.
@@ -90,7 +92,7 @@ pub struct Forwards([AtomicU64; Self::OUTCOMES.len()]);
 
 impl Forwards {
     /// The other gateway dealt with it, or said why not; then as in [`Failed`].
-    const OUTCOMES: [&str; 7] = [
+    const OUTCOMES: [&str; 8] = [
         "answered",
         "refused",
         "not_sent",
@@ -98,6 +100,7 @@ impl Forwards {
         "overloaded",
         "lost",
         "too_large",
+        "given_up",
     ];
 
     fn count(&self, result: &Result<Response<Body>, Failed>) {
@@ -111,6 +114,7 @@ impl Forwards {
             Err(Failed::Overloaded) => 4,
             Err(Failed::Lost) => 5,
             Err(Failed::TooLarge) => 6,
+            Err(Failed::GivenUp) => 7,
         };
         self.0[outcome].fetch_add(1, Ordering::Relaxed);
     }
@@ -146,8 +150,8 @@ pub struct Others {
     port: u16,
     members: Members,
     tls: PeerTls,
-    /// The members' addresses when they were last looked up.
-    known: Mutex<Option<(Instant, Vec<IpAddr>)>>,
+    /// The members' addresses when they were last looked up, and whether that worked.
+    known: Mutex<Option<(Instant, Vec<IpAddr>, bool)>>,
     /// Those that could not be reached, and when.
     unreachable: StdMutex<HashMap<IpAddr, Instant>>,
     /// The users whom all gateways refused, and when.
@@ -184,8 +188,10 @@ impl Others {
     ///
     /// The order depends only on the user and the addresses (rendezvous hashing), so that all gateways
     /// send a user to the same one, and one that comes or goes changes nothing for the others' users.
-    pub async fn in_order(&self, user: &str) -> Vec<IpAddr> {
-        let addresses = self.addresses().await;
+    ///
+    /// Also returns whether these are all that there are.
+    pub async fn in_order(&self, user: &str) -> (Vec<IpAddr>, bool) {
+        let (addresses, mut complete) = self.addresses().await;
         let mut unreachable = self.lock_unreachable();
         unreachable.retain(|_, since| since.elapsed() < SKIP);
         let mut all: Vec<_> = addresses
@@ -193,12 +199,16 @@ impl Others {
             .map(IpAddr::to_canonical)
             // With two address families each gateway is listed twice.
             .filter(|address| address.is_ipv4() == self.own.is_ipv4() && *address != self.own)
-            .filter(|address| !unreachable.contains_key(address))
+            .filter(|address| {
+                let skipped = unreachable.contains_key(address);
+                complete &= !skipped;
+                !skipped
+            })
             .chain([self.own])
             .collect();
         all.sort_by_cached_key(|address| Reverse(weight(user, *address)));
         all.dedup();
-        all
+        (all, complete)
     }
 
     /// Remember that no gateway knows `user`.
@@ -220,17 +230,18 @@ impl Others {
             .is_some_and(|since| since.elapsed() < REFUSED)
     }
 
-    async fn addresses(&self) -> Vec<IpAddr> {
+    /// The members, and whether these are surely all.
+    async fn addresses(&self) -> (Vec<IpAddr>, bool) {
         let name = match &self.members {
-            Members::Fixed(addresses) => return addresses.clone(),
+            Members::Fixed(addresses) => return (addresses.clone(), true),
             Members::Name(name) => name,
         };
         // Held while looking up: who comes meanwhile waits for the same answer.
         let mut known = self.known.lock().await;
-        if let Some((at, addresses)) = &*known
+        if let Some((at, addresses, all)) = &*known
             && at.elapsed() < LOOKUP_AGE
         {
-            return addresses.clone();
+            return (addresses.clone(), *all);
         }
         let lookup = tokio::net::lookup_host((name.as_str(), self.port));
         let found = match tokio::time::timeout(LOOKUP_LIMIT, lookup).await {
@@ -238,34 +249,43 @@ impl Others {
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("no answer in time".to_string()),
         };
+        let all = found.is_ok();
         let addresses: Vec<_> = found.unwrap_or_else(|e| {
             if self.lookup_failed.now() {
                 log::warn!("peers: cannot look up {name}, using what was known: {e}");
             }
-            known.take().map(|(_, last)| last).unwrap_or_default()
+            known.take().map(|(_, last, _)| last).unwrap_or_default()
         });
-        *known = Some((Instant::now(), addresses.clone()));
-        addresses
+        *known = Some((Instant::now(), addresses.clone(), all));
+        (addresses, all)
     }
 
     fn lock_unreachable(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Instant>> {
         self.unreachable.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Have the gateway at `to` answer. The request is sent once at most.
+    /// Have the gateway at `to` answer, unless `given_up` completes first. The request is sent once at most.
     pub async fn forward(
         &self,
         to: IpAddr,
         outgoing: Outgoing<'_>,
+        given_up: impl Future<Output = ()>,
     ) -> Result<Response<Body>, Failed> {
-        let result = self.send(to, outgoing).await;
+        let result = tokio::select! {
+            result = self.send(to, outgoing) => result,
+            () = given_up => Err(Failed::GivenUp),
+        };
         self.forwards.count(&result);
         result
     }
 
     async fn send(&self, to: IpAddr, outgoing: Outgoing<'_>) -> Result<Response<Body>, Failed> {
-        let share = self.shares.take(outgoing.user, 1);
-        let share = share.map_err(|full| match full {
+        // The end of a session always gets through: it also ends the calls that wait there.
+        let share = match outgoing.method {
+            Method::DELETE => None,
+            _ => Some(self.shares.take(outgoing.user, 1)),
+        };
+        let share = share.transpose().map_err(|full| match full {
             Full::User => Failed::Busy,
             Full::All => Failed::Overloaded,
         })?;
@@ -471,7 +491,7 @@ struct Events {
     /// The beginning of an event.
     pending: Vec<u8>,
     last_event: Bytes,
-    _open: (AbortOnDrop, Share),
+    _open: (AbortOnDrop, Option<Share>),
 }
 
 impl hyper::body::Body for Events {
@@ -598,18 +618,18 @@ mod tests {
         let mut first: HashMap<IpAddr, usize> = HashMap::new();
         for n in 0..300 {
             let user = format!("oidc:idp:{n}");
-            let order = one.in_order(&user).await;
+            let order = one.in_order(&user).await.0;
             assert_eq!(order.len(), 3);
-            assert_eq!(order, two.in_order(&user).await);
+            assert_eq!(order, two.in_order(&user).await.0);
             *first.entry(order[0]).or_default() += 1;
             // Without the third, only its own users move.
             let mut rest = order.clone();
             rest.retain(|address| address.to_string() != addresses[2]);
-            assert_eq!(rest, fewer.in_order(&user).await);
+            assert_eq!(rest, fewer.in_order(&user).await.0);
         }
         assert!(first.values().all(|users| *users > 60), "{first:?}");
         // Other versions must agree too.
-        let order = one.in_order("oidc:idp:alice").await;
+        let order = one.in_order("oidc:idp:alice").await.0;
         assert_eq!(order.first().unwrap().to_string(), "10.0.0.3");
     }
 
@@ -617,7 +637,7 @@ mod tests {
     async fn a_gateway_that_cannot_be_reached_is_skipped_for_new_sessions() {
         let others = others("127.0.0.1", fixed(&["127.0.0.1", "127.0.0.2"]));
         let away: IpAddr = "127.0.0.2".parse().unwrap();
-        assert!(others.in_order("u").await.contains(&away));
+        assert!(others.in_order("u").await.0.contains(&away));
         let headers = HeaderMap::new();
         let failed = others
             .forward(
@@ -631,14 +651,16 @@ mod tests {
                     last_event: Bytes::new(),
                     knows: |_| false,
                 },
+                std::future::pending(),
             )
             .await
             .unwrap_err();
         assert_eq!(failed, Failed::NotSent);
-        assert_eq!(others.in_order("u").await, [others.own]);
+        assert_eq!(others.in_order("u").await, (vec![others.own], false));
         let long_ago = Instant::now().checked_sub(SKIP).unwrap();
         others.lock_unreachable().insert(away, long_ago);
-        assert!(others.in_order("u").await.contains(&away));
+        let (all, complete) = others.in_order("u").await;
+        assert!(all.contains(&away) && complete);
         assert_eq!(others.forwards.counts()[2], ("not_sent", 1));
     }
 
@@ -676,7 +698,8 @@ mod tests {
     #[tokio::test]
     async fn gateways_are_found_by_name() {
         let found = others("127.0.0.9", Members::Name("localhost".to_string()));
-        let mut all = found.in_order("u").await;
+        let (mut all, complete) = found.in_order("u").await;
+        assert!(complete);
         all.sort();
         assert_eq!(
             all.iter().map(IpAddr::to_string).collect::<Vec<_>>(),
@@ -686,9 +709,12 @@ mod tests {
         let long_ago = Instant::now().checked_sub(LOOKUP_AGE).unwrap();
         let last: IpAddr = "127.0.0.7".parse().unwrap();
         let lost = others("127.0.0.9", Members::Name("no such name".to_string()));
-        assert_eq!(lost.in_order("u").await, [lost.own]);
-        *lost.known.lock().await = Some((long_ago, vec![last]));
-        assert!(lost.in_order("u").await.contains(&last));
+        assert_eq!(lost.in_order("u").await, (vec![lost.own], false));
+        *lost.known.lock().await = Some((long_ago, vec![last], true));
+        for _ in 0..2 {
+            let (known, complete) = lost.in_order("u").await;
+            assert!(known.contains(&last) && !complete);
+        }
     }
 
     /// Run by [`without_descriptors_nothing_is_found_out_about_the_others`] in a process of its own, as it
@@ -719,9 +745,9 @@ mod tests {
             last_event: Bytes::new(),
             knows: |_| false,
         };
-        let result = others.forward(away, outgoing).await;
+        let result = others.forward(away, outgoing, std::future::pending()).await;
         assert_eq!(result.unwrap_err(), Failed::Overloaded);
-        assert!(others.in_order("u").await.contains(&away));
+        assert!(others.in_order("u").await.0.contains(&away));
         println!("checked");
     }
 

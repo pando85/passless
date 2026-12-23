@@ -75,7 +75,7 @@ pub const DEFAULT_RELOAD: Duration = Duration::from_secs(10);
 /// are taken by connections that say nothing, the next ones still get their turn in time.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(1);
 /// To send the head of a request, and then its body.
-const RECEIVE_LIMIT: Duration = Duration::from_secs(10);
+pub const RECEIVE_LIMIT: Duration = Duration::from_secs(10);
 /// Connections that are not through the handshake. Further ones wait in the kernel's queue.
 const MAX_HANDSHAKES: usize = 256;
 /// Connections in the kernel's queue. When it is full, a peer tries again only after a second.
@@ -528,7 +528,7 @@ async fn linger(mut stream: TcpStream) -> std::io::Result<()> {
 }
 
 /// Read what a peer sends within [`RECEIVE_LIMIT`].
-pub async fn receive<T>(body: impl Future<Output = T>) -> Result<T, StatusCode> {
+async fn receive<T>(body: impl Future<Output = T>) -> Result<T, StatusCode> {
     tokio::time::timeout(RECEIVE_LIMIT, body)
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)
