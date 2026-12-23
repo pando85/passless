@@ -7,7 +7,7 @@ target is Kubernetes; compose stays for single hosts.
 
 **Out of V1:** users that are not listed in the configuration, isolation between users by process,
 the session broker, password and TOTP login, remote approvals, pipe-mode CDP. The next release is
-planned in [RAA V2](raa-v2.md); the [ADR roadmap](../decisions/0015-remote-agent-authentication.md#high-level-roadmap)
+planned in [RAA V2](raa-v2.md) and [V3](raa-v3.md); the [ADR roadmap](../decisions/0015-remote-agent-authentication.md#high-level-roadmap)
 has the order of everything.
 
 ## Decisions
@@ -16,7 +16,7 @@ has the order of everything.
 |---|---|
 | Identity | The gateway authenticates; the daemon authorizes and records. The gateway passes an external principal (`token:<id>` or `oidc:<issuer name>:<sub>`) when it launches a principal session. |
 | Behind an MCP gateway | The MCP gateway runs the OAuth flow with the client and forwards the caller's access token. `raa-gateway` validates that token again and never trusts identity headers. |
-| Several users | One profile and one credential store per user. They are separated by policy, not by process, so until [process separation](raa-v2.md#v2-b-process-separation) a multi-user instance is for users who trust each other. |
+| Several users | One profile and one credential store per user. They are separated by policy, not by process, so until [process separation](raa-v3.md#v3-b-process-separation) a multi-user instance is for users who trust each other. |
 | Existing passkeys | Single user: the `pass` backend with git sync, or `local`. Several users: each user's own Passless client pushes the passkeys they choose, one way ([V1-O](#v1-o-one-way-sync-from-the-client)). |
 | Multi-user storage | Vault KV v2, unlocked by each user's login ([V1-N](#v1-n-encrypted-stores-and-vault)). `pass` is not supported for several users: it would need a PGP key and a repository per user in the container. |
 | Encryption at rest | One envelope for `local` and Vault, under a key the operator gives to Passless. |
@@ -24,7 +24,7 @@ has the order of everything.
 | Browser MCP servers | Playwright MCP and chrome-devtools-mcp, each with its own tool allowlist. |
 | Deployment | Kubernetes through a Helm chart: one instance, single-user or multi-user; one replica; tokens from a Secret. Agents run in the same cluster. |
 | Credential isolation | The deployment is the isolation: its passkeys are not used from a host `passless` at the same time, so profiles stay `same-user` (with their own store when there are several users) and no `isolated` profile is required. Sharing a store with a host remains possible with the races documented in [RAA security](../raa/security.md#pass-backend). |
-| Known limitation at the tag | The browser shares the daemon's UID. V1 is tagged as experimental with this documented; process separation is the first item of [RAA V2](raa-v2.md#v2-b-process-separation). |
+| Known limitation at the tag | The browser shares the daemon's UID. V1 is tagged as experimental with this documented; process separation is in [RAA V3](raa-v3.md#v3-b-process-separation). |
 
 ```text
 remote agent ─Bearer─▶ raa-gateway ─────────────────────────────▶ passless --agents-only
@@ -127,7 +127,7 @@ the mounted file). Revocation is an update of the Secret: it applies when the ku
 mount (about a minute), not on the next request as with `raa-gateway token revoke`. In-cluster
 traffic to the `Service` is plain HTTP; a service mesh or the `NetworkPolicy` above protects the
 token on the pod network until the gateway terminates TLS or validates short-lived tokens
-([V2-A](raa-v2.md#v2-a-identity-beyond-listed-subjects)).
+([V3-A](raa-v3.md#v3-a-identity-beyond-listed-subjects)).
 
 **Two modes, one chart.**
 
@@ -138,7 +138,7 @@ token on the pod network until the gateway terminates TLS or validates short-liv
 
 There is no mode with a pod per user: it would need routing per user in the MCP gateway and a browser
 stack for each. Isolation between users comes from process separation inside the instance
-([V2-B](raa-v2.md#v2-b-process-separation)).
+([V3-B](raa-v3.md#v3-b-process-separation)).
 
 Values cover the OIDC issuers, and the `NetworkPolicy` then lets the gateway fetch their JWKS and
 accepts ingress only from the MCP gateway.
@@ -197,7 +197,7 @@ receives a token could present it here. The scope required per MCP server is wha
 issued for another server lacks `mcp_passless`. It does not help for tokens that hold every scope, as
 workload tokens often do: give agents tokens with only the scopes of the server they call, and forward
 tokens only to backends you trust. Removing the shared audience is
-[V2-A](raa-v2.md#v2-a-identity-beyond-listed-subjects).
+[V3-A](raa-v3.md#v3-a-identity-beyond-listed-subjects).
 
 ## V1-L. One store per user
 
@@ -210,7 +210,7 @@ In progress on `feat/agent-profile-storage`.
 - E2E: a passkey of one user cannot be listed, used or registered over from another user's profile.
 - Limit, documented in `docs/raa/security.md`: all users' stores, browsers and daemon sockets share one
   UID, so a browser escape in one user's session reaches every user's passkeys until
-  [V2-B](raa-v2.md#v2-b-process-separation).
+  [V3-B](raa-v3.md#v3-b-process-separation).
 
 ## V1-M. Signed-in pages through Firecrawl
 
