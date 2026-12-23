@@ -53,7 +53,41 @@ token again (signature, issuer, audience, lifetime, scope) and ignores headers s
 4. Restart the container.
 
 To find a user's subject, let them connect once: the refusal they see and the gateway's log name it.
-Being known to the identity provider gives no access until the subject is listed.
+Being known to the identity provider gives no access until the subject is listed, or a rule matches.
+
+### One profile for a group
+
+A rule gives a profile to everyone whose token has certain claims, without listing them. They all use the same
+passkeys, for example those of a team's account or of a CI job, which `shared = true` confirms:
+
+```toml
+[[oidc.rules]]                     # after the users of the same [[oidc]]
+claims = { "/realm_access/roles" = ["raa-staff", "raa-admins"] }
+profile = "team"
+shared = true
+# server = "chrome-devtools"       # optional, as for a user
+
+[[oidc.users]]
+subject = "c81e728d-..."
+blocked = true                     # refused, whatever the rules say
+```
+
+- `[[oidc.users]]` comes first, then the rules in order: the first that matches decides.
+- A rule matches when the token has all its claims, each with one of the values. A claim is a text or a list of
+  texts, and is compared exactly: no patterns, no numbers. `scope` and `scp` may also be one text with spaces.
+- A name that begins with `/` is a JSON Pointer: `/realm_access/roles` is `roles` inside `realm_access`. Any other
+  is the claim of exactly that name.
+- A missing claim never matches. Entra ID leaves out `groups` for people in more than 200: use `roles` there.
+- Use only claims that users cannot change themselves: groups, roles or scopes, not `email` or
+  `preferred_username`. With an issuer that anyone can use, such as GitHub's, match the owner, for example with
+  `repository_id`.
+- Each user keeps their own sessions, and the audit names each. The limits of the profile, such as
+  `max_concurrent_sessions`, are for all of them together. With `browser_scope = "profile"` they also share one
+  browser and its sign-ins, which the audit then records under the name of the user who started it.
+- Give the profile its own `storage`, as in step 3. It cannot be the profile of a listed user, nor
+  be used with `unlock_store`: a store in Vault belongs to one user.
+
+In the Helm chart the rules are `oidc.rules`, and blocked users go into `gateway.extraConfig`, as above.
 
 ### agentgateway
 
@@ -88,7 +122,8 @@ backends:
 | --- | --- | --- |
 | 401 | `expired_token`, `bad_signature`, `wrong_audience`, `unknown_issuer`, ... | not a valid token for this server; the client should get a new one |
 | 403 | `insufficient_scope` | the user or the client did not get the required scope |
-| 403 | `unassigned_subject` | add the subject to `[[oidc.users]]` |
+| 403 | `unassigned_subject` | the subject is not in `[[oidc.users]]`, and no rule matches |
+| 403 | `blocked_subject` | the subject is `blocked` in `[[oidc.users]]` |
 | 503 | `issuer_unavailable` | the provider's keys cannot be fetched |
 | 502 | `unlock_failed` | the user's [Vault store](vault.md) did not open; the gateway's log has the reason |
 
@@ -108,6 +143,9 @@ from each refresh.
 - **Removed from the group that gives the scope:** some providers check the group only at login, and keep
   the scope in every refreshed token. Access then lasts until the login session ends, which can take a day or more.
   Kanidm 1.12 does so. End the user's sessions at the provider, or disable the account.
+- **Without the claim of their [rule](#one-profile-for-a-group):** the same. Every request is checked again: from the first
+  token without the claim, none reaches the user's sessions, and these end after `idle_timeout` (15 minutes). The
+  same happens when the new token matches a rule with another profile.
 
 To end access at once, do not wait for the provider:
 
@@ -116,7 +154,8 @@ docker compose exec raa passless agent-admin profile disable alice    # ends the
 ```
 
 To make it last, remove the subject from `[[oidc.users]]` and restart, which ends everyone's sessions. With
-passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) does it without a restart.
+passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) does it without a restart. If a rule may match
+the user, set `blocked = true` instead of removing the subject. Disabling the profile of a rule stops everyone who uses it.
 
 ## Security
 

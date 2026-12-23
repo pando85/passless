@@ -249,6 +249,7 @@ mod tests {
             jwks_url: None,
             unlock_store: false,
             users: Vec::new(),
+            rules: Vec::new(),
         };
         let oidc = Oidc::new(vec![provider]).unwrap();
         let readiness = readiness();

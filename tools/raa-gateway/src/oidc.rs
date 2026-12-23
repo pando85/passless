@@ -3,13 +3,15 @@
 //! A client, or an MCP gateway in front of this one, sends the user's own access token. It is
 //! verified here whatever the sender already checked: signature against the provider's published
 //! keys, exact issuer, audience, lifetime and required scopes. No header other than
-//! `Authorization` ever names a user. The token's subject then has to be assigned to a profile:
-//! being known to the provider gives no access by itself.
+//! `Authorization` ever names a user. The token's subject then has to be assigned to a profile, by
+//! itself or by a claim rule ([`crate::rules`]): being known to the provider gives no access by
+//! itself.
 //!
 //! Only asymmetric algorithms are accepted, and only with a key of the matching type, so a public
 //! key can never serve as an HMAC secret.
 
 use crate::allowlist::McpServer;
+use crate::rules::{self, Claims, RuleSettings};
 use crate::token::{Credential, Principal};
 
 use std::collections::BTreeSet;
@@ -83,6 +85,9 @@ pub struct IssuerSettings {
     pub unlock_store: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<UserSettings>,
+    /// For users who are not in `users`: the first that matches decides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<RuleSettings>,
 }
 
 /// One `[[oidc.users]]` table: who may use which profile.
@@ -91,9 +96,14 @@ pub struct IssuerSettings {
 pub struct UserSettings {
     /// The exact `sub` of the user's tokens.
     pub subject: String,
+    /// Needed unless `blocked`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<McpServer>,
+    /// Refused, whatever the rules say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
 }
 
 /// Why an access token was refused.
@@ -103,8 +113,10 @@ pub enum Refused {
     Invalid(&'static str),
     /// Valid, without a required scope.
     Scope { principal: String, scope: String },
-    /// Valid, but its subject has no profile.
+    /// Valid, but its subject has no profile, and no rule matches.
     Unassigned { principal: String, subject: String },
+    /// Valid, but the operator has blocked its subject.
+    Blocked { principal: String },
     /// The provider's keys could not be fetched.
     Unavailable(String),
 }
@@ -115,6 +127,7 @@ impl Refused {
             Self::Invalid(reason) => reason,
             Self::Scope { .. } => "insufficient_scope",
             Self::Unassigned { .. } => "unassigned_subject",
+            Self::Blocked { .. } => "blocked_subject",
             Self::Unavailable(_) => "issuer_unavailable",
         }
     }
@@ -122,7 +135,9 @@ impl Refused {
     /// The user, when the token proved who it is.
     pub fn principal(&self) -> Option<&str> {
         match self {
-            Self::Scope { principal, .. } | Self::Unassigned { principal, .. } => Some(principal),
+            Self::Scope { principal, .. }
+            | Self::Unassigned { principal, .. }
+            | Self::Blocked { principal } => Some(principal),
             Self::Invalid(_) | Self::Unavailable(_) => None,
         }
     }
@@ -138,6 +153,7 @@ impl fmt::Display for Refused {
                 "signed in, but no Passless profile is assigned to subject '{subject}'; ask the \
                  operator to add it"
             ),
+            Self::Blocked { .. } => write!(f, "signed in, but the operator has blocked this user"),
             Self::Unavailable(error) => write!(f, "cannot fetch the issuer's keys: {error}"),
         }
     }
@@ -174,26 +190,25 @@ struct Keys {
     failure_logged: Option<Instant>,
 }
 
-#[derive(Debug, Deserialize)]
-struct Claims {
-    sub: String,
-    #[serde(default)]
-    scope: Option<Value>,
-    /// Entra ID and Okta.
-    #[serde(default)]
-    scp: Option<Value>,
-}
-
 impl Oidc {
-    /// Every listed user, as text for a log, with their profile.
+    /// Every listed user and every rule, as text for a log, with their profile.
     pub fn profiles(&self) -> impl Iterator<Item = (String, &str)> {
         self.issuers.iter().flat_map(|issuer| {
-            issuer.settings.users.iter().map(|user| {
+            let name = &issuer.settings.name;
+            let users = issuer.settings.users.iter().filter(|user| !user.blocked);
+            let users = users.map(move |user| {
                 (
-                    format!("user '{}' of '{}'", user.subject, issuer.settings.name),
+                    format!("user '{}' of '{name}'", user.subject),
                     user.profile.as_str(),
                 )
-            })
+            });
+            let rules = issuer.settings.rules.iter().enumerate();
+            users.chain(rules.map(move |(index, rule)| {
+                (
+                    format!("rule {} of '{name}'", index + 1),
+                    rule.profile.as_str(),
+                )
+            }))
         })
     }
 
@@ -227,6 +242,19 @@ impl Oidc {
                 ));
             }
         }
+        // Or everyone who matches would get that person's passkeys.
+        for issuer in &issuers {
+            for (index, rule) in issuer.rules.iter().enumerate() {
+                if users().any(|user| user.profile == rule.profile) {
+                    return Err(format!(
+                        "oidc '{}': rule {}: the profile '{}' belongs to a listed user",
+                        issuer.name,
+                        index + 1,
+                        rule.profile
+                    ));
+                }
+            }
+        }
         for issuer in &issuers {
             if issuer.required_scopes.is_empty() {
                 log::warn!(
@@ -235,7 +263,7 @@ impl Oidc {
                     issuer.name
                 );
             }
-            if issuer.users.is_empty() {
+            if issuer.rules.is_empty() && issuer.users.iter().all(|user| user.blocked) {
                 log::warn!("oidc '{}': no users; every token is refused", issuer.name);
             }
         }
@@ -351,13 +379,10 @@ impl IssuerSettings {
         let mut subjects = BTreeSet::new();
         for user in &self.users {
             let subject = &user.subject;
-            if subject.is_empty()
-                || !subject.bytes().all(|b| (0x21..=0x7e).contains(&b))
-                || self.principal(subject).len() > MAX_PRINCIPAL_LEN
-            {
+            if !self.usable(subject) {
                 return Err(format!("oidc '{name}': invalid subject '{subject}'"));
             }
-            if user.profile.is_empty() {
+            if user.profile.is_empty() && !user.blocked {
                 return Err(format!("oidc '{name}': subject '{subject}' has no profile"));
             }
             if !subjects.insert(subject) {
@@ -366,7 +391,14 @@ impl IssuerSettings {
                 ));
             }
         }
-        Ok(())
+        rules::validate(&self.rules, self.unlock_store).map_err(|e| format!("oidc '{name}': {e}"))
+    }
+
+    /// Whether `subject` can be a principal as it is, so that two users never become one.
+    fn usable(&self, subject: &str) -> bool {
+        !subject.is_empty()
+            && subject.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            && self.principal(subject).len() <= MAX_PRINCIPAL_LEN
     }
 
     fn principal(&self, subject: &str) -> String {
@@ -396,9 +428,17 @@ impl Issuer {
 
     /// The principal of verified claims.
     fn assign(&self, claims: &Claims) -> Result<Principal, Refused> {
-        let subject = printable(&claims.sub);
+        let Some(Value::String(sub)) = claims.get("sub") else {
+            return Err(Refused::Invalid("malformed_token"));
+        };
+        let subject = printable(sub);
         let principal = self.settings.principal(&subject);
-        let granted = scopes(&[&claims.scope, &claims.scp]);
+        let user = self.settings.users.iter().find(|user| user.subject == *sub);
+        if user.is_some_and(|user| user.blocked) {
+            return Err(Refused::Blocked { principal });
+        }
+        // `scp`: Entra ID and Okta.
+        let granted = scopes(&[claims.get("scope"), claims.get("scp")]);
         if let Some(scope) = self
             .settings
             .required_scopes
@@ -410,18 +450,19 @@ impl Issuer {
                 scope: scope.clone(),
             });
         }
-        let Some(user) = self
-            .settings
-            .users
-            .iter()
-            .find(|user| user.subject == claims.sub)
-        else {
+        let assigned = match user {
+            Some(user) => Some((&user.profile, user.server)),
+            None if self.settings.usable(sub) => rules::first_match(&self.settings.rules, claims)
+                .map(|rule| (&rule.profile, rule.server)),
+            None => None,
+        };
+        let Some((profile, server)) = assigned else {
             return Err(Refused::Unassigned { principal, subject });
         };
         Ok(Principal {
             token_id: principal,
-            profile: user.profile.clone(),
-            server: user.server,
+            profile: profile.clone(),
+            server,
             credential: Credential::Oidc {
                 unlock_store: self.settings.unlock_store,
             },
@@ -576,9 +617,9 @@ fn reason(kind: &ErrorKind) -> &'static str {
 }
 
 /// `scope` is a space-separated string (RFC 9068) or, from some providers, an array.
-fn scopes<'a>(claims: &[&'a Option<Value>]) -> BTreeSet<&'a str> {
+fn scopes<'a>(claims: &[Option<&'a Value>]) -> BTreeSet<&'a str> {
     let mut scopes = BTreeSet::new();
-    for claim in claims.iter().filter_map(|claim| claim.as_ref()) {
+    for claim in claims.iter().flatten() {
         match claim {
             Value::String(text) => scopes.extend(text.split_ascii_whitespace()),
             Value::Array(items) => scopes.extend(items.iter().filter_map(Value::as_str)),
@@ -702,6 +743,7 @@ mod tests {
             subject: subject.into(),
             profile: "shared".into(),
             server: None,
+            blocked: false,
         };
         let mut first = settings();
         first.users = vec![user("a")];
@@ -771,16 +813,129 @@ mod tests {
         assert!(check_url("http://localhost.example/x").is_err());
     }
 
+    /// `settings()` with rules for a group and a scope, and a user who is blocked.
+    fn settings_with_rules() -> IssuerSettings {
+        let rules = "[[users]]\nsubject = \"mallory-id\"\nblocked = true\n\
+                     [[rules]]\nclaims = { groups = \"staff\" }\nprofile = \"team\"\nshared = true\n\
+                     server = \"chrome-devtools\"\n\
+                     [[rules]]\nclaims = { scope = \"guest\" }\nprofile = \"guests\"\nshared = true\n";
+        toml::from_str(&(toml::to_string(&settings()).unwrap() + rules)).unwrap()
+    }
+
+    #[test]
+    fn rules_apply_to_users_who_are_not_listed() {
+        let assign = |claims: Value| {
+            let oidc = Oidc::new(vec![settings_with_rules()]).unwrap();
+            let assigned = oidc.issuers[0].assign(claims.as_object().unwrap());
+            assigned.map(|user| (user.token_id, user.profile, user.server))
+        };
+        let staff = |sub: &str| json!({ "sub": sub, "scope": "mcp_passless", "groups": ["staff"] });
+        let user = |sub: &str, profile: &str, server| {
+            Ok((format!("oidc:idp:{sub}"), profile.to_string(), server))
+        };
+        let devtools = Some(McpServer::ChromeDevtools);
+        assert_eq!(assign(staff("dave")), user("dave", "team", devtools));
+        assert_eq!(assign(staff("erin")), user("erin", "team", devtools));
+        // Their own entry comes first.
+        assert_eq!(assign(staff("alice-id")), user("alice-id", "alice", None));
+        let guest = json!({ "sub": "dave", "scope": "guest mcp_passless" });
+        assert_eq!(assign(guest), user("dave", "guests", None));
+
+        // No rule replaces the required scope or an operator's block.
+        let outcome = |claims| assign(claims).unwrap_err().outcome();
+        let unscoped = json!({ "sub": "dave", "scope": "guest", "groups": "staff" });
+        assert_eq!(outcome(unscoped), "insufficient_scope");
+        assert_eq!(outcome(staff("mallory-id")), "blocked_subject");
+        let neither = json!({ "sub": "mallory-id" });
+        assert_eq!(outcome(neither), "blocked_subject");
+        let none = json!({ "sub": "dave", "scope": "mcp_passless", "groups": "dev" });
+        assert_eq!(outcome(none), "unassigned_subject");
+        assert_eq!(outcome(json!({ "groups": "staff" })), "malformed_token");
+        assert_eq!(
+            outcome(json!({ "sub": 1, "groups": "staff" })),
+            "malformed_token"
+        );
+    }
+
+    #[test]
+    fn a_subject_that_would_be_changed_in_a_log_gets_no_rule() {
+        let oidc = Oidc::new(vec![settings_with_rules()]).unwrap();
+        let assign = |sub: &str| {
+            let claims = json!({ "sub": sub, "scope": "mcp_passless", "groups": "staff" });
+            oidc.issuers[0].assign(claims.as_object().unwrap())
+        };
+        let longest = "x".repeat(MAX_PRINCIPAL_LEN - "oidc:idp:".len());
+        assert_eq!(
+            assign(&longest).unwrap().token_id,
+            format!("oidc:idp:{longest}")
+        );
+        for sub in ["", "a b", "a\nb", "é", &format!("{longest}x")] {
+            let refused = assign(sub).unwrap_err();
+            assert_eq!(refused.outcome(), "unassigned_subject", "{sub:?}");
+        }
+    }
+
+    #[test]
+    fn a_rule_gives_nobody_the_profile_of_a_listed_user() {
+        assert!(Oidc::new(vec![settings_with_rules()]).is_ok());
+        let mut own = settings_with_rules();
+        own.rules[1].profile = "alice".into();
+        let error = Oidc::new(vec![own.clone()]).unwrap_err();
+        assert!(
+            error.contains("rule 2") && error.contains("'alice'"),
+            "{error}"
+        );
+        // Also while that user is blocked: the passkeys are still theirs.
+        own.users[0].blocked = true;
+        assert!(Oidc::new(vec![own]).is_err());
+
+        let mut other = settings_with_rules();
+        other.name = "ci".into();
+        other.issuer = "https://ci.example".into();
+        other.users.clear();
+        // Two providers may share a profile that is shared.
+        assert!(Oidc::new(vec![settings_with_rules(), other.clone()]).is_ok());
+        other.rules[0].profile = "alice".into();
+        let mut vault = settings();
+        vault.unlock_store = true;
+        let error = Oidc::new(vec![vault, other]).unwrap_err();
+        assert!(error.contains("'ci': rule 1"), "{error}");
+
+        let mut unlocking = settings_with_rules();
+        unlocking.unlock_store = true;
+        assert!(
+            Oidc::new(vec![unlocking])
+                .unwrap_err()
+                .contains("unlock_store")
+        );
+    }
+
+    #[test]
+    fn lists_the_profiles_that_the_daemon_needs() {
+        let mut settings = settings_with_rules();
+        settings.users[1].profile = "gone".into();
+        let oidc = Oidc::new(vec![settings]).unwrap();
+        let profiles: Vec<_> = oidc.profiles().collect();
+        assert_eq!(
+            profiles,
+            [
+                ("user 'alice-id' of 'idp'".to_string(), "alice"),
+                ("rule 1 of 'idp'".to_string(), "team"),
+                ("rule 2 of 'idp'".to_string(), "guests"),
+            ]
+        );
+    }
+
     #[test]
     fn reads_scopes_as_text_or_list() {
-        let text = Some(json!("openid mcp_passless"));
-        let list = Some(json!(["a", "b"]));
+        let text = json!("openid mcp_passless");
+        let list = json!(["a", "b"]);
         assert_eq!(
-            scopes(&[&text, &list]),
+            scopes(&[Some(&text), Some(&list)]),
             BTreeSet::from(["openid", "mcp_passless", "a", "b"])
         );
-        assert!(!scopes(&[&Some(json!("mcp_passless_admin"))]).contains("mcp_passless"));
-        assert!(scopes(&[&None, &Some(json!(1))]).is_empty());
+        assert!(!scopes(&[Some(&json!("mcp_passless_admin"))]).contains("mcp_passless"));
+        assert!(scopes(&[None, Some(&json!(1))]).is_empty());
     }
 
     #[test]

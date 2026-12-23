@@ -552,14 +552,41 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
         printed["oidc"][0]["users"][0]["profile"].as_str(),
         Some("alice")
     );
-    std::fs::write(&config, text.replace("https:", "http:")).unwrap();
-    let output = gateway()
-        .args(["serve", "--print-config", "--config"])
-        .arg(&config)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("must be an https URL"));
+    assert!(printed["oidc"][0].get("rules").is_none(), "{printed}");
+
+    let rule = "[[oidc.users]]\nsubject = \"m\"\nblocked = true\n\
+                [[oidc.rules]]\nclaims = { \"/a.b/c\" = [\"x\", \"y\"], ref = \"main\" }\n\
+                profile = \"team\"\nshared = true\nserver = \"chrome-devtools\"\n";
+    std::fs::write(&config, format!("{text}{rule}")).unwrap();
+    let printed = print_config(gateway().arg("serve").arg("--config").arg(&config));
+    assert_eq!(printed["oidc"][0]["users"][1]["blocked"], true.into());
+    let expected: toml::Value = toml::from_str(&format!("{text}{rule}")).unwrap();
+    assert_eq!(printed["oidc"][0]["rules"], expected["oidc"][0]["rules"]);
+    // What was printed is a configuration again.
+    std::fs::write(&config, toml::to_string(&printed).unwrap()).unwrap();
+    print_config(gateway().arg("serve").arg("--config").arg(&config));
+
+    for (text, expected) in [
+        (text.replace("https:", "http:"), "must be an https URL"),
+        (
+            format!("{text}{}", rule.replace("shared = true", "")),
+            "rule 1: everyone who matches",
+        ),
+        (
+            format!("{text}{}", rule.replace("profile", "template")),
+            "unknown field `template`",
+        ),
+    ] {
+        std::fs::write(&config, text).unwrap();
+        let output = gateway()
+            .args(["serve", "--print-config", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 /// A profile the daemon does not have is reported when the token is created, not only when an agent

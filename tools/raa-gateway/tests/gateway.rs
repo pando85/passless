@@ -1773,6 +1773,7 @@ impl Idp {
             subject: subject.into(),
             profile: profile.into(),
             server: None,
+            blocked: false,
         };
         Oidc::new(vec![IssuerSettings {
             name: "idp".into(),
@@ -1782,6 +1783,7 @@ impl Idp {
             jwks_url: None,
             unlock_store: false,
             users: vec![user("alice-id", "alice"), user("bob-id", "bob")],
+            rules: Vec::new(),
         }])
         .unwrap()
     }
@@ -1870,12 +1872,76 @@ async fn access_tokens_select_the_users_profile_and_keep_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn claim_rules_share_a_profile_but_not_a_session() {
+    let idp = Idp::start().await;
+    let settings = format!(
+        "name = \"idp\"\nissuer = \"{}\"\naudiences = [\"mcp-gateway\"]\nrequired_scopes = [\"mcp_passless\"]\n\
+         [[users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n\
+         [[users]]\nsubject = \"mallory-id\"\nblocked = true\n\
+         [[rules]]\nclaims = {{ \"/realm/roles\" = [\"ops\", \"staff\"] }}\nprofile = \"team\"\nshared = true\n\
+         [[rules]]\nclaims = {{ \"/realm/roles\" = \"guest\" }}\nprofile = \"guests\"\nshared = true\n",
+        idp.issuer
+    );
+    let gateway = Gateway::start(Options {
+        oidc: Oidc::new(vec![toml::from_str(&settings).unwrap()]).unwrap(),
+        ..Options::default()
+    })
+    .await;
+    let token = |sub: &str, roles: &[&str]| idp.token(sub, json!({ "realm": { "roles": roles } }));
+    let list = |token: String, session: String| {
+        let gateway = &gateway;
+        async move {
+            let message = tools_list(2);
+            let reply = gateway.post(Some(&token), Some(&session), &message);
+            reply.await.status
+        }
+    };
+
+    let (dave, _, info) = gateway.initialize(&token("dave-id", &["x", "staff"])).await;
+    assert_eq!(info["argv"], "agent mcp playwright --profile team");
+    assert_eq!(info["principal"], "oidc:idp:dave-id");
+    let (erin, _, info) = gateway.initialize(&token("erin-id", &["ops"])).await;
+    assert_eq!(info["argv"], "agent mcp playwright --profile team");
+    assert_eq!(info["principal"], "oidc:idp:erin-id");
+    let (_, _, info) = gateway.initialize(&token("alice-id", &["staff"])).await;
+    assert_eq!(info["argv"], "agent mcp playwright --profile alice");
+
+    // One profile, but each has their own sessions. Another role of the same rule changes nothing.
+    assert_eq!(list(token("erin-id", &["ops"]), dave.clone()).await, 404);
+    assert_eq!(list(token("dave-id", &["ops"]), dave.clone()).await, 200);
+    assert_eq!(list(token("erin-id", &["ops"]), erin).await, 200);
+
+    // Decided again for every request: mapped to something else, or to nothing.
+    assert_eq!(list(token("dave-id", &["guest"]), dave.clone()).await, 404);
+    let refused = |token: String, outcome: &'static str| {
+        let (gateway, dave) = (&gateway, dave.clone());
+        async move {
+            for session in [None, Some(dave.as_str())] {
+                let reply = gateway.post(Some(&token), session, &initialize(1)).await;
+                assert_eq!(reply.status, 403, "{outcome}");
+                assert_eq!(gateway.audit_lines().last().unwrap()["outcome"], outcome);
+            }
+        }
+    };
+    refused(token("dave-id", &["former-staff"]), "unassigned_subject").await;
+    refused(idp.token("dave-id", json!({})), "unassigned_subject").await;
+    refused(token("mallory-id", &["staff"]), "blocked_subject").await;
+    assert_eq!(list(token("dave-id", &["staff"]), dave).await, 200);
+
+    let audit = std::fs::read_to_string(&gateway.audit).unwrap();
+    assert!(audit.contains("\"token_id\":\"oidc:idp:mallory-id\""));
+    assert!(!audit.contains("staff"), "no claim but the subject");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn access_tokens_open_the_users_store_while_they_have_sessions() {
     let idp = Idp::start().await;
     let user = |subject: &str, profile: &str| UserSettings {
         subject: subject.into(),
         profile: profile.into(),
         server: None,
+        blocked: false,
     };
     let gateway = Gateway::start(Options {
         oidc: Oidc::new(vec![IssuerSettings {
@@ -1890,6 +1956,7 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
                 user("mallory-id", "mallory"),
                 user("carol-id", "remote"),
             ],
+            rules: Vec::new(),
         }])
         .unwrap(),
         ..Options::default()
@@ -2244,6 +2311,7 @@ async fn an_unreachable_identity_provider_fails_closed() {
             jwks_url: Some(format!("http://127.0.0.1:{port}/keys")),
             unlock_store: false,
             users: Vec::new(),
+            rules: Vec::new(),
         }])
         .unwrap(),
         ..Options::default()
