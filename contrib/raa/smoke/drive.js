@@ -123,6 +123,14 @@ async function main() {
   const notified = await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
   check(notified.status === 202, 'notifications/initialized is accepted (202)');
 
+  // An agent and its subagent share a token: a second session leaves the first one open.
+  const second = (await request('initialize', init.params, { sessionId: null })).headers.get('mcp-session-id');
+  check(second && second !== session, 'the same token opens a second session');
+  const kept = await post({ jsonrpc: '2.0', id: nextId++, method: 'ping' });
+  check(kept.status === 200, `the first session is still open (${kept.status})`);
+  const ended = await fetch(URL_MCP, { method: 'DELETE', headers: { authorization: `Bearer ${TOKEN}`, 'mcp-session-id': second } });
+  check(ended.ok, `DELETE ends the second session (${ended.status})`);
+
   const { body: listed } = await request('tools/list', {});
   const tools = listed.result.tools.map(t => t.name).sort();
   log(`tools/list: ${tools.join(', ')}`);

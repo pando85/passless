@@ -97,7 +97,8 @@ pass:
 
 ## Let agents read pages behind a login as Markdown, through a Firecrawl that you already run: they sign in
 ## with the browser, then call the tool `passless_scrape`. Firecrawl gets the session's cookies, the agent
-## does not. See `networkPolicy.extraEgress` for one inside the cluster.
+## does not. An unmodified Firecrawl shares them with the site's parent domain: see the fix in the guide.
+## See `networkPolicy.extraEgress` for one inside the cluster.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/firecrawl.md
 firecrawl:
   enabled: false
@@ -127,7 +128,10 @@ gateway:
   maxSessions: 8
   ## Browser origins allowed to call the gateway. MCP clients that are not web pages need none.
   allowedOrigins: []
-  ## Addresses or networks of the reverse proxies whose X-Forwarded-For is believed
+  ## Addresses or networks of the reverse proxies whose X-Forwarded-For is believed. Set it behind an Ingress
+  ## or a route when you use static tokens: without it, all clients share the proxy's address, and one client's
+  ## wrong tokens make all of them wait (429). Access tokens of `oidc` are not affected. List only the proxies:
+  ## any other client in these networks could choose the address it is counted and audited as.
   trustedProxies: []
   ## Private sites that agents may open: addresses, networks, or host names with their subdomains. Others
   ## are refused, such as the cluster's Services. `networkPolicy` also covers what a page itself requests.

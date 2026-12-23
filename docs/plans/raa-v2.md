@@ -1,17 +1,16 @@
 # RAA V2 plan
 
-The release after [RAA V1](raa-v1.md): users and agents no longer have to be listed one by one, and
-a browser no longer shares the daemon's UID or another user's. It completes phases 4 and 8 of
-[ADR 0015](../decisions/0015-remote-agent-authentication.md) except automatic user provisioning, plus
-the hardening V1 left open. Passkeys only.
+What follows [RAA V1](raa-v1.md). First, high availability with Vault: several pods serve the same users, so
+an upgrade or a lost node ends the sessions of one pod only. Then, a browser no longer shares the daemon's UID
+or another user's, and users no longer have to be listed one by one. It completes phases 4, 8 and 9 of
+[ADR 0015](../decisions/0015-remote-agent-authentication.md), and the hardening V1 left open. Passkeys only.
 
-**Out of V2:** automatic user provisioning (phase 8c), the session broker (phase 5), password and TOTP
-login (phase 6, which needs the broker), remote approvals and the management API (phase 7), and
-[high availability](#after-v2-high-availability) (phase 9b).
+**Out of V2:** the session broker (phase 5), password and TOTP login (phase 6, which needs the broker), remote
+approvals and the management API (phase 7).
 
 ## Usage it is built for
 
-- The V1 Helm chart in either mode, one replica: single-user or multi-user.
+- The V1 Helm chart in either mode, single-user or multi-user: one replica, or several with Vault and OIDC.
 - People connect through an MCP gateway or directly with OAuth. Agents that are pods in the same
   cluster present a projected service-account token with the RAA's audience. Static tokens stay for
   clients that support neither.
@@ -33,7 +32,8 @@ V2 builds on the same validation:
 - **Claim rules.** `[[oidc.rules]]` maps claims (a group, a scope, a service account, a repository) to a
   profile and a server, after `[[oidc.users]]`. The first match wins; no match is refused. A rule that
   matches several people gives them one profile, and so one set of passkeys: allowed for a team
-  account only when the rule says so (`shared = true`).
+  account only when the rule says so (`shared = true`), and never with `unlock_store`: a Vault profile
+  belongs to one user.
 - **Workload identity.** The Kubernetes service-account issuer and CI issuers such as GitHub Actions are
   `[[oidc]]` entries like any other. Pods use projected tokens with `audience` set to the RAA URL and a
   short `expirationSeconds`; the agent's MCP client reads the file on each connection (Claude Code
@@ -134,11 +134,177 @@ itself.
 - Policy changes from the ConfigMap applied with the daemon's policy reload where it allows them,
   instead of always rolling the pod.
 
+## V2-F. High availability with Vault
+
+The first step, before V2-A to V2-D. The users of a pod that ends can sign in again at once on another.
+
+| | |
+|---|---|
+| Supported | Passkeys in Vault, users of an identity provider (OIDC), Kubernetes, two or more pods |
+| One pod, as in V1 | `local` and `pass` stores, static tokens, compose |
+| Not a goal | Moving a live browser to another pod. Chromium's state cannot be handed over; the agent signs in again |
+| Assumed | Vault, the identity provider and the ingress are highly available themselves |
+
+Only that combination has no state of its own in the pod: the passkeys are in Vault, encrypted with a key
+that every pod gets from the same Secret; the user's access token opens the store; and profiles in Vault
+refuse static tokens already, so there is no token file to share.
+
+**What a pod holds today:**
+
+| State | Where | With several pods |
+|---|---|---|
+| Passkeys | Vault | Unchanged |
+| Live session: MCP server, browser, cookies | Memory and processes | Stays; requests are routed to it (V2-F2) |
+| Vault token of an open store | Daemon's memory | Stays; each pod logs in with the token of the request |
+| Cached passkeys, up to a minute old | Daemon's memory | Stays; a conflict is read again (V2-F1) |
+| Audit logs, the daemon's hash-chained | `/data` | One chain per pod, also to standard output (V2-F4) |
+| Granted rules | `/data` | None: only the configuration's rules. Approvals already fail closed without a desktop |
+| Session limits, authentication back-off | Gateway's memory | Per pod. A user's sessions normally share a pod; during a rollout they can have twice the limit |
+
+### V2-F1. Two pods, one passkey
+
+Vault refuses a write that does not name the version it replaces, but the counter is not safe yet:
+
+- A pod whose cached copy is old fails the sign-in; only the next attempt reads again.
+- `sign.rs` reads the passkey and `VaultStorage::store` takes the version from a read of its own. If the
+  cache expires in between, an old counter replaces a newer one, and a counter is used twice.
+
+Change: `CredentialStorage` gets a counter step of its own, which `sign.rs` calls instead of `write`. The
+default writes the counter plus one, as today. Vault's takes the counter and the version from the same read;
+on a conflict it reads again and repeats, within 10 seconds in all, and returns the counter it stored, which
+is the one signed. If anything but the counter changed, or a write's result is unknown, the sign-in fails.
+
+Tests: two stores on one fake Vault, alternating, at once, and with the cache expiring in between: no counter
+is used twice. A site may still see two sign-ins arrive in the other order, which no design here prevents.
+
+### V2-F2. Requests reach the pod with the session
+
+**Decided: the gateways forward requests to each other.**
+
+| Option | For | Against |
+|---|---|---|
+| Sticky sessions in the proxy | No code | Needs a proxy that can hash a header, which many MCP gateways cannot |
+| Shared store (Redis) of sessions | Common pattern | Another service to run, secure and keep available, to store one name per session |
+| **The gateways forward to each other** | Works behind any proxy; nothing else to run | Traffic between pods to protect; a second hop |
+
+**Session handles.** `<owner address>.<random>.<MAC>`, the MAC under a key that all pods share. A gateway
+connects only to an address it can verify, so a client cannot name one, and a session on a pod that started a
+second ago is found without waiting for DNS. A bad MAC is 404. Logs show the random part.
+
+**New sessions** go to the user's pod. A headless `Service` lists the pods, also the ones that are not ready;
+each gateway orders them in a way that depends only on the user (rendezvous hashing on issuer and subject)
+and takes the first that accepts. So a user's sessions normally share one open store and one limit. The chart
+keeps a `Deployment`: a `StatefulSet` does not replace a pod whose node is lost until someone removes it.
+
+What makes it try the next pod:
+
+| The user's pod says | Then |
+|---|---|
+| Nothing: the connection fails (2 seconds) | Next, and skip that pod for a while |
+| `draining`, `pod_full` or `unknown_user`, marked as such and sent before it starts anything | Next |
+| The user is at their session limit; Vault refuses or is down | Answer the client. Trying on would multiply the limit, or the outage |
+| Nothing, after the request was sent | Answer the client that the result is unknown |
+
+A pod that does not know a valid token's user yet (a rollout) asks the others before it refuses. A draining
+pod still routes new sessions that reach its public port. Tool calls are never sent twice.
+
+**The hop.**
+
+- A separate port that only serves peers and never forwards, under a versioned path (`/peer/v1/mcp`).
+- Mutual TLS, mostly so that an address that another pod got meanwhile is not taken for a peer. One
+  certificate for all pods, from a CA used for this release only; both are read again when they change.
+  Without it the gateway refuses to start with peers.
+- The first gateway authenticates before it forwards, and the owner again. A peer is believed only for the
+  client's address.
+- Keep-alive finds a dead peer within 20 seconds. A request in flight then gets "result unknown", not 404,
+  which would invite the client to repeat a click.
+- The chart's network policy opens the peer port between the release's own pods.
+
+**The next MCP revision** (2026-07-28) removes `initialize` and `Mcp-Session-Id`. So the route is defined as:
+the owner of the session handle if there is one, else the user's pod. Its design comes in step 0, since it
+decides where the handle travels.
+
+### V2-F3. Upgrades without cutting sessions
+
+- **Draining**, only with several pods: refuse new sessions, keep serving, and stop when no session is left or
+  after `drain_timeout` (10 minutes). A session idle for 5 minutes counts as finished; both are settings. What
+  is left then ends in parallel. With one pod the default is 0: the new pod waits for the old one, so draining
+  would be an outage. If the daemon dies, the gateway stops at once.
+- **`/readyz`:** the daemon answers, the gateway is not draining, and it has had each identity provider's keys
+  once. Not whether Vault or the provider answer now: an outage would take every pod out together.
+- **Chart:** `replicaCount`, `RollingUpdate`, `PodDisruptionBudget`, spread over nodes, a grace period derived
+  from the drain limit. Refused at install unless users come from `oidc`, passkeys are in Vault, and the peer
+  certificate and key are set. `/data` is an `emptyDir`.
+- **Room.** Kubernetes does not wait for draining pods, so a rollout can have twice the pods for a while.
+- **Two-step changes.** Rotating the encryption key: first add the new one as the previous key, then swap
+  them. The same for a new CA and, over two releases, for the stored format. The second step must wait until
+  no old pod is left, which `kubectl rollout status` does not tell; the README gives the command.
+- **Revoking at once.** Draining pods keep the old users and rules. To remove someone immediately, delete the
+  old pods without grace; `docs/raa/oidc.md` must say so.
+
+### V2-F4. Metrics and audit
+
+- Metrics, only what this needs: sessions and their ends, forwards and failures, counter conflicts, storage and
+  Vault errors, drain time and sessions cut. The rest of [V2-E](#v2-e-operations-and-users), with alerts and the
+  dashboard, comes later.
+- The gateway's and the daemon's audit also to standard output, as JSON lines with the pod's name and, for the
+  daemon, the fields of its hash chain, so that collected lines can be verified. The chain is per pod.
+- "No record, no signature" holds for the pod's own file. If a node dies before its last lines are collected,
+  they are lost: several pods need a log collector, and accept that window. Standard output that blocks never
+  holds up a signature; a metric counts the lines dropped.
+
+### V2-F5. Users and restarts
+
+Adding a user changes the configuration and replaces the pods, whose sessions drain. The claim rules of V2-A do
+not end that: a Vault profile belongs to one user, and the daemon cannot add profiles while it runs. Only
+[V2-G](#v2-g-users-without-a-restart) does.
+
+Several pods do not separate users better than one does. A browser exploit in V2-F can also read the peer
+certificate, and the tokens that pass through its pod. Until [V2-B](#v2-b-process-separation), share an
+instance only between users who trust each other.
+
+### V2-F0. Before building: do clients recover?
+
+A lost pod means 404 for its sessions, and the MCP client must open a new one. Clients have only recently
+started to, and not all do. Check Claude Code, opencode, Cursor and an MCP gateway by ending a session under
+each. **If one that matters does not recover**, the gateway opens the new session itself and tells the agent
+that its browser is new; that work then joins step 2.
+
+## V2-G. Users without a restart
+
+Decided: this was "Later" (phase 8c), and is the last part of V2. A valid token of a user in an allowed group gets a profile from a
+template, with their own Vault folder; no configuration change and no restart. Removing the user from the
+group ends it.
+
+It needs process separation first, since it lets anyone in that group into the instance; the daemon must learn
+to add profiles while it runs; and the gateway must stop refusing users it was not started with.
+
 ## Release gate
+
+High availability, on kind with three pods on several nodes, the network policy on, a real Vault, and Kanidm
+behind an MCP gateway:
+
+- Kill a pod during use: the others' sessions go on, and its users sign in again at the first try. Cut a node
+  off: the same within a minute. A tool call in flight says that its result is unknown.
+- Start a session on a pod that has just started and use it at once through another.
+- Replace all pods while agents work, twice within one drain: no session active within the idle limit is cut.
+  Add and remove a user meanwhile.
+- Kill the daemon of one pod: that pod ends at once.
+- Two agents of one user, through different pods, sign in with one passkey at once: no counter is used twice.
+- The V1 cross-user negative tests, sent to a pod that is not the owner. Refused: a changed session handle, a
+  peer without a certificate or from another CA, and a valid peer without the user's token.
+- Vault sealed, then the identity provider down, a minute each, also during a rollout: ready pods stay ready,
+  live pages go on, sign-ins fail clearly, and all recovers without a restart.
+- Rotate the encryption key, and renew the peer certificate, during use.
+- From V1 to this release, with its expected interruption. From then on, every release with pods of both.
+
+The rest:
 
 - E2E: a pod's service-account token maps to the right profile; wrong audience, expired, unknown
   issuer and bad signature are refused; the daemon audit names the service account on every record.
 - E2E: a client without an MCP gateway signs in through the advertised metadata.
+- E2E: a new user of an allowed group signs in with a passkey from their own Vault folder, with no pod
+  replaced; once out of the group, their access ends when their token expires. Others are refused.
 - The V1 cross-user negative tests, repeated from a compromised browser's UID: another user's store,
   browser profile, CDP endpoint and session are unreachable. One user's quota does not affect another.
 - E2E: from the browser's UID, `/data`, the token Secret, the administrative socket and the
@@ -149,37 +315,18 @@ itself.
 
 ## Order
 
-```text
-V2-A ───────────────────────────────┐
-V2-B (pipe relay ─▶ UIDs) ─▶ V2-C ──┼─▶ release
-V2-D ───────────────────────────────┤
-V2-E ───────────────────────────────┘
-```
+Each step is a release of its own.
 
-## After V2: high availability
+| Step | What | Needs |
+|---|---|---|
+| 0. Close V1 | Security review and its fixes; real clients and V2-F0; design of the next MCP revision | |
+| 1. Foundations | V2-F1; the metrics and audit output of V2-F4; `/readyz` | 0 |
+| 2. High availability | V2-F2, V2-F3, the next MCP revision, the gate above | 1 |
+| 3. Isolation | V2-B pipe relay, then a UID per browser; V2-C egress control | 1 |
+| 4. Users and operations | V2-A claim rules and workload identity; V2-G; V2-D tools; quotas, audit per user, dashboard | 2, 3 |
 
-One pod serves everyone today, so an upgrade or a node failure ends every session. The target is that it
-ends only the sessions of that pod, and that their users can start again at once. Moving a live browser to
-another pod is not a goal: Chromium's state cannot be handed over, and a new passkey sign-in is cheap.
-
-**Vault mode only.** Vault writes already check the version they replace, so two pods cannot overwrite each
-other's changes. `local` and `pass` stay at one replica: their stores have a single writer.
-
-What has to change first:
-
-- **Routing.** A session lives in the pod that started it. Either the proxy in front keeps a session on
-  its pod by `Mcp-Session-Id`, or a pod forwards a request to the owner. Recommended: forwarding, because
-  not every MCP gateway can do the former, and V2-D's sessions by principal need it anyway.
-- **State on `/data`.** Token hashes from a Secret, audit to stdout with a chain per pod, granted rules
-  only from the configuration. The pods then need no volume.
-- **Conflicts.** Two pods that sign with the same passkey at once: the second counter write is refused by
-  Vault. It must read again and retry, never return a signature with a stale counter.
-- **Limits and lockouts.** Sessions per user and the authentication back-off count per pod today. Decide
-  whether to share them or to document them as per pod.
-- **Upgrades.** A stopping pod refuses new sessions and waits for the live ones, up to a limit. The chart
-  moves to `RollingUpdate` with a `PodDisruptionBudget` and spreads the pods over nodes.
-
-It needs the session work of V2-D and the metrics of V2-E.
+One-way sync ([V1-O](raa-v1.md#v1-o-one-way-sync-from-the-client)) is independent. Its counters based on the
+clock replace the "plus one" of V2-F1, so V2-F1 keeps that rule in one place.
 
 V2-B's pipe-mode relay is also the base for the session broker (phase 5), whose filter mode denies
 cookie access and redacts cookie headers so an authenticated session cannot be exported.

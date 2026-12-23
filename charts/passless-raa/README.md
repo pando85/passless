@@ -72,8 +72,9 @@ rules:
 ## Reading signed-in pages with Firecrawl
 
 `firecrawl.url` and `firecrawl.sites` add a tool that returns pages behind a login as Markdown, read by a
-Firecrawl you already run. It gets the session's cookies: read about
-[its logs](https://github.com/pando85/passless/blob/master/docs/raa/firecrawl.md#a-firecrawl-you-already-run)
+Firecrawl you already run. It gets the session's cookies, and by default shares them with every host of the
+site's parent domain and logs them: apply
+[this fix](https://github.com/pando85/passless/blob/master/docs/raa/firecrawl.md#a-firecrawl-you-already-run)
 first.
 
 ```yaml
@@ -100,6 +101,9 @@ networkPolicy:
 
 The gateway speaks plain HTTP. Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
 `ingress` or `httpRoute`. Its sessions are long-lived: raise the proxy's read timeout above a minute.
+
+With static tokens, also set `gateway.trustedProxies` to the proxy's addresses. Otherwise the gateway sees all
+clients as one, and one client's wrong tokens make all of them wait.
 
 ## Security
 
