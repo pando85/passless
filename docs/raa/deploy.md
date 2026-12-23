@@ -167,7 +167,7 @@ The `raa-data` volume holds everything that matters:
 | `fido2/` | passkeys, encrypted (`local` backend); with `pass`, `password-store/` is a clone of your remote |
 | `gnupg/`, `ssh/` | rebuilt from the secrets on every start (`pass`) |
 | `tokens.toml` | token hashes |
-| `gateway-audit.jsonl`, `agent-audit/` | the gateway's and the daemon's audit logs |
+| `gateway-audit.jsonl*`, `agent-audit/` | the gateway's and the daemon's audit logs |
 | `agent-state/` | daemon state (granted rules, sessions) |
 
 Stop the service for a consistent copy, then stream the volume through the image:

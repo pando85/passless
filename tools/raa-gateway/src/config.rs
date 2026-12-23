@@ -27,6 +27,9 @@ pub const DEFAULT_SHUTDOWN_GRACE: u64 = 5;
 /// An agent and its subagents share a token: each can have a browser.
 pub const DEFAULT_MAX_SESSIONS_PER_TOKEN: usize = 4;
 pub const DEFAULT_MAX_SESSIONS: usize = 32;
+pub const DEFAULT_AUDIT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// A smaller one is a mistake, such as a number of megabytes, and would keep almost nothing.
+const MIN_AUDIT_MAX_BYTES: u64 = 1024 * 1024;
 
 /// All `serve` options, each optional until defaults are applied.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +53,8 @@ pub struct Settings {
     pub with_access_tool: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_log: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_max_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_stdout: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,6 +126,8 @@ pub struct Resolved {
     pub max_sessions: usize,
     pub with_access_tool: bool,
     pub audit_log: Option<PathBuf>,
+    /// 0: not rotated.
+    pub audit_max_bytes: u64,
     pub audit_stdout: bool,
     pub shutdown_grace: Duration,
     pub allowed_origins: Vec<String>,
@@ -180,6 +187,7 @@ impl Settings {
             max_sessions: self.max_sessions.or(lower.max_sessions),
             with_access_tool: self.with_access_tool.or(lower.with_access_tool),
             audit_log: self.audit_log.or(lower.audit_log),
+            audit_max_bytes: self.audit_max_bytes.or(lower.audit_max_bytes),
             audit_stdout: self.audit_stdout.or(lower.audit_stdout),
             shutdown_grace: self.shutdown_grace.or(lower.shutdown_grace),
             allowed_origins: self.allowed_origins.or(lower.allowed_origins),
@@ -227,6 +235,7 @@ impl Settings {
                 .or(Some(max_sessions.clamp(1, DEFAULT_MAX_SESSIONS_PER_TOKEN))),
             max_sessions: Some(max_sessions),
             with_access_tool: self.with_access_tool.or(Some(false)),
+            audit_max_bytes: self.audit_max_bytes.or(Some(DEFAULT_AUDIT_MAX_BYTES)),
             audit_stdout: self.audit_stdout.or(Some(false)),
             shutdown_grace: self.shutdown_grace.or(Some(DEFAULT_SHUTDOWN_GRACE)),
             allowed_origins: self.allowed_origins.or(Some(Vec::new())),
@@ -263,6 +272,12 @@ impl Settings {
         let max_sessions = settings.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
         if max_sessions == 0 {
             return Err("max_sessions must be at least 1".to_string());
+        }
+        let audit_max_bytes = settings.audit_max_bytes.unwrap_or(DEFAULT_AUDIT_MAX_BYTES);
+        if (1..MIN_AUDIT_MAX_BYTES).contains(&audit_max_bytes) {
+            return Err(format!(
+                "audit_max_bytes must be at least {MIN_AUDIT_MAX_BYTES}, or 0 to never rotate the audit log"
+            ));
         }
         let allowed_origins = settings
             .allowed_origins
@@ -320,6 +335,7 @@ impl Settings {
             max_sessions,
             with_access_tool: settings.with_access_tool.unwrap_or(false),
             audit_log: settings.audit_log,
+            audit_max_bytes,
             audit_stdout: settings.audit_stdout.unwrap_or(false),
             shutdown_grace: Duration::from_secs(
                 settings.shutdown_grace.unwrap_or(DEFAULT_SHUTDOWN_GRACE),
@@ -490,6 +506,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
             ("idle_timeout = 0", "idle_timeout"),
             ("max_sessions_per_token = 0", "max_sessions_per_token"),
             ("max_sessions = 0", "max_sessions must"),
+            ("audit_max_bytes = 50", "audit_max_bytes must"),
             ("allowed_origins = [\"claude.ai\"]", "invalid origin"),
             ("[allowlist]\nfirefox = []", "unknown server"),
             ("[allowlist]\nplaywright = [\"\"]", "invalid tool"),
@@ -570,6 +587,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.max_sessions, 32);
         assert!(!resolved.with_access_tool);
         assert_eq!(resolved.audit_log, None);
+        assert_eq!(resolved.audit_max_bytes, 50 << 20);
         assert!(!resolved.audit_stdout);
         assert!(resolved.allowed_origins.is_empty());
         assert!(resolved.trusted_proxies.is_empty());
