@@ -251,7 +251,13 @@ port, and returns its URL.
   confirmed that.
 - **Bounds:** 64 MiB for a message (a larger one ends the client, or the browser if it sent it), 4 MiB
   of queued data per direction before the sender is no longer read, 256 requests waiting for a target
-  lookup, 4096 without an answer, 8 handshakes of 5 s, 30 s for a client that does not read.
+  lookup, 4096 without an answer (those on a session that ends are dropped with it), 8 handshakes of
+  5 s. A client whose own queue is over the 4 MiB is not read either, and one that has not taken within
+  30 s what was queued for it is closed; taking a little now and then does not extend that. A refusal has a
+  bounded size: it repeats a session ID only if the browser gave it out.
+- **The process check comes first**, when a connection is accepted, before anything is read. A
+  connection of another process takes none of the 8 places; at most 8 more wait for their refusal.
+- An answer reaches the client only if its session is that of the request with its ID.
 - The relay owns the pipes from its start to the end of the lease, so `browser-control` is refused for
   that lease. While the interception is degraded the relay refuses requests.
 - Refused commands are audited as `denied` browser-control records, the first 64 of a relay; forwarded
@@ -259,7 +265,9 @@ port, and returns its URL.
   names, never a message, the secret path or a cookie.
 - `passless_scrape` cannot open a second connection for the page's cookies, so it asks the daemon
   (`BrowserCookies`, principal protocol 1.5), which checks the site against `[agents.firecrawl]` and the
-  profile's rules in its own configuration.
+  profile's rules in its own configuration. Each request is audited as `browser_cookies.read` (session
+  hash, profile, host and outcome, never a cookie), and cookies leave only after a `granted` record is
+  written.
 
 **Extension filter (pipe mode).** CDP can attach to any target, the extension's service worker
 included: a session on it could read the daemon bearer, send requests with a forged
@@ -1140,6 +1148,9 @@ and `ts`; the field is absent otherwise. New kinds `principal.launch` (`principa
 `profile_id`, `uid`) and `principal.exit` (the same, plus `reason`, `exit_code`, `signal`) are
 written for every principal session; a session whose `principal.launch` cannot be written is not
 started. (Version 6 added the `headless` deny reason of an agents-only daemon.)
+
+*Amendment (schema version 8, CDP relay).* New kind `browser_cookies.read` (§4.3) with
+`principal_session_id_hash`, `profile_id`, `host` and `outcome` (`granted`, `refused` or `error`).
 
 **Coalesced refusals** (final security review M2). Every record is fsynced, and a page can loop a
 refused request, so refusals are coalesced per `(session, RP ID, action, reason)` rather than

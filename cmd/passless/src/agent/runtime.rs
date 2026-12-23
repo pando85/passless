@@ -5188,8 +5188,9 @@ impl PrincipalHandler for AgentRuntime {
             PrincipalRequest::BrowserCookies { url } => {
                 // Waits for the browser: release the session's slot first.
                 let session_id = managed.session_id.clone();
+                let external_principal = managed.external_principal.clone();
                 drop(sessions);
-                self.handle_browser_cookies(&session_id, url, profile)
+                self.handle_browser_cookies(&session_id, external_principal.as_ref(), url, profile)
             }
             PrincipalRequest::BrowserControl {
                 request_json,

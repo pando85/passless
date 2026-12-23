@@ -101,6 +101,12 @@ tell your users:
   unchanged. A daemon older than this release refuses a launch that sends it (unknown field), so
   upgrade the daemon before a gateway that sets `PASSLESS_AGENT_EXTERNAL_PRINCIPAL`.
 
+## Upgrading to the pipe-mode relay
+
+- **The audit schema goes to version 8.** The new kind `browser_cookies.read` records each request for
+  the cookies of a relayed browser. A reader that rejects unknown record kinds must accept it. See
+  [Audit](audit.md#other-records).
+
 ## From a plain Playwright MCP
 
 Before agent mode, an MCP client started its own browser (`npx @playwright/mcp`, `pnpm dlx

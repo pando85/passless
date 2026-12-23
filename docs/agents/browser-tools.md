@@ -364,7 +364,8 @@ daemon serves the browser to them through a relay on a loopback port, with a sec
   `browser_run_code_unsafe`, because the filter allows no second session with the browser itself.
 - One message may have at most 64 MiB, which bounds a screenshot, a PDF or a trace.
 - `passless_scrape` reads the cookies through the daemon, with the site list of the daemon's
-  configuration and at most about 15 KiB of cookies for a page.
+  configuration and at most about 15 KiB of cookies for a page. Each time is an audit record
+  (`browser_cookies.read`, with the site and never a cookie).
 
 Other tools (the Playwright library, browser-use) cannot attach. Inside a principal session
 `passless agent browser` starts the session's browser, waits for interception with `--wait`, and

@@ -30,6 +30,18 @@ pub fn page_with_session(raw: &str) -> Result<(Url, String), String> {
     Ok((url, host))
 }
 
+/// The host of a web address for the audit: of any that was asked for, also one that is refused.
+pub fn host_for_audit(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    // Longer than a name can be.
+    url.host_str()
+        .filter(|host| host.len() <= 253)
+        .map(str::to_ascii_lowercase)
+}
+
 /// Whether `profile` may have pages of `host` read with its session.
 pub fn authorize<'a>(
     config: &'a AgentConfig,

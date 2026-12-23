@@ -11,8 +11,10 @@ use passless_core::agent::{
 };
 
 use super::{ActiveBrowserLease, AgentRuntime, ProfileRuntime, SharedBrowserLease, gates};
+use crate::agent::audit::AuditGate;
 use crate::agent::audit_events::{
-    BrowserControlOutcome, BrowserControlRequestBuilder, RevokeReason,
+    BrowserControlOutcome, BrowserControlRequestBuilder, BrowserCookiesOutcome,
+    BrowserCookiesReadBuilder, RevokeReason,
 };
 use crate::agent::browser::{
     BrowserConfig, BrowserProcessManager, CdpError, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState,
@@ -426,8 +428,27 @@ impl AgentRuntime {
     /// The cookies the session's browser would send to `url`, for `passless_scrape` on a relayed
     /// browser: the wrapper cannot open a second connection to it. The configuration in force must
     /// list the site in `[agents.firecrawl]` and let the profile sign in there. Called with no lock
-    /// held, and waits for the browser with none.
+    /// held, and waits for the browser with none. Every request is audited, and cookies are handed
+    /// out only once that is on the record.
     pub(super) fn handle_browser_cookies(
+        &self,
+        session_id: &PrincipalSessionId,
+        external_principal: Option<&ExternalPrincipal>,
+        url: &str,
+        profile: &ProfileRuntime,
+    ) -> Result<PrincipalResponse, ProtocolError> {
+        let answer = self.read_browser_cookies(session_id, url, profile);
+        audit_cookies(
+            &self.audit_gate,
+            session_id,
+            external_principal,
+            &profile.profile_id,
+            url,
+            answer,
+        )
+    }
+
+    fn read_browser_cookies(
         &self,
         session_id: &PrincipalSessionId,
         url: &str,
@@ -771,4 +792,117 @@ fn browser_ensured(
         incognito_allowed: Some(incognito_allowed),
         cdp_exposure: Some(mode.to_string()),
     })
+}
+
+/// Record what became of a request for the cookies of `url`'s site. `answer` is passed on, unless it
+/// holds cookies and the record cannot be written.
+fn audit_cookies(
+    audit_gate: &AuditGate,
+    session_id: &PrincipalSessionId,
+    external_principal: Option<&ExternalPrincipal>,
+    profile_id: &ProfileId,
+    url: &str,
+    answer: Result<PrincipalResponse, ProtocolError>,
+) -> Result<PrincipalResponse, ProtocolError> {
+    let outcome = match &answer {
+        Ok(_) => BrowserCookiesOutcome::Granted,
+        Err(e) if e.code == ErrorCode::Internal => BrowserCookiesOutcome::Error,
+        Err(_) => BrowserCookiesOutcome::Refused,
+    };
+    let record = BrowserCookiesReadBuilder::new(
+        session_id,
+        profile_id.clone(),
+        cookies::host_for_audit(url),
+        outcome,
+    )
+    .build()
+    .attributed_to(external_principal);
+    match audit_gate.record(record) {
+        Err(e) if answer.is_ok() => Err(ProtocolError::new(
+            ErrorCode::Internal,
+            format!("audit record for the browser's cookies failed: {e}"),
+            RecommendedAction::Abort,
+        )),
+        _ => answer,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::agent::audit::test_support::read_audit_events;
+    use crate::agent::audit::{FailAt, FaultPoint};
+
+    use passless_core::agent::BrowserCookie;
+
+    #[test]
+    fn every_request_for_cookies_is_audited_without_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let gate = AuditGate::open(&path).unwrap();
+        let (session, profile) = (PrincipalSessionId::new(), ProfileId::new("p").unwrap());
+        let external = ExternalPrincipal::new("token:laptop").unwrap();
+        let granted = || {
+            Ok(PrincipalResponse::BrowserCookies {
+                cookies: vec![BrowserCookie {
+                    name: "sid-name".to_string(),
+                    value: "sid-value".to_string(),
+                }],
+            })
+        };
+        let failed = |code| {
+            Err(ProtocolError::new(
+                code,
+                "why",
+                RecommendedAction::FixRequest,
+            ))
+        };
+        let audit = |url: &str, answer| {
+            audit_cookies(&gate, &session, Some(&external), &profile, url, answer)
+        };
+        assert!(audit("https://RP.test/a?code=in-url#x", granted()).is_ok());
+        let refused = audit("https://bank.test/", failed(ErrorCode::Forbidden)).unwrap_err();
+        assert_eq!(
+            refused.code,
+            ErrorCode::Forbidden,
+            "the answer is unchanged"
+        );
+        assert!(audit("https://rp.test/", failed(ErrorCode::Internal)).is_err());
+        assert!(audit("secret text", failed(ErrorCode::Forbidden)).is_err());
+
+        let mut text = String::new();
+        for file in std::fs::read_dir(&path).unwrap() {
+            text += &String::from_utf8_lossy(&std::fs::read(file.unwrap().path()).unwrap());
+        }
+        for never in ["sid-name", "sid-value", "in-url", "secret text"] {
+            assert!(!text.contains(never), "{never}");
+        }
+        let records = read_audit_events(&path);
+        let expected = [
+            (Some("rp.test"), "granted"),
+            (Some("bank.test"), "refused"),
+            (Some("rp.test"), "error"),
+            (None, "refused"),
+        ];
+        assert_eq!(records.len(), expected.len());
+        for (record, (host, outcome)) in records.iter().zip(expected) {
+            assert_eq!(record["kind"], "browser_cookies.read");
+            assert_eq!(record["profile_id"], "p");
+            assert_eq!(record["host"].as_str(), host);
+            assert_eq!(record["outcome"], outcome);
+            assert_eq!(record["external_principal"], "token:laptop");
+        }
+
+        // Without a record there are no cookies.
+        let broken = AuditGate::open_with_faults(
+            dir.path().join("broken"),
+            1024 * 1024,
+            Box::new(FailAt(FaultPoint::WriteRecord)),
+        )
+        .unwrap();
+        let url = "https://rp.test/";
+        let error = audit_cookies(&broken, &session, None, &profile, url, granted()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+    }
 }

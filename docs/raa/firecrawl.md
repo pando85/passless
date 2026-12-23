@@ -70,7 +70,8 @@ two things on that server:
 - Firecrawl holds a working login while it fetches a page: treat it as part of the trust boundary. List
   only the sites agents need to read this way.
 - The gateway audit records each call (`passless_scrape`, outcome); the container's log names the
-  profile and the site.
+  profile and the site. In pipe mode the daemon's audit records each time the cookies of a site are read,
+  or refused ([`browser_cookies.read`](../agents/audit.md#other-records)).
 - Only `https` pages are read. The cookies are those the browser would send to that URL, and with the
   overlay they go to that host only: not to its subdomains or siblings, nor over plain HTTP.
 - The site needs a certificate from a public authority: Firecrawl never skips the check for these requests,

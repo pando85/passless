@@ -5,7 +5,7 @@ const https = require('node:https');
 const { scenario, assert } = require('../lib/scenario');
 const { toolText } = require('../lib/adapters');
 const { snapshotRef, snapshotStatus } = require('../lib/gateway');
-const { waitFor } = require('../lib/helpers');
+const { auditEvents, waitFor } = require('../lib/helpers');
 
 // ADR 0015 "Session delegation and Firecrawl": `passless_scrape` through the gateway. The agent signs in with a passkey in
 // the managed browser; the wrapper then hands that session's cookie to Firecrawl's REST API with the scrape. Firecrawl is
@@ -105,6 +105,12 @@ scenario({ id: 'E2E-81', exposeModes: ['port', 'pipe'], relay: true, title: 'pas
     }
     const audited = gw.audit().filter(e => e.tool === TOOL).map(e => e.outcome);
     assert.equal(audited.at(-1), 'ok', JSON.stringify(audited));
+    if (stack.exposeOf('remote') === 'pipe') {
+      const records = auditEvents(await stack.daemon.audit()).filter(e => e.kind === 'browser_cookies.read');
+      assert.ok(records.some(e => e.outcome === 'granted' && e.host === 'rp-a.test' && e.profile_id === 'remote'), JSON.stringify(records));
+      assert.ok(records.every(e => e.host === 'rp-a.test'), 'the wrapper asks for no other site');
+      assert.ok(!JSON.stringify(await stack.daemon.audit()).includes(sid), 'the session is not in the daemon audit');
+    }
     assert.match(gw.log(), /profile 'remote': reading a page of rp-a\.test through Firecrawl/, 'the use of the session is logged');
   } finally {
     firecrawl.stop();
