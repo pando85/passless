@@ -156,6 +156,11 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
 - `MCP-Protocol-Version`: accepted values are `2025-03-26`, `2025-06-18`, `2025-11-25` and the
   version the session negotiated in `initialize`; anything else gets 400. A request without the
   header is treated as `2025-03-26`, as the specification says.
+- `GET /healthz` gets 200 while the gateway runs. `GET /readyz` gets 200 when it can serve agents and 503
+  otherwise, without saying why: the log does. Ready means that the passless daemon answers and that the keys of
+  every `[[oidc]]` provider were fetched once. They are fetched at start, and retried until then; while the
+  token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
+  looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
 - Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the
   server; any other request gets -32601 (a second `initialize`, -32600). Only

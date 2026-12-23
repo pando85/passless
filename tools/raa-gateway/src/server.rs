@@ -16,6 +16,7 @@ use crate::backoff::{
     Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
 };
 use crate::oidc::{Oidc, Refused};
+use crate::ready::Readiness;
 use crate::session::{BridgeError, Session, Wrapper, short};
 use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
@@ -89,6 +90,8 @@ pub struct ServeConfig {
     /// Identity providers whose access tokens are accepted besides the static tokens.
     pub oidc: Oidc,
     pub wrapper: Wrapper,
+    /// The daemon's administrative socket, watched for `/readyz`.
+    pub daemon_socket: PathBuf,
     /// The server of tokens that do not name one.
     pub server: McpServer,
     pub idle_timeout: Duration,
@@ -115,6 +118,7 @@ struct Gateway {
     /// spawned outside the `sessions` lock. Locked after `sessions` when both are held.
     starting: Mutex<HashMap<String, usize>>,
     stores: Stores,
+    readiness: Readiness,
 }
 
 /// A place for a session being started, released when dropped.
@@ -195,10 +199,17 @@ pub async fn serve(
         sessions: Mutex::new(HashMap::new()),
         starting: Mutex::new(HashMap::new()),
         stores: Stores::default(),
+        readiness: Readiness::default(),
     });
     let reaper = tokio::spawn(reap(gateway.clone()));
+    // Not on the first token: until it is ready, the gateway may get none.
+    let oidc = gateway.config.oidc.clone();
+    let keys = tokio::spawn(async move { oidc.fetch_first_keys().await });
+    let watched = gateway.clone();
+    let watcher = tokio::spawn(async move { watched.readiness.watch(&watched.config).await });
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
+        .route("/readyz", get(readyz))
         .route("/mcp", get(get_mcp).post(post_mcp).delete(delete_mcp))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(gateway.clone());
@@ -209,6 +220,8 @@ pub async fn serve(
     .with_graceful_shutdown(shutdown)
     .await;
     reaper.abort();
+    keys.abort();
+    watcher.abort();
     let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
     for session in sessions {
         gateway.end(&session, EndReason::Shutdown).await;
@@ -772,6 +785,15 @@ impl Gateway {
         tokio::spawn(async move { session.request(&message, &id).await })
             .await
             .unwrap_or(Err(BridgeError::Lost))
+    }
+}
+
+/// Anyone may ask: it does not say why not.
+async fn readyz(State(gateway): State<Arc<Gateway>>) -> Response {
+    if gateway.readiness.is_ready(&gateway.config.oidc) {
+        plain(StatusCode::OK, "ok\n")
+    } else {
+        plain(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
     }
 }
 

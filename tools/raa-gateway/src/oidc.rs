@@ -25,6 +25,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 /// Clock difference tolerated between the provider and this host.
 const LEEWAY_SECS: u64 = 30;
@@ -38,6 +39,9 @@ const FETCH_INTERVAL: Duration = Duration::from_secs(10);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a user whose key is known waits for newer ones.
 const REFRESH_WAIT: Duration = Duration::from_secs(2);
+/// Wait after the first failed fetch at start, doubled up to `START_RETRY_MAX`.
+const START_RETRY: Duration = Duration::from_secs(1);
+const START_RETRY_MAX: Duration = Duration::from_secs(30);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const FETCH_MAX_BYTES: u64 = 256 * 1024;
 /// The daemon's bound on an external principal, `oidc:<name>:<subject>`.
@@ -252,6 +256,36 @@ impl Oidc {
             .any(|issuer| issuer.settings.users.iter().any(|u| u.profile == profile))
     }
 
+    /// Fetch every provider's keys, each until it has answered once. After that, tokens keep them
+    /// current.
+    pub async fn fetch_first_keys(&self) {
+        let mut fetches = JoinSet::new();
+        for issuer in self.issuers.iter() {
+            let (keys, settings) = (issuer.keys.clone(), issuer.settings.clone());
+            fetches.spawn(async move {
+                let mut wait = START_RETRY;
+                loop {
+                    keys.refresh(settings.clone(), START_RETRY).await;
+                    if keys.fetched() {
+                        return;
+                    }
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(START_RETRY_MAX);
+                }
+            });
+        }
+        while fetches.join_next().await.is_some() {}
+    }
+
+    /// The names of the providers whose keys were never fetched.
+    pub fn without_keys(&self) -> Vec<&str> {
+        self.issuers
+            .iter()
+            .filter(|issuer| !issuer.keys.fetched())
+            .map(|issuer| issuer.settings.name.as_str())
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.issuers.is_empty()
     }
@@ -425,6 +459,11 @@ impl Issuer {
 impl KeyCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, Keys> {
         self.keys.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the provider has answered once. Its keys are kept for good, though not used for ever.
+    fn fetched(&self) -> bool {
+        self.lock().set.is_some()
     }
 
     /// The key and how long ago it was fetched.

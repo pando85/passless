@@ -11,6 +11,7 @@ pub mod backoff;
 pub mod config;
 pub mod navigation;
 pub mod oidc;
+pub mod ready;
 pub mod server;
 pub mod session;
 pub mod snapshot;

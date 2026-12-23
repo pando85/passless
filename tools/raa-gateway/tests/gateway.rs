@@ -256,6 +256,7 @@ impl Gateway {
                 with_access_tool: options.with_access_tool,
                 pass_env: options.pass_env,
             },
+            daemon_socket: dir.path().join("admin.sock"),
             server: options.server,
             idle_timeout: options.idle_timeout,
             max_sessions_per_token: options.max_sessions_per_token,

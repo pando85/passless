@@ -124,6 +124,10 @@ The gateway speaks plain HTTP. Keep it inside the cluster behind an MCP gateway,
 
 There is always one pod: it holds the browser sessions, which end when it is replaced.
 
+The pod is ready once its daemon answers and it has fetched the identity provider's keys. If it stays unready
+(`helm install --wait` times out), its log says what is missing: with `oidc` and no static token, usually a
+provider it cannot reach. A later outage of the provider, or of Vault, does not make it unready.
+
 ## Verifying
 
 The chart is signed with GPG ([key](https://github.com/pando85.gpg)) and, like the image, with Sigstore:
