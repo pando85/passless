@@ -357,7 +357,8 @@ impl ExtensionCdpFilter {
         }
         if let Some(name) = forbidden_url(method, params) {
             return RequestVerdict::Deny(format!(
-                "{name} is not a URL of web content (http, https, data, blob, file or about:blank)"
+                "{name} is not a URL of web content (http:, https:, file:, data:, blob:, filesystem:, \
+                 about:blank or about:srcdoc, also behind view-source:)"
             ));
         }
         match params.get("targetId").and_then(Value::as_str) {
@@ -862,11 +863,13 @@ fn url_is_web_content(url: &str) -> bool {
 }
 
 /// The URL of a target that is not web content ([`url_is_web_content`]). A target has no URL
-/// before its first navigation. Chromium reports `chrome-error://chromewebdata/` as the URL of a
-/// page whose navigation failed, and an agent retries after a network error on that very page, so
-/// such a target stays visible; a request that names a `chrome-error:` URL is still refused. The
-/// browser reports URLs it has parsed, so one that starts with `http://` or `https://` is a web
-/// page, also when this parser refuses its host.
+/// before its first navigation, and a popup that a page opens on the scheme of another program
+/// (`mailto:`) never gets that URL: Chromium reports an empty one until it shows a page. Chromium
+/// reports `chrome-error://chromewebdata/` as the URL of a page whose navigation failed, and an
+/// agent retries after a network error on that very page, so such a target stays visible; a request
+/// that names a `chrome-error:` URL is still refused. The browser reports URLs it has parsed, so
+/// one that starts with `http://` or `https://` is a web page, also when this parser refuses its
+/// host.
 fn url_is_internal(url: &str) -> bool {
     !(is_empty_url(url)
         || url.starts_with("http://")
@@ -1345,6 +1348,11 @@ mod tests {
                 json!({"requestId": "1", "url": "https://rp.test/"}),
             ),
             // Names and patterns, and the agent's own data.
+            ("DOMDebugger.setXHRBreakpoint", json!({"url": "/api/login"})),
+            (
+                "DOMDebugger.removeXHRBreakpoint",
+                json!({"url": "/api/login"}),
+            ),
             ("Network.setBlockedURLs", json!({"urls": ["*.png"]})),
             (
                 "Debugger.setBreakpointByUrl",
@@ -1759,6 +1767,33 @@ mod tests {
         let (id, _) = f.lookup_command("P");
         assert!(f.lookup_result("P", &json!({"id": id, "result": {"targetInfo": changed}})));
         assert_eq!(f.take_commands().len(), 1, "the session is detached");
+    }
+
+    #[test]
+    fn a_popup_without_a_url_stays_visible_and_usable() {
+        // What Chromium reports for `window.open('mailto:...')` and a navigation after it.
+        let mut f = filter();
+        let info = |url: &str| {
+            let mut info = page_info("P");
+            info["url"] = json!(url);
+            info
+        };
+        let messages = [
+            json!({"method": "Target.targetCreated", "params": {"targetInfo": info("")}}),
+            json!({"method": "Target.attachedToTarget", "params": {
+                "sessionId": "S", "targetInfo": info(""), "waitingForDebugger": false}}),
+            json!({"method": "Target.targetInfoChanged",
+                   "params": {"targetInfo": info("https://rp.test/")}}),
+        ];
+        for message in messages {
+            let message = message.to_string();
+            assert_eq!(f.inbound(&message), Inbound::Deliver(message.clone()));
+        }
+        assert!(f.take_commands().is_empty());
+        assert_eq!(
+            f.check_request(&json!({"id": 1, "method": "Page.reload", "sessionId": "S"})),
+            RequestVerdict::LookupTargets(vec!["P".to_string()])
+        );
     }
 
     #[test]
