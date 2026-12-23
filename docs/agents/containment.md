@@ -80,17 +80,19 @@ working. `doctor --agents` flags this.
 
 ## CDP port mode
 
-The easy path needs `browser_cdp_expose = "port"`: the managed Chromium listens on a loopback TCP
-port. Nothing in Passless limits who on this machine may connect. Anyone who finds the port gets full
-control of the browser and every site in it. The browser removes its `DevToolsActivePort` file after
-Passless has the address, and the endpoint is only handed out after interception is confirmed, but a
-same-user process can still scan loopback ports. Use port mode only where the local environment is
-trusted with the whole browser session. The alternative, `browser_cdp_expose = "pipe"`, keeps CDP
-daemon-mediated but external tools cannot attach: the agent starts its browser with
-`passless agent browser` and drives it through `passless agent browser-control`
-([Operations](operations.md#driving-a-pipe-mode-browser)). Pipe mode separates the browser from the
-agent only under a root daemon with a distinct `browser_user`; under a non-root daemon the browser runs
-as the daemon user.
+With `browser_cdp_expose = "port"` the managed Chromium listens on a loopback TCP port. Nothing in
+Passless limits who on this machine may connect. Anyone who finds the port gets full control of the
+browser and every site in it. The browser removes its `DevToolsActivePort` file after Passless has the
+address, and the endpoint is only handed out after interception is confirmed, but a same-user process can
+still scan loopback ports. Use port mode only where the local environment is trusted with the whole
+browser session. The alternative, `browser_cdp_expose = "pipe"`, keeps CDP with the daemon, which filters
+it. The MCP servers reach the browser through the daemon's [relay](browser-tools.md#pipe-mode): a
+loopback port that serves one client, needs a secret URL, refuses web pages (any `Origin`) and checks
+that the process which connects belongs to the session. Without an MCP server the agent uses `passless
+agent browser` and `passless agent browser-control`
+([Operations](operations.md#driving-a-pipe-mode-browser)). Pipe mode separates the browser from the agent
+only under a root daemon with a distinct `browser_user`; under a non-root daemon the browser runs as the
+daemon user.
 
 Each managed browser starts from a fresh, empty profile (no saved passwords, sync or platform
 passkeys). A session lasts at most `max_session_ttl`, then the browser is closed and its profile

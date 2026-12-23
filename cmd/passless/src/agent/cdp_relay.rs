@@ -1,0 +1,1019 @@
+//! The CDP relay of a pipe-mode browser: MCP servers reach the browser through the daemon.
+//!
+//! The daemon starts the browser with `--remote-debugging-pipe`, so nothing listens for CDP, and
+//! keeps the pipes. Playwright MCP and chrome-devtools-mcp only speak CDP over a WebSocket, so the
+//! relay serves one, and every message of either direction passes the extension filter
+//! (`cdp_filter.rs`, through [`session::ClientSession`]).
+//!
+//! - It serves **one client at a time**, and a second one is refused. A client gets a browser
+//!   session of its own (`Target.attachToBrowserTarget`), which is detached when it leaves; the
+//!   next client is served after the browser confirmed that, so it sees nothing of the last one.
+//! - The endpoint has a **secret path**. A request with an `Origin` header comes from a web page
+//!   and is refused, and so is a process that does not belong to the principal session
+//!   ([`ClientCheck`]): the path is an argument of chrome-devtools-mcp, which other local processes
+//!   can read.
+//! - The daemon's own commands ([`DaemonChannel::call`]) run on the browser's root session with IDs
+//!   the filter keeps from agents, next to the client.
+//! - Everything is bounded: the size of a message, the queues in both directions (the side that
+//!   sends too fast is not read meanwhile), handshakes, and the time the browser and a client may
+//!   take. A message over the limit ends the client, or the relay if it is the browser's.
+//! - Logs name methods at most, never a message, the path or a cookie.
+//!
+//! One thread per relay does all the work, holds no lock of the daemon and waits in `poll`. It ends
+//! with the lease ([`CdpRelay`] is dropped) or with the browser; the daemon then launches a new
+//! browser on the next `EnsureBrowser`.
+
+mod session;
+
+use session::{ClientSession, parse};
+
+use crate::agent::cdp_filter::{AGENT_ID_LIMIT, ExtensionCdpFilter};
+use crate::agent::sign::constant_time_eq;
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tungstenite::handshake::server::{ErrorResponse, Request, Response, ServerHandshake};
+use tungstenite::handshake::{HandshakeError, MidHandshake};
+use tungstenite::protocol::frame::coding::CloseCode;
+use tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tungstenite::{Message, WebSocket};
+use zeroize::Zeroizing;
+
+/// The daemon's own command IDs: from here up to the filter's. `AGENT_ID_LIMIT` + 1 opens the start
+/// URL before there is a relay.
+const DAEMON_ID_BASE: u64 = AGENT_ID_LIMIT + 1000;
+const DAEMON_ID_MAX: u64 = AGENT_ID_LIMIT + 99_999_999;
+/// How many commands of the daemon may be without an answer.
+const MAX_DAEMON_CALLS: usize = 16;
+/// How many connections may be in their handshake.
+const MAX_HANDSHAKES: usize = 8;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the browser may take to open or close a client's session.
+const BROWSER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may leave its messages unread.
+const CLIENT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most client messages handled before the other side gets its turn.
+const MESSAGES_PER_TURN: usize = 64;
+/// How often the timeouts are checked.
+const TICK: Duration = Duration::from_millis(500);
+/// How many refused connections are logged.
+const MAX_LOGGED_REFUSALS: u32 = 20;
+
+/// The bounds of a relay.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// The largest message, in either direction. Screenshots, PDFs and response bodies are one
+    /// message each.
+    pub message: usize,
+    /// A side is not read while more than this waits for the other one.
+    pub queue: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            message: 64 * 1024 * 1024,
+            queue: 4 * 1024 * 1024,
+        }
+    }
+}
+
+/// The first part of the endpoint's path; the secret follows.
+const PATH_PREFIX: &str = "/passless/";
+
+/// Whether the daemon's CDP `endpoint` is a relay's, not a browser's own.
+pub fn is_relay_endpoint(endpoint: &str) -> bool {
+    url::Url::parse(endpoint).is_ok_and(|url| url.path().starts_with(PATH_PREFIX))
+}
+
+/// Whether the process at the other end of a connection (its address, then the relay's) may be a
+/// client. The error is for the log.
+pub type ClientCheck = Arc<dyn Fn(SocketAddr, SocketAddr) -> Result<(), String> + Send + Sync>;
+
+/// The daemon's end of the browser's CDP pipes, as they are when the relay takes over.
+pub struct BrowserPipes {
+    pub to_browser: File,
+    pub from_browser: File,
+    /// What was read and is not a whole message yet.
+    pub unread: Vec<u8>,
+    /// The filter that saw the traffic so far.
+    pub filter: ExtensionCdpFilter,
+}
+
+pub struct RelayOptions {
+    /// Names the lease in logs.
+    pub label: String,
+    pub client_check: ClientCheck,
+    /// Called with the method of every request the filter refused, from the relay's thread.
+    pub on_refused: Box<dyn Fn(&str) + Send>,
+    pub limits: Limits,
+}
+
+/// A running relay. Dropping it ends the relay and closes the browser's pipes.
+pub struct CdpRelay {
+    endpoint: Zeroizing<String>,
+    channel: DaemonChannel,
+}
+
+impl fmt::Debug for CdpRelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CdpRelay")
+            .field("endpoint", &"<redacted>")
+            .field("running", &self.is_running())
+            .finish()
+    }
+}
+
+/// What the relay's thread and its handles share.
+struct Shared {
+    /// An eventfd that wakes the thread.
+    wake: OwnedFd,
+    stop: AtomicBool,
+    ended: AtomicBool,
+    suspended: AtomicBool,
+}
+
+impl Shared {
+    fn wake(&self) {
+        let one = 1u64.to_ne_bytes();
+        // A full counter already wakes the thread.
+        // SAFETY: the descriptor is owned by `self` and the buffer is 8 bytes.
+        let _ = unsafe { libc::write(self.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    }
+}
+
+/// A command of the daemon.
+struct DaemonCommand {
+    method: &'static str,
+    params: Value,
+    deadline: Instant,
+    answer: mpsc::Sender<Result<Value, String>>,
+}
+
+/// Sends the daemon's own commands to a relayed browser. Independent of the lease, so that a call
+/// waits without the browser manager.
+#[derive(Clone)]
+pub struct DaemonChannel {
+    shared: Arc<Shared>,
+    commands: mpsc::Sender<DaemonCommand>,
+}
+
+impl DaemonChannel {
+    /// The `result` of one command on the browser's root session. An error never carries the
+    /// browser's message, which may hold what the page or a cookie says.
+    pub fn call(
+        &self,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let gone = || format!("the managed browser did not answer {method}");
+        let (answer, answered) = mpsc::channel();
+        self.commands
+            .send(DaemonCommand {
+                method,
+                params,
+                deadline: Instant::now() + timeout,
+                answer,
+            })
+            .map_err(|_| gone())?;
+        self.shared.wake();
+        answered.recv_timeout(timeout).map_err(|_| gone())?
+    }
+}
+
+impl CdpRelay {
+    /// Serve the browser behind `pipes` on `listener`, a loopback socket (or one in the client's
+    /// network namespace).
+    pub fn start(
+        listener: TcpListener,
+        pipes: BrowserPipes,
+        options: RelayOptions,
+    ) -> Result<Self, String> {
+        let failed = |what: &str, e: io::Error| format!("cannot start the CDP relay: {what}: {e}");
+        let address = listener
+            .local_addr()
+            .map_err(|e| failed("listener address", e))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| failed("listener", e))?;
+        for fd in [pipes.to_browser.as_raw_fd(), pipes.from_browser.as_raw_fd()] {
+            set_nonblocking(fd).map_err(|e| failed("pipe", e))?;
+        }
+        // SAFETY: no preconditions; the result is checked.
+        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if wake < 0 {
+            return Err(failed("eventfd", io::Error::last_os_error()));
+        }
+        let shared = Arc::new(Shared {
+            // SAFETY: a new descriptor that nothing else owns.
+            wake: unsafe { OwnedFd::from_raw_fd(wake) },
+            stop: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+        });
+        let path: Arc<Zeroizing<String>> = Arc::new(Zeroizing::new(format!(
+            "{PATH_PREFIX}{}",
+            crate::agent::sign::generate_bearer_token()
+                .map_err(|e| format!("cannot start the CDP relay: {e}"))?
+        )));
+        let endpoint = Zeroizing::new(format!("ws://{address}{}", path.as_str()));
+        let (commands, daemon_commands) = mpsc::channel();
+        let relay = Relay {
+            listener,
+            address,
+            path,
+            shared: Arc::clone(&shared),
+            daemon_commands,
+            daemon_calls: HashMap::new(),
+            next_daemon_id: DAEMON_ID_BASE,
+            to_browser: pipes.to_browser,
+            from_browser: pipes.from_browser,
+            outgoing: VecDeque::new(),
+            incoming: pipes.unread,
+            scanned: 0,
+            filter: pipes.filter,
+            handshakes: Vec::new(),
+            taken: Arc::new(AtomicBool::new(false)),
+            client: Client::None,
+            logged_refusals: 0,
+            options,
+        };
+        std::thread::Builder::new()
+            .name("passless-cdp-relay".to_string())
+            .spawn(move || relay.run())
+            .map_err(|e| failed("thread", e))?;
+        Ok(Self {
+            endpoint,
+            channel: DaemonChannel { shared, commands },
+        })
+    }
+
+    /// `ws://<address>/<secret path>`. A secret: whoever has it may be the client.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// False once the browser's pipes are closed or a limit ended the relay.
+    pub fn is_running(&self) -> bool {
+        !self.channel.shared.ended.load(Ordering::Acquire)
+    }
+
+    /// Refuse the client's requests while the browser's WebAuthn interception is not confirmed.
+    pub fn set_suspended(&self, suspended: bool) {
+        self.channel
+            .shared
+            .suspended
+            .store(suspended, Ordering::Release);
+    }
+
+    pub fn channel(&self) -> DaemonChannel {
+        self.channel.clone()
+    }
+}
+
+impl Drop for CdpRelay {
+    fn drop(&mut self) {
+        self.channel.shared.stop.store(true, Ordering::Release);
+        self.channel.shared.wake();
+    }
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: plain fcntl on a descriptor the caller owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Write what `queue` holds until `sink` takes no more.
+fn write_queue(queue: &mut VecDeque<u8>, sink: &mut impl Write) -> io::Result<()> {
+    while !queue.is_empty() {
+        let written = match sink.write(queue.as_slices().0) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(written) => written,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        queue.drain(..written);
+    }
+    // A large message does not keep its memory.
+    if queue.capacity() > 1024 * 1024 {
+        queue.shrink_to(0);
+    }
+    Ok(())
+}
+
+/// A client's socket: what is written is queued here, and the relay writes it when the socket takes
+/// it, so that the size of the queue is known.
+struct Connection {
+    socket: TcpStream,
+    queue: VecDeque<u8>,
+}
+
+impl Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket.read(buf)
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.queue.extend(buf);
+        Ok(buf.len())
+    }
+
+    /// The handshake waits for this; the relay calls [`write_queue`] for everything after it.
+    fn flush(&mut self) -> io::Result<()> {
+        match write_queue(&mut self.queue, &mut self.socket) {
+            Err(e) if e.kind() != ErrorKind::WouldBlock => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+type Admission = Box<dyn FnOnce(&Request, Response) -> Result<Response, ErrorResponse> + Send>;
+
+struct Handshake {
+    state: MidHandshake<ServerHandshake<Connection, Admission>>,
+    fd: RawFd,
+    since: Instant,
+    /// This connection passed every check and took the place of the client.
+    admitted: Arc<AtomicBool>,
+}
+
+/// The one client, by what the browser still has to answer.
+enum Client {
+    None,
+    /// `Target.attachToBrowserTarget` was sent.
+    Opening {
+        socket: Box<WebSocket<Connection>>,
+        since: Instant,
+    },
+    Open(Box<OpenClient>),
+    /// The client left and its session is being detached.
+    Closing {
+        since: Instant,
+    },
+}
+
+struct OpenClient {
+    socket: WebSocket<Connection>,
+    session: ClientSession,
+    /// The session's ID, to detach it.
+    session_id: String,
+    /// The last time the socket took something, or had nothing to take.
+    progress: Instant,
+    /// Messages may be waiting inside `socket`, which `poll` does not see.
+    unread: bool,
+}
+
+impl OpenClient {
+    fn queued(&self) -> usize {
+        self.socket.get_ref().queue.len()
+    }
+}
+
+/// What a command of the daemon's was for.
+enum DaemonCall {
+    Open,
+    Close,
+    Command {
+        answer: mpsc::Sender<Result<Value, String>>,
+        method: &'static str,
+        deadline: Instant,
+    },
+    /// Nobody waits for the answer.
+    Tidy,
+}
+
+struct Relay {
+    listener: TcpListener,
+    address: SocketAddr,
+    path: Arc<Zeroizing<String>>,
+    options: RelayOptions,
+    shared: Arc<Shared>,
+    daemon_commands: mpsc::Receiver<DaemonCommand>,
+    daemon_calls: HashMap<u64, DaemonCall>,
+    next_daemon_id: u64,
+    to_browser: File,
+    from_browser: File,
+    /// What the browser has not taken yet.
+    outgoing: VecDeque<u8>,
+    /// What the browser wrote and is not a whole message yet.
+    incoming: Vec<u8>,
+    /// How much of `incoming` is known to hold no end of a message.
+    scanned: usize,
+    /// The filter for the next client.
+    filter: ExtensionCdpFilter,
+    handshakes: Vec<Handshake>,
+    /// Someone is the client, or is becoming it.
+    taken: Arc<AtomicBool>,
+    client: Client,
+    logged_refusals: u32,
+}
+
+/// Why the relay ends.
+type End = String;
+
+impl Relay {
+    fn run(mut self) {
+        let label = self.options.label.clone();
+        self.tidy();
+        let end = loop {
+            if self.shared.stop.load(Ordering::Acquire) {
+                break None;
+            }
+            if let Err(reason) = self.turn() {
+                break Some(reason);
+            }
+        };
+        self.shared.ended.store(true, Ordering::Release);
+        match end {
+            Some(reason) => log::warn!("{label}: the CDP relay ended: {reason}"),
+            None => log::debug!("{label}: the CDP relay ended"),
+        }
+    }
+
+    /// Undo what `browser-control` left on the root session: its sessions, whose events nobody
+    /// reads any more, and auto-attach, which could leave new pages waiting for a debugger.
+    fn tidy(&mut self) {
+        for session in self.filter.root_sessions() {
+            self.send_command(
+                "Target.detachFromTarget",
+                json!({ "sessionId": session }),
+                DaemonCall::Tidy,
+            );
+        }
+        self.send_command(
+            "Target.setAutoAttach",
+            json!({"autoAttach": false, "waitForDebuggerOnStart": false, "flatten": true}),
+            DaemonCall::Tidy,
+        );
+        self.send_command(
+            "Target.setDiscoverTargets",
+            json!({"discover": false}),
+            DaemonCall::Tidy,
+        );
+        self.filter = self.filter.for_next_client();
+    }
+
+    /// Wait for something to do and do it.
+    fn turn(&mut self) -> Result<(), End> {
+        self.wait()?;
+        self.take_daemon_commands();
+        self.read_browser()?;
+        self.read_client();
+        self.shake_hands();
+        self.accept();
+        self.check_time(Instant::now())?;
+        self.write_browser()?;
+        self.write_client();
+        Ok(())
+    }
+
+    fn may_read_browser(&self) -> bool {
+        match &self.client {
+            Client::Open(client) => client.queued() < self.options.limits.queue,
+            _ => true,
+        }
+    }
+
+    fn may_read_client(&self) -> bool {
+        match &self.client {
+            Client::Open(client) => {
+                client.session.waiting() < session::MAX_WAITING
+                    && client.session.waiting_bytes() + self.outgoing.len()
+                        < self.options.limits.queue
+            }
+            _ => false,
+        }
+    }
+
+    /// A new client is not looked at while the last one's session is being opened or closed.
+    fn may_shake_hands(&self) -> bool {
+        matches!(self.client, Client::None | Client::Open(_))
+    }
+
+    fn wait(&mut self) -> Result<(), End> {
+        let mut timeout = TICK;
+        let entry = |fd: RawFd, events: libc::c_short| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let mut fds = vec![entry(self.shared.wake.as_raw_fd(), libc::POLLIN)];
+        if self.may_read_browser() {
+            fds.push(entry(self.from_browser.as_raw_fd(), libc::POLLIN));
+        }
+        if !self.outgoing.is_empty() {
+            fds.push(entry(self.to_browser.as_raw_fd(), libc::POLLOUT));
+        }
+        if self.handshakes.len() < MAX_HANDSHAKES {
+            fds.push(entry(self.listener.as_raw_fd(), libc::POLLIN));
+        }
+        if self.may_shake_hands() {
+            for handshake in &self.handshakes {
+                fds.push(entry(handshake.fd, libc::POLLIN));
+            }
+        }
+        let read_client = self.may_read_client();
+        if let Client::Open(client) = &self.client {
+            let mut events = 0;
+            if read_client {
+                events |= libc::POLLIN;
+                if client.unread {
+                    timeout = Duration::ZERO;
+                }
+            }
+            if client.queued() > 0 {
+                events |= libc::POLLOUT;
+            }
+            if events != 0 {
+                fds.push(entry(client.socket.get_ref().socket.as_raw_fd(), events));
+            }
+        }
+        let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(0);
+        let count = libc::nfds_t::try_from(fds.len()).unwrap_or(0);
+        // SAFETY: `fds` holds `count` entries.
+        if unsafe { libc::poll(fds.as_mut_ptr(), count, millis) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != ErrorKind::Interrupted {
+                return Err(format!("poll: {e}"));
+            }
+        }
+        if fds[0].revents != 0 {
+            let mut count = [0u8; 8];
+            // SAFETY: the descriptor is owned and the buffer is 8 bytes.
+            let _ = unsafe {
+                libc::read(
+                    self.shared.wake.as_raw_fd(),
+                    count.as_mut_ptr().cast(),
+                    count.len(),
+                )
+            };
+        }
+        Ok(())
+    }
+
+    // -- The daemon's commands ------------------------------------------------------------------
+
+    fn take_daemon_commands(&mut self) {
+        while let Ok(command) = self.daemon_commands.try_recv() {
+            let waiting = self
+                .daemon_calls
+                .values()
+                .filter(|call| matches!(call, DaemonCall::Command { .. }))
+                .count();
+            if waiting >= MAX_DAEMON_CALLS {
+                let _ = command
+                    .answer
+                    .send(Err("the managed browser is busy".to_string()));
+                continue;
+            }
+            self.send_command(
+                command.method,
+                command.params,
+                DaemonCall::Command {
+                    answer: command.answer,
+                    method: command.method,
+                    deadline: command.deadline,
+                },
+            );
+        }
+    }
+
+    /// Send a command on the browser's root session.
+    fn send_command(&mut self, method: &str, params: Value, call: DaemonCall) {
+        let id = self.next_daemon_id;
+        self.next_daemon_id = if id >= DAEMON_ID_MAX {
+            DAEMON_ID_BASE
+        } else {
+            id + 1
+        };
+        self.daemon_calls.insert(id, call);
+        self.send_to_browser(&json!({"id": id, "method": method, "params": params}).to_string());
+    }
+
+    fn send_to_browser(&mut self, message: &str) {
+        self.outgoing.extend(message.as_bytes());
+        self.outgoing.push_back(0);
+    }
+
+    fn daemon_answer(&mut self, call: DaemonCall, mut message: Value) -> Result<(), End> {
+        match call {
+            DaemonCall::Open => {
+                let session = message
+                    .pointer("/result/sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or("the browser opened no session for the client")?
+                    .to_string();
+                match std::mem::replace(&mut self.client, Client::None) {
+                    Client::Opening { socket, .. } => {
+                        log::debug!("{}: CDP client connected", self.options.label);
+                        self.client = Client::Open(Box::new(OpenClient {
+                            socket: *socket,
+                            session: ClientSession::new(
+                                session.clone(),
+                                self.filter.for_next_client(),
+                            ),
+                            session_id: session,
+                            progress: Instant::now(),
+                            unread: true,
+                        }));
+                    }
+                    other => self.client = other,
+                }
+            }
+            DaemonCall::Close => {
+                if matches!(self.client, Client::Closing { .. }) {
+                    self.client = Client::None;
+                    self.taken.store(false, Ordering::Release);
+                }
+            }
+            DaemonCall::Command { answer, method, .. } => {
+                let result = message
+                    .get_mut("result")
+                    .map(Value::take)
+                    .ok_or_else(|| format!("the managed browser refused {method}"));
+                let _ = answer.send(result);
+            }
+            DaemonCall::Tidy => {}
+        }
+        Ok(())
+    }
+
+    // -- The browser ----------------------------------------------------------------------------
+
+    fn read_browser(&mut self) -> Result<(), End> {
+        if !self.may_read_browser() {
+            return Ok(());
+        }
+        let mut chunk = [0u8; 64 * 1024];
+        match self.from_browser.read(&mut chunk) {
+            Ok(0) => return Err("the browser closed its CDP pipe".to_string()),
+            Ok(read) => self.incoming.extend_from_slice(&chunk[..read]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(format!("read from the browser: {e}")),
+        }
+        let mut start = 0;
+        while let Some(length) = self.incoming[self.scanned..].iter().position(|b| *b == 0) {
+            let end = self.scanned + length;
+            let message = parse_bytes(&self.incoming[start..end]);
+            start = end + 1;
+            self.scanned = start;
+            match message {
+                Some(message) => self.browser_message(message)?,
+                // Never relay what the filter could not read.
+                None => log::warn!(
+                    "{}: dropped a CDP message of the browser that is not JSON",
+                    self.options.label
+                ),
+            }
+        }
+        self.incoming.drain(..start);
+        self.scanned = self.incoming.len();
+        if self.incoming.len() > self.options.limits.message {
+            return Err("a CDP message of the browser is over the size limit".to_string());
+        }
+        if self.incoming.is_empty() && self.incoming.capacity() > 1024 * 1024 {
+            self.incoming.shrink_to(0);
+        }
+        Ok(())
+    }
+
+    fn browser_message(&mut self, message: Value) -> Result<(), End> {
+        let id = message.get("id").and_then(Value::as_u64);
+        if let Some(call) = id.and_then(|id| self.daemon_calls.remove(&id)) {
+            return self.daemon_answer(call, message);
+        }
+        let Client::Open(client) = &mut self.client else {
+            return Ok(());
+        };
+        // The browser ended the client's session itself: there is nobody to talk to any more.
+        let detached = message.get("sessionId").is_none()
+            && message.get("method").and_then(Value::as_str) == Some("Target.detachedFromTarget")
+            && message.pointer("/params/sessionId").and_then(Value::as_str)
+                == Some(&client.session_id);
+        if detached {
+            self.close_client("the browser ended its session", None);
+            return Ok(());
+        }
+        client.session.browser_message(message, Instant::now());
+        self.collect();
+        Ok(())
+    }
+
+    fn write_browser(&mut self) -> Result<(), End> {
+        match write_queue(&mut self.outgoing, &mut self.to_browser) {
+            Err(e) if e.kind() != ErrorKind::WouldBlock => {
+                Err(format!("write to the browser: {e}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    // -- The client -----------------------------------------------------------------------------
+
+    /// Pass on what the client's session decided.
+    fn collect(&mut self) {
+        let Client::Open(client) = &mut self.client else {
+            return;
+        };
+        let output = std::mem::take(&mut client.session.output);
+        for message in output.client {
+            // Queued, whatever its size: the queue is what `poll` waits for.
+            if client.socket.write(Message::text(message)).is_err() {
+                client.unread = true;
+            }
+        }
+        for method in output.refused {
+            log::debug!("{}: refused CDP request {method}", self.options.label);
+            (self.options.on_refused)(&method);
+        }
+        for message in output.browser {
+            self.send_to_browser(&message);
+        }
+    }
+
+    fn read_client(&mut self) {
+        for _ in 0..MESSAGES_PER_TURN {
+            if !self.may_read_client() {
+                return;
+            }
+            let Client::Open(client) = &mut self.client else {
+                return;
+            };
+            client.session.suspended = self.shared.suspended.load(Ordering::Acquire);
+            match client.socket.read() {
+                Ok(Message::Text(text)) => {
+                    client.session.client_message(&text, Instant::now());
+                    self.collect();
+                }
+                Ok(Message::Binary(_)) => {
+                    return self
+                        .close_client("it sent a binary message", Some(CloseCode::Unsupported));
+                }
+                // Pings are answered, and a close is confirmed, by `flush`.
+                Ok(_) => {
+                    let _ = client.socket.flush();
+                }
+                Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
+                    client.unread = false;
+                    return;
+                }
+                Err(tungstenite::Error::Capacity(_)) => {
+                    return self
+                        .close_client("a message is over the size limit", Some(CloseCode::Size));
+                }
+                Err(tungstenite::Error::ConnectionClosed) => {
+                    return self.close_client("it left", None);
+                }
+                Err(_) => return self.close_client("its connection broke", None),
+            }
+        }
+        if let Client::Open(client) = &mut self.client {
+            client.unread = true;
+        }
+    }
+
+    fn write_client(&mut self) {
+        let Client::Open(client) = &mut self.client else {
+            return;
+        };
+        let before = client.queued();
+        let _ = client.socket.flush();
+        let connection = client.socket.get_mut();
+        let result = write_queue(&mut connection.queue, &mut connection.socket);
+        let after = connection.queue.len();
+        if after == 0 || after < before {
+            client.progress = Instant::now();
+        }
+        match result {
+            Err(e) if e.kind() != ErrorKind::WouldBlock => {
+                self.close_client("its connection broke", None);
+            }
+            _ => {}
+        }
+    }
+
+    /// Let the client go and detach its session, with everything that hangs on it.
+    fn close_client(&mut self, why: &str, code: Option<CloseCode>) {
+        let Client::Open(mut client) = std::mem::replace(&mut self.client, Client::None) else {
+            return;
+        };
+        log::debug!("{}: CDP client gone: {why}", self.options.label);
+        if let Some(code) = code {
+            log::warn!("{}: closed the CDP client: {why}", self.options.label);
+            let _ = client.socket.close(Some(CloseFrame {
+                code,
+                reason: why.to_string().into(),
+            }));
+        }
+        let _ = client.socket.flush();
+        self.filter = client.session.filter().for_next_client();
+        self.client = Client::Closing {
+            since: Instant::now(),
+        };
+        self.send_command(
+            "Target.detachFromTarget",
+            json!({ "sessionId": client.session_id }),
+            DaemonCall::Close,
+        );
+    }
+
+    // -- New connections ------------------------------------------------------------------------
+
+    fn accept(&mut self) {
+        while self.handshakes.len() < MAX_HANDSHAKES {
+            let Ok((socket, peer)) = self.listener.accept() else {
+                return;
+            };
+            if socket.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let _ = socket.set_nodelay(true);
+            let admitted = Arc::new(AtomicBool::new(false));
+            let admission = admission(
+                peer,
+                self.address,
+                Arc::clone(&self.path),
+                Arc::clone(&self.options.client_check),
+                Arc::clone(&self.taken),
+                Arc::clone(&admitted),
+            );
+            let limit = self.options.limits.message;
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(limit))
+                .max_frame_size(Some(limit));
+            self.handshakes.push(Handshake {
+                fd: socket.as_raw_fd(),
+                state: ServerHandshake::start(
+                    Connection {
+                        socket,
+                        queue: VecDeque::new(),
+                    },
+                    admission,
+                    Some(config),
+                ),
+                since: Instant::now(),
+                admitted,
+            });
+        }
+    }
+
+    fn shake_hands(&mut self) {
+        if !self.may_shake_hands() {
+            return;
+        }
+        for handshake in std::mem::take(&mut self.handshakes) {
+            let Handshake {
+                state,
+                fd,
+                since,
+                admitted,
+            } = handshake;
+            // Connections after the one that became the client wait until its session is open.
+            if !self.may_shake_hands() {
+                self.handshakes.push(Handshake {
+                    state,
+                    fd,
+                    since,
+                    admitted,
+                });
+                continue;
+            }
+            match state.handshake() {
+                Ok(socket) => {
+                    self.client = Client::Opening {
+                        socket: Box::new(socket),
+                        since: Instant::now(),
+                    };
+                    self.send_command("Target.attachToBrowserTarget", json!({}), DaemonCall::Open);
+                }
+                Err(HandshakeError::Interrupted(state)) if since.elapsed() < HANDSHAKE_TIMEOUT => {
+                    self.handshakes.push(Handshake {
+                        state,
+                        fd,
+                        since,
+                        admitted,
+                    });
+                }
+                Err(e) => {
+                    if admitted.load(Ordering::Acquire) {
+                        self.taken.store(false, Ordering::Release);
+                    }
+                    self.log_refusal(&e);
+                }
+            }
+        }
+    }
+
+    fn log_refusal<S: tungstenite::handshake::HandshakeRole>(&mut self, error: &HandshakeError<S>) {
+        if self.logged_refusals >= MAX_LOGGED_REFUSALS {
+            return;
+        }
+        self.logged_refusals += 1;
+        // The answer that was given, or nothing: an error of the parser may quote the request.
+        let why = match error {
+            HandshakeError::Failure(tungstenite::Error::Http(answer)) => answer
+                .body()
+                .as_deref()
+                .map(|body| String::from_utf8_lossy(body).trim().to_string())
+                .unwrap_or_default(),
+            _ => "it did not finish a WebSocket handshake".to_string(),
+        };
+        log::warn!(
+            "{}: refused a connection to the CDP relay: {why}",
+            self.options.label
+        );
+    }
+
+    // -- Time -----------------------------------------------------------------------------------
+
+    fn check_time(&mut self, now: Instant) -> Result<(), End> {
+        let past = |since: Instant, limit: Duration| now.saturating_duration_since(since) >= limit;
+        self.daemon_calls.retain(|_, call| match call {
+            DaemonCall::Command { deadline, .. } => now < *deadline,
+            _ => true,
+        });
+        let mut stalled = false;
+        match &mut self.client {
+            Client::Opening { since, .. } | Client::Closing { since }
+                if past(*since, BROWSER_TIMEOUT) =>
+            {
+                return Err("the browser does not answer".to_string());
+            }
+            Client::Open(client) => {
+                client.session.forward_ready(now);
+                stalled = client.queued() > 0 && past(client.progress, CLIENT_STALL_TIMEOUT);
+            }
+            _ => {}
+        }
+        self.collect();
+        if stalled {
+            self.close_client("it does not read its messages", None);
+        }
+        Ok(())
+    }
+}
+
+fn parse_bytes(bytes: &[u8]) -> Option<Value> {
+    parse(std::str::from_utf8(bytes).ok()?)
+}
+
+/// The checks of a WebSocket handshake, in this order: the secret path, no `Origin`, the process at
+/// the other end, no other client.
+fn admission(
+    peer: SocketAddr,
+    address: SocketAddr,
+    path: Arc<Zeroizing<String>>,
+    client_check: ClientCheck,
+    taken: Arc<AtomicBool>,
+    admitted: Arc<AtomicBool>,
+) -> Admission {
+    Box::new(move |request, response| {
+        let refuse = |status: u16, why: &str| {
+            let mut answer = ErrorResponse::new(Some(format!("{why}\n")));
+            *answer.status_mut() = tungstenite::http::StatusCode::from_u16(status)
+                .unwrap_or(tungstenite::http::StatusCode::FORBIDDEN);
+            Err(answer)
+        };
+        let asked = request
+            .uri()
+            .path_and_query()
+            .map(|path| path.as_str())
+            .unwrap_or_default();
+        if !constant_time_eq(asked.as_bytes(), path.as_bytes()) {
+            return refuse(404, "no such CDP endpoint");
+        }
+        if request.headers().contains_key("Origin") {
+            return refuse(403, "a web page may not use this CDP endpoint");
+        }
+        if let Err(why) = client_check(peer, address) {
+            return refuse(
+                403,
+                &format!("this process may not use this CDP endpoint: {why}"),
+            );
+        }
+        if taken.swap(true, Ordering::AcqRel) {
+            return refuse(503, "the browser already has a CDP client");
+        }
+        admitted.store(true, Ordering::Release);
+        Ok(response)
+    })
+}
+
+#[cfg(test)]
+mod tests;

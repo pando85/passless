@@ -21,7 +21,6 @@ const { SIGN_IN_SUMMARY } = require('../lib/escalation');
 //     alice     a second confirmation is not limited by max_granted_rules (no grant was written); the sign-in is alice's
 //   noopt (`*` `allow`, no pre_request_actions)
 //     list      refused (`forbidden`) everywhere: listing needs the same opt-in as choosing
-// Port-only: Playwright MCP needs a CDP endpoint.
 const LIST = 'passless_list_accounts';
 const ACCESS = 'passless_request_access';
 const rule = (rp, authenticate) => ({ rp, authenticate, register: 'deny' });
@@ -48,7 +47,7 @@ const parse = res => JSON.parse(toolText(res));
 // A discoverable sign-in: no user name, so no allowCredentials; the daemon's selection decides.
 const discoverableFn = `async () => { await new Promise(r => { const t = setInterval(() => { if (window.e2e) { clearInterval(t); r(); } }, 50); }); return JSON.stringify(await window.e2e.authenticate({ userVerification: 'preferred', timeout: 20000 })); }`;
 
-scenario({ id: 'E2E-80', title: 'session account selection: list the accounts, choose one per session, sign in as it; none stays ambiguous; `*` asks the human naming the account', ci: true, timeoutMs: 360000 }, async ctx => {
+scenario({ id: 'E2E-80', exposeModes: ['port', 'pipe'], relay: true, title: 'session account selection: list the accounts, choose one per session, sign in as it; none stays ambiguous; `*` asks the human naming the account', ci: true, timeoutMs: 360000 }, async ctx => {
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' } },
     profiles,

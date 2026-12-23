@@ -1078,6 +1078,21 @@ pub struct ManagedPrincipalSession {
     pub external_principal: Option<ExternalPrincipal>,
 }
 
+impl ManagedPrincipalSession {
+    /// The processes whose descendants belong to the session: its own, and the client that
+    /// launched it, below which a wrapper runs the MCP server.
+    fn client_roots(&self) -> Vec<u32> {
+        [
+            Some(self.session.child.id()),
+            u32::try_from(self.client_pid).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|pid| *pid > 1)
+        .collect()
+    }
+}
+
 impl std::fmt::Debug for ManagedPrincipalSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManagedPrincipalSession")
@@ -3083,7 +3098,10 @@ impl AgentRuntime {
             );
             // The endpoint is not named: only the bootstrap hands it out, and it withholds it while
             // the lease's interception is degraded (review L1).
-            gates::check_browser_control_available(browser_mgr.lease_has_cdp_pipes(&lease_id))?;
+            gates::check_browser_control_available(
+                browser_mgr.lease_has_cdp_pipes(&lease_id),
+                browser_mgr.lease_is_relayed(&lease_id),
+            )?;
             // The same readiness gate as the port-mode bootstrap: no CDP while the daemon cannot
             // confirm that the browser's WebAuthn requests are intercepted.
             let interception = browser_mgr
@@ -5149,8 +5167,15 @@ impl PrincipalHandler for AgentRuntime {
                 start_url.as_deref(),
                 *headed,
                 *direct_cdp,
+                &managed.client_roots(),
                 profile,
             ),
+            PrincipalRequest::BrowserCookies { url } => {
+                // Waits for the browser: release the session's slot first.
+                let session_id = managed.session_id.clone();
+                drop(sessions);
+                self.handle_browser_cookies(&session_id, url, profile)
+            }
             PrincipalRequest::BrowserControl {
                 request_json,
                 timeout_ms,

@@ -26,8 +26,7 @@ const environOf = pid => Object.fromEntries(fs.readFileSync(`/proc/${pid}/enviro
 // either route before it reaches the server, and signs in with a seeded passkey using navigation, snapshots, fill and click
 // only. The wrapper gets the external principal (`PASSLESS_AGENT_EXTERNAL_PRINCIPAL=token:<id>`) in its environment.
 // Judged by the RP server's verified record and the daemon's audit, never by the page text the agent reads.
-// Port-only: chrome-devtools-mcp needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-75', title: 'raa-gateway --server chrome-devtools: filtered tools, no script evaluation, passkey sign-in', ci: false, timeoutMs: 240000 }, async ctx => {
+scenario({ id: 'E2E-75', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway --server chrome-devtools: filtered tools, no script evaluation, passkey sign-in', ci: false, timeoutMs: 240000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');

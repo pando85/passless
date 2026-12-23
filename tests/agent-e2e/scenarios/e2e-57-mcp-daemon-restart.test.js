@@ -70,8 +70,7 @@ async function signIn(mcp, rp, what) {
 // children die with it) and SIGINT (the daemon's graceful shutdown, which closes and audits the lease: the old lease is
 // revoked in the audit). Finally stdin EOF tears everything down: the wrapper, the Playwright MCP server, the principal
 // session and its browser.
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-57', title: 'agent mcp playwright survives a daemon restart on the same MCP stdio session', ci: true, timeoutMs: 300000 }, async ctx => {
+scenario({ id: 'E2E-57', exposeModes: ['port', 'pipe'], relay: true, title: 'agent mcp playwright survives a daemon restart on the same MCP stdio session', ci: true, timeoutMs: 300000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');
@@ -174,9 +173,8 @@ async function sessionsOf(stack, profile) {
 // daemon records why, `SessionEnd` = expired), the next browser tool call launches a new session through the admin socket,
 // with a new lease, over the same stdio session; nothing of the expired one is reused, and its lease is closed. A
 // deliberate end is final: `agent-admin principals revoke` ends the wrapper (and its Playwright MCP server).
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
 const TTL_SECS = 20;
-scenario({ id: 'E2E-57/ttl', title: 'agent mcp playwright renews an expired session; a revoked one ends it', ci: true, timeoutMs: 240000 }, async ctx => {
+scenario({ id: 'E2E-57/ttl', exposeModes: ['port', 'pipe'], relay: true, title: 'agent mcp playwright renews an expired session; a revoked one ends it', ci: true, timeoutMs: 240000 }, async ctx => {
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' } },
     profiles: { agent: { ...profiles.agent, max_session_ttl: TTL_SECS } },

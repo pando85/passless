@@ -170,9 +170,9 @@ defines runtime isolation.
 | | `browser_cdp_expose = "pipe"` (default) | `"port"` |
 |---|---|---|
 | Transport | `--remote-debugging-pipe` (fds 3/4) | `--remote-debugging-port` on 127.0.0.1 |
-| Mediation | Every command via `browser-control` | None after provisioning |
+| Mediation | Every command via `browser-control` or the relay | None after provisioning |
 | `browser_user` | Must differ from `principal_user` | May equal it |
-| Command audit | Per command | Lease level |
+| Command audit | Per command (relay: refused commands) | Lease level |
 | Trust assumption | Agent and local peers untrusted | Local environment trusted |
 
 Port mode is a reduced-security mode. A loopback TCP listener has no Unix-user ACL; the
@@ -216,7 +216,7 @@ audit records (`browser_lease.launch` with `cdp_expose = "pipe"`, then `revoke` 
 while the lease's interception is degraded (the same condition under which the port-mode
 bootstrap withholds its endpoint); a worker that is reconnecting within its grace period is
 served. A caller that can only use an endpoint (the Playwright bootstrap, the chrome-devtools
-adapter) sends `direct_cdp = true` and a pipe-mode profile refuses it before anything starts.
+adapter) sends `direct_cdp = true` and gets the relay's (below).
 `browser-control` does not hold the browser manager while it waits for the browser's answer (it
 takes it only to write the request and to process what the browser wrote): a `Runtime.evaluate`
 with `awaitPromise` that waits for a WebAuthn ceremony would otherwise block the ceremony's own
@@ -232,10 +232,39 @@ what pipe mode adds is mediation and audit of every CDP command and the extensio
 isolation of the browser process from the principal (who can then read its profile and signal it).
 Treat that deployment as the shared-UID case of §13.
 
+*Amendment (CDP relay):* in pipe mode the daemon serves the browser to an MCP server through a relay
+(`cdp_relay.rs`, E2E-53). Playwright MCP and chrome-devtools-mcp speak CDP over a WebSocket only, so
+the first `EnsureBrowser` with `direct_cdp = true` starts one for the lease, on an ephemeral loopback
+port, and returns its URL.
+
+- **Every message passes the extension filter below**, in both directions; a message the filter cannot
+  read is dropped, never forwarded.
+- **One client.** It must know the URL's secret path (256 random bits), send no `Origin`, and be a
+  process below the principal session or below the process that launched it
+  (`/proc/net/tcp` inode, then `/proc/<pid>/fd` and the parent chain): chrome-devtools-mcp takes the URL
+  only as an argument, which other local users can read. A second client is refused. So a browser that
+  sessions share (`browser_scope = "profile"`) is refused for these callers before it starts.
+- **Sessions do not mix.** The client gets a browser session of its own
+  (`Target.attachToBrowserTarget`), which it takes for the root one. The daemon's own commands use the
+  root session and IDs that are refused to agents. When a client leaves, its session is detached, which
+  also closes its sessions and browser contexts, and the next client is served after the browser
+  confirmed that.
+- **Bounds:** 64 MiB for a message (a larger one ends the client, or the browser if it sent it), 4 MiB
+  of queued data per direction before the sender is no longer read, 256 requests waiting for a target
+  lookup, 4096 without an answer, 8 handshakes of 5 s, 30 s for a client that does not read.
+- The relay owns the pipes from its start to the end of the lease, so `browser-control` is refused for
+  that lease. While the interception is degraded the relay refuses requests.
+- Refused commands are audited as `denied` browser-control records, the first 64 of a relay; forwarded
+  ones are not recorded, unlike with `browser-control`: a page load alone is hundreds. Logs hold method
+  names, never a message, the secret path or a cookie.
+- `passless_scrape` cannot open a second connection for the page's cookies, so it asks the daemon
+  (`BrowserCookies`, principal protocol 1.5), which checks the site against `[agents.firecrawl]` and the
+  profile's rules in its own configuration.
+
 **Extension filter (pipe mode).** CDP can attach to any target, the extension's service worker
 included: a session on it could read the daemon bearer, send requests with a forged
 `remoteDesktopClientOverride.origin` or `sameOriginWithAncestors`, or call
-`webAuthenticationProxy.detach()`. In pipe mode `browser-control` filters the agent's commands
+`webAuthenticationProxy.detach()`. In pipe mode the daemon (`browser-control` and the relay) filters the agent's commands
 against the fixed extension ID (`cdp_filter.rs`, review M3):
 
 - it refuses the `Extensions` domain, `Target.exposeDevToolsProtocol` (it would give page script an
@@ -279,7 +308,10 @@ against the fixed extension ID (`cdp_filter.rs`, review M3):
   lowercase). A string that is itself JSON is parsed and searched as well;
 - it hides hostile targets (the extension's and browser-internal ones): every response's
   `targetInfos` lose them and a `targetInfo` of one becomes an error, whatever command the
-  response answers, and their target events are dropped. An auto-attach that reaches the worker or
+  response answers, and their target events are dropped. The one exception is
+  `Target.getTargetInfo` without a target on the root session, which asks about the browser itself and
+  which Playwright sends first: its answer keeps the target's ID and type, and that target stays
+  refused. An auto-attach that reaches the worker or
   an internal page is not shown; the daemon resumes the target if it waits for a debugger and
   detaches that session, and the client never learns of it. The daemon logs `hid extension target`
   for the extension's own targets only (the E2E harness reads the worker's ID there) and `hid
@@ -1327,7 +1359,7 @@ reservation (§12).
 | Same-user ceremonies delay the human path | The operation lock is held only for the bounded key-use section, never across a wait on a human, an escalation or the browser | A same-user sign holds the human operation lock while it reads the target RP's credentials (selection, reservation, key use); credentials of other RPs are never read, and a registration reads only the IDs in its exclude list. With the `pass` backend that decrypts each of the RP's own credentials, so an RP with many passkeys makes each ceremony slower and a human request waits behind it; pinning does not skip the read. A latency residual, not a confidentiality one; `isolated` profiles have their own lock and store (`docs/agents/same-user.md`) |
 | Page floods the audit log or the replay table | Refusal records are coalesced per session, RP, action and reason with a `suppressed` count (§12); the replay table is capped and refuses with `busy` rather than evicting an entry that protects "never sign twice" (§9) | A page can fill its own session's replay table for 120 seconds, so that session's new requests get `busy` until old entries leave the outcome window; other sessions are unaffected |
 | Extension reports a false origin | Origin taken only from the browser-supplied `remoteDesktopClientOverride`, which a page cannot forge; the daemon builds `clientDataJSON`; cross-origin frames fail closed | Browser and extension are in the TCB; the top origin is not available |
-| Agent drives the extension worker over CDP (reads the bearer, forges the origin, detaches the proxy) | Pipe mode: `browser-control` allows only flat sessions, maps each session to its target and looks the target up before every command on it, refuses attaching to, messaging, closing or inspecting extension targets, hides them from target lists and auto-attach, hides and refuses browser-internal targets (browser UI, `devtools://` and `chrome://` pages), refuses `Target.openDevTools`, `setRemoteLocations` and `Browser.executeBrowserCommand`, refuses extension and browser-internal URLs (`about:` aliases and nested JSON included), and forwards only the request it checked, re-serialized (§4.3); in both modes the daemon validates the origin against the RP ID, rules, budget and replay, and containment covers a detached proxy | Port mode: unfiltered, so the origin report is as trustworthy as the CDP client (§7, §11); pipe mode: a worker paused by an auto-attach waits for the next `browser-control` call, and `file:` navigations can read the extension's files (the bearer alone does not pass the sign socket's peer-UID check of a distinct-UID browser) |
+| Agent drives the extension worker over CDP (reads the bearer, forges the origin, detaches the proxy) | Pipe mode: the daemon (`browser-control` and the relay) allows only flat sessions, maps each session to its target and looks the target up before every command on it, refuses attaching to, messaging, closing or inspecting extension targets, hides them from target lists and auto-attach, hides and refuses browser-internal targets (browser UI, `devtools://` and `chrome://` pages), refuses `Target.openDevTools`, `setRemoteLocations` and `Browser.executeBrowserCommand`, refuses extension and browser-internal URLs (`about:` aliases and nested JSON included), and forwards only the request it checked, re-serialized (§4.3); in both modes the daemon validates the origin against the RP ID, rules, budget and replay, and containment covers a detached proxy | Port mode: unfiltered, so the origin report is as trustworthy as the CDP client (§7, §11); pipe mode: a worker paused by an auto-attach waits for the next `browser-control` call, and `file:` navigations can read the extension's files (the bearer alone does not pass the sign socket's peer-UID check of a distinct-UID browser) |
 | Registration completes but the page gets `NotAllowedError` (unfocused tab) | The audit records the registration; the operator deletes the orphan credential; adapters bring the page to the front | An orphan credential can remain until deleted |
 | Stale registration authority | Registration bearers revoked with the lease; escalation bound to the waiting ceremony's session | — |
 | Unwanted autonomous registration | Separate rule, exact RP, acknowledgement, exclude checks, audit | A broad registration rule grants broad power |
@@ -1454,7 +1486,7 @@ References are `file:line` at commit `130eaa5`.
 | Native-path containment | **Done (P10a)** for the launcher: the browser runs under `bwrap --dev-bind / / --dev /dev --die-with-parent` whenever `bwrap` works for the browser's user (`ContainmentPlan`, `containment.rs`; `/dev/shm` is bound through only when a path the browser needs lives there); otherwise the child refuses to exec when `faccessat2(AT_EACCESS, R_OK \| W_OK)` finds an openable `/dev/hidraw*`, or cannot tell, after the credential drop (`LaunchError::ContainmentRefused`; the child lists `/dev` with `getdents64`); `containment::assess` reports the case. Port mode removes `DevToolsActivePort` after discovery. Review fixes: daemon writes into lease and sign-socket directories go through pinned directory handles (`safe_fs.rs`; lease and extension directories stay the daemon's, only the profile is handed over), a distinct-UID browser gets Chromium-sized rlimits, and `bwrap` must live on a path no other user can write. E2E-45, 46, 46/refused, 47 | — (`passless doctor --agents` reports the case per profile, P10b) |
 | Automatic interaction mode with agents | **Done (P10a).** Agents refuse to start, and a reload is rejected, when `PASSLESS_INTERACTION_MODE=automatic` and a same-user profile has an `allow` or `request` rule, unless `agents.allow_automatic_human_path = true` (`AgentConfig::validate_human_path_interaction`); the human path stays up (E2E-44/startup-refusal) | — (`passless doctor --agents` flags it, P10b) |
 | Agent browser CLI | **Done (P10b).** `passless agent browser [--json] [--env] [--wait] [--headed] [--url]` runs inside a principal session (the browser belongs to the session and closes with it; from a plain shell it explains this instead of starting a browser that would die at once). It sends `EnsureBrowser` (idempotent per session, shared per profile with `browser_scope = "profile"`), whose endpoint is already withheld until the worker attached and incognito access is confirmed (`--wait` re-checks `BrowserStatus`), and prints the loopback HTTP endpoint (`http://127.0.0.1:<port>`) or `PASSLESS_CDP_URL=...`. The default browser flag is `--headless=new` unless the profile's `browser_command` sets its own; `--headed` omits it. Needs `browser_cdp_expose = "port"` for an endpoint; in pipe mode (the default) it ensures the same session-bound browser and prints how to drive it (`passless agent browser-control`, `--json` has `endpoint = null` and `control_command`, `--env` is an error). E2E-37 (port), E2E-52 (pipe) | — |
-| Pipe-mode principal browser | **Done.** `EnsureBrowser` serves both CDP modes (`runtime/browser_ensure.rs`): pipe mode returns no endpoint and `cdp_exposure = "pipe"`, with the same gates, session binding, B1 lifetime and lease audit as port mode; `browser-control` additionally refuses a degraded lease (`gates::check_control_interception`); the MCP adapters send `direct_cdp` and keep requiring port mode (§4.3). Supersedes the V-H7 "port-mode only" easy path: its binary-selection concern is covered by `resolve_browser_launch`, which both modes share. E2E-52 | — |
+| Pipe-mode principal browser | **Done.** `EnsureBrowser` serves both CDP modes (`runtime/browser_ensure.rs`): pipe mode returns no endpoint and `cdp_exposure = "pipe"`, with the same gates, session binding, B1 lifetime and lease audit as port mode; `browser-control` additionally refuses a degraded lease (`gates::check_control_interception`); the MCP adapters send `direct_cdp` and get the endpoint of the CDP relay (`cdp_relay.rs`, §4.3), except for a browser that sessions share. Supersedes the V-H7 "port-mode only" easy path: its binary-selection concern is covered by `resolve_browser_launch`, which both modes share. E2E-52, E2E-53 (relay), and the MCP scenarios in pipe mode | — |
 | MCP adapters and client config | **Done (P10b).** `passless agent mcp playwright [-- args]` runs `npx --yes @playwright/mcp --cdp-endpoint <bootstrap>`, the bootstrap bearer going in `PLAYWRIGHT_MCP_CDP_HEADERS` (never in argv), with the browser started lazily on the first discovery request (the existing authenticated loopback bootstrap); `agent mcp chrome-devtools` runs `npx --yes chrome-devtools-mcp --browserUrl <endpoint>` and ensures the browser when it starts, because puppeteer requests `<browserUrl>/json/version` at the URL's root and cannot send the bearer header (an unauthenticated lazy endpoint would let any local process start the browser). Both resolve `npx` in the caller's `PATH` and re-run themselves in a principal session; `--package` pins the npm package, `--npx` names npx. `agent playwright-mcp` stays as a hidden alias for one release. `agent mcp --print-config {claude-code,opencode,cursor,vscode}` prints a ready entry (formats checked against each client's documentation: `mcpServers` for Claude Code `.mcp.json` and Cursor `.cursor/mcp.json`, `servers` for VS Code `.vscode/mcp.json`, `mcp.servers.<name>` with a `command` array for opencode's current schema; older opencode releases keep the name directly under `mcp`). E2E-34, 35, 36 | **Done (P11)** for the docs: `docs/agents/browser-tools.md` documents Stagehand `cdpUrl` (untested), browser-use and agent-browser. Their scenarios (E2E-38, E2E-39) are local and optional and skip when the tool is absent; they have not been run |
 | `passless doctor --agents` | **Done (P10b).** Host checks with no daemon: per profile the browser binary (kind, version, source, the extension's minimum Chrome) and the containment case (`containment::assess`); once the extension and native host manifest (rendered into a scratch directory and verified), the notification bus (the prompt child's bus: name owner and `actions`), the state directory (private, the daemon user's) and the automatic-interaction guard (R19). Exits 1 when a check fails. E2E-41 | — |
 | Shared browser ownership (P5 review L5) | **Done (P10b).** A `browser_scope = "profile"` browser records its owner session; when the owner exits the browser closes even if other sessions are attached (the worker's bearer, grant and bearer session are the owner's), and the others launch their own on their next `EnsureBrowser`. Rebinding the worker's baked-in bearer to another principal is not possible. While the owner lives, the sessions that attach later ride on its grant (`runtime.rs`, LOCKING.md) | — |

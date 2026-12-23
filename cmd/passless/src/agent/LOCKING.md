@@ -290,6 +290,12 @@ held across another, and the order of the table above is unchanged.
   (`cdp_begin`), and so are the extension filter's own `Target.getTargetInfo` lookups and detaches
   (`cdp_filter.rs`; `cdp_begin`, `cdp_step`). The waits for the lookups' answers and for the
   request's hold no lock. The filter is plain state on the lease and takes no lock.
+- A relayed browser (`cdp_relay.rs`) is served by a thread of its own, which owns the CDP pipes and
+  the filter and takes no lock of this table but the audit gate's, for a refused request (rule 5).
+  The manager talks to it through atomics and an eventfd, and never waits for it. `BrowserCookies`
+  (`handle_browser_cookies`) releases the session table, takes `agent_config`, `active_browser` and
+  `browser_manager` one after the other, and waits for the browser's answer (at most
+  `COOKIES_TIMEOUT`, 5 s) holding nothing.
 - Opening a deferred start URL (`daemon_cdp_round_trip`) holds `browser_manager` until the browser
   answers, at most `START_URL_OPEN_TIMEOUT`, 5 s.
 - The human CTAP path holds the operation lock across a whole CTAP command, including its

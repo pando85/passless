@@ -56,8 +56,7 @@ async function session(gw, token) {
 //   - the reservations (`policy.allow`) and terminal records are attributed per token: agent1 register and authenticate,
 //     agent2 authenticate;
 //   - records that belong to no session (`daemon.start`) carry no label; every record is schema version 7.
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-72', title: 'raa-gateway: each token is the external principal of every daemon audit record of its own session, launch to exit', ci: true, timeoutMs: 240000 }, async ctx => {
+scenario({ id: 'E2E-72', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: each token is the external principal of every daemon audit record of its own session, launch to exit', ci: true, timeoutMs: 240000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles, browserScope: 'session' });
   const rp = stack.rp.a;
   const gw = await stack.gateway({ tokens: TOKENS.map(id => ({ id, profile: 'remote' })) });

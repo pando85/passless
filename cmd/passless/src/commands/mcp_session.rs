@@ -63,8 +63,8 @@ use passless_core::agent::protocol::{
     PrincipalCredentialList, ProtocolError, RecommendedAction,
 };
 use passless_core::agent::{
-    ExternalPrincipal, PrincipalRequest, PrincipalResponse, PrincipalSessionId, ProfileId,
-    SessionEndReason,
+    BrowserCookie, ExternalPrincipal, PrincipalRequest, PrincipalResponse, PrincipalSessionId,
+    ProfileId, SessionEndReason,
 };
 use passless_core::{Error, Result};
 
@@ -75,13 +75,15 @@ use crate::agent::client::{
     AdminClient, ClientError, DaemonInstance, PrincipalClient, resolve_runtime_base,
 };
 
-use super::firecrawl::SignedInScrape;
+use super::firecrawl::{SignedInBrowser, SignedInScrape};
 use super::mcp_relay::{AccessCall, AccessTool, AccountsResult, ScrapeTool, ToolResult, Tools};
 
 /// The hidden subcommand the wrapper launches as its principal session.
 const HOLDER_SUBCOMMAND: &str = "mcp-session-holder";
 /// The holder protocol (one JSON object per line). A holder of another version is refused.
-/// Version 2 adds `RequestAccess`; version 3 its `account` and `ListAccounts`.
+/// Version 2 adds `RequestAccess`; version 3 its `account` and `ListAccounts`. `Cookies` came later
+/// without a new version: only a wrapper of the same executable sends it, and a running older one
+/// keeps its session after an upgrade.
 const HOLDER_PROTOCOL: u32 = 3;
 /// Bounds on admin requests: a launch, and the cheap ones (probe, revoke).
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -124,6 +126,10 @@ enum HolderRequest {
     ListAccounts {
         rp_id: String,
     },
+    /// `PrincipalRequest::BrowserCookies` on the holder's own session.
+    Cookies {
+        url: String,
+    },
 }
 
 /// What the holder says, one line each.
@@ -138,8 +144,10 @@ enum HolderMessage {
     AccessRequest { status: AccessRequestStatus },
     /// The daemon's answer to a `ListAccounts`.
     Accounts { list: PrincipalCredentialList },
-    /// Protocol 3: the daemon refused a `RequestAccess` or `ListAccounts` with this error; the
-    /// session is fine. The tool returns the error as the daemon gave it.
+    /// The daemon's answer to a `Cookies`.
+    Cookies { cookies: Vec<BrowserCookie> },
+    /// Protocol 3: the daemon refused a request other than `Ensure` with this error; the session
+    /// is fine. The tool returns the error as the daemon gave it.
     Rejected { error: ProtocolError },
     /// The daemon refused or failed. `session_gone`: the session itself is no longer valid, and
     /// the holder exits after saying so.
@@ -191,6 +199,7 @@ pub fn serve_holder(profile: &str, url: Option<&str>) -> Result<()> {
                 account,
             } => holder_request_access(profile, rp_id, action, note, wait_ms, account),
             HolderRequest::ListAccounts { rp_id } => holder_list_accounts(profile, rp_id),
+            HolderRequest::Cookies { url } => holder_cookies(profile, url),
         },
     )
 }
@@ -247,8 +256,7 @@ fn serve<R: Read + AsRawFd, W: Write>(
     }
 }
 
-/// `EnsureBrowser` for an endpoint (`direct_cdp`: a pipe-mode profile refuses it before anything
-/// starts), over this session's capability.
+/// `EnsureBrowser` for an endpoint (`direct_cdp`), over this session's capability.
 fn holder_ensure(profile: &str, url: Option<&str>) -> HolderMessage {
     let result = resolve_runtime_base()
         .and_then(|base| PrincipalClient::connect_launched(&base, profile))
@@ -313,6 +321,20 @@ fn holder_request_access(
 
 /// `ListCredentials { rp_id }` over this session's capability: the accounts this profile may sign
 /// in as at `rp_id`.
+fn holder_cookies(profile: &str, url: String) -> HolderMessage {
+    let result = resolve_runtime_base()
+        .and_then(|base| PrincipalClient::connect_launched(&base, profile))
+        .and_then(|mut client| client.request(PrincipalRequest::BrowserCookies { url }));
+    match result {
+        Ok(PrincipalResponse::BrowserCookies { cookies }) => HolderMessage::Cookies { cookies },
+        Ok(_) => HolderMessage::Failed {
+            message: "agent returned an unexpected BrowserCookies response".to_string(),
+            session_gone: false,
+        },
+        Err(e) => tool_failure(e),
+    }
+}
+
 fn holder_list_accounts(profile: &str, rp_id: String) -> HolderMessage {
     // The daemon answers for the session's own profile; the id only names it.
     let profile_id = match ProfileId::new(profile) {
@@ -432,6 +454,8 @@ pub(crate) enum HolderReply {
     Access(AccessRequestStatus),
     /// The daemon's answer to a request for the site's accounts.
     Accounts(PrincipalCredentialList),
+    /// The cookies the session's browser would send to a page.
+    Cookies(Vec<BrowserCookie>),
     /// The daemon refused or failed; the session is fine.
     Refused(String),
     /// The daemon refused a tool request with this error; the session is fine.
@@ -457,6 +481,8 @@ pub(crate) trait Link {
     fn request_access(&mut self, call: &AccessCall) -> std::result::Result<HolderReply, LinkLost>;
     /// Ask the holder's session for the accounts it may sign in as at `rp_id`.
     fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<HolderReply, LinkLost>;
+    /// Ask the holder's session for the cookies its browser would send to `url`.
+    fn cookies(&mut self, url: &str) -> std::result::Result<HolderReply, LinkLost>;
     /// Without blocking: whether the holder went away (`Closed`) or spoke unasked (`Broken`)
     /// since the last request.
     fn lost(&mut self) -> Option<LinkLost>;
@@ -568,6 +594,20 @@ impl<D: Daemon> SessionKeeper<D> {
         }
     }
 
+    /// The cookies the current session's browser would send to `url`. The daemon's refusal is the
+    /// inner error.
+    pub(crate) fn cookies(
+        &mut self,
+        url: &str,
+    ) -> std::result::Result<std::result::Result<Vec<BrowserCookie>, ProtocolError>, EnsureError>
+    {
+        match self.dispatch(&mut |link| link.cookies(url))? {
+            HolderReply::Cookies(cookies) => Ok(Ok(cookies)),
+            HolderReply::Rejected(error) => Ok(Err(error)),
+            _ => Err(unexpected_reply()),
+        }
+    }
+
     /// Run `request` on the current session's link; a lost link is resolved (and the session
     /// re-established when the daemon's answers say so) exactly as for an ensure.
     fn dispatch(
@@ -589,6 +629,7 @@ impl<D: Daemon> SessionKeeper<D> {
                         reply @ (HolderReply::Endpoint(_)
                         | HolderReply::Access(_)
                         | HolderReply::Accounts(_)
+                        | HolderReply::Cookies(_)
                         | HolderReply::Rejected(_)),
                     ) => {
                         if matches!(reply, HolderReply::Endpoint(_)) {
@@ -1082,6 +1123,7 @@ impl Link for HolderLink {
             HolderMessage::Hello { .. }
             | HolderMessage::AccessRequest { .. }
             | HolderMessage::Accounts { .. }
+            | HolderMessage::Cookies { .. }
             | HolderMessage::Rejected { .. } => Err(LinkLost::Broken),
         }
     }
@@ -1105,6 +1147,7 @@ impl Link for HolderLink {
             HolderMessage::Failed { message, .. } => Ok(HolderReply::Refused(message)),
             HolderMessage::Hello { .. }
             | HolderMessage::Ensured { .. }
+            | HolderMessage::Cookies { .. }
             | HolderMessage::Accounts { .. } => Err(LinkLost::Broken),
         }
     }
@@ -1124,6 +1167,26 @@ impl Link for HolderLink {
             HolderMessage::Failed { message, .. } => Ok(HolderReply::Refused(message)),
             HolderMessage::Hello { .. }
             | HolderMessage::Ensured { .. }
+            | HolderMessage::Cookies { .. }
+            | HolderMessage::AccessRequest { .. } => Err(LinkLost::Broken),
+        }
+    }
+
+    fn cookies(&mut self, url: &str) -> std::result::Result<HolderReply, LinkLost> {
+        let request = HolderRequest::Cookies {
+            url: url.to_string(),
+        };
+        match self.exchange(&request, ACCESS_MARGIN)? {
+            HolderMessage::Cookies { cookies } => Ok(HolderReply::Cookies(cookies)),
+            HolderMessage::Rejected { error } => Ok(HolderReply::Rejected(error)),
+            HolderMessage::Failed {
+                message,
+                session_gone: true,
+            } => Ok(HolderReply::SessionGone(message)),
+            HolderMessage::Failed { message, .. } => Ok(HolderReply::Refused(message)),
+            HolderMessage::Hello { .. }
+            | HolderMessage::Ensured { .. }
+            | HolderMessage::Accounts { .. }
             | HolderMessage::AccessRequest { .. } => Err(LinkLost::Broken),
         }
     }
@@ -1246,10 +1309,8 @@ pub(super) fn run_playwright(
                 keeper: Arc::clone(&keeper),
             }) as Arc<dyn AccessTool>
         }),
-        scrape: SignedInScrape::configured(profile, move || {
-            lock(&for_scrape).ensure().map_err(|e| e.message)
-        })
-        .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
+        scrape: SignedInScrape::configured(profile, KeeperTool { keeper: for_scrape })
+            .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
     };
     let result = supervise(child_command, executable, &keeper, tools.any());
     drop(bootstrap);
@@ -1259,6 +1320,19 @@ pub(super) fn run_playwright(
 /// `passless_request_access` through the wrapper's own principal session (its holder).
 struct KeeperTool {
     keeper: Arc<Mutex<SessionKeeper<AdminDaemon>>>,
+}
+
+impl SignedInBrowser for KeeperTool {
+    fn endpoint(&self) -> std::result::Result<String, String> {
+        lock(&self.keeper).ensure().map_err(|e| e.message)
+    }
+
+    fn cookies(&self, url: &str) -> std::result::Result<Vec<BrowserCookie>, String> {
+        lock(&self.keeper)
+            .cookies(url)
+            .map_err(|e| e.message)?
+            .map_err(|e| e.message)
+    }
 }
 
 impl AccessTool for KeeperTool {
@@ -1542,6 +1616,18 @@ mod tests {
                     total: 0,
                 }))
             })
+        }
+
+        fn cookies(&mut self, url: &str) -> std::result::Result<HolderReply, LinkLost> {
+            lock(&self.journal)
+                .calls
+                .push(format!("cookies@{}:{url}", self.session));
+            if self.gone.load(Ordering::SeqCst) {
+                return Err(LinkLost::Closed);
+            }
+            self.replies
+                .pop_front()
+                .unwrap_or_else(|| Ok(HolderReply::Cookies(Vec::new())))
         }
 
         fn lost(&mut self) -> Option<LinkLost> {
@@ -1957,20 +2043,21 @@ mod tests {
         assert_eq!(lock(&journal).launched, [1]);
     }
 
-    /// A refusal (pipe mode, a held port) keeps the session; the message is the daemon's.
+    /// A refusal (a shared pipe-mode browser, a held port) keeps the session; the message is the
+    /// daemon's.
     #[test]
     fn a_refusal_keeps_the_session() {
         let journal = Arc::new(Mutex::new(Journal::default()));
         let mut daemon = FakeDaemon::new(&journal);
         daemon.replies.push_back(Ok(HolderReply::Refused(
-            "protocol error: Playwright browser discovery requires browser_cdp_expose = 'port'"
-                .into(),
+            "protocol error: an MCP server cannot use a browser that sessions share".into(),
         )));
         let mut keeper = SessionKeeper::start(daemon, LOST_GRACE).unwrap_or_else(|_| panic!());
         let err = keeper.ensure().unwrap_err();
         assert_eq!(err.class, None, "classified from the daemon's text");
         assert!(
-            err.message.contains("requires browser_cdp_expose"),
+            err.message
+                .contains("cannot use a browser that sessions share"),
             "{err:?}"
         );
         assert_eq!(keeper.state_name(), "live");
@@ -2432,6 +2519,11 @@ mod tests {
         let json = serde_json::to_string(&list).unwrap();
         assert_eq!(json, r#"{"list_accounts":{"rp_id":"example.org"}}"#);
         assert_eq!(serde_json::from_str::<HolderRequest>(&json).unwrap(), list);
+        let cookies = HolderRequest::Cookies {
+            url: "https://example.org/".into(),
+        };
+        let json = serde_json::to_string(&cookies).unwrap();
+        assert_eq!(json, r#"{"cookies":{"url":"https://example.org/"}}"#);
         for bad in [
             r#"{"request_access":{"rp_id":"a.b","action":"authenticate","extra":1}}"#,
             r#"{"request_access":{"action":"authenticate"}}"#,
@@ -2439,6 +2531,40 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<HolderRequest>(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The daemon's cookies, or its refusal, which keeps the session; a lost link renews it.
+    #[test]
+    fn cookies_come_from_the_current_session() {
+        let journal = Arc::new(Mutex::new(Journal::default()));
+        let mut daemon = FakeDaemon::new(&journal);
+        let cookie = BrowserCookie {
+            name: "sid".into(),
+            value: "1".into(),
+        };
+        daemon
+            .replies
+            .push_back(Ok(HolderReply::Cookies(vec![cookie.clone()])));
+        daemon
+            .replies
+            .push_back(Ok(HolderReply::Rejected(ProtocolError::new(
+                ErrorCode::Forbidden,
+                "not in [agents.firecrawl]",
+                RecommendedAction::FixRequest,
+            ))));
+        let mut keeper = SessionKeeper::start(daemon, LOST_GRACE).unwrap_or_else(|_| panic!());
+        let url = "https://example.org/";
+        assert_eq!(keeper.cookies(url).unwrap().unwrap(), [cookie]);
+        let refused = keeper.cookies(url).unwrap().unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Forbidden);
+        assert_eq!(keeper.state_name(), "live");
+        assert_eq!(lock(&journal).calls.len(), 2);
+        assert!(
+            lock(&journal)
+                .calls
+                .iter()
+                .all(|call| call.starts_with("cookies@") && call.ends_with(url))
+        );
     }
 
     /// A holder of protocol 1 (an older passless under a running MCP server, or the reverse) is

@@ -67,7 +67,7 @@ fn project_with(content: &str, mode: u32) -> (TempDir, PathBuf) {
 // ---- profile selection ------------------------------------------------------------------------
 
 #[test]
-fn a_requested_profile_must_exist_and_expose_a_port() {
+fn a_requested_profile_must_exist_and_have_a_browser_for_one_client() {
     let cfg = config(&format!(
         "{}{}",
         profile("agent", Some("port")),
@@ -81,15 +81,26 @@ fn a_requested_profile_must_exist_and_expose_a_port() {
         "{missing}"
     );
 
-    // The default is pipe mode: the adapters refuse it, so the installer does too.
-    let pipe = select_profile(Some(&cfg), Some("hardened")).unwrap_err();
-    assert!(
-        pipe.contains("browser_cdp_expose = \"pipe\"") && pipe.contains("\"port\""),
-        "{pipe}"
+    // The default is pipe mode: the daemon's relay serves it.
+    assert_eq!(
+        select_profile(Some(&cfg), Some("hardened")).unwrap(),
+        "hardened"
     );
 
-    let explicit_pipe = config(&profile("p", Some("pipe")));
-    assert!(select_profile(Some(&explicit_pipe), Some("p")).is_err());
+    // But not a browser that sessions share: the relay has one client.
+    let shared = |expose| {
+        config(&format!(
+            "{}browser_scope = \"profile\"\n",
+            profile("p", Some(expose))
+        ))
+    };
+    let refused = select_profile(Some(&shared("pipe")), Some("p")).unwrap_err();
+    assert!(
+        refused.contains("browser_scope = \"profile\"") && refused.contains("\"port\""),
+        "{refused}"
+    );
+    assert!(select_profile(Some(&shared("pipe")), None).is_err());
+    assert!(select_profile(Some(&shared("port")), Some("p")).is_ok());
 }
 
 #[test]
@@ -113,12 +124,12 @@ fn without_a_profile_the_only_usable_one_is_chosen() {
     let err = select_profile(Some(&many), None).unwrap_err();
     assert!(err.contains("a, b") && err.contains("--profile"), "{err}");
 
-    let none_usable = config(&profile("hardened", None));
-    let err = select_profile(Some(&none_usable), None).unwrap_err();
-    assert!(
-        err.contains("no configured agent profile uses") && err.contains("hardened"),
-        "{err}"
-    );
+    // Without a port-mode profile the only pipe-mode one is taken; of several, none.
+    let pipe = config(&profile("hardened", None));
+    assert_eq!(select_profile(Some(&pipe), None).unwrap(), "hardened");
+    let pipes = config(&format!("{}{}", profile("a", None), profile("b", None)));
+    let err = select_profile(Some(&pipes), None).unwrap_err();
+    assert!(err.contains("a, b") && err.contains("--profile"), "{err}");
 }
 
 #[test]

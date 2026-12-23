@@ -7,13 +7,13 @@ use std::sync::Arc;
 use passless_core::agent::protocol::{
     ErrorCode, PrincipalRequest, PrincipalResponse, ProtocolError, RecommendedAction,
 };
-use passless_core::agent::{AgentConfig, BrowserScope, ProfileId};
+use passless_core::agent::{AgentConfig, BrowserCookie, BrowserScope, ProfileId};
 use passless_core::{Error, Result};
 
 use crate::agent::cdp_bootstrap::CdpBootstrap;
 use crate::agent::client::{ClientError, PrincipalClient, resolve_runtime_base};
 
-use super::firecrawl::SignedInScrape;
+use super::firecrawl::{SignedInBrowser, SignedInScrape};
 use super::mcp_relay::{AccessCall, AccessTool, AccountsResult, ScrapeTool, ToolResult, Tools};
 
 /// How often the adapters check that the browser they were given is still there.
@@ -57,16 +57,18 @@ pub(super) fn run_as_principal(
     let child_command = server_command(profile, command, &bootstrap.endpoint(), &token, true);
     // This process is the principal session: with the opt-in flag it relays the client's stdio and
     // asks the daemon itself (the capability never reaches the server, which has none).
-    let for_scrape = profile.to_string();
     let tools = Tools {
         access: with_access_tool.then(|| {
             Arc::new(SessionTool {
                 profile: profile.to_string(),
             }) as Arc<dyn AccessTool>
         }),
-        scrape: SignedInScrape::configured(profile, move || {
-            ensure_browser(&for_scrape, None, false).map(|(endpoint, _)| endpoint)
-        })
+        scrape: SignedInScrape::configured(
+            profile,
+            SessionTool {
+                profile: profile.to_string(),
+            },
+        )
         .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
     };
     let result = supervise_watching(
@@ -80,9 +82,28 @@ pub(super) fn run_as_principal(
     result
 }
 
-/// `passless_request_access` through the principal session this process runs in.
+/// The relay's tools through the principal session this process runs in.
 struct SessionTool {
     profile: String,
+}
+
+impl SignedInBrowser for SessionTool {
+    fn endpoint(&self) -> std::result::Result<String, String> {
+        ensure_browser(&self.profile, None, false).map(|(endpoint, _)| endpoint)
+    }
+
+    fn cookies(&self, url: &str) -> std::result::Result<Vec<BrowserCookie>, String> {
+        let base = resolve_runtime_base().map_err(|e| e.to_string())?;
+        let mut client =
+            PrincipalClient::connect_launched(&base, &self.profile).map_err(|e| e.to_string())?;
+        let url = url.to_string();
+        match client.request(PrincipalRequest::BrowserCookies { url }) {
+            Ok(PrincipalResponse::BrowserCookies { cookies }) => Ok(cookies),
+            Ok(_) => Err("agent returned an unexpected BrowserCookies response".to_string()),
+            Err(ClientError::Protocol(error)) => Err(error.message),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 impl AccessTool for SessionTool {
@@ -285,8 +306,8 @@ fn ensure_browser(
         .request(PrincipalRequest::EnsureBrowser {
             headed,
             start_url: start_url.map(ToOwned::to_owned),
-            // The bootstrap hands out an endpoint, which a pipe-mode browser has none of: the
-            // daemon refuses before it starts a browser nobody could reach.
+            // The bootstrap hands out an endpoint: the browser's own, or the daemon's relay for a
+            // pipe-mode browser.
             direct_cdp: true,
         })
         .map_err(|e| e.to_string())?;

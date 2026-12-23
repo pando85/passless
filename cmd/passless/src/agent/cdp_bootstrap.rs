@@ -70,9 +70,9 @@ const UNAVAILABLE_PATH: &str = "/passless/unavailable/";
 ///
 /// This is deliberately *not* a CDP proxy. `/json/version` authenticates the caller,
 /// lazily asks the Passless agent to ensure the managed browser exists, and returns the
-/// browser's real websocket endpoint. All CDP traffic subsequently flows directly from
-/// Playwright to Chromium, which is why this integration is only valid for Passless'
-/// explicitly trusted `browser_cdp_expose = "port"` mode.
+/// websocket endpoint the daemon gave: the browser's own with `browser_cdp_expose = "port"`,
+/// which is only for agents that are trusted, or in pipe mode the daemon's relay, which
+/// filters (`cdp_relay.rs`).
 ///
 /// When no browser can be ensured, `/json/version` answers with a `webSocketDebuggerUrl` on this
 /// listener, `/passless/unavailable/<class>`, and that path answers every authenticated request,
@@ -398,7 +398,7 @@ fn classify_ensure_error(error: &str) -> (&'static str, &'static str) {
     } else if has("denied")
         || has("not allowed")
         || has("refused")
-        || has("requires browser_cdp_expose")
+        || has("cannot use a browser that sessions share")
     {
         "refused"
     } else {
@@ -586,7 +586,11 @@ fn valid_loopback_ws_endpoint(endpoint: &str) -> bool {
     let Some((authority, path)) = rest.split_once('/') else {
         return false;
     };
-    if !path.starts_with("devtools/browser/") || path.len() <= "devtools/browser/".len() {
+    // The browser's own, or the daemon's relay.
+    if !["devtools/browser/", "passless/"]
+        .iter()
+        .any(|prefix| path.strip_prefix(prefix).is_some_and(|id| !id.is_empty()))
+    {
         return false;
     }
     authority
@@ -683,12 +687,18 @@ mod tests {
         assert!(valid_loopback_ws_endpoint(
             "ws://127.0.0.1:43871/devtools/browser/uuid"
         ));
+        // The daemon's relay.
+        assert!(valid_loopback_ws_endpoint(
+            "ws://127.0.0.1:43871/passless/secret"
+        ));
         for bad in [
             "ws://[::1]:9333/devtools/browser/uuid",
             "ws://localhost:9333/devtools/browser/uuid",
             "ws://127.0.0.1:0/devtools/browser/uuid",
             "ws://127.0.0.1:9333/devtools/page/uuid",
             "ws://127.0.0.1:9333/devtools/browser/",
+            "ws://127.0.0.1:9333/passless/",
+            "ws://[::1]:9333/passless/secret",
         ] {
             assert!(!valid_loopback_ws_endpoint(bad), "{bad}");
         }
@@ -817,8 +827,8 @@ mod tests {
         assert_eq!(class("policy denied"), "refused");
         assert_eq!(
             class(
-                "protocol error: Playwright browser discovery requires browser_cdp_expose = \
-                 'port' (trusted agents only); in pipe mode run `passless agent browser`"
+                "protocol error: an MCP server cannot use a browser that sessions share \
+                 (browser_scope = 'profile') in pipe mode"
             ),
             "refused"
         );
@@ -829,19 +839,11 @@ mod tests {
     /// 503 body deliberately does not carry.
     #[test]
     fn the_wrapper_stderr_line_carries_the_documented_refusal() {
-        let refusal = "protocol error: Playwright browser discovery requires browser_cdp_expose = \
-                       'port' (trusted agents only); in pipe mode run `passless agent browser` \
-                       and drive the browser with `passless agent browser-control`";
+        let refusal = "protocol error: an MCP server cannot use a browser that sessions share \
+                       (browser_scope = 'profile') in pipe mode, where a browser has one CDP client";
         let (class, _hint) = classify_ensure_error(refusal);
         let line = bootstrap_failure_message(class, refusal);
-        assert!(
-            line.contains("requires browser_cdp_expose = 'port'"),
-            "{line}"
-        );
-        assert!(
-            line.contains("in pipe mode run `passless agent browser`"),
-            "{line}"
-        );
+        assert!(line.contains(refusal), "{line}");
         assert!(line.contains("(refused)"), "{line}");
     }
 

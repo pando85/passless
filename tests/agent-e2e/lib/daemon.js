@@ -49,7 +49,7 @@ function tomlValue(v) {
  * @param {boolean} [o.noBrowserCommand]  write no `browser_command` (the daemon chooses the browser)
  * @param {string} [o.browserScope]  `browser_scope` of every profile (default "profile", see below)
  * @param {'port'|'pipe'} [o.expose]  the attach mode of every profile that does not pin one (default `port`)
- * Per profile: `max_granted_rules`, `cdpExpose` (`'pipe'` or `'port'`; default `o.expose`), `cdpPort` (a fixed
+ * Per profile: `max_granted_rules`, `browserScope`, `cdpExpose` (`'pipe'` or `'port'`; default `o.expose`), `cdpPort` (a fixed
  * `browser_cdp_port` in port mode; default 0, ephemeral).
  */
 function renderConfig(env, o) {
@@ -77,7 +77,7 @@ function renderConfig(env, o) {
     // fixed in P10 (PR_SET_PDEATHSIG follows the thread that forked the browser, which was the short-lived IPC
     // handler thread). The daemon now forks browsers on a long-lived launcher thread; E2E-46/session-scope runs
     // `browserScope: 'session'` as the B1 regression.
-    b.push(`browser_scope = ${q(o.browserScope || 'profile')}`);
+    b.push(`browser_scope = ${q(p.browserScope || o.browserScope || 'profile')}`);
     // Pipe mode (the ADR's default): CDP only through the daemon's `browser-control` (lib/pipe-driver.js drives it). Port
     // mode is what the Playwright-driven scenarios connect to. A profile may pin its own (E2E-52); else the run's axis.
     if ((p.cdpExpose || o.expose) === 'pipe') b.push('browser_cdp_expose = "pipe"');

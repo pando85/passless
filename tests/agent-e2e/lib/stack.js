@@ -69,7 +69,8 @@ async function createStack(label, variant, o) {
       limits: o.limits,
       agents: o.agents,
       vault: stack.vault && stack.vault.config,
-      browserScope: o.browserScope,
+      // An MCP server in pipe mode has the browser to itself (the relay serves one client).
+      browserScope: o.browserScope || (variant.relay && variant.expose === 'pipe' ? 'session' : undefined),
       noBrowserCommand: o.noBrowserCommand,
       agentsOnly: o.agentsOnly,
       browserExe: variant.browser.exe,

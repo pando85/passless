@@ -12,10 +12,9 @@ const selectedPageId = res => {
 
 // Catalogue E2E-36: chrome-devtools-mcp through `passless agent mcp chrome-devtools`, including `isolatedContext` (a page in
 // a browser context of its own, created over CDP). The adapter ensures the browser first and runs
-// `npx --yes chrome-devtools-mcp --browserUrl http://127.0.0.1:<port>`: puppeteer cannot send the bootstrap's bearer header, so
+// `npx --yes chrome-devtools-mcp --browserUrl http://127.0.0.1:<port>` (in pipe mode `--wsEndpoint` with the relay's URL): puppeteer cannot send the bootstrap's bearer header, so
 // discovery cannot be lazy and authenticated here.
-// Port-only: chrome-devtools-mcp needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-36', title: 'chrome-devtools-mcp via `agent mcp chrome-devtools`, including isolatedContext', ci: false }, async ctx => {
+scenario({ id: 'E2E-36', exposeModes: ['port', 'pipe'], relay: true, title: 'chrome-devtools-mcp via `agent mcp chrome-devtools`, including isolatedContext', ci: false }, async ctx => {
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' } },
     profiles: { agent: { mode: 'same-user', rules: [{ rp: 'rp-a.test', authenticate: 'allow', register: 'deny' }] } },
@@ -42,13 +41,17 @@ scenario({ id: 'E2E-36', title: 'chrome-devtools-mcp via `agent mcp chrome-devto
 
   await assertAgentAllowed(stack, { rpId: 'rp-a.test', n: 2 });
   assertNoNotification(stack);
+  const [argv] = mcp.npxCalls();
+  assert.deepEqual(argv.slice(0, 2), ['--yes', 'chrome-devtools-mcp']);
+  if (stack.exposeOf('agent') === 'pipe') {
+    assert.match(argv[argv.indexOf('--wsEndpoint') + 1], /^ws:\/\/127\.0\.0\.1:\d+\/passless\/[\w-]{43}$/, "the daemon's relay");
+    return;
+  }
   const b = await stack.launch('agent');
   const cdp = await b.browser.newBrowserCDPSession();
   const { browserContextIds } = await cdp.send('Target.getBrowserContexts');
   assert.ok(browserContextIds.length >= 1, `new_page isolatedContext created no browser context: ${JSON.stringify(browserContextIds)}`);
   await cdp.detach();
 
-  const [argv] = mcp.npxCalls();
-  assert.deepEqual(argv.slice(0, 2), ['--yes', 'chrome-devtools-mcp']);
   assert.match(argv[argv.indexOf('--browserUrl') + 1], /^http:\/\/127\.0\.0\.1:\d+$/);
 });

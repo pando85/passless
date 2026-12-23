@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener};
 
 /// The address of a listening TCP socket on the port in question, as far as reaching it through
 /// `127.0.0.1` is concerned.
@@ -42,6 +42,7 @@ pub(crate) struct Listener {
 }
 
 const TCP_LISTEN: &str = "0A";
+const TCP_ESTABLISHED: &str = "01";
 
 /// The listening sockets on `port` in one `/proc/net/tcp` (`v6 = false`) or `/proc/net/tcp6`
 /// table. Malformed lines are skipped.
@@ -70,6 +71,55 @@ pub(crate) fn parse_listeners(table: &str, v6: bool, port: u16) -> Vec<Listener>
             })
         })
         .collect()
+}
+
+/// The socket inode of the established connection from `local` to `remote` in a `/proc/net/tcp`
+/// table: the end that `local` names.
+fn parse_connection(table: &str, local: SocketAddrV4, remote: SocketAddrV4) -> Option<u64> {
+    let is = |field: &str, address: SocketAddrV4| {
+        field.split_once(':').is_some_and(|(ip, port)| {
+            parse_v4(ip) == Some(*address.ip())
+                && u16::from_str_radix(port, 16) == Ok(address.port())
+        })
+    };
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10
+            || fields[3] != TCP_ESTABLISHED
+            || !is(fields[1], local)
+            || !is(fields[2], remote)
+        {
+            return None;
+        }
+        fields[9].parse().ok().filter(|inode| *inode != 0)
+    })
+}
+
+/// Whether the client end of a loopback connection (`client` to `server`) is held by one of the
+/// process trees rooted at `roots`. The CDP relay asks before it serves a client. An address that
+/// cannot be found, or a process whose descriptors cannot be read, is a refusal.
+pub(crate) fn check_client_process(
+    client: SocketAddr,
+    server: SocketAddr,
+    roots: &[u32],
+) -> Result<(), String> {
+    let (SocketAddr::V4(client), SocketAddr::V4(server)) = (client, server) else {
+        return Err("it does not connect over IPv4 loopback".to_string());
+    };
+    let table = fs::read_to_string("/proc/net/tcp")
+        .map_err(|e| format!("/proc/net/tcp cannot be read: {e}"))?;
+    let inode =
+        parse_connection(&table, client, server).ok_or("its connection is not in /proc/net/tcp")?;
+    let held = roots.iter().any(|root| {
+        socket_inodes_of_all(&process_tree(*root))
+            .0
+            .contains(&inode)
+    });
+    if held {
+        Ok(())
+    } else {
+        Err("it does not belong to the principal session that owns the browser".to_string())
+    }
 }
 
 /// The kernel prints each 32-bit word of the address as the hex of its in-memory (network order)
@@ -536,5 +586,45 @@ mod tests {
         assert_eq!(tree[0], root);
         assert!(tree.len() >= 2, "{tree:?}");
         assert!(!tree.contains(&std::process::id()));
+    }
+
+    #[test]
+    fn a_client_is_known_by_the_process_that_holds_its_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(server).unwrap();
+        let (_accepted, peer) = listener.accept().unwrap();
+        let own = std::process::id();
+        assert_eq!(check_client_process(peer, server, &[own]), Ok(()));
+        // Another process tree does not hold it, nor does nobody.
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let refused = check_client_process(peer, server, &[other.id()]);
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(refused.unwrap_err().contains("does not belong"));
+        assert!(check_client_process(peer, server, &[]).is_err());
+        // An address without a connection, and the other end of this one.
+        let nobody = SocketAddr::from(([127, 0, 0, 1], 1));
+        assert!(check_client_process(nobody, server, &[own]).is_err());
+        drop(client);
+    }
+
+    #[test]
+    fn a_connection_is_found_by_both_its_addresses() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: 0100007F:1F90 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 11 1\n\
+             1: 0100007F:9C40 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 12 1\n\
+             2: 0100007F:9C41 0100007F:1F90 06 00000000:00000000 00:00000000 00000000  1000        0 13 1\n\
+             3: 0100007F:9C42 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 0 1\n";
+        let at = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        assert_eq!(parse_connection(table, at(40000), at(8080)), Some(12));
+        assert_eq!(parse_connection(table, at(8080), at(40000)), Some(11));
+        // Not established, without an inode, or to another port.
+        assert_eq!(parse_connection(table, at(40001), at(8080)), None);
+        assert_eq!(parse_connection(table, at(40002), at(8080)), None);
+        assert_eq!(parse_connection(table, at(40000), at(8081)), None);
     }
 }

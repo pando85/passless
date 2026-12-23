@@ -1828,8 +1828,8 @@ pub enum McpAdapter {
     /// replaced). With `--user` on Claude Code, entries kept per project by `claude mcp add`
     /// (local scope, in `projects.<path>.mcpServers`) are rewritten too. The default is a dry run
     /// that prints a diff; `--yes` writes, after saving a backup.
-    /// The profile is the global `--profile`: required unless exactly one usable profile (with
-    /// `browser_cdp_expose = "port"`) is configured.
+    /// The profile is the global `--profile`. Without it, the only profile with
+    /// `browser_cdp_expose = "port"` is taken, or when there is none, the only profile.
     Install {
         /// The MCP client whose configuration to change
         #[arg(long, value_enum, value_name = "CLIENT")]

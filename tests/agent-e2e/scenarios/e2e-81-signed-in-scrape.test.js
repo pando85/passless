@@ -15,7 +15,6 @@ const { waitFor } = require('../lib/helpers');
 //   listed    without `--with-access-tool`, because `[agents.firecrawl]` is configured
 //   refused   before the sign-in; at a site outside `sites`; at a loopback URL (by the gateway): nothing reaches Firecrawl
 //   signed in the private page as text, the cookie only at Firecrawl, `zeroDataRetention` asked for
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses.
 const TOOL = 'passless_scrape';
 
 /** A stand-in for Firecrawl's `POST /v2/scrape` in front of `rps` (by host). */
@@ -40,7 +39,7 @@ async function startFirecrawl(rps) {
   return { calls, url: `http://127.0.0.1:${server.address().port}`, stop: () => { server.closeAllConnections(); server.close(); } };
 }
 
-scenario({ id: 'E2E-81', title: 'passless_scrape: a page behind a passkey sign-in is read through Firecrawl, and the agent never sees the session', ci: true, timeoutMs: 240000 }, async ctx => {
+scenario({ id: 'E2E-81', exposeModes: ['port', 'pipe'], relay: true, title: 'passless_scrape: a page behind a passkey sign-in is read through Firecrawl, and the agent never sees the session', ci: true, timeoutMs: 240000 }, async ctx => {
   const rps = [];
   const firecrawl = await startFirecrawl(rps);
   try {

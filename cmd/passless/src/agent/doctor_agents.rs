@@ -303,18 +303,10 @@ pub fn config_checks(
     }
 }
 
-/// The profile `agent mcp install` is suggested with: the only profile that exposes a CDP port.
+/// The profile `agent mcp install` is suggested with: the one it takes without `--profile`.
 fn suggested_profile(config: &AgentConfig) -> String {
-    let ports: Vec<&String> = config
-        .profiles
-        .iter()
-        .filter(|(_, profile)| {
-            profile.browser_cdp_expose == Some(passless_core::agent::config::CdpExposeMode::Port)
-        })
-        .map(|(name, _)| name)
-        .collect();
-    match ports.as_slice() {
-        [only] => (*only).clone(),
+    match config.mcp_profiles().as_slice() {
+        [only] => (*only).to_string(),
         _ => "<profile>".to_string(),
     }
 }
@@ -455,14 +447,9 @@ fn mcp_target_checks(
                 Kind::Wrapped { profile, .. } => {
                     let problem = profile.as_deref().and_then(|p| match config.profiles.get(p) {
                         None => Some(format!("profile '{p}' is not configured")),
-                        Some(cfg)
-                            if cfg.browser_cdp_expose
-                                != Some(passless_core::agent::config::CdpExposeMode::Port) =>
-                        {
-                            Some(format!(
-                                "profile '{p}' is not browser_cdp_expose = \"port\", which the adapters need"
-                            ))
-                        }
+                        Some(cfg) if !cfg.serves_mcp() => Some(format!(
+                            "profile '{p}' shares one browser among sessions (browser_scope = \"profile\"), which the adapters can use only with browser_cdp_expose = \"port\""
+                        )),
                         Some(_) => None,
                     });
                     match problem {

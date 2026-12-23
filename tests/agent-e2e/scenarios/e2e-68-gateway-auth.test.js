@@ -31,8 +31,7 @@ function assertUnauthorized(res, what) {
 //   everything under it (wrapper, Playwright MCP server, principal session, browser; the daemon audits the lease's end);
 //   the other token's session is unaffected. The gateway audits the refusals and `session_end` `token_revoked`, and never
 //   writes a token.
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-68', title: 'raa-gateway: bearer tokens, token-bound sessions, revocation ends the live session', ci: true, timeoutMs: 180000 }, async ctx => {
+scenario({ id: 'E2E-68', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: bearer tokens, token-bound sessions, revocation ends the live session', ci: true, timeoutMs: 180000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const gw = await stack.gateway({ tokens: [{ id: 'agent1', profile: 'remote' }, { id: 'agent2', profile: 'remote' }] });
   assert.deepEqual(gw.list().map(t => [t.id, t.profile]), [['agent1', 'remote'], ['agent2', 'remote']]);

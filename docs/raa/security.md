@@ -22,7 +22,10 @@ Inside the container:
   no security key, and the container cannot sign for a browser outside it.
 - **The browser's DevTools port** (`browser_cdp_expose = "port"`) is bound to 127.0.0.1 inside the
   container. Do not publish it, and see [the browser's own endpoints](#the-browsers-own-endpoints)
-  for why the agent's browser must not reach it either.
+  for why the agent's browser must not reach it either. With `browser_cdp_expose = "pipe"` in the
+  profile the browser opens no such port: the MCP servers reach it through the daemon's filtering
+  [relay](../agents/browser-tools.md#pipe-mode), which refuses every other process and every request
+  of a web page. `port` stays the setting of the image for now.
 
 The compose file runs the container with no capabilities, `no-new-privileges`, a read-only root
 file system and a seccomp profile that adds only what Chromium's sandbox needs. Only Caddy publishes

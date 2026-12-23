@@ -15,8 +15,7 @@ const REFUSED = -32602;
 // address, `localhost`, link-local and non-http schemes is refused with -32602 before the call reaches Playwright MCP, so
 // no browser starts, the listener sees nothing, and the gateway audits a `refusal` with outcome `url_refused` (never the
 // URL). `browser_tabs` with a URL is checked the same way. A navigation to the RP still works afterwards.
-// Port-only: Playwright MCP needs a CDP endpoint (ADR 0014 §4.3).
-scenario({ id: 'E2E-77', title: 'raa-gateway: navigation to loopback, link-local or non-http URLs is refused', ci: true, timeoutMs: 180000 }, async ctx => {
+scenario({ id: 'E2E-77', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: navigation to loopback, link-local or non-http URLs is refused', ci: true, timeoutMs: 180000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const hits = [];
   const local = http.createServer((req, res) => { hits.push(req.url); res.end('local service'); });

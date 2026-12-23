@@ -117,7 +117,7 @@ repository that is yours alone (it writes your `passless` path and profile into 
 `--user` also rewrites the entries `claude mcp add` keeps per project (local scope). The entry keeps its
 name, other keys and package spec; compatible flags (`--isolated`, `--viewport-size`, ...) pass through, and flags
 that choose or attach a browser (`--browser`, `--headless`, `--user-data-dir`, ...) are dropped with a
-note. The profile needs `browser_cdp_expose = "port"`. Details: [Browser
+note. The profile works in port mode, or in pipe mode with `browser_scope = "session"`. Details: [Browser
 tools](browser-tools.md#switching-from-a-plain-playwright-mcp).
 
 The design record is [ADR 0014](../decisions/0014-agent-delegation.md#6-policy).

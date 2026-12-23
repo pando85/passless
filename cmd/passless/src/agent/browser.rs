@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json;
 
 use super::cdp_filter::{ExtensionCdpFilter, Inbound, RequestVerdict, TARGET_DENIED};
+use super::cdp_relay::{BrowserPipes, CdpRelay, DaemonChannel, RelayOptions};
 use super::containment::{ContainmentPlan, ContainmentPolicy, refuse_if_hidraw_accessible};
 use super::launcher::{
     DEFAULT_RLIMIT_CORE, HardenedChildSetup, bind_parent_death, cloexec_except,
@@ -651,6 +652,8 @@ pub enum CdpError {
     /// Another `browser-control` call of this lease is still waiting for its answer. The pipe is
     /// one stream: two calls would take each other's responses.
     Busy,
+    /// The browser is served to an MCP server through the relay, which owns the pipe.
+    Relayed,
 }
 
 impl fmt::Display for CdpError {
@@ -669,6 +672,11 @@ impl fmt::Display for CdpError {
             Self::Busy => write!(
                 f,
                 "another browser-control call of this browser is still running"
+            ),
+            Self::Relayed => write!(
+                f,
+                "this browser is driven by an MCP server (Playwright MCP or chrome-devtools-mcp); \
+                 use its tools"
             ),
         }
     }
@@ -802,6 +810,9 @@ pub struct BrowserLease {
     cdp_busy: bool,
     /// Keeps the agent's pipe-mode CDP traffic away from the Passless extension (review M3).
     cdp_filter: ExtensionCdpFilter,
+    /// Serves the browser to an MCP server (`cdp_relay.rs`). It owns the pipes, so `cdp` is `None`
+    /// while there is one, and it ends with the lease's browser.
+    relay: Option<CdpRelay>,
     pub child_reaped: bool,
     pub cdp_endpoint: Option<String>,
     pub start_url: Option<String>,
@@ -813,6 +824,14 @@ pub struct BrowserLease {
     /// The external principal of the principal session that launched the lease: every
     /// `browser_lease.*` record of the lease carries it (audit schema 7).
     external_principal: Option<ExternalPrincipal>,
+}
+
+impl BrowserLease {
+    /// The browser is gone: so are its pipes, and the relay that owned them.
+    fn close_cdp(&mut self) {
+        self.cdp = None;
+        self.relay = None;
+    }
 }
 
 /// What the manager tracks about a lease's WebAuthn interception (plan D6 layer 1). The readiness
@@ -1427,6 +1446,7 @@ impl BrowserProcessManager {
             cdp_read_buf: Vec::with_capacity(CDP_READ_BUF_SIZE),
             cdp_busy: false,
             cdp_filter: ExtensionCdpFilter::new(AGENT_EXTENSION_ID),
+            relay: None,
             child_reaped: false,
             cdp_endpoint: cdp_endpoint_url,
             start_url: if agent_endpoint.is_some() {
@@ -1556,7 +1576,7 @@ impl BrowserProcessManager {
 
         if !reverify_identity(pid, expected) {
             entry.child = None;
-            entry.cdp = None;
+            entry.close_cdp();
             return Ok(TerminateResult {
                 exit_status: None,
                 sigkill_sent: false,
@@ -1618,7 +1638,7 @@ impl BrowserProcessManager {
         }
 
         entry.child = None;
-        entry.cdp = None;
+        entry.close_cdp();
 
         Ok(TerminateResult {
             exit_status,
@@ -1742,8 +1762,79 @@ impl BrowserProcessManager {
         self.leases.get(lease_id).map(|l| l.cdp_endpoint.clone())
     }
 
+    /// Whether the daemon holds the lease's CDP pipes, itself or through its relay.
     pub fn lease_has_cdp_pipes(&self, lease_id: &BrowserLeaseId) -> Option<bool> {
-        self.leases.get(lease_id).map(|l| l.cdp.is_some())
+        self.leases
+            .get(lease_id)
+            .map(|l| l.cdp.is_some() || l.relay.as_ref().is_some_and(CdpRelay::is_running))
+    }
+
+    /// The endpoint of the lease's relay, started now if there is none yet: `options` says who may
+    /// connect. From then on `browser-control` is refused, because the relay owns the pipes.
+    /// Only for a caller that may have the endpoint: it is a secret.
+    pub fn serve_cdp_relay(
+        &mut self,
+        lease_id: &BrowserLeaseId,
+        options: impl FnOnce() -> RelayOptions,
+    ) -> Result<String, CdpError> {
+        let entry = self
+            .leases
+            .get_mut(lease_id)
+            .ok_or(CdpError::LeaseNotFound)?;
+        if entry.state.is_terminal() {
+            return Err(CdpError::BrowserExited);
+        }
+        if let Some(relay) = &entry.relay {
+            return if relay.is_running() {
+                Ok(relay.endpoint().to_string())
+            } else {
+                Err(CdpError::BrowserExited)
+            };
+        }
+        if entry.cdp_busy {
+            return Err(CdpError::Busy);
+        }
+        let failed = |e: io::Error| CdpError::WriteFailed(format!("CDP relay listener: {e}"));
+        let listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(failed)?;
+        let cdp = entry.cdp.take().ok_or(CdpError::NoCdpEndpoints)?;
+        let filter = std::mem::replace(
+            &mut entry.cdp_filter,
+            ExtensionCdpFilter::new(AGENT_EXTENSION_ID),
+        );
+        // Messages kept for `browser-control` have no reader any more.
+        entry.cdp_buffer.clear();
+        let relay = CdpRelay::start(
+            listener,
+            BrowserPipes {
+                to_browser: cdp.to_browser,
+                from_browser: cdp.from_browser,
+                unread: std::mem::take(&mut entry.cdp_read_buf),
+                filter,
+            },
+            options(),
+        )
+        .map_err(CdpError::WriteFailed)?;
+        let endpoint = relay.endpoint().to_string();
+        entry.relay = Some(relay);
+        Ok(endpoint)
+    }
+
+    /// Whether the lease's pipes belong to a relay.
+    pub fn lease_is_relayed(&self, lease_id: &BrowserLeaseId) -> bool {
+        self.leases
+            .get(lease_id)
+            .is_some_and(|lease| lease.relay.is_some())
+    }
+
+    /// The daemon's own way to a relayed browser, `None` when the lease has no running relay.
+    pub fn relay_channel(&self, lease_id: &BrowserLeaseId) -> Option<DaemonChannel> {
+        self.leases
+            .get(lease_id)
+            .filter(|lease| !lease.state.is_terminal())
+            .and_then(|lease| lease.relay.as_ref())
+            .filter(|relay| relay.is_running())
+            .map(CdpRelay::channel)
     }
 
     #[cfg(test)]
@@ -1937,6 +2028,9 @@ impl BrowserProcessManager {
                 interception.degraded_reported = degraded;
                 if let Err(e) = sync_cdp_endpoint_file(lease, !degraded) {
                     log::warn!("browser lease {}: {}", lease.id, e);
+                }
+                if let Some(relay) = &lease.relay {
+                    relay.set_suspended(degraded);
                 }
                 transitions.push(InterceptionTransition {
                     lease_id: lease.id.clone(),
@@ -2155,6 +2249,9 @@ impl BrowserProcessManager {
         if entry.state.is_terminal() {
             return Err(CdpError::BrowserExited);
         }
+        if entry.relay.is_some() {
+            return Err(CdpError::Relayed);
+        }
         let cdp = entry.cdp.as_ref().ok_or(CdpError::NoCdpEndpoints)?;
         if entry.cdp_busy {
             return Err(CdpError::Busy);
@@ -2258,7 +2355,7 @@ impl BrowserProcessManager {
                     let exit_code = status.code();
                     entry.child_reaped = true;
                     entry.child = None;
-                    entry.cdp = None;
+                    entry.close_cdp();
                     exited.push(BrowserExitInfo {
                         lease_id: lease_id.clone(),
                         pid,
@@ -2270,7 +2367,7 @@ impl BrowserProcessManager {
                     let pid = entry.manifest.pid;
                     entry.child_reaped = true;
                     entry.child = None;
-                    entry.cdp = None;
+                    entry.close_cdp();
                     exited.push(BrowserExitInfo {
                         lease_id: lease_id.clone(),
                         pid,

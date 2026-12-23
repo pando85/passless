@@ -5,9 +5,9 @@
 Passless starts and owns the browser: a managed Chromium with the interception extension, one per
 principal session. Your tool attaches to it over CDP. Never start a second browser: a browser the
 daemon did not start has no interception, and its WebAuthn calls go to whatever authenticator the
-browser finds. The recipes below need the profile to set `browser_cdp_expose = "port"` (see
-[Quick start](quick-start.md)); with the default `pipe` the browser has no endpoint and the agent
-drives it through `passless agent browser-control` ([Pipe mode](#pipe-mode)).
+browser finds. The two MCP servers work with any `browser_cdp_expose`; the other recipes below need
+`"port"` (see [Quick start](quick-start.md)), because with the default `pipe` the browser has no
+endpoint of its own ([Pipe mode](#pipe-mode)).
 
 The browser belongs to a principal session and closes when that session ends. A tool that runs
 inside the session (started by `passless agent run --profile P -- <command>`) can ask for the
@@ -33,9 +33,9 @@ passless agent mcp playwright --profile coding --print-config claude-code   # th
 ```
 
 The entry is named `playwright` (the name `agent mcp install` writes, so Claude Code's tools stay
-`mcp__playwright__*`; `chrome-devtools` for `--server chrome-devtools`). It is refused for a profile
-in pipe mode, as the adapters refuse it. Remove an old entry before pasting, or you will have two
-servers. The entry runs `passless agent mcp playwright --profile <name>`, which runs `npx --yes
+`mcp__playwright__*`; `chrome-devtools` for `--server chrome-devtools`). It is refused for a
+pipe-mode profile with `browser_scope = "profile"`, as the adapters refuse it ([Pipe
+mode](#pipe-mode)). Remove an old entry before pasting, or you will have two servers. The entry runs `passless agent mcp playwright --profile <name>`, which runs `npx --yes
 @playwright/mcp --cdp-endpoint <endpoint>` as its own child and starts a principal session for the
 profile, which answers Playwright MCP's discovery requests. The browser starts on the first
 discovery request from Playwright MCP, not when the server starts.
@@ -107,8 +107,8 @@ passless agent mcp install --client opencode --user --profile coding --yes    # 
   `enabled`, `timeout`) stay, and so does its package spec (as `--package`): an exact pin such as
   `@playwright/mcp@0.0.83` keeps the version, while `@latest` is only a tag that npx resolves again
   each time.
-- `--profile` is needed unless exactly one profile uses `browser_cdp_expose = "port"`. The profile
-  must exist and use port mode: the adapters refuse pipe mode.
+- Without `--profile`, the only profile with `browser_cdp_expose = "port"` is taken, or when there is
+  none, the only profile in pipe mode. A pipe-mode profile with `browser_scope = "profile"` is refused.
 - The wrapper runs `npx`, so `pnpm dlx`, `bunx` and `yarn dlx` entries become the same package through
   `npx` (an absolute `npx` path is kept as `--npx`).
 - Flags that suit an attached browser pass through after `--` (`--isolated`, `--viewport-size`,
@@ -350,12 +350,26 @@ that launches its own Chromium instead of attaching defeats Passless and gets no
 
 ## Pipe mode
 
-With `browser_cdp_expose = "pipe"` (the default) the daemon keeps the browser's CDP pipes: there is no
-endpoint, so Playwright, chrome-devtools-mcp, browser-use and the other tools above cannot attach, and
-`passless agent mcp ...` refuses the profile. Inside a principal session `passless agent browser`
-still starts the session's browser, waits for interception with `--wait`, and prints how to drive it
-(`--json` prints `endpoint: null` and a `control_command`; `--env` fails, there is nothing to export).
-The agent then sends each CDP command through the daemon:
+With `browser_cdp_expose = "pipe"` (the default) the daemon keeps the browser's CDP pipes: the browser
+opens no port, and every CDP message passes the daemon's filter.
+
+`passless agent mcp playwright` and `passless agent mcp chrome-devtools` work as in port mode. The
+daemon serves the browser to them through a relay on a loopback port, with a secret URL:
+
+- It serves one client, and only a process of the session that asked for the browser. So the profile
+  needs `browser_scope = "session"` (the default).
+- While an MCP server drives the browser, `browser-control` is refused.
+- What the filter refuses, such as the Passless extension or `chrome:` pages, fails in the MCP server
+  with an error and is audited. That includes `newCDPSession` in code for Playwright MCP's
+  `browser_run_code_unsafe`, because the filter allows no second session with the browser itself.
+- One message may have at most 64 MiB, which bounds a screenshot, a PDF or a trace.
+- `passless_scrape` reads the cookies through the daemon, with the site list of the daemon's
+  configuration and at most about 15 KiB of cookies for a page.
+
+Other tools (the Playwright library, browser-use) cannot attach. Inside a principal session
+`passless agent browser` starts the session's browser, waits for interception with `--wait`, and
+prints how to drive it (`--json` prints `endpoint: null` and a `control_command`; `--env` fails, there
+is nothing to export). The agent then sends each CDP command through the daemon:
 
 ```bash
 passless agent run --profile coding -- /bin/sh -c '
@@ -371,7 +385,7 @@ Every command is audited and the daemon's filter keeps the agent away from the P
 worker, `chrome-extension:` and `chrome:` URLs): see [Operations](operations.md#driving-a-pipe-mode-browser).
 Ordinary page CDP works: navigate (`Page.navigate`), evaluate (`Runtime.evaluate`), and
 the page's `navigator.credentials.get()` is signed on the agent path. A passkey login through
-`browser-control` is exercised by E2E-52. Use `port` for the tools above, accepting that the agent
+`browser-control` is exercised by E2E-52. Use `port` for the other tools, accepting that the agent
 then holds an unmediated CDP connection ([Containment](containment.md#cdp-port-mode)).
 
 ## Limits
