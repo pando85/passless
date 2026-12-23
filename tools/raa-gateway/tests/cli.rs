@@ -552,8 +552,14 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
         printed["oidc"][0]["users"][0]["profile"].as_str(),
         Some("alice")
     );
-    assert!(printed["oidc"][0].get("rules").is_none(), "{printed}");
+    for absent in ["rules", "resource", "sole_audience"] {
+        assert!(printed["oidc"][0].get(absent).is_none(), "{printed}");
+    }
 
+    let text = &text.replace(
+        "required_scopes",
+        "sole_audience = true\nresource = \"https://raa.example/mcp\"\nrequired_scopes",
+    );
     let rule = "[[oidc.users]]\nsubject = \"m\"\nblocked = true\n\
                 [[oidc.rules]]\nclaims = { \"/a.b/c\" = [\"x\", \"y\"], ref = \"main\" }\n\
                 profile = \"team\"\nshared = true\nserver = \"chrome-devtools\"\n";
@@ -561,13 +567,18 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
     let printed = print_config(gateway().arg("serve").arg("--config").arg(&config));
     assert_eq!(printed["oidc"][0]["users"][1]["blocked"], true.into());
     let expected: toml::Value = toml::from_str(&format!("{text}{rule}")).unwrap();
-    assert_eq!(printed["oidc"][0]["rules"], expected["oidc"][0]["rules"]);
+    for same in ["rules", "resource", "sole_audience"] {
+        assert_eq!(printed["oidc"][0][same], expected["oidc"][0][same]);
+    }
     // What was printed is a configuration again.
     std::fs::write(&config, toml::to_string(&printed).unwrap()).unwrap();
     print_config(gateway().arg("serve").arg("--config").arg(&config));
 
     for (text, expected) in [
-        (text.replace("https:", "http:"), "must be an https URL"),
+        (
+            text.replace("https://idp", "http://idp"),
+            "must be an https URL",
+        ),
         (
             format!("{text}{}", rule.replace("shared = true", "")),
             "rule 1: everyone who matches",

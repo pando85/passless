@@ -19,6 +19,7 @@ use crate::handle::{Handles, Place};
 use crate::oidc::{Oidc, Refused};
 use crate::ready::Readiness;
 use crate::refusals::{NO_CREDENTIALS, WINDOW};
+use crate::resource;
 use crate::session::{BridgeError, Session, Wrapper, short};
 use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
@@ -276,7 +277,8 @@ pub async fn serve(
         .route("/readyz", get(readyz))
         .route("/mcp", get(get_mcp).post(post_mcp).delete(delete_mcp))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
-        .with_state(gateway.clone());
+        .with_state(gateway.clone())
+        .merge(resource::routes(gateway.config.oidc.resource()));
     let stopping = gateway.clone();
     let result = axum::serve(
         listener,
@@ -682,7 +684,12 @@ impl Gateway {
                 log::warn!("authentication back-off for {client_text}: {secs} s");
             }
         }
-        Err(unauthorized())
+        let mut response = plain(StatusCode::UNAUTHORIZED, "unauthorized");
+        let challenge = resource::challenge(self.config.oidc.resource(), None);
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge);
+        Err(response)
     }
 
     /// Audit a refused access token and answer: `401` makes the client get a new one, `403` tells it
@@ -703,15 +710,15 @@ impl Gateway {
         if written {
             log::warn!("access token refused for {client}: {refused}");
         }
-        let (status, challenge, text) = match refused {
+        let (status, error, text) = match refused {
             Refused::Invalid(_) => (
                 StatusCode::UNAUTHORIZED,
-                Some("Bearer error=\"invalid_token\""),
+                Some("invalid_token"),
                 "invalid or expired access token".to_string(),
             ),
             Refused::Scope { .. } => (
                 StatusCode::FORBIDDEN,
-                Some("Bearer error=\"insufficient_scope\""),
+                Some("insufficient_scope"),
                 refused.to_string(),
             ),
             Refused::Unassigned { .. } | Refused::Unusable { .. } | Refused::Blocked { .. } => {
@@ -729,11 +736,11 @@ impl Gateway {
             text,
         )
             .into_response();
-        if let Some(challenge) = challenge {
-            response.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static(challenge),
-            );
+        if error.is_some() {
+            let challenge = resource::challenge(self.config.oidc.resource(), error);
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, challenge);
         }
         response
     }
@@ -925,15 +932,6 @@ async fn readyz(State(gateway): State<Arc<Gateway>>) -> Response {
     } else {
         plain(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
     }
-}
-
-/// `401` with the challenge the MCP authorization spec expects.
-fn unauthorized() -> Response {
-    let mut response = plain(StatusCode::UNAUTHORIZED, "unauthorized");
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
 }
 
 /// `429` for a client in authentication back-off.

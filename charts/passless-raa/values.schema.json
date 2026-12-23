@@ -199,6 +199,15 @@
           },
           "description": "Scopes a token must have."
         },
+        "soleAudience": {
+          "type": "boolean",
+          "description": "Refuse a token that also names another audience."
+        },
+        "resource": {
+          "type": "string",
+          "description": "Public URL of the MCP endpoint, to advertise the identity provider to clients without a token.",
+          "pattern": "^$|^https://[^?#@]+$"
+        },
         "jwksUrl": {
           "type": "string",
           "description": "URL of the keys, found through discovery when empty."

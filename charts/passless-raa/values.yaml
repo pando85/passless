@@ -65,8 +65,15 @@ oidc:
   ## Set a scope that only this server's clients get: without one, another server behind the same MCP
   ## gateway could replay its callers' tokens here.
   requiredScopes: []
+  ## Accept only tokens for this server alone: one of `audiences`, and no other service in the token. For an MCP
+  ## gateway that exchanges its callers' tokens.
+  soleAudience: false
   ## Found through discovery when empty
   jwksUrl: ""
+  ## The public URL of the endpoint, such as https://raa.example.com/mcp, to let clients without a token find the
+  ## identity provider and sign in by themselves. Leave it empty behind an MCP gateway. The route must also pass
+  ## /.well-known/oauth-protected-resource on.
+  resource: ""
   ## Profiles for users who are not in `users`, by the claims of their tokens; the first that matches decides.
   ## Everyone who matches uses the same passkeys, which `shared: true` confirms. Not with `vault.enabled`.
   ## Match only claims that users cannot change themselves, such as groups and roles.

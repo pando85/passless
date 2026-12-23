@@ -89,7 +89,9 @@ A symbolic link or a device is not rotated. Set 0 if
 something else rotates the log. Lines on standard output do not depend on any of this.
 
 `[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md), also `[[oidc.rules]]`, which gives
-[one profile to a group](../../docs/raa/oidc.md#one-profile-for-a-group). In the audit
+[one profile to a group](../../docs/raa/oidc.md#one-profile-for-a-group), `resource`, which lets
+[clients sign in by themselves](../../docs/raa/oidc.md#clients-that-sign-in-by-themselves), and `sole_audience`, which
+refuses [tokens that are also for others](../../docs/raa/oidc.md#which-audiences-are-accepted). In the audit
 log its users appear in `token_id` as `oidc:<name>:<subject>`; "token" below means them too.
 
 `--allow-tool [SERVER:]NAME` (`RAA_GATEWAY_ALLOW_TOOLS`, comma-separated) does the same from the
@@ -196,6 +198,9 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   asked every 5 seconds: `/readyz` changes at once if nobody listens on its socket, and after 90 seconds without an
   answer, since it may be busy starting a browser. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
   looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.
+- `GET /.well-known/oauth-protected-resource/...` gets the OAuth metadata of this server (RFC 9728) if an `[[oidc]]` table
+  has `resource`, else 404. It needs no token. `WWW-Authenticate` then names its URL and the required scopes in every 401,
+  and in the 403 for a missing scope.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
 - Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the
   server; any other request gets -32601 (a second `initialize`, -32600). Only

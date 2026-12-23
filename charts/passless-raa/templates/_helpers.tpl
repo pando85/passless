@@ -126,6 +126,9 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- if and $v.oidc.enabled (or (not $v.oidc.issuer) (not $v.oidc.audiences) (not $v.oidc.requiredScopes)) -}}
 {{- fail "oidc.enabled needs oidc.issuer, oidc.audiences and oidc.requiredScopes" -}}
 {{- end -}}
+{{- if and $v.oidc.soleAudience (ne (len $v.oidc.audiences) 1) -}}
+{{- fail "oidc.soleAudience needs exactly one of oidc.audiences, the name of this server" -}}
+{{- end -}}
 {{- if and $v.vault.enabled (or (not $v.oidc.enabled) (not $v.vault.address)) -}}
 {{- fail "vault.enabled needs vault.address and oidc.enabled: a user's access token opens their store" -}}
 {{- end -}}
@@ -268,6 +271,12 @@ allow_private = {{ toJson $v.gateway.allowPrivate }}
 name = {{ toJson $v.oidc.name }}
 issuer = {{ toJson $v.oidc.issuer }}
 audiences = {{ toJson $v.oidc.audiences }}
+{{- if $v.oidc.soleAudience }}
+sole_audience = true
+{{- end }}
+{{- with $v.oidc.resource }}
+resource = {{ toJson . }}
+{{- end }}
 required_scopes = {{ toJson $v.oidc.requiredScopes }}
 {{- with $v.oidc.jwksUrl }}
 jwks_url = {{ toJson . }}
