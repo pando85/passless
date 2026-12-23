@@ -425,6 +425,11 @@
         "stdout": {
           "type": "boolean",
           "description": "Write the audit to standard output too, as JSON lines."
+        },
+        "gatewayMaxBytes": {
+          "type": "integer",
+          "anyOf": [{ "const": 0 }, { "minimum": 1048576 }],
+          "description": "Bytes after which the gateway's audit log is rotated; 0: never."
         }
       }
     },

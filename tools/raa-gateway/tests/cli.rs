@@ -132,6 +132,7 @@ idle_timeout = 111
 max_sessions_per_token = 3
 server = "chrome-devtools"
 with_access_tool = true
+audit_max_bytes = 2000000
 audit_stdout = true
 allowed_origins = ["https://file.example"]
 
@@ -155,6 +156,7 @@ chrome-devtools = ["navigate_page"]
     assert_eq!(file["idle_timeout"].as_integer(), Some(111));
     assert_eq!(file["server"].as_str(), Some("chrome-devtools"));
     assert_eq!(file["passless"].as_str(), Some("passless"));
+    assert_eq!(file["audit_max_bytes"].as_integer(), Some(2_000_000));
     assert_eq!(file["audit_stdout"].as_bool(), Some(true));
     assert_eq!(file["max_sessions"].as_integer(), Some(32));
     assert_eq!(file["backoff"]["after"].as_integer(), Some(9));
@@ -175,6 +177,7 @@ chrome-devtools = ["navigate_page"]
             .env("RAA_GATEWAY_LISTEN", "127.0.0.1:7002")
             .env("RAA_GATEWAY_IDLE_TIMEOUT", "222")
             .env("RAA_GATEWAY_WITH_ACCESS_TOOL", "false")
+            .env("RAA_GATEWAY_AUDIT_MAX_BYTES", "3000000")
             .env("RAA_GATEWAY_AUDIT_STDOUT", "false")
             .env(
                 "RAA_GATEWAY_ALLOWED_ORIGINS",
@@ -199,6 +202,7 @@ chrome-devtools = ["navigate_page"]
     assert_eq!(merged["max_sessions_per_token"].as_integer(), Some(3));
     assert_eq!(merged["max_sessions"].as_integer(), Some(7));
     assert_eq!(merged["with_access_tool"].as_bool(), Some(false));
+    assert_eq!(merged["audit_max_bytes"].as_integer(), Some(3_000_000));
     assert_eq!(merged["audit_stdout"].as_bool(), Some(false));
     assert_eq!(
         merged["allowed_origins"],
@@ -220,11 +224,14 @@ chrome-devtools = ["navigate_page"]
     let flag = print_config(
         gateway()
             .env("RAA_GATEWAY_WITH_ACCESS_TOOL", "false")
+            .env("RAA_GATEWAY_AUDIT_MAX_BYTES", "3000000")
             .env("RAA_GATEWAY_AUDIT_STDOUT", "false")
             .args([
                 "serve",
                 "--tokens",
                 "/t",
+                "--audit-max-bytes",
+                "0",
                 "--with-access-tool",
                 "--audit-stdout",
                 "--server",
@@ -232,6 +239,7 @@ chrome-devtools = ["navigate_page"]
             ]),
     );
     assert_eq!(flag["with_access_tool"].as_bool(), Some(true));
+    assert_eq!(flag["audit_max_bytes"].as_integer(), Some(0));
     assert_eq!(flag["audit_stdout"].as_bool(), Some(true));
     assert_eq!(flag["server"].as_str(), Some("playwright"));
     assert_eq!(flag["listen"].as_str(), Some("127.0.0.1:8080"));
