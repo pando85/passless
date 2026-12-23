@@ -179,6 +179,23 @@ async function identifyHumanHidraw(before, timeoutMs = 8000) {
   return { error: `ambiguous: ${candidates.length} new hidraw nodes (${candidates.map(c => c[1].node).join(', ')}) match the human UHID identity; another Passless instance started concurrently` };
 }
 
+/**
+ * Wait until this user can open `node`. The kernel creates it for root only; udev or logind opens it a moment later,
+ * or never. A browser that starts before that finds no authenticator, and its ceremony only ends with a time-out.
+ */
+async function waitForHidrawAccess(node, timeoutMs = 10000) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    try { fs.accessSync(node, fs.constants.R_OK | fs.constants.W_OK); return; } catch (e) {
+      if (Date.now() >= end) {
+        throw new Error(`this user cannot open ${node} (${e.code}). Access comes from a udev rule, or from logind for the user `
+          + 'whose session is active on the seat: not while the login screen or another user is there');
+      }
+    }
+    await sleep(100);
+  }
+}
+
 function walkFiles(dir) {
   const out = [];
   if (!fs.existsSync(dir)) return out;
@@ -320,4 +337,4 @@ async function startDaemon(env, o) {
   return daemon;
 }
 
-module.exports = { startDaemon, renderConfig, DaemonStartError };
+module.exports = { startDaemon, waitForHidrawAccess, renderConfig, DaemonStartError };
