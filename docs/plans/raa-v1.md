@@ -324,6 +324,7 @@ V1-G gate results so far:
 | `contrib/raa/smoke.sh`, `smoke-pass.sh`, `smoke-compose.sh` | pass, incl. 120 browser-escape checks (direct and through redirects) |
 | arm64 image (`contrib/raa/smoke.sh` on an arm64 runner, in CI) | pass, incl. the Chromium policy; the test fails without it |
 | Multi-user with Vault (E2E-84) | pass with a real Vault and a stand-in identity provider: two users sign in with their own passkeys after a daemon restart |
+| Chart on kind with several users (`charts/passless-raa/tests/e2e-multi-user.sh`) | pass with Kanidm and Vault behind a private CA: agents in a pod sign in through the `Service`, neither user can use the other's passkeys or session, an unlisted user is refused, and a new pod without a volume finds the passkeys |
 | Security review | 1 critical (agent reaching the loopback CDP port through the browser), 1 high (Playwright `filename` writes under `/data`), 1 medium, 6 low: all fixed or documented in [RAA security](../raa/security.md) |
 | Kanidm, agentgateway and Vault (`contrib/raa/smoke-oidc.sh`) | pass with the published 0.31.0 image: two users sign in through the MCP gateway, neither can use the other's passkeys or session |
 | Claude Code 2.1.357, opencode 2.6.6 | pass: tool calls, passkey sign-in, and a new session after theirs ended ([results](../raa/clients.md#when-a-session-ends-under-a-running-client)) |
@@ -331,7 +332,6 @@ V1-G gate results so far:
 Open before tagging:
 
 - V1-J and V1-O.
-- V1-H on kind with several users: its test has one.
 - ADR 0015 acceptance.
 - Cursor in the manual client matrix, plus an agent in the same cluster
   through the chart's `Service`.
