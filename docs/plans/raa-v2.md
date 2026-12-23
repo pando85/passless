@@ -29,11 +29,7 @@ person ─Bearer <JWT>───────▶ PrincipalAuthenticator       poli
 V1 validates access tokens of listed subjects ([V1-K](raa-v1.md#v1-k-oidc-behind-an-mcp-gateway)).
 V2 builds on the same validation:
 
-- **Claim rules.** `[[oidc.rules]]` maps claims (a group, a scope, a service account, a repository) to a
-  profile and a server, after `[[oidc.users]]`. The first match wins; no match is refused. A rule that
-  matches several people gives them one profile, and so one set of passkeys: allowed for a team
-  account only when the rule says so (`shared = true`), and never with `unlock_store`: a Vault profile
-  belongs to one user.
+- **[Claim rules](#claim-rules)** map a group, a scope or a repository to a profile, instead of one subject.
 - **Workload identity.** The Kubernetes service-account issuer and CI issuers such as GitHub Actions are
   `[[oidc]]` entries like any other. Pods use projected tokens with `audience` set to the RAA URL and a
   short `expirationSeconds`; the agent's MCP client reads the file on each connection (Claude Code
@@ -51,6 +47,57 @@ V2 builds on the same validation:
 **Decision: JWKS validation or `TokenReview`.** Recommended: JWKS, as in V1. It needs no Kubernetes API
 access or RBAC and also serves CI and other IdPs. `TokenReview` would also refuse a token whose pod was
 deleted; with JWKS that token stays valid until it expires, which short expiry bounds.
+
+### Claim rules
+
+```toml
+[[oidc]]                           # name, issuer, audiences, required_scopes as today
+unlock_store = true
+
+[[oidc.users]]                     # first, as today: one subject, one profile
+subject = "5f0c1a2e-..."
+profile = "alice"
+
+[[oidc.users]]
+subject = "9b7d3c44-..."
+blocked = true                     # refused, whatever the rules say
+
+[[oidc.rules]]                     # then the rules, in order: the first that matches decides
+claims = { "/realm_access/roles" = ["raa-staff", "raa-admins"] }
+template = "staff"                 # each person gets a profile of their own (V2-G)
+
+[[oidc]]                           # another issuer: a CI
+[[oidc.rules]]
+claims = { repository = "example/shop", ref = "refs/heads/main" }
+profile = "deploy"                 # one profile, and so one set of passkeys, for all who match
+shared = true
+server = "chrome-devtools"         # optional, as for a user
+```
+
+- **A match:** every claim of the rule, and one value of each list. The claim is a text or a list of texts, compared
+  exactly. No patterns and no numbers. `scope` and `scp` are read as lists of scopes, as for `required_scopes`.
+- **Names:** one that begins with `/` is a JSON Pointer into nested claims, any other a claim of exactly that name.
+  Vault reads the names in a role's `bound_claims` the same way, so one name serves both. A path with dots would be
+  ambiguous: `kubernetes.io` is a name.
+- **Nothing is allowed by omission.** A claim that is missing or of another type does not match, and without a match
+  the answer is 403, `unassigned_subject`, as today. There are no negative rules, since a missing claim would pass
+  them: exceptions go by subject, which every token has (`blocked`).
+- **Refused at start:** a rule without claims, with both or neither of `template` and `profile`, or with a key or
+  value of another kind; `profile` without `shared = true`, or with `unlock_store`, since a Vault profile belongs to
+  one user; `template` without `unlock_store`.
+- **Evaluated on every request**, like the token. A session belongs to the user and to what they were mapped to. If a
+  new token maps to something else, the old session is answered like an unknown one.
+- **Subjects** are no longer known at start. One with other characters than printable ASCII, or that makes the
+  principal longer than 128 bytes, is refused. Today's `printable()` replaces and cuts, which is right for a log, but
+  would make one user of two.
+
+| Provider | What to match | Checked |
+|---|---|---|
+| Kanidm | `scope`, which a scope map gives to a group. Its access tokens have no `groups`, even with that scope; only the ID token has | Tested, 1.12.4 |
+| Keycloak | `/realm_access/roles`, or a claim of a group mapper | Not tested |
+| Entra ID | `roles`. `groups` holds object IDs, and is missing for people in more than 200 groups, who are then refused | Its documentation |
+| Kubernetes | `/kubernetes.io/namespace`; for one service account, its subject in `[[oidc.users]]` | Its documentation |
+| GitHub Actions | `repository` and `ref`, not `sub`, whose format can be changed | Its documentation |
 
 ## V2-B. Process separation
 
@@ -434,7 +481,7 @@ where the handle travels.
   them. The same for a new CA and, over two releases, for the stored format. The second step must wait until
   no old pod is left, which `kubectl rollout status` does not tell; the README gives the command.
 - **Revoking at once.** Draining pods keep the old users and rules. To remove someone immediately, delete the
-  old pods without grace; `docs/raa/oidc.md` must say so.
+  old pods without grace; `docs/raa/oidc.md` must say so. [V2-G](#what-ends-when) has a way that keeps the others.
 
 ### V2-F4. Metrics and audit
 
@@ -564,12 +611,215 @@ that its browser is new; that work then joins step 2.
 
 ## V2-G. Users without a restart
 
-Decided: this was "Later" (phase 8c), and is the last part of V2. A valid token of a user in an allowed group gets a profile from a
-template, with their own Vault folder; no configuration change and no restart. Removing the user from the
-group ends it.
+Decided: this was "Later" (phase 8c), and is the last part of V2. A person in an allowed group connects and has a
+profile, with their passkeys in their own Vault folder. No configuration change, no restart.
 
-It needs process separation first, since it lets anyone in that group into the instance; the daemon must learn
-to add profiles while it runs; and the gateway must stop refusing users it was not started with.
+It needs the slots of [V2-B](#v2-b-process-separation) first, since it lets anyone in that group into the instance.
+The slots belong to no user, so a new user needs no new container.
+
+**Decided: a user's profile exists while they use it.** The daemon makes it from a template when their first session
+starts, and drops it after their last one. Nothing about it is stored: the passkeys are in Vault, and the name is
+computed. So there is no list of users to keep, share between pods or clean up, and leaving the group needs no
+removal.
+
+| Instead | Why not |
+|---|---|
+| The gateway writes `config.toml` and reloads the policy | It could then write any rule. A reload that changes anything also revokes every user's sessions |
+| One profile for all, with a store per session | Rules, limits, browsers and audit are per profile: all that separates users would be built again |
+| Profiles that stay, with a list on disk or in Vault | State that pods must share, and a removal that somebody must remember |
+| All users written into the configuration | Each needs two open files and 22 kB in the daemon, connected or not. With 400 the answer to `profile list` is over the 16 KiB of a message and the container does not start; with 600, over the 1,024 open files (measured) |
+
+### The template
+
+```toml
+[agents.templates.staff]           # the keys of a profile
+mode = "same-user"
+principal_user = "passless"
+max_session_ttl = 3600
+max_operations = 32
+[agents.templates.staff.storage.vault]
+
+[[agents.templates.staff.rules]]
+rp_id = "example.com"
+authenticate = "allow"
+register = "allow"
+```
+
+- A template is not a profile: nothing can start a session with it. A daemon may have templates and no profiles, which
+  it refuses today.
+- Everything is checked at start as for a profile, users and encryption key included, so that a mistake stops the
+  daemon and not the first user. The lists of acknowledged profiles may name templates.
+- Only for agents-only daemons, `same-user` and `storage.vault`. Refused is what belongs to one person or browser:
+  `credential_refs`, `browser_cdp_port`, `browser_user`, `browser_scope = "profile"`.
+- `local`, `pass` and static tokens stay as they are, with profiles written by hand. A directory or a password store
+  per user has to be set up by somebody, and a static token cannot open Vault.
+- A policy reload applies a template's new rules to its live users. Adding or removing a template needs a restart, as
+  profiles do.
+
+### Opening a profile
+
+```text
+gateway: token valid ─▶ rule: template "staff" ─▶ a place within the session limits
+   │ passless agent-admin profile open --template staff --principal oidc:idp:<sub>     (token on standard input)
+   ▼
+daemon: login to Vault with the token ─▶ profile, store open ─▶ its name: u-3f9c...
+   │
+gateway: starts the session with that name, as today
+```
+
+1. The gateway takes a place in `max_sessions` and `max_sessions_per_token` first, as today.
+2. `OpenUserProfile { template, external_principal, user_token }` is one new administrative request. It carries no
+   rule, path or name. It replaces `UnlockProfile` for these users, also when the store is opened again every five
+   minutes.
+3. The daemon logs in to Vault with the token, and makes the profile only if Vault accepts it. Until then nothing
+   exists, so a refusal leaves nothing behind.
+4. It takes issuer and subject from the token that Vault has just verified, not from the gateway. The subject must be
+   the one in the external principal, which until now is only the gateway's word. A session for the profile with another
+   principal is refused, so no static token can use it.
+5. The profile gets what others get at start: socket, policy, session list, audit record. That does not count as a
+   policy change: the generation, its digest and the revocation epoch cover the configuration only, or each new user
+   would end everyone's sessions.
+
+**The name** is `u-` and the first 32 hexadecimal digits of a SHA-256 over issuer and subject, with a separator that
+neither can contain.
+
+- It is the same in every pod, after a restart, and when a user comes back. It does not change with the issuer's short
+  name, the template or the encryption key.
+- 128 bits do not collide by accident, and a name whose issuer and subject are not the ones of the live profile is
+  refused. Configured profiles may not have names of this form.
+- It hides the subject where the name appears alone: command lines, directories, error messages. It is not a secret:
+  who knows a subject can compute it, and the audit has both.
+
+### Vault
+
+Nothing per user. The policy in [Passkeys in Vault](../raa/vault.md) already gives each user the folder of their
+subject, the key is the instance's, and a folder that does not exist is an empty store.
+
+- **Repeat the rule's claims in the role's `bound_claims`.** Vault then checks the group too, whatever the gateway
+  says. Tested: nested claims by JSON Pointer, lists, a missing claim (refused).
+- One Vault login serves one identity provider, since `[agents.vault]` has one `auth_mount`. Folders are named by
+  subject alone, so do not let one mount accept two providers.
+- **Users with a profile written by hand** keep it: `[[oidc.users]]` comes first. If their entry is removed and a rule
+  matches, they get a profile from the template with the same passkeys, since the folder follows the subject. During the
+  rollout both can be in use, in different pods, which V2-F1 allows. Passkeys in a `local` store do not move.
+
+### What a compromised gateway can do
+
+It has the daemon's UID and administrative socket. Today it can already start a session in any profile, open the store
+of a listed user with their token, and stop the daemon. New is only that it can open a profile for a person whose token it has and Vault accepts, although no rule names them, or from
+another template. `bound_claims` closes the first. It cannot choose a rule, a path or a name, nor open a profile
+without a token of that very person.
+
+### What ends when
+
+The profile is dropped when its store is locked and it has no session, no browser and no request in progress. The
+daemon's loop does this, also if the gateway forgot; the store locks by itself after 15 minutes. If a user comes back
+under another template, the old profile is ended first.
+
+| What happens | New sessions | Live sessions |
+|---|---|---|
+| The account is disabled at the provider | Refused when the last access token expires | Get no more requests from then on; the browser ends after `idle_timeout` (15 minutes) |
+| The user leaves the group | The same, **if the provider looks at the group when a client refreshes its token** | The same |
+| `blocked`, or their rule is removed, in the configuration | Refused by the new pods | End with the old pods, which drain (10 minutes) |
+| Their entity is disabled in Vault | Refused at once, in every pod | A sign-in fails at its next write to Vault; the session ends when the store is opened again, within 5 minutes of use |
+| `profile disable` in a pod | Refused by that pod until its daemon restarts | End at once |
+
+**Kanidm does not look at the group again** (tested with 1.12.4): a refreshed token has the scopes of the login. An agent
+that keeps working keeps its access until the login session ends, by default after a day (from its code, not tested;
+the account policy can shorten it). To be faster, disable the account, which refuses the next refresh (tested), or use
+one of the other rows. What Keycloak and Entra ID put into a refreshed token is not verified.
+
+Two changes make the last two rows true:
+
+- **Vault says no.** Today a failure to open the store again is only logged. A refusal (400, 403), which the command
+  will report with an exit status of its own, will end the user's sessions; an outage does not, as today. So one
+  change in Vault reaches every pod: `vault write identity/entity/id/<id> disabled=true`. Tested with 1.15.6: both the
+  login and a Vault token already issued get 403.
+- **`profile disable` as a block.** It ends the sessions and browsers today. It will also lock the store, and accept a
+  user who is not connected (`--issuer`, `--subject`: the name is computed). A disabled profile is not dropped, so the
+  user cannot come back by connecting again. It is kept in memory, per pod.
+
+**To remove someone at once:** disable them at the provider, then in Vault, then run `profile disable` in each pod.
+The second step also covers a pod that starts later. `docs/raa/oidc.md` gets the commands.
+
+### Several pods
+
+Nothing is shared. The user's pod (V2-F2) opens the profile; if it is full, the next one does, under the same name.
+Each pod asks Vault itself. Two pods with the same user are the case that V2-F1 solves. All pods have the same rules,
+except during a rollout, when a pod that refuses a user asks the others, as designed.
+
+### Limits
+
+| What | Limit |
+|---|---|
+| Users of the instance | None: the group is the list |
+| Live users in a pod | 64, fixed. In practice `max_sessions` (8 in the chart), since a profile lives with a session |
+| Sessions of a user | `max_sessions_per_token` in the gateway (4), `max_concurrent_sessions` in the template |
+| New profiles | One Vault login each. A user's openings wait for each other, a failed one for 5 seconds, and all need a place in `max_sessions` before the login, so there are never more at once than sessions |
+| Memory | 22 kB in the daemon for a profile with a locked store and five rules (measured); an open one was not measured. Browsers are limited by their slots |
+
+Two users with four sessions each fill a pod of eight slots. For a large group, set `max_sessions_per_token` to 1 or 2.
+Budgets per day are part of [V2-E](#v2-e-operations-and-users).
+
+### Audit
+
+- `profile.create` gets the template and the external principal, and `profile.destroy`, which exists but is not used
+  yet, is written when a profile is dropped. No record, no profile.
+- A user who comes back has the same name and the same principal, in the same chain, and in the other pods' chains.
+  Nothing has to be remembered for that.
+- Dropping a profile resets nothing that protects: the budget of operations belongs to a session, and granted rules
+  do not exist without a desktop.
+- `profile show` tells template and principal. `profile list` stays as short as it is, because of the message limit.
+
+### Chart
+
+```yaml
+oidc:
+  rules:
+    - name: staff                  # the template
+      claims: {scope: [mcp_passless]}
+      rules: []                    # sites for these users only, besides the shared `rules`
+```
+
+`users` may then be empty. Refused without `vault.enabled`. The README says how to write the same claims in the Vault
+role.
+
+### Left out
+
+- Templates for `local`, and moving passkeys from `local` to Vault.
+- Several Vault logins, one for each provider. Until then, workloads next to people use profiles written by hand, or a
+  shared one.
+- Patterns, negative rules and numbers in claims, and asking the provider about a user (userinfo, introspection, SCIM).
+- An upper age of the login (`auth_time`), after which the user must sign in again. The provider's own session limit
+  does that.
+- A block that all pods share, other than Vault's. Changing rules without replacing the pods: V2-E.
+- A setting for the 64, and quotas per group.
+
+### How V2-G is built
+
+Each PR leaves master usable. The first two need nothing from V2-B, but the second touches the same code as its
+slots, so it comes after them. Release only with V2-B in place.
+
+| PR | What | Tests |
+|---|---|---|
+| G1 | Gateway: claim rules to shared profiles, `blocked` | A table of tokens against rules: order, lists, nested names, names with dots and slashes, missing and wrong types, `scope` as text and list, subjects too long or not printable; settings that must not start; two people of one shared profile cannot use each other's session |
+| G2 | Daemon: the set of profiles behind one lock, each profile shared by reference; no other change | The present ones, with the lock order checks |
+| G3 | Daemon: templates, `profile open`, dropping, `profile disable` as a block, audit; `passless_scrape` asks the daemon for the rules, which it reads from the file today | With a fake Vault: refused token leaves nothing; another subject, principal or template; a second user while the first one signs (their session goes on); opening while it is dropped; a killed gateway; the limit; reload with live users; no open files left after 1,000 users |
+| G4 | Gateway: rules to templates, a refusal by Vault ends the sessions, an outage does not | A fake daemon; `smoke-oidc.sh` with a user who is in no file |
+| G5 | Chart, `oidc.md`, `vault.md`, `security.md`, and the gate | Chart unit tests; the gate |
+
+**The gate**, on kind with three pods, a real Vault and Kanidm, no pod replaced from start to end:
+
+- A person is created, added to the group, creates a passkey in their first session, and signs in with it through
+  another pod. Another person cannot see their profile, store or session.
+- Someone outside the group is refused by the gateway. With the gateway's rule removed from the test, Vault refuses
+  them too.
+- Each row of [What ends when](#what-ends-when), with its time, while other users work. None of theirs is cut.
+- 100 people come and go in turns, more at once than there are places: the ones over the limit get a clear answer, and
+  open files, memory and Vault tokens return to where they were.
+- An existing user moves from their own entry to the rule and keeps their passkeys.
+- The audit of all pods, collected, gives one person's activity by name and by principal, over a return.
+- Then a security review: this is what lets people in whom no operator has listed.
 
 ## Release gate
 
@@ -598,8 +848,7 @@ The rest:
 - E2E: a pod's service-account token maps to the right profile; wrong audience, expired, unknown
   issuer and bad signature are refused; the daemon audit names the service account on every record.
 - E2E: a client without an MCP gateway signs in through the advertised metadata.
-- E2E: a new user of an allowed group signs in with a passkey from their own Vault folder, with no pod
-  replaced; once out of the group, their access ends when their token expires. Others are refused.
+- The gate of [V2-G](#how-v2-g-is-built): users come and go, with no pod replaced.
 - The V1 cross-user negative tests, repeated from a compromised browser's UID: another user's store,
   browser profile, CDP endpoint and session are unreachable. One user's quota does not affect another.
 - The gate of [V2-B and V2-C](#how-v2-b-and-v2-c-are-built), from the place of a browser that was taken over.
