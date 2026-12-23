@@ -312,7 +312,7 @@ V1-N ─▶ V1-O ─────────────────────
 ## Status
 
 V1-A to V1-F are implemented and merged (#677). V1-K to V1-N too: #713 (K), #714 (L),
-#715 (M), #717 and #718 (N). V1-H is in review: #723. V1-I, V1-J and V1-O are planned. V1-G gate results so far:
+#715 (M), #717 and #718 (N). V1-H is merged (#723). V1-I, V1-J and V1-O are planned. V1-G gate results so far:
 
 | Check | Result |
 |---|---|
@@ -326,7 +326,7 @@ V1-A to V1-F are implemented and merged (#677). V1-K to V1-N too: #713 (K), #714
 
 Open before tagging:
 
-- V1-H, V1-I, V1-J and V1-O.
+- V1-I, V1-J and V1-O.
 - V1-H on kind with several users: its test has one.
 - ADR 0015 acceptance.
 - First tag run of the image publishing jobs (push by digest, manifest, attestations, signature) and an arm64 smoke run, including the Chromium policy path of the arm64 browser.

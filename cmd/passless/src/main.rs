@@ -415,7 +415,11 @@ fn main() {
     }
 
     // SAFETY: nothing has started a thread yet.
-    unsafe { storage::envelope::take_env_keys() };
+    unsafe {
+        storage::envelope::take_env_keys();
+        #[cfg(feature = "agent")]
+        commands::firecrawl::take_env_api_key();
+    }
 
     // Run main logic and format errors cleanly
     if let Err(e) = run() {

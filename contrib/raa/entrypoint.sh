@@ -189,6 +189,12 @@ setup_pass() {
 	export PASSLESS_BACKEND_TYPE=pass PASSLESS_PASS_STORE_PATH=$store PASSLESS_PASS_PATH=$path
 }
 
+# The daemon refuses a runtime directory, and files on /data, that others can access. In Kubernetes an
+# emptyDir belongs to root (so XDG_RUNTIME_DIR is a directory in it, created here), and fsGroup opens
+# the volume's files to the group.
+[ -d "$XDG_RUNTIME_DIR" ] || mkdir -p "$XDG_RUNTIME_DIR" # 0700, by the umask
+find /data -mindepth 1 -user "$(id -u)" -perm /077 ! -type l -exec chmod go= {} +
+
 # Fail before the daemon starts on a missing or invalid gateway configuration.
 raa-gateway serve --print-config >/dev/null || die "invalid raa-gateway configuration (RAA_GATEWAY_CONFIG=${RAA_GATEWAY_CONFIG:-unset}, RAA_GATEWAY_* variables): see the message above"
 

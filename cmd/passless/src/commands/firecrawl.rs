@@ -14,7 +14,7 @@ use super::mcp_relay::ScrapeTool;
 use super::playwright_mcp::load_agent_config;
 
 use std::net::TcpStream;
-use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use passless_core::agent::config::{AgentConfig, FirecrawlConfig, RuleAction};
@@ -364,11 +364,21 @@ fn request_body(call: &ScrapeCall, cookies: &Cookies, timeout: u64) -> Zeroizing
     )
 }
 
-fn read_api_key(path: &Path) -> Result<Zeroizing<String>, String> {
-    let key = std::fs::read_to_string(path)
-        .map(Zeroizing::new)
-        .map_err(|e| format!("cannot read the Firecrawl API key file: {e}"))?;
-    Ok(Zeroizing::new(key.trim().to_string()))
+/// The Firecrawl server's API key, when it wants one.
+const API_KEY_ENV: &str = "PASSLESS_FIRECRAWL_API_KEY";
+
+static API_KEY: OnceLock<Zeroizing<String>> = OnceLock::new();
+
+/// Move the API key out of the environment: the MCP server and the browser must not inherit it.
+///
+/// # Safety
+/// No other thread may be running: call it first in `main`.
+pub unsafe fn take_env_api_key() {
+    // SAFETY: the caller's contract is the same.
+    let key = unsafe { crate::storage::envelope::take_env_secret(API_KEY_ENV) };
+    if let Some(key) = key.filter(|key| !key.trim().is_empty()) {
+        let _ = API_KEY.set(Zeroizing::new(key.trim().to_string()));
+    }
 }
 
 /// `POST <url>/v2/scrape`: the status and the JSON answer.
@@ -389,8 +399,7 @@ fn post(config: &FirecrawlConfig, body: &str) -> Result<(u16, Value), String> {
     let mut request = agent
         .post(format!("{}/v2/scrape", config.url.trim_end_matches('/')))
         .header("Content-Type", "application/json");
-    if let Some(path) = &config.api_key_file {
-        let key = read_api_key(path)?;
+    if let Some(key) = API_KEY.get() {
         request = request.header("Authorization", format!("Bearer {}", key.as_str()));
     }
     let mut response = request
@@ -419,7 +428,7 @@ fn render(call: &ScrapeCall, status: u16, answer: &Value) -> Result<String, Stri
             .collect();
         return Err(match status {
             401 | 403 => {
-                format!("Firecrawl refused the request ({status}): {error} Check api_key_file.")
+                format!("Firecrawl refused the request ({status}): {error} Check {API_KEY_ENV}.")
             }
             _ => format!("Firecrawl could not read the page ({status}): {error}"),
         });

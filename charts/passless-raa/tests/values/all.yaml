@@ -1,0 +1,49 @@
+# Every optional resource and feature that can be combined.
+additionalLabels: {team: agents}
+encryption: {existingSecret: raa-key, previousKey: old-key}
+users:
+  - name: alice
+    subject: a-1
+  - name: bob
+    subject: b-1
+    rules:
+      - {rpId: bob.example, authenticate: allow, register: allow}
+rules:
+  - {rpId: example.com, authenticate: allow}
+oidc:
+  enabled: true
+  name: kanidm
+  issuer: https://idp.example/oauth2/openid/mcp
+  audiences: [mcp]
+  requiredScopes: [mcp_passless]
+vault:
+  enabled: true
+  address: https://vault.example:8200
+  namespace: agents
+caBundle: {configMap: corporate-ca}
+seccomp:
+  type: Localhost
+  installer: {enabled: true}
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: raa.example.com
+      paths: [{path: /, pathType: Prefix}]
+  tls: [{secretName: raa-tls, hosts: [raa.example.com]}]
+httpRoute:
+  enabled: true
+  parentRefs: [{name: public, namespace: gateway-system}]
+  hostnames: [raa.example.com]
+networkPolicy:
+  enabled: true
+  from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agentgateway-system}}
+  extraEgress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault}}}]
+      ports: [{port: 8200, protocol: TCP}]
+firecrawl:
+  enabled: true
+  url: http://firecrawl-api.firecrawl.svc:3002
+  sites: [example.com]
+  existingSecret: firecrawl

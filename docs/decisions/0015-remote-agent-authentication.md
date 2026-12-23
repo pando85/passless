@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-09
 - **Decision owners:** Passless maintainers
-- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented; so are OIDC behind an MCP gateway (4a), signed-in scraping (7a), a credential store per user (8a), and encrypted stores and Vault; the Kubernetes chart is in review; see [RAA V1](../plans/raa-v1.md). Process separation and the rest of phases 4 and 8 are planned in [RAA V2](../plans/raa-v2.md)
+- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented; so are OIDC behind an MCP gateway (4a), signed-in scraping (7a), a credential store per user (8a), encrypted stores and Vault, and the Kubernetes chart; see [RAA V1](../plans/raa-v1.md). Process separation and the rest of phases 4 and 8 are planned in [RAA V2](../plans/raa-v2.md)
 
 ## Context
 
@@ -297,7 +297,7 @@ Phase numbers name the work; the order is the one of this table.
 | Done | 7a. Signed-in scraping | `passless_scrape` through Firecrawl for listed sites. | The page text is returned; no cookie reaches the agent, a log or another host. |
 | Done | Encrypted stores and Vault (V1-N) | One envelope for `local` and Vault KV v2; Vault unlocked by the user's login. | A copied volume, or a user's token used directly against Vault, yields no passkey. |
 | Next | One-way sync (V1-O) | The user's client pushes chosen passkeys to the gateway. | A passkey made on a desktop signs in remotely; an agent's token can neither push nor read one. |
-| Now | Kubernetes chart (V1-H) | One pod: single-user, or multi-user listing its users. | Both modes install on kind and pass the smoke checks; the multi-user one passes the cross-user tests. |
+| Done | Kubernetes chart (V1-H) | One pod: single-user, or multi-user listing its users. | Both modes install on kind and pass the smoke checks; the multi-user one passes the cross-user tests. |
 | Next | Process separation (V2-B, V2-C) | Pipe-mode CDP behind a filtering relay; a UID per user's browser; own network namespace. | From a browser's UID, every store, the administrative socket and other browsers are unreachable. |
 | Next | 4b. Identity without listed subjects | Claim and group rules, workload identity, RFC 9728 metadata, token exchange. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
 | Next | 9a. Metrics (V2-E) | Prometheus metrics of the gateway and the daemon on their own port; `ServiceMonitor`, alerts and a dashboard in the chart. | A scrape on kind shows a sign-in, a refusal and a failed login; no metric names a user, a site or a session. |

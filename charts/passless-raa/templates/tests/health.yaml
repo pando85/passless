@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "passless-raa.fullname" . | trunc 58 | trimSuffix "-" }}-test
+  labels:
+    {{- include "passless-raa.commonLabels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    # The gateway answers, and refuses a request without credentials.
+    - name: test
+      image: {{ include "passless-raa.image" . }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      command:
+        - node
+        - -e
+        - |
+          const url = 'http://{{ include "passless-raa.fullname" . }}:{{ .Values.service.port }}';
+          const expect = async (path, status, options) => {
+            const got = (await fetch(url + path, options)).status;
+            if (got !== status) throw new Error(`${path}: ${got}, not ${status}`);
+          };
+          expect('/healthz', 200)
+            .then(() => expect('/mcp', 401, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } }))
+            .then(() => console.log('ok'), err => { console.error(err); process.exit(1); });
+      securityContext:
+        {{- toYaml .Values.containerSecurityContext | nindent 8 }}

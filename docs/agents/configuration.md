@@ -47,8 +47,10 @@ It is read by the MCP wrapper, on every call; a change of `sites` needs no resta
 |---|---|
 | `url` | Base URL of the Firecrawl REST API, not of its MCP server. `https`, or `http` for a private address, a container name or a cluster-internal name. |
 | `sites` | Domains whose session may be sent there, each with its subdomains. No `*`. The profile also needs a rule for the site whose `authenticate` is not `deny`. |
-| `api_key_file` | Absolute path of a file with the API key, when the server wants one. |
 | `timeout` | Seconds one page may take (1 to 300, default 60). |
+
+The API key, when the server wants one, comes from the environment of `passless agent mcp`:
+`PASSLESS_FIRECRAWL_API_KEY`. The MCP server and the browser do not inherit it.
 
 ## Profiles
 

@@ -1,0 +1,88 @@
+{{- if .Values.seccomp.installer.enabled }}
+{{- $name := printf "%s-seccomp" (include "passless-raa.fullname" . | trunc 55 | trimSuffix "-") }}
+{{- $file := .Values.seccomp.localhostProfile }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "passless-raa.commonLabels" . | nindent 4 }}
+data:
+  seccomp.json: |
+    {{- .Files.Get "files/seccomp.json" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "passless-raa.commonLabels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: &labels
+      app.kubernetes.io/name: {{ include "passless-raa.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: seccomp-installer
+  template:
+    metadata:
+      labels: *labels
+      annotations:
+        checksum/profile: {{ .Files.Get "files/seccomp.json" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: install
+          image: {{ include "passless-raa.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [install, -D, -m, "0644", /profile/seccomp.json, {{ printf "/host/%s" $file | quote }}]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: profile
+              mountPath: /profile
+              readOnly: true
+            - name: host
+              mountPath: /host
+      containers:
+        - name: installed
+          image: {{ include "passless-raa.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/usr/bin/tini, --, sleep, infinity]
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+            runAsNonRoot: true
+            runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 1m
+              memory: 4Mi
+            limits:
+              memory: 16Mi
+      volumes:
+        - name: profile
+          configMap:
+            name: {{ $name }}
+        - name: host
+          hostPath:
+            path: {{ .Values.seccomp.installer.hostPath }}
+            type: DirectoryOrCreate
+      {{- with .Values.seccomp.installer.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.seccomp.installer.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

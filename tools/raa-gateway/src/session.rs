@@ -54,6 +54,8 @@ pub const WRAPPER_ENV: &[&str] = &[
     "XDG_STATE_HOME",
     "XDG_CACHE_HOME",
     "PASSLESS_CONFIG",
+    // For the wrapper's `passless_scrape`; it keeps the key from the MCP server and the browser.
+    "PASSLESS_FIRECRAWL_API_KEY",
     "PASSLESS_AGENT_RUNTIME_DIR",
     "PASSLESS_LOG_LEVEL",
     "PASSLESS_LOG_STYLE",

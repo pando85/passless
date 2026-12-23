@@ -52,32 +52,38 @@ pub const PREVIOUS_KEY_ENV: &str = "PASSLESS_ENCRYPTION_PREVIOUS_KEY";
 
 static ENV_KEYS: OnceLock<[Option<Zeroizing<String>>; 2]> = OnceLock::new();
 
-/// Move the keys out of the environment, so that no process started later (a browser, an MCP server)
-/// inherits them and `/proc/<pid>/environ` no longer shows them.
+/// Move a secret out of the environment, so that no process started later (a browser, an MCP server)
+/// inherits it and `/proc/<pid>/environ` no longer shows it.
+///
+/// # Safety
+/// No other thread may be running: call it first in `main`.
+pub unsafe fn take_env_secret(name: &str) -> Option<Zeroizing<String>> {
+    let value =
+        std::env::var_os(name).map(|value| Zeroizing::new(value.to_string_lossy().into_owned()));
+    let c_name = std::ffi::CString::new(name).expect("no NUL in the name");
+    // SAFETY: single-threaded (the caller's contract), and `getenv` points at the NUL-terminated
+    // value in this process's own environment block.
+    unsafe {
+        let raw = libc::getenv(c_name.as_ptr());
+        if !raw.is_null() {
+            for i in 0..libc::strlen(raw) {
+                raw.add(i).write_volatile(0);
+            }
+        }
+        std::env::remove_var(name);
+    }
+    value
+}
+
+/// Move the encryption keys out of the environment ([`take_env_secret`]).
 ///
 /// # Safety
 /// No other thread may be running: call it first in `main`.
 pub unsafe fn take_env_keys() {
-    let take = |name: &str| {
-        // Kept even if blank or not text, which is then an error: a secret that did not reach the
-        // variable must not mean storing passkeys unencrypted.
-        let value = std::env::var_os(name)
-            .map(|value| Zeroizing::new(value.to_string_lossy().into_owned()));
-        let c_name = std::ffi::CString::new(name).expect("no NUL in the name");
-        // SAFETY: single-threaded (the caller's contract), and `getenv` points at the NUL-terminated
-        // value in this process's own environment block.
-        unsafe {
-            let raw = libc::getenv(c_name.as_ptr());
-            if !raw.is_null() {
-                for i in 0..libc::strlen(raw) {
-                    raw.add(i).write_volatile(0);
-                }
-            }
-            std::env::remove_var(name);
-        }
-        value
-    };
-    // A blank previous key only means that no rotation is going on.
+    // SAFETY: the caller's contract is the same.
+    let take = |name| unsafe { take_env_secret(name) };
+    // A blank previous key only means that no rotation is going on. A blank key is kept, and is then
+    // an error: a secret that did not reach the variable must not mean storing passkeys unencrypted.
     let previous = take(PREVIOUS_KEY_ENV).filter(|value| !value.trim().is_empty());
     let _ = ENV_KEYS.set([take(KEY_ENV), previous]);
 }

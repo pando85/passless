@@ -88,6 +88,16 @@ test-agent-fuzz-smoke:	## run bounded agent protocol fuzz smoke tests (requires 
 	cargo +nightly fuzz run agent_request_validation -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 	cargo +nightly fuzz run raa_gateway_jsonrpc -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 
+.PHONY: chart-lint
+chart-lint:	## lint and unit test the Helm chart (requires helm with the unittest plugin)
+	helm lint charts/passless-raa -f charts/passless-raa/tests/values/all.yaml
+	diff contrib/raa/seccomp.json charts/passless-raa/files/seccomp.json
+	helm unittest charts/passless-raa
+
+.PHONY: chart-e2e
+chart-e2e:	## install the Helm chart in a throwaway kind cluster and sign in through it
+	charts/passless-raa/tests/e2e.sh
+
 .PHONY: update-changelog
 update-changelog:	## automatically update changelog based on commits
 	git cliff -t v$(PROJECT_VERSION) -u -p CHANGELOG.md
@@ -125,7 +135,8 @@ update-version: */Cargo.toml
 	@VERSION=$$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1); \
 	sed -i -E "s/(passless-[a-z0-9-]+ = \{ path = \"[^\"]+\", version = )\"[^\"]+\"/\1\"$$VERSION\"/g" Cargo.toml && \
 	cargo update --workspace ; \
-	echo updated to version "$$VERSION" cargo files ; \
+	sed -i -E "s/^((version|appVersion): ).*/\1\"$$VERSION\"/; s|(image: ghcr.io/pando85/passless-raa:).*|\1$$VERSION|" charts/passless-raa/Chart.yaml ; \
+	echo updated to version "$$VERSION" cargo files and chart ; \
 
 .PHONY: publish
 publish:	## publish crate

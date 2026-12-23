@@ -1552,10 +1552,6 @@ pub struct FirecrawlConfig {
     /// Plain `http` is accepted only for hosts on the same machine or private network.
     pub url: String,
 
-    /// File holding the API key, when the server wants one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_file: Option<PathBuf>,
-
     /// Domains whose session may be sent to Firecrawl; each covers its subdomains. The profile
     /// also needs a rule that lets it sign in there.
     #[serde(default)]
@@ -1601,11 +1597,6 @@ impl FirecrawlConfig {
             || url.fragment().is_some()
         {
             return bad("url: only a scheme, host, port and path are allowed".to_string());
-        }
-        if let Some(path) = &self.api_key_file
-            && !path.is_absolute()
-        {
-            return bad("api_key_file must be an absolute path".to_string());
         }
         for site in &self.sites {
             if let Err(e) = validate_rp_id(site) {
@@ -5977,7 +5968,6 @@ register = "request"
             "url = 'https://firecrawl.example.org/?key=1'",
             "url = 'http://firecrawl:3002'\nsites = ['https://example.com']",
             "url = 'http://firecrawl:3002'\nsites = ['*']",
-            "url = 'http://firecrawl:3002'\napi_key_file = 'key'",
             "url = 'http://firecrawl:3002'\ntimeout = 0",
             "url = 'http://firecrawl:3002'\ntimeout = 301",
         ] {
