@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const { scenario, assert } = require('../lib/scenario');
 const { processesMentioning } = require('../lib/env');
+const { waitFor } = require('../lib/helpers');
 
 // Catalogue: extension directory missing or unloadable: launch fails with an actionable error; no browser without
 // interception (plan D6 layer 2). The daemon (debug build) drops the generated extension directory when
@@ -52,6 +53,9 @@ scenario({ id: 'E2E-47/unloadable', title: 'an extension the browser cannot load
   assert.doesNotMatch(out, /cdp_endpoint/, 'no endpoint may be handed out');
 
   const cmdline = pid => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { return ''; } };
-  const browsers = processesMentioning(stack.env.root).filter(pid => /--user-data-dir=|--load-extension=|--remote-debugging/.test(cmdline(pid)));
-  assert.deepEqual(browsers, [], `a browser process survived the failed launch: ${browsers.map(p => cmdline(p).split('\0').slice(0, 2).join(' ')).join('; ')}`);
+  const browsers = () => processesMentioning(stack.env.root).filter(pid => /--user-data-dir=|--load-extension=|--remote-debugging/.test(cmdline(pid)));
+  // The daemon waits for the browser's main process only; its children end with it, a few milliseconds later on a slow machine.
+  await waitFor('the browser to end after the failed launch', () => browsers().length === 0, { timeoutMs: 5000, intervalMs: 50 }).catch(() => {});
+  const left = browsers();
+  assert.deepEqual(left, [], `a browser process survived the failed launch: ${left.map(p => cmdline(p).split('\0').slice(0, 2).join(' ')).join('; ')}`);
 });
