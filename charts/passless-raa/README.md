@@ -143,7 +143,8 @@ cosign verify ghcr.io/pando85/helm-charts/passless-raa:<version> \
 
 ## Upgrading
 
-The chart and the image have the same version. Read the
+The chart and the image have the same version. If you set `image.tag`, change it with the chart: an image up to
+0.32 has no `/readyz`, so with this chart its pod never becomes ready. Read the
 [release notes](https://github.com/pando85/passless/releases) first.
 
 ```bash

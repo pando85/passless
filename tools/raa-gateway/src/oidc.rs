@@ -42,6 +42,8 @@ const REFRESH_WAIT: Duration = Duration::from_secs(2);
 /// Wait after the first failed fetch at start, doubled up to `START_RETRY_MAX`.
 const START_RETRY: Duration = Duration::from_secs(1);
 const START_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Least time between two log lines about a provider that keeps failing.
+const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(600);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const FETCH_MAX_BYTES: u64 = 256 * 1024;
 /// The daemon's bound on an external principal, `oidc:<name>:<subject>`.
@@ -168,6 +170,8 @@ struct Keys {
     last_attempt: Option<Instant>,
     /// Why the last attempt failed.
     failure: Option<String>,
+    /// When a failure was last logged, unless a fetch has worked since.
+    failure_logged: Option<Instant>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -456,6 +460,19 @@ impl Issuer {
     }
 }
 
+impl Keys {
+    /// Whether to log a failure now: the first one, and then rarely.
+    fn log_failure(&mut self, now: Instant) -> bool {
+        let log = self
+            .failure_logged
+            .is_none_or(|at| now.duration_since(at) >= FAILURE_LOG_INTERVAL);
+        if log {
+            self.failure_logged = Some(now);
+        }
+        log
+    }
+}
+
 impl KeyCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, Keys> {
         self.keys.lock().unwrap_or_else(|e| e.into_inner())
@@ -491,9 +508,12 @@ impl KeyCache {
             Ok(set) => {
                 keys.set = Some((Arc::new(set), Instant::now()));
                 keys.failure = None;
+                keys.failure_logged = None;
             }
             Err(e) => {
-                log::error!("oidc '{name}': {e}");
+                if keys.log_failure(Instant::now()) {
+                    log::error!("oidc '{name}': {e}");
+                }
                 keys.failure = Some(e);
             }
         }
@@ -757,6 +777,17 @@ mod tests {
     #[test]
     fn a_shown_subject_cannot_forge_log_lines() {
         assert_eq!(printable("a\nb c"), "a?b?c");
+    }
+
+    #[test]
+    fn a_provider_that_stays_down_is_logged_rarely() {
+        let mut keys = Keys::default();
+        let start = Instant::now();
+        let logged = (0..=1200)
+            .step_by(30)
+            .filter(|secs| keys.log_failure(start + Duration::from_secs(*secs)))
+            .collect::<Vec<_>>();
+        assert_eq!(logged, [0, 600, 1200]);
     }
 
     #[tokio::test]
