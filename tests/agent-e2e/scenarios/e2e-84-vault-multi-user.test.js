@@ -3,7 +3,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { scenario, skipOptional, assert } = require('../lib/scenario');
-const { assertVerifiedAssertion, waitFor } = require('../lib/helpers');
+const { assertVerifiedAssertion, auditEvents, waitFor } = require('../lib/helpers');
 const { toolText } = require('../lib/adapters');
 const { snapshotRef, snapshotStatus } = require('../lib/gateway');
 const { HttpStatusError } = require('../lib/mcp-client');
@@ -147,4 +147,46 @@ scenario({ id: 'E2E-84', exposeModes: ['port'], title: 'Vault: two OIDC users si
   assert.equal(await clients[0].close(), 204);
   await waitFor("alice's Vault token to be revoked", () => vault.requests().some(r => r === 'update auth/token/revoke-self'), { timeoutMs: 15000, intervalMs: 200 });
   assert.equal((await press(clients[1], rp, 'bob', 'Sign in with passkey')).status, 'Signed in as bob', "bob's store stays open");
+});
+
+// Two daemons, each behind its own gateway, open the store of one user, as two pods of one deployment do. Each keeps its own copy of
+// the passkey for a minute, so the other's sign-ins leave it with an old counter and an old version.
+scenario({ id: 'E2E-84/two-daemons', exposeModes: ['port'], title: 'Vault: two daemons sign in with one passkey and never use a counter twice', ci: true, timeoutMs: 300000 }, async ctx => {
+  if (!vaultInstalled()) skipOptional('vault');
+  const options = { profiles: profiles(), agentsOnly: true, notify: false, daemonEnv: { PASSLESS_ENCRYPTION_KEY: crypto.randomBytes(32).toString('base64') } };
+  const first = await ctx.stack({ ...options, rps: { a: { host: 'rp-a.test' } }, vault: true });
+  const second = await ctx.stack({ ...options, sharedWith: first });
+  const rp = first.rp.a;
+  const session = async stack => {
+    const client = (await stack.gateway({ config: gatewayConfig(first.idp) })).client(first.idp.token('alice-id'));
+    await client.initialize();
+    return client;
+  };
+  const clients = [await session(first)];
+  assert.equal((await press(clients[0], rp, 'alice', 'Create passkey')).status, 'Passkey created for alice');
+  // Only now: an open store lists its passkeys again after a minute.
+  clients.push(await session(second));
+
+  // ---- in turns: every sign-in works at the first try, with the counter after the other daemon's.
+  const turns = [0, 1, 0, 1, 1, 0];
+  for (const [i, turn] of turns.entries()) {
+    assert.equal((await press(clients[turn], rp, 'alice', 'Sign in with passkey')).status, 'Signed in as alice', `sign-in ${i + 1}, daemon ${turn + 1}`);
+    assertVerifiedAssertion(rp, rp.authentications.at(-1), { username: 'alice' });
+    assert.equal(rp.authentications.at(-1).counter, i + 1);
+  }
+
+  // ---- at once: the site may see the higher counter first and refuse the other, but both daemons sign, each its own counter.
+  const rounds = 5;
+  for (let i = 0; i < rounds; i++) {
+    const both = await Promise.all(clients.map(c => press(c, rp, 'alice', 'Sign in with passkey')));
+    assert.ok(both.some(b => b.status === 'Signed in as alice'), `round ${i + 1}: ${both.map(b => b.status)}`);
+  }
+  const signed = [];
+  for (const stack of [first, second]) {
+    const own = auditEvents(await stack.daemon.audit()).filter(e => e.kind === 'operation.terminal' && e.action === 'authenticate');
+    assert.deepEqual(own.filter(e => e.result !== 'success'), []);
+    signed.push(...own.map(e => e.counter_after));
+  }
+  const total = turns.length + 2 * rounds;
+  assert.deepEqual(signed.sort((a, b) => a - b), Array.from({ length: total }, (_, i) => i + 1));
 });
