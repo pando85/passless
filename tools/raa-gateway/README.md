@@ -132,8 +132,13 @@ of 4 gives an agent and its subagents a browser each. If the profile's `max_conc
 that: the browser calls of sessions over the profile's limit are refused.
 
 `Mcp-Session-Id` is an opaque handle of 22 characters. It is a name, not a credential: each request also needs the
-token that opened the session. One that ended, never existed or belongs to another token gets the same 404. In the
+token that opened the session, or a newer access token of the same user. One that ended, never existed or belongs to
+someone else gets the same 404. In the
 audit log, `session_id` is the handle; the log shows its first 8 characters.
+
+A Playwright MCP snapshot taken after an action is written to a file and answered with a link; the
+gateway puts the content (up to 4 MiB) in the response instead. Not for profiles whose MCP server
+runs inside the principal session.
 
 ### Several gateways
 
@@ -147,10 +152,6 @@ The key of the MAC is `RAA_GATEWAY_HANDLE_KEY`, the same on all gateways: 32 ran
 one. To change it without ending sessions, take two steps, each on all gateways before the next: first set
 `RAA_GATEWAY_HANDLE_PREVIOUS_KEY` to the new key, then swap the two. Remove the old one after the last session it
 signed has ended.
-
-A Playwright MCP snapshot taken after an action is written to a file and answered with a link; the
-gateway puts the content (up to 4 MiB) in the response instead. Not for profiles whose MCP server
-runs inside the principal session.
 
 ## Wrapper processes
 
