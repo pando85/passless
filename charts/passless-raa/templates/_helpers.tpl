@@ -63,6 +63,11 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- $rules | default (list (dict "rpId" "*" "authenticate" "allow")) | toJson -}}
 {{- end }}
 
+{{/* The profiles as JSON, each with a name and rules: one for each user, and the shared ones of `oidc.rules`. */}}
+{{- define "passless-raa.profiles" -}}
+{{- concat (.Values.users | default list) (.Values.oidc.rules | default list) | toJson -}}
+{{- end }}
+
 {{/* Combinations that cannot work, or would not do what they seem to. */}}
 {{- define "passless-raa.validate" -}}
 {{- $v := .Values -}}
@@ -79,10 +84,17 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- fail "persistence.enabled=false loses the passkeys with the pod. Keep them in Vault (vault.enabled), or set persistence.keep=false to accept it" -}}
 {{- end -}}
 {{- if not $v.existingConfigMap -}}
-{{- if not $v.users -}}
+{{- $profiles := include "passless-raa.profiles" . | fromJsonArray -}}
+{{- if not $profiles -}}
 {{- fail "users is empty: name at least one, e.g. users[0].name=alice" -}}
 {{- end -}}
-{{- if and $v.pass.enabled (gt (len $v.users) 1) -}}
+{{- if and $v.oidc.rules (not $v.oidc.enabled) -}}
+{{- fail "oidc.rules needs oidc.enabled" -}}
+{{- end -}}
+{{- if and $v.oidc.rules $v.vault.enabled -}}
+{{- fail "oidc.rules cannot be used with vault.enabled: a store in Vault belongs to one user, and the profile of a rule is shared" -}}
+{{- end -}}
+{{- if and $v.pass.enabled (gt (len $profiles) 1) -}}
 {{- fail "pass.enabled serves one user: a password store cannot be shared" -}}
 {{- end -}}
 {{- if and $v.oidc.enabled (or (not $v.oidc.issuer) (not $v.oidc.audiences) (not $v.oidc.requiredScopes)) -}}
@@ -96,14 +108,16 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- end -}}
 {{- $names := list -}}
 {{- $subjects := list -}}
-{{- range $v.users -}}
-{{- if has .name $names -}}{{- fail (printf "users: %q is listed twice" .name) -}}{{- end -}}
+{{- range $profiles -}}
+{{- if has .name $names -}}{{- fail (printf "users and oidc.rules: %q is listed twice" .name) -}}{{- end -}}
 {{- $names = append $names .name -}}
 {{- range concat $v.rules (.rules | default list) -}}
 {{- if and (eq .rpId "*") (eq (.register | default "deny") "allow") -}}
 {{- fail "rules: rpId \"*\" cannot have register=allow. Passless creates passkeys only at sites with their own rule" -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- range $v.users -}}
 {{- if .subject -}}
 {{- if not $v.oidc.enabled -}}{{- fail (printf "users: %q has a subject, which needs oidc.enabled" .name) -}}{{- end -}}
 {{- if has .subject $subjects -}}{{- fail (printf "users: the subject of %q is listed twice" .name) -}}{{- end -}}
@@ -112,8 +126,8 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- fail (printf "users: %q needs a subject: with vault.enabled, their access token opens their store" .name) -}}
 {{- end -}}
 {{- end -}}
-{{- if and $v.oidc.enabled (not $subjects) -}}
-{{- fail "oidc.enabled needs users with a subject" -}}
+{{- if and $v.oidc.enabled (not $subjects) (not $v.oidc.rules) -}}
+{{- fail "oidc.enabled needs users with a subject, or oidc.rules" -}}
 {{- end -}}
 {{- end -}}
 {{- end }}
@@ -124,9 +138,10 @@ integers of the values as floats, which Passless refuses.
 */}}
 {{- define "passless-raa.config" -}}
 {{- $v := .Values -}}
+{{- $profiles := include "passless-raa.profiles" . | fromJsonArray -}}
 {{- $registering := list -}}
 {{- $everywhere := list -}}
-{{- range $user := $v.users -}}
+{{- range $user := $profiles -}}
 {{- range include "passless-raa.rules" (dict "shared" $v.rules "user" $user) | fromJsonArray -}}
 {{- if and (eq (.register | default "deny") "allow") (not (has $user.name $registering)) -}}
 {{- $registering = append $registering $user.name -}}
@@ -173,7 +188,7 @@ url = {{ toJson $v.firecrawl.url }}
 sites = {{ toJson $v.firecrawl.sites }}
 timeout = {{ int $v.firecrawl.timeout }}
 {{- end }}
-{{- range $user := $v.users }}
+{{- range $user := $profiles }}
 {{- $profile := printf "agents.profiles.%s" (toJson $user.name) }}
 
 [{{ $profile }}]
@@ -238,6 +253,20 @@ unlock_store = {{ $v.vault.enabled }}
 [[oidc.users]]
 subject = {{ toJson .subject }}
 profile = {{ toJson .name }}
+{{- end }}
+{{- end }}
+{{- range .Values.oidc.rules }}
+{{- $claims := list }}
+{{- range $claim, $values := .claims }}
+{{- $claims = append $claims (printf "%s = %s" (toJson $claim) (toJson $values)) }}
+{{- end }}
+
+[[oidc.rules]]
+claims = { {{ join ", " $claims }} }
+profile = {{ toJson .name }}
+shared = {{ .shared }}
+{{- with .server }}
+server = {{ toJson . }}
 {{- end }}
 {{- end }}
 {{- end }}

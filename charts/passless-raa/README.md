@@ -69,6 +69,19 @@ rules:
     authenticate: allow
 ```
 
+To give one profile, with the same passkeys, to a whole group, use
+[`oidc.rules`](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#one-profile-for-a-group). Not together with
+Vault:
+
+```yaml
+oidc:
+  rules:
+    - name: team
+      claims:
+        /realm_access/roles: [raa-staff, raa-admins]
+      shared: true
+```
+
 ## Reading signed-in pages with Firecrawl
 
 `firecrawl.url` and `firecrawl.sites` add a tool that returns pages behind a login as Markdown, read by a
