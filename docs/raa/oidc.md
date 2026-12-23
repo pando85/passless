@@ -118,7 +118,6 @@ docker compose exec raa passless agent-admin profile disable alice    # ends the
 To make it last, remove the subject from `[[oidc.users]]` and restart, which ends everyone's sessions. With
 passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) does it without a restart.
 
-
 ## Security
 
 - **Set `required_scopes`.** MCP servers behind one gateway often share an audience, and each receives

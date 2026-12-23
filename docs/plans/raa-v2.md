@@ -448,6 +448,7 @@ where the handle travels.
   they are lost: several pods need a log collector, and accept that window. Standard output that blocks never
   holds up a signature; a metric counts the lines dropped. Built: `audit_stdout`,
   [the audit on standard output](../raa/security.md#the-audit-on-standard-output). The metric is not.
+- The gateway's audit file is rotated by size. Built: `audit_max_bytes`.
 
 ### V2-F5. Users and restarts
 
