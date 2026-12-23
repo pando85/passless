@@ -19,7 +19,9 @@ use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::peer::forward::{Forwards, Others};
-use raa_gateway::peer::{CLIENT_HEADER, Members, PATH, PeerFiles, PeerTls, Peers, limits};
+use raa_gateway::peer::{
+    CLIENT_HEADER, DONE, Members, PATH, PeerFiles, PeerTls, Peers, VERDICT_HEADER, limits,
+};
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::{Credential, Principal, TokenFile};
@@ -1137,11 +1139,15 @@ impl Idp {
 
     /// As configured on a gateway that knows `users`.
     fn oidc(&self, users: &[&str]) -> Oidc {
+        self.oidc_blocking(users, &[])
+    }
+
+    fn oidc_blocking(&self, users: &[&str], blocked: &[&str]) -> Oidc {
         let user = |name: &&str| UserSettings {
             subject: name.to_string(),
             profile: name.to_string(),
             server: None,
-            blocked: false,
+            blocked: blocked.contains(name),
         };
         Oidc::new(vec![IssuerSettings {
             name: "idp".into(),
@@ -1215,6 +1221,51 @@ async fn a_user_whom_only_a_peer_knows_is_sent_there() {
         assert_eq!(refused.status, 403);
         assert!(refused.body.contains("subject 'eve'"), "{}", refused.body);
     }
+    for gateway in [old, new] {
+        gateway.stop().await;
+    }
+}
+/// One who is blocked where they ask, or where a peer sends them on, does not get in through a gateway that has not
+/// heard of it yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_user_is_not_sent_on() {
+    let (group, idp) = (Group::new(2).await, Idp::start().await);
+    let start = async |n, blocked: &[&str]| {
+        let options = Options {
+            oidc: idp.oidc_blocking(&["alice", "zoe"], blocked),
+            ..Options::default()
+        };
+        group.start_with(n, options).await
+    };
+    let (old, new) = (start(0, &[]).await, start(1, &["zoe"]).await);
+    let zoe = idp.token("zoe");
+    let opened = old
+        .ask_as_peer("POST", &zoe, None, Some(&initialize()))
+        .await;
+    let session = opened.session();
+    let wait = call("fake_wait", json!({ "ms": 1 }));
+
+    for refused in [
+        new.ask("POST", &zoe, None, Some(&initialize())).await,
+        new.ask("POST", &zoe, Some(session), Some(&wait)).await,
+        new.ask("DELETE", &zoe, Some(session), None).await,
+    ] {
+        assert_eq!(refused.status, 403);
+        assert!(refused.body.contains("blocked"), "{}", refused.body);
+    }
+    assert!(new.forwards.counts().iter().all(|(_, count)| *count == 0));
+    assert_eq!((old.started(), old.calls().len()), (1, 0));
+
+    // It is the answer, and no reason to ask another one.
+    let refused = new
+        .ask_as_peer("POST", &zoe, None, Some(&initialize()))
+        .await;
+    assert_eq!(refused.status, 403);
+    assert_eq!(refused.header(VERDICT_HEADER), Some(DONE));
+    assert!(refused.body.contains("blocked"), "{}", refused.body);
+    let expected = ("oidc:idp:zoe".to_string(), "blocked_subject".to_string());
+    let written = new.refused();
+    assert!(!written.is_empty() && written.iter().all(|line| *line == expected));
     for gateway in [old, new] {
         gateway.stop().await;
     }

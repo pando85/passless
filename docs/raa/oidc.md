@@ -159,11 +159,11 @@ To make it last, remove the subject from `[[oidc.users]]` and restart, which end
 passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) does it without a restart. If a rule may match
 the user, set `blocked = true` instead of removing the subject. Disabling the profile of a rule stops everyone who uses it.
 
-With [several gateways](../../tools/raa-gateway/README.md#several-gateways) a removed subject keeps access until **the last
-gateway with the old configuration is gone**. The new ones send a user whom they do not know on to it, and the user can even
-open a session there. A rolling update may leave it running for long. To end access at once, change the configuration, and then
-delete all old pods with `kubectl delete pod --now POD...`, which returns when they are gone. That ends the sessions of all
-their users.
+With [several gateways](../../tools/raa-gateway/README.md#several-gateways) a subject that was removed or `blocked` keeps
+access until **the last gateway with the old configuration is gone**: a request that reaches it is served. The new ones
+refuse a blocked user, but send one whom they do not know on to it. The user can even open a session there. A rolling
+update may leave it running for long. To end access at once, change the configuration, and then delete all old pods with
+`kubectl delete pod --now POD...`, which returns when they are gone. That ends the sessions of all their users.
 
 ## Security
 
