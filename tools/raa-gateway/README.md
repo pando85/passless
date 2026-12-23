@@ -143,9 +143,27 @@ runs inside the principal session.
 ### Several gateways
 
 Not ready for use: gateways do not forward requests to each other yet, so a session is only known to the gateway
-that opened it. What exists is the handle that forwarding needs. With `peer_address` (`RAA_GATEWAY_PEER_ADDRESS`), this
-gateway's own IP address, handles also hold that address and a MAC over it and the user: 48 characters, or 64 with
+that opened it. What exists is the handle that forwarding needs, and the port on which a gateway will get requests
+from the others.
+
+```toml
+peer_address = "10.0.0.7"       # this gateway's own IP address, as the others reach it
+peer_listen = "10.0.0.7:8443"   # the default: port 8443 of that address
+peer_cert = "peers/tls.crt"     # these three are the same on all gateways
+peer_key = "peers/tls.key"
+peer_ca = "peers/ca.crt"
+```
+
+With `peer_address`, handles also hold that address and a MAC over it and the user: 48 characters, or 64 with
 IPv6. `session_id` in the audit is then only the random part of the handle.
+
+`peer_listen` serves only `/peer/v1/mcp`, with TLS 1.3, to callers with a certificate of `peer_ca`. **Make that CA for these
+gateways alone:** whoever has a certificate of it is believed about the client's address. The users' tokens are
+checked there again. The certificate must be valid for both ends of a connection (server and client authentication), or have no
+extended key usage. The gateway does not start with files that are missing or do not fit together. It looks at them every 10
+seconds and uses changed ones for new connections; if they are broken, it logs that and keeps the previous ones. To change the
+CA, first add the new one to `peer_ca` on all gateways, then change the certificate, then remove the old CA. Let
+only the other gateways reach the port.
 
 The key of the MAC is `RAA_GATEWAY_HANDLE_KEY`, the same on all gateways: 32 random bytes in base64 or hexadecimal
 (`openssl rand -base64 32`). It is read only from the environment; the gateway does not start with a missing or weak

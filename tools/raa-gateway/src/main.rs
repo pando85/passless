@@ -11,9 +11,10 @@ use clap::{Args, Parser, Subcommand};
 use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
-use raa_gateway::config::{BackoffSettings, Settings, allow_tool_flags};
+use raa_gateway::config::{BackoffSettings, Resolved, Settings, allow_tool_flags};
 use raa_gateway::handle::{EnvKeys, Handles, take_env_keys};
 use raa_gateway::navigation::PrivateSite;
+use raa_gateway::peer::{DEFAULT_RELOAD, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
@@ -157,10 +158,24 @@ struct ServeArgs {
     )]
     pass_env: Vec<String>,
     /// This gateway's IP address, as its peers reach it, for several gateways behind one address. Session
-    /// handles then name it, signed with the key in RAA_GATEWAY_HANDLE_KEY. Gateways do not forward
-    /// requests to each other yet.
+    /// handles then name it, signed with the key in RAA_GATEWAY_HANDLE_KEY. Needs the certificate options
+    /// below. Gateways do not forward requests to each other yet.
     #[arg(long, env = "RAA_GATEWAY_PEER_ADDRESS")]
     peer_address: Option<IpAddr>,
+    /// Address to listen on for peers [default: port 8443 of the peer address].
+    #[arg(long, env = "RAA_GATEWAY_PEER_LISTEN")]
+    peer_listen: Option<SocketAddr>,
+    /// Certificate of the peers, the same on all (PEM, with its chain). It and the next two files are read
+    /// again when they change.
+    #[arg(long, env = "RAA_GATEWAY_PEER_CERT")]
+    peer_cert: Option<PathBuf>,
+    /// Its private key (PEM).
+    #[arg(long, env = "RAA_GATEWAY_PEER_KEY")]
+    peer_key: Option<PathBuf>,
+    /// The CA that signed it, made for these peers alone (PEM): whoever has a certificate of this CA is
+    /// taken for a peer.
+    #[arg(long, env = "RAA_GATEWAY_PEER_CA")]
+    peer_ca: Option<PathBuf>,
     /// Wrong tokens from one client before it must wait; 0 disables the back-off [default: 5].
     #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_AFTER")]
     auth_backoff_after: Option<u32>,
@@ -263,6 +278,10 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         allow_private: (!args.allow_private.is_empty()).then(|| args.allow_private.clone()),
         pass_env: (!args.pass_env.is_empty()).then(|| args.pass_env.clone()),
         peer_address: args.peer_address,
+        peer_listen: args.peer_listen,
+        peer_cert: args.peer_cert.clone(),
+        peer_key: args.peer_key.clone(),
+        peer_ca: args.peer_ca.clone(),
         backoff: BackoffSettings {
             after: args.auth_backoff_after,
             initial_ms: args.auth_backoff_initial_ms,
@@ -276,18 +295,35 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
     Ok(flags.merge(file))
 }
 
+/// The session handles, and what else a gateway with peers needs.
+fn peers(resolved: &Resolved, handle_keys: &EnvKeys) -> Result<(Handles, Option<Peers>), String> {
+    let settings = resolved.peers.as_ref();
+    let handles = Handles::new(settings.map(|peers| peers.address), handle_keys)?;
+    let peers = settings
+        .map(|settings| {
+            warn_if_open(&settings.files.key);
+            Ok::<_, String>(Peers {
+                listen: settings.listen,
+                tls: PeerTls::load(settings.files.clone())?,
+                reload: DEFAULT_RELOAD,
+            })
+        })
+        .transpose()?;
+    Ok((handles, peers))
+}
+
 fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     let settings = settings(&args)?;
     if args.print_config {
         // Validate first: never print settings `serve` would refuse.
         let resolved = settings.clone().resolve()?;
-        Handles::new(resolved.peer_address, handle_keys)?;
+        peers(&resolved, handle_keys)?;
         let text = toml::to_string(&settings.with_defaults()).map_err(|e| e.to_string())?;
         print!("{text}");
         return Ok(());
     }
     let resolved = settings.resolve()?;
-    let handles = Handles::new(resolved.peer_address, handle_keys)?;
+    let (handles, peers) = peers(&resolved, handle_keys)?;
     // Fail early on an unreadable or invalid token file.
     let tokens = TokenFile::load(&resolved.tokens).map_err(|e| e.to_string())?;
     if tokens.tokens.is_empty() && resolved.oidc.is_empty() {
@@ -341,6 +377,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
             pass_env: resolved.pass_env,
         },
         handles,
+        peers,
         daemon_socket: daemon_socket(),
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,

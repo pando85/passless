@@ -12,6 +12,7 @@ pub mod config;
 pub mod handle;
 pub mod navigation;
 pub mod oidc;
+pub mod peer;
 pub mod ready;
 pub mod refusals;
 pub mod server;

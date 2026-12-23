@@ -142,6 +142,7 @@ impl Gateway {
                 pass_env: Vec::new(),
             },
             handles: Handles::default(),
+            peers: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: McpServer::Playwright,
             idle_timeout: Duration::from_secs(600),

@@ -12,10 +12,13 @@ clap.workspace = true
 env_logger.workspace = true
 hex.workspace = true
 hmac = "0.13"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 libc.workspace = true
 log.workspace = true
 rand.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,6 +27,7 @@ subtle = "2.6"
 tempfile = "3.14"
 thiserror.workspace = true
 tokio = { version = "1.0", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "signal", "process", "io-util", "net", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false }
 toml.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 url = "2"
@@ -31,6 +35,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 p256 = { version = "0.14", features = ["pkcs8"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [lib]
 name = "raa_gateway"

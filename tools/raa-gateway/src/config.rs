@@ -11,6 +11,7 @@ use crate::allowlist::{Allowlists, McpServer};
 use crate::backoff::{BackoffConfig, IpNet, TrustedProxies};
 use crate::navigation::{AllowPrivate, PrivateSite};
 use crate::oidc::{IssuerSettings, Oidc};
+use crate::peer::{DEFAULT_PORT, PeerFiles};
 use crate::server::normalize_origin;
 use crate::session::check_pass_env;
 
@@ -65,6 +66,16 @@ pub struct Settings {
     /// This gateway's address, as its peers reach it (see [`crate::handle`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_address: Option<IpAddr>,
+    /// Where it listens for its peers (see [`crate::peer`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_listen: Option<SocketAddr>,
+    /// The peers' certificate, its key and the CA made for them, as PEM files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_cert: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_key: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_ca: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BackoffSettings::is_empty")]
     pub backoff: BackoffSettings,
     /// Tool allowlist per server name; a listed server's default list is replaced.
@@ -123,10 +134,18 @@ pub struct Resolved {
     pub allowed_origins: Vec<String>,
     pub trusted_proxies: TrustedProxies,
     pub pass_env: Vec<String>,
-    pub peer_address: Option<IpAddr>,
+    pub peers: Option<PeerSettings>,
     pub backoff: BackoffConfig,
     pub allowlists: Allowlists,
     pub oidc: Oidc,
+}
+
+/// The `peer_*` settings: all of them, or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSettings {
+    pub address: IpAddr,
+    pub listen: SocketAddr,
+    pub files: PeerFiles,
 }
 
 impl Settings {
@@ -153,6 +172,9 @@ impl Settings {
         };
         self.tokens = self.tokens.map(join);
         self.audit_log = self.audit_log.map(join);
+        self.peer_cert = self.peer_cert.map(join);
+        self.peer_key = self.peer_key.map(join);
+        self.peer_ca = self.peer_ca.map(join);
         self.passless = self.passless.map(|program| {
             if program.components().count() > 1 {
                 join(program)
@@ -183,6 +205,10 @@ impl Settings {
             allow_private: self.allow_private.or(lower.allow_private),
             pass_env: self.pass_env.or(lower.pass_env),
             peer_address: self.peer_address.or(lower.peer_address),
+            peer_listen: self.peer_listen.or(lower.peer_listen),
+            peer_cert: self.peer_cert.or(lower.peer_cert),
+            peer_key: self.peer_key.or(lower.peer_key),
+            peer_ca: self.peer_ca.or(lower.peer_ca),
             backoff: self.backoff.merge(lower.backoff),
             allowlist,
             oidc: if self.oidc.is_empty() {
@@ -195,7 +221,7 @@ impl Settings {
 
     /// Every unset option at its default (the allowlist of every server included), so that
     /// printing the result shows exactly what `serve` would run with. `tokens` and `audit_log`
-    /// have no default, and `peer_address` is absent without peers.
+    /// have no default, and the `peer_*` options are absent without peers.
     pub fn with_defaults(self) -> Self {
         let defaults = BackoffConfig::default();
         let mut allowlist = self.allowlist;
@@ -225,6 +251,9 @@ impl Settings {
             trusted_proxies: self.trusted_proxies.or(Some(Vec::new())),
             allow_private: self.allow_private.or(Some(Vec::new())),
             pass_env: self.pass_env.or(Some(Vec::new())),
+            peer_listen: self.peer_listen.or(self
+                .peer_address
+                .map(|address| SocketAddr::new(address, DEFAULT_PORT))),
             backoff: self.backoff.merge(BackoffSettings {
                 after: Some(defaults.after),
                 initial_ms: Some(defaults.initial.as_millis() as u64),
@@ -273,6 +302,25 @@ impl Settings {
                 "peer_address must be this gateway's own address, not {address}"
             ));
         }
+        let peers = match (
+            settings.peer_address,
+            settings.peer_listen,
+            settings.peer_cert,
+            settings.peer_key,
+            settings.peer_ca,
+        ) {
+            (None, None, None, None, None) => None,
+            (Some(address), Some(listen), Some(cert), Some(key), Some(ca)) => Some(PeerSettings {
+                address,
+                listen,
+                files: PeerFiles { cert, key, ca },
+            }),
+            _ => {
+                return Err(
+                    "peers need peer_address, peer_cert, peer_key and peer_ca, all of them".into(),
+                );
+            }
+        };
         let backoff = settings.backoff;
         let defaults = BackoffConfig::default();
         let backoff = BackoffConfig {
@@ -324,7 +372,7 @@ impl Settings {
             allowed_origins,
             trusted_proxies: TrustedProxies::new(settings.trusted_proxies.unwrap_or_default()),
             pass_env,
-            peer_address: settings.peer_address,
+            peers,
             backoff,
             allowlists: Allowlists::new(overrides).allow_private(AllowPrivate::new(
                 settings.allow_private.unwrap_or_default(),
@@ -388,6 +436,9 @@ allowed_origins = ["https://Claude.ai/"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
 pass_env = ["HTTPS_PROXY"]
 peer_address = "10.0.0.7"
+peer_cert = "peers/tls.crt"
+peer_key = "peers/tls.key"
+peer_ca = "/etc/raa/ca.crt"
 
 [backoff]
 after = 3
@@ -419,7 +470,18 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.shutdown_grace, Duration::from_secs(3));
         assert_eq!(resolved.allowed_origins, ["https://claude.ai"]);
         assert_eq!(resolved.pass_env, ["HTTPS_PROXY"]);
-        assert_eq!(resolved.peer_address, "10.0.0.7".parse().ok());
+        assert_eq!(
+            resolved.peers,
+            Some(PeerSettings {
+                address: "10.0.0.7".parse().unwrap(),
+                listen: "10.0.0.7:8443".parse().unwrap(),
+                files: PeerFiles {
+                    cert: dir.path().join("peers/tls.crt"),
+                    key: dir.path().join("peers/tls.key"),
+                    ca: "/etc/raa/ca.crt".into(),
+                },
+            })
+        );
         assert_eq!(resolved.backoff.after, 3);
         assert_eq!(resolved.backoff.initial, Duration::from_millis(500));
         assert_eq!(resolved.backoff.max, Duration::from_secs(300));
@@ -479,6 +541,12 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
             ("pass_env = [\"A=B\"]", "pass_env"),
             ("peer_address = \"0.0.0.0\"", "own address"),
             ("peer_address = \"ff02::1\"", "own address"),
+            ("peer_address = \"10.0.0.7\"", "all of them"),
+            ("peer_listen = \"0.0.0.0:8443\"", "all of them"),
+            (
+                "peer_cert = \"c\"\npeer_key = \"k\"\npeer_ca = \"a\"",
+                "all of them",
+            ),
             (
                 "pass_env = [\"PASSLESS_AGENT_EXTERNAL_PRINCIPAL\"]",
                 "set by the gateway",
@@ -551,13 +619,13 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.server, McpServer::Playwright);
         assert_eq!(resolved.idle_timeout, Duration::from_secs(900));
         assert_eq!(resolved.max_sessions_per_token, 4);
+        assert_eq!(resolved.peers, None);
         assert_eq!(resolved.max_sessions, 32);
         assert!(!resolved.with_access_tool);
         assert_eq!(resolved.audit_log, None);
         assert!(resolved.allowed_origins.is_empty());
         assert!(resolved.trusted_proxies.is_empty());
         assert!(resolved.pass_env.is_empty());
-        assert_eq!(resolved.peer_address, None);
         assert_eq!(resolved.backoff, BackoffConfig::default());
         assert_eq!(resolved.allowlists, Allowlists::default());
     }

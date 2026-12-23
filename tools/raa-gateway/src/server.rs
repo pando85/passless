@@ -17,6 +17,7 @@ use crate::backoff::{
 };
 use crate::handle::{Handles, Place};
 use crate::oidc::{Oidc, Refused};
+use crate::peer::{self, Peers};
 use crate::ready::Readiness;
 use crate::refusals::{NO_CREDENTIALS, WINDOW};
 use crate::session::{BridgeError, Session, Wrapper, short};
@@ -33,12 +34,13 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::Value;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 pub const SESSION_HEADER: &str = "mcp-session-id";
 pub const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
@@ -85,6 +87,8 @@ pub struct ServeConfig {
     pub oidc: Oidc,
     pub wrapper: Wrapper,
     pub handles: Handles,
+    /// Other gateways behind the same address, which `handles` then knows of too.
+    pub peers: Option<Peers>,
     /// The daemon's administrative socket, watched for `/readyz`.
     pub daemon_socket: PathBuf,
     /// The server of tokens that do not name one.
@@ -251,6 +255,16 @@ pub async fn serve(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let peer_listener = match &config.peers {
+        Some(peers) => Some(TcpListener::bind(peers.listen).await.map_err(|e| {
+            let listen = peers.listen;
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot listen on {listen} for peers: {e}"),
+            )
+        })?),
+        None => None,
+    };
     let gateway = Arc::new(Gateway {
         backoff: Backoff::new(config.backoff),
         config,
@@ -274,7 +288,8 @@ pub async fn serve(
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(gateway.clone());
     let stopping = gateway.clone();
-    let result = axum::serve(
+    let (stop_peers, stopped) = oneshot::channel::<()>();
+    let clients = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
@@ -282,8 +297,18 @@ pub async fn serve(
         shutdown.await;
         // Now: open requests and sessions take a while to end, and the gateway may be killed before.
         stopping.audit.flush();
-    })
-    .await;
+        drop(stop_peers);
+    });
+    let peers = async {
+        if let (Some(listener), Some(peers)) = (peer_listener, &gateway.config.peers) {
+            let app = peer_app(gateway.clone());
+            tokio::select! {
+                () = peer::serve(listener, peers.tls.clone(), app, async { _ = stopped.await }) => {}
+                () = peers.tls.watch(peers.reload) => {}
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(clients, peers);
     reaper.abort();
     keys.abort();
     watcher.abort();
@@ -699,15 +724,10 @@ impl Gateway {
         response
     }
 
-    /// The gates in front of every `/mcp` request but `GET`: origin, then authentication.
-    async fn admit(
-        self: &Arc<Self>,
-        peer: SocketAddr,
-        headers: &HeaderMap,
-    ) -> Result<Principal, Response> {
+    /// The gate in front of every `/mcp` request but `GET`, before authentication: the origin.
+    fn admit(&self, peer: SocketAddr, headers: &HeaderMap) -> Result<ClientKey, Response> {
         self.check_origin(headers)?;
-        let client = self.client(peer, headers);
-        self.authenticate(client, headers).await
+        Ok(self.client(peer, headers))
     }
 
     /// The caller's session, or `404` if [`Self::find`] knows none; `400` if the
@@ -975,8 +995,66 @@ async fn delete_mcp(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
+    match gateway.admit(peer, &headers) {
+        Ok(client) => delete(gateway, client, headers).await,
+        Err(response) => response,
+    }
+}
+
+async fn post_mcp(
+    State(gateway): State<Arc<Gateway>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match gateway.admit(peer, &headers) {
+        Ok(client) => post(gateway, client, headers, body).await,
+        Err(response) => response,
+    }
+}
+
+/// What peers can ask for. The sessions are found and the users authenticated as for clients.
+fn peer_app(gateway: Arc<Gateway>) -> Router {
+    let routes = axum::routing::post(peer_post).delete(peer_delete);
+    Router::new()
+        .route(peer::PATH, routes)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .with_state(gateway)
+}
+
+/// The client whose request a peer passes on. A peer's certificate was checked before, and this is all that
+/// it is believed.
+fn peer_client(headers: &HeaderMap) -> Result<ClientKey, Response> {
+    headers
+        .get(peer::CLIENT_HEADER)
+        .and_then(|address| address.to_str().ok()?.parse().ok())
+        .map(ClientKey::new)
+        .ok_or_else(|| plain(StatusCode::BAD_REQUEST, "no client address"))
+}
+
+async fn peer_delete(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    match peer_client(&headers) {
+        Ok(client) => delete(gateway, client, headers).await,
+        Err(response) => response,
+    }
+}
+
+async fn peer_post(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let headers = request.headers().clone();
+    let client = match peer_client(&headers) {
+        Ok(client) => client,
+        Err(response) => return response,
+    };
+    match peer::receive(Bytes::from_request(request, &())).await {
+        Ok(Ok(body)) => post(gateway, client, headers, body).await,
+        Ok(Err(refused)) => refused.into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn delete(gateway: Arc<Gateway>, client: ClientKey, headers: HeaderMap) -> Response {
     let handle = session_header(&headers);
-    let principal = match gateway.admit(peer, &headers).await {
+    let principal = match gateway.authenticate(client, &headers).await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -992,14 +1070,14 @@ async fn delete_mcp(
     }
 }
 
-async fn post_mcp(
-    State(gateway): State<Arc<Gateway>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+async fn post(
+    gateway: Arc<Gateway>,
+    client: ClientKey,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let handle = session_header(&headers);
-    let principal = match gateway.admit(peer, &headers).await {
+    let principal = match gateway.authenticate(client, &headers).await {
         Ok(principal) => principal,
         Err(response) => return response,
     };

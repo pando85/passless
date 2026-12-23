@@ -267,6 +267,7 @@ impl Gateway {
                 pass_env: options.pass_env,
             },
             handles: options.handles,
+            peers: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: options.server,
             idle_timeout: options.idle_timeout,
