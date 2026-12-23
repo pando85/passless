@@ -4,10 +4,7 @@
 //! would go on, signed in. Nothing here logs or waits for a lock that is held for long, as the stop
 //! limit relies on it.
 
-use super::browser::{
-    ProcessIdentity, kill_descendants, read_process_identity, reverify_identity,
-    signal_process_group,
-};
+use super::browser::{ChildState, child_state, kill_descendants, signal_process_group};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -23,8 +20,9 @@ pub struct Launched(Mutex<State>);
 
 struct State {
     stopping: bool,
-    /// The leaders of their process groups. Those that ended are forgotten at the next launch.
-    browsers: Vec<ProcessIdentity>,
+    /// The leaders of their process groups, which are children of this process. Those that ended are
+    /// forgotten at the next launch.
+    browsers: Vec<u32>,
 }
 
 impl Launched {
@@ -47,15 +45,12 @@ impl Launched {
 
     /// Record a browser as soon as it is started. After [`Self::end_all`] it is killed at once, which
     /// fails its launch.
-    pub fn add(&self, pid: u32) {
-        let Some(browser) = read_process_identity(pid) else {
-            return;
-        };
+    pub fn add(&self, browser: u32) {
         let mut state = self.lock();
         if state.stopping {
-            kill(&browser);
+            kill(browser);
         }
-        state.browsers.retain(is_running);
+        state.browsers.retain(|browser| is_running(*browser));
         state.browsers.push(browser);
     }
 
@@ -67,52 +62,71 @@ impl Launched {
             state.stopping = true;
             state.browsers.clone()
         };
-        browsers.retain(is_running);
+        browsers.retain(|browser| is_running(*browser));
         if !grace.is_zero() {
             let deadline = Instant::now() + grace;
             for browser in &browsers {
-                signal_process_group(browser.pid, libc::SIGTERM);
+                signal_process_group(*browser, libc::SIGTERM);
             }
-            while Instant::now() < deadline && browsers.iter().any(is_running) {
+            while Instant::now() < deadline && browsers.iter().any(|browser| is_running(*browser)) {
                 std::thread::sleep(POLL_INTERVAL);
             }
-            browsers.retain(is_running);
+            browsers.retain(|browser| is_running(*browser));
         }
-        browsers.iter().for_each(kill);
+        browsers.into_iter().for_each(kill);
     }
 }
 
-fn kill(browser: &ProcessIdentity) {
+fn kill(browser: u32) {
     // Its descendants in other groups first: they are not found any more once it is dead.
-    kill_descendants(browser.pid, libc::SIGKILL);
-    signal_process_group(browser.pid, libc::SIGKILL);
+    kill_descendants(browser, libc::SIGKILL);
+    signal_process_group(browser, libc::SIGKILL);
 }
 
 /// Whether a process of the browser's group is there, and not only waits to be reaped. The leader can
 /// be a script that ends before the browser it started.
-fn is_running(browser: &ProcessIdentity) -> bool {
-    match state_and_group(browser.pid) {
-        // Its PID is another process's by now, so its group is empty.
-        Some(_) if !reverify_identity(browser.pid, browser) => false,
-        Some((state, _)) if is_alive(state) => true,
-        _ => std::fs::read_dir("/proc")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| state_and_group(entry.file_name().to_str()?.parse().ok()?))
-            .any(|(state, group)| group == browser.pid && is_alive(state)),
+fn is_running(browser: u32) -> bool {
+    match child_state(browser) {
+        ChildState::Running => true,
+        ChildState::Exited => group_is_running(browser),
+        // Nobody else gets its PID while its group has a process. So if the PID is in use, the group ended.
+        ChildState::Gone => !exists(browser as i32) && group_is_running(browser),
     }
 }
 
-fn is_alive(state: char) -> bool {
-    !matches!(state, 'Z' | 'X')
+/// `id`: a PID, or a process group as a negative number.
+fn exists(id: i32) -> bool {
+    // SAFETY: a plain syscall, and signal 0 is none.
+    let result = unsafe { libc::kill(id, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-fn state_and_group(pid: u32) -> Option<(char, u32)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    Some((state, fields.nth(1)?.parse().ok()?))
+/// True also if it cannot tell, such as without a free file descriptor.
+fn group_is_running(group: u32) -> bool {
+    if !exists(-(group as i32)) {
+        return false;
+    }
+    // Those that only wait to be reaped exist too.
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    processes
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .any(|pid| is_running_in(pid, group))
+}
+
+fn is_running_in(pid: u32, group: u32) -> bool {
+    // SAFETY: a plain syscall.
+    if unsafe { libc::getpgid(pid as i32) } != group as i32 {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, state)| !state.starts_with(['Z', 'X'])),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 #[cfg(test)]
@@ -163,12 +177,12 @@ mod tests {
     fn a_browser_that_outlives_the_script_that_started_it_is_killed() {
         let launched = Launched::new();
         let mut script = start(&format!("({HANGS}) & wait"));
-        let browser = read_process_identity(script.id()).unwrap();
-        launched.add(script.id());
+        let browser = script.id();
+        launched.add(browser);
         launched.end_all(Duration::from_millis(500));
         assert_eq!(script.wait().unwrap().signal(), Some(libc::SIGTERM));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while is_running(&browser) {
+        while is_running(browser) {
             assert!(Instant::now() < deadline, "the browser runs");
             std::thread::sleep(POLL_INTERVAL);
         }
