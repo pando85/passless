@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::AsyncReadExt;
@@ -18,14 +18,16 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// How long a question may take. A daemon that is starting a browser may answer after that only: its
 /// limits add up to about 85 s.
 const ANSWER_LIMIT: Duration = Duration::from_secs(90);
+/// How long an answer stands in for the next one.
+const SHELF_LIFE: Duration = ANSWER_LIMIT;
 
 /// `MAX_MESSAGE_SIZE` of the protocol.
 const MAX_ANSWER: usize = 16_384;
 
 pub struct Daemon {
     socket: PathBuf,
-    /// The last answer, or why there is none. `None`: not asked yet, or the first answer is not there.
-    last: Mutex<Option<Result<DaemonMetrics, String>>>,
+    /// The last answer and its time. `None`: the daemon is not there, or has not answered yet.
+    last: Mutex<Option<(Instant, DaemonMetrics)>>,
     asking: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -38,31 +40,32 @@ impl Daemon {
         })
     }
 
-    /// The daemon's numbers. A daemon that is busy gives them later: until then these are the last ones,
-    /// and it gets no second question.
-    pub async fn metrics(self: &Arc<Self>) -> Option<Result<DaemonMetrics, String>> {
+    /// The daemon's numbers, if it gives any. A daemon that is busy gives them later: until then these
+    /// are the last ones, for a while, and it gets no second question.
+    pub async fn metrics(self: &Arc<Self>) -> Option<DaemonMetrics> {
         if let Ok(turn) = self.asking.clone().try_lock_owned() {
             let daemon = self.clone();
             let question = tokio::spawn(async move {
-                let answer = match timeout(ANSWER_LIMIT, ask(&daemon.socket)).await {
-                    Ok(answer) => answer.map_err(|e| e.to_string()).transpose(),
-                    Err(_) => Some(Err("no answer".to_string())),
-                };
-                if let Some(Err(e)) = &answer {
-                    log::debug!("no metrics from {}: {e}", daemon.socket.display());
-                }
-                if answer.is_some() {
-                    *daemon.last.lock().unwrap_or_else(PoisonError::into_inner) = answer;
+                let answer = timeout(ANSWER_LIMIT, ask(&daemon.socket)).await;
+                let answer = answer.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                let keep =
+                    |last| *daemon.last.lock().unwrap_or_else(PoisonError::into_inner) = last;
+                match answer {
+                    Ok(Some(metrics)) => keep(Some((Instant::now(), metrics))),
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::debug!("no metrics from {}: {e}", daemon.socket.display());
+                        keep(None);
+                    }
                 }
                 drop(turn);
             });
             // The question goes on without its reader.
             let _ = timeout(PATIENCE, question).await;
         }
-        self.last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let (answered, metrics) = last.as_ref()?;
+        (answered.elapsed() < SHELF_LIFE).then(|| metrics.clone())
     }
 }
 
@@ -131,30 +134,32 @@ mod tests {
         let path = dir.path().join("admin.sock");
         let listener = listen(&path);
         let daemon = Daemon::new(path);
-        // Nothing is known before the first answer, not even that there is none.
         assert_eq!(daemon.metrics().await, None);
         assert_eq!(daemon.metrics().await, None);
         answer(&listener, json!({ "metrics": numbers(1) }));
         assert!(listener.accept().is_err(), "a second question");
         asked(&daemon).await;
 
-        assert_eq!(
-            daemon.metrics().await,
-            Some(Ok(numbers(1))),
-            "the last ones"
-        );
+        assert_eq!(daemon.metrics().await, Some(numbers(1)), "the last ones");
         answer(&listener, json!({ "metrics": numbers(2) }));
         asked(&daemon).await;
 
-        assert_eq!(daemon.metrics().await, Some(Ok(numbers(2))));
+        assert_eq!(daemon.metrics().await, Some(numbers(2)));
         drop(listener.accept().unwrap());
         asked(&daemon).await;
-        assert!(
-            matches!(daemon.last.lock().unwrap().as_ref(), Some(Ok(_))),
+        assert_eq!(
+            daemon.metrics().await,
+            Some(numbers(2)),
             "it hung up, and is still there"
         );
+        drop(listener.accept().unwrap());
+        asked(&daemon).await;
+        daemon.last.lock().unwrap().as_mut().unwrap().0 -= SHELF_LIFE;
+        assert_eq!(daemon.metrics().await, None, "it hangs up all the time");
+        answer(&listener, json!({ "metrics": numbers(3) }));
+        asked(&daemon).await;
         drop(listener);
-        assert!(matches!(daemon.metrics().await, Some(Err(_))), "it is gone");
+        assert_eq!(daemon.metrics().await, None, "it is gone");
     }
 
     #[tokio::test]
@@ -163,11 +168,15 @@ mod tests {
         let path = dir.path().join("admin.sock");
         let listener = listen(&path);
         let daemon = Daemon::new(path);
-        let (_, ()) = tokio::join!(daemon.metrics(), async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            answer(&listener, json!("pong"));
-        });
-        let last = daemon.last.lock().unwrap().clone();
-        assert!(matches!(last, Some(Err(_))), "{last:?}");
+        for (action, expected) in [
+            (json!({ "metrics": numbers(1) }), Some(numbers(1))),
+            (json!("pong"), None),
+        ] {
+            let (metrics, ()) = tokio::join!(daemon.metrics(), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                answer(&listener, action);
+            });
+            assert_eq!(metrics, expected);
+        }
     }
 }

@@ -33,8 +33,11 @@ pub fn parse_answer(frame: &[u8]) -> serde_json::Result<DaemonMetrics> {
 }
 
 /// Everything since the daemon started. What has not happened yet is absent from the maps.
+///
+/// The daemon and the gateway may be of different versions: a number that only one of them knows is
+/// left out, or 0.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct DaemonMetrics {
     pub ceremonies: BTreeMap<CeremonyAction, BTreeMap<OperationResult, u64>>,
     /// What ceremonies did in the credential storage.
@@ -49,12 +52,12 @@ pub struct DaemonMetrics {
     /// Browsers that exited by themselves.
     pub browser_crashes: u64,
     /// Audit records that standard output did not get; absent when they are not written there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_stdout_dropped: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, bound(deserialize = "R: Ord + Deserialize<'de>"))]
+#[serde(bound(deserialize = "R: Ord + Deserialize<'de>"))]
 pub struct Calls<R> {
     pub results: BTreeMap<R, u64>,
     /// How long all of them took together.
@@ -102,6 +105,8 @@ pub enum OperationResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageOperation {
+    /// Look for the passkeys that a sign-in may use.
+    Find,
     /// Read the passkey to sign with.
     Read,
     /// Store the next signature counter.
@@ -194,12 +199,22 @@ impl Metrics {
     ) -> Result<T, E> {
         let started = Instant::now();
         let result = call();
+        self.storage_took(operation, &result, started.elapsed());
+        result
+    }
+
+    /// [`Self::storage`] for what is not one call.
+    pub fn storage_took<T, E>(
+        &self,
+        operation: StorageOperation,
+        result: &Result<T, E>,
+        took: Duration,
+    ) {
         let counted = match result {
             Ok(_) => StorageResult::Ok,
             Err(_) => StorageResult::Error,
         };
-        self.update(|metrics| add(&mut metrics.storage, operation, counted, started.elapsed()));
-        result
+        self.update(|metrics| add(&mut metrics.storage, operation, counted, took));
     }
 
     pub fn vault(&self, operation: VaultOperation, result: VaultResult, took: Duration) {
@@ -242,6 +257,16 @@ mod tests {
         };
         assert!(named("authenticate").is_ok());
         assert!(named("site.example").is_err());
+    }
+
+    #[test]
+    fn a_daemon_of_another_version_is_understood() {
+        let frame = br#"{"action":{"metrics":{"browser_starts":3,"new":{"ok":1}}}}"#;
+        let expected = DaemonMetrics {
+            browser_starts: 3,
+            ..DaemonMetrics::default()
+        };
+        assert_eq!(parse_answer(frame).unwrap(), expected);
     }
 
     #[test]

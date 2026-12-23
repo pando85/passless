@@ -1165,6 +1165,8 @@ fn build_attestation_object(auth_data: &[u8]) -> Result<Vec<u8>, &'static str> {
 mod tests {
     use super::*;
 
+    use passless_core::metrics::{CeremonyAction, OperationResult, StorageResult};
+
     use crate::agent::audit::{AuditGate, test_support::read_audit_events};
     use crate::agent::browser::SystemClock;
     use crate::agent::escalation::test_support::{self, ScriptedPrompter};
@@ -1184,12 +1186,14 @@ mod tests {
     pub struct WriteCountingStorage {
         creds: Mutex<Vec<soft_fido2::Credential>>,
         write_count: AtomicU64,
+        read_only: bool,
     }
     impl WriteCountingStorage {
         pub fn new() -> Self {
             Self {
                 creds: Mutex::new(Vec::new()),
                 write_count: AtomicU64::new(0),
+                read_only: false,
             }
         }
         #[allow(dead_code)]
@@ -1237,6 +1241,9 @@ mod tests {
                 .ok_or(soft_fido2::Error::Other)
         }
         fn write(&mut self, cred: soft_fido2::CredentialRef) -> soft_fido2::Result<()> {
+            if self.read_only {
+                return Err(soft_fido2::Error::Other);
+            }
             self.write_count.fetch_add(1, Ordering::AcqRel);
             let owned = cred.to_owned();
             let mut creds = self.creds.lock().unwrap();
@@ -1840,6 +1847,28 @@ mod tests {
             assert_eq!(counting.writes(), 1);
             assert_eq!(counting.count_credentials(), 1);
         }
+        let metrics = f.audit_gate.metrics().snapshot();
+        let registrations = &metrics.ceremonies[&CeremonyAction::Register];
+        assert_eq!(registrations[&OperationResult::Success], 1);
+        let created = &metrics.storage[&StorageOperation::Create];
+        assert_eq!(created.results[&StorageResult::Ok], 1);
+    }
+
+    #[test]
+    fn a_passkey_that_cannot_be_stored_is_an_error() {
+        let f = RegisterTestFixture::new();
+        *f.storage.lock().unwrap() = Box::new(WriteCountingStorage {
+            read_only: true,
+            ..WriteCountingStorage::new()
+        });
+        f.make_handler()
+            .register(&f.make_ctx(), &f.make_req())
+            .unwrap_err();
+        let metrics = f.audit_gate.metrics().snapshot();
+        let registrations = &metrics.ceremonies[&CeremonyAction::Register];
+        assert_eq!(registrations[&OperationResult::Error], 1);
+        let created = &metrics.storage[&StorageOperation::Create];
+        assert_eq!(created.results[&StorageResult::Error], 1);
     }
 
     #[test]

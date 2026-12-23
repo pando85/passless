@@ -190,12 +190,12 @@ impl Metrics {
     }
 }
 
-/// `daemon`: its numbers, or why there are none.
-fn write_daemon<E>(out: &mut String, daemon: Result<DaemonMetrics, E>) -> fmt::Result {
+/// `daemon`: its numbers, if it gave any.
+fn write_daemon(out: &mut String, daemon: Option<DaemonMetrics>) -> fmt::Result {
     let name = "passless_up";
     describe(out, name, "gauge", "Whether the daemon told its numbers.")?;
-    sample(out, name, &[], u8::from(daemon.is_ok()))?;
-    let Ok(daemon) = daemon else {
+    sample(out, name, &[], u8::from(daemon.is_some()))?;
+    let Some(daemon) = daemon else {
         return Ok(());
     };
 
@@ -307,10 +307,8 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let metrics = move || async move {
         let mut text = audit.metrics().render(max_sessions, audit.stdout_dropped());
-        if let Some(daemon) = daemon.metrics().await {
-            // Writing to a string does not fail.
-            let _ = write_daemon(&mut text, daemon);
-        }
+        // Writing to a string does not fail.
+        let _ = write_daemon(&mut text, daemon.metrics().await);
         ([(header::CONTENT_TYPE, CONTENT_TYPE)], text)
     };
     axum::serve(listener, Router::new().route("/metrics", get(metrics))).await
@@ -371,12 +369,12 @@ mod tests {
         let reads = daemon.vault.entry(VaultOperation::Read).or_default();
         reads.results.insert(VaultResult::Unavailable, 3);
         reads.seconds = 1.5;
-        let render = |daemon: Result<DaemonMetrics, ()>| {
+        let render = |daemon| {
             let mut text = String::new();
             write_daemon(&mut text, daemon).unwrap();
             text
         };
-        let text = render(Ok(daemon));
+        let text = render(Some(daemon));
         for expected in [
             "passless_up 1\n",
             "passless_ceremonies_total{action=\"authenticate\",result=\"replay_served\"} 2\n",
@@ -389,6 +387,6 @@ mod tests {
             assert!(text.contains(expected), "{expected}\nin\n{text}");
         }
         assert!(!text.contains("audit_dropped"));
-        assert!(render(Err(())).ends_with("passless_up 0\n"));
+        assert!(render(None).ends_with("passless_up 0\n"));
     }
 }

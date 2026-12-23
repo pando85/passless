@@ -318,6 +318,22 @@ fn close_lease_audited(
     finish_lease_audited(audit_gate, browser_mgr, lease_id);
 }
 
+/// No browser was started, so that there is no lease to close.
+fn launch_failed(
+    audit_gate: &AuditGate,
+    sign_registry: &SignContextRegistry,
+    bearer_token: &str,
+    error: &dyn std::fmt::Display,
+) -> ProtocolError {
+    audit_gate.metrics().browser_start_failure();
+    sign_registry.revoke_registration(bearer_token);
+    ProtocolError::new(
+        ErrorCode::Internal,
+        format!("failed to launch browser: {error}"),
+        RecommendedAction::FixRequest,
+    )
+}
+
 /// Clean up the directory of a lease and forget it, auditing `browser_lease.cleanup` (and
 /// `quarantine`). A lease the manager no longer holds is only forgotten: nothing was cleaned.
 fn finish_lease_audited(
@@ -4677,13 +4693,8 @@ impl AgentRuntime {
         ) {
             Ok(id) => id,
             Err(e) => {
-                self.audit_gate.metrics().browser_start_failure();
-                self.sign_registry.revoke_registration(&bearer_token);
-                return Err(ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to launch browser: {}", e),
-                    RecommendedAction::FixRequest,
-                ));
+                let registry = &self.sign_registry;
+                return Err(launch_failed(&self.audit_gate, registry, &bearer_token, &e));
             }
         };
         self.audit_launch(&lease_id, profile_id, &config, None);
@@ -6434,6 +6445,28 @@ register = "deny"
         assert_eq!(launches[0]["lease_id"].as_str(), Some(lease_id.as_str()));
         assert_eq!(launches[0]["profile_id"].as_str(), Some("test-profile"));
         assert_eq!(launches[0]["cdp_expose"].as_str(), Some("pipe"));
+        assert_eq!(audit_gate.metrics().snapshot().browser_starts, 1);
+    }
+
+    #[test]
+    fn a_browser_that_does_not_start_or_get_ready_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_gate, _) = lease_audit_gate(dir.path());
+        let registry = SignContextRegistry::new();
+        let failures = || audit_gate.metrics().snapshot().browser_start_failures;
+
+        launch_failed(&audit_gate, &registry, "bearer", &"no such file");
+        assert_eq!(failures(), 1);
+
+        let profile = ProfileId::new("test-profile").unwrap();
+        for (reason, expected) in [
+            (RevokeReason::PrincipalExit, 1),
+            (RevokeReason::LaunchFailed, 2),
+        ] {
+            let (mut manager, lease_id) = launch_sleeping_lease(dir.path(), &profile);
+            close_lease_audited(&audit_gate, &registry, &mut manager, &lease_id, reason);
+            assert_eq!(failures(), expected);
+        }
     }
 
     #[test]
