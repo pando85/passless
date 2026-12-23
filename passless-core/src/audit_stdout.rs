@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 /// Longest line, its newline included: `PIPE_BUF` on Linux.
 pub const MAX_LINE: usize = 4096;
 /// How long a process that stops waits for the output to take the last records.
-pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 pub const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 const RETRY: Duration = Duration::from_secs(1);
 
