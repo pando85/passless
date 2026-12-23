@@ -39,6 +39,9 @@ tests:
       - contains: {path: 'spec.egress[1].to[0].ipBlock.except', content: 168.63.129.16/32}
       - contains: {path: 'spec.egress[1].to[1].ipBlock.except', content: '64:ff9b::a83f:8110/128'}
       - contains: {path: 'spec.egress[1].to[1].ipBlock.except', content: '64:ff9b::a9fe:0/112'}
+      - contains: {path: 'spec.egress[1].to[1].ipBlock.except', content: '64:ff9b::a00:0/104'}
+      - contains: {path: 'spec.egress[1].to[1].ipBlock.except', content: '64:ff9b::ac10:0/108'}
+      - contains: {path: 'spec.egress[1].to[1].ipBlock.except', content: '64:ff9b::c0a8:0/112'}
       - equal: {path: 'spec.egress[2].ports[0].port', value: 8200}
       - equal: {path: 'spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]', value: agentgateway-system}
   - it: Installs the seccomp profile on the nodes

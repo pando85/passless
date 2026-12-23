@@ -256,8 +256,8 @@ networkPolicy:
   #     matchLabels:
   #       kubernetes.io/metadata.name: agentgateway-system
   ## Networks the pod cannot reach, such as the cluster's and the cloud's metadata service.
-  ## 168.63.129.16 is Azure's platform address. 64:ff9b::/96 is IPv4 through NAT64: the ranges listed
-  ## have the metadata services and that address.
+  ## 168.63.129.16 is Azure's platform address. The networks in 64:ff9b::/96 are the private IPv4 ones
+  ## through NAT64: open an identity provider or Vault reached that way with extraEgress.
   blockedNetworks:
     - 10.0.0.0/8
     - 100.64.0.0/10
@@ -269,9 +269,12 @@ networkPolicy:
     - 198.18.0.0/15
     - 240.0.0.0/4
   blockedNetworks6:
+    - 64:ff9b::a00:0/104
     - 64:ff9b::6440:0/106
     - 64:ff9b::a83f:8110/128
     - 64:ff9b::a9fe:0/112
+    - 64:ff9b::ac10:0/108
+    - 64:ff9b::c0a8:0/112
     - fc00::/7
     - fe80::/10
   ## Further egress rules, for services inside the cluster such as an identity provider or Vault. Use the
