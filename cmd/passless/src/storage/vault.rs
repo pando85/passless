@@ -804,6 +804,9 @@ mod tests {
                         }
                         head.push(line.trim().to_string());
                     }
+                    if head.is_empty() {
+                        continue;
+                    }
                     let header = |name: &str| {
                         head.iter().find_map(|line| {
                             let (key, value) = line.split_once(": ")?;
