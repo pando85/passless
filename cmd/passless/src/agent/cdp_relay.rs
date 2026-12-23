@@ -56,11 +56,12 @@ const DAEMON_ID_MAX: u64 = AGENT_ID_LIMIT + 99_999_999;
 const MAX_DAEMON_CALLS: usize = 16;
 /// How many connections may be in their handshake.
 const MAX_HANDSHAKES: usize = 8;
+/// How many connections of processes that may not be the client wait for their refusal. The oldest
+/// one goes when there are more, so they never take the place of the client's process.
+const MAX_STRANGERS: usize = 8;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the browser may take to open or close a client's session.
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a client may leave its messages unread.
-const CLIENT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most client messages handled before the other side gets its turn.
 const MESSAGES_PER_TURN: usize = 64;
 /// How often the timeouts are checked.
@@ -74,8 +75,12 @@ pub struct Limits {
     /// The largest message, in either direction. Screenshots, PDFs and response bodies are one
     /// message each.
     pub message: usize,
-    /// A side is not read while more than this waits for the other one.
+    /// A side is not read while more than this waits for the other one, and the client neither
+    /// while more than this waits for itself.
     pub queue: usize,
+    /// How long the client may take to read what is queued for it. What comes meanwhile gets its
+    /// own time.
+    pub stall: Duration,
 }
 
 impl Default for Limits {
@@ -83,6 +88,7 @@ impl Default for Limits {
         Self {
             message: 64 * 1024 * 1024,
             queue: 4 * 1024 * 1024,
+            stall: Duration::from_secs(30),
         }
     }
 }
@@ -320,6 +326,23 @@ fn write_queue(queue: &mut VecDeque<u8>, sink: &mut impl Write) -> io::Result<()
 struct Connection {
     socket: TcpStream,
     queue: VecDeque<u8>,
+    /// How many bytes the socket has taken.
+    taken: u64,
+}
+
+impl Connection {
+    fn new(socket: TcpStream) -> Self {
+        Self {
+            socket,
+            queue: VecDeque::new(),
+            taken: 0,
+        }
+    }
+
+    /// Where the queue ends, counted as `taken` is.
+    fn end(&self) -> u64 {
+        self.taken + self.queue.len() as u64
+    }
 }
 
 impl Read for Connection {
@@ -334,9 +357,12 @@ impl Write for Connection {
         Ok(buf.len())
     }
 
-    /// The handshake waits for this; the relay calls [`write_queue`] for everything after it.
+    /// Write what the socket takes now. The rest stays in the queue and is no error.
     fn flush(&mut self) -> io::Result<()> {
-        match write_queue(&mut self.queue, &mut self.socket) {
+        let end = self.end();
+        let result = write_queue(&mut self.queue, &mut self.socket);
+        self.taken = end - self.queue.len() as u64;
+        match result {
             Err(e) if e.kind() != ErrorKind::WouldBlock => Err(e),
             _ => Ok(()),
         }
@@ -351,6 +377,8 @@ struct Handshake {
     since: Instant,
     /// This connection passed every check and took the place of the client.
     admitted: Arc<AtomicBool>,
+    /// The process at the other end may not be the client: this only waits for its refusal.
+    stranger: bool,
 }
 
 /// The one client, by what the browser still has to answer.
@@ -373,8 +401,10 @@ struct OpenClient {
     session: ClientSession,
     /// The session's ID, to detach it.
     session_id: String,
-    /// The last time the socket took something, or had nothing to take.
-    progress: Instant,
+    /// How far the socket has to take the queue ([`Connection::end`]) within [`Limits::stall`] of
+    /// `due_since`. A client that takes a little now and then does not move the deadline.
+    due: u64,
+    due_since: Instant,
     /// Messages may be waiting inside `socket`, which `poll` does not see.
     unread: bool,
 }
@@ -477,10 +507,10 @@ impl Relay {
         self.read_client();
         self.shake_hands();
         self.accept();
-        self.check_time(Instant::now())?;
         self.write_browser()?;
         self.write_client();
-        Ok(())
+        // After writing: a turn may be long, and what it queued was not offered to the client yet.
+        self.check_time(Instant::now())
     }
 
     fn may_read_browser(&self) -> bool {
@@ -493,7 +523,8 @@ impl Relay {
     fn may_read_client(&self) -> bool {
         match &self.client {
             Client::Open(client) => {
-                client.session.waiting() < session::MAX_WAITING
+                client.queued() < self.options.limits.queue
+                    && client.session.waiting() < session::MAX_WAITING
                     && client.session.waiting_bytes() + self.outgoing.len()
                         < self.options.limits.queue
             }
@@ -520,7 +551,7 @@ impl Relay {
         if !self.outgoing.is_empty() {
             fds.push(entry(self.to_browser.as_raw_fd(), libc::POLLOUT));
         }
-        if self.handshakes.len() < MAX_HANDSHAKES {
+        if self.may_accept() {
             fds.push(entry(self.listener.as_raw_fd(), libc::POLLIN));
         }
         if self.may_shake_hands() {
@@ -629,7 +660,8 @@ impl Relay {
                                 self.filter.for_next_client(),
                             ),
                             session_id: session,
-                            progress: Instant::now(),
+                            due: 0,
+                            due_since: Instant::now(),
                             unread: true,
                         }));
                     }
@@ -710,6 +742,7 @@ impl Relay {
             self.close_client("the browser ended its session", None);
             return Ok(());
         }
+        client.session.suspended = self.shared.suspended.load(Ordering::Acquire);
         client.session.browser_message(message, Instant::now());
         self.collect();
         Ok(())
@@ -755,9 +788,11 @@ impl Relay {
             let Client::Open(client) = &mut self.client else {
                 return;
             };
-            client.session.suspended = self.shared.suspended.load(Ordering::Acquire);
+            // More may have come with this message, also if the next one is not read now.
+            client.unread = true;
             match client.socket.read() {
                 Ok(Message::Text(text)) => {
+                    client.session.suspended = self.shared.suspended.load(Ordering::Acquire);
                     client.session.client_message(&text, Instant::now());
                     self.collect();
                 }
@@ -783,28 +818,22 @@ impl Relay {
                 Err(_) => return self.close_client("its connection broke", None),
             }
         }
-        if let Client::Open(client) = &mut self.client {
-            client.unread = true;
-        }
     }
 
     fn write_client(&mut self) {
         let Client::Open(client) = &mut self.client else {
             return;
         };
-        let before = client.queued();
+        // Moves what `socket` holds back to the queue; an error of the socket comes again below.
         let _ = client.socket.flush();
         let connection = client.socket.get_mut();
-        let result = write_queue(&mut connection.queue, &mut connection.socket);
-        let after = connection.queue.len();
-        if after == 0 || after < before {
-            client.progress = Instant::now();
+        let result = connection.flush();
+        if connection.queue.is_empty() || connection.taken >= client.due {
+            client.due = connection.end();
+            client.due_since = Instant::now();
         }
-        match result {
-            Err(e) if e.kind() != ErrorKind::WouldBlock => {
-                self.close_client("its connection broke", None);
-            }
-            _ => {}
+        if result.is_err() {
+            self.close_client("its connection broke", None);
         }
     }
 
@@ -835,21 +864,34 @@ impl Relay {
 
     // -- New connections ------------------------------------------------------------------------
 
+    fn may_accept(&self) -> bool {
+        self.handshakes.iter().filter(|h| !h.stranger).count() < MAX_HANDSHAKES
+    }
+
+    /// Take one connection. Its process is checked before anything is read, so that another one
+    /// cannot keep the client out by saying nothing. One a turn: the check reads `/proc`, and the
+    /// messages of the client go on in between.
     fn accept(&mut self) {
-        while self.handshakes.len() < MAX_HANDSHAKES {
+        if self.may_accept() {
             let Ok((socket, peer)) = self.listener.accept() else {
                 return;
             };
             if socket.set_nonblocking(true).is_err() {
-                continue;
+                return;
             }
             let _ = socket.set_nodelay(true);
+            let checked = (self.options.client_check)(peer, self.address);
+            let stranger = checked.is_err();
+            if stranger
+                && self.handshakes.iter().filter(|h| h.stranger).count() >= MAX_STRANGERS
+                && let Some(oldest) = self.handshakes.iter().position(|h| h.stranger)
+            {
+                self.handshakes.remove(oldest);
+            }
             let admitted = Arc::new(AtomicBool::new(false));
             let admission = admission(
-                peer,
-                self.address,
+                checked,
                 Arc::clone(&self.path),
-                Arc::clone(&self.options.client_check),
                 Arc::clone(&self.taken),
                 Arc::clone(&admitted),
             );
@@ -859,16 +901,10 @@ impl Relay {
                 .max_frame_size(Some(limit));
             self.handshakes.push(Handshake {
                 fd: socket.as_raw_fd(),
-                state: ServerHandshake::start(
-                    Connection {
-                        socket,
-                        queue: VecDeque::new(),
-                    },
-                    admission,
-                    Some(config),
-                ),
+                state: ServerHandshake::start(Connection::new(socket), admission, Some(config)),
                 since: Instant::now(),
                 admitted,
+                stranger,
             });
         }
     }
@@ -883,6 +919,7 @@ impl Relay {
                 fd,
                 since,
                 admitted,
+                stranger,
             } = handshake;
             // Connections after the one that became the client wait until its session is open.
             if !self.may_shake_hands() {
@@ -891,6 +928,7 @@ impl Relay {
                     fd,
                     since,
                     admitted,
+                    stranger,
                 });
                 continue;
             }
@@ -908,6 +946,7 @@ impl Relay {
                         fd,
                         since,
                         admitted,
+                        stranger,
                     });
                 }
                 Err(e) => {
@@ -956,8 +995,9 @@ impl Relay {
                 return Err("the browser does not answer".to_string());
             }
             Client::Open(client) => {
+                client.session.suspended = self.shared.suspended.load(Ordering::Acquire);
                 client.session.forward_ready(now);
-                stalled = client.queued() > 0 && past(client.progress, CLIENT_STALL_TIMEOUT);
+                stalled = client.queued() > 0 && past(client.due_since, self.options.limits.stall);
             }
             _ => {}
         }
@@ -974,12 +1014,10 @@ fn parse_bytes(bytes: &[u8]) -> Option<Value> {
 }
 
 /// The checks of a WebSocket handshake, in this order: the secret path, no `Origin`, the process at
-/// the other end, no other client.
+/// the other end (`checked` when it connected), no other client.
 fn admission(
-    peer: SocketAddr,
-    address: SocketAddr,
+    checked: Result<(), String>,
     path: Arc<Zeroizing<String>>,
-    client_check: ClientCheck,
     taken: Arc<AtomicBool>,
     admitted: Arc<AtomicBool>,
 ) -> Admission {
@@ -1001,7 +1039,7 @@ fn admission(
         if request.headers().contains_key("Origin") {
             return refuse(403, "a web page may not use this CDP endpoint");
         }
-        if let Err(why) = client_check(peer, address) {
+        if let Err(why) = checked {
             return refuse(
                 403,
                 &format!("this process may not use this CDP endpoint: {why}"),

@@ -238,6 +238,126 @@ fn ids_and_counts_are_bounded() {
 }
 
 #[test]
+fn a_closed_page_takes_its_unanswered_requests_with_it() {
+    let nested = json!({"method": "Target.attachedToTarget", "sessionId": "S", "params": {
+        "sessionId": "CHILD", "targetInfo": info("Q"), "waitingForDebugger": false}});
+    for end in [
+        json!({"method": "Target.detachedFromTarget", "sessionId": ROOT,
+               "params": {"sessionId": "S", "targetId": "P"}}),
+        json!({"method": "Target.targetDestroyed", "sessionId": ROOT,
+               "params": {"targetId": "P"}}),
+    ] {
+        let mut s = session();
+        for round in 0..3u64 {
+            attach_page(&mut s);
+            tell(&mut s, nested.clone());
+            // As many as fit, half of them on a session that hangs on the page's.
+            for n in 0..MAX_IN_FLIGHT as u64 {
+                let on = if n % 2 == 0 { "S" } else { "CHILD" };
+                let id = round * 10_000 + n;
+                ask(
+                    &mut s,
+                    json!({"id": id, "method": "Runtime.evaluate", "sessionId": on}),
+                );
+                let lookups = sent(&mut s);
+                answer_lookups(&mut s, &lookups);
+            }
+            assert!(received(&mut s).iter().all(|m| m.get("error").is_none()));
+            ask(&mut s, json!({"id": 1_000_000, "method": "Runtime.enable"}));
+            assert!(received(&mut s)[0]["error"].is_object());
+            // The page goes without an answer to any of them.
+            tell(&mut s, end.clone());
+            assert!(s.in_flight.is_empty());
+            s.output = Output::default();
+        }
+        // One on the root session stays.
+        ask(&mut s, json!({"id": 1, "method": "Browser.getVersion"}));
+        attach_page(&mut s);
+        tell(&mut s, end);
+        assert_eq!(s.in_flight.len(), 1);
+    }
+}
+
+#[test]
+fn an_answer_needs_the_session_of_its_request() {
+    let mut s = session();
+    attach_page(&mut s);
+    ask(&mut s, json!({"id": 1, "method": "Browser.getVersion"}));
+    ask(
+        &mut s,
+        json!({"id": 2, "method": "Runtime.evaluate", "sessionId": "S"}),
+    );
+    let lookups = sent(&mut s);
+    answer_lookups(&mut s, &lookups);
+    // What was asked before this client came, on the browser's root session or on another one, and
+    // an answer on the wrong one of its own sessions.
+    for (id, on) in [(1, None), (1, Some("OLD")), (1, Some("S"))]
+        .into_iter()
+        .chain([(2, None), (2, Some("OLD")), (2, Some(ROOT))])
+    {
+        for body in [
+            json!({"result": {"cookies": "secret"}}),
+            json!({"error": {"code": -32000, "message": "secret"}}),
+        ] {
+            let mut answer = body;
+            answer["id"] = json!(id);
+            if let Some(on) = on {
+                answer["sessionId"] = json!(on);
+            }
+            tell(&mut s, answer.clone());
+            assert!(received(&mut s).is_empty(), "{answer}");
+        }
+    }
+    // The real ones still arrive.
+    tell(&mut s, json!({"id": 1, "result": {}, "sessionId": ROOT}));
+    tell(&mut s, json!({"id": 2, "result": {}, "sessionId": "S"}));
+    assert_eq!(
+        received(&mut s),
+        [
+            json!({"id": 1, "result": {}}),
+            json!({"id": 2, "result": {}, "sessionId": "S"})
+        ]
+    );
+}
+
+#[test]
+fn a_refusal_is_small_whatever_was_sent() {
+    let long = "x".repeat(900 * 1024);
+    let mut s = session();
+    attach_page(&mut s);
+    for request in [
+        json!({"id": 1, "method": "Browser.getVersion", "sessionId": long}),
+        json!({"id": 1, "method": "Browser.getVersion", "sessionId": [long]}),
+        json!({"id": long, "method": "Browser.getVersion"}),
+        json!({"id": 1, "method": format!("Extensions.{long}")}),
+        json!({"id": 1, "method": "Page.navigate", "params": {format!("{long}Url"): "x:y"}}),
+        json!({"id": 1, "method": {"a": long}}),
+    ] {
+        ask(&mut s, request);
+        let answers = std::mem::take(&mut s.output.client);
+        assert_eq!(answers.len(), 1);
+        assert!(answers[0].len() < 1024, "{} bytes", answers[0].len());
+        assert!(parse(&answers[0]).unwrap()["error"].is_object());
+    }
+    // A session the client knows is named, and any other answered as the browser would.
+    let refused = |s: &mut ClientSession, on: &str| {
+        ask(
+            s,
+            json!({"id": 1, "method": "Extensions.getExtensions", "sessionId": on}),
+        );
+        received(s).remove(0)
+    };
+    let known = refused(&mut s, "S");
+    assert_eq!(
+        (&known["sessionId"], &known["error"]["code"]),
+        (&json!("S"), &json!(-32000))
+    );
+    let unknown = refused(&mut s, "GONE");
+    assert_eq!(unknown.get("sessionId"), None);
+    assert_eq!(unknown["error"]["code"], SESSION_NOT_FOUND);
+}
+
+#[test]
 fn a_suspended_browser_takes_no_requests() {
     let mut s = session();
     attach_page(&mut s);

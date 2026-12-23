@@ -295,6 +295,7 @@ fn large_messages_pass_and_messages_over_the_limit_do_not() {
     let limits = Limits {
         message: 3 * 1024 * 1024,
         queue: 64 * 1024,
+        ..Limits::default()
     };
     let start = || {
         start_with(
@@ -409,4 +410,147 @@ fn connections_that_do_nothing_do_not_block_a_client() {
     let mut client = connect(endpoint, None).unwrap();
     call(&mut client, 1, "Browser.getVersion", json!({}));
     drop(idle);
+}
+
+#[test]
+fn processes_that_may_not_be_the_client_do_not_keep_it_out() {
+    let (strangers, checked) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(0)));
+    let (refuse, count) = (Arc::clone(&strangers), Arc::clone(&checked));
+    let setup = start_with(
+        Limits::default(),
+        Arc::new(move |_, _| {
+            *count.lock().unwrap() += 1;
+            if refuse.load(Ordering::Acquire) {
+                Err("it is someone else".to_string())
+            } else {
+                Ok(())
+            }
+        }),
+        ExtensionCdpFilter::new(EXTENSION),
+    );
+    let endpoint = setup.relay.endpoint();
+    // They connect and say nothing.
+    let idle: Vec<TcpStream> = (0..3 * MAX_HANDSHAKES)
+        .map(|_| TcpStream::connect(address(endpoint)).unwrap())
+        .collect();
+    until("they are checked", || {
+        *checked.lock().unwrap() == idle.len()
+    });
+    strangers.store(false, Ordering::Release);
+    let start = Instant::now();
+    let mut client = connect(endpoint, None).unwrap();
+    call(&mut client, 1, "Browser.getVersion", json!({}));
+    assert!(start.elapsed() < HANDSHAKE_TIMEOUT / 2);
+    drop(idle);
+}
+
+/// Send `message` again and again without reading, until the relay reads no more of it or
+/// `most` bytes are sent. The bytes the relay and the kernel took.
+fn flood(client: &mut TestClient, message: &Message, most: usize) -> usize {
+    let stream = client.get_ref();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut sent = 0;
+    while sent < most {
+        if client.send(message.clone()).is_err() {
+            break;
+        }
+        sent += message.len();
+    }
+    sent
+}
+
+#[test]
+fn a_client_that_does_not_read_its_answers_is_not_read_either() {
+    let refused = json!({"id": 1, "method": "Extensions.x"}).to_string();
+    for message in [
+        Message::text(refused),
+        Message::text("[]".to_string()),
+        Message::Ping(vec![0; 100].into()),
+    ] {
+        let setup = start_with(
+            Limits {
+                queue: 64 * 1024,
+                ..Limits::default()
+            },
+            Arc::new(|_, _| Ok(())),
+            ExtensionCdpFilter::new(EXTENSION),
+        );
+        let mut client = connect(setup.relay.endpoint(), None).unwrap();
+        let most = 64 * 1024 * 1024;
+        let sent = flood(&mut client, &message, most);
+        assert!(sent < most, "the relay took everything");
+        assert!(setup.relay.is_running());
+    }
+}
+
+#[test]
+fn a_client_that_reads_too_slowly_goes() {
+    let stall = Duration::from_secs(1);
+    let setup = start_with(
+        Limits {
+            stall,
+            ..Limits::default()
+        },
+        Arc::new(|_, _| Ok(())),
+        ExtensionCdpFilter::new(EXTENSION),
+    );
+    let endpoint = setup.relay.endpoint();
+    let mut client = connect(endpoint, None).unwrap();
+    let request = json!({"id": 1, "method": "Test.big", "params": {"size": 32 * 1024 * 1024}});
+    client.send(Message::text(request.to_string())).unwrap();
+    // It takes a little all the time, and the relay makes progress with every read.
+    let start = Instant::now();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut next = None;
+    while start.elapsed() < 8 * stall && next.is_none() {
+        let _ = client.get_mut().read(&mut buffer);
+        std::thread::sleep(Duration::from_millis(50));
+        next = connect(endpoint, None).ok();
+    }
+    assert!(next.is_some(), "it is still the client");
+    assert!(start.elapsed() >= stall);
+}
+
+/// The memory of a relay whose client only sends. In a process of its own: the other tests use
+/// memory too.
+#[test]
+fn a_client_that_only_sends_does_not_fill_the_daemons_memory() {
+    const CHILD: &str = "PASSLESS_TEST_RELAY_MEMORY";
+    const NAME: &str =
+        "agent::cdp_relay::tests::a_client_that_only_sends_does_not_fill_the_daemons_memory";
+    const MOST_KB: u64 = 128 * 1024;
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&child.stdout).into_owned();
+        assert!(
+            child.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+        return;
+    }
+    let peak = || -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let long = "x".repeat(900 * 1024);
+    let large = json!({"id": 1, "method": "Extensions.x", "sessionId": long}).to_string();
+    let small = json!({"id": 1, "method": "Extensions.x"}).to_string();
+    for (message, most) in [(large, 600 * 900 * 1024), (small, 64 * 1024 * 1024)] {
+        let setup = start();
+        let mut client = connect(setup.relay.endpoint(), None).unwrap();
+        let before = peak();
+        let sent = flood(&mut client, &Message::text(message), most);
+        // What was sent and is in the kernel still has to be read.
+        std::thread::sleep(Duration::from_millis(500));
+        let after = peak();
+        println!("sent {sent} bytes: {before} kB, then {after} kB");
+        assert!(after - before < MOST_KB, "{before} kB, then {after} kB");
+    }
 }

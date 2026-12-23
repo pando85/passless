@@ -11,7 +11,7 @@ use crate::agent::cdp_filter::{
     AGENT_ID_LIMIT, ExtensionCdpFilter, Inspected, RequestVerdict, TARGET_DENIED,
 };
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -26,6 +26,10 @@ const MAX_IN_FLIGHT: usize = 4096;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How deep a message may be nested. Chromium itself stops at 300.
 const MAX_DEPTH: usize = 512;
+/// The longest reason in a refusal: it may quote a name the client sent.
+const MAX_REASON_CHARS: usize = 512;
+/// The error code of Chromium for a message on a session that is gone.
+const SESSION_NOT_FOUND: i64 = -32001;
 /// The longest method name in a log or an audit record.
 const MAX_METHOD_CHARS: usize = 64;
 
@@ -66,8 +70,8 @@ pub(super) struct ClientSession {
     waiting_bytes: usize,
     /// The filter's lookups that wait for an answer: their target, by ID.
     lookups: HashMap<u64, String>,
-    /// The IDs of the client's requests without an answer.
-    in_flight: HashSet<u64>,
+    /// The client's requests without an answer: their session by their ID (`None`: the root one).
+    in_flight: HashMap<u64, Option<String>>,
     /// The daemon cannot confirm the browser's WebAuthn interception: requests are refused.
     pub suspended: bool,
     pub output: Output,
@@ -81,7 +85,7 @@ impl ClientSession {
             waiting: VecDeque::new(),
             waiting_bytes: 0,
             lookups: HashMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             suspended: false,
             output: Output::default(),
         }
@@ -141,9 +145,11 @@ impl ClientSession {
         if self.in_flight.len() >= MAX_IN_FLIGHT {
             return Err("too many requests have no answer yet".to_string());
         }
-        if !self.in_flight.insert(id) {
+        if self.in_flight.contains_key(&id) {
             return Err("the request ID is that of a request without an answer".to_string());
         }
+        let session = request.get("sessionId").and_then(Value::as_str);
+        self.in_flight.insert(id, session.map(str::to_string));
         let mut lookups = Vec::new();
         for target in targets {
             let (lookup, command) = self.filter.lookup_command(&target);
@@ -209,10 +215,23 @@ impl ClientSession {
                 waiting.lookups.retain(|lookup| Some(*lookup) != id);
                 waiting.hostile |= hostile && waiting.lookups.len() != before;
             }
-        } else if self.is_mine(id, &mut message)
-            && self.filter.inspect(&mut message) != Inspected::Drop
-        {
-            self.output.client.push(message.to_string());
+        } else if self.is_mine(id, &mut message) {
+            let ends_sessions = matches!(
+                message.get("method").and_then(Value::as_str),
+                Some("Target.detachedFromTarget" | "Target.targetDestroyed")
+            );
+            if self.filter.inspect(&mut message) != Inspected::Drop {
+                self.output.client.push(message.to_string());
+            }
+            if ends_sessions {
+                // The browser answers nothing on a session that is gone.
+                let filter = &self.filter;
+                self.in_flight.retain(|_, session| {
+                    session
+                        .as_deref()
+                        .is_none_or(|session| filter.session_is_live(session))
+                });
+            }
         }
         for command in self.filter.take_commands() {
             self.send_to_browser(&command);
@@ -223,13 +242,29 @@ impl ClientSession {
     /// Whether `message` is for this client; the ID of its browser session is taken out.
     fn is_mine(&mut self, id: Option<u64>, message: &mut Value) -> bool {
         let on_own_root = message.get("sessionId").and_then(Value::as_str) == Some(&self.session);
+        let on_no_session = message.get("sessionId").is_none();
         if on_own_root && let Some(object) = message.as_object_mut() {
             object.remove("sessionId");
         }
         if message.get("id").is_some() {
-            // The answer for a session that is gone comes without its ID, so the request's ID alone
-            // decides.
-            return id.is_some_and(|id| id < AGENT_ID_LIMIT && self.in_flight.remove(&id));
+            // An answer belongs to a request with its ID on its session: IDs alone repeat, in what
+            // was asked before this client came. Only the answer for a session that is gone comes
+            // without a session.
+            let gone = on_no_session
+                && message.pointer("/error/code").and_then(Value::as_i64)
+                    == Some(SESSION_NOT_FOUND);
+            let answered = |asked: &Option<String>| match asked {
+                _ if gone => true,
+                None => on_own_root,
+                Some(asked) => {
+                    message.get("sessionId").and_then(Value::as_str) == Some(asked.as_str())
+                }
+            };
+            let Some(id) = id.filter(|id| self.in_flight.get(id).is_some_and(answered)) else {
+                return false;
+            };
+            self.in_flight.remove(&id);
+            return true;
         }
         on_own_root
             || message
@@ -238,11 +273,23 @@ impl ClientSession {
                 .is_some_and(|session| self.filter.tracks_session(session))
     }
 
+    /// Answer `request` with an error. Its size does not depend on what the client sent: a session
+    /// ID is repeated only if it is one of the browser's. For any other the answer is Chromium's
+    /// own, which names no session.
     fn refuse(&mut self, request: &Value, reason: &str) {
+        let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
         let mut answer = json!({"error": {"code": -32000, "message": reason}});
-        for key in ["id", "sessionId"] {
-            if let Some(value) = request.get(key).filter(|v| v.is_u64() || v.is_string()) {
-                answer[key] = value.clone();
+        if let Some(id) = request.get("id").filter(|id| id.is_u64()) {
+            answer["id"] = id.clone();
+        }
+        if let Some(session) = request.get("sessionId") {
+            if session
+                .as_str()
+                .is_some_and(|session| self.filter.tracks_session(session))
+            {
+                answer["sessionId"] = session.clone();
+            } else {
+                answer["error"]["code"] = json!(SESSION_NOT_FOUND);
             }
         }
         self.output.client.push(answer.to_string());

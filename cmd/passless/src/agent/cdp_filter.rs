@@ -265,6 +265,23 @@ impl ExtensionCdpFilter {
         self.sessions.contains_key(session)
     }
 
+    /// Whether `session` and the sessions it was attached through are all tracked: the browser ends
+    /// a session together with the one it hangs on, and does not say so for each.
+    pub fn session_is_live(&self, session: &str) -> bool {
+        let mut session = session;
+        // No chain is longer than the sessions there are, so a loop ends too.
+        for _ in 0..=self.sessions.len() {
+            let Some(info) = self.sessions.get(session) else {
+                return false;
+            };
+            match info.parent.as_deref() {
+                None => return true,
+                Some(parent) => session = parent,
+            }
+        }
+        false
+    }
+
     /// The tracked sessions that were attached through the root session.
     pub fn root_sessions(&self) -> Vec<String> {
         self.sessions
