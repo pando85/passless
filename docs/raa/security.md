@@ -32,7 +32,8 @@ ports; the gateway's plain HTTP stays on the compose network.
 
 A token is a bearer secret bound to one profile and one browser server. With it a client can:
 
-- start MCP sessions (one at a time by default), each with its own principal session in the daemon;
+- start MCP sessions (up to `max_sessions_per_token` at a time, 4 in the image), each with its own
+  principal session in the daemon;
 - call the server's allowlisted tools: navigate anywhere, read pages, type and click. Script
   evaluation, network and console inspection and file access are refused
   ([allowlists](../../tools/raa-gateway/README.md#servers-and-allowlists));
