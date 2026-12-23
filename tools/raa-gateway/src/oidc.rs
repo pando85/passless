@@ -451,12 +451,10 @@ impl IssuerSettings {
         if self.audiences.is_empty() || self.audiences.iter().any(|a| a.trim().is_empty()) {
             return Err(format!("oidc '{name}': audiences must name at least one"));
         }
-        if self.sole_audience {
-            if self.audiences.len() != 1 {
-                return Err(format!(
-                    "oidc '{name}': sole_audience needs exactly one of audiences, the name of this server"
-                ));
-            }
+        if self.sole_audience && self.audiences.len() != 1 {
+            return Err(format!(
+                "oidc '{name}': sole_audience needs exactly one of audiences, the name of this server"
+            ));
         }
         // A rule lets in people whom nobody listed, so the audience must be this server.
         if self.sole_audience || !self.rules.is_empty() {
