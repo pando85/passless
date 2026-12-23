@@ -23,20 +23,26 @@
 //!   names a target, or that runs on a session (the session's target is looked up, so a target
 //!   that turned into an extension page since it was attached is caught, review H2). A session the
 //!   filter never saw being created is refused;
+//! - reads every URL parameter (a top-level `url`, `urls`, `...Url` or `...URL`, and
+//!   `manifestId`) as the browser does, with a WHATWG parser, and forwards the command only when
+//!   the URL is on a scheme of web content: [`url_is_web_content`]. What does not parse and what
+//!   is on any other scheme is refused, so a scheme the filter does not know is not forwarded.
+//!   [`NAME_PARAMETERS`] lists the parameters that are a name or a pattern and not a URL;
 //! - denies a command whose parameters name an extension (`chrome-extension:`, the extension ID)
 //!   or a browser-internal page (`chrome:`, `chrome-untrusted:`, `chrome-search:`, `devtools:`,
 //!   `chrome-devtools:`, `chrome-error:`, and `about:` except `about:blank` and `about:srcdoc`, since
 //!   `about:inspect` is `chrome://inspect`). Strings are matched after the normalization a URL
 //!   parser applies (tabs and newlines dropped, `\uXXXX`/`\xHH` and percent escapes decoded once,
-//!   lowercase), and a string that is itself JSON is searched too;
+//!   lowercase), and a string that is itself JSON is searched too. This search covers the
+//!   parameters that are not known to be URLs;
 //! - hides hostile targets from the agent: every response's `targetInfos` lose them, a
 //!   `targetInfo` of one becomes an error, and target events about them are dropped. When a target
 //!   is found to be hostile, every session on it is refused and detached by the daemon (resuming
 //!   the target first if an auto-attach left it waiting for a debugger). A target is hostile when
 //!   it is the extension's (its URL holds the extension ID), when its `type` is browser chrome
 //!   ([`HOSTILE_TARGET_TYPES`]: `browser`, `browser_ui`, `background_page`, `app`, `webview`) or
-//!   when its URL, normalized, is on an internal scheme (the list above, any `chrome-extension:`
-//!   page, also behind `view-source:`). Those are the browser's own pages, a `devtools://` page
+//!   when its URL is not on a scheme of web content, read as the URL parameters are (a target
+//!   whose URL is empty stays visible). Those are the browser's own pages, a `devtools://` page
 //!   that `Target.getTargets` lists or an `openDevTools` created, and the like: attaching to one
 //!   would hand the agent the browser's privileges. `chrome-error:` pages stay visible (see
 //!   [`INTERNAL_SCHEMES`]);
@@ -54,6 +60,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
+use url::Url;
 
 /// Agent request IDs must stay below this. The daemon's own CDP commands use IDs from here up
 /// (`START_URL_CDP_ID` and the filter's lookups).
@@ -109,23 +116,31 @@ const FLAT_ONLY_METHODS: &[&str] = &["Target.attachToTarget", "Target.setAutoAtt
 const HOSTILE_TARGET_TYPES: &[&str] =
     &["browser", "browser_ui", "background_page", "app", "webview"];
 
+/// Parameters whose name looks like a URL's ([`is_url_parameter`]) and that are a script name or a
+/// pattern: the browser compares them and loads nothing from them.
+const NAME_PARAMETERS: &[(&str, &str)] = &[
+    ("DOMDebugger.removeXHRBreakpoint", "url"),
+    ("DOMDebugger.setXHRBreakpoint", "url"),
+    ("Debugger.setBreakpointByUrl", "url"),
+    ("Network.setBlockedURLs", "urls"),
+    ("Runtime.compileScript", "sourceURL"),
+];
+
+/// How many `view-source:`, `blob:` and `filesystem:` prefixes a URL may have.
+const MAX_NESTED_URLS: usize = 4;
+
 /// URL schemes of browser-internal pages (from which the extension could be inspected,
-/// disabled or driven).
-///
-/// `chrome-error:` is deliberately not here. Chromium reports `chrome-error://chromewebdata/` as
-/// the URL of a page whose navigation failed, and an agent retries after a network error on that
-/// very page, so the target of such a page stays visible. A request that names a `chrome-error:`
-/// URL is still refused ([`REQUEST_ONLY_SCHEMES`]): no legitimate command needs to.
+/// disabled or driven), searched for in every string of a request. A URL parameter and a target's
+/// URL are not compared with this list: they must be web content ([`url_is_web_content`]).
+/// `chrome-error:` is refused in a request and allowed as a target's URL: see [`url_is_internal`].
 const INTERNAL_SCHEMES: &[&str] = &[
     "chrome:",
     "chrome-untrusted:",
     "chrome-search:",
     "chrome-devtools:",
     "devtools:",
+    "chrome-error:",
 ];
-
-/// Schemes refused in a request's strings but not in a target's URL (see [`INTERNAL_SCHEMES`]).
-const REQUEST_ONLY_SCHEMES: &[&str] = &["chrome-error:"];
 
 /// Why a target is hidden from the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +148,7 @@ enum Hostile {
     /// The Passless extension's own page or worker.
     Extension,
     /// Browser chrome, an internal page or another extension: [`HOSTILE_TARGET_TYPES`] and
-    /// [`INTERNAL_SCHEMES`].
+    /// [`url_is_internal`].
     Internal,
 }
 
@@ -339,6 +354,11 @@ impl ExtensionCdpFilter {
         }
         if let Some(reason) = self.forbidden_reference(params) {
             return deny(reason);
+        }
+        if let Some(name) = forbidden_url(method, params) {
+            return RequestVerdict::Deny(format!(
+                "{name} is not a URL of web content (http, https, data, blob, file or about:blank)"
+            ));
         }
         match params.get("targetId").and_then(Value::as_str) {
             Some(target) if self.targets.contains(target) => {
@@ -748,7 +768,6 @@ impl ExtensionCdpFilter {
                 found = Some("the request names an extension");
             } else if INTERNAL_SCHEMES
                 .iter()
-                .chain(REQUEST_ONLY_SCHEMES)
                 .any(|scheme| names_scheme(&text, scheme))
                 || names_internal_about_page(&text)
             {
@@ -778,23 +797,82 @@ fn classify_target(info: &Value, extension_id: &str) -> Option<Hostile> {
     (hostile_type || url.is_some_and(url_is_internal)).then_some(Hostile::Internal)
 }
 
-/// A target URL on an internal scheme ([`INTERNAL_SCHEMES`], any `chrome-extension:` page, `about:`
-/// other than `about:blank` and `about:srcdoc`), also behind `view-source:`. Normalized as the
-/// request strings are, and read as a URL parser does: leading control characters and spaces are
-/// skipped. `chrome-error:` is not internal (see [`INTERNAL_SCHEMES`]).
-fn url_is_internal(url: &str) -> bool {
-    let normalized = normalize(url);
-    let mut url = normalized.trim_start_matches(|c: char| c <= ' ');
-    while let Some(rest) = url.strip_prefix("view-source:") {
-        url = rest.trim_start_matches(|c: char| c <= ' ');
-    }
-    INTERNAL_SCHEMES
+/// The first parameter of `method` that carries a URL the browser must not be given: one that is
+/// not web content ([`url_is_web_content`]), or that is not a string or a list of strings. An
+/// empty URL is `about:blank` for the browser. Only top-level parameters are read: deeper ones are
+/// the agent's own data (the arguments of a script).
+fn forbidden_url<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
+    let allowed = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|url| is_empty_url(url) || url_is_web_content(url))
+    };
+    params
+        .as_object()?
         .iter()
-        .any(|scheme| url.starts_with(scheme))
-        || url.starts_with("chrome-extension:")
-        || url
-            .strip_prefix("about:")
-            .is_some_and(about_page_is_internal)
+        .filter(|(name, _)| {
+            is_url_parameter(name) && !NAME_PARAMETERS.contains(&(method, name.as_str()))
+        })
+        .find(|(_, value)| match value {
+            Value::Null => false,
+            Value::Array(items) => !items.iter().all(allowed),
+            value => !allowed(value),
+        })
+        .map(|(name, _)| name.as_str())
+}
+
+/// A parameter that carries a URL by its name: `url`, `urls`, `scopeURL`, `installUrlOrBundleUrl`
+/// and the like, and the `manifestId` of the `PWA` domain.
+fn is_url_parameter(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with("url") || name.ends_with("urls") || name == "manifestid"
+}
+
+/// A URL parser strips control characters and spaces from both ends.
+fn is_empty_url(url: &str) -> bool {
+    url.chars().all(|c| c <= ' ')
+}
+
+/// `url`, parsed as the browser parses it, is on a scheme of web content: `http:`, `https:`,
+/// `file:`, `data:`, `about:blank`, `about:srcdoc`, and a `blob:` or `filesystem:` URL of a web
+/// origin, each also behind `view-source:`. Everything else is not, whether the scheme is internal
+/// (`chrome:`, and the names other browsers give it), hands the URL to another program or is
+/// unknown; neither is a URL that does not parse.
+fn url_is_web_content(url: &str) -> bool {
+    let mut text = url.to_string();
+    for _ in 0..=MAX_NESTED_URLS {
+        let Ok(url) = Url::parse(&text) else {
+            return false;
+        };
+        match url.scheme() {
+            "http" | "https" | "file" | "data" => return true,
+            "about" => return matches!(url.path(), "blank" | "srcdoc"),
+            // The URL of a document without an origin: `blob:null/<uuid>`.
+            "blob" if url.path().starts_with("null/") => return true,
+            "blob" | "filesystem" | "view-source" => {
+                let Some((_, inner)) = url.as_str().split_once(':') else {
+                    return false;
+                };
+                text = inner.to_string();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The URL of a target that is not web content ([`url_is_web_content`]). A target has no URL
+/// before its first navigation. Chromium reports `chrome-error://chromewebdata/` as the URL of a
+/// page whose navigation failed, and an agent retries after a network error on that very page, so
+/// such a target stays visible; a request that names a `chrome-error:` URL is still refused. The
+/// browser reports URLs it has parsed, so one that starts with `http://` or `https://` is a web
+/// page, also when this parser refuses its host.
+fn url_is_internal(url: &str) -> bool {
+    !(is_empty_url(url)
+        || url.starts_with("http://")
+        || url.starts_with("https://")
+        || url_is_web_content(url)
+        || Url::parse(url).is_ok_and(|url| url.scheme() == "chrome-error"))
 }
 
 /// Every string in `value`, object keys included. A string that is itself a JSON object or
@@ -1147,6 +1225,29 @@ mod tests {
             "about:serviceworker-internals",
             "chrome-untrusted://print/",
             "chrome-search://local-ntp/",
+            // What a URL parser makes of these is `chrome://extensions/`.
+            "chrome:@extensions",
+            "chrome:\u{ff45}xtensions",
+            "chrome:\\u0020@extensions",
+            " \u{1}chrome:@extensions",
+            "view-source:chrome:@extensions",
+            "view-source: view-source:chrome:@extensions",
+            // Internal pages under the names of other browsers, and unknown schemes.
+            "edge://extensions",
+            "brave://extensions",
+            "chrome-native://x",
+            "chrome-distiller://x/",
+            "isolated-app://x/",
+            "blob:edge://extensions/1",
+            "filesystem:edge://extensions/temporary/x",
+            "javascript:1",
+            "mailto:user@rp.test",
+            "unknown:x",
+            // No URL.
+            "rp.test",
+            "https://",
+            "about:",
+            "about:1",
         ] {
             assert!(
                 denied(
@@ -1163,7 +1264,23 @@ mod tests {
                 "{url}"
             );
         }
-        for url in ["about:blank", "about:blank#top", "about:srcdoc"] {
+        for url in [
+            "",
+            " ",
+            "about:blank",
+            "about:blank#top",
+            "about:srcdoc",
+            "https://rp.test/",
+            " HTTPS://rp.test/?a=b#c",
+            "http://127.0.0.1:8080/",
+            "http://[::1]/",
+            "https://\u{fc}ber.test/",
+            "view-source:https://rp.test/",
+            "data:text/html,<p>a page",
+            "blob:https://rp.test/0b3c6c1e-0000-4000-8000-000000000000",
+            "blob:null/0b3c6c1e-0000-4000-8000-000000000000",
+            "file:///tmp/page.html",
+        ] {
             assert_eq!(
                 f.check_request(
                     &json!({"id": 1, "method": "Target.createTarget", "params": {"url": url}})
@@ -1181,6 +1298,159 @@ mod tests {
             &f,
             json!({"id": 1, "method": "Runtime.evaluate", "params": {"x": {(ID): 1}}})
         ));
+    }
+
+    #[test]
+    fn every_url_parameter_is_read_as_a_url() {
+        let f = filter();
+        for (method, params) in [
+            (
+                "Network.loadNetworkResource",
+                json!({"url": "edge://version"}),
+            ),
+            (
+                "Fetch.continueRequest",
+                json!({"requestId": "1", "url": "edge://version"}),
+            ),
+            (
+                "Page.getResourceContent",
+                json!({"frameId": "F", "url": "edge://version"}),
+            ),
+            (
+                "PWA.install",
+                json!({"manifestId": "https://rp.test/", "installUrlOrBundleUrl": "x://y"}),
+            ),
+            ("PWA.launch", json!({"manifestId": "isolated-app://x/"})),
+            ("ServiceWorker.unregister", json!({"scopeURL": "edge://x/"})),
+            (
+                "Network.getCookies",
+                json!({"urls": ["https://rp.test/", "edge://x/"]}),
+            ),
+            // A command and a parameter the filter does not know.
+            ("New.open", json!({"targetUrl": "edge://version"})),
+            ("Page.navigate", json!({"url": {"href": "edge://version"}})),
+            ("Page.navigate", json!({"url": 1})),
+            ("Page.navigate", json!({"url": [["edge://version"]]})),
+        ] {
+            let request = json!({"id": 1, "method": method, "params": params});
+            assert!(denied(&f, request.clone()), "{request}");
+        }
+        for (method, params) in [
+            (
+                "Network.getCookies",
+                json!({"urls": ["https://rp.test/", "about:blank"]}),
+            ),
+            (
+                "Fetch.continueRequest",
+                json!({"requestId": "1", "url": "https://rp.test/"}),
+            ),
+            // Names and patterns, and the agent's own data.
+            ("Network.setBlockedURLs", json!({"urls": ["*.png"]})),
+            (
+                "Debugger.setBreakpointByUrl",
+                json!({"lineNumber": 1, "url": "app.js"}),
+            ),
+            (
+                "Runtime.compileScript",
+                json!({"expression": "1", "sourceURL": "", "persistScript": false}),
+            ),
+            (
+                "Runtime.callFunctionOn",
+                json!({"functionDeclaration": "f", "arguments": [{"value": {"url": "next"}}]}),
+            ),
+        ] {
+            let request = json!({"id": 1, "method": method, "params": params});
+            assert_eq!(
+                f.check_request(&request),
+                RequestVerdict::Forward,
+                "{request}"
+            );
+        }
+    }
+
+    /// Prefixes, schemes, separators and hosts put together at random: a URL that is forwarded is
+    /// web content for a URL parser, and a target on any other URL is hidden.
+    #[test]
+    fn random_urls_are_forwarded_only_when_they_are_web_content() {
+        let f = filter();
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        let mut pick = |items: &[&'static str]| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            items[usize::try_from(random % items.len() as u64).unwrap()]
+        };
+        let (mut forwarded, mut refused) = (0, 0);
+        for _ in 0..50_000 {
+            let text = [
+                pick(&["", "", " ", "\t", "\u{0}", "\u{a0}"]),
+                pick(&[
+                    "",
+                    "",
+                    "view-source:",
+                    "View-Source: ",
+                    "blob:",
+                    "filesystem:",
+                ]),
+                pick(&[
+                    "http",
+                    "HTTPS",
+                    "data",
+                    "file",
+                    "about",
+                    "chrome",
+                    "chr\tome",
+                    "Chrome",
+                    "\\u0063hrome",
+                    "%63hrome",
+                    "edge",
+                    "devtools",
+                    "chrome-extension",
+                    "x",
+                    "",
+                ]),
+                pick(&[":", ":", ":", ":\n", "%3a", ""]),
+                pick(&[
+                    "", "/", "//", "\\", "\\\\", "@", "//@", "1", "%20", "\\u0020", "?", "#", ":",
+                ]),
+                pick(&[
+                    "blank",
+                    "extensions",
+                    "\u{ff45}xtensions",
+                    "%65xtensions",
+                    "rp.test",
+                    "1",
+                ]),
+                pick(&["", "/", "#top", "?a=chrome", "@extensions"]),
+            ]
+            .concat();
+            // The scheme of the innermost URL, by a parser and not by the filter.
+            let mut inner = Url::parse(&text);
+            while let Ok(url) = &inner
+                && ["view-source", "blob", "filesystem"].contains(&url.scheme())
+            {
+                inner = Url::parse(url.path());
+            }
+            let web = inner.is_ok_and(|url| {
+                ["http", "https", "data", "file"].contains(&url.scheme())
+                    || url.scheme() == "about" && url.path() == "blank"
+            });
+            for method in ["Page.navigate", "Target.createTarget", "New.open"] {
+                let request = json!({"id": 1, "method": method, "params": {"url": text}});
+                if f.check_request(&request) == RequestVerdict::Forward {
+                    assert!(web, "{text:?} was forwarded");
+                    forwarded += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+            let web = web || text.starts_with("https://") || text.starts_with("http://");
+            assert_eq!(url_is_internal(&text), !web, "{text:?}");
+        }
+        assert!(
+            forwarded > 5_000 && refused > 5_000,
+            "{forwarded} {refused}"
+        );
     }
 
     #[test]
@@ -1575,6 +1845,12 @@ mod tests {
             "about://extensions",
             "chro\tme://extensions",
             "\\u0063hrome://extensions",
+            "chrome:@extensions",
+            "edge://extensions/",
+            "brave://extensions/",
+            "view-source:edge://extensions",
+            "isolated-app://x/",
+            "unknown:x",
             "chrome-extension://someotherextensionidxxxxxxxxxxxx/",
         ] {
             assert!(url_is_internal(url), "{url}");
@@ -1588,6 +1864,10 @@ mod tests {
             "about:srcdoc",
             "view-source:https://rp.test/",
             "chrome-error://chromewebdata/",
+            "about:blank#blocked",
+            "https://a host of another parser/",
+            "file:///tmp/page.html",
+            "blob:https://rp.test/0b3c6c1e-0000-4000-8000-000000000000",
             "data:text/html,chrome://extensions",
         ] {
             assert!(!url_is_internal(url), "{url}");

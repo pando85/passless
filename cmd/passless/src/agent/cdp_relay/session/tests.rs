@@ -1,5 +1,7 @@
 use super::*;
 
+use url::Url;
+
 const EXTENSION: &str = "lfbahamapdlbimlffmhiomfdemnjhjkc";
 const ROOT: &str = "CLIENT-ROOT";
 
@@ -289,14 +291,20 @@ fn half_a_surrogate_pair_does_not_hide_a_message() {
     // The filter sees the text the browser gets.
     let mut s = session();
     s.client_message(
-        r#"{"id":1,"method":"Page.navigate","params":{"url":"chrome\ud800://settings"}}"#,
+        r#"{"id":1,"method":"Input.insertText","params":{"text":"chrome\ud800://settings"}}"#,
         Instant::now(),
     );
     let forwarded = sent(&mut s);
     assert_eq!(
-        forwarded[0]["params"]["url"],
+        forwarded[0]["params"]["text"],
         json!("chrome\u{fffd}://settings")
     );
+    // As a URL it does not parse.
+    s.client_message(
+        r#"{"id":2,"method":"Page.navigate","params":{"url":"chrome\ud800://settings"}}"#,
+        Instant::now(),
+    );
+    assert!(sent(&mut s).is_empty());
 }
 
 #[test]
@@ -346,6 +354,7 @@ fn random_traffic_keeps_the_filters_promises() {
         "Target.exposeDevToolsProtocol",
         "Extensions.loadUnpacked",
     ];
+    let mut forwarded_urls = 0;
     for seed in 1..=300u64 {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut s = session();
@@ -366,6 +375,14 @@ fn random_traffic_keeps_the_filters_promises() {
                     if random.next(8) == 0 {
                         let url = format!("chrome-extension://{EXTENSION}/");
                         params.insert("url".into(), json!(url));
+                    } else if random.next(2) == 0 {
+                        let url = [
+                            *random.pick(&["", "", " ", "\t", "view-source:"]),
+                            *random.pick(&["https", "about", "chrome", "Chr\nome", "edge", "x"]),
+                            *random.pick(&[":", ":/", "://", ":@", ":\\", ":1", ""]),
+                            *random.pick(&["blank", "extensions", "\u{ff45}xtensions", "rp.test"]),
+                        ];
+                        params.insert("url".into(), json!(url.concat()));
                     }
                     request["params"] = Value::Object(params);
                     if random.next(2) == 0 {
@@ -445,6 +462,15 @@ fn random_traffic_keeps_the_filters_promises() {
                     ] {
                         assert!(!method.contains(refused), "{command}");
                     }
+                    if let Some(url) = command["params"]["url"].as_str() {
+                        let url = url.trim().trim_start_matches("view-source:");
+                        let url = Url::parse(url).expect("a URL the browser can parse");
+                        assert!(
+                            url.scheme() == "https" || url.as_str() == "about:blank",
+                            "{command}"
+                        );
+                        forwarded_urls += 1;
+                    }
                     if let Some(target) = command["params"]["targetId"].as_str() {
                         assert!(!HOSTILE.contains(&target), "{command}");
                     }
@@ -481,4 +507,5 @@ fn random_traffic_keeps_the_filters_promises() {
             }
         }
     }
+    assert!(forwarded_urls > 100, "{forwarded_urls}");
 }

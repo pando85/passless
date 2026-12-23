@@ -290,8 +290,8 @@ against the fixed extension ID (`cdp_filter.rs`, review M3):
   target found to be hostile, by a lookup, a target event or a target list, has every session on
   it refused and detached (review H2). A target is hostile when it is the extension's (its URL
   holds the extension ID), when its `type` is browser chrome (`browser`, `browser_ui`,
-  `background_page`, `app`, `webview`) or when its URL, normalized as below, is on an internal
-  scheme (the list in the next bullet, any `chrome-extension:` page, also behind `view-source:`).
+  `background_page`, `app`, `webview`) or when its URL is not on a scheme of web content (the
+  list in the next bullet; an empty URL is a target before its first navigation).
   Without this, `Target.getTargets` listed the browser's pre-existing `browser_ui` targets and
   `Target.openDevTools` returned a `devtools://` page, neither of which carries the extension ID.
   Web content stays visible: `page`, `iframe`, `worker`, `shared_worker`, `service_worker`, `tab`
@@ -300,9 +300,18 @@ against the fixed extension ID (`cdp_filter.rs`, review M3):
   and an agent that retries after a network error does so on that very page, so detaching it would
   break retries; it is a renderer error page, not a WebUI page with browser privileges. A request
   that names `chrome-error:` is still refused, as no legitimate command needs to;
-- it refuses a command whose parameters name an extension (`chrome-extension:`, the extension ID)
-  or a browser-internal page (`chrome:`, `chrome-untrusted:`, `chrome-search:`, `devtools:`,
-  `chrome-devtools:`, `chrome-error:`, and `about:` other than `about:blank` and `about:srcdoc`, because Chromium
+- it reads every URL parameter (a top-level `url`, `urls`, `...Url` or `...URL`, and `manifestId`)
+  with a WHATWG URL parser, as the browser does, and forwards the command only when the URL is
+  empty or on a scheme of web content: `http:`, `https:`, `file:`, `data:`, `about:blank`,
+  `about:srcdoc`, a `blob:` or `filesystem:` URL of such an origin, each also behind
+  `view-source:`. A URL that does not parse or is on any other scheme is refused, so a scheme the
+  filter does not know is never forwarded. The parameters that are a script name or a pattern
+  (`Debugger.setBreakpointByUrl`, `Runtime.compileScript`, `Network.setBlockedURLs`,
+  `DOMDebugger.setXHRBreakpoint` and `removeXHRBreakpoint`) are named in the code and exempt;
+- it also searches all strings of the parameters, and refuses a command that names an extension
+  (`chrome-extension:`, the extension ID) or a browser-internal page (`chrome:`,
+  `chrome-untrusted:`, `chrome-search:`, `devtools:`, `chrome-devtools:`, `chrome-error:`, and
+  `about:` other than `about:blank` and `about:srcdoc`, because Chromium
   maps `about:inspect` and the like to `chrome://` pages; review M-a), after URL-style
   normalization (tabs and newlines dropped, `\uXXXX`/`\xHH` and percent escapes decoded once,
   lowercase). A string that is itself JSON is parsed and searched as well;
