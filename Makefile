@@ -96,9 +96,10 @@ chart-lint:	## lint and unit test the Helm chart (requires helm with the unittes
 	helm unittest charts/passless-raa
 
 .PHONY: chart-e2e
-chart-e2e:	## install the Helm chart in throwaway kind clusters and sign in through it, with one user and with several
+chart-e2e:	## install the Helm chart in throwaway kind clusters and sign in through it, with one user, several, and workloads
 	charts/passless-raa/tests/e2e.sh
 	charts/passless-raa/tests/e2e-multi-user.sh
+	charts/passless-raa/tests/e2e-workload.sh
 
 .PHONY: update-changelog
 update-changelog:	## automatically update changelog based on commits

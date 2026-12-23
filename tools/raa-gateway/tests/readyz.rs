@@ -101,8 +101,12 @@ impl Idp {
     }
 
     fn oidc(&self) -> Oidc {
-        Oidc::new(vec![IssuerSettings {
-            name: "idp".into(),
+        Oidc::new(vec![self.settings("idp")]).unwrap()
+    }
+
+    fn settings(&self, name: &str) -> IssuerSettings {
+        IssuerSettings {
+            name: name.into(),
             issuer: self.url.clone(),
             audiences: vec!["mcp".into()],
             sole_audience: false,
@@ -118,8 +122,7 @@ impl Idp {
                 blocked: false,
             }],
             rules: Vec::new(),
-        }])
-        .unwrap()
+        }
     }
 }
 
@@ -233,6 +236,22 @@ async fn waits_for_the_first_keys_only() {
     // And goes away again.
     idp.up.store(false, Ordering::SeqCst);
     gateway.stays(READY).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_provider_that_is_down_does_not_keep_out_the_others() {
+    let (people, cluster) = (Idp::start().await, Idp::start().await);
+    let settings = vec![people.settings("people"), cluster.settings("cluster")];
+    let gateway = Gateway::start(Oidc::new(settings).unwrap()).await;
+    let _daemon = Daemon::start(gateway.dir.path());
+    gateway.stays(NOT_READY).await;
+    people.up.store(true, Ordering::SeqCst);
+    gateway.becomes(READY, Duration::from_secs(12)).await;
+    // The other is still asked, until it answers.
+    let asked = cluster.asked.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(cluster.asked.load(Ordering::SeqCst) > asked);
+    gateway.becomes(READY, Duration::ZERO).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

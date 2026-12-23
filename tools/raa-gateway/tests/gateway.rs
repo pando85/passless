@@ -1758,10 +1758,18 @@ impl Idp {
                     json!({ "keys": [{ "kty": "unknown" }, served.jwk()] })
                 }
                 .to_string();
+                // Keys as the API of Kubernetes serves them.
+                let (status, kind) = if !request.contains("GET /idp/keys") {
+                    ("200 OK", "application/json")
+                } else if request.contains("application/jwk-set+json") {
+                    ("200 OK", "application/jwk-set+json")
+                } else {
+                    ("406 Not Acceptable", "text/plain")
+                };
                 let _ = stream
                     .write_all(
                         format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                            "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\n\
                              content-length: {}\r\nconnection: close\r\n\r\n{body}",
                             body.len()
                         )
@@ -2057,6 +2065,107 @@ async fn a_token_that_others_could_send_too_is_refused() {
     })
     .await;
     gateway.initialize(&token(shared)).await;
+    gateway.stop().await;
+}
+
+/// The configuration of docs/raa/oidc.md, "Workloads", with claims as in the documentation of each platform.
+#[tokio::test(flavor = "multi_thread")]
+async fn workloads_connect_with_the_tokens_of_their_platform() {
+    let (cluster, github) = (Idp::start().await, Idp::start().await);
+    let settings = |name: &str, idp: &Idp, claims: &str, profile: &str| {
+        let settings = format!(
+            "name = \"{name}\"\nissuer = \"{}\"\naudiences = [\"raa\"]\nsole_audience = true\n\
+             [[rules]]\nclaims = {{ {claims} }}\nprofile = \"{profile}\"\nshared = true\n",
+            idp.issuer
+        );
+        toml::from_str(&settings).unwrap()
+    };
+    let namespace = "\"/kubernetes.io/namespace\" = \"agents\"";
+    let main = "repository_id = \"74\", ref = \"refs/heads/main\", event_name = \"push\"";
+    let gateway = Gateway::start(Options {
+        oidc: Oidc::new(vec![
+            settings("cluster", &cluster, namespace, "team"),
+            settings("github", &github, main, "guests"),
+        ])
+        .unwrap(),
+        ..Options::default()
+    })
+    .await;
+    let pod = |namespace: &str, aud: Value| {
+        let claims = json!({ "aud": aud, "scope": null, "kubernetes.io": {
+            "namespace": namespace, "pod": { "name": "agent" }, "serviceaccount": { "name": "claude" } } });
+        cluster.token(&format!("system:serviceaccount:{namespace}:claude"), claims)
+    };
+    let job = |repository_id: &str, git_ref: &str, event: &str, aud: &str| {
+        let claims = json!({ "aud": aud, "scope": null, "repository": "octo-org/octo-repo",
+            "repository_id": repository_id, "ref": git_ref, "event_name": event });
+        github.token(&format!("repo:octo-org/octo-repo:ref:{git_ref}"), claims)
+    };
+
+    for (token, principal, profile) in [
+        (
+            pod("agents", json!(["raa"])),
+            "oidc:cluster:system:serviceaccount:agents:claude",
+            "team",
+        ),
+        (
+            job("74", "refs/heads/main", "push", "raa"),
+            "oidc:github:repo:octo-org/octo-repo:ref:refs/heads/main",
+            "guests",
+        ),
+    ] {
+        let (_, _, info) = gateway.initialize(&token).await;
+        assert_eq!(info["principal"], principal);
+        assert_eq!(
+            info["argv"],
+            format!("agent mcp playwright --profile {profile}")
+        );
+    }
+    for (token, status, outcome) in [
+        (pod("default", json!(["raa"])), 403, "unassigned_subject"),
+        // What a pod has for the cluster's API, and one for both.
+        (
+            pod("agents", json!([cluster.issuer])),
+            401,
+            "wrong_audience",
+        ),
+        (
+            pod("agents", json!(["raa", cluster.issuer])),
+            401,
+            "other_audience",
+        ),
+        (
+            job("75", "refs/heads/main", "push", "raa"),
+            403,
+            "unassigned_subject",
+        ),
+        (
+            job("74", "refs/pull/1/merge", "pull_request", "raa"),
+            403,
+            "unassigned_subject",
+        ),
+        // Started by a stranger, with the `ref` of the default branch.
+        (
+            job("74", "refs/heads/main", "pull_request_target", "raa"),
+            403,
+            "unassigned_subject",
+        ),
+        // GitHub's default audience.
+        (
+            job(
+                "74",
+                "refs/heads/main",
+                "push",
+                "https://github.com/octo-org",
+            ),
+            401,
+            "wrong_audience",
+        ),
+    ] {
+        let reply = gateway.post(Some(&token), None, &initialize(1)).await;
+        assert_eq!(reply.status, status, "{outcome}");
+        assert_eq!(gateway.audit_lines().last().unwrap()["outcome"], outcome);
+    }
     gateway.stop().await;
 }
 

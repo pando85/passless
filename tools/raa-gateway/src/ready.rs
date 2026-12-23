@@ -1,8 +1,9 @@
 //! `/readyz`: whether agents can be sent to this gateway.
 //!
-//! The daemon answers, and the gateway has had the keys of every identity provider once: until then it
-//! can check no access token of theirs. Not whether the providers or Vault answer now: their outage
-//! would take every gateway out together, with the sessions that still work.
+//! The daemon answers, and the gateway has had the keys of an identity provider once: until then it can
+//! check no access token. One is enough, or a provider that is down would keep out the users of all
+//! others; the log names those that are missing. Not whether the providers or Vault answer now: their
+//! outage would take every gateway out together, with the sessions that still work.
 //!
 //! The checks run in the background and a request only reads their result: anyone may ask, so asking
 //! costs nothing and tells nothing but yes or no. The reasons go to the log.
@@ -11,6 +12,7 @@ use crate::oidc::Oidc;
 use crate::server::ServeConfig;
 use crate::token::TokenFile;
 
+use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -45,6 +47,8 @@ struct State {
     static_tokens: Option<Result<bool, String>>,
     /// What was last logged, if anything: a problem, or that there is none.
     logged: Option<Option<String>>,
+    /// The providers that were logged as missing while the gateway was ready.
+    missing: BTreeSet<String>,
 }
 
 impl State {
@@ -60,16 +64,23 @@ impl State {
             Ok(true) => None,
             Err(e) if oidc.is_empty() => Some(format!("the token file: {e}")),
             // The users of the identity providers do not need the file.
-            Ok(false) | Err(_) => {
-                let missing = oidc.without_keys();
-                (!missing.is_empty()).then(|| {
-                    format!(
-                        "no keys yet of the identity providers: {}",
-                        missing.join(", ")
-                    )
-                })
-            }
+            Ok(false) | Err(_) if oidc.is_empty() || oidc.has_keys() => None,
+            Ok(false) | Err(_) => Some(format!(
+                "no keys yet of the identity providers: {}",
+                oidc.without_keys().join(", ")
+            )),
         }
+    }
+
+    /// The providers without which the gateway is ready, each of them once.
+    fn newly_missing(&mut self, oidc: &Oidc) -> Vec<String> {
+        if self.problem(oidc).is_some() {
+            return Vec::new();
+        }
+        let failing = oidc.failing().into_iter().map(str::to_string);
+        failing
+            .filter(|name| self.missing.insert(name.clone()))
+            .collect()
     }
 }
 
@@ -96,6 +107,12 @@ impl Readiness {
                 None => log::info!("ready"),
             }
             state.logged = Some(problem);
+        }
+        for name in state.newly_missing(oidc) {
+            log::warn!(
+                "ready without the keys of the identity provider '{name}': its users are refused until \
+                 it answers"
+            );
         }
     }
 
@@ -241,9 +258,40 @@ mod tests {
     /// With an identity provider only its keys decide: its users do not need the token file.
     #[test]
     fn a_broken_token_file_counts_only_without_an_identity_provider() {
-        let provider = IssuerSettings {
-            name: "idp".into(),
-            issuer: "https://idp.example".into(),
+        let oidc = providers(&["idp"]);
+        let readiness = readiness();
+        readiness.lock().static_tokens = Some(Err("broken".into()));
+        let problem = |oidc: &Oidc| readiness.lock().problem(oidc);
+        assert!(problem(&Oidc::default()).unwrap().contains("token file"));
+        assert!(problem(&oidc).unwrap().contains("no keys yet"));
+        oidc.pretend_asked("idp", true);
+        assert_eq!(problem(&oidc), None);
+    }
+
+    #[test]
+    fn one_provider_is_enough_and_the_others_are_logged_once() {
+        let oidc = providers(&["people", "cluster", "ci"]);
+        let readiness = readiness();
+        let missing = || readiness.lock().newly_missing(&oidc);
+        oidc.pretend_asked("cluster", false);
+        let problem = readiness.lock().problem(&oidc).unwrap();
+        assert!(problem.ends_with(": people, cluster, ci"), "{problem}");
+        assert!(missing().is_empty(), "not ready: {problem}");
+        oidc.pretend_asked("people", true);
+        assert_eq!(readiness.lock().problem(&oidc), None);
+        // The third has not answered yet, which is no failure.
+        assert_eq!(missing(), ["cluster"]);
+        oidc.pretend_asked("ci", false);
+        assert_eq!(missing(), ["ci"]);
+        assert!(missing().is_empty());
+        readiness.lock().static_tokens = Some(Ok(true));
+        assert_eq!(readiness.lock().problem(&providers(&["down"])), None);
+    }
+
+    fn providers(names: &[&str]) -> Oidc {
+        let provider = |name: &&str| IssuerSettings {
+            name: name.to_string(),
+            issuer: format!("https://{name}.example"),
             audiences: vec!["mcp".into()],
             sole_audience: false,
             required_scopes: Vec::new(),
@@ -254,14 +302,7 @@ mod tests {
             users: Vec::new(),
             rules: Vec::new(),
         };
-        let oidc = Oidc::new(vec![provider]).unwrap();
-        let readiness = readiness();
-        readiness.lock().static_tokens = Some(Err("broken".into()));
-        let problem = |oidc: &Oidc| readiness.lock().problem(oidc);
-        assert!(problem(&Oidc::default()).unwrap().contains("token file"));
-        assert!(problem(&oidc).unwrap().contains("no keys yet"));
-        oidc.pretend_fetched();
-        assert_eq!(problem(&oidc), None);
+        Oidc::new(names.iter().map(provider).collect()).unwrap()
     }
 
     #[test]

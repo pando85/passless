@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # What the end-to-end tests of the chart share: a throwaway kind cluster with its own kubeconfig, never
-# yours, and the smoke tests' relying party. Sourced by e2e.sh and e2e-multi-user.sh.
+# yours, and the smoke tests' relying party. Sourced by the e2e*.sh beside it.
 #
 # RAA_IMAGE and RAA_RP_IMAGE name the images (contrib/raa/smoke.sh builds them), KIND_CLUSTER the cluster.
 # Ports on this machine are free ones, chosen by the system.

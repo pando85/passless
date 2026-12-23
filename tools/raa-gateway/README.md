@@ -194,7 +194,8 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   header is treated as `2025-03-26`, as the specification says.
 - `GET /healthz` gets 200 while the gateway runs. `GET /readyz` gets 200 when it can serve agents and 503
   otherwise, without saying why: the log does. Ready means that the passless daemon answers and that the keys of
-  every `[[oidc]]` provider were fetched once. They are fetched at start, and retried until then; while the
+  one `[[oidc]]` provider were fetched once. Those of all are fetched at start, and retried until then: the log names the
+  providers that do not answer. While the
   token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
   asked every 5 seconds: `/readyz` changes at once if nobody listens on its socket, and after 90 seconds without an
   answer, since it may be busy starting a browser. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is

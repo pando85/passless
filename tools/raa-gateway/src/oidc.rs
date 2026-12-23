@@ -64,6 +64,23 @@ const ALGORITHMS: &[Algorithm] = &[
     Algorithm::PS512,
 ];
 
+/// GitHub Actions: anyone with an account there gets tokens of this issuer.
+const GITHUB: &str = "https://token.actions.githubusercontent.com";
+/// Its claims that say whose workflow it is. A rule needs one of them.
+const GITHUB_OWNER_CLAIMS: [&str; 5] = [
+    "sub",
+    "repository_id",
+    "repository_owner_id",
+    "repository",
+    "repository_owner",
+];
+
+/// The usual audiences of the tokens with which every pod calls the Kubernetes API.
+const KUBERNETES_API: [&str; 2] = [
+    "https://kubernetes.default.svc",
+    "https://kubernetes.default.svc.cluster.local",
+];
+
 /// One `[[oidc]]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -364,12 +381,31 @@ impl Oidc {
             .collect()
     }
 
-    /// As if every provider had answered.
+    /// Whether the keys of a provider were fetched, so that its tokens can be checked.
+    pub fn has_keys(&self) -> bool {
+        self.issuers.iter().any(|issuer| issuer.keys.fetched())
+    }
+
+    /// Those of [`Self::without_keys`] that were asked already.
+    pub fn failing(&self) -> Vec<&str> {
+        let mut names = self.without_keys();
+        names.retain(|name| {
+            let issuer = self.issuers.iter().find(|i| i.settings.name == *name);
+            issuer.is_some_and(|issuer| issuer.keys.lock().failure.is_some())
+        });
+        names
+    }
+
+    /// As if the provider `name` had answered, or failed to.
     #[cfg(test)]
-    pub fn pretend_fetched(&self) {
-        for issuer in self.issuers.iter() {
-            let keys = JwkSet { keys: Vec::new() };
-            issuer.keys.lock().set = Some((Arc::new(keys), Instant::now()));
+    pub fn pretend_asked(&self, name: &str, answered: bool) {
+        let issuer = self.issuers.iter().find(|i| i.settings.name == name);
+        let mut keys = issuer.unwrap().keys.lock();
+        if answered {
+            keys.set = Some((Arc::new(JwkSet { keys: Vec::new() }), Instant::now()));
+            keys.failure = None;
+        } else {
+            keys.failure = Some("down".into());
         }
     }
 
@@ -421,10 +457,15 @@ impl IssuerSettings {
                     "oidc '{name}': sole_audience needs exactly one of audiences, the name of this server"
                 ));
             };
-            // Such as the tokens with which pods call the Kubernetes API.
             if *audience == self.issuer {
                 return Err(format!(
                     "oidc '{name}': the audience {audience} is the issuer itself, not this server"
+                ));
+            }
+            if KUBERNETES_API.contains(&audience.trim_end_matches('/')) {
+                return Err(format!(
+                    "oidc '{name}': the audience {audience} is the Kubernetes API, not this server: \
+                     every pod has a token for it"
                 ));
             }
         }
@@ -459,7 +500,20 @@ impl IssuerSettings {
                 ));
             }
         }
-        rules::validate(&self.rules, self.unlock_store).map_err(|e| format!("oidc '{name}': {e}"))
+        rules::validate(&self.rules, self.unlock_store)
+            .map_err(|e| format!("oidc '{name}': {e}"))?;
+        let of_anyone = |rule: &RuleSettings| !rule.names_one_of(&GITHUB_OWNER_CLAIMS);
+        if self.issuer.trim_end_matches('/') == GITHUB
+            && let Some(index) = self.rules.iter().position(of_anyone)
+        {
+            return Err(format!(
+                "oidc '{name}': rule {} lets in the workflows of everyone on GitHub: it needs one of \
+                 the claims {}",
+                index + 1,
+                GITHUB_OWNER_CLAIMS.join(", ")
+            ));
+        }
+        Ok(())
     }
 
     fn rule_profiles(&self) -> impl Iterator<Item = (String, &str)> {
@@ -835,7 +889,8 @@ fn fetch<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
         .into();
     let mut response = agent
         .get(url)
-        .header("accept", "application/json")
+        // The second is what keys are served as (RFC 7517), and all that the API of Kubernetes offers them as.
+        .header("accept", "application/json, application/jwk-set+json")
         .call()
         .map_err(|e| format!("{url}: {e}"))?;
     if response.status() != 200 {
@@ -956,6 +1011,16 @@ mod tests {
             },
             "the issuer itself",
         );
+        for api in KUBERNETES_API {
+            // Also of a cluster whose issuer has another name.
+            let error = {
+                let mut settings = settings();
+                settings.sole_audience = true;
+                settings.audiences = vec![api.into()];
+                Oidc::new(vec![settings]).unwrap_err()
+            };
+            assert!(error.contains("the Kubernetes API"), "{error}");
+        }
         assert!(
             Oidc::new(vec![settings(), settings()])
                 .unwrap_err()
@@ -963,6 +1028,34 @@ mod tests {
         );
         assert!(check_url("http://127.0.0.1:1/x").is_ok());
         assert!(check_url("http://localhost.example/x").is_err());
+    }
+
+    #[test]
+    fn a_rule_for_github_names_whose_workflow_it_is() {
+        let new = |issuer: &str, claims: &str| {
+            let settings = format!(
+                "name = \"ci\"\nissuer = \"{issuer}\"\naudiences = [\"raa\"]\nsole_audience = true\n\
+                 [[rules]]\nclaims = {{ repository_id = \"74\" }}\nprofile = \"ci\"\nshared = true\n\
+                 [[rules]]\nclaims = {{ {claims} }}\nprofile = \"ci\"\nshared = true\n"
+            );
+            Oidc::new(vec![toml::from_str(&settings).unwrap()])
+        };
+        for open in [
+            "ref = \"refs/heads/main\"",
+            "event_name = \"push\", environment = \"production\"",
+            // Anyone may call a public reusable workflow.
+            "job_workflow_ref = \"octo-org/octo/.github/workflows/x.yml@refs/heads/main\"",
+            "\"/nested/repository_id\" = \"75\"",
+        ] {
+            let error = new(GITHUB, open).unwrap_err();
+            assert!(error.contains("rule 2 lets in"), "{open}: {error}");
+            assert!(new("https://ci.example", open).is_ok(), "{open}");
+        }
+        for claim in GITHUB_OWNER_CLAIMS {
+            let claims = format!("{claim} = \"75\", ref = \"refs/heads/main\"");
+            assert!(new(GITHUB, &claims).is_ok(), "{claim}");
+            assert!(new(GITHUB, &format!("\"/{claim}\" = \"75\"")).is_ok());
+        }
     }
 
     #[test]

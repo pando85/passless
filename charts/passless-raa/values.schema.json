@@ -176,7 +176,7 @@
         "name": {
           "type": "string",
           "description": "Name in the audit logs.",
-          "pattern": "^[A-Za-z0-9._-]+$"
+          "pattern": "^[A-Za-z0-9_-]{1,32}$"
         },
         "issuer": {
           "type": "string",
@@ -218,7 +218,17 @@
         },
         "jwksUrl": {
           "type": "string",
-          "description": "URL of the keys, found through discovery when empty."
+          "description": "URL of the keys, found through discovery when empty.",
+          "pattern": "^$|^https://|^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/|$)"
+        },
+        "blocked": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Subjects that are refused, whatever the rules say."
         },
         "rules": {
           "type": "array",
@@ -313,6 +323,145 @@
             ]
           }
         }
+      }
+    },
+    "workloadIdentity": {
+      "type": "array",
+      "description": "Issuers of tokens for workloads, such as a Kubernetes cluster or a CI.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Name in the audit logs.",
+            "pattern": "^[A-Za-z0-9_-]{1,32}$"
+          },
+          "issuer": {
+            "type": "string",
+            "description": "Issuer URL.",
+            "pattern": "^https://"
+          },
+          "audience": {
+            "type": "string",
+            "description": "The only audience of its tokens: a name of this server.",
+            "minLength": 1
+          },
+          "jwksUrl": {
+            "type": "string",
+            "description": "URL of the keys, found through discovery when empty.",
+            "pattern": "^$|^https://|^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/|$)"
+          },
+          "blocked": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true,
+            "description": "Subjects that are refused, whatever the rules say."
+          },
+          "rules": {
+            "type": "array",
+            "description": "Profiles by the claims of the tokens. The first that matches decides.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "Name of the profile. Several entries may name the same one.",
+                  "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+                },
+                "claims": {
+                  "type": "object",
+                  "description": "Claims a token needs, all of them, each with one of its values.",
+                  "minProperties": 1,
+                  "additionalProperties": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "pattern": "^[^*]+$"
+                      },
+                      {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^[^*]+$"
+                        }
+                      }
+                    ]
+                  }
+                },
+                "shared": {
+                  "type": "boolean",
+                  "description": "Confirms that everyone who matches uses the same passkeys.",
+                  "enum": [
+                    true
+                  ]
+                },
+                "server": {
+                  "type": "string",
+                  "description": "Browser MCP server; `gateway.server` when absent.",
+                  "enum": [
+                    "playwright",
+                    "chrome-devtools"
+                  ]
+                },
+                "rules": {
+                  "type": "array",
+                  "description": "Sites for this profile only. They belong to the profile, whichever entry holds them: only one of the entries with the same name may set them.",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "rpId": {
+                        "type": "string",
+                        "description": "Domain of the site (WebAuthn RP ID), or `*` for every site without its own rule.",
+                        "minLength": 1,
+                        "pattern": "^(\\*|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)$"
+                      },
+                      "authenticate": {
+                        "type": "string",
+                        "description": "Sign in with a passkey.",
+                        "enum": [
+                          "allow",
+                          "deny"
+                        ]
+                      },
+                      "register": {
+                        "type": "string",
+                        "description": "Create a passkey. `request` rules cannot be answered in a container.",
+                        "enum": [
+                          "allow",
+                          "deny"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "rpId"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "name",
+                "claims",
+                "shared"
+              ]
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "name",
+          "issuer",
+          "audience",
+          "rules"
+        ]
       }
     },
     "vault": {

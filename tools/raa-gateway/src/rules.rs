@@ -76,6 +76,12 @@ pub fn first_match<'a>(rules: &'a [RuleSettings], claims: &Claims) -> Option<&'a
 }
 
 impl RuleSettings {
+    /// Whether it asks for one of these claims, none of them nested.
+    pub fn names_one_of(&self, names: &[&str]) -> bool {
+        let mut paths = self.claims.keys().map(|name| path(name));
+        paths.any(|path| matches!(path.as_slice(), [name] if names.contains(&name.as_str())))
+    }
+
     fn validate(&self, unlock_store: bool) -> Result<(), String> {
         if self.claims.is_empty() {
             return Err("claims must name at least one".into());
