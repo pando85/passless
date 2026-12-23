@@ -18,6 +18,7 @@ pub mod ready;
 pub mod refusals;
 pub mod server;
 pub mod session;
+pub mod share;
 pub mod snapshot;
 pub mod token;
 pub mod unlock;

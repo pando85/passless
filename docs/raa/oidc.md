@@ -110,6 +110,11 @@ backends:
   address, and one stale token must not lock out the rest.
 - Disabling a user at the provider takes effect when their access token expires. To cut access at
   once, remove the subject and restart.
+- With [several gateways](../../tools/raa-gateway/README.md#several-gateways) a removed subject keeps access until **the
+  last gateway with the old configuration is gone**: the new ones send a user whom they do not know on to it, where the user
+  can even open a session. A rolling update may leave it running for long. To cut access at once, change the configuration
+  and then delete all old pods with `kubectl delete pod --now POD...`, which returns when they are gone. This ends the
+  sessions of all their users.
 - Keys are refreshed every 10 minutes and when a token names an unknown one; if the provider does not
   answer, the last ones are used for up to an hour.
 - Users of one container are separated by profile, not by process

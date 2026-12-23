@@ -18,10 +18,11 @@ use crate::backoff::{
 use crate::handle::{Handles, Place};
 use crate::oidc::{Oidc, Refused};
 use crate::peer::forward::{Failed, Others, Outgoing};
-use crate::peer::{self, Limits, Peers, Shares};
+use crate::peer::{self, Peers};
 use crate::ready::Readiness;
 use crate::refusals::{NO_CREDENTIALS, WINDOW};
 use crate::session::{BridgeError, Session, Wrapper, short};
+use crate::share::{Full, Limits, Share, Shares};
 use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
 use crate::unlock::Stores;
@@ -34,11 +35,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use http_body_util::BodyExt;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -52,6 +54,12 @@ pub const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2025-06-18", "2025-11-25"];
 /// Largest accepted request body.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+/// The bytes of request bodies at once, for as long as the requests take. Parsed, one can need 16 times as
+/// much.
+const BODIES: Limits = Limits {
+    all: 32 * 1024 * 1024,
+    per_user: 8 * 1024 * 1024,
+};
 /// Largest wrapper line inspected (screenshots arrive base64-encoded).
 pub const DEFAULT_MAX_LINE: usize = 32 * 1024 * 1024;
 /// JSON-RPC codes used by the gateway itself.
@@ -59,8 +67,10 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
-/// The answer for a session that is not there, whatever the reason.
-const UNKNOWN_SESSION: &str = "unknown session";
+/// Instead of the result of a request whose gateway broke off.
+const RESULT_UNKNOWN: &str = "The gateway that runs this browser stopped answering during the request, so \
+    its result is unknown: it may have been carried out or not. Look before you repeat it.";
+const TOO_LARGE: &str = "The MCP server's response exceeds the gateway's size limit";
 
 /// Client requests forwarded to the wrapper; any other gets -32601 (`initialize` only opens a
 /// session).
@@ -230,6 +240,154 @@ impl Ask {
         matches!(self, Self::Message(Message { method: Some(method), id: Some(_), .. })
             if method == "initialize")
     }
+
+    /// What remains to be known when the request goes to another gateway. The message itself does not
+    /// remain: it can take many times the memory of its text.
+    fn into_outline(self) -> Outline {
+        let Self::Message(message) = self else {
+            return Outline::default();
+        };
+        let is_call = message.method.as_deref() == Some("tools/call");
+        let tool = message.value.pointer("/params/name");
+        let tool = tool.and_then(Value::as_str).filter(|_| is_call);
+        Outline {
+            tool: tool.map(crate::allowlist::shorten),
+            method: message.method,
+            id: message.id,
+        }
+    }
+}
+
+/// Of a JSON-RPC message, or of none.
+#[derive(Default)]
+struct Outline {
+    method: Option<String>,
+    /// The tool that it calls, as audited.
+    tool: Option<String>,
+    id: Option<Value>,
+}
+
+impl Outline {
+    /// What to answer when the result is not known, if it is a JSON-RPC request. For a tool this is a
+    /// complete result, which no client repeats by itself, and the agent reads it.
+    fn result_unknown(&self) -> Option<Value> {
+        let id = self.id.as_ref()?;
+        Some(if self.method.as_deref() == Some("tools/call") {
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "content": [{ "type": "text", "text": RESULT_UNKNOWN }], "isError": true } })
+        } else {
+            error_response(id, INTERNAL_ERROR, RESULT_UNKNOWN)
+        })
+    }
+}
+
+/// Why a gateway did not serve a request. Nothing was started for it, unless its session ended meanwhile.
+/// Another gateway gets this as a verdict ([`peer::VERDICT_HEADER`]), and a client as [`Self::response`].
+#[derive(Debug, Clone, Copy)]
+enum Unserved {
+    UnknownSession,
+    /// The session ended during the request.
+    SessionEnded,
+    NotOpened(NotOpened),
+    /// The gateway is stopping: it takes no new sessions.
+    Draining,
+    /// It has too many requests, or lacks something else.
+    Overloaded,
+    /// The user has too many requests, or too large ones.
+    Busy,
+    /// The token is valid, but the gateway does not know its user.
+    UnknownUser,
+    /// There is no connection to it.
+    Unreachable,
+}
+
+impl From<Full> for Unserved {
+    fn from(full: Full) -> Self {
+        match full {
+            Full::User => Self::Busy,
+            Full::All => Self::Overloaded,
+        }
+    }
+}
+
+impl Unserved {
+    /// What peers tell each other. A new one is not understood by older gateways: they take it for an
+    /// unknown result.
+    const VERDICTS: [(&str, Self); 10] = [
+        ("unknown_session", Self::UnknownSession),
+        ("session_ended", Self::SessionEnded),
+        ("draining", Self::Draining),
+        ("pod_full", Self::NotOpened(NotOpened::GatewayLimit)),
+        ("unknown_user", Self::UnknownUser),
+        ("user_limit", Self::NotOpened(NotOpened::UserLimit)),
+        ("store_closed", Self::NotOpened(NotOpened::Store)),
+        ("not_started", Self::NotOpened(NotOpened::Spawn)),
+        (peer::OVERLOADED, Self::Overloaded),
+        ("busy", Self::Busy),
+    ];
+
+    fn known(verdict: &str) -> Option<Self> {
+        let known = Self::VERDICTS.iter().find(|(text, _)| *text == verdict);
+        known.map(|(_, reason)| *reason)
+    }
+
+    fn verdict(self) -> &'static str {
+        match self {
+            Self::UnknownSession => "unknown_session",
+            Self::SessionEnded => "session_ended",
+            Self::Draining => "draining",
+            Self::NotOpened(NotOpened::GatewayLimit) => "pod_full",
+            Self::UnknownUser => "unknown_user",
+            Self::NotOpened(NotOpened::UserLimit) => "user_limit",
+            Self::NotOpened(NotOpened::Store) => "store_closed",
+            Self::NotOpened(NotOpened::Spawn) => "not_started",
+            Self::Overloaded => peer::OVERLOADED,
+            Self::Busy => "busy",
+            // Nobody can say this of itself.
+            Self::Unreachable => "unreachable",
+        }
+    }
+
+    /// Whether the next gateway is asked for a new session. Not when the user is at a limit of their own
+    /// or their store cannot be opened: that would multiply the limit, or the outage.
+    fn try_next(self) -> bool {
+        match self {
+            Self::Draining
+            | Self::NotOpened(NotOpened::GatewayLimit)
+            | Self::Overloaded
+            | Self::UnknownUser
+            | Self::Unreachable => true,
+            Self::UnknownSession
+            | Self::SessionEnded
+            | Self::Busy
+            | Self::NotOpened(NotOpened::UserLimit | NotOpened::Store | NotOpened::Spawn) => false,
+        }
+    }
+
+    /// For a client.
+    fn response(self) -> Response {
+        match self {
+            // The owner is gone, and its sessions with it.
+            Self::UnknownSession | Self::Unreachable => {
+                plain(StatusCode::NOT_FOUND, "unknown session")
+            }
+            Self::SessionEnded => plain(StatusCode::NOT_FOUND, "session ended"),
+            Self::NotOpened(reason) => reason.response(),
+            Self::Draining => plain(StatusCode::SERVICE_UNAVAILABLE, "this gateway is stopping"),
+            Self::Overloaded => plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many requests on this gateway",
+            ),
+            Self::Busy => plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many or too large requests of this user at once",
+            ),
+            Self::UnknownUser => plain(
+                StatusCode::FORBIDDEN,
+                "signed in, but the gateway of this session has no Passless profile for you",
+            ),
+        }
+    }
 }
 
 struct Gateway {
@@ -238,6 +396,8 @@ struct Gateway {
     others: Option<Others>,
     /// Of the requests that peers send on.
     peer_shares: Shares,
+    /// The bytes of request bodies in memory.
+    bodies: Shares,
     audit: Audit,
     backoff: Backoff,
     sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
@@ -334,7 +494,7 @@ pub async fn serve(
         })?),
         None => None,
     };
-    let limits = Limits::new(config.max_sessions, config.max_sessions_per_token);
+    let limits = peer::limits(config.max_sessions, config.max_sessions_per_token);
     let others = config
         .handles
         .address()
@@ -343,6 +503,7 @@ pub async fn serve(
     let gateway = Arc::new(Gateway {
         others,
         peer_shares: Shares::new(limits),
+        bodies: Shares::new(BODIES),
         backoff: Backoff::new(config.backoff),
         config,
         audit,
@@ -363,7 +524,6 @@ pub async fn serve(
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(readyz))
         .route("/mcp", get(get_mcp).post(post_mcp).delete(delete_mcp))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(gateway.clone());
     let stopping = gateway.clone();
     let (stop_peers, stopped) = oneshot::channel::<()>();
@@ -467,7 +627,7 @@ impl Gateway {
         let id = match self.config.handles.locate(user, handle)? {
             Place::Here { id } => id,
             // A peer sent the request here, but no gateway sends on what it got from a peer.
-            Place::Peer(_) => return None,
+            Place::Peer { .. } => return None,
         };
         let session = self
             .lock_sessions()
@@ -846,21 +1006,6 @@ impl Gateway {
         Ok(Sender::Client(self.client(peer, headers)))
     }
 
-    /// The caller's session, or `404` if [`Self::find`] knows none; `400` if the
-    /// request names a protocol version the session does not speak.
-    fn owned_session(
-        &self,
-        principal: &Principal,
-        handle: &str,
-        headers: &HeaderMap,
-    ) -> Result<Arc<Session>, Response> {
-        let session = self
-            .find(principal, handle)
-            .ok_or_else(|| plain(StatusCode::NOT_FOUND, UNKNOWN_SESSION))?;
-        check_protocol_version(headers, session.protocol_version())?;
-        Ok(session)
-    }
-
     /// The server a principal's sessions run.
     fn server_of(&self, principal: &Principal) -> McpServer {
         principal.server.unwrap_or(self.config.server)
@@ -970,7 +1115,7 @@ impl Gateway {
         headers: &HeaderMap,
         message: Value,
         id: Value,
-    ) -> Response {
+    ) -> Result<Response, Unserved> {
         let session = match self.open(&principal, bearer(headers)).await {
             Ok(session) => session,
             Err(reason) => {
@@ -983,10 +1128,10 @@ impl Gateway {
                     None,
                     outcome,
                 );
-                return reason.response();
+                return Err(Unserved::NotOpened(reason));
             }
         };
-        match self.handshake(&session, message, id).await {
+        Ok(match self.handshake(&session, message, id).await {
             Ok(answer) => {
                 let mut response = json_response(StatusCode::OK, &answer);
                 if answer.get("result").is_some()
@@ -997,7 +1142,7 @@ impl Gateway {
                 response
             }
             Err(_) => plain(StatusCode::BAD_GATEWAY, "the MCP server did not initialize"),
-        }
+        })
     }
 
     /// Run a request on its session. The exchange runs in its own task: a client that disconnects
@@ -1112,31 +1257,37 @@ async fn delete_mcp(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    match gateway.admit(peer, &headers) {
-        Ok(sender) => handle(gateway, sender, headers, None).await,
-        Err(response) => response,
-    }
+    let sender = gateway.admit(peer, &headers);
+    for_client(serve_mcp(gateway, sender, headers, None).await)
 }
 
 async fn post_mcp(
     State(gateway): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
-    match gateway.admit(peer, &headers) {
-        Ok(sender) => handle(gateway, sender, headers, Some(body)).await,
-        Err(response) => response,
-    }
+    let headers = request.headers().clone();
+    let sender = gateway.admit(peer, &headers);
+    for_client(serve_mcp(gateway, sender, headers, Some(request.into_body())).await)
+}
+
+fn for_client(served: Result<Response, Unserved>) -> Response {
+    served.unwrap_or_else(Unserved::response)
+}
+
+/// With the verdict: the gateway that got the request knows from it what to do.
+fn for_peer(served: Result<Response, Unserved>) -> Response {
+    let verdict = served.as_ref().err().map_or(peer::DONE, |e| e.verdict());
+    let mut response = for_client(served);
+    let verdict = HeaderValue::from_static(verdict);
+    response.headers_mut().insert(peer::VERDICT_HEADER, verdict);
+    response
 }
 
 /// What peers can ask for. The sessions are found and the users authenticated as for clients.
 fn peer_app(gateway: Arc<Gateway>) -> Router {
     let routes = axum::routing::post(peer_post).delete(peer_delete);
-    Router::new()
-        .route(peer::PATH, routes)
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
-        .with_state(gateway)
+    Router::new().route(peer::PATH, routes).with_state(gateway)
 }
 
 /// The client whose request a peer passes on. A peer's certificate was checked before, and this is all that
@@ -1150,23 +1301,68 @@ fn peer_client(headers: &HeaderMap) -> Result<Sender, Response> {
 }
 
 async fn peer_delete(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
-    match peer_client(&headers) {
-        Ok(sender) => handle(gateway, sender, headers, None).await,
-        Err(response) => response,
-    }
+    let sender = peer_client(&headers);
+    for_peer(serve_mcp(gateway, sender, headers, None).await)
 }
 
 async fn peer_post(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
     let headers = request.headers().clone();
-    let sender = match peer_client(&headers) {
-        Ok(sender) => sender,
-        Err(response) => return response,
+    let sender = peer_client(&headers);
+    for_peer(serve_mcp(gateway, sender, headers, Some(request.into_body())).await)
+}
+
+/// Answer the request of `sender`, or say why it is refused.
+///
+/// In a task of its own, to the end also if the sender goes away: the audit has what became of the request, it
+/// keeps its share of the memory for as long as it needs it, and a client that gives up while the browser
+/// starts leaves a session that can be replaced, not one that is initializing for ever.
+async fn serve_mcp(
+    gateway: Arc<Gateway>,
+    sender: Result<Sender, Response>,
+    headers: HeaderMap,
+    mut unread: Option<Body>,
+) -> Result<Response, Unserved> {
+    let answer = async move {
+        let served = match sender {
+            Ok(sender) => handle(gateway, sender, headers, &mut unread).await,
+            Err(response) => Ok(response),
+        };
+        if let Some(body) = unread {
+            peer::drain(body).await;
+        }
+        served
     };
-    match peer::receive(Bytes::from_request(request, &())).await {
-        Ok(Ok(body)) => handle(gateway, sender, headers, Some(body)).await,
-        Ok(Err(refused)) => refused.into_response(),
-        Err(status) => status.into_response(),
+    tokio::spawn(answer).await.unwrap_or_else(|e| {
+        log::error!("a request failed: {e}");
+        Ok(plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
+    })
+}
+
+/// Read what a message holds. `user` has a share of the memory for it, which grows with what arrives: the
+/// length need not be known before. What is refused stays in `body`.
+async fn read_body(
+    gateway: &Gateway,
+    user: &str,
+    body: &mut Body,
+) -> Result<Result<(Bytes, Share), Response>, Unserved> {
+    let mut share = gateway.bodies.take(user, 0)?;
+    let mut read = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            let response = plain(StatusCode::BAD_REQUEST, "the request broke off");
+            return Ok(Err(response));
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if read.len() + data.len() > MAX_REQUEST_BYTES {
+            let response = plain(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
+            return Ok(Err(response));
+        }
+        share.grow(data.len())?;
+        read.extend_from_slice(&data);
     }
+    Ok(Ok((read.into(), share)))
 }
 
 impl Message {
@@ -1230,8 +1426,8 @@ impl Message {
     }
 }
 
-/// Answer a request at `/mcp`, or one that a peer sent on: `body` is that of a `POST`, and a `DELETE` has
-/// none.
+/// Answer a request at `/mcp`, or one that a peer sent on. `unread` is the body of a `POST`; it is read only for
+/// users who are known, or may be elsewhere. A `DELETE` has none.
 ///
 /// A client's request goes to the owner of the session that it names, or, if it opens one, to the first of
 /// the user's gateways that takes it. One from a peer stays here: so it cannot go round in circles.
@@ -1239,8 +1435,8 @@ async fn handle(
     gateway: Arc<Gateway>,
     sender: Sender,
     headers: HeaderMap,
-    body: Option<Bytes>,
-) -> Response {
+    unread: &mut Option<Body>,
+) -> Result<Response, Unserved> {
     let client = ClientKey::new(sender.client());
     let others = match sender {
         Sender::Client(_) => gateway.others.as_ref(),
@@ -1249,85 +1445,89 @@ async fn handle(
     let user = match gateway.authenticate(client, &headers).await {
         Ok(principal) => Ok(principal),
         Err(Denied::Unknown(refused)) if others.is_some() => Err(refused),
-        Err(Denied::Unknown(refused)) => return gateway.refuse_access_token(&refused, client),
-        Err(Denied::Answered(response)) => return response,
-    };
-    let _share = match (sender, &user) {
-        (Sender::Peer(_), Ok(principal)) => match gateway.peer_shares.take(&principal.external()) {
-            Some(share) => Some(share),
-            None => return unanswered(Failed::Busy),
-        },
-        _ => None,
-    };
-    let ask = match body.as_deref().map(Message::read) {
-        None => Ask::End,
-        Some(Ok(message)) => Ask::Message(message),
-        Some(Err(response)) => return response,
-    };
-    if let Some(others) = others {
-        let name = match &user {
-            Ok(principal) => principal.external(),
-            Err(refused) => refused.principal().unwrap_or_default().to_string(),
-        };
-        match ask.handle(&headers) {
-            Some(handle) => {
-                let place = gateway.config.handles.locate_for(&name, handle);
-                if let Some(Place::Peer(owner)) = place {
-                    let method = match ask {
-                        Ask::Message(_) => Method::POST,
-                        Ask::End => Method::DELETE,
-                    };
-                    let outgoing = Outgoing {
-                        user: &name,
-                        client: sender.client(),
-                        method,
-                        headers: &headers,
-                        body: body.unwrap_or_default(),
-                    };
-                    return others
-                        .forward(owner, outgoing)
-                        .await
-                        .unwrap_or_else(unanswered);
-                }
-            }
-            None if ask.opens_session() => {
-                let open = NewSession {
-                    user,
-                    name,
-                    client: sender.client(),
-                    headers,
-                    body: body.unwrap_or_default(),
-                    ask,
-                };
-                return in_own_task(async move { open.route(&gateway).await }).await;
-            }
-            None => {}
+        Err(Denied::Unknown(refused)) => {
+            let response = gateway.refuse_access_token(&refused, client);
+            return match sender {
+                Sender::Client(_) => Ok(response),
+                Sender::Peer(_) => Err(Unserved::UnknownUser),
+            };
         }
+        Err(Denied::Answered(response)) => return Ok(response),
+    };
+    let name = match &user {
+        Ok(principal) => principal.external(),
+        Err(refused) => refused.principal().unwrap_or_default().to_string(),
+    };
+    let _share = match sender {
+        Sender::Client(_) => None,
+        Sender::Peer(_) => Some(gateway.peer_shares.take(&name, 1)?),
+    };
+    let (ask, body, memory) = match unread {
+        None => (Ask::End, Bytes::new(), None),
+        Some(body) => {
+            let read = read_body(&gateway, &name, body);
+            let read = match sender {
+                Sender::Client(_) => read.await,
+                Sender::Peer(_) => match peer::receive(read).await {
+                    Ok(read) => read,
+                    Err(status) => return Ok(status.into_response()),
+                },
+            };
+            let (body, memory) = match read? {
+                Ok(read) => read,
+                Err(response) => return Ok(response),
+            };
+            *unread = None;
+            match Message::read(&body) {
+                Ok(message) => (Ask::Message(message), body, Some(memory)),
+                Err(response) => return Ok(response),
+            }
+        }
+    };
+    if others.is_some() {
+        let owner = ask
+            .handle(&headers)
+            .map(|handle| gateway.config.handles.locate_for(&name, handle));
+        let place = match owner {
+            Some(Some(Place::Peer { address, id })) => Some((address, id)),
+            None if ask.opens_session() => None,
+            // For a session of this gateway, for none that there is, or without one.
+            Some(_) | None => return serve_known(gateway, user, client, headers, ask).await,
+        };
+        let request = Routed {
+            user,
+            name,
+            client: sender.client(),
+            headers,
+            body,
+            _memory: memory,
+            ask: ask.into_outline(),
+        };
+        return Ok(match place {
+            Some((address, id)) => request.ask_owner(&gateway, address, &id).await,
+            None => request.ask_users_gateway(&gateway).await,
+        });
     }
+    drop(body);
+    serve_known(gateway, user, client, headers, ask).await
+}
+
+/// Answer with the sessions of this gateway, if it knows the user.
+async fn serve_known(
+    gateway: Arc<Gateway>,
+    user: Result<Principal, Refused>,
+    client: ClientKey,
+    headers: HeaderMap,
+    ask: Ask,
+) -> Result<Response, Unserved> {
     match user {
         Ok(principal) => serve_here(gateway, principal, headers, ask).await,
-        Err(refused) => gateway.refuse_access_token(&refused, client),
+        Err(refused) => Ok(gateway.refuse_access_token(&refused, client)),
     }
 }
 
-/// The answer to a request that another gateway did not answer.
-fn unanswered(failed: Failed) -> Response {
-    match failed {
-        // The owner is gone, and its sessions with it.
-        Failed::NotSent => plain(StatusCode::NOT_FOUND, UNKNOWN_SESSION),
-        Failed::Busy => plain(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many requests on this gateway",
-        ),
-        Failed::Lost | Failed::TooLarge => plain(
-            StatusCode::BAD_GATEWAY,
-            "the gateway of this session did not answer; the result is unknown",
-        ),
-    }
-}
-
-/// A client's request for a new session, for the gateways of its user.
-struct NewSession {
+/// A client's request on its way to another gateway, or to the one that takes it.
+struct Routed {
     /// As this gateway knows them, or why it does not.
     user: Result<Principal, Refused>,
     /// The user's external principal.
@@ -1335,49 +1535,129 @@ struct NewSession {
     client: IpAddr,
     headers: HeaderMap,
     body: Bytes,
-    ask: Ask,
+    _memory: Option<Share>,
+    ask: Outline,
 }
 
-impl NewSession {
-    /// Ask one gateway after the other, always in the same order for a user. The next one is asked only if
-    /// nothing was sent to the one before.
-    async fn route(self, gateway: &Arc<Gateway>) -> Response {
-        let others = gateway.others.as_ref().expect("asked for others");
-        for address in others.in_order(&self.name).await {
-            if address == others.own() {
-                if let Ok(user) = self.user {
-                    return serve_here(gateway.clone(), user, self.headers, self.ask).await;
-                }
-                continue;
-            }
-            let outgoing = Outgoing {
-                user: &self.name,
-                client: self.client,
-                method: Method::POST,
-                headers: &self.headers,
-                body: self.body.clone(),
-            };
-            match others.forward(address, outgoing).await {
-                Ok(answer) => return answer,
-                Err(Failed::NotSent) => {}
-                Err(failed) => return unanswered(failed),
-            }
-        }
-        match self.user {
-            Err(refused) => gateway.refuse_access_token(&refused, ClientKey::new(self.client)),
-            // This gateway is one of them.
-            Ok(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+impl Routed {
+    /// Have the gateway at `address` answer, which has the session `id`.
+    async fn ask_owner(self, gateway: &Gateway, address: IpAddr, id: &str) -> Response {
+        match (self.send(gateway, address, Some(id)).await, &self.user) {
+            (Err(Unserved::UnknownUser), Err(refused)) => self.refuse(gateway, refused),
+            (served, _) => for_client(served),
         }
     }
-}
 
-/// In a task of its own: a client that gives up while the browser starts leaves a session that can be
-/// replaced, not one that is initializing for ever.
-async fn in_own_task(answer: impl Future<Output = Response> + Send + 'static) -> Response {
-    tokio::spawn(answer).await.unwrap_or_else(|e| {
-        log::error!("initialize failed: {e}");
-        plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-    })
+    /// Open a session: ask one gateway after the other, always in the same order for a user. The next one is
+    /// asked only if the one before says that it did not begin.
+    async fn ask_users_gateway(self, gateway: &Arc<Gateway>) -> Response {
+        let others = gateway.others.as_ref().expect("routed only with others");
+        if let Err(refused) = &self.user
+            && others.was_refused(&self.name)
+        {
+            return self.refuse(gateway, refused);
+        }
+        // Of a gateway that would have taken the user.
+        let mut refusal = None;
+        for address in others.in_order(&self.name).await {
+            let served = if address != others.own() {
+                self.send(gateway, address, None).await
+            } else if let Ok(user) = &self.user {
+                match Message::read(&self.body) {
+                    Ok(message) => {
+                        let (user, headers) = (user.clone(), self.headers.clone());
+                        serve_here(gateway.clone(), user, headers, Ask::Message(message)).await
+                    }
+                    Err(response) => Ok(response),
+                }
+            } else {
+                Err(Unserved::UnknownUser)
+            };
+            match served {
+                Err(Unserved::UnknownUser | Unserved::Unreachable) => {}
+                Err(reason) if reason.try_next() => {
+                    refusal.get_or_insert(reason);
+                }
+                served => return for_client(served),
+            }
+        }
+        match (refusal, &self.user) {
+            (None, Err(refused)) => {
+                others.refused_by_all(&self.name);
+                self.refuse(gateway, refused)
+            }
+            (reason, _) => reason.unwrap_or(Unserved::Overloaded).response(),
+        }
+    }
+
+    fn refuse(&self, gateway: &Gateway, refused: &Refused) -> Response {
+        gateway.refuse_access_token(refused, ClientKey::new(self.client))
+    }
+
+    /// Send the request to the gateway at `to`, once. When it may have begun, the answer is the client's.
+    async fn send(
+        &self,
+        gateway: &Gateway,
+        to: IpAddr,
+        session: Option<&str>,
+    ) -> Result<Response, Unserved> {
+        let others = gateway.others.as_ref().expect("routed only with others");
+        let method = match self.body.is_empty() {
+            true => Method::DELETE,
+            false => Method::POST,
+        };
+        let unknown = self.ask.result_unknown();
+        let last_event = unknown
+            .as_ref()
+            .map(|answer| Bytes::from(format!("event: message\ndata: {answer}\n\n")))
+            .unwrap_or_default();
+        let outgoing = Outgoing {
+            user: &self.name,
+            client: self.client,
+            method,
+            headers: &self.headers,
+            body: self.body.clone(),
+            last_event,
+            knows: |verdict| Unserved::known(verdict).is_some(),
+        };
+        let failed = match others.forward(to, outgoing).await {
+            Ok(mut answer) => {
+                let verdict = answer.headers_mut().remove(peer::VERDICT_HEADER);
+                let verdict = verdict.as_ref().and_then(|text| text.to_str().ok());
+                // The rest is done: no other verdict gets here.
+                return verdict.and_then(Unserved::known).map_or(Ok(answer), Err);
+            }
+            Err(failed) => failed,
+        };
+        let (outcome, answer) = match failed {
+            Failed::NotSent => return Err(Unserved::Unreachable),
+            Failed::Busy => return Err(Unserved::Busy),
+            Failed::Overloaded => return Err(Unserved::Overloaded),
+            Failed::Lost => ("result_unknown", unknown),
+            Failed::TooLarge => (
+                "response_too_large",
+                unknown.map(|answer| error_response(&answer["id"], INTERNAL_ERROR, TOO_LARGE)),
+            ),
+        };
+        // The other gateway audits what it does, but it may be gone.
+        let token_id = self.user.as_ref().map_or(&self.name, |user| &user.token_id);
+        gateway.audit.log(
+            Event::Request,
+            Some(token_id),
+            session,
+            self.ask
+                .method
+                .as_deref()
+                .map(crate::allowlist::shorten)
+                .as_deref(),
+            self.ask.tool.as_deref(),
+            outcome,
+        );
+        Ok(match answer {
+            Some(answer) => json_response(StatusCode::OK, &answer),
+            None => plain(StatusCode::BAD_GATEWAY, RESULT_UNKNOWN),
+        })
+    }
 }
 
 /// Answer a request with the sessions of this gateway.
@@ -1386,7 +1666,7 @@ async fn serve_here(
     principal: Principal,
     headers: HeaderMap,
     ask: Ask,
-) -> Response {
+) -> Result<Response, Unserved> {
     let handle = ask.handle(&headers);
     let Message {
         value: message,
@@ -1396,37 +1676,37 @@ async fn serve_here(
         Ask::Message(message) => message,
         Ask::End => {
             let Some(handle) = handle else {
-                return plain(StatusCode::BAD_REQUEST, "Mcp-Session-Id header required");
+                return Ok(plain(
+                    StatusCode::BAD_REQUEST,
+                    "Mcp-Session-Id header required",
+                ));
             };
-            return match gateway.owned_session(&principal, handle, &headers) {
-                Ok(session) => {
-                    gateway.end(&session, EndReason::Delete).await;
-                    StatusCode::NO_CONTENT.into_response()
-                }
-                Err(response) => response,
-            };
+            let session = gateway.find(&principal, handle);
+            let session = session.ok_or(Unserved::UnknownSession)?;
+            if let Err(refused) = check_protocol_version(&headers, session.protocol_version()) {
+                return Ok(refused);
+            }
+            gateway.end(&session, EndReason::Delete).await;
+            return Ok(StatusCode::NO_CONTENT.into_response());
         }
     };
 
     let Some(handle) = handle else {
         return match (method.as_deref(), id) {
             (Some("initialize"), Some(id)) => {
-                let gateway = gateway.clone();
-                in_own_task(
-                    async move { gateway.initialize(principal, &headers, message, id).await },
-                )
-                .await
+                gateway.initialize(principal, &headers, message, id).await
             }
-            _ => plain(
+            _ => Ok(plain(
                 StatusCode::BAD_REQUEST,
                 "Mcp-Session-Id header required (send initialize first)",
-            ),
+            )),
         };
     };
-    let session = match gateway.owned_session(&principal, handle, &headers) {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session = gateway.find(&principal, handle);
+    let session = session.ok_or(Unserved::UnknownSession)?;
+    if let Err(refused) = check_protocol_version(&headers, session.protocol_version()) {
+        return Ok(refused);
+    }
     // Kept open while the user is active. A failure is logged; the store stays open until the last
     // unlock ends, and the session goes on.
     gateway
@@ -1448,44 +1728,44 @@ async fn serve_here(
         // A response or an error from the client: the gateway relays no server requests, so
         // there is nothing it could answer.
         refuse(None, "no_method");
-        return jsonrpc_error(
+        return Ok(jsonrpc_error(
             StatusCode::BAD_REQUEST,
             &Value::Null,
             INVALID_REQUEST,
             "The MCP gateway accepts only requests and notifications",
-        );
+        ));
     };
     let Some(id) = id else {
         if !FORWARDED_NOTIFICATIONS.contains(&method.as_str()) {
             refuse(Some(&method), "notification_dropped");
-            return StatusCode::ACCEPTED.into_response();
+            return Ok(StatusCode::ACCEPTED.into_response());
         }
         // Nothing to wait for.
         return match session.notify(&message).await {
-            Ok(()) => StatusCode::ACCEPTED.into_response(),
+            Ok(()) => Ok(StatusCode::ACCEPTED.into_response()),
             Err(_) => {
                 gateway.end(&session, EndReason::Exited).await;
-                plain(StatusCode::NOT_FOUND, "session ended")
+                Err(Unserved::SessionEnded)
             }
         };
     };
     if method == "initialize" {
         refuse(Some(&method), "already_initialized");
-        return jsonrpc_error(
+        return Ok(jsonrpc_error(
             StatusCode::OK,
             &id,
             INVALID_REQUEST,
             "The session is already initialized",
-        );
+        ));
     }
     if !FORWARDED_REQUESTS.contains(&method.as_str()) {
         refuse(Some(&method), "method_not_allowed");
-        return jsonrpc_error(
+        return Ok(jsonrpc_error(
             StatusCode::OK,
             &id,
             METHOD_NOT_FOUND,
             "Method not available through this gateway",
-        );
+        ));
     }
 
     let audit = |event, tool: Option<&str>, outcome: &str| {
@@ -1505,7 +1785,12 @@ async fn serve_here(
             Ok(name) => tool = Some(name),
             Err(refusal) => {
                 audit(Event::Refusal, refusal.tool.as_deref(), refusal.outcome);
-                return jsonrpc_error(StatusCode::OK, &id, REFUSED_CODE, &refusal.message);
+                return Ok(jsonrpc_error(
+                    StatusCode::OK,
+                    &id,
+                    REFUSED_CODE,
+                    &refusal.message,
+                ));
             }
         }
     }
@@ -1536,21 +1821,21 @@ async fn serve_here(
                 "ok"
             };
             audit(Event::Request, tool.as_deref(), outcome);
-            json_response(StatusCode::OK, &response)
+            Ok(json_response(StatusCode::OK, &response))
         }
         Err(BridgeError::TooLarge) => {
             audit(Event::Request, tool.as_deref(), "response_too_large");
-            jsonrpc_error(
+            Ok(jsonrpc_error(
                 StatusCode::OK,
                 &id,
                 INTERNAL_ERROR,
-                "The MCP server's response exceeds the gateway's size limit",
-            )
+                TOO_LARGE,
+            ))
         }
         Err(BridgeError::Lost) => {
             audit(Event::Request, tool.as_deref(), "wrapper_exited");
             gateway.end(&session, EndReason::Exited).await;
-            plain(StatusCode::NOT_FOUND, "session ended")
+            Err(Unserved::SessionEnded)
         }
     }
 }
@@ -1587,6 +1872,14 @@ async fn reap(gateway: Arc<Gateway>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peers_understand_each_verdict() {
+        for (text, unserved) in Unserved::VERDICTS {
+            assert_eq!(unserved.verdict(), text);
+            assert_ne!(text, peer::DONE);
+        }
+    }
 
     #[test]
     fn parses_bearer() {

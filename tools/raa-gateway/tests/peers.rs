@@ -15,8 +15,8 @@ use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
-use raa_gateway::peer::forward::Forwards;
-use raa_gateway::peer::{CLIENT_HEADER, Members, PATH, PeerFiles, PeerTls, Peers};
+use raa_gateway::peer::forward::{Forwards, Others};
+use raa_gateway::peer::{CLIENT_HEADER, Members, PATH, PeerFiles, PeerTls, Peers, limits};
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::{Credential, Principal, TokenFile};
@@ -190,6 +190,9 @@ fn address(n: u8) -> IpAddr {
 #[derive(Default)]
 struct Options {
     oidc: Oidc,
+    max_sessions: Option<usize>,
+    /// Another CA that signed its certificate.
+    signed_by: Option<Ca>,
 }
 
 impl Group {
@@ -234,7 +237,12 @@ impl Group {
 
     async fn start_with(&self, n: u8, options: Options) -> Gateway {
         let dir = tempfile::tempdir().unwrap();
-        let files = self.ca.write(&dir.path().join("tls"));
+        let mut files = self.ca.write(&dir.path().join("tls"));
+        if let Some(other) = options.signed_by {
+            files = other.write(&dir.path().join("other"));
+            let both = [&self.ca, &other].map(|ca| ca.cert.pem()).concat();
+            std::fs::write(&files.ca, both).unwrap();
+        }
         self.tokens.store(&dir.path().join("tokens.toml")).unwrap();
         let mut tools = McpServer::Playwright.default_tools().to_vec();
         tools.push("fake_wait");
@@ -261,7 +269,7 @@ impl Group {
             server: McpServer::Playwright,
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 4,
-            max_sessions: 32,
+            max_sessions: options.max_sessions.unwrap_or(32),
             allowlists: Allowlists::new(BTreeMap::from([(McpServer::Playwright, tools)])),
             allowed_origins: Vec::new(),
             trusted_proxies: TrustedProxies::default(),
@@ -295,6 +303,25 @@ impl Group {
             shutdown,
             task,
         }
+    }
+
+    /// The user of `idp` among `names` whose gateway is the number `n`.
+    async fn user_of<'a>(&self, n: u8, names: &[&'a str]) -> &'a str {
+        let dir = tempfile::tempdir().unwrap();
+        let peers = Peers {
+            listen: SocketAddr::new(address(n), self.port),
+            members: Members::Fixed(self.members.clone()),
+            tls: PeerTls::load(self.ca.write(dir.path()), NAME).unwrap(),
+            reload: Duration::from_secs(60),
+            forwards: Arc::default(),
+        };
+        let others = Others::new(address(n), &peers, limits(1, 1));
+        for name in names {
+            if others.in_order(&format!("oidc:idp:{name}")).await[0] == address(n) {
+                return name;
+            }
+        }
+        panic!("none of them");
     }
 
     /// A handle of `user` with a session that the gateway `n` never had.
@@ -929,7 +956,7 @@ async fn events_arrive_as_they_are_sent() {
     let group = Group::new(2).await;
     let gateway = group.start(0).await;
     let files = group.ca.write(&gateway.dir.path().join("stub"));
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Internal: 1\r\n\
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Raa-Verdict: done\r\nX-Internal: 1\r\n\
                 Mcp-Session-Id: s\r\nConnection: close\r\n\r\n";
     let script = vec![
         (0, format!("{head}data: first\n\n")),
@@ -965,7 +992,11 @@ async fn events_arrive_as_they_are_sent() {
     stream.read_to_string(&mut got).await.unwrap();
     assert!(got.contains("data: second"), "{got}");
     let got = got.to_ascii_lowercase();
-    assert!(got.contains("mcp-session-id: s\r\n") && !got.contains("x-internal"));
+    assert!(
+        got.contains("mcp-session-id: s\r\n")
+            && !got.contains("x-internal")
+            && !got.contains("x-raa")
+    );
 
     // The peer gets the body as it came, and of the headers only what it needs.
     let sent = stub.got().remove(0);
@@ -1047,7 +1078,15 @@ async fn a_user_whom_only_a_peer_knows_is_sent_there() {
     let (group, idp) = (Group::new(2).await, Idp::start().await);
     let start = async |n, users: &[&str]| {
         let oidc = idp.oidc(users);
-        group.start_with(n, Options { oidc }).await
+        group
+            .start_with(
+                n,
+                Options {
+                    oidc,
+                    ..Options::default()
+                },
+            )
+            .await
     };
     let (old, new) = (
         start(0, &["alice"]).await,
@@ -1085,7 +1124,7 @@ async fn a_user_with_many_calls_does_not_keep_others_out() {
     let group = Group::new(2).await;
     let gateway = group.start(0).await;
     let files = group.ca.write(&gateway.dir.path().join("stub"));
-    let done = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".to_string();
+    let done = http("202 Accepted", Some("done"), "");
     let at = SocketAddr::new(address(1), group.port);
     let stub = Stub::start(at, Some(&files), vec![(3000, done)]).await;
     let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
@@ -1143,4 +1182,530 @@ async fn a_user_with_many_calls_does_not_keep_others_out() {
     assert_eq!(statuses.last(), Some(&503));
     assert!(statuses.iter().filter(|status| **status == 200).count() >= 32);
     Arc::into_inner(gateway).unwrap().stop().await;
+}
+
+const USERS: [&str; 16] = [
+    "u0", "u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10", "u11", "u12", "u13", "u14",
+    "u15",
+];
+
+fn http(status: &str, verdict: Option<&str>, body: &str) -> String {
+    let verdict = verdict.map(|verdict| format!("X-Raa-Verdict: {verdict}\r\n"));
+    format!(
+        "HTTP/1.1 {status}\r\n{}Content-Length: {}\r\n\r\n{body}",
+        verdict.unwrap_or_default(),
+        body.len()
+    )
+}
+
+/// The whole table: what the user's gateway says to a request for a new session, and what the client gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_goes_on_only_to_who_may_take_it() {
+    let (group, idp) = (Group::new(2).await, Idp::start().await);
+    let options = Options {
+        oidc: idp.oidc(&USERS),
+        max_sessions: Some(100),
+        ..Options::default()
+    };
+    let gateway = group.start_with(0, options).await;
+    let files = group.ca.write(&gateway.dir.path().join("stub"));
+    let user = group.user_of(1, &USERS).await;
+    let token = idp.token(user);
+    let at = SocketAddr::new(address(1), group.port);
+    let refusal = |verdict| vec![(0, http("503 Service Unavailable", Some(verdict), "no"))];
+    let unknown = "its result is unknown";
+    for (what, script, status, expected) in [
+        ("draining", refusal("draining"), 200, "serverInfo"),
+        ("pod_full", refusal("pod_full"), 200, "serverInfo"),
+        ("unknown_user", refusal("unknown_user"), 200, "serverInfo"),
+        ("overloaded", refusal("overloaded"), 200, "serverInfo"),
+        ("busy", refusal("busy"), 503, "of this user"),
+        (
+            "user_limit",
+            refusal("user_limit"),
+            429,
+            "too many sessions",
+        ),
+        (
+            "store_closed",
+            refusal("store_closed"),
+            502,
+            "passkey store",
+        ),
+        ("not_started", refusal("not_started"), 502, "cannot start"),
+        // Not something that this version knows, so perhaps it began.
+        ("a new verdict", refusal("later"), 200, unknown),
+        (
+            "no verdict",
+            vec![(0, http("404 Not Found", None, "no"))],
+            200,
+            unknown,
+        ),
+        ("nothing", Vec::new(), 200, unknown),
+        (
+            "half an answer",
+            vec![(0, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf".into())],
+            200,
+            unknown,
+        ),
+        (
+            "done",
+            vec![(0, http("418 I'm a teapot", Some("done"), "tea"))],
+            418,
+            "tea",
+        ),
+    ] {
+        let started = gateway.started();
+        let refused = gateway.forwarded("refused");
+        let said_no = script
+            .first()
+            .is_some_and(|(_, answer)| answer.contains("503") && what != "a new verdict");
+        let stub = Stub::start(at, Some(&files), script).await;
+        let answer = gateway.ask("POST", &token, None, Some(&initialize())).await;
+        assert_eq!(answer.status, status, "{what}: {}", answer.body);
+        assert!(answer.body.contains(expected), "{what}: {}", answer.body);
+        assert!(!answer.head.to_ascii_lowercase().contains("x-raa"));
+        assert_eq!(stub.got().len(), 1, "{what}: asked once");
+        let here = usize::from(expected == "serverInfo");
+        assert_eq!(gateway.started() - started, here, "{what}");
+        let refused = gateway.forwarded("refused") - refused;
+        assert_eq!(refused, u64::from(said_no), "{what}");
+        if expected == unknown {
+            let error: Value = serde_json::from_str(&answer.body).unwrap();
+            assert_eq!(error["error"]["code"], -32603);
+            assert_eq!(error["id"], 1);
+        }
+        stub.stop().await;
+    }
+    let audit = gateway.audit();
+    let lines = audit
+        .iter()
+        .filter(|line| line["outcome"] == "result_unknown");
+    assert_eq!(lines.count(), 4);
+    gateway.stop().await;
+}
+
+/// The owner of a session has it alone: whatever it says, nobody else is asked, and nothing is sent twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_is_sent_once_whatever_becomes_of_it() {
+    let group = Group::new(3).await;
+    let (gateway, third) = (group.start(0).await, group.start(2).await);
+    let files = group.ca.write(&gateway.dir.path().join("stub"));
+    let at = SocketAddr::new(address(1), group.port);
+    let handle = group.handle(1, "alice");
+    let click = call("browser_click", json!({ "ref": "secret-ref" }));
+    let list = json!({ "jsonrpc": "2.0", "id": "a", "method": "tools/list" });
+    let note = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
+    let refusal = |verdict| vec![(0, http("404 Not Found", Some(verdict), "no"))];
+    let large = http("200 OK", Some("done"), &"x".repeat((64 << 20) + 1));
+    for (what, method, body, script, status, expected) in [
+        (
+            "call",
+            "POST",
+            Some(&click),
+            Vec::new(),
+            200,
+            "\"isError\":true",
+        ),
+        ("request", "POST", Some(&list), Vec::new(), 200, "-32603"),
+        (
+            "notification",
+            "POST",
+            Some(&note),
+            Vec::new(),
+            502,
+            "unknown",
+        ),
+        ("end", "DELETE", None, Vec::new(), 502, "unknown"),
+        (
+            "too large",
+            "POST",
+            Some(&click),
+            vec![(0, large)],
+            200,
+            "size limit",
+        ),
+        (
+            "lost",
+            "POST",
+            Some(&click),
+            refusal("unknown_session"),
+            404,
+            "unknown session",
+        ),
+        (
+            "ended",
+            "POST",
+            Some(&click),
+            refusal("session_ended"),
+            404,
+            "session ended",
+        ),
+        (
+            "unknown user",
+            "POST",
+            Some(&click),
+            refusal("unknown_user"),
+            403,
+            "no Passless",
+        ),
+        (
+            "busy",
+            "POST",
+            Some(&click),
+            refusal("busy"),
+            503,
+            "of this user",
+        ),
+        (
+            "overloaded",
+            "POST",
+            Some(&click),
+            refusal("overloaded"),
+            503,
+            "on this gateway",
+        ),
+        (
+            "draining",
+            "POST",
+            Some(&click),
+            refusal("draining"),
+            503,
+            "stopping",
+        ),
+    ] {
+        let stub = Stub::start(at, Some(&files), script).await;
+        let answer = gateway.ask(method, &group.alice, Some(&handle), body).await;
+        assert_eq!(answer.status, status, "{what}: {}", answer.body);
+        assert!(answer.body.contains(expected), "{what}: {}", answer.body);
+        assert_eq!(stub.got().len(), 1, "{what}");
+        if status == 200 {
+            let answer: Value = serde_json::from_str(&answer.body).unwrap();
+            assert_eq!(answer["id"], body.unwrap()["id"], "{what}");
+        }
+        stub.stop().await;
+    }
+    assert_eq!((gateway.started(), third.started()), (0, 0));
+    let audit = gateway.audit();
+    let outcomes: Vec<_> = audit.iter().map(|line| &line["outcome"]).collect();
+    assert_eq!(
+        outcomes,
+        [
+            "result_unknown",
+            "result_unknown",
+            "result_unknown",
+            "result_unknown",
+            "response_too_large"
+        ]
+    );
+    assert_eq!(audit[0]["tool"], "browser_click");
+    assert_eq!(audit[0]["token_id"], "alice");
+    assert!(!handle.is_empty() && !format!("{audit:?}").contains(&handle));
+    assert!(!format!("{audit:?}").contains("secret-ref"));
+    for gateway in [gateway, third] {
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_breaks_off_ends_with_an_answer() {
+    let group = Group::new(2).await;
+    let gateway = group.start(0).await;
+    let files = group.ca.write(&gateway.dir.path().join("stub"));
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Raa-Verdict: done\r\n\
+                Content-Length: 1000\r\n\r\n";
+    let script = vec![
+        (
+            0,
+            format!("{head}data: {{\"progress\":1}}\n\ndata: {{\"pro"),
+        ),
+        (300, "gress\":2}\n\ndata: cut o".to_string()),
+        (300, "ff in the middle".to_string()),
+    ];
+    let stub = Stub::start(
+        SocketAddr::new(address(1), group.port),
+        Some(&files),
+        script,
+    )
+    .await;
+    let click = call("browser_click", json!({ "ref": "e1" }));
+    let handle = group.handle(1, "alice");
+    let answer = gateway
+        .ask("POST", &group.alice, Some(&handle), Some(&click))
+        .await;
+    assert_eq!(answer.status, 200);
+    let events: Vec<Value> = answer
+        .body
+        .lines()
+        .filter_map(|line| line.split_once("data: "))
+        .map(|(_, data)| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3, "{}", answer.body);
+    assert_eq!(events[0], json!({ "progress": 1 }));
+    assert_eq!(events[1], json!({ "progress": 2 }));
+    assert_eq!(events[2]["id"], 2);
+    assert_eq!(events[2]["result"]["isError"], true);
+    stub.stop().await;
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_that_dies_leaves_the_result_unknown() {
+    let group = Group::new(3).await;
+    let mut gateways = group.start_all().await;
+    let session = gateways[0].open().await;
+    let owner = gateways.iter().position(|g| g.started() == 1).unwrap();
+    let dying = gateways.remove(owner);
+    let wait = call("fake_wait", json!({ "ms": 60_000 }));
+    let asked = std::time::Instant::now();
+    let (answer, ()) = tokio::join!(
+        gateways[0].ask("POST", &group.alice, Some(&session), Some(&wait)),
+        async {
+            while dying.calls().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // With all its connections.
+            dying.task.abort();
+        }
+    );
+    assert!(asked.elapsed() < Duration::from_secs(20));
+    assert_eq!(answer.status, 200);
+    let result: Value = serde_json::from_str(&answer.body).unwrap();
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    assert_eq!(dying.calls().len(), 1);
+
+    // Now it is known that the session is gone, and the next gateway takes the user.
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+    let gone = gateways[1]
+        .ask("POST", &group.alice, Some(&session), Some(&list))
+        .await;
+    assert_eq!(gone.status, 404);
+    let again = gateways[1].open().await;
+    let live = gateways[0]
+        .ask("POST", &group.alice, Some(&again), Some(&list))
+        .await;
+    assert_eq!(live.status, 200);
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_gateway_passes_its_users_on() {
+    let group = Group::new(2).await;
+    let start = async |n| {
+        let options = Options {
+            max_sessions: Some(1),
+            ..Options::default()
+        };
+        group.start_with(n, options).await
+    };
+    let gateways = [start(0).await, start(1).await];
+    // Whichever is the user's, one of these requests starts at the other one.
+    let sessions = [gateways[0].open().await, gateways[1].open().await];
+    assert_eq!(gateways.each_ref().map(Gateway::started), [1, 1]);
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+    for gateway in &gateways {
+        for session in &sessions {
+            let live = gateway
+                .ask("POST", &group.alice, Some(session), Some(&list))
+                .await;
+            assert_eq!(live.status, 200);
+        }
+        let full = gateway
+            .ask("POST", &group.bob, None, Some(&initialize()))
+            .await;
+        assert_eq!(full.status, 503);
+        assert_eq!(full.body, "too many sessions on this gateway");
+    }
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whom_nobody_knows_is_asked_for_once() {
+    let (group, idp) = (Group::new(3).await, Idp::start().await);
+    let start = async |n, users: &[&str]| {
+        let oidc = idp.oidc(users);
+        group
+            .start_with(
+                n,
+                Options {
+                    oidc,
+                    ..Options::default()
+                },
+            )
+            .await
+    };
+    let gateways = [
+        start(0, &["alice"]).await,
+        start(1, &["alice"]).await,
+        start(2, &["alice", "zoe"]).await,
+    ];
+    let eve = idp.token("eve");
+    for _ in 0..3 {
+        let refused = gateways[0]
+            .ask("POST", &eve, None, Some(&initialize()))
+            .await;
+        assert_eq!(refused.status, 403);
+        assert!(refused.body.contains("subject 'eve'"), "{}", refused.body);
+        assert_eq!(gateways[0].forwarded("refused"), 2);
+        assert_eq!(gateways[0].forwarded("answered"), 0);
+    }
+    // Wherever the one that knows a user is in their order.
+    let zoe = idp.token("zoe");
+    for gateway in &gateways {
+        let opened = gateway.ask("POST", &zoe, None, Some(&initialize())).await;
+        assert_eq!(opened.status, 200, "{}", opened.body);
+    }
+    assert_eq!(gateways.each_ref().map(Gateway::started), [0, 0, 3]);
+    for gateway in gateways {
+        gateway.stop().await;
+    }
+}
+
+/// In TLS 1.3 this gateway has sent its request by the time that it is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_refuses_the_certificate_has_not_begun() {
+    let group = Group::new(2).await;
+    let options = Options {
+        signed_by: Some(Ca::new()),
+        ..Options::default()
+    };
+    let (refused, other) = (group.start_with(0, options).await, group.start(1).await);
+    let click = call("browser_click", json!({ "ref": "e1" }));
+    let handle = group.handle(1, "alice");
+    for _ in 0..5 {
+        let gone = refused
+            .ask("POST", &group.alice, Some(&handle), Some(&click))
+            .await;
+        assert_eq!((gone.status, gone.body.as_str()), (404, "unknown session"));
+        refused.open().await;
+    }
+    assert_eq!((refused.started(), other.started()), (5, 0));
+    assert_eq!(refused.forwarded("lost"), 0);
+    for gateway in [refused, other] {
+        gateway.stop().await;
+    }
+}
+
+/// The other way round: this gateway knows a new user, whose first gateway does not yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_user_is_served_where_they_are_known() {
+    let (group, idp) = (Group::new(2).await, Idp::start().await);
+    let zoe = group.user_of(1, &USERS).await;
+    let start = async |n, users: &[&str]| {
+        let oidc = idp.oidc(users);
+        let options = Options {
+            oidc,
+            ..Options::default()
+        };
+        group.start_with(n, options).await
+    };
+    let (new, old) = (start(0, &USERS).await, start(1, &["alice"]).await);
+    let zoe = idp.token(zoe);
+    let opened = new.ask("POST", &zoe, None, Some(&initialize())).await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    assert_eq!((new.started(), old.started()), (1, 0));
+    assert_eq!(new.forwarded("refused"), 1);
+    let click = call("browser_click", json!({ "ref": "e1" }));
+    let clicked = new
+        .ask("POST", &zoe, Some(opened.session()), Some(&click))
+        .await;
+    assert_eq!(clicked.status, 200);
+    for gateway in [new, old] {
+        gateway.stop().await;
+    }
+}
+
+/// The text of all requests that are being answered has a limit, for a user and for all.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_requests_do_not_use_up_the_memory() {
+    let group = Group::new(2).await;
+    let (gateway, owner) = (group.start(0).await, group.start(1).await);
+    let direct = owner
+        .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
+        .await;
+    let session = direct.session().to_string();
+    let large = call(
+        "fake_wait",
+        json!({ "ms": 700, "text": "x".repeat(3_000_000) }),
+    );
+    let small = call("fake_wait", json!({ "ms": 1 }));
+    let bob = owner
+        .ask_as_peer("POST", &group.bob, None, Some(&initialize()))
+        .await;
+    // To the owner by a client, by a peer, and through the other gateway.
+    for way in 0..3 {
+        let ask = async |token: &str, session: &str, body: &Value| match way {
+            0 => owner.ask("POST", token, Some(session), Some(body)).await,
+            1 => {
+                owner
+                    .ask_as_peer("POST", token, Some(session), Some(body))
+                    .await
+            }
+            _ => gateway.ask("POST", token, Some(session), Some(body)).await,
+        };
+        let many = async {
+            tokio::join!(
+                ask(&group.alice, &session, &large),
+                ask(&group.alice, &session, &large),
+                ask(&group.alice, &session, &large),
+                ask(&group.alice, &session, &large),
+            )
+        };
+        let other = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            ask(&group.bob, bob.session(), &small).await
+        };
+        let ((a, b, c, d), other) = tokio::join!(many, other);
+        assert_eq!(other.status, 200, "{way}: {}", other.body);
+        let mut statuses = [a, b, c, d].map(|answer| {
+            assert!(
+                answer.status == 200 || answer.body.contains("of this user at once"),
+                "{way}: {}",
+                answer.body
+            );
+            answer.status
+        });
+        statuses.sort();
+        assert_eq!(statuses, [200, 200, 503, 503], "{way}");
+        // All of it is free again.
+        let again = ask(&group.alice, &session, &large).await;
+        assert_eq!(again.status, 200, "{way}: {}", again.body);
+    }
+    for gateway in [gateway, owner] {
+        gateway.stop().await;
+    }
+}
+
+/// A client that goes away does not keep its request out of the audit and the counters.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_without_its_client_is_counted_once() {
+    let group = Group::new(2).await;
+    let (gateway, owner) = (group.start(0).await, group.start(1).await);
+    let opened = owner
+        .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
+        .await;
+    let session = opened.session().to_string();
+    let wait = call("fake_wait", json!({ "ms": 600 }));
+    for (n, asked) in [&owner, &gateway].into_iter().enumerate() {
+        let ask = asked.ask("POST", &group.alice, Some(&session), Some(&wait));
+        let gone = tokio::time::timeout(Duration::from_millis(200), ask).await;
+        assert!(gone.is_err(), "answered too early");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let audit = owner.audit();
+        let lines: Vec<_> = audit
+            .iter()
+            .filter(|line| line["event"] == "request")
+            .collect();
+        assert_eq!(lines.len(), n + 1, "{lines:?}");
+        assert_eq!(lines[n]["outcome"], "ok");
+        assert_eq!(gateway.forwarded("answered"), n as u64);
+        assert_eq!(gateway.forwarded("lost"), 0);
+    }
+    for gateway in [gateway, owner] {
+        gateway.stop().await;
+    }
 }
