@@ -9,6 +9,9 @@ tests:
   - it: Needs a user
     set: {users: []}
     asserts: [{failedTemplate: {errorPattern: "users is empty"}}]
+  - it: Refuses to have metrics scraped that are off
+    set: {metrics.serviceMonitor.enabled: true}
+    asserts: [{failedTemplate: {errorPattern: "needs metrics.enabled"}}]
   - it: Refuses the same user twice
     set: {users: [{name: alice}, {name: alice}]}
     asserts: [{failedTemplate: {errorPattern: "listed twice"}}]

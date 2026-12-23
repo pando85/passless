@@ -1,0 +1,42 @@
+{{- if .Values.metrics.enabled }}
+{{- $name := printf "%s-metrics" (include "passless-raa.fullname" . | trunc 55 | trimSuffix "-") }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "passless-raa.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  # A pod that is not ready is the one to look at.
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "passless-raa.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP
+{{- if .Values.metrics.serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "passless-raa.labels" . | nindent 4 }}
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "passless-raa.selectorLabels" . | nindent 6 }}
+  endpoints:
+    # Only the Service above has a port of this name.
+    - port: metrics
+      {{- with .Values.metrics.serviceMonitor.interval }}
+      interval: {{ . }}
+      {{- end }}
+{{- end }}
+{{- end }}

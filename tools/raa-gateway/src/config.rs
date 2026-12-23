@@ -56,6 +56,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_stdout: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics_listen: Option<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shutdown_grace: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_origins: Option<Vec<String>>,
@@ -124,6 +126,8 @@ pub struct Resolved {
     /// 0: not rotated.
     pub audit_max_bytes: u64,
     pub audit_stdout: bool,
+    /// Where to serve the metrics; `None`: nowhere.
+    pub metrics_listen: Option<SocketAddr>,
     pub shutdown_grace: Duration,
     pub allowed_origins: Vec<String>,
     pub trusted_proxies: TrustedProxies,
@@ -183,6 +187,7 @@ impl Settings {
             audit_log: self.audit_log.or(lower.audit_log),
             audit_max_bytes: self.audit_max_bytes.or(lower.audit_max_bytes),
             audit_stdout: self.audit_stdout.or(lower.audit_stdout),
+            metrics_listen: self.metrics_listen.or(lower.metrics_listen),
             shutdown_grace: self.shutdown_grace.or(lower.shutdown_grace),
             allowed_origins: self.allowed_origins.or(lower.allowed_origins),
             trusted_proxies: self.trusted_proxies.or(lower.trusted_proxies),
@@ -199,8 +204,8 @@ impl Settings {
     }
 
     /// Every unset option at its default (the allowlist of every server included), so that
-    /// printing the result shows exactly what `serve` would run with. `tokens` and `audit_log`
-    /// have no default.
+    /// printing the result shows exactly what `serve` would run with. `tokens`, `audit_log` and
+    /// `metrics_listen` have no default.
     pub fn with_defaults(self) -> Self {
         let defaults = BackoffConfig::default();
         let mut allowlist = self.allowlist;
@@ -322,6 +327,7 @@ impl Settings {
             audit_log: settings.audit_log,
             audit_max_bytes,
             audit_stdout: settings.audit_stdout.unwrap_or(false),
+            metrics_listen: settings.metrics_listen,
             shutdown_grace: Duration::from_secs(
                 settings.shutdown_grace.unwrap_or(DEFAULT_SHUTDOWN_GRACE),
             ),
@@ -555,6 +561,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.audit_log, None);
         assert_eq!(resolved.audit_max_bytes, 50 << 20);
         assert!(!resolved.audit_stdout);
+        assert_eq!(resolved.metrics_listen, None);
         assert!(resolved.allowed_origins.is_empty());
         assert!(resolved.trusted_proxies.is_empty());
         assert!(resolved.pass_env.is_empty());

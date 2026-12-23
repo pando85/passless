@@ -3,6 +3,7 @@
 //! standard output too, for a log collector ([`AuditStdout`]).
 
 use crate::logfile::LogFile;
+use crate::metrics::Metrics;
 use crate::refusals::{Key, Refusals, Suppressed, WINDOW};
 
 use std::io::Write;
@@ -67,6 +68,7 @@ pub struct Audit {
     sink: Mutex<Sink>,
     refusals: Mutex<Refusals>,
     stdout: Option<AuditStdout>,
+    metrics: Metrics,
 }
 
 impl Audit {
@@ -75,6 +77,7 @@ impl Audit {
             sink: Mutex::new(Sink::Stderr),
             refusals: Mutex::new(Refusals::new(WINDOW)),
             stdout: None,
+            metrics: Metrics::default(),
         }
     }
 
@@ -84,6 +87,7 @@ impl Audit {
             sink: Mutex::new(Sink::File(LogFile::open(path, 0)?)),
             refusals: Mutex::new(Refusals::new(WINDOW)),
             stdout: None,
+            metrics: Metrics::default(),
         })
     }
 
@@ -112,6 +116,10 @@ impl Audit {
         self.stdout.as_ref().map(AuditStdout::dropped)
     }
 
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
     pub fn log(
         &self,
         event: Event,
@@ -119,7 +127,7 @@ impl Audit {
         session_id: Option<&str>,
         method: Option<&str>,
         tool: Option<&str>,
-        outcome: &str,
+        outcome: &'static str,
     ) -> bool {
         self.log_with(
             event,
@@ -132,7 +140,8 @@ impl Audit {
         )
     }
 
-    /// Returns whether the event was written: refusals beyond a limit are only counted.
+    /// Returns whether the event was written: refusals beyond a limit are only counted. The metrics
+    /// have them all, and `outcome` as a label: hence `'static`.
     #[allow(clippy::too_many_arguments)]
     pub fn log_with(
         &self,
@@ -141,9 +150,10 @@ impl Audit {
         session_id: Option<&str>,
         method: Option<&str>,
         tool: Option<&str>,
-        outcome: &str,
+        outcome: &'static str,
         extra: Extra<'_>,
     ) -> bool {
+        self.metrics.event(event, outcome);
         if matches!(
             event,
             Event::Refusal | Event::AuthFailure | Event::AuthBackoff

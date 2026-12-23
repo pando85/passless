@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use clap::builder::BoolishValueParser;
@@ -13,6 +14,7 @@ use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Settings, allow_tool_flags};
+use raa_gateway::metrics;
 use raa_gateway::navigation::PrivateSite;
 use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
@@ -134,6 +136,10 @@ struct ServeArgs {
         value_parser = BoolishValueParser::new()
     )]
     audit_stdout: Option<bool>,
+    /// Address to serve Prometheus metrics on, at /metrics and without a token. None are served when
+    /// absent.
+    #[arg(long, env = "RAA_GATEWAY_METRICS_LISTEN")]
+    metrics_listen: Option<SocketAddr>,
     /// Accepted `Origin` header value (repeatable). Requests without `Origin` are accepted;
     /// requests with any other origin get 403.
     #[arg(
@@ -266,6 +272,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         audit_log: args.audit_log.clone(),
         audit_max_bytes: args.audit_max_bytes,
         audit_stdout: args.audit_stdout,
+        metrics_listen: args.metrics_listen,
         shutdown_grace: args.shutdown_grace,
         allowed_origins: (!args.allowed_origins.is_empty()).then(|| args.allowed_origins.clone()),
         trusted_proxies: (!args.trusted_proxies.is_empty()).then(|| args.trusted_proxies.clone()),
@@ -342,6 +349,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
     if resolved.with_access_tool && resolved.server != McpServer::Playwright {
         log::info!("with_access_tool applies to Playwright sessions only");
     }
+    let audit = Arc::new(audit);
     let listen = resolved.listen;
     let config = ServeConfig {
         tokens: resolved.tokens,
@@ -374,6 +382,14 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
         // The bound address, not the requested one: `--listen 127.0.0.1:0` picks a free port.
         let local = listener.local_addr().unwrap_or(listen);
         log::info!("listening on http://{local}/mcp");
+        if let Some(listen) = resolved.metrics_listen {
+            let listener = tokio::net::TcpListener::bind(listen)
+                .await
+                .map_err(|e| format!("metrics_listen: cannot listen on {listen}: {e}"))?;
+            let local = listener.local_addr().unwrap_or(listen);
+            log::info!("metrics on http://{local}/metrics");
+            tokio::spawn(metrics::serve(listener, audit.clone(), config.max_sessions));
+        }
         serve(config, audit, listener, shutdown_signal())
             .await
             .map_err(|e| e.to_string())

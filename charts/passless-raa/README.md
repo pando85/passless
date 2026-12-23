@@ -132,6 +132,10 @@ clients as one, and one client's wrong tokens make all of them wait.
   keep every line, and without `persistence`. It names users and the sites they sign in to, so it is off by default
   ([details](https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-audit-on-standard-output)).
 
+- **Metrics** for Prometheus: `metrics.enabled`, and `metrics.serviceMonitor` for its operator. They name nobody
+  and need no token; with the network policy, `metricsFrom` limits who reads them
+  ([details](https://github.com/pando85/passless/blob/master/docs/raa/metrics.md)).
+
 There is always one pod: it holds the browser sessions, which end when it is replaced.
 
 The pod is ready once its daemon answers and it has fetched the identity provider's keys. If it stays unready

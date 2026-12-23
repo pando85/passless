@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::metrics;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::refusals::WINDOW;
 use raa_gateway::server::{ServeConfig, serve};
@@ -209,6 +210,7 @@ impl Default for Options {
 
 struct Gateway {
     addr: std::net::SocketAddr,
+    metrics: std::net::SocketAddr,
     tokens: PathBuf,
     audit: PathBuf,
     alice: String,
@@ -274,21 +276,26 @@ impl Gateway {
             shutdown_grace: Duration::from_secs(2),
             max_line: 64 * 1024,
         };
+        let audit_log = Audit::file(&audit)
+            .unwrap()
+            .with_window(options.refusal_window);
+        let audit_log = Arc::new(audit_log);
+        let metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let metrics = metrics_listener.local_addr().unwrap();
+        tokio::spawn(metrics::serve(
+            metrics_listener,
+            audit_log.clone(),
+            options.max_sessions,
+        ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = oneshot::channel();
-        let task = tokio::spawn(serve(
-            config,
-            Audit::file(&audit)
-                .unwrap()
-                .with_window(options.refusal_window),
-            listener,
-            async move {
-                let _ = rx.await;
-            },
-        ));
+        let task = tokio::spawn(serve(config, audit_log, listener, async move {
+            let _ = rx.await;
+        }));
         Self {
             addr,
+            metrics,
             tokens,
             audit,
             alice,
@@ -364,6 +371,12 @@ impl Gateway {
             .await;
         assert_eq!(notified.status, 202);
         (session, pid, info)
+    }
+
+    async fn metrics(&self) -> String {
+        let reply = http(self.metrics, "GET", "/metrics", &[], None).await;
+        assert_eq!(reply.status, 200);
+        reply.text()
     }
 
     fn audit_lines(&self) -> Vec<Value> {
@@ -2297,5 +2310,81 @@ async fn a_client_that_disconnects_while_initializing_does_not_lock_its_token_ou
     abandon(&gateway, &gateway.alice).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     gateway.initialize(&gateway.alice).await;
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_count_without_naming_anyone() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let alice = Some(gateway.alice.as_str());
+    let of_session = Some(session.as_str());
+    let site = json!({ "url": format!("{PUBLIC_URL}page") });
+    let unknown_method = json!({ "jsonrpc": "2.0", "id": 9, "method": "odd/method" });
+    for body in [
+        call(2, "browser_navigate", site),
+        call(3, "odd_tool", json!({})),
+        unknown_method,
+        tools_list(5),
+    ] {
+        assert_eq!(gateway.post(alice, of_session, &body).await.status, 200);
+    }
+    let (bobs, _, _) = gateway.initialize(&gateway.bob).await;
+    let deleted = gateway
+        .request("DELETE", Some(&gateway.bob), Some(&bobs), None)
+        .await;
+    assert_eq!(deleted.status, 204);
+    let stranger = idp.token("mallory-id", json!({}));
+    for token in [None, Some("raa_wrong"), Some(&stranger)] {
+        gateway.post(token, None, &initialize(1)).await;
+    }
+
+    let text = gateway.metrics().await;
+    for expected in [
+        "raa_gateway_sessions 1",
+        "raa_gateway_sessions_limit 32",
+        "raa_gateway_session_starts_total{outcome=\"ok\"} 2",
+        "raa_gateway_session_ends_total{reason=\"deleted\"} 1",
+        "raa_gateway_requests_total{outcome=\"ok\"} 2",
+        "raa_gateway_refusals_total{reason=\"method_not_allowed\"} 1",
+        "raa_gateway_refusals_total{reason=\"refused\"} 1",
+        "raa_gateway_auth_failures_total{reason=\"unauthorized\"} 1",
+        "raa_gateway_auth_failures_total{reason=\"no_credentials\"} 1",
+        "raa_gateway_http_responses_total{code=\"401\"} 2",
+        "raa_gateway_request_duration_seconds_count{method=\"initialize\"} 2",
+        "raa_gateway_request_duration_seconds_count{method=\"tools/call\"} 1",
+    ] {
+        assert!(
+            text.lines().any(|line| line == expected),
+            "{expected}\n{text}"
+        );
+    }
+    // Users, profiles, tokens, sessions, clients, sites, and what they called.
+    for secret in [
+        "alice",
+        "bob",
+        "mallory",
+        "remote",
+        "other",
+        "raa_",
+        "127.0.0.1",
+        "192.0.2.1",
+        "odd",
+        "browser_",
+        &session,
+        &bobs,
+        &gateway.alice,
+    ] {
+        let named = text.replace("raa_gateway_", "").contains(secret);
+        assert!(!named, "{secret} in\n{text}");
+    }
+    // Not at the address that agents reach.
+    let reply = http(gateway.addr, "GET", "/metrics", &[], None).await;
+    assert_eq!(reply.status, 404);
     gateway.stop().await;
 }

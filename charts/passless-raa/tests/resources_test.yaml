@@ -18,7 +18,7 @@ tests:
       - equal: {path: spec.type, value: ClusterIP}
       - equal: {path: 'spec.ports[0].port', value: 8080}
   - it: Creates none of the optional resources by default
-    templates: [templates/ingress.yaml, templates/httproute.yaml, templates/networkpolicy.yaml, templates/seccomp-installer.yaml]
+    templates: [templates/ingress.yaml, templates/httproute.yaml, templates/networkpolicy.yaml, templates/seccomp-installer.yaml, templates/metrics.yaml]
     asserts: [{hasDocuments: {count: 0}}]
   - it: Routes an Ingress to the service
     template: templates/ingress.yaml
@@ -44,6 +44,39 @@ tests:
       - contains: {path: 'spec.egress[1].to[1].ipBlock.except', content: '64:ff9b::c0a8:0/112'}
       - equal: {path: 'spec.egress[2].ports[0].port', value: 8200}
       - equal: {path: 'spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]', value: agentgateway-system}
+  - it: Lets only the monitoring read the metrics
+    template: templates/networkpolicy.yaml
+    values: [values/all.yaml]
+    asserts:
+      - lengthEqual: {path: 'spec.ingress[0].ports', count: 1}
+      - equal: {path: 'spec.ingress[1].ports', value: [{port: metrics, protocol: TCP}]}
+      - equal: {path: 'spec.ingress[1].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]', value: monitoring}
+  - it: Opens no port for metrics that are off
+    template: templates/networkpolicy.yaml
+    set: {networkPolicy.enabled: true}
+    asserts:
+      - lengthEqual: {path: spec.ingress, count: 1}
+  - it: Keeps the metrics out of the Service that agents reach
+    template: templates/service.yaml
+    values: [values/all.yaml]
+    asserts:
+      - lengthEqual: {path: spec.ports, count: 1}
+  - it: Has a Service for the metrics
+    template: templates/metrics.yaml
+    set: {metrics.enabled: true}
+    asserts:
+      - hasDocuments: {count: 1}
+      - equal: {path: metadata.name, value: passless-raa-metrics}
+      - equal: {path: spec.clusterIP, value: None}
+      - equal: {path: 'spec.ports[0].name', value: metrics}
+  - it: Has a ServiceMonitor
+    template: templates/metrics.yaml
+    values: [values/all.yaml]
+    documentIndex: 1
+    asserts:
+      - isKind: {of: ServiceMonitor}
+      - equal: {path: metadata.labels.release, value: prometheus}
+      - equal: {path: spec.endpoints, value: [{port: metrics, interval: 1m}]}
   - it: Installs the seccomp profile on the nodes
     template: templates/seccomp-installer.yaml
     values: [values/all.yaml]

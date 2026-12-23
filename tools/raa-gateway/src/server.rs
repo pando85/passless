@@ -34,6 +34,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::map_response_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine;
@@ -112,7 +113,7 @@ pub struct ServeConfig {
 
 struct Gateway {
     config: ServeConfig,
-    audit: Audit,
+    audit: Arc<Audit>,
     backoff: Backoff,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Sessions being started, per token: counted against the limits while their wrapper is
@@ -191,14 +192,14 @@ impl EndReason {
 /// Serve on `listener` until `shutdown` completes, then end every session.
 pub async fn serve(
     config: ServeConfig,
-    audit: Audit,
+    audit: impl Into<Arc<Audit>>,
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let gateway = Arc::new(Gateway {
         backoff: Backoff::new(config.backoff),
         config,
-        audit,
+        audit: audit.into(),
         sessions: Mutex::new(HashMap::new()),
         starting: Mutex::new(HashMap::new()),
         stores: Stores::default(),
@@ -214,7 +215,13 @@ pub async fn serve(
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(readyz))
-        .route("/mcp", get(get_mcp).post(post_mcp).delete(delete_mcp))
+        .route(
+            "/mcp",
+            get(get_mcp)
+                .post(post_mcp)
+                .delete(delete_mcp)
+                .layer(map_response_with_state(gateway.clone(), count_response)),
+        )
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(gateway.clone());
     let stopping = gateway.clone();
@@ -371,6 +378,7 @@ impl Gateway {
         if !session.mark_closed() {
             return;
         }
+        self.audit.metrics().session_closed();
         log::info!(
             "session {} of token '{}' ended: {}",
             short(&session.id),
@@ -723,6 +731,7 @@ impl Gateway {
             match spawned {
                 Ok(session) => {
                     let session = Arc::new(session);
+                    self.audit.metrics().session_opened();
                     self.lock_sessions().insert(id, session.clone());
                     drop(reservation);
                     session
@@ -806,10 +815,21 @@ impl Gateway {
         message: Value,
         id: Value,
     ) -> Result<Value, BridgeError> {
-        let session = session.clone();
-        tokio::spawn(async move { session.request(&message, &id).await })
-            .await
-            .unwrap_or(Err(BridgeError::Lost))
+        let (session, audit) = (session.clone(), self.audit.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let result = session.request(&message, &id).await;
+            let method = message.get("method").and_then(Value::as_str);
+            if let Some(method) = FORWARDED_REQUESTS
+                .iter()
+                .find(|name| Some(**name) == method)
+            {
+                audit.metrics().request_took(method, started.elapsed());
+            }
+            result
+        })
+        .await
+        .unwrap_or(Err(BridgeError::Lost))
     }
 }
 
@@ -895,6 +915,11 @@ fn json_response(status: StatusCode, value: &Value) -> Response {
 
 fn jsonrpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Response {
     json_response(status, &error_response(id, code, message))
+}
+
+async fn count_response(State(gateway): State<Arc<Gateway>>, response: Response) -> Response {
+    gateway.audit.metrics().response(response.status());
+    response
 }
 
 async fn get_mcp(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
@@ -1029,7 +1054,7 @@ async fn post_mcp(
         .open_store(&principal, &headers, Some(&session))
         .await;
     let allowlist = gateway.config.allowlists.get(session.server);
-    let refuse = |method: Option<&str>, outcome: &str| {
+    let refuse = |method: Option<&str>, outcome: &'static str| {
         gateway.audit.log(
             Event::Refusal,
             Some(&principal.token_id),
@@ -1084,7 +1109,7 @@ async fn post_mcp(
         );
     }
 
-    let audit = |event, tool: Option<&str>, outcome: &str| {
+    let audit = |event, tool: Option<&str>, outcome: &'static str| {
         gateway.audit.log(
             event,
             Some(&principal.token_id),

@@ -434,6 +434,38 @@
         }
       }
     },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Serve Prometheus metrics on a port of their own."
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Create a ServiceMonitor for the Prometheus operator."
+            },
+            "labels": {
+              "type": "object",
+              "description": "Labels by which Prometheus finds it.",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "interval": {
+              "type": "string",
+              "description": "How often to scrape; empty: Prometheus' default.",
+              "pattern": "^([0-9]+(ms|s|m|h))*$"
+            }
+          }
+        }
+      }
+    },
     "persistence": {
       "type": "object",
       "additionalProperties": false,
@@ -703,6 +735,13 @@
         "from": {
           "type": "array",
           "description": "Peers that may connect; empty: anyone.",
+          "items": {
+            "type": "object"
+          }
+        },
+        "metricsFrom": {
+          "type": "array",
+          "description": "Peers that may read the metrics; empty: anyone.",
           "items": {
             "type": "object"
           }

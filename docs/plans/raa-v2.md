@@ -447,8 +447,9 @@ where the handle travels.
 - "No record, no signature" holds for the pod's own file. If a node dies before its last lines are collected,
   they are lost: several pods need a log collector, and accept that window. Standard output that blocks never
   holds up a signature; a metric counts the lines dropped. Built: `audit_stdout`,
-  [the audit on standard output](../raa/security.md#the-audit-on-standard-output). The metric is not.
+  [the audit on standard output](../raa/security.md#the-audit-on-standard-output).
 - The gateway's audit file is rotated by size. Built: `audit_max_bytes`.
+- Built: the [gateway's metrics](../raa/metrics.md). To come: the daemon's.
 
 ### V2-F5. Users and restarts
 
