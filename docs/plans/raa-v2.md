@@ -274,53 +274,65 @@ an ordinary tool argument that the model carries
 **Decided: the agent opens its browser and names it in every call.** The gateway adds a tool,
 `passless_open_browser`, which starts a session and returns its handle, and a required argument `browser` to
 every other tool. A call without it, or with a handle that is unknown, ended, forged or another user's, gets a
-tool error that says to open a browser; it is never matched to one that is already open.
+tool error that says to open a browser; it is never matched to one that is already open. The result of
+`passless_open_browser` is the handle and nothing else: opencode's model writes code that passes the whole result on.
 
-| A call without a handle | Why not |
+| Instead | Why not |
 |---|---|
-| Uses the user's only browser | Two agents would click in each other's pages. opencode opens one connection for all its directories as soon as a server speaks this revision, so the gateway cannot tell its agents apart |
-| Uses the only one open, or fails if there are several | The same, until the second browser is open |
-| Opens a new one | An agent that ignores the handle opens one per call, and ends the user's others at the limit |
+| The handle in `_meta`, a header or a cookie | A server cannot make clients send one back |
+| What clients put in `_meta` themselves | No common key: opencode names the agent (`ai.opencode/sessionID`), Claude Code only the call |
+| Without a handle, use the user's only browser | Two agents would click in each other's pages: subagents share a connection |
+| Without a handle, open a new one | An agent that ignores the handle opens one per call |
 
-**Several agents of one user** each open a browser, up to `max_sessions_per_token`; at the limit the longest idle
-one is replaced, as today. Agents share one only if one gives the other its handle, and their calls then take
-turns. There is no `DELETE`: a browser ends by the idle timeout, which the tool's description states.
+**Several agents of one user** each open a browser, up to `max_sessions_per_token`. Now the model decides when to
+open one, and in a test one agent opened four for one task. So at the limit only a browser idle for 5 minutes is
+replaced, the longest idle first; otherwise the call gets a tool error that says so. Sessions of the older
+revisions are replaced as today. Agents share a browser only if one gives the other its handle, and their calls
+then take turns. There is no `DELETE`: a browser ends by the idle timeout, which the tool's description states.
+
+**Allow-lists.** `passless_open_browser` is always allowed, since an operator's own list does not name it; an MCP
+gateway that filters tools must add it. `browser` is required on the `passless_*` tools too: `passless_scrape`
+reads with that browser's cookies.
 
 **The handle is a name, not a credential.** It will be in transcripts and prompts. Every request still needs the
 user's token, and the session must belong to that user (or static token); with several pods the MAC also refuses
-another user's handle before anything is forwarded. It is the handle of V2-F2, short because a model copies it:
-48 characters with an IPv4 owner, 22 with one pod. It is not mirrored into a header (`x-mcp-header`), which would
-put it in proxy logs; the gateways read the body anyway.
+another user's handle before anything is forwarded. So a page that names a handle cannot lead an agent to another
+user's browser. People who share one static token are one user here, and can use each other's handles. It is the
+handle of V2-F2, short because a model copies it: 48 characters with an IPv4 owner, 22 with one pod. It is not
+mirrored into a header (`x-mcp-header`), which would put it in proxy logs; the gateways read the body anyway.
 
 **Both revisions on `/mcp`**, which
 [Versioning](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#backward-compatibility-with-initialization-based-versions)
-allows. Origin and token are checked first, as today. Then a request follows the new rules if its
-`MCP-Protocol-Version` is 2026-07-28 or later, or its `_meta` has `io.modelcontextprotocol/protocolVersion`; an
-empty `_meta` does not count, since agentgateway adds one to old requests. All others are served as today.
-Under the new rules:
+allows. Origin and token are checked first, as today. `initialize` always follows the old rules. Any other request
+follows the new ones if its `MCP-Protocol-Version` is 2026-07-28 or later, or its `_meta` has
+`io.modelcontextprotocol/protocolVersion`; an empty `_meta` does not count, since agentgateway adds one to old
+requests. The rest is served as today. Under the new rules:
 
 | Request | Answer |
 |---|---|
 | `server/discover` | The versions, `tools` as the only capability, and instructions to open a browser. Any pod, no browser |
-| `tools/list` | Any pod, no browser. The list depends only on the browser server, so each pod reads it once from a session that it opens and ends for that, and keeps it. `cacheScope` is `private` |
+| `tools/list` | Any pod, no browser. The list depends only on the browser server, so each pod reads it once from a session that it opens and ends for that, and keeps it |
 | `tools/call` | `passless_open_browser` goes to the user's pod, any other to the owner of its handle |
 | Anything else | 404 with -32601. Without `listChanged`, clients have no reason for `subscriptions/listen` |
-| Headers that differ from the body; a version not supported; `_meta` incomplete | 400 with -32020; -32022 and the versions; -32602 |
+| Headers missing or different from the body; a version not supported; `_meta` incomplete | 400 with -32020; -32022 and the versions; -32602 |
 | `Mcp-Session-Id` | Ignored |
+
+The first two also carry the required `ttlMs` (5 minutes) and `cacheScope` (`private`: the token chooses the browser
+server).
 
 **The gateway translates.** `@playwright/mcp` 0.0.88 and `chrome-devtools-mcp` 1.17.0 answer `server/discover` with
 "method not found", and `initialize` for 2026-07-28 with 2025-11-25. So the gateway opens each session with an
-`initialize` of its own, removes `browser` and the revision's `_meta` fields from a call (chrome-devtools-mcp
-refuses unknown arguments), and adds `resultType` to the result. The wrapper does not change.
+`initialize` of its own, removes `browser` and the revision's `_meta` fields from a call (chrome-devtools-mcp and
+the `passless_*` tools refuse unknown arguments), and adds `resultType` and the server's name to the result. The
+wrapper does not change.
 
 **Failures.** A lost pod is a tool error too, so recovery no longer depends on the client (V2-F0), only on the
 model. "Result unknown" must be a complete tool result: when a response breaks off, clients "**MUST** re-issue"
 the request (changelog, major change 9), which would repeat a click. If the pod that took the request dies while
-the owner lives, that can still happen. A client that disconnects gets no answer, but the action still completes, as
-today.
+the owner lives, that can still happen. A client that disconnects cancels its request: a call that still waits for its
+turn is dropped, one that has started completes, as today.
 
-**What clients speak** (tested on 2026-12-23 against today's gateway and a stand-in for the new revision; connecting
-and listing tools only):
+**What clients speak** (tested on 2026-12-23 against today's gateway and a stand-in for the new revision):
 
 | | Today's gateway | The new revision |
 |---|---|---|
@@ -329,6 +341,11 @@ and listing tools only):
 | agentgateway 1.8.1, one target | Passes both on; the client falls back | Passes it on; a call's arguments arrive unchanged |
 
 So nothing is broken today, and the old revision stays for clients that know no other.
+
+**Do models keep the handle?** In short runs with a stand-in that requires it, yes: Claude Code (Haiku) and
+opencode made about 200 calls, with subagents and one `/compact` in Claude Code. The one wrong handle was the whole
+text of a result that held more than the handle. After their browser was ended, both opened another. Claude Code
+ignored a page that told it to use a different handle.
 
 **What it changes in V2-F2**, so that neither part is built twice:
 
@@ -339,9 +356,9 @@ So nothing is broken today, and the old revision stays for clients that know no 
 - *Release:* together with the first one that has several pods. Clients remember which revision a server speaks, so
   a rollout must not mix pods with and without it. Later, it would need a setting, turned on once all pods know it.
 
-**Not verified:** that models keep the handle in long conversations, also after compaction (test with Claude Code
-and opencode before the release); Cursor; agentgateway with several targets; whether a pod can read the tool list
-when it starts. If not, its first `tools/list` must not end a browser of the user who asks to make room.
+**Not verified:** hours-long conversations, compaction in opencode (test both before the release); Cursor;
+agentgateway with several targets; whether a pod can read the tool list when it starts. If not, its first
+`tools/list` must not end a browser of the user who asks to make room.
 
 ### V2-F0. Before building: do clients recover?
 
@@ -376,7 +393,8 @@ behind an MCP gateway:
 - Vault sealed, then the identity provider down, a minute each, also during a rollout: ready pods stay ready,
   live pages go on, sign-ins fail clearly, and all recovers without a restart.
 - Both MCP revisions at once, through different pods: two agents of one user have a browser each, a user with
-  another's handle gets the error of an unknown one, and an ended browser is a tool error.
+  another's handle gets the error of an unknown one, an ended browser is a tool error, and an agent that opens too
+  many does not end the browser another one is using.
 - Rotate the encryption key, and renew the peer certificate, during use.
 - From V1 to this release, with its expected interruption. From then on, every release with pods of both.
 
