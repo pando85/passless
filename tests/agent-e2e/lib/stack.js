@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const { createEnv } = require('./env');
 const { ARTIFACTS_DIR } = require('./paths');
-const { startDaemon } = require('./daemon');
+const { startDaemon, waitForHidrawAccess } = require('./daemon');
 const { startNotifyDouble } = require('./notify-double');
 const { RpServer } = require('./rp-server');
 const { ensureTestTls, rpBrowserArgs } = require('./tls');
@@ -234,13 +234,15 @@ async function createStack(label, variant, o) {
    *
    * Hermetic: the browser runs under bwrap with a private /dev that contains only this daemon's own hidraw
    * node (identified through sysfs), so no real security key or other Passless instance can answer. If the
-   * node cannot be identified unambiguously, or the ceremony fails, this fails fast with its own message.
+   * node cannot be identified unambiguously or opened by this user, or the ceremony fails, this fails fast with its
+   * own message.
    *
    * Why not the agent path: a same-user profile's agent registration would also land in the human store, but the
    * scenarios need credentials that exist independently of the agent path under test.
    */
   stack.seedHuman = async (rp, username, { timeoutMs = 40000 } = {}) => {
     if (!stack.daemon.hidraw) throw new Error(`seeding ${username}@${rp.host}: cannot identify this daemon's hidraw node: ${stack.daemon.hidrawError}`);
+    await waitForHidrawAccess(stack.daemon.hidraw).catch(e => { throw new Error(`seeding ${username}@${rp.host}: ${e.message}`); });
     const before = new Set(stack.daemon.humanStore().map(f => f.file));
     const plain = await launchPlain(stack.env, variant, rpBrowserArgs(Object.values(stack.rp)), { hidraw: stack.daemon.hidraw });
     try {

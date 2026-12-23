@@ -69,7 +69,8 @@ every command goes through `passless agent browser-control` and the daemon's CDP
 
 Node 20+, `npm ci` (done by `run.sh`, again whenever `package-lock.json` changes), `openssl`, `dbus-run-session`, `dbus-send`, `bwrap` (unprivileged user namespaces), `flock`, `xvfb-run` (headed only), a Rust
 toolchain, and `/dev/uhid` access (`modprobe uhid`, user in the `fido` group, udev rule from `CLAUDE.md`):
-the daemon always creates the human UHID device. Browsers: distro `/usr/bin/chromium`; Playwright Chromium and
+the daemon always creates the human UHID device. This user must also be able to open new `/dev/hidraw*` security-key nodes: log in at
+the desktop (logind grants them to the active session, not under the login screen), or add a udev rule as the CI workflow does. Browsers: distro `/usr/bin/chromium`; Playwright Chromium and
 Chrome for Testing are downloaded once into `target/agent-e2e-cache/` (never into `~/.cache/ms-playwright`).
 
 ## Layout
