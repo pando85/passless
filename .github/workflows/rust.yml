@@ -445,18 +445,6 @@ jobs:
           SMOKE_SKIP_BUILD: 1
         run: contrib/raa/smoke.sh
 
-      # TEMPORARY, removed before merging: the test must fail without the policy that this Chromium reads.
-      - name: Smoke test fails without the policy
-        env:
-          SMOKE_SKIP_BUILD: 1
-          RAA_IMAGE: passless-raa:nopolicy
-        run: |
-          printf '%s\n' 'FROM passless-raa:smoke' 'USER root' \
-            'RUN uname -m && rm /etc/opt/chrome_for_testing/policies/managed/passless-raa.json' 'USER passless' \
-            | docker buildx build --builder default --load -t passless-raa:nopolicy -
-          if contrib/raa/smoke.sh >out.log 2>&1; then cat out.log; exit 1; fi
-          grep -E 'FAIL|check failed' out.log
-
       - name: Show AppArmor denials
         if: failure()
         run: sudo dmesg 2>/dev/null | grep -i 'apparmor=.*DENIED' | tail -n 40 || true
