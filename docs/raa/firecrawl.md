@@ -47,9 +47,12 @@ Leave the overlay out and set `url` to its REST API (`firecrawl` in the
 Set its API key, if it wants one, as `PASSLESS_FIRECRAWL_API_KEY` in `.env`. Then check
 two things on that server:
 
-- **Logs.** Firecrawl's Playwright service logs the headers of every request, cookies included. Copy the
-  `command` of `firecrawl-playwright` in
-  [compose.firecrawl.yaml](../../contrib/raa/compose.firecrawl.yaml), which drops those lines.
+- **Cookies and logs.** Firecrawl's Playwright service gives a page's cookies to every host of the parent
+  domain: reading `app.example.com` sends its session to `cdn.example.com` too, if the page loads
+  something from there, and also over plain HTTP. It also logs the headers of every request, cookies included.
+  Copy the `command` of `firecrawl-playwright` in
+  [compose.firecrawl.yaml](../../contrib/raa/compose.firecrawl.yaml), which fixes both. Without it, list only
+  sites whose whole parent domain you trust.
 - **JavaScript.** Without the Playwright service, pages that render in the browser come back empty.
 
 ## What the agent sees
@@ -59,7 +62,7 @@ two things on that server:
 | `URL`, `Title`, `Status`, then text | the page, read with the session |
 | "no session at ..." | sign in with the browser tools first |
 | "not in the operator's list" | the site is not in `sites` |
-| "redirected to another host" | the session has probably expired: sign in again |
+| "redirected to another host" | cookies stay on the host you asked for: ask for the final URL, or sign in again if the session expired |
 | a sign-in page | expired, or the site keeps its login outside cookies: use `browser_snapshot` |
 
 ## Security
@@ -68,8 +71,8 @@ two things on that server:
   only the sites agents need to read this way.
 - The gateway audit records each call (`passless_scrape`, outcome); the container's log names the
   profile and the site.
-- Only `https` pages are read. The cookies are those the browser would send to that URL, so a redirect
-  to another site does not get them.
+- Only `https` pages are read. The cookies are those the browser would send to that URL, and with the
+  overlay they go to that host only: not to its subdomains or siblings, nor over plain HTTP.
 - The site needs a certificate from a public authority: Firecrawl never skips the check for these requests,
   and does not know a private one.
 - Requests ask for `zeroDataRetention`. Firecrawl's API, queue, cache and database were checked to keep
