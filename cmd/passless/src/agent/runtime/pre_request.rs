@@ -84,15 +84,15 @@ use crate::agent::sign::{CandidateSource, PermittedAccount, permitted_accounts};
 pub(crate) struct PreRequestRefusals {
     ledgers: Mutex<HashMap<PrincipalSessionId, Arc<RefusalLedger>>>,
     /// Principal sessions with a `RequestAccess` call parked in [`EscalationService::wait_pre_request`].
-    /// A parked call holds a principal worker thread (the runtime has [`super::MAX_WORKERS`],
-    /// shared with the admin socket), so each session parks at most one call and the daemon at
+    /// A parked call holds a principal connection (a profile has
+    /// [`super::PRINCIPAL_CONNECTIONS_PER_PROFILE`]), so each session parks at most one call and the daemon at
     /// most [`MAX_PARKED_PRE_REQUEST_CALLS`]; any other call answers the state at once.
     parked: Mutex<std::collections::HashSet<PrincipalSessionId>>,
 }
 
-/// `RequestAccess` calls that may wait for the human at once, daemon-wide: a quarter of the
-/// worker threads, so waiting agents never starve the admin socket.
-pub(crate) const MAX_PARKED_PRE_REQUEST_CALLS: usize = super::MAX_WORKERS / 4;
+/// `RequestAccess` calls that may wait for the human at once, daemon-wide: a quarter of what
+/// one profile may use, so waiting agents never starve the profile's other requests.
+pub(crate) const MAX_PARKED_PRE_REQUEST_CALLS: usize = super::PRINCIPAL_CONNECTIONS_PER_PROFILE / 4;
 
 /// A parked call's slot; released on drop.
 pub(crate) struct ParkedCall<'a> {
@@ -1139,7 +1139,7 @@ mod tests {
         assert!(refusals.park(&PrincipalSessionId::new()).is_none());
         drop(slots);
         assert!(refusals.park(&PrincipalSessionId::new()).is_some());
-        const { assert!(MAX_PARKED_PRE_REQUEST_CALLS < super::super::MAX_WORKERS) };
+        const { assert!(MAX_PARKED_PRE_REQUEST_CALLS < super::super::PRINCIPAL_CONNECTIONS_PER_PROFILE) };
     }
 
     #[test]

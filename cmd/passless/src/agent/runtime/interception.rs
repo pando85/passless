@@ -34,6 +34,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use log::{info, warn};
@@ -44,8 +45,10 @@ use passless_core::agent::protocol::{ErrorCode, ProtocolError, RecommendedAction
 use super::AgentRuntime;
 use crate::agent::audit_events::{BrowserLeaseInterceptionBuilder, InterceptionAuditState};
 use crate::agent::browser::{
-    BrowserProcessManager, INTERCEPTION_DEGRADED_GRACE, InterceptionState,
+    BrowserProcessManager, INTERCEPTION_DEGRADED_GRACE, InterceptionState, await_reattach,
+    open_deferred_start_url,
 };
+use crate::agent::lock_order::{LockLevel, lock};
 use crate::agent::transport::ReadinessRegistry;
 
 impl AgentRuntime {
@@ -91,11 +94,10 @@ impl AgentRuntime {
     /// Before the bootstrap hands out an existing lease's endpoint (see [`require_attached`]).
     pub(super) fn require_attached_interception(
         &self,
-        browser_manager: &mut BrowserProcessManager,
         lease_id: &BrowserLeaseId,
     ) -> Result<(InterceptionState, bool), ProtocolError> {
         require_attached(
-            browser_manager,
+            &self.browser_manager,
             &self.sign_readiness,
             lease_id,
             INTERCEPTION_DEGRADED_GRACE,
@@ -104,12 +106,8 @@ impl AgentRuntime {
 
     /// Opens a lease's deferred start URL once its interception is ready. A failure is logged,
     /// not fatal: the browser is usable, it just shows a blank page.
-    pub(super) fn open_deferred_start_url(
-        &self,
-        browser_manager: &mut BrowserProcessManager,
-        lease_id: &BrowserLeaseId,
-    ) {
-        match browser_manager.open_deferred_start_url(lease_id) {
+    pub(super) fn open_deferred_start_url(&self, lease_id: &BrowserLeaseId) {
+        match open_deferred_start_url(&self.browser_manager, lease_id) {
             Ok(Some(url)) => info!("browser lease {}: opened start URL {}", lease_id, url),
             Ok(None) => {}
             Err(e) => warn!(
@@ -181,9 +179,9 @@ pub(super) fn sign_socket_for(
 /// The bootstrap's check before it hands out an existing lease's endpoint: the lease must be
 /// attached. A lease whose worker is reconnecting gets the rest of its grace period to re-attach; a
 /// degraded lease (or one without the extension) is refused until it re-attaches. Returns the state
-/// to report and the worker's incognito access.
+/// to report and the worker's incognito access. It waits without the manager's lock.
 fn require_attached(
-    browser_manager: &mut BrowserProcessManager,
+    browser_manager: &Mutex<BrowserProcessManager>,
     readiness: &ReadinessRegistry,
     lease_id: &BrowserLeaseId,
     grace: Duration,
@@ -197,8 +195,9 @@ fn require_attached(
             RecommendedAction::RetryWithBackoff,
         )
     };
-    let Some((state, status)) = browser_manager.interception_state(lease_id, readiness, grace)
-    else {
+    let current = lock(browser_manager, LockLevel::BrowserManager)
+        .interception_state(lease_id, readiness, grace);
+    let Some((state, status)) = current else {
         return Err(degraded());
     };
     match state {
@@ -209,7 +208,7 @@ fn require_attached(
                 .and_then(|r| r.detached_since)
                 .map(|since| grace.saturating_sub(since.elapsed()))
                 .unwrap_or_default();
-            match browser_manager.await_reattach(lease_id, readiness, remaining) {
+            match await_reattach(browser_manager, lease_id, readiness, remaining) {
                 Ok(status) => Ok((InterceptionState::Attached, status.incognito_allowed)),
                 Err(e) => {
                     warn!("browser lease {} did not re-attach: {}", lease_id, e);
@@ -240,14 +239,14 @@ mod tests {
 
     struct Fixture {
         _dir: tempfile::TempDir,
-        mgr: BrowserProcessManager,
+        mgr: Mutex<BrowserProcessManager>,
         readiness: ReadinessRegistry,
         lease_id: BrowserLeaseId,
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = self.mgr.terminate(&self.lease_id);
+            let _ = self.mgr.lock().unwrap().terminate(&self.lease_id);
         }
     }
 
@@ -296,7 +295,7 @@ mod tests {
             .unwrap();
         Fixture {
             _dir: dir,
-            mgr,
+            mgr: Mutex::new(mgr),
             readiness,
             lease_id,
         }
@@ -306,22 +305,22 @@ mod tests {
 
     #[test]
     fn bootstrap_hands_out_an_attached_lease() {
-        let mut f = attached_lease();
+        let f = attached_lease();
         let (state, incognito) =
-            require_attached(&mut f.mgr, &f.readiness, &f.lease_id, GRACE).unwrap();
+            require_attached(&f.mgr, &f.readiness, &f.lease_id, GRACE).unwrap();
         assert_eq!(state, InterceptionState::Attached);
         assert!(incognito);
     }
 
     #[test]
     fn bootstrap_refuses_a_degraded_lease_until_it_re_attaches() {
-        let mut f = attached_lease();
+        let f = attached_lease();
         f.readiness.simulate_disconnect(BEARER, 1);
         f.readiness
             .backdate_detached(BEARER, GRACE + Duration::from_secs(1));
 
         let started = Instant::now();
-        let err = require_attached(&mut f.mgr, &f.readiness, &f.lease_id, GRACE).unwrap_err();
+        let err = require_attached(&f.mgr, &f.readiness, &f.lease_id, GRACE).unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "no wait once degraded"
@@ -332,20 +331,20 @@ mod tests {
 
         // Attached without incognito access is still withheld (plan D4, D6.1).
         f.readiness.simulate_hello(BEARER, 2, true, false);
-        let err = require_attached(&mut f.mgr, &f.readiness, &f.lease_id, GRACE).unwrap_err();
+        let err = require_attached(&f.mgr, &f.readiness, &f.lease_id, GRACE).unwrap_err();
         assert_eq!(err.code, ErrorCode::Conflict);
         assert!(err.message.contains("incognito"), "{}", err.message);
 
         f.readiness.simulate_hello(BEARER, 2, true, true);
         let (state, incognito) =
-            require_attached(&mut f.mgr, &f.readiness, &f.lease_id, GRACE).unwrap();
+            require_attached(&f.mgr, &f.readiness, &f.lease_id, GRACE).unwrap();
         assert_eq!(state, InterceptionState::Attached);
         assert!(incognito);
     }
 
     #[test]
     fn bootstrap_waits_out_the_grace_period_for_a_reconnecting_worker() {
-        let mut f = attached_lease();
+        let f = attached_lease();
         f.readiness.simulate_disconnect(BEARER, 1);
         let readiness = &f.readiness;
         let (state, _) = std::thread::scope(|scope| {
@@ -353,7 +352,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(200));
                 readiness.simulate_hello(BEARER, 2, true, true);
             });
-            require_attached(&mut f.mgr, readiness, &f.lease_id, GRACE)
+            require_attached(&f.mgr, readiness, &f.lease_id, GRACE)
         })
         .unwrap();
         assert_eq!(state, InterceptionState::Attached);
@@ -361,11 +360,11 @@ mod tests {
 
     #[test]
     fn bootstrap_refuses_a_worker_that_does_not_reconnect_within_the_grace_period() {
-        let mut f = attached_lease();
+        let f = attached_lease();
         f.readiness.simulate_disconnect(BEARER, 1);
         let started = Instant::now();
         let err = require_attached(
-            &mut f.mgr,
+            &f.mgr,
             &f.readiness,
             &f.lease_id,
             Duration::from_millis(300),
@@ -381,7 +380,7 @@ mod tests {
         // `EnsureBrowser` in pipe mode returns no endpoint but accepts the lease...
         assert_eq!(
             super::super::browser_ensure::lease_cdp_access(
-                &f.mgr,
+                &f.mgr.lock().unwrap(),
                 &f.lease_id,
                 CdpExposeMode::Pipe
             ),
@@ -390,7 +389,7 @@ mod tests {
         // ...and a lease launched in pipe mode is stale once the profile is in port mode.
         assert_eq!(
             super::super::browser_ensure::lease_cdp_access(
-                &f.mgr,
+                &f.mgr.lock().unwrap(),
                 &f.lease_id,
                 CdpExposeMode::Port
             ),
@@ -403,6 +402,8 @@ mod tests {
         let f = attached_lease();
         let state = |f: &Fixture| {
             f.mgr
+                .lock()
+                .unwrap()
                 .interception_state(&f.lease_id, &f.readiness, GRACE)
                 .map(|(state, _)| state)
         };

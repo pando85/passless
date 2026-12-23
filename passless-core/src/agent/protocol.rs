@@ -18,7 +18,8 @@ const MAX_START_URL_LEN: usize = 2048;
 
 /// Minor 3 (ADR 0014 amendment section 2.3): `PrincipalRequest::RequestAccess`.
 /// Minor 4: `RequestAccess.account` and `ListCredentials.rp_id` (session account selection).
-pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 4 };
+/// Minor 5: `ListSessions.after` (pages).
+pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
 
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_USER_NAME_LEN: usize = 256;
@@ -366,6 +367,9 @@ pub enum AdminRequest {
     ListSessions {
         #[serde(skip_serializing_if = "Option::is_none")]
         profile_id: Option<ProfileId>,
+        /// The last session of the page before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<PrincipalSessionId>,
     },
     ShowSession {
         session_id: PrincipalSessionId,
@@ -1008,8 +1012,35 @@ pub struct SessionInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionList {
+    /// Ordered by session ID. A message holds only so many: if the first one has fewer than `total`,
+    /// ask again with `after` until none is returned. Sessions end meanwhile, and `total` with them.
     pub sessions: Vec<SessionInfo>,
+    /// All sessions, not only those of this page.
     pub total: u32,
+}
+
+impl SessionList {
+    /// The sessions after `after` that fit into one message.
+    pub fn page(mut sessions: Vec<SessionInfo>, after: Option<&PrincipalSessionId>) -> Self {
+        /// Left for the rest of the response.
+        const ENVELOPE: usize = 512;
+
+        let total = u32::try_from(sessions.len()).unwrap_or(u32::MAX);
+        sessions.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
+        if let Some(after) = after {
+            sessions.retain(|session| session.session_id.as_str() > after.as_str());
+        }
+        let mut size = ENVELOPE;
+        let fitting = sessions
+            .iter()
+            .take_while(|session| {
+                size += serde_json::to_vec(session).map_or(MAX_MESSAGE_SIZE, |json| json.len() + 1);
+                size <= MAX_MESSAGE_SIZE
+            })
+            .count();
+        sessions.truncate(fitting);
+        Self { sessions, total }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2092,9 +2123,9 @@ mod tests {
     }
 
     #[test]
-    fn version_current_is_1_2() {
+    fn version_current() {
         assert_eq!(CURRENT_VERSION.major, 1);
-        assert_eq!(CURRENT_VERSION.minor, 4);
+        assert_eq!(CURRENT_VERSION.minor, 5);
     }
 
     #[test]
@@ -2112,9 +2143,9 @@ mod tests {
 
     #[test]
     fn version_negotiate_higher_minor_clamped() {
-        let offer = ProtocolVersion::new(1, 5);
+        let offer = ProtocolVersion::new(1, 6);
         let negotiated = ProtocolVersion::negotiate(offer).unwrap();
-        assert_eq!(negotiated, ProtocolVersion::new(1, 4));
+        assert_eq!(negotiated, CURRENT_VERSION);
     }
 
     #[test]
@@ -2134,7 +2165,7 @@ mod tests {
 
     #[test]
     fn version_display() {
-        assert_eq!(CURRENT_VERSION.to_string(), "1.4");
+        assert_eq!(CURRENT_VERSION.to_string(), "1.5");
         assert_eq!(ProtocolVersion::new(2, 3).to_string(), "2.3");
     }
 
@@ -3684,5 +3715,35 @@ mod tests {
             "expires_in_secs": null, "retry_after_secs": null, "message": "m", "extra": true
         });
         assert!(serde_json::from_value::<AccessRequestStatus>(unknown).is_err());
+    }
+
+    #[test]
+    fn the_pages_of_a_session_list_fit_into_a_message_and_are_complete() {
+        let sessions: Vec<SessionInfo> = (0..500)
+            .map(|pid| SessionInfo {
+                session_id: PrincipalSessionId::new(),
+                profile_id: "a-profile".to_string(),
+                pid,
+                created_at: 1,
+                expires_at: 2,
+                external_principal: None,
+            })
+            .collect();
+        let mut found: Vec<SessionInfo> = Vec::new();
+        loop {
+            let after = found.last().map(|session| session.session_id.clone());
+            let page = SessionList::page(sessions.clone(), after.as_ref());
+            assert_eq!(page.total, 500);
+            let response = AdminResponse::SessionList(page.clone());
+            let frame = ResponseFrame::Admin(AdminResponseFrame::ok(u64::MAX, response));
+            SeqpacketCodec::encode(&frame).expect("a page fits into a message");
+            if page.sessions.is_empty() {
+                break;
+            }
+            found.extend(page.sessions);
+        }
+        let mut pids: Vec<u32> = found.iter().map(|session| session.pid).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, (0..500).collect::<Vec<_>>());
     }
 }

@@ -14,7 +14,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use passless_core::agent::config::{CdpExposeMode, LOCALHOST_RP_ID};
@@ -28,7 +28,7 @@ use serde_json;
 
 use super::cdp_filter::{ExtensionCdpFilter, Inbound, RequestVerdict, TARGET_DENIED};
 use super::containment::{ContainmentPlan, ContainmentPolicy, refuse_if_hidraw_accessible};
-use super::launched::{LAUNCHED, Launched};
+use super::launched::{LAUNCHED, Launched, is_running};
 use super::launcher::{
     DEFAULT_RLIMIT_CORE, HardenedChildSetup, bind_parent_death, cloexec_except,
     spawn_on_launcher_thread,
@@ -43,7 +43,9 @@ const LEASE_DIR_MODE: u32 = 0o710;
 /// Most bytes read from Chromium's `DevToolsActivePort`.
 const DEVTOOLS_ACTIVE_PORT_LIMIT: u64 = 512;
 const EXTENSION_DIR_MODE: u32 = 0o755;
-const DEFAULT_SIGTERM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Short: the browser's profile is deleted right after, so there is nothing for it to save, and a
+/// revocation waits for its end.
+const DEFAULT_SIGTERM_TIMEOUT: Duration = Duration::from_millis(500);
 const DEFAULT_SIGKILL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_TTL_CLAMP_SECS: u64 = 86_400;
 const MIN_TTL_SECS: u64 = 1;
@@ -139,9 +141,6 @@ impl Clock for SystemClock {
         process_epoch().elapsed().as_secs()
     }
 }
-
-#[cfg(test)]
-use std::sync::Mutex;
 
 #[cfg(test)]
 pub struct MockClock {
@@ -508,6 +507,8 @@ pub enum LaunchError {
     HardeningFailed(String),
     CdpDiscoveryTimeout,
     BrowserExitedBeforeCdp(String),
+    /// The session or the profile the browser was for ended meanwhile.
+    Cancelled,
     InvalidArg(String),
     EndpointFileWriteFailed(String, String),
     ExtensionSetupFailed(String),
@@ -571,6 +572,7 @@ impl fmt::Display for LaunchError {
                      daemon log"
                 )
             }
+            LaunchError::Cancelled => write!(f, "the launch was cancelled"),
             LaunchError::BrowserExitedBeforeCdp(status) => {
                 write!(f, "browser exited before CDP became ready: {}", status)
             }
@@ -749,10 +751,27 @@ pub fn cdp_round_trip_shared(
     request_json: &str,
     timeout: Duration,
 ) -> Result<CdpRoundTripResult, CdpError> {
-    let lock = || {
-        crate::agent::lock_order::lock(manager, crate::agent::lock_order::LockLevel::BrowserManager)
-    };
-    let mut call = lock().cdp_begin(lease_id, request_json, timeout, true)?;
+    round_trip_shared(manager, lease_id, request_json, timeout, true)
+}
+
+fn lock_manager(
+    manager: &std::sync::Mutex<BrowserProcessManager>,
+) -> crate::agent::lock_order::Tracked<std::sync::MutexGuard<'_, BrowserProcessManager>> {
+    crate::agent::lock_order::lock(manager, crate::agent::lock_order::LockLevel::BrowserManager)
+}
+
+/// `from_agent`: whether the request is the agent's, which the extension filter checks. The
+/// daemon's own (the start URL) is not checked; the messages read still pass the filter, so its
+/// view of the extension's sessions stays complete.
+fn round_trip_shared(
+    manager: &std::sync::Mutex<BrowserProcessManager>,
+    lease_id: &BrowserLeaseId,
+    request_json: &str,
+    timeout: Duration,
+    from_agent: bool,
+) -> Result<CdpRoundTripResult, CdpError> {
+    let lock = || lock_manager(manager);
+    let mut call = lock().cdp_begin(lease_id, request_json, timeout, from_agent)?;
     let result = loop {
         // A statement of its own: in the `match` the guard would live on through the wait.
         let step = lock().cdp_step(lease_id, &mut call);
@@ -784,6 +803,181 @@ pub struct TerminateResult {
     pub elapsed: Duration,
 }
 
+impl BrowserLease {
+    /// The external principal of the session that launched the browser.
+    pub fn external_principal(&self) -> Option<&ExternalPrincipal> {
+        self.external_principal.as_ref()
+    }
+
+    /// Attribute the lease to the external principal of the session that launches it.
+    pub fn set_external_principal(&mut self, external_principal: Option<&ExternalPrincipal>) {
+        self.external_principal = external_principal.cloned();
+    }
+}
+
+/// How long [`stop_browsers`] waits after each signal.
+#[derive(Clone, Copy, Debug)]
+pub struct StopTimeouts {
+    pub sigterm: Duration,
+    pub sigkill: Duration,
+}
+
+/// Ends the browsers of `leases`, all at once: SIGTERM, then SIGKILL for those that still run after
+/// `timeouts.sigterm`. A browser runs as long as a process of its group does: the first one (`bwrap`,
+/// or a script) can end before Chromium's own processes, of which some ignore SIGTERM. The caller
+/// took the leases out of the manager, or is their only user.
+pub fn stop_browsers<'a>(
+    leases: impl IntoIterator<Item = &'a mut BrowserLease>,
+    timeouts: StopTimeouts,
+) -> Vec<TerminateResult> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+    let start = Instant::now();
+    // `None`: no browser to stop, or it is reaped.
+    let mut stops: Vec<(Option<u32>, TerminateResult)> = leases
+        .into_iter()
+        .map(|lease| {
+            lease.cdp = None;
+            let pid = lease.child.take().map(|child| child.id());
+            let pid = pid.filter(|pid| child_state(*pid) != ChildState::Gone);
+            if let Some(pid) = pid {
+                // The browser leads its own process group.
+                signal_process_group(pid, libc::SIGTERM);
+            }
+            let result = TerminateResult {
+                exit_status: None,
+                sigkill_sent: false,
+                elapsed: Duration::ZERO,
+            };
+            (pid, result)
+        })
+        .collect();
+
+    // Nothing is reaped yet, so the pids are still the browsers'.
+    let deadline = start + timeouts.sigterm;
+    while Instant::now() < deadline && stops.iter().any(|(pid, _)| pid.is_some_and(is_running)) {
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    for (pid, result) in &mut stops {
+        if let Some(pid) = pid.filter(|pid| is_running(*pid)) {
+            kill_with_descendants(pid);
+            result.sigkill_sent = true;
+        }
+    }
+
+    let deadline = Instant::now() + timeouts.sigkill;
+    loop {
+        let late = Instant::now() >= deadline;
+        for (pid, result) in &mut stops {
+            let Some(child) = pid.filter(|pid| late || !is_running(*pid)) else {
+                continue;
+            };
+            let mut status: libc::c_int = 0;
+            let ret = unsafe { libc::waitpid(child as i32, &mut status, libc::WNOHANG) };
+            if ret != 0 {
+                if ret > 0 {
+                    result.exit_status = decode_wait_status(status);
+                }
+                *pid = None;
+                result.elapsed = start.elapsed();
+            }
+        }
+        if late || stops.iter().all(|(pid, _)| pid.is_none()) {
+            break;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    stops.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Remove the directory of a lease whose browser ended.
+pub fn clean_up_lease(lease: &BrowserLease) -> CleanupSafety {
+    let manifest = &lease.manifest;
+    let profile_dir = &manifest.profile_dir;
+    let runtime_dir = &manifest.runtime_dir;
+    let expected_fp = &manifest.profile_fingerprint;
+    let expected_pid = manifest.pid;
+    let expected_identity = &manifest.process_identity;
+
+    if let Some(mismatch) = check_identity_mismatch(expected_pid, expected_identity) {
+        return quarantine_runtime_dir(runtime_dir, &mismatch);
+    }
+
+    let profile_safety = verify_path_safety(profile_dir, expected_fp);
+    if !matches!(profile_safety, CleanupSafety::Clean) {
+        return quarantine_runtime_dir(
+            runtime_dir,
+            "profile directory fingerprint mismatch or symlink detected",
+        );
+    }
+
+    let runtime_meta = match fs::symlink_metadata(runtime_dir) {
+        Ok(m) => m,
+        Err(_) => return CleanupSafety::Clean,
+    };
+    if runtime_meta.file_type().is_symlink() {
+        return quarantine_runtime_dir(runtime_dir, "runtime dir is a symlink");
+    }
+
+    let parent = runtime_dir.parent().unwrap_or(Path::new("/tmp"));
+    let parent_fd = match open_dir_fd(parent) {
+        Ok(fd) => fd,
+        Err(_) => {
+            return quarantine_runtime_dir(runtime_dir, "failed to open parent directory");
+        }
+    };
+
+    let parent_safe = verify_dir_fd_identity(parent_fd, parent);
+    if !parent_safe {
+        unsafe { libc::close(parent_fd) };
+        return quarantine_runtime_dir(runtime_dir, "parent directory identity mismatch");
+    }
+
+    let dir_name = runtime_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let q_name = generate_quarantine_name(&dir_name);
+
+    let c_old = match CString::new(dir_name.as_bytes()) {
+        Ok(c) => c,
+        Err(_) => {
+            unsafe { libc::close(parent_fd) };
+            return quarantine_runtime_dir(runtime_dir, "invalid dir name");
+        }
+    };
+    let c_new = match CString::new(q_name.as_bytes()) {
+        Ok(c) => c,
+        Err(_) => {
+            unsafe { libc::close(parent_fd) };
+            return quarantine_runtime_dir(runtime_dir, "invalid quarantine name");
+        }
+    };
+
+    let rename_ret =
+        unsafe { libc::renameat(parent_fd, c_old.as_ptr(), parent_fd, c_new.as_ptr()) };
+    unsafe { libc::close(parent_fd) };
+
+    if rename_ret != 0 {
+        return CleanupSafety::Failed {
+            reason: format!(
+                "failed to rename runtime dir to quarantine: {}",
+                io::Error::last_os_error()
+            ),
+        };
+    }
+
+    let quarantine_full = parent.join(&q_name);
+    match fs::remove_dir_all(&quarantine_full) {
+        Ok(()) => CleanupSafety::Clean,
+        Err(e) => CleanupSafety::Quarantined {
+            reason: format!("quarantined but deletion failed: {}", e),
+            quarantine_path: quarantine_full,
+        },
+    }
+}
+
 #[derive(Debug)]
 pub struct BrowserLease {
     pub id: BrowserLeaseId,
@@ -793,6 +987,9 @@ pub struct BrowserLease {
     pub login_deadline: Instant,
     pub ttl_deadline: Instant,
     pub child: Option<Child>,
+    /// The launch is not finished: the thread that launches the browser watches it and closes the
+    /// lease if the launch fails, and nobody else is given it.
+    launching: bool,
     /// The lease directory, pinned when it was created: the daemon's later writes into it (the
     /// `cdp-endpoint` file) go through this handle, never through the path (review H1).
     runtime_dir_handle: Option<Dir>,
@@ -900,6 +1097,121 @@ enum AttachFailure {
     Other(String),
 }
 
+impl From<AttachFailure> for LaunchError {
+    fn from(failure: AttachFailure) -> Self {
+        match failure {
+            AttachFailure::IncognitoNotAllowed(why) => LaunchError::IncognitoNotAllowed(why),
+            AttachFailure::Other(why) => LaunchError::InterceptionNotAttached(why),
+        }
+    }
+}
+
+/// Blocks until the extension worker of `lease_id` said hello with `attached = true`, or `timeout`
+/// passed (plan D6 layer 1). A launch reports success only after this returns `Ok`; it marks the
+/// lease's interception confirmed.
+///
+/// It waits without the manager's lock, and ends early when the browser exits or its lease is
+/// closed.
+pub fn await_interception(
+    manager: &std::sync::Mutex<BrowserProcessManager>,
+    lease_id: &BrowserLeaseId,
+    readiness: &ReadinessRegistry,
+    timeout: Duration,
+) -> Result<BearerReadiness, LaunchError> {
+    let bearer = lock_manager(manager).interception_bearer(lease_id)?;
+    let state = wait_for_attach(readiness, &bearer, timeout, &mut || {
+        lock_manager(manager).closed_reason(lease_id)
+    })?;
+    lock_manager(manager).confirm_interception(lease_id)?;
+    Ok(state)
+}
+
+/// Waits up to `timeout`, without the manager's lock, for a confirmed lease whose worker is
+/// reconnecting to re-attach.
+pub fn await_reattach(
+    manager: &std::sync::Mutex<BrowserProcessManager>,
+    lease_id: &BrowserLeaseId,
+    readiness: &ReadinessRegistry,
+    timeout: Duration,
+) -> Result<BearerReadiness, String> {
+    let why = |failure| match failure {
+        AttachFailure::IncognitoNotAllowed(why) | AttachFailure::Other(why) => why,
+    };
+    let bearer = lock_manager(manager)
+        .interception_bearer(lease_id)
+        .map_err(why)?;
+    wait_for_attach(readiness, &bearer, timeout, &mut || {
+        lock_manager(manager).closed_reason(lease_id)
+    })
+    .map_err(why)
+}
+
+/// Waits in short slices and asks `closed` after each, so a browser that ends during the wait ends
+/// it at once. A worker that attached but stays without incognito access for `INCOGNITO_SETTLE`
+/// fails the wait early: its probe has finished, and the seed did not take effect.
+fn wait_for_attach(
+    readiness: &ReadinessRegistry,
+    bearer: &str,
+    timeout: Duration,
+    closed: &mut dyn FnMut() -> Option<String>,
+) -> Result<BearerReadiness, AttachFailure> {
+    const SLICE: Duration = Duration::from_millis(250);
+    const INCOGNITO_SETTLE: Duration = Duration::from_secs(3);
+    let deadline = Instant::now() + timeout;
+    let mut without_incognito_since: Option<Instant> = None;
+    loop {
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(SLICE);
+        if let Some(state) = readiness.wait_attached(bearer, slice) {
+            return Ok(state);
+        }
+        if let Some(why) = closed() {
+            return Err(AttachFailure::Other(why));
+        }
+        let status = readiness.status(bearer);
+        let attached_without_incognito = status
+            .as_ref()
+            .is_some_and(|s| s.connected && s.attached && !s.incognito_allowed);
+        if attached_without_incognito {
+            let since = *without_incognito_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= INCOGNITO_SETTLE || Instant::now() >= deadline {
+                return Err(AttachFailure::IncognitoNotAllowed(
+                    "the extension worker reported isAllowedIncognitoAccess() = false".to_string(),
+                ));
+            }
+        } else {
+            without_incognito_since = None;
+        }
+        if Instant::now() >= deadline {
+            let why = match status {
+                None => "the extension worker never connected to the daemon",
+                Some(state) if !state.connected => "the extension worker's connection closed",
+                Some(_) => "the extension worker reported attached = false",
+            };
+            return Err(AttachFailure::Other(format!(
+                "{why} within {:.1} s",
+                timeout.as_secs_f32()
+            )));
+        }
+    }
+}
+
+/// Opens the start URL that the launch held back until interception was ready (defect B2). Refused
+/// unless [`await_interception`] succeeded; does nothing if there is none, or if it was already
+/// opened. Returns the URL it opened. The browser's answer is awaited without the manager's lock.
+pub fn open_deferred_start_url(
+    manager: &std::sync::Mutex<BrowserProcessManager>,
+    lease_id: &BrowserLeaseId,
+) -> Result<Option<String>, String> {
+    let taken = lock_manager(manager).take_deferred_start_url(lease_id)?;
+    let Some((url, opener)) = taken else {
+        return Ok(None);
+    };
+    opener.open(manager, lease_id, &url)?;
+    Ok(Some(url))
+}
+
 /// An interception state change that the runtime logs and audits once (see
 /// `BrowserProcessManager::poll_interception`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -909,15 +1221,19 @@ pub struct InterceptionTransition {
     pub degraded: bool,
 }
 
-/// Opens a lease's deferred start URL once its interception is ready. Injectable for tests.
+/// Opens a lease's deferred start URL once its interception is ready. Called without the manager's
+/// lock. Injectable for tests.
 pub trait StartUrlOpener: Send + Sync {
     fn open(
         &self,
-        manager: &mut BrowserProcessManager,
+        manager: &std::sync::Mutex<BrowserProcessManager>,
         lease_id: &BrowserLeaseId,
         url: &str,
     ) -> Result<(), String>;
 }
+
+/// A start URL that was held back, and what opens it.
+type DeferredStartUrl = (String, Arc<dyn StartUrlOpener>);
 
 /// Opens the URL in a new tab over CDP: `Target.createTarget` on the daemon's pipe in pipe mode,
 /// `PUT /json/new` on the loopback DevTools port in port mode.
@@ -926,11 +1242,12 @@ pub struct CdpStartUrlOpener;
 impl StartUrlOpener for CdpStartUrlOpener {
     fn open(
         &self,
-        manager: &mut BrowserProcessManager,
+        manager: &std::sync::Mutex<BrowserProcessManager>,
         lease_id: &BrowserLeaseId,
         url: &str,
     ) -> Result<(), String> {
-        match manager.lease_has_cdp_pipes(lease_id) {
+        let has_pipes = lock_manager(manager).lease_has_cdp_pipes(lease_id);
+        match has_pipes {
             None => Err("lease not found".to_string()),
             Some(true) => {
                 let request = serde_json::json!({
@@ -939,9 +1256,9 @@ impl StartUrlOpener for CdpStartUrlOpener {
                     "params": {"url": url},
                 })
                 .to_string();
-                let result = manager
-                    .daemon_cdp_round_trip(lease_id, &request, START_URL_OPEN_TIMEOUT)
-                    .map_err(|e| e.to_string())?;
+                let result =
+                    round_trip_shared(manager, lease_id, &request, START_URL_OPEN_TIMEOUT, false)
+                        .map_err(|e| e.to_string())?;
                 let id = serde_json::Number::from(START_URL_CDP_ID);
                 let reply = result
                     .messages
@@ -954,7 +1271,7 @@ impl StartUrlOpener for CdpStartUrlOpener {
                 }
             }
             Some(false) => {
-                let endpoint = manager
+                let endpoint = lock_manager(manager)
                     .lease_cdp_endpoint(lease_id)
                     .flatten()
                     .ok_or("the lease has no CDP endpoint")?;
@@ -1014,6 +1331,17 @@ pub struct LeaseSnapshot {
     pub start_url: Option<String>,
 }
 
+/// What a launch needs of the manager, copied out of it: a launch takes long (the containment
+/// probe, the CDP discovery), so it runs without the manager's lock.
+#[derive(Clone)]
+pub struct BrowserLauncher {
+    clock: Arc<dyn Clock>,
+    spawner: Arc<dyn ChildSpawner>,
+    sign_proxy_path: Option<PathBuf>,
+    containment: ContainmentPolicy,
+    launched: &'static Launched,
+}
+
 pub struct BrowserProcessManager {
     leases: HashMap<BrowserLeaseId, BrowserLease>,
     clock: Arc<dyn Clock>,
@@ -1030,97 +1358,17 @@ pub struct BrowserProcessManager {
     launched: &'static Launched,
 }
 
-#[allow(dead_code)]
-impl BrowserProcessManager {
-    #[cfg(test)]
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
-        Self {
-            leases: HashMap::new(),
-            clock,
-            sigterm_timeout: DEFAULT_SIGTERM_TIMEOUT,
-            sigkill_timeout: DEFAULT_SIGKILL_TIMEOUT,
-            spawner: Arc::new(FakeSpawner),
-            start_url_opener: Arc::new(CdpStartUrlOpener),
-            sign_proxy_path: Some(tests::test_sign_proxy_path()),
-            containment: ContainmentPolicy::Off,
-            launched: Launched::for_test(),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn with_spawner(clock: Arc<dyn Clock>, spawner: Arc<dyn ChildSpawner>) -> Self {
-        Self {
-            leases: HashMap::new(),
-            clock,
-            sigterm_timeout: DEFAULT_SIGTERM_TIMEOUT,
-            sigkill_timeout: DEFAULT_SIGKILL_TIMEOUT,
-            spawner,
-            start_url_opener: Arc::new(CdpStartUrlOpener),
-            sign_proxy_path: Some(tests::test_sign_proxy_path()),
-            containment: ContainmentPolicy::Off,
-            launched: Launched::for_test(),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn with_timeouts(
-        clock: Arc<dyn Clock>,
-        sigterm_timeout: Duration,
-        sigkill_timeout: Duration,
-    ) -> Self {
-        Self {
-            leases: HashMap::new(),
-            clock,
-            sigterm_timeout,
-            sigkill_timeout,
-            spawner: Arc::new(FakeSpawner),
-            start_url_opener: Arc::new(CdpStartUrlOpener),
-            sign_proxy_path: Some(tests::test_sign_proxy_path()),
-            containment: ContainmentPolicy::Off,
-            launched: Launched::for_test(),
-        }
-    }
-
-    pub fn production(clock: Arc<dyn Clock>) -> Self {
-        Self {
-            leases: HashMap::new(),
-            clock,
-            sigterm_timeout: DEFAULT_SIGTERM_TIMEOUT,
-            sigkill_timeout: DEFAULT_SIGKILL_TIMEOUT,
-            spawner: Arc::new(ProductionSpawner),
-            start_url_opener: Arc::new(CdpStartUrlOpener),
-            sign_proxy_path: None,
-            containment: ContainmentPolicy::Auto,
-            launched: &LAUNCHED,
-        }
-    }
-
+impl BrowserLauncher {
+    /// Start a browser. `cancelled` is asked before the spawn and while its CDP endpoint is
+    /// awaited; once it says so, the launch ends with [`LaunchError::Cancelled`] and leaves
+    /// nothing behind.
     pub fn launch(
-        &mut self,
-        config: &BrowserConfig,
-        profile_id: ProfileId,
-    ) -> Result<BrowserLeaseId, LaunchError> {
-        let lease_id = self.launch_pending(config, profile_id)?;
-        let session_ttl = clamp_ttl(config.ttl);
-        self.activate_after_assertion(&lease_id, session_ttl)
-            .map_err(|e| LaunchError::SpawnFailed(format!("immediate activation failed: {}", e)))?;
-        Ok(lease_id)
-    }
-
-    pub fn launch_pending(
-        &mut self,
-        config: &BrowserConfig,
-        profile_id: ProfileId,
-    ) -> Result<BrowserLeaseId, LaunchError> {
-        self.launch_pending_with_agent_endpoint(config, profile_id, None)
-    }
-
-    pub fn launch_pending_with_agent_endpoint(
-        &mut self,
+        &self,
         config: &BrowserConfig,
         profile_id: ProfileId,
         agent_endpoint: Option<&AgentEndpointMetadata>,
-    ) -> Result<BrowserLeaseId, LaunchError> {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<BrowserLease, LaunchError> {
         config
             .hardening()
             .validate()
@@ -1285,6 +1533,10 @@ impl BrowserProcessManager {
             needs_dev_shm,
         );
 
+        if cancelled() {
+            return Err(LaunchError::Cancelled);
+        }
+
         let (cdp_pipes, mut child, cdp_endpoint_url) = if is_port_mode {
             let mut child = spawn_browser_port_mode(config, &profile_dir, &containment)?;
             self.launched.add(child.id());
@@ -1294,6 +1546,7 @@ impl BrowserProcessManager {
             let discovered = if config.cdp_port > 0 {
                 await_owned_cdp_endpoint(
                     &mut child,
+                    cancelled,
                     config.cdp_port,
                     config.target_uid,
                     None,
@@ -1302,6 +1555,7 @@ impl BrowserProcessManager {
             } else {
                 discover_cdp_endpoint_with_child(
                     &mut child,
+                    cancelled,
                     &profile,
                     config.target_uid,
                     Duration::from_secs(30),
@@ -1309,6 +1563,7 @@ impl BrowserProcessManager {
                 .and_then(|(port, path)| {
                     await_owned_cdp_endpoint(
                         &mut child,
+                        cancelled,
                         port,
                         config.target_uid,
                         Some(&path),
@@ -1378,12 +1633,13 @@ impl BrowserProcessManager {
                 );
             }
         }
-        let proc_identity = read_process_identity(pid).ok_or_else(|| {
-            LaunchError::SpawnFailed(format!(
+        let Some(proc_identity) = read_process_identity(pid) else {
+            terminate_failed_browser_spawn(&mut child);
+            return Err(LaunchError::SpawnFailed(format!(
                 "failed to read identity of spawned pid {} (cgroup/start_time unavailable)",
                 pid
-            ))
-        })?;
+            )));
+        };
 
         if !proc_identity.is_valid() {
             let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
@@ -1409,7 +1665,10 @@ impl BrowserProcessManager {
             ttl_monotonic_secs: login_clamped.as_secs(),
         };
 
-        write_manifest_atomic(&lease_dir, &runtime_dir, &manifest)?;
+        if let Err(e) = write_manifest_atomic(&lease_dir, &runtime_dir, &manifest) {
+            terminate_failed_browser_spawn(&mut child);
+            return Err(e);
+        }
 
         let (daemon_endpoints, consumed_pipes) = if let Some(cdp) = cdp_pipes {
             let endpoints = DaemonCdpEndpoints {
@@ -1422,13 +1681,14 @@ impl BrowserProcessManager {
         };
 
         let lease = BrowserLease {
-            id: lease_id.clone(),
+            id: lease_id,
             profile_id,
             state: LeaseState::AuthenticationPending,
             manifest,
             login_deadline,
             ttl_deadline: login_deadline,
             child: Some(child),
+            launching: true,
             runtime_dir_handle: Some(lease_dir),
             cdp: daemon_endpoints,
             cdp_buffer: VecDeque::new(),
@@ -1457,10 +1717,125 @@ impl BrowserProcessManager {
             consumed.daemon_from_browser_read = -1;
         }
 
-        self.leases.insert(lease_id.clone(), lease);
         dir_guard.disarm();
 
+        Ok(lease)
+    }
+}
+
+#[allow(dead_code)]
+impl BrowserProcessManager {
+    #[cfg(test)]
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            leases: HashMap::new(),
+            clock,
+            sigterm_timeout: DEFAULT_SIGTERM_TIMEOUT,
+            sigkill_timeout: DEFAULT_SIGKILL_TIMEOUT,
+            spawner: Arc::new(FakeSpawner),
+            start_url_opener: Arc::new(CdpStartUrlOpener),
+            sign_proxy_path: Some(tests::test_sign_proxy_path()),
+            containment: ContainmentPolicy::Off,
+            launched: Launched::for_test(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_spawner(clock: Arc<dyn Clock>, spawner: Arc<dyn ChildSpawner>) -> Self {
+        Self {
+            leases: HashMap::new(),
+            clock,
+            sigterm_timeout: DEFAULT_SIGTERM_TIMEOUT,
+            sigkill_timeout: DEFAULT_SIGKILL_TIMEOUT,
+            spawner,
+            start_url_opener: Arc::new(CdpStartUrlOpener),
+            sign_proxy_path: Some(tests::test_sign_proxy_path()),
+            containment: ContainmentPolicy::Off,
+            launched: Launched::for_test(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_timeouts(
+        clock: Arc<dyn Clock>,
+        sigterm_timeout: Duration,
+        sigkill_timeout: Duration,
+    ) -> Self {
+        Self {
+            leases: HashMap::new(),
+            clock,
+            sigterm_timeout,
+            sigkill_timeout,
+            spawner: Arc::new(FakeSpawner),
+            start_url_opener: Arc::new(CdpStartUrlOpener),
+            sign_proxy_path: Some(tests::test_sign_proxy_path()),
+            containment: ContainmentPolicy::Off,
+            launched: Launched::for_test(),
+        }
+    }
+
+    pub fn production(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            leases: HashMap::new(),
+            clock,
+            sigterm_timeout: DEFAULT_SIGTERM_TIMEOUT,
+            sigkill_timeout: DEFAULT_SIGKILL_TIMEOUT,
+            spawner: Arc::new(ProductionSpawner),
+            start_url_opener: Arc::new(CdpStartUrlOpener),
+            sign_proxy_path: None,
+            containment: ContainmentPolicy::Auto,
+            launched: &LAUNCHED,
+        }
+    }
+
+    pub fn launch(
+        &mut self,
+        config: &BrowserConfig,
+        profile_id: ProfileId,
+    ) -> Result<BrowserLeaseId, LaunchError> {
+        let lease_id = self.launch_pending(config, profile_id)?;
+        let session_ttl = clamp_ttl(config.ttl);
+        self.activate_after_assertion(&lease_id, session_ttl)
+            .map_err(|e| LaunchError::SpawnFailed(format!("immediate activation failed: {}", e)))?;
         Ok(lease_id)
+    }
+
+    pub fn launch_pending(
+        &mut self,
+        config: &BrowserConfig,
+        profile_id: ProfileId,
+    ) -> Result<BrowserLeaseId, LaunchError> {
+        self.launch_pending_with_agent_endpoint(config, profile_id, None)
+    }
+
+    pub fn launch_pending_with_agent_endpoint(
+        &mut self,
+        config: &BrowserConfig,
+        profile_id: ProfileId,
+        agent_endpoint: Option<&AgentEndpointMetadata>,
+    ) -> Result<BrowserLeaseId, LaunchError> {
+        let mut lease = self
+            .launcher()
+            .launch(config, profile_id, agent_endpoint, &|| false)?;
+        lease.launching = false;
+        Ok(self.adopt(lease))
+    }
+
+    pub fn launcher(&self) -> BrowserLauncher {
+        BrowserLauncher {
+            clock: self.clock.clone(),
+            spawner: self.spawner.clone(),
+            sign_proxy_path: self.sign_proxy_path.clone(),
+            containment: self.containment.clone(),
+            launched: self.launched,
+        }
+    }
+
+    /// Take over a browser that [`BrowserLauncher::launch`] started.
+    pub fn adopt(&mut self, lease: BrowserLease) -> BrowserLeaseId {
+        let lease_id = lease.id.clone();
+        self.leases.insert(lease_id.clone(), lease);
+        lease_id
     }
 
     pub fn activate_after_assertion(
@@ -1543,199 +1918,30 @@ impl BrowserProcessManager {
         &mut self,
         lease_id: &BrowserLeaseId,
     ) -> Result<TerminateResult, TransitionError> {
-        let entry = self
+        let timeouts = self.stop_timeouts();
+        let lease = self
             .leases
             .get_mut(lease_id)
             .ok_or(TransitionError::NotFound)?;
+        let mut results = stop_browsers([lease], timeouts);
+        Ok(results.remove(0))
+    }
 
-        let child = match entry.child.as_mut() {
-            Some(c) => c,
-            None => {
-                return Ok(TerminateResult {
-                    exit_status: None,
-                    sigkill_sent: false,
-                    elapsed: Duration::ZERO,
-                });
-            }
-        };
-
-        let pid = child.id();
-
-        if child_state(pid) == ChildState::Gone {
-            entry.child = None;
-            entry.cdp = None;
-            return Ok(TerminateResult {
-                exit_status: None,
-                sigkill_sent: false,
-                elapsed: Duration::ZERO,
-            });
+    /// How long [`stop_browsers`] gives a browser.
+    pub fn stop_timeouts(&self) -> StopTimeouts {
+        StopTimeouts {
+            sigterm: self.sigterm_timeout,
+            sigkill: self.sigkill_timeout,
         }
-
-        let pgid = entry.manifest.pgid;
-        let start = Instant::now();
-
-        signal_process_group(pgid, libc::SIGTERM);
-
-        let sigterm_deadline = start + self.sigterm_timeout;
-        let mut exit_status = None;
-
-        loop {
-            let mut status: libc::c_int = 0;
-            let ret = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
-            if ret > 0 {
-                exit_status = decode_wait_status(status);
-                break;
-            }
-            if ret < 0 {
-                break;
-            }
-            if Instant::now() >= sigterm_deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        let mut sigkill_sent = false;
-
-        if exit_status.is_none() {
-            if child_state(pid) != ChildState::Gone {
-                signal_process_group(pgid, libc::SIGKILL);
-                // Also kill all descendants explicitly, in case they're in a different
-                // process group or have been reparented (e.g., Chrome's zygote process)
-                kill_descendants(pid, libc::SIGKILL);
-            }
-            sigkill_sent = true;
-
-            let sigkill_deadline = Instant::now() + self.sigkill_timeout;
-            loop {
-                let mut status: libc::c_int = 0;
-                let ret = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
-                if ret > 0 {
-                    exit_status = decode_wait_status(status);
-                    break;
-                }
-                if ret < 0 {
-                    break;
-                }
-                if Instant::now() >= sigkill_deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
-
-        entry.child = None;
-        entry.cdp = None;
-
-        Ok(TerminateResult {
-            exit_status,
-            sigkill_sent,
-            elapsed: start.elapsed(),
-        })
     }
 
     pub fn cleanup(&mut self, lease_id: &BrowserLeaseId) -> Result<CleanupSafety, TransitionError> {
-        let entry = self.leases.get(lease_id).ok_or(TransitionError::NotFound)?;
-
-        let manifest = &entry.manifest;
-        let profile_dir = &manifest.profile_dir;
-        let runtime_dir = &manifest.runtime_dir;
-        let expected_fp = &manifest.profile_fingerprint;
-        let expected_pid = manifest.pid;
-        let expected_identity = &manifest.process_identity;
-
-        if let Some(mismatch) = check_identity_mismatch(expected_pid, expected_identity) {
-            return quarantine_runtime_dir(runtime_dir, &mismatch);
-        }
-
-        let profile_safety = verify_path_safety(profile_dir, expected_fp);
-        if !matches!(profile_safety, CleanupSafety::Clean) {
-            return quarantine_runtime_dir(
-                runtime_dir,
-                "profile directory fingerprint mismatch or symlink detected",
-            );
-        }
-
-        let runtime_meta = match fs::symlink_metadata(runtime_dir) {
-            Ok(m) => m,
-            Err(_) => return Ok(CleanupSafety::Clean),
-        };
-        if runtime_meta.file_type().is_symlink() {
-            return quarantine_runtime_dir(runtime_dir, "runtime dir is a symlink");
-        }
-
-        let parent = runtime_dir.parent().unwrap_or(Path::new("/tmp"));
-        let parent_fd = match open_dir_fd(parent) {
-            Ok(fd) => fd,
-            Err(_) => {
-                return quarantine_runtime_dir(runtime_dir, "failed to open parent directory");
-            }
-        };
-
-        let parent_safe = verify_dir_fd_identity(parent_fd, parent);
-        if !parent_safe {
-            unsafe { libc::close(parent_fd) };
-            return quarantine_runtime_dir(runtime_dir, "parent directory identity mismatch");
-        }
-
-        let dir_name = runtime_dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let q_name = generate_quarantine_name(&dir_name);
-
-        let c_old = match CString::new(dir_name.as_bytes()) {
-            Ok(c) => c,
-            Err(_) => {
-                unsafe { libc::close(parent_fd) };
-                return quarantine_runtime_dir(runtime_dir, "invalid dir name");
-            }
-        };
-        let c_new = match CString::new(q_name.as_bytes()) {
-            Ok(c) => c,
-            Err(_) => {
-                unsafe { libc::close(parent_fd) };
-                return quarantine_runtime_dir(runtime_dir, "invalid quarantine name");
-            }
-        };
-
-        let rename_ret =
-            unsafe { libc::renameat(parent_fd, c_old.as_ptr(), parent_fd, c_new.as_ptr()) };
-        unsafe { libc::close(parent_fd) };
-
-        if rename_ret != 0 {
-            return Ok(CleanupSafety::Failed {
-                reason: format!(
-                    "failed to rename runtime dir to quarantine: {}",
-                    io::Error::last_os_error()
-                ),
-            });
-        }
-
-        let quarantine_full = parent.join(&q_name);
-        match fs::remove_dir_all(&quarantine_full) {
-            Ok(()) => Ok(CleanupSafety::Clean),
-            Err(e) => Ok(CleanupSafety::Quarantined {
-                reason: format!("quarantined but deletion failed: {}", e),
-                quarantine_path: quarantine_full,
-            }),
-        }
+        let lease = self.leases.get(lease_id).ok_or(TransitionError::NotFound)?;
+        Ok(clean_up_lease(lease))
     }
 
     pub fn remove(&mut self, lease_id: &BrowserLeaseId) -> Option<BrowserLease> {
         self.leases.remove(lease_id)
-    }
-
-    /// Attribute `lease_id` to the external principal of the session that launched it.
-    pub fn set_external_principal(
-        &mut self,
-        lease_id: &BrowserLeaseId,
-        external_principal: Option<&ExternalPrincipal>,
-    ) {
-        if let Some(lease) = self.leases.get_mut(lease_id) {
-            lease.external_principal = external_principal.cloned();
-        }
     }
 
     /// The external principal `lease_id` is attributed to, if any.
@@ -1768,130 +1974,71 @@ impl BrowserProcessManager {
         self.containment = containment;
     }
 
-    /// Blocks until the extension worker of `lease_id` said hello with `attached = true`, or
-    /// `timeout` passed (plan D6 layer 1). A launch reports success only after this returns `Ok`;
-    /// it marks the lease's interception confirmed.
-    ///
-    /// It holds the browser manager (the caller's guard) but takes only the readiness leaf lock,
-    /// which the transport's hello path also takes alone (LOCKING.md).
+    /// [`await_interception`] for a caller that owns the manager.
     pub fn await_interception(
         &mut self,
         lease_id: &BrowserLeaseId,
         readiness: &ReadinessRegistry,
         timeout: Duration,
     ) -> Result<BearerReadiness, LaunchError> {
-        let state = self
-            .wait_for_attach(lease_id, readiness, timeout)
-            .map_err(|failure| match failure {
-                AttachFailure::IncognitoNotAllowed(why) => LaunchError::IncognitoNotAllowed(why),
-                AttachFailure::Other(why) => LaunchError::InterceptionNotAttached(why),
-            })?;
-        if let Some(lease) = self.leases.get_mut(lease_id)
-            && let Some(interception) = lease.interception.as_mut()
-        {
-            interception.confirmed = true;
-            sync_cdp_endpoint_file(lease, true)?;
-        }
+        let bearer = self.interception_bearer(lease_id)?;
+        let state = wait_for_attach(readiness, &bearer, timeout, &mut || {
+            self.closed_reason(lease_id)
+        })?;
+        self.confirm_interception(lease_id)?;
         Ok(state)
     }
 
-    /// Waits up to `timeout` for a confirmed lease whose worker is reconnecting to re-attach.
-    pub fn await_reattach(
-        &mut self,
-        lease_id: &BrowserLeaseId,
-        readiness: &ReadinessRegistry,
-        timeout: Duration,
-    ) -> Result<BearerReadiness, String> {
-        self.wait_for_attach(lease_id, readiness, timeout)
-            .map_err(|failure| match failure {
-                AttachFailure::IncognitoNotAllowed(why) | AttachFailure::Other(why) => why,
-            })
-    }
-
-    /// Waits in short slices so a browser that exits during the wait ends it at once. A worker
-    /// that attached but stays without incognito access for `INCOGNITO_SETTLE` fails the wait
-    /// early: its probe has finished, and the seed did not take effect.
-    fn wait_for_attach(
-        &mut self,
-        lease_id: &BrowserLeaseId,
-        readiness: &ReadinessRegistry,
-        timeout: Duration,
-    ) -> Result<BearerReadiness, AttachFailure> {
-        const SLICE: Duration = Duration::from_millis(250);
-        const INCOGNITO_SETTLE: Duration = Duration::from_secs(3);
-        let bearer = self
-            .leases
+    fn interception_bearer(&self, lease_id: &BrowserLeaseId) -> Result<String, AttachFailure> {
+        self.leases
             .get(lease_id)
             .and_then(|lease| lease.interception.as_ref())
             .map(|interception| interception.bearer.clone())
             .ok_or_else(|| {
                 AttachFailure::Other("the lease was launched without the extension".to_string())
-            })?;
-        let deadline = Instant::now() + timeout;
-        let mut without_incognito_since: Option<Instant> = None;
-        loop {
-            let slice = deadline
-                .saturating_duration_since(Instant::now())
-                .min(SLICE);
-            if let Some(state) = readiness.wait_attached(&bearer, slice) {
-                return Ok(state);
-            }
-            if let Some(child) = self
-                .leases
-                .get_mut(lease_id)
-                .and_then(|lease| lease.child.as_mut())
-                && let Ok(Some(status)) = child.try_wait()
-            {
-                return Err(AttachFailure::Other(format!(
-                    "the browser exited first ({status})"
-                )));
-            }
-            let status = readiness.status(&bearer);
-            let attached_without_incognito = status
-                .as_ref()
-                .is_some_and(|s| s.connected && s.attached && !s.incognito_allowed);
-            if attached_without_incognito {
-                let since = *without_incognito_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= INCOGNITO_SETTLE || Instant::now() >= deadline {
-                    return Err(AttachFailure::IncognitoNotAllowed(
-                        "the extension worker reported isAllowedIncognitoAccess() = false"
-                            .to_string(),
-                    ));
-                }
-            } else {
-                without_incognito_since = None;
-            }
-            if Instant::now() >= deadline {
-                let why = match status {
-                    None => "the extension worker never connected to the daemon",
-                    Some(state) if !state.connected => "the extension worker's connection closed",
-                    Some(_) => "the extension worker reported attached = false",
-                };
-                return Err(AttachFailure::Other(format!(
-                    "{why} within {:.1} s",
-                    timeout.as_secs_f32()
-                )));
-            }
+            })
+    }
+
+    /// Why there is nothing left to wait for, if the browser of `lease_id` ended.
+    fn closed_reason(&mut self, lease_id: &BrowserLeaseId) -> Option<String> {
+        let Some(lease) = self
+            .leases
+            .get_mut(lease_id)
+            .filter(|lease| !lease.state.is_terminal())
+        else {
+            return Some("the browser was closed".to_string());
+        };
+        match lease.child.as_mut().map(try_reap) {
+            Some(Ok(Some(status))) => Some(format!("the browser exited first ({status})")),
+            _ => None,
         }
     }
 
-    /// Opens the start URL that the launch held back until interception was ready (defect B2).
-    /// Refused unless `await_interception` succeeded; does nothing if there is none, or if it was
-    /// already opened. Returns the URL it opened.
-    pub fn open_deferred_start_url(
+    /// The launch of `lease_id` saw its worker attach.
+    fn confirm_interception(&mut self, lease_id: &BrowserLeaseId) -> Result<(), LaunchError> {
+        if let Some(lease) = self.leases.get_mut(lease_id)
+            && let Some(interception) = lease.interception.as_mut()
+        {
+            interception.confirmed = true;
+            lease.launching = false;
+            sync_cdp_endpoint_file(lease, true)?;
+        }
+        Ok(())
+    }
+
+    /// The start URL that the launch held back until interception was ready (defect B2), and what
+    /// opens it; [`open_deferred_start_url`] uses them. Refused unless the interception was
+    /// confirmed; `None` if there is none, or if it was already taken.
+    fn take_deferred_start_url(
         &mut self,
         lease_id: &BrowserLeaseId,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<DeferredStartUrl>, String> {
         let lease = self.leases.get_mut(lease_id).ok_or("lease not found")?;
         if !lease.interception.as_ref().is_some_and(|i| i.confirmed) {
             return Err("interception is not confirmed for this lease".to_string());
         }
-        let Some(url) = lease.deferred_start_url.take() else {
-            return Ok(None);
-        };
-        let opener = self.start_url_opener.clone();
-        opener.open(self, lease_id, &url)?;
-        Ok(Some(url))
+        let url = lease.deferred_start_url.take();
+        Ok(url.map(|url| (url, self.start_url_opener.clone())))
     }
 
     /// The interception state of `lease_id` (`None` for a lease without the extension). A lease
@@ -1978,24 +2125,19 @@ impl BrowserProcessManager {
     pub fn find_live_lease_for_profile(&mut self, profile_id: &ProfileId) -> Option<LeaseSnapshot> {
         let lease_ids: Vec<BrowserLeaseId> = self.leases.keys().cloned().collect();
         for id in lease_ids {
-            let lease = self.leases.get_mut(&id)?;
+            let lease = self.leases.get(&id)?;
             if &lease.profile_id == profile_id
+                && !lease.launching
                 && matches!(
                     lease.state,
                     LeaseState::Active | LeaseState::AuthenticationPending
                 )
             {
-                if let Some(ref mut child) = lease.child {
-                    match child.try_wait() {
-                        Ok(Some(_)) => {
-                            lease.child_reaped = true;
-                            continue;
-                        }
-                        Ok(None) => {}
-                        Err(_) => {
-                            continue;
-                        }
-                    }
+                // One that ended is left to `check_exits`.
+                if let Some(child) = &lease.child
+                    && child_state(child.id()) != ChildState::Running
+                {
+                    continue;
                 }
                 if let Some(snapshot) = self.snapshot(&id) {
                     return Some(snapshot);
@@ -2005,6 +2147,8 @@ impl BrowserProcessManager {
         None
     }
 
+    /// Marks the leases whose login or session time is over as revoked. The caller takes them out
+    /// and stops their browsers.
     pub fn check_expired(&mut self) -> Vec<BrowserLeaseId> {
         let now = self.clock.now();
         let mut expired = Vec::new();
@@ -2020,14 +2164,7 @@ impl BrowserProcessManager {
         }
 
         for id in &expired {
-            let _ = self.terminate(id);
-            let _ = self.cleanup(id);
-            if let Some(entry) = self.leases.get_mut(id)
-                && matches!(
-                    entry.state,
-                    LeaseState::Active | LeaseState::AuthenticationPending
-                )
-            {
+            if let Some(entry) = self.leases.get_mut(id) {
                 entry.state = LeaseState::Revoked;
             }
         }
@@ -2068,10 +2205,6 @@ impl BrowserProcessManager {
             return false;
         }
 
-        if !cgroup_matches(&actual_identity.cgroup, &expected_identity.cgroup) {
-            return false;
-        }
-
         signal_process_group(target_pid, libc::SIGTERM);
         true
     }
@@ -2083,6 +2216,15 @@ impl BrowserProcessManager {
     /// The ids of every lease the manager holds (live or not yet removed).
     pub fn lease_ids(&self) -> Vec<BrowserLeaseId> {
         self.leases.keys().cloned().collect()
+    }
+
+    /// Those of them that belong to `profile_id`.
+    pub fn leases_of_profile(&self, profile_id: &ProfileId) -> Vec<BrowserLeaseId> {
+        self.leases
+            .values()
+            .filter(|lease| lease.profile_id == *profile_id)
+            .map(|lease| lease.id.clone())
+            .collect()
     }
 
     pub fn active_count(&self) -> usize {
@@ -2107,28 +2249,7 @@ impl BrowserProcessManager {
         request_json: &str,
         timeout: Duration,
     ) -> Result<CdpRoundTripResult, CdpError> {
-        self.round_trip(lease_id, request_json, timeout, true)
-    }
-
-    /// A round trip of the daemon's own (the start URL). The request is not checked; the messages
-    /// read still pass the filter, so its view of the extension's sessions stays complete.
-    pub fn daemon_cdp_round_trip(
-        &mut self,
-        lease_id: &BrowserLeaseId,
-        request_json: &str,
-        timeout: Duration,
-    ) -> Result<CdpRoundTripResult, CdpError> {
-        self.round_trip(lease_id, request_json, timeout, false)
-    }
-
-    fn round_trip(
-        &mut self,
-        lease_id: &BrowserLeaseId,
-        request_json: &str,
-        timeout: Duration,
-        from_agent: bool,
-    ) -> Result<CdpRoundTripResult, CdpError> {
-        let mut call = self.cdp_begin(lease_id, request_json, timeout, from_agent)?;
+        let mut call = self.cdp_begin(lease_id, request_json, timeout, true)?;
         let result = loop {
             match self.cdp_step(lease_id, &mut call) {
                 Ok(Some(result)) => break Ok(result),
@@ -2250,7 +2371,7 @@ impl BrowserProcessManager {
                 None => continue,
             };
 
-            if entry.child_reaped || entry.state.is_terminal() {
+            if entry.child_reaped || entry.launching || entry.state.is_terminal() {
                 continue;
             }
 
@@ -2259,7 +2380,7 @@ impl BrowserProcessManager {
                 None => continue,
             };
 
-            match child.try_wait() {
+            match try_reap(child) {
                 Ok(Some(status)) => {
                     let pid = entry.manifest.pid;
                     let exit_code = status.code();
@@ -2364,6 +2485,9 @@ pub fn default_runtime_root() -> (PathBuf, PathBuf) {
 ///   browser user, handed to that user (which needs root); a failed hand-over removes it again.
 ///   Parents are never created for a configured root, so a typo does not litter the disk.
 pub fn ensure_runtime_root(path: &Path, target_uid: u32, target_gid: u32) -> io::Result<()> {
+    // One launch at a time: another one must not find a root that is not handed over yet.
+    static CREATING: Mutex<()> = Mutex::new(());
+    let _creating = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
     let (default_base, default_root) = default_runtime_root();
     ensure_runtime_root_with(path, target_uid, target_gid, &default_base, &default_root)
 }
@@ -3363,8 +3487,14 @@ fn seed_incognito_access_in(
         .map_err(|e| fail("chown Default", e))
 }
 
-fn ensure_browser_running(child: &mut Child) -> Result<(), LaunchError> {
-    match child.try_wait() {
+fn ensure_browser_running(
+    child: &mut Child,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), LaunchError> {
+    if cancelled() {
+        return Err(LaunchError::Cancelled);
+    }
+    match try_reap(child) {
         Ok(Some(status)) => Err(LaunchError::BrowserExitedBeforeCdp(status.to_string())),
         Ok(None) => Ok(()),
         Err(e) => Err(LaunchError::SpawnFailed(format!(
@@ -3375,16 +3505,11 @@ fn ensure_browser_running(child: &mut Child) -> Result<(), LaunchError> {
 }
 
 fn terminate_failed_browser_spawn(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
     let pid = child.id();
-    signal_process_group(pid, libc::SIGKILL);
-    // Also kill all descendants explicitly, in case they're in a different
-    // process group or have been reparented (e.g., Chrome's zygote process)
-    kill_descendants(pid, libc::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
+    if child_state(pid) != ChildState::Gone {
+        kill_with_descendants(pid);
+        let _ = child.wait();
+    }
 }
 
 #[cfg(test)]
@@ -3431,13 +3556,14 @@ pub(crate) fn discover_cdp_endpoint(
 /// path it names; the caller verifies that the listener there is the browser's.
 fn discover_cdp_endpoint_with_child(
     child: &mut Child,
+    cancelled: &dyn Fn() -> bool,
     profile: &Dir,
     owner: u32,
     timeout: Duration,
 ) -> Result<(u16, String), LaunchError> {
     let deadline = Instant::now() + timeout;
     loop {
-        ensure_browser_running(child)?;
+        ensure_browser_running(child, cancelled)?;
         if let Ok(content) =
             profile.read_owned_file("DevToolsActivePort", owner, DEVTOOLS_ACTIVE_PORT_LIMIT)
         {
@@ -3504,6 +3630,7 @@ const CDP_OWNERSHIP_GRACE: Duration = Duration::from_secs(5);
 /// such report, so it is refused after [`CDP_OWNERSHIP_GRACE`].
 fn await_owned_cdp_endpoint(
     child: &mut Child,
+    cancelled: &dyn Fn() -> bool,
     port: u16,
     browser_uid: u32,
     reported_path: Option<&str>,
@@ -3515,7 +3642,7 @@ fn await_owned_cdp_endpoint(
     let deadline = Instant::now() + timeout;
     let mut unverifiable_since: Option<(Instant, String)> = None;
     loop {
-        ensure_browser_running(child)?;
+        ensure_browser_running(child, cancelled)?;
         match ownership(child.id(), port, browser_uid) {
             Ownership::NotListening => unverifiable_since = None,
             Ownership::Ipv6Fallback => {
@@ -3762,34 +3889,6 @@ fn parse_start_time_from_stat(stat: &str) -> Option<u64> {
     fields[19].parse::<u64>().ok()
 }
 
-fn cgroup_matches(actual: &str, expected: &str) -> bool {
-    let actual_trimmed = actual.trim();
-    let expected_trimmed = expected.trim();
-
-    if actual_trimmed.is_empty() || expected_trimmed.is_empty() {
-        return false;
-    }
-
-    let actual_scope = extract_scope(actual_trimmed);
-    let expected_scope = extract_scope(expected_trimmed);
-
-    match (actual_scope, expected_scope) {
-        (Some(a), Some(e)) => a == e,
-        _ => actual_trimmed == expected_trimmed,
-    }
-}
-
-fn extract_scope(cgroup: &str) -> Option<&str> {
-    for line in cgroup.lines() {
-        if line.contains(".scope")
-            && let Some(pos) = line.rfind('/')
-        {
-            return Some(&line[pos + 1..]);
-        }
-    }
-    None
-}
-
 /// What became of a child process. The kernel gives its PID to nobody else before it is reaped, so
 /// this needs no comparison with the process that was started: Chromium moves itself to another cgroup
 /// soon after its start. It needs no file descriptor either.
@@ -3819,6 +3918,15 @@ pub(super) fn child_state(pid: u32) -> ChildState {
     }
 }
 
+/// Reap `browser` if it ended. What it left in its process group ends first, while the group's number
+/// is still its own: a script that starts the browser can end before it.
+fn try_reap(browser: &mut Child) -> io::Result<Option<ExitStatus>> {
+    if child_state(browser.id()) == ChildState::Exited {
+        signal_process_group(browser.id(), libc::SIGKILL);
+    }
+    browser.try_wait()
+}
+
 fn check_identity_mismatch(pid: u32, expected: &ProcessIdentity) -> Option<String> {
     if !expected.is_valid() {
         return Some("expected identity is invalid".to_string());
@@ -3841,15 +3949,11 @@ fn check_identity_mismatch(pid: u32, expected: &ProcessIdentity) -> Option<Strin
         ));
     }
 
-    if actual.start_time_ticks != expected.start_time_ticks
-        || !cgroup_matches(&actual.cgroup, &expected.cgroup)
-    {
+    // Not the cgroup: Chromium moves itself to another one soon after its start.
+    if actual.start_time_ticks != expected.start_time_ticks {
         return Some(format!(
-            "process identity mismatch: expected start_time={} cgroup={}, got start_time={} cgroup={}",
-            expected.start_time_ticks,
-            expected.cgroup.trim(),
-            actual.start_time_ticks,
-            actual.cgroup.trim(),
+            "process identity mismatch: expected start_time={}, got start_time={}",
+            expected.start_time_ticks, actual.start_time_ticks,
         ));
     }
 
@@ -3860,28 +3964,25 @@ pub(super) fn signal_process_group(pgid: u32, sig: libc::c_int) {
     unsafe { libc::kill(-(pgid as i32), sig) };
 }
 
-/// Kill all descendant processes of `pid` by reading `/proc/<pid>/task/<tid>/children` recursively.
-/// This ensures that child processes (like Chrome's zygote) are killed even if they're in a
-/// different process group or have been reparented.
-pub(super) fn kill_descendants(pid: u32, sig: libc::c_int) {
-    let mut stack = vec![pid];
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(pid);
-
-    while let Some(parent) = stack.pop() {
-        // Try to read children from /proc/<pid>/task/<tid>/children
-        let children_path = format!("/proc/{}/task/{}/children", parent, parent);
-        if let Ok(content) = fs::read_to_string(&children_path) {
-            for child_str in content.split_whitespace() {
-                if let Ok(child_pid) = child_str.parse::<u32>()
-                    && visited.insert(child_pid)
-                {
-                    // Send signal to this child
-                    unsafe { libc::kill(child_pid as i32, sig) };
-                    stack.push(child_pid);
+/// SIGKILL `pid`, its process group and all its descendants, which can be in a different process
+/// group (Chrome's zygote). They are read from `/proc/<pid>/task/<tid>/children` before any of them
+/// is killed: the children of a dead process are no longer listed.
+pub(super) fn kill_with_descendants(pid: u32) {
+    let mut found = vec![pid];
+    let mut next = 0;
+    while let Some(parent) = found.get(next).copied() {
+        next += 1;
+        if let Ok(content) = fs::read_to_string(format!("/proc/{parent}/task/{parent}/children")) {
+            for child in content.split_whitespace().filter_map(|c| c.parse().ok()) {
+                if !found.contains(&child) {
+                    found.push(child);
                 }
             }
         }
+    }
+    signal_process_group(pid, libc::SIGKILL);
+    for pid in found {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
 }
 
@@ -3916,10 +4017,7 @@ fn verify_path_safety(path: &Path, expected_fp: &ProfileFingerprint) -> CleanupS
     CleanupSafety::Clean
 }
 
-fn quarantine_runtime_dir(
-    runtime_dir: &Path,
-    reason: &str,
-) -> Result<CleanupSafety, TransitionError> {
+fn quarantine_runtime_dir(runtime_dir: &Path, reason: &str) -> CleanupSafety {
     let parent = runtime_dir.parent().unwrap_or(Path::new("/tmp"));
     let dir_name = runtime_dir
         .file_name()
@@ -3930,17 +4028,17 @@ fn quarantine_runtime_dir(
     let q_path = parent.join(&q_name);
 
     match fs::rename(runtime_dir, &q_path) {
-        Ok(()) => Ok(CleanupSafety::Quarantined {
+        Ok(()) => CleanupSafety::Quarantined {
             reason: reason.to_string(),
             quarantine_path: q_path,
-        }),
-        Err(_) => Ok(CleanupSafety::Failed {
+        },
+        Err(_) => CleanupSafety::Failed {
             reason: format!(
                 "failed to quarantine runtime dir at {}: {}",
                 runtime_dir.display(),
                 reason
             ),
-        }),
+        },
     }
 }
 
@@ -5025,44 +5123,6 @@ mod tests {
     fn test_parse_start_time_invalid() {
         assert!(parse_start_time_from_stat("").is_none());
         assert!(parse_start_time_from_stat("garbage").is_none());
-    }
-
-    #[test]
-    fn test_cgroup_matches_identical() {
-        assert!(cgroup_matches(
-            "0::/user.slice/user-1000.slice/session-1.scope",
-            "0::/user.slice/user-1000.slice/session-1.scope"
-        ));
-    }
-
-    #[test]
-    fn test_cgroup_matches_same_scope() {
-        let a = "0::/user.slice/session-1.scope";
-        let b = "1:name=systemd:/user.slice/session-1.scope";
-        assert!(cgroup_matches(a, b));
-    }
-
-    #[test]
-    fn test_cgroup_matches_different_scope() {
-        let a = "0::/user.slice/session-1.scope";
-        let b = "0::/user.slice/session-2.scope";
-        assert!(!cgroup_matches(a, b));
-    }
-
-    #[test]
-    fn test_cgroup_matches_empty_rejected() {
-        assert!(!cgroup_matches("", ""));
-        assert!(!cgroup_matches("0::/scope", ""));
-        assert!(!cgroup_matches("", "0::/scope"));
-    }
-
-    #[test]
-    fn test_extract_scope() {
-        assert_eq!(
-            extract_scope("0::/user.slice/session-1.scope"),
-            Some("session-1.scope")
-        );
-        assert_eq!(extract_scope("no-scope-here"), None);
     }
 
     #[test]
@@ -6318,6 +6378,86 @@ mod tests {
         assert_eq!(child_state(pid), ChildState::Gone);
         // Not a child.
         assert_eq!(child_state(1), ChildState::Gone);
+    }
+
+    /// A lease whose browser is started by a script that ends before it, and the PID of that browser,
+    /// which ignores SIGTERM.
+    fn launch_with_a_script(mgr: &mut BrowserProcessManager, dir: &Path, script: &str) -> u32 {
+        let mut config = test_config(dir);
+        config.executable = dir.join("browser");
+        let started = dir.join("started");
+        let source = format!(
+            "#!/bin/sh\n(trap '' TERM; exec sleep 60) & echo $! >'{0}.new'; mv '{0}.new' '{0}'; {script}\n",
+            started.display()
+        );
+        fs::write(&config.executable, source).unwrap();
+        fs::set_permissions(&config.executable, fs::Permissions::from_mode(0o755)).unwrap();
+        mgr.launch(&config, test_profile_id()).unwrap();
+        while !started.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pid = fs::read_to_string(started).unwrap();
+        pid.trim().parse().unwrap()
+    }
+
+    fn assert_ends(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z ")) {
+            assert!(Instant::now() < deadline, "the browser runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_browser_ends_with_the_script_that_started_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let browser = launch_with_a_script(&mut mgr, dir.path(), "exit 3");
+        let exits = loop {
+            let exits = mgr.check_exits();
+            if !exits.is_empty() {
+                break exits;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(exits[0].exit_code, Some(3));
+        assert_ends(browser);
+    }
+
+    #[test]
+    fn a_browser_ends_with_its_script_while_the_launch_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let browser = launch_with_a_script(&mut mgr, dir.path(), "exit 3");
+        let lease_id = mgr.lease_ids().remove(0);
+        let reason = loop {
+            if let Some(reason) = mgr.closed_reason(&lease_id) {
+                break reason;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(reason.contains("the browser exited first"), "{reason}");
+        assert_ends(browser);
+    }
+
+    #[test]
+    fn a_browser_is_terminated_after_the_script_that_started_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        for frozen in [false, true] {
+            let browser = launch_with_a_script(&mut mgr, dir.path(), "wait");
+            if frozen {
+                unsafe { libc::kill(browser as i32, libc::SIGSTOP) };
+            }
+            let lease_id = mgr.lease_ids().remove(0);
+            let result = mgr.terminate(&lease_id).unwrap();
+            // The script ended at SIGTERM.
+            assert!(result.exit_status.unwrap().code().is_none());
+            assert!(result.sigkill_sent);
+            assert_ends(browser);
+            mgr.remove(&lease_id);
+            fs::remove_file(dir.path().join("started")).unwrap();
+        }
     }
 
     /// As Chromium does in a systemd session, soon after its start.
@@ -7953,8 +8093,13 @@ mod tests {
 
         let profile = Dir::open_path(&profile_dir).unwrap();
         let uid = unsafe { libc::geteuid() };
-        let result =
-            discover_cdp_endpoint_with_child(&mut child, &profile, uid, Duration::from_secs(5));
+        let result = discover_cdp_endpoint_with_child(
+            &mut child,
+            &|| false,
+            &profile,
+            uid,
+            Duration::from_secs(5),
+        );
         assert!(matches!(
             result,
             Err(LaunchError::BrowserExitedBeforeCdp(_))
@@ -7975,8 +8120,13 @@ mod tests {
         let profile = Dir::open_path(&profile_dir).unwrap();
         let mut child = Command::new("sleep").arg("5").spawn().unwrap();
         let uid = unsafe { libc::geteuid() };
-        let result =
-            discover_cdp_endpoint_with_child(&mut child, &profile, uid, Duration::from_millis(300));
+        let result = discover_cdp_endpoint_with_child(
+            &mut child,
+            &|| false,
+            &profile,
+            uid,
+            Duration::from_millis(300),
+        );
         let _ = child.kill();
         let _ = child.wait();
         assert!(
@@ -7992,9 +8142,14 @@ mod tests {
         )
         .unwrap();
         let mut child = Command::new("sleep").arg("5").spawn().unwrap();
-        let err =
-            discover_cdp_endpoint_with_child(&mut child, &profile, uid, Duration::from_secs(2))
-                .unwrap_err();
+        let err = discover_cdp_endpoint_with_child(
+            &mut child,
+            &|| false,
+            &profile,
+            uid,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
         let _ = child.kill();
         let _ = child.wait();
         assert!(!err.to_string().contains("root:x"), "{err}");
@@ -8005,7 +8160,8 @@ mod tests {
         let mut child = Command::new("/bin/false").spawn().unwrap();
         let started = Instant::now();
         let uid = unsafe { libc::geteuid() };
-        let result = await_owned_cdp_endpoint(&mut child, 1, uid, None, Duration::from_secs(5));
+        let result =
+            await_owned_cdp_endpoint(&mut child, &|| false, 1, uid, None, Duration::from_secs(5));
         assert!(matches!(
             result,
             Err(LaunchError::BrowserExitedBeforeCdp(_))
@@ -8080,7 +8236,14 @@ mod tests {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let uid = unsafe { libc::geteuid() };
         let started = Instant::now();
-        let result = await_owned_cdp_endpoint(&mut child, port, uid, None, Duration::from_secs(30));
+        let result = await_owned_cdp_endpoint(
+            &mut child,
+            &|| false,
+            port,
+            uid,
+            None,
+            Duration::from_secs(30),
+        );
         stop(child);
         match result {
             Err(LaunchError::CdpEndpointNotOwned { port: p, reason }) => {
@@ -8100,8 +8263,14 @@ mod tests {
         let port = foreign.local_addr().unwrap().port();
         serve_json_version(foreign, format!("ws://127.0.0.1:{port}{GUID_A}"));
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let result =
-            await_owned_cdp_endpoint(&mut child, port, uid, Some(GUID_A), Duration::from_secs(5));
+        let result = await_owned_cdp_endpoint(
+            &mut child,
+            &|| false,
+            port,
+            uid,
+            Some(GUID_A),
+            Duration::from_secs(5),
+        );
         stop(child);
         assert!(
             matches!(result, Err(LaunchError::CdpEndpointNotOwned { .. })),
@@ -8155,8 +8324,14 @@ mod tests {
         let mut child = browser_holding(&listener);
         serve_json_version(listener, format!("ws://127.0.0.1:{port}{GUID_B}"));
         let uid = unsafe { libc::geteuid() };
-        let result =
-            await_owned_cdp_endpoint(&mut child, port, uid, Some(GUID_A), Duration::from_secs(5));
+        let result = await_owned_cdp_endpoint(
+            &mut child,
+            &|| false,
+            port,
+            uid,
+            Some(GUID_A),
+            Duration::from_secs(5),
+        );
         stop(child);
         match result {
             Err(LaunchError::CdpEndpointNotOwned { reason, .. }) => {
@@ -8186,8 +8361,14 @@ mod tests {
                 .replace("{GUID_A}", GUID_A);
             let mut child = browser_holding(&listener);
             serve_json_version(listener, served.clone());
-            let result =
-                await_owned_cdp_endpoint(&mut child, port, uid, reported, Duration::from_secs(5));
+            let result = await_owned_cdp_endpoint(
+                &mut child,
+                &|| false,
+                port,
+                uid,
+                reported,
+                Duration::from_secs(5),
+            );
             stop(child);
             assert!(
                 matches!(result, Err(LaunchError::CdpEndpointNotOwned { .. })),
@@ -8214,12 +8395,23 @@ mod tests {
         .unwrap();
         let profile = Dir::open_path(dir.path()).unwrap();
         let uid = unsafe { libc::geteuid() };
-        let (port, path) =
-            discover_cdp_endpoint_with_child(&mut child, &profile, uid, Duration::from_secs(2))
-                .unwrap();
+        let (port, path) = discover_cdp_endpoint_with_child(
+            &mut child,
+            &|| false,
+            &profile,
+            uid,
+            Duration::from_secs(2),
+        )
+        .unwrap();
         assert_eq!(port, foreign_port);
-        let result =
-            await_owned_cdp_endpoint(&mut child, port, uid, Some(&path), Duration::from_secs(5));
+        let result = await_owned_cdp_endpoint(
+            &mut child,
+            &|| false,
+            port,
+            uid,
+            Some(&path),
+            Duration::from_secs(5),
+        );
         stop(child);
         drop(own);
         assert!(
@@ -8237,7 +8429,14 @@ mod tests {
         let url = format!("ws://127.0.0.1:{port}{GUID_A}");
         serve_json_version(listener, url.clone());
         let uid = unsafe { libc::geteuid() };
-        let result = await_owned_cdp_endpoint(&mut child, port, uid, None, Duration::from_secs(5));
+        let result = await_owned_cdp_endpoint(
+            &mut child,
+            &|| false,
+            port,
+            uid,
+            None,
+            Duration::from_secs(5),
+        );
         stop(child);
         assert_eq!(result.unwrap(), url);
     }
@@ -8260,17 +8459,23 @@ mod tests {
         .unwrap();
         let profile = Dir::open_path(dir.path()).unwrap();
         let uid = unsafe { libc::geteuid() };
-        let result =
-            discover_cdp_endpoint_with_child(&mut child, &profile, uid, Duration::from_secs(2))
-                .and_then(|(p, path)| {
-                    await_owned_cdp_endpoint(
-                        &mut child,
-                        p,
-                        uid,
-                        Some(&path),
-                        Duration::from_secs(5),
-                    )
-                });
+        let result = discover_cdp_endpoint_with_child(
+            &mut child,
+            &|| false,
+            &profile,
+            uid,
+            Duration::from_secs(2),
+        )
+        .and_then(|(p, path)| {
+            await_owned_cdp_endpoint(
+                &mut child,
+                &|| false,
+                p,
+                uid,
+                Some(&path),
+                Duration::from_secs(5),
+            )
+        });
         stop(child);
         assert_eq!(result.unwrap(), url);
     }
@@ -8291,7 +8496,14 @@ mod tests {
         let mut child = browser_holding(&listener);
         let uid = unsafe { libc::geteuid() };
         let started = Instant::now();
-        let result = await_owned_cdp_endpoint(&mut child, port, uid, None, Duration::from_secs(30));
+        let result = await_owned_cdp_endpoint(
+            &mut child,
+            &|| false,
+            port,
+            uid,
+            None,
+            Duration::from_secs(30),
+        );
         stop(child);
         match result {
             Err(LaunchError::CdpEndpointNotOwned { reason, .. }) => {
@@ -9817,7 +10029,7 @@ mod tests {
     impl StartUrlOpener for RecordingOpener {
         fn open(
             &self,
-            _manager: &mut BrowserProcessManager,
+            _manager: &std::sync::Mutex<BrowserProcessManager>,
             _lease_id: &BrowserLeaseId,
             url: &str,
         ) -> Result<(), String> {
@@ -9882,6 +10094,17 @@ mod tests {
         }
     }
 
+    /// [`open_deferred_start_url`] for a manager without a lock; the opener does not use it.
+    fn open_start_url(launch: &mut InterceptedLaunch) -> Result<Option<String>, String> {
+        let taken = launch.mgr.take_deferred_start_url(&launch.lease_id)?;
+        let Some((url, opener)) = taken else {
+            return Ok(None);
+        };
+        let unused = std::sync::Mutex::new(BrowserProcessManager::new(test_clock()));
+        opener.open(&unused, &launch.lease_id, &url)?;
+        Ok(Some(url))
+    }
+
     impl Drop for InterceptedLaunch {
         fn drop(&mut self) {
             let _ = self.mgr.terminate(&self.lease_id);
@@ -9912,12 +10135,7 @@ mod tests {
         let snapshot = launch.mgr.snapshot(&launch.lease_id).unwrap();
         assert_eq!(snapshot.start_url.as_deref(), Some(START_URL));
         // Nothing opens it before the worker attached.
-        assert!(
-            launch
-                .mgr
-                .open_deferred_start_url(&launch.lease_id)
-                .is_err()
-        );
+        assert!(open_start_url(&mut launch).is_err());
         assert!(launch.opener.opened.lock().unwrap().is_empty());
     }
 
@@ -9956,17 +10174,14 @@ mod tests {
         assert!(state.incognito_allowed);
         assert!(launch.opener.opened.lock().unwrap().is_empty());
 
-        let opened = launch.mgr.open_deferred_start_url(&launch.lease_id);
+        let opened = open_start_url(&mut launch);
         assert_eq!(opened, Ok(Some(START_URL.to_string())));
         assert_eq!(
             *launch.opener.opened.lock().unwrap(),
             [(START_URL.to_string(), true)],
             "opened once, with interception attached"
         );
-        assert_eq!(
-            launch.mgr.open_deferred_start_url(&launch.lease_id),
-            Ok(None)
-        );
+        assert_eq!(open_start_url(&mut launch), Ok(None));
         assert_eq!(launch.opener.opened.lock().unwrap().len(), 1);
     }
 
@@ -9996,12 +10211,7 @@ mod tests {
         );
         assert!(msg.contains("attached = false"), "{msg}");
         assert!(launch.opener.opened.lock().unwrap().is_empty());
-        assert!(
-            launch
-                .mgr
-                .open_deferred_start_url(&launch.lease_id)
-                .is_err()
-        );
+        assert!(open_start_url(&mut launch).is_err());
 
         // The runtime's failure path: the browser is stopped and its runtime dir (with the
         // worker's bearer) removed.
