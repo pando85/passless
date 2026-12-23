@@ -13,7 +13,7 @@ use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Resolved, Settings, allow_tool_flags};
-use raa_gateway::handle::{EnvKeys, Handles, take_env_keys};
+use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::navigation::PrivateSite;
 use raa_gateway::peer::{DEFAULT_RELOAD, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
@@ -209,9 +209,13 @@ struct ServeArgs {
 }
 
 fn main() -> ExitCode {
+    let undumpable = forbid_dumps();
     // SAFETY: nothing has started a thread yet.
     let handle_keys = unsafe { take_env_keys() };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    if let Err(e) = undumpable {
+        log::warn!("cannot forbid core dumps and ptrace: {e}");
+    }
     match run(Cli::parse(), handle_keys) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

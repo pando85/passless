@@ -16,7 +16,7 @@ use crate::server::normalize_origin;
 use crate::session::check_pass_env;
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -236,6 +236,7 @@ impl Settings {
     /// have no default, and the `peer_*` options are absent without peers.
     pub fn with_defaults(self) -> Self {
         let defaults = BackoffConfig::default();
+        let max_sessions = self.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
         let mut allowlist = self.allowlist;
         for server in McpServer::ALL {
             allowlist
@@ -253,10 +254,12 @@ impl Settings {
             passless: self.passless.or(Some(PathBuf::from("passless"))),
             server: self.server.or(Some(McpServer::default())),
             idle_timeout: self.idle_timeout.or(Some(DEFAULT_IDLE_TIMEOUT)),
+            // Never over `max_sessions`: a token at its own limit replaces its idle session, but on a full
+            // gateway a client that exited without `DELETE` would lock itself out.
             max_sessions_per_token: self
                 .max_sessions_per_token
-                .or(Some(DEFAULT_MAX_SESSIONS_PER_TOKEN)),
-            max_sessions: self.max_sessions.or(Some(DEFAULT_MAX_SESSIONS)),
+                .or(Some(max_sessions.clamp(1, DEFAULT_MAX_SESSIONS_PER_TOKEN))),
+            max_sessions: Some(max_sessions),
             with_access_tool: self.with_access_tool.or(Some(false)),
             audit_max_bytes: self.audit_max_bytes.or(Some(DEFAULT_AUDIT_MAX_BYTES)),
             audit_stdout: self.audit_stdout.or(Some(false)),
@@ -267,7 +270,7 @@ impl Settings {
             pass_env: self.pass_env.or(Some(Vec::new())),
             peer_listen: self.peer_listen.or(self
                 .peer_address
-                .map(|address| SocketAddr::new(address, DEFAULT_PORT))),
+                .map(|address| SocketAddr::new(address.to_canonical(), DEFAULT_PORT))),
             backoff: self.backoff.merge(BackoffSettings {
                 after: Some(defaults.after),
                 initial_ms: Some(defaults.initial.as_millis() as u64),
@@ -315,15 +318,9 @@ impl Settings {
         for name in &pass_env {
             check_pass_env(name)?;
         }
-        if let Some(address) = settings.peer_address
-            && (address.is_unspecified() || address.is_multicast())
-        {
-            return Err(format!(
-                "peer_address must be this gateway's own address, not {address}"
-            ));
-        }
+        let peer_address = settings.peer_address.map(own_address).transpose()?;
         let peers = match (
-            settings.peer_address,
+            peer_address,
             settings.peer_listen,
             settings.peer_cert,
             settings.peer_key,
@@ -433,6 +430,19 @@ pub fn allow_tool_flags(
             .push(tool.to_string());
     }
     Ok(lists)
+}
+
+/// An address that peers can reach this gateway at, in its one canonical form. Only settings are checked:
+/// tests with several gateways on loopback give [`crate::handle::Handles::new`] the address themselves.
+fn own_address(address: IpAddr) -> Result<IpAddr, String> {
+    let address = address.to_canonical();
+    let usable = !(address.is_unspecified()
+        || address.is_loopback()
+        || address.is_multicast()
+        || address == IpAddr::V4(Ipv4Addr::BROADCAST));
+    usable.then_some(address).ok_or_else(|| {
+        format!("peer_address must be this gateway's own address for its peers, not {address}")
+    })
 }
 
 fn server_names() -> String {
@@ -555,6 +565,8 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         for (text, expected) in [
             ("idle_timeout = 0", "idle_timeout"),
             ("max_sessions_per_token = 0", "max_sessions_per_token"),
+            ("peer_address = \"0.0.0.0\"", "own address"),
+            ("peer_address = \"ff02::1\"", "own address"),
             ("max_sessions = 0", "max_sessions must"),
             ("audit_max_bytes = 50", "audit_max_bytes must"),
             ("allowed_origins = [\"claude.ai\"]", "invalid origin"),
@@ -562,8 +574,6 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
             ("[allowlist]\nplaywright = [\"\"]", "invalid tool"),
             ("[backoff]\ninitial_ms = 0", "initial_ms"),
             ("pass_env = [\"A=B\"]", "pass_env"),
-            ("peer_address = \"0.0.0.0\"", "own address"),
-            ("peer_address = \"ff02::1\"", "own address"),
             ("peer_address = \"10.0.0.7\"", "all of them"),
             ("peer_listen = \"0.0.0.0:8443\"", "all of them"),
             (
@@ -653,6 +663,75 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert!(resolved.pass_env.is_empty());
         assert_eq!(resolved.backoff, BackoffConfig::default());
         assert_eq!(resolved.allowlists, Allowlists::default());
+    }
+
+    #[test]
+    fn the_default_sessions_per_token_fit_on_the_gateway() {
+        let limits = |text: &str| {
+            let settings = Settings::parse(&format!("tokens = \"t\"\n{text}")).unwrap();
+            let printed = settings.clone().with_defaults();
+            let resolved = settings.resolve().unwrap();
+            assert_eq!(
+                printed.max_sessions_per_token,
+                Some(resolved.max_sessions_per_token)
+            );
+            (resolved.max_sessions_per_token, resolved.max_sessions)
+        };
+        for (max_sessions, per_token) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 4)] {
+            assert_eq!(
+                limits(&format!("max_sessions = {max_sessions}")),
+                (per_token, max_sessions)
+            );
+        }
+        assert_eq!(
+            limits("max_sessions = 2\nmax_sessions_per_token = 3"),
+            (3, 2),
+            "as set"
+        );
+    }
+
+    #[test]
+    fn a_peer_address_is_reachable_and_canonical() {
+        for bad in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "127.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "ff02::1",
+        ] {
+            let address: IpAddr = bad.parse().unwrap();
+            let mapped = match address {
+                IpAddr::V4(v4) => v4.to_ipv6_mapped().into(),
+                v6 => v6,
+            };
+            for address in [address, mapped] {
+                let error = own_address(address).unwrap_err();
+                assert!(error.contains(bad), "{error}");
+            }
+        }
+        for (given, canonical) in [
+            ("10.0.0.7", "10.0.0.7"),
+            ("::ffff:10.0.0.7", "10.0.0.7"),
+            ("fd00::7", "fd00::7"),
+        ] {
+            let peers = Settings {
+                tokens: Some("t".into()),
+                peer_address: given.parse().ok(),
+                peer_cert: Some("c".into()),
+                peer_key: Some("k".into()),
+                peer_ca: Some("a".into()),
+                ..Settings::default()
+            }
+            .resolve()
+            .unwrap()
+            .peers
+            .unwrap();
+            assert_eq!(peers.address, canonical.parse::<IpAddr>().unwrap());
+            assert_eq!(peers.listen, SocketAddr::new(peers.address, DEFAULT_PORT));
+        }
     }
 
     #[test]

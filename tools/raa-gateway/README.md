@@ -138,7 +138,9 @@ its longest idle one (audit `session_end`, outcome `replaced`), so a client that
 `DELETE` is not locked out. It gets 429 only while every session of the token has a request in
 flight. Clients that share a token over the limit end each other's sessions: give each its own. The default
 of 4 gives an agent and its subagents a browser each. If the profile's `max_concurrent_sessions` is lower, set it to
-that: the browser calls of sessions over the profile's limit are refused.
+that: the browser calls of sessions over the profile's limit are refused. If `max_sessions` is below 4, it is the
+default here too: with a higher value, a client that exited without `DELETE` finds the gateway full (503) until
+`idle_timeout`.
 
 `Mcp-Session-Id` is an opaque handle of 22 characters. It is a name, not a credential: each request also needs the
 token that opened the session, or a newer access token of the same user. One that ended, never existed or belongs to
@@ -156,7 +158,7 @@ that opened it. What exists is the handle that forwarding needs, and the port on
 from the others.
 
 ```toml
-peer_address = "10.0.0.7"       # this gateway's own IP address, as the others reach it
+peer_address = "10.0.0.7"       # this gateway's own IP address, as the others reach it; not loopback
 peer_listen = "10.0.0.7:8443"   # the default: port 8443 of that address
 peer_cert = "peers/tls.crt"     # these three are the same on all gateways
 peer_key = "peers/tls.key"
@@ -175,8 +177,8 @@ CA, first add the new one to `peer_ca` on all gateways, then change the certific
 only the other gateways reach the port.
 
 The key of the MAC is `RAA_GATEWAY_HANDLE_KEY`, the same on all gateways: 32 random bytes in base64 or hexadecimal
-(`openssl rand -base64 32`). It is read only from the environment; the gateway does not start with a missing or weak
-one. To change it without ending sessions, take two steps, each on all gateways before the next: first set
+(`openssl rand -base64 32`). It is read only from the environment, and then wiped there; the gateway does not start
+with a missing or weak one. To change it without ending sessions, take two steps, each on all gateways before the next: first set
 `RAA_GATEWAY_HANDLE_PREVIOUS_KEY` to the new key, then swap the two. Remove the old one after the last session it
 signed has ended.
 

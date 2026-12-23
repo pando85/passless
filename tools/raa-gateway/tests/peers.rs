@@ -479,6 +479,9 @@ async fn only_a_certificate_of_the_peers_ca_opens_a_connection() {
         format!("{CLIENT_HEADER}: {CLIENT}"),
         format!("Authorization: Bearer {}", gateway.alice),
     ];
+    // Closing the connection before all of it has arrived would cut off the reason.
+    let mut large = initialize();
+    large["params"]["padding"] = "x".repeat(3 << 20).into();
     for (what, client, alert) in [
         (
             "without a certificate",
@@ -488,7 +491,7 @@ async fn only_a_certificate_of_the_peers_ca_opens_a_connection() {
         ("of another CA", tls_client(&trusting, true), "DecryptError"),
     ] {
         let error = gateway
-            .over_tls(&client, "POST", PATH, &headers, Some(&initialize()))
+            .over_tls(&client, "POST", PATH, &headers, Some(&large))
             .await
             .err()
             .unwrap_or_else(|| panic!("{what}: served"));
