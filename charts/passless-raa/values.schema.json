@@ -741,7 +741,7 @@
         },
         "metricsFrom": {
           "type": "array",
-          "description": "Peers that may read the metrics; empty: anyone.",
+          "description": "Peers that may read the metrics; empty: nobody if `from` is set, else anyone. Set it to your Prometheus.",
           "items": {
             "type": "object"
           }

@@ -51,6 +51,17 @@ tests:
       - lengthEqual: {path: 'spec.ingress[0].ports', count: 1}
       - equal: {path: 'spec.ingress[1].ports', value: [{port: metrics, protocol: TCP}]}
       - equal: {path: 'spec.ingress[1].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]', value: monitoring}
+  - it: Lets nobody read the metrics if only the gateway's clients are named
+    template: templates/networkpolicy.yaml
+    values: [values/all.yaml]
+    set: {networkPolicy.metricsFrom: []}
+    asserts:
+      - lengthEqual: {path: spec.ingress, count: 1}
+  - it: Lets anyone read the metrics if anyone may connect
+    template: templates/networkpolicy.yaml
+    set: {networkPolicy.enabled: true, metrics.enabled: true}
+    asserts:
+      - equal: {path: 'spec.ingress[1]', value: {ports: [{port: metrics, protocol: TCP}]}}
   - it: Opens no port for metrics that are off
     template: templates/networkpolicy.yaml
     set: {networkPolicy.enabled: true}

@@ -18,7 +18,7 @@ spec:
       from:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-    {{- if .Values.metrics.enabled }}
+    {{- if and .Values.metrics.enabled (or .Values.networkPolicy.metricsFrom (not .Values.networkPolicy.from)) }}
     - ports:
         - port: metrics
           protocol: TCP

@@ -285,7 +285,7 @@ networkPolicy:
   # - namespaceSelector:
   #     matchLabels:
   #       kubernetes.io/metadata.name: agentgateway-system
-  ## Who may read the metrics (`metrics.enabled`). Empty: anyone.
+  ## Who may read the metrics (`metrics.enabled`). Empty: nobody if `from` is set, else anyone.
   metricsFrom: []
   # - namespaceSelector:
   #     matchLabels:
