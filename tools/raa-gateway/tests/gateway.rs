@@ -2119,6 +2119,52 @@ async fn refuses_access_tokens_not_meant_for_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_refused_requests_writes_little_and_hides_no_user() {
+    const FLOOD: usize = 3000;
+    let idp = Idp::start().await;
+    let mut gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        trusted_proxies: TrustedProxies::new(vec!["127.0.0.1".parse().unwrap()]),
+        ..Options::default()
+    })
+    .await;
+    for batch in (0..FLOOD).collect::<Vec<_>>().chunks(100) {
+        let requests = batch.iter().map(|i| {
+            // Every other one without a token; from ever new addresses.
+            let mut headers = vec![format!("X-Forwarded-For: 203.0.{}.{}", i / 250, i % 250)];
+            if i % 2 == 0 {
+                headers.push("Authorization: Bearer a.b.c".to_string());
+            }
+            let addr = gateway.addr;
+            tokio::spawn(async move { http(addr, "POST", "/mcp", &headers, None).await.status })
+        });
+        for request in requests.collect::<Vec<_>>() {
+            assert_eq!(request.await.unwrap(), 401);
+        }
+    }
+    let stranger = idp.token("mallory-id", json!({}));
+    let refused = gateway.post(Some(&stranger), None, &initialize(1)).await;
+    assert_eq!(refused.status, 403);
+
+    let _ = gateway.shutdown.take().unwrap().send(());
+    gateway.task.take().unwrap().await.unwrap().unwrap();
+    let audit = gateway.audit_lines();
+    assert!(audit.len() < 40, "{} lines", audit.len());
+    let accounted: u64 = audit
+        .iter()
+        .filter(|line| line["token_id"].is_null())
+        .map(|line| line["suppressed"].as_u64().unwrap_or(1))
+        .sum();
+    assert_eq!(accounted, FLOOD as u64);
+    assert!(
+        audit
+            .iter()
+            .any(|line| line["outcome"] == "unassigned_subject"
+                && line["token_id"].as_str().unwrap().ends_with(":mallory-id"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_identity_provider_fails_closed() {
     let idp = Idp::start().await;
     let token = idp.token("alice-id", json!({}));

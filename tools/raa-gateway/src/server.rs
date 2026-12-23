@@ -115,6 +115,8 @@ struct Gateway {
     /// spawned outside the `sessions` lock. Locked after `sessions` when both are held.
     starting: Mutex<HashMap<String, usize>>,
     stores: Stores,
+    /// When a problem with the token file was last logged: every request finds it again.
+    token_file_logged: Mutex<Option<Instant>>,
 }
 
 /// A place for a session being started, released when dropped.
@@ -195,6 +197,7 @@ pub async fn serve(
         sessions: Mutex::new(HashMap::new()),
         starting: Mutex::new(HashMap::new()),
         stores: Stores::default(),
+        token_file_logged: Mutex::default(),
     });
     let reaper = tokio::spawn(reap(gateway.clone()));
     let app = Router::new()
@@ -214,6 +217,7 @@ pub async fn serve(
         gateway.end(&session, EndReason::Shutdown).await;
     }
     gateway.stores.stop(&gateway.config.wrapper).await;
+    gateway.audit.flush();
     result
 }
 
@@ -299,24 +303,24 @@ impl Gateway {
 
     async fn load_tokens(&self) -> Result<TokenFile, Response> {
         let path = self.config.tokens.clone();
-        let loaded = tokio::task::spawn_blocking(move || TokenFile::load(&path)).await;
-        match loaded {
-            Ok(Ok(file)) => Ok(file),
-            Ok(Err(e)) => {
-                log::error!("{e}");
-                Err(plain(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "token store unavailable",
-                ))
-            }
-            Err(e) => {
-                log::error!("token store task failed: {e}");
-                Err(plain(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "token store unavailable",
-                ))
-            }
+        let problem = match tokio::task::spawn_blocking(move || TokenFile::load(&path)).await {
+            Ok(Ok(file)) => return Ok(file),
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => format!("token store task failed: {e}"),
+        };
+        let now = Instant::now();
+        let mut logged = self
+            .token_file_logged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if logged.is_none_or(|at| now.duration_since(at) >= crate::refusals::WINDOW) {
+            *logged = Some(now);
+            log::error!("{problem}");
         }
+        Err(plain(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "token store unavailable",
+        ))
     }
 
     /// End a session once: forget it, audit the end, stop the wrapper, lock the user's store.
@@ -536,13 +540,17 @@ impl Gateway {
             None,
             None,
             None,
-            "unauthorized",
+            // Apart: a client that looks for how to authorize must not hide one that guesses.
+            if presented.is_some() {
+                "unauthorized"
+            } else {
+                "no_credentials"
+            },
             client_extra.clone(),
         );
         if let Some(delay) = delay {
             let secs = retry_after_secs(delay);
-            log::warn!("authentication back-off for {client_text}: {secs} s");
-            self.audit.log_with(
+            let written = self.audit.log_with(
                 Event::AuthBackoff,
                 None,
                 None,
@@ -554,6 +562,9 @@ impl Gateway {
                     ..client_extra
                 },
             );
+            if written {
+                log::warn!("authentication back-off for {client_text}: {secs} s");
+            }
         }
         Err(unauthorized())
     }
@@ -561,7 +572,7 @@ impl Gateway {
     /// Audit a refused access token and answer: `401` makes the client get a new one, `403` tells it
     /// that a new one would not help.
     fn refuse_access_token(&self, refused: &Refused, client: &str) -> Response {
-        self.audit.log_with(
+        let written = self.audit.log_with(
             Event::AuthFailure,
             refused.principal(),
             None,
@@ -573,7 +584,9 @@ impl Gateway {
                 ..Extra::default()
             },
         );
-        log::warn!("access token refused for {client}: {refused}");
+        if written {
+            log::warn!("access token refused for {client}: {refused}");
+        }
         let (status, challenge, text) = match refused {
             Refused::Invalid(_) => (
                 StatusCode::UNAUTHORIZED,
@@ -1111,6 +1124,7 @@ async fn reap(gateway: Arc<Gateway>) {
     loop {
         tokio::time::sleep(tick).await;
         gateway.backoff.prune(Instant::now());
+        gateway.audit.flush_due();
         let tokens = gateway.load_tokens().await.ok();
         let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
         for session in sessions {

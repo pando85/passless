@@ -1,16 +1,18 @@
 //! Audit log: one JSON object per line. Records who (token ID), which session, what (method and
 //! tool) and the outcome. Never the token, tool arguments or results.
 
+use crate::refusals::{Key, Refusals, Suppressed};
+
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     SessionStart,
@@ -47,6 +49,9 @@ pub struct Extra<'a> {
     /// Seconds the client must wait (back-off).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
+    /// This many events like this one were not written (see [`crate::refusals`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed: Option<u64>,
 }
 
 enum Sink {
@@ -56,12 +61,14 @@ enum Sink {
 
 pub struct Audit {
     sink: Mutex<Sink>,
+    refusals: Mutex<Refusals>,
 }
 
 impl Audit {
     pub fn stderr() -> Self {
         Self {
             sink: Mutex::new(Sink::Stderr),
+            refusals: Mutex::default(),
         }
     }
 
@@ -74,6 +81,7 @@ impl Audit {
             .open(path)?;
         Ok(Self {
             sink: Mutex::new(Sink::File(file)),
+            refusals: Mutex::default(),
         })
     }
 
@@ -85,7 +93,7 @@ impl Audit {
         method: Option<&str>,
         tool: Option<&str>,
         outcome: &str,
-    ) {
+    ) -> bool {
         self.log_with(
             event,
             token_id,
@@ -94,9 +102,10 @@ impl Audit {
             tool,
             outcome,
             Extra::default(),
-        );
+        )
     }
 
+    /// Returns whether the event was written: refusals beyond a limit are only counted.
     #[allow(clippy::too_many_arguments)]
     pub fn log_with(
         &self,
@@ -107,8 +116,29 @@ impl Audit {
         tool: Option<&str>,
         outcome: &str,
         extra: Extra<'_>,
-    ) {
-        let record = Record {
+    ) -> bool {
+        if matches!(
+            event,
+            Event::Refusal | Event::AuthFailure | Event::AuthBackoff
+        ) {
+            let now = Instant::now();
+            let key = Key {
+                event,
+                outcome: outcome.to_string(),
+                client: extra.client.map(str::to_string),
+                token_id: token_id.map(str::to_string),
+                session_id: session_id.map(str::to_string),
+            };
+            let (due, admitted) = {
+                let mut refusals = self.lock_refusals();
+                (refusals.take_due(now), refusals.admit(key, now))
+            };
+            self.write_suppressed(due);
+            if !admitted {
+                return false;
+            }
+        }
+        self.write(&Record {
             time: rfc3339(SystemTime::now()),
             event,
             token_id,
@@ -117,8 +147,47 @@ impl Audit {
             tool,
             outcome,
             extra,
-        };
-        let Ok(mut line) = serde_json::to_vec(&record) else {
+        });
+        true
+    }
+
+    /// Write the counts of refusals whose window ended.
+    pub fn flush_due(&self) {
+        let due = self.lock_refusals().take_due(Instant::now());
+        self.write_suppressed(due);
+    }
+
+    /// Write every pending count of refusals.
+    pub fn flush(&self) {
+        let pending = self.lock_refusals().take();
+        self.write_suppressed(pending);
+    }
+
+    fn lock_refusals(&self) -> std::sync::MutexGuard<'_, Refusals> {
+        self.refusals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_suppressed(&self, suppressed: Vec<Suppressed>) {
+        for Suppressed { key, count } in suppressed {
+            self.write(&Record {
+                time: rfc3339(SystemTime::now()),
+                event: key.event,
+                token_id: key.token_id.as_deref(),
+                session_id: key.session_id.as_deref(),
+                method: None,
+                tool: None,
+                outcome: &key.outcome,
+                extra: Extra {
+                    client: key.client.as_deref(),
+                    suppressed: Some(count),
+                    ..Extra::default()
+                },
+            });
+        }
+    }
+
+    fn write(&self, record: &Record<'_>) {
+        let Ok(mut line) = serde_json::to_vec(record) else {
             return;
         };
         line.push(b'\n');

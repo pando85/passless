@@ -170,8 +170,13 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   or non-Bearer credentials do not count. IPv6 clients are grouped by /64. `X-Forwarded-For` is used only when the
   connection comes from a `trusted_proxies` address (the rightmost untrusted address is the
   client). At most 4096 clients are tracked; when full, the stalest entry is dropped first. The
-  audit log records `auth_failure` (with `client`) and `auth_backoff` (`blocked` when a wait
+  audit log records `auth_failure` (with `client`; `no_credentials` or `unauthorized`) and `auth_backoff` (`blocked` when a wait
   starts, `throttled` on its first refused request).
+- Refusals cannot fill the audit log. Per minute, the first 10 `auth_failure` or `auth_backoff` events of one kind,
+  client and user are written, and at most 30 of clients that did not prove who they are; and the first 30
+  `refusal` events of one kind in a session.
+  The rest are counted: a line with `suppressed` says how many, by user if the token proved one. Requests are
+  answered all the same.
 
 ## Client compatibility
 

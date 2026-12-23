@@ -50,8 +50,9 @@ scenario({ id: 'E2E-68', title: 'raa-gateway: bearer tokens, token-bound session
   assertUnauthorized(await anon.raw('DELETE', { headers: { 'mcp-session-id': 'x'.repeat(43) } }), 'DELETE with no token');
   assert.deepEqual(gw.wrappers(), [], 'no wrapper was spawned for an unauthenticated request');
   let audit = gw.audit();
-  assert.equal(audit.filter(e => e.event === 'auth_failure' && e.outcome === 'unauthorized' && e.token_id === null).length, 5, JSON.stringify(audit));
-  assert.deepEqual(audit.filter(e => e.event !== 'auth_failure'), [], 'nothing but the refusals was audited');
+  assert.deepEqual(audit.map(e => [e.event, e.token_id, e.outcome]),
+    ['no_credentials', 'unauthorized', 'unauthorized', 'no_credentials', 'no_credentials'].map(outcome => ['auth_failure', null, outcome]),
+    JSON.stringify(audit));
 
   // ---- agent1's session, with a browser.
   const one = gw.client(gw.tokens.agent1);
