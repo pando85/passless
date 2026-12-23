@@ -83,8 +83,9 @@ profile = "alice"    # `server` is optional, as for a token
 
 The audit log is rotated before it gets larger than `audit_max_bytes` (0, or at least 1 MiB): `audit.jsonl` becomes
 `audit.jsonl.1`, then `.2` and `.3`, and the oldest is deleted. The new file has the mode and group of the one before,
-0600 at first. If rotation fails, for example because the gateway may not write to the directory, it goes on in the
-same file, logs an error and tries again after ten minutes. A symbolic link or a device is not rotated. Set 0 if
+0600 at first. If rotation fails, for example because the gateway may not write to the directory or another process
+holds the file's lock for a minute, it goes on in the same file, logs an error and tries again after ten minutes.
+A symbolic link or a device is not rotated. Set 0 if
 something else rotates the log. Lines on standard output do not depend on any of this.
 
 `[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md). In the audit

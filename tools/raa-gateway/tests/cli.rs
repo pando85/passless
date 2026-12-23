@@ -2,18 +2,16 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_raa-gateway");
 
-/// `--listen 127.0.0.1:0` binds a free port, and the gateway logs the address it bound (not `:0`),
-/// which is how a caller finds it. Then SIGTERM shuts it down cleanly.
-#[test]
-fn serve_logs_the_bound_address_of_an_ephemeral_port() {
-    let dir = tempfile::tempdir().unwrap();
-    let tokens = dir.path().join("tokens.toml");
+/// `serve` on a free port, with its files in `dir`, and the address that it logs.
+fn start(dir: &Path, args: &[&str]) -> (Child, SocketAddr) {
+    let tokens = dir.join("tokens.toml");
     let created = Command::new(BIN)
         .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
         .arg(&tokens)
@@ -32,7 +30,8 @@ fn serve_logs_the_bound_address_of_an_ephemeral_port() {
         ])
         .arg(&tokens)
         .arg("--audit-log")
-        .arg(dir.path().join("audit.jsonl"))
+        .arg(dir.join("audit.jsonl"))
+        .args(args)
         .env("RUST_LOG", "info")
         .env("RUST_LOG_STYLE", "never")
         .stdin(Stdio::null())
@@ -63,6 +62,15 @@ fn serve_logs_the_bound_address_of_an_ephemeral_port() {
                 .unwrap();
         }
     };
+    (child, addr)
+}
+
+/// `--listen 127.0.0.1:0` binds a free port, and the gateway logs the address it bound (not `:0`),
+/// which is how a caller finds it. Then SIGTERM shuts it down cleanly.
+#[test]
+fn serve_logs_the_bound_address_of_an_ephemeral_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, addr) = start(dir.path(), &[]);
     assert_eq!(addr.ip().to_string(), "127.0.0.1");
     assert_ne!(addr.port(), 0, "the logged address is the bound one");
 
@@ -99,6 +107,29 @@ fn serve_logs_the_bound_address_of_an_ephemeral_port() {
         exited_cleanly || terminated_by_sigterm,
         "graceful exit on SIGTERM: {status:?}"
     );
+}
+
+#[test]
+fn serve_rotates_the_audit_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.jsonl");
+    let old = "{}\n".repeat((1 << 20) / 3);
+    std::fs::write(&log, &old).unwrap();
+    let (mut child, addr) = start(dir.path(), &["--audit-max-bytes", "1048576"]);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .write_all(b"DELETE /mcp HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("audit.jsonl.1")).unwrap(),
+        old
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
 }
 
 fn gateway() -> Command {

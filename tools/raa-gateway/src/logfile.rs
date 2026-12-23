@@ -9,7 +9,7 @@
 
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions, Permissions, TryLockError};
-use std::io::{ErrorKind, Read, Result, Seek, SeekFrom, Write};
+use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 pub const KEEP: usize = 3;
 /// How long to wait after a rotation that failed.
 const RETRY: Duration = Duration::from_secs(600);
+/// How long another process may hold the lock before that is an error: a rotation takes no time.
+const LOCK_PATIENCE: Duration = Duration::from_secs(60);
 
 pub struct LogFile {
     path: PathBuf,
@@ -29,6 +31,8 @@ pub struct LogFile {
     /// The file ends in the middle of a line.
     torn: bool,
     retry_at: Option<Instant>,
+    /// Since when another process holds the lock.
+    locked_since: Option<Instant>,
 }
 
 impl LogFile {
@@ -41,14 +45,19 @@ impl LogFile {
             .mode(0o600)
             .open(path)?;
         let regular = path.symlink_metadata()?.is_file();
-        Ok(Self {
+        Ok(Self::new(path, file, regular, max_bytes))
+    }
+
+    fn new(path: &Path, file: File, regular: bool, max_bytes: u64) -> Self {
+        Self {
             path: path.to_path_buf(),
             file,
             max_bytes,
             regular,
             torn: regular && ends_in_a_line(path).unwrap_or(false),
             retry_at: None,
-        })
+            locked_since: None,
+        }
     }
 
     pub fn set_max_bytes(&mut self, max_bytes: u64) {
@@ -92,9 +101,16 @@ impl LogFile {
 
     fn rotate(&mut self) -> Result<()> {
         match self.file.try_lock() {
-            Ok(()) => {}
-            // Another process rotates it now.
-            Err(TryLockError::WouldBlock) => return Ok(()),
+            Ok(()) => self.locked_since = None,
+            // Another process rotates it now, or one that this one is starting still shares the lock.
+            Err(TryLockError::WouldBlock) => {
+                let since = *self.locked_since.get_or_insert_with(Instant::now);
+                return if since.elapsed() < LOCK_PATIENCE {
+                    Ok(())
+                } else {
+                    Err(Error::other("another process holds its lock"))
+                };
+            }
             Err(TryLockError::Error(e)) => return Err(e),
         }
         // It may have been rotated just before the lock.
@@ -118,18 +134,29 @@ impl LogFile {
         }
     }
 
+    /// Go on in the file that the path has now, or a new one. Only in a regular file: whoever may write to
+    /// the directory could otherwise lead the lines elsewhere with a link, or block them with a pipe.
     fn reopen(&mut self) -> Result<()> {
         let old = self.file.metadata()?;
-        let new = Self::open(&self.path, self.max_bytes)?;
-        if new.file.metadata()?.len() == 0
-            && let Err(e) = copy_access(&old, &new.file)
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)?;
+        let new = file.metadata()?;
+        if !new.is_file() {
+            return Err(Error::other("it is not a regular file any more"));
+        }
+        if new.len() == 0
+            && let Err(e) = copy_access(&old, &file)
         {
             log::warn!(
                 "{} is readable by its owner only, unlike the file before it: {e}",
                 self.path.display()
             );
         }
-        *self = new;
+        *self = Self::new(&self.path, file, true, self.max_bytes);
         Ok(())
     }
 }
@@ -144,7 +171,10 @@ fn copy_access(old: &Metadata, new: &File) -> Result<()> {
 }
 
 fn ends_in_a_line(path: &Path) -> Result<bool> {
-    let mut file = File::open(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     if file.metadata()?.len() == 0 {
         return Ok(false);
     }
@@ -315,6 +345,7 @@ mod tests {
             log.append(b"abc\n").unwrap();
         }
         assert_eq!(read(&path, 0).len(), 5 * 4);
+        File::open(&path).unwrap().try_lock().expect("unlocked");
         for number in 1..=KEEP {
             std::fs::remove_dir_all(numbered(&path, number)).unwrap();
         }
@@ -337,16 +368,88 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_held_for_long_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = LogFile::open(&path, 4).unwrap();
+        let other = File::open(&path).unwrap();
+        other.lock().unwrap();
+        for _ in 0..3 {
+            log.append(b"abc\n").unwrap();
+        }
+        assert!(log.retry_at.is_none(), "it may be a rotation");
+        log.locked_since = Some(Instant::now() - LOCK_PATIENCE);
+        log.append(b"abc\n").unwrap();
+        assert!(log.retry_at.is_some());
+        assert_eq!(read(&path, 0).len(), 4 * 4);
+
+        drop(other);
+        log.retry_at = None;
+        log.append(b"abc\n").unwrap();
+        assert_eq!((read(&path, 0).len(), read(&path, 1).len()), (4, 4 * 4));
+    }
+
+    /// Also when the path was free for a moment, after a rename.
+    #[test]
+    fn goes_on_in_the_old_file_when_the_path_gets_a_link_or_a_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let old = dir.path().join("old");
+        let target = dir.path().join("target");
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+        let link = || std::os::unix::fs::symlink(&target, &path).unwrap();
+        // No `mkfifo` process: while it starts, it shares the locks of the tests that run meanwhile.
+        let pipe = || {
+            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: the path is a valid C string.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        };
+        for put in [&link as &dyn Fn(), &pipe] {
+            let mut log = LogFile::open(&path, 100).unwrap();
+            std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+            std::fs::rename(&path, &old).unwrap();
+            put();
+            log.append(b"abc\n").unwrap();
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "abc\n");
+            // A reader lets the pipe be opened.
+            if !path.is_symlink() {
+                let _reader = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                    .unwrap();
+                log.reopen().unwrap_err();
+            }
+            std::fs::remove_file(&path).unwrap();
+            log.retry_at = None;
+            log.append(b"def\n").unwrap();
+            assert_eq!(read(&path, 0), "def\n");
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
+        assert_eq!(target.metadata().unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
     fn the_next_file_is_readable_by_whom_the_last_one_was() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         let mut log = LogFile::open(&path, 4).unwrap();
         log.append(b"abc\n").unwrap();
         std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+        // Another group of this user, if there is one.
+        let mut groups = [0; 64];
+        // SAFETY: it writes at most as many groups as there is room for.
+        let count = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
+        let own = path.metadata().unwrap().gid();
+        let groups = &groups[..usize::try_from(count).unwrap_or(0)];
+        let group = *groups.iter().find(|group| **group != own).unwrap_or(&own);
+        std::os::unix::fs::chown(&path, None, Some(group)).unwrap();
         log.append(b"abc\n").unwrap();
         for number in 0..=1 {
-            let mode = numbered(&path, number).metadata().unwrap().mode();
-            assert_eq!(mode & 0o777, 0o640);
+            let file = numbered(&path, number).metadata().unwrap();
+            assert_eq!((file.mode() & 0o777, file.gid()), (0o640, group));
         }
     }
 

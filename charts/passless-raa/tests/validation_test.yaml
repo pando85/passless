@@ -54,6 +54,12 @@ tests:
   - it: Refuses an audit log of a few bytes
     set: {audit.gatewayMaxBytes: 50}
     asserts: [{failedTemplate: {errorPattern: "gatewayMaxBytes"}}]
+  - it: Refuses a size of the gateway's audit log that is no number of bytes
+    set: {audit.gatewayMaxBytes: 9223372036854775807}
+    asserts: [{failedTemplate: {errorPattern: "gatewayMaxBytes"}}]
+  - it: Refuses to leave out the size of the gateway's audit log
+    set: {audit.gatewayMaxBytes: null}
+    asserts: [{failedTemplate: {errorPattern: "gatewayMaxBytes"}}]
   - it: Refuses unknown values
     set: {gateway.idleTimout: 5}
     asserts: [{failedTemplate: {errorPattern: "idleTimout"}}]
