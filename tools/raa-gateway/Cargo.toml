@@ -22,13 +22,12 @@ socket2 = { version = "0.6", features = ["all"] }
 subtle = "2.6"
 tempfile = "3.14"
 thiserror.workspace = true
-tokio = { version = "1.55", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "signal", "process", "io-util", "net", "fs"] }
+tokio = { version = "1.0", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "signal", "process", "io-util", "net", "fs"] }
 toml.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 url = "2"
 
 [dev-dependencies]
-passless-core = { path = "../../passless-core", features = ["agent"] }
 p256 = { version = "0.14", features = ["pkcs8"] }
 
 [lib]

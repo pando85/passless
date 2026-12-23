@@ -290,6 +290,15 @@ impl Oidc {
             .collect()
     }
 
+    /// As if every provider had answered.
+    #[cfg(test)]
+    pub fn pretend_fetched(&self) {
+        for issuer in self.issuers.iter() {
+            let keys = JwkSet { keys: Vec::new() };
+            issuer.keys.lock().set = Some((Arc::new(keys), Instant::now()));
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.issuers.is_empty()
     }

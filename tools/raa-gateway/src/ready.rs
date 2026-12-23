@@ -11,35 +11,38 @@ use crate::oidc::Oidc;
 use crate::server::ServeConfig;
 use crate::token::TokenFile;
 
-use std::io::{self, Read};
+use std::io;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use socket2::{Domain, SockAddr, Socket, Type};
-use tokio::io::Interest;
-use tokio::io::unix::AsyncFd;
+use tokio::io::AsyncReadExt;
+use tokio::net::UnixStream;
 use tokio::time::Instant;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// How long after its last answer a silent daemon counts as dead. Longer than its longest browser
-/// launch, during which it accepts no connection while its other sessions go on.
-const DAEMON_SILENCE: Duration = Duration::from_secs(60);
+/// How long after its last answer a silent daemon counts as dead. It accepts no connection during a
+/// browser launch, whose limits add up to about 85 s, while its other sessions go on.
+const DAEMON_SILENCE: Duration = Duration::from_secs(90);
 /// How long the token file may take to read.
 const TOKENS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Between attempts to connect to a daemon whose queue of connections is full.
 const QUEUE_RETRY: Duration = Duration::from_secs(1);
-/// `AdminRequest::Ping`. Any 1.x daemon knows it, and logs nothing.
+/// `AdminRequest::Ping`. Any 1.x daemon knows it, and logs nothing. A test of passless-core
+/// (`the_ping_of_raa_gateway_is_valid`) has a copy.
 const PING: &[u8] = br#"{"role":"admin","v":{"major":1,"minor":0},"seq":1,"action":"ping"}"#;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Readiness(Mutex<State>);
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct State {
-    daemon: Result<(), String>,
+    /// `None` until the first check has ended; the same below.
+    daemon: Option<Result<(), String>>,
     /// Whether there are static tokens, whose users need no identity provider.
-    static_tokens: Result<bool, String>,
+    static_tokens: Option<Result<bool, String>>,
     /// What was last logged, if anything: a problem, or that there is none.
     logged: Option<Option<String>>,
 }
@@ -47,13 +50,17 @@ struct State {
 impl State {
     /// Why the gateway is not ready.
     fn problem(&self, oidc: &Oidc) -> Option<String> {
-        if let Err(e) = &self.daemon {
+        let (Some(daemon), Some(static_tokens)) = (&self.daemon, &self.static_tokens) else {
+            return Some("not checked yet".to_string());
+        };
+        if let Err(e) = daemon {
             return Some(format!("the passless daemon: {e}"));
         }
-        match &self.static_tokens {
-            Err(e) => Some(format!("the token file: {e}")),
+        match static_tokens {
             Ok(true) => None,
-            Ok(false) => {
+            Err(e) if oidc.is_empty() => Some(format!("the token file: {e}")),
+            // The users of the identity providers do not need the file.
+            Ok(false) | Err(_) => {
                 let missing = oidc.without_keys();
                 (!missing.is_empty()).then(|| {
                     format!(
@@ -63,16 +70,6 @@ impl State {
                 })
             }
         }
-    }
-}
-
-impl Default for Readiness {
-    fn default() -> Self {
-        Self(Mutex::new(State {
-            daemon: Err("not asked yet".to_string()),
-            static_tokens: Err("not read yet".to_string()),
-            logged: None,
-        }))
     }
 }
 
@@ -89,6 +86,9 @@ impl Readiness {
     fn update(&self, oidc: &Oidc, change: impl FnOnce(&mut State)) {
         let mut state = self.lock();
         change(&mut state);
+        if state.daemon.is_none() || state.static_tokens.is_none() {
+            return;
+        }
         let problem = state.problem(oidc);
         if state.logged.as_ref() != Some(&problem) {
             match &problem {
@@ -117,7 +117,7 @@ impl Readiness {
                 Ok(answer) => answer,
                 Err(_) => {
                     self.update(oidc, |state| {
-                        state.daemon = Err(format!("silent for {} s", silence.as_secs()));
+                        state.daemon = Some(Err(format!("silent for {} s", silence.as_secs())));
                     });
                     answer.await
                 }
@@ -126,7 +126,7 @@ impl Readiness {
                 answered = Instant::now();
             }
             self.update(oidc, |state| {
-                state.daemon = answer.map_err(|e| format!("{}: {e}", path.display()));
+                state.daemon = Some(answer.map_err(|e| format!("{}: {e}", path.display())));
             });
             tokio::time::sleep(interval).await;
         }
@@ -141,17 +141,17 @@ impl Readiness {
                 Ok(read) => read,
                 Err(_) => {
                     self.update(oidc, |state| {
-                        state.static_tokens = Err("reading it takes too long".to_string());
+                        state.static_tokens = Some(Err("reading it takes too long".to_string()));
                     });
                     read.await
                 }
             };
             self.update(oidc, |state| {
-                state.static_tokens = match read {
+                state.static_tokens = Some(match read {
                     Ok(Ok(file)) => Ok(!file.tokens.is_empty()),
                     Ok(Err(e)) => Err(e.to_string()),
                     Err(e) => Err(e.to_string()),
-                };
+                });
             });
             tokio::time::sleep(interval).await;
         }
@@ -183,9 +183,7 @@ async fn ask_daemon(path: &Path) -> io::Result<()> {
         let socket = Socket::new(Domain::UNIX, Type::SEQPACKET, None)?;
         socket.set_nonblocking(true)?;
         match socket.connect(&address) {
-            // SAFETY: the socket owns its descriptor, and nothing closes or replaces it before the
-            // `AsyncFd` is dropped.
-            Ok(()) => break unsafe { AsyncFd::register(socket)? },
+            Ok(()) => break socket,
             // Its queue is full: it is busy.
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 tokio::time::sleep(QUEUE_RETRY).await;
@@ -193,11 +191,11 @@ async fn ask_daemon(path: &Path) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    if socket.get_ref().send(PING).is_ok() {
+    if socket.send(PING).is_ok() {
+        // Reading is the same for a stream.
+        let mut socket = UnixStream::from_std(OwnedFd::from(socket).into())?;
         // The answer, or the end of the connection.
-        let _ = socket
-            .async_io(Interest::READABLE, |mut socket| socket.read(&mut [0; 1]))
-            .await;
+        let _ = socket.read(&mut [0; 1]).await;
     }
     Ok(())
 }
@@ -206,9 +204,10 @@ async fn ask_daemon(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    use std::os::unix::fs::OpenOptionsExt;
+    use crate::oidc::IssuerSettings;
 
-    use passless_core::agent::protocol::{AdminRequest, ProtocolVersion, RequestFrame};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
 
     const TICK: Duration = Duration::from_millis(20);
 
@@ -223,8 +222,8 @@ mod tests {
     /// Ready, until the part under test says otherwise.
     fn readiness() -> Readiness {
         let readiness = Readiness::default();
-        readiness.lock().daemon = Ok(());
-        readiness.lock().static_tokens = Ok(false);
+        readiness.lock().daemon = Some(Ok(()));
+        readiness.lock().static_tokens = Some(Ok(false));
         readiness
     }
 
@@ -239,13 +238,39 @@ mod tests {
             .unwrap_or_else(|_| panic!("does not become {ready}"));
     }
 
+    /// With an identity provider only its keys decide: its users do not need the token file.
     #[test]
-    fn the_ping_is_a_request_the_daemon_knows() {
-        let RequestFrame::Admin(frame) = serde_json::from_slice(PING).unwrap() else {
-            panic!("not administrative");
+    fn a_broken_token_file_counts_only_without_an_identity_provider() {
+        let provider = IssuerSettings {
+            name: "idp".into(),
+            issuer: "https://idp.example".into(),
+            audiences: vec!["mcp".into()],
+            required_scopes: Vec::new(),
+            jwks_url: None,
+            unlock_store: false,
+            users: Vec::new(),
         };
-        assert_eq!(frame.action, AdminRequest::Ping);
-        assert!(ProtocolVersion::negotiate(frame.v).is_ok());
+        let oidc = Oidc::new(vec![provider]).unwrap();
+        let readiness = readiness();
+        readiness.lock().static_tokens = Some(Err("broken".into()));
+        let problem = |oidc: &Oidc| readiness.lock().problem(oidc);
+        assert!(problem(&Oidc::default()).unwrap().contains("token file"));
+        assert!(problem(&oidc).unwrap().contains("no keys yet"));
+        oidc.pretend_fetched();
+        assert_eq!(problem(&oidc), None);
+    }
+
+    #[test]
+    fn nothing_is_logged_before_both_checks_have_ended() {
+        let readiness = Readiness::default();
+        let oidc = Oidc::default();
+        assert!(!readiness.is_ready(&oidc));
+        readiness.update(&oidc, |state| state.static_tokens = Some(Ok(false)));
+        assert_eq!(readiness.lock().logged, None);
+        assert!(!readiness.is_ready(&oidc));
+        readiness.update(&oidc, |state| state.daemon = Some(Ok(())));
+        assert_eq!(readiness.lock().logged, Some(None));
+        assert!(readiness.is_ready(&oidc));
     }
 
     #[tokio::test]
