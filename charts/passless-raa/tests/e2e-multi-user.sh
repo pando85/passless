@@ -202,6 +202,8 @@ echo "agents: $from_agents, relying party: $from_rp"
 say "replace the pod, which has no volume: the passkeys are in Vault"
 k delete pod -l app.kubernetes.io/instance=passless-raa >/dev/null
 k rollout status deploy/passless-raa --timeout=90s >/dev/null
+# Wait for Service endpoints to update after pod replacement
+sleep 2
 drive signin
 
 say "PASS"
