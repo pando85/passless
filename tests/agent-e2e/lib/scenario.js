@@ -15,6 +15,8 @@
 //   reported as XFAIL (the test does not fail the run); any OTHER failure is a FAIL; an unexpected pass is
 //   XPASS and FAILS the run, so stale tags get removed. `xfailOn: variant => bool` limits the tag to some variants.
 // - SKIP (missing browser, no DISPLAY, ...) fails the run unless AGENT_E2E_ALLOW_SKIP=1 (see lib/report.js).
+// - `humanDevice: true`: the scenario tests the human device itself, or needs a ceremony on it as its control. It is
+//   recorded as SKIP-DEVICE, which never fails the run, when AGENT_E2E_SEED=store seeds without that device.
 // - Results are appended as JSON lines to $AGENT_E2E_RESULTS (consumed by lib/report.js).
 
 const fs = require('node:fs');
@@ -25,6 +27,7 @@ const { test } = require('node:test');
 const { matrix } = require('./browser');
 const { busNames } = require('./env');
 const { createStack, closeStack, saveFailureArtifacts } = require('./stack');
+const { SEED } = require('./seed-store');
 const { ARTIFACTS_DIR } = require('./paths');
 
 function selected(meta) {
@@ -68,6 +71,12 @@ function scenario(meta, body) {
     if (variant.skip) {
       record({ ...base, status: 'SKIP', reason: variant.skip });
       test(name, { skip: variant.skip }, () => {});
+      continue;
+    }
+    if (meta.humanDevice && SEED === 'store') {
+      const reason = 'needs a ceremony on the human device (AGENT_E2E_SEED=store)';
+      record({ ...base, status: 'SKIP-DEVICE', reason });
+      test(name, { skip: reason }, () => {});
       continue;
     }
     const xfail = meta.xfailUntil && (!meta.xfailOn || meta.xfailOn(variant)) ? { until: meta.xfailUntil, reason: meta.xfailReason || '' } : null;
