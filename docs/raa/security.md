@@ -37,7 +37,8 @@ server has no sandbox. Code that gets out of either runs as the daemon's own use
   passkeys**, not only those of the session it came from. With Vault, it can use the stores that are open;
 - use the daemon's administrative socket: start sessions for any profile, under any name in the audit log;
 - control the other users' browsers, with the sites they are signed in to;
-- add a token to `tokens.toml`, and come back with it later;
+- add a token to `tokens.toml`, unless it is mounted read-only, and come back with it later;
+- connect to whatever the container can reach. The gateway checks the addresses of pages, not these connections;
 - change the audit logs in `/data`, but not the lines that a [log collector](#the-audit-on-standard-output) already has.
 
 It does not reach the host, except through a flaw in its kernel. Until the browser is isolated, for which V2 has a
