@@ -418,6 +418,16 @@
         }
       }
     },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stdout": {
+          "type": "boolean",
+          "description": "Write the audit to standard output too, as JSON lines."
+        }
+      }
+    },
     "persistence": {
       "type": "object",
       "additionalProperties": false,

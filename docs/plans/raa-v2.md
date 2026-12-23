@@ -251,7 +251,8 @@ decides where the handle travels.
   daemon, the fields of its hash chain, so that collected lines can be verified. The chain is per pod.
 - "No record, no signature" holds for the pod's own file. If a node dies before its last lines are collected,
   they are lost: several pods need a log collector, and accept that window. Standard output that blocks never
-  holds up a signature; a metric counts the lines dropped.
+  holds up a signature; a metric counts the lines dropped. Built: `audit_stdout`,
+  [the audit on standard output](../raa/security.md#the-audit-on-standard-output). The metric is not.
 
 ### V2-F5. Users and restarts
 
