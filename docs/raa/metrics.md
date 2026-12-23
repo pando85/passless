@@ -31,7 +31,7 @@ The daemon's numbers, which the gateway asks for:
 
 | Metric | Labels | |
 | --- | --- | --- |
-| `passless_up` | | 0: no daemon answers, and the rest of this table is missing |
+| `passless_up` | | 0: no daemon gives its numbers, and the rest of this table is missing |
 | `passless_ceremonies_total` | `action`, `result` | `authenticate` or `register`. `success`, `replay_served` (the same request twice), `denied` by policy, `aborted` by the browser, `revoked`, `timeout`, `busy` (a limit), `error` |
 | `passless_storage_operations_total` | `operation`, `result` | What ceremonies did in the credential storage: `find` the passkeys that a sign-in may use (`ok` also if there are none), `read` the one it uses, `count` (store its next signature counter), `create`. `ok` or `error` |
 | `passless_storage_operations_seconds_total` | `operation` | The time that took: divide by the number for the average |
@@ -49,7 +49,7 @@ daemon are absent.
 
 The gateway and the daemon may be of different versions, as during an update: a number that the gateway does not
 know is left out, and one that the daemon does not know is 0. A `result`, `operation` or `action` that the gateway
-does not know makes `passless_up` 0.
+does not know makes `passless_up` 0, and so does a daemon from before these metrics.
 
 A series with a label appears the first time that it counts something. All start at zero with the process.
 

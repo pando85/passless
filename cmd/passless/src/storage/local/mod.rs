@@ -9,7 +9,7 @@ use crate::storage::index::{
     update_indexes_on_write, warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
-use crate::storage::{CredentialFilter, CredentialStorage};
+use crate::storage::{CredentialFilter, CredentialStorage, open_error};
 use crate::util::{atomic_write_in_dir, create_secure_dir_all};
 
 use soft_fido2::Result;
@@ -72,7 +72,10 @@ impl LocalStorageAdapter {
 
     fn load_credential_from_path(&self, path: &Path) -> Result<soft_fido2::Credential> {
         debug!("Loading credential");
-        let mut file = fs::File::open(path).map_err(|_| soft_fido2::Error::DoesNotExist)?;
+        let mut file = fs::File::open(path).map_err(|e| {
+            error!("Failed to open credential file {}: {e}", path.display());
+            open_error(&e)
+        })?;
         let mut contents = Zeroizing::new(Vec::new());
         file.read_to_end(&mut contents)
             .map_err(|_| soft_fido2::Error::Other)?;
@@ -287,6 +290,32 @@ pub mod tests {
 
     fn open(dir: &Path, cipher: Option<StoreCipher>) -> passless_core::Result<LocalStorageAdapter> {
         LocalStorageAdapter::new_with_options(dir.to_path_buf(), true, cipher)
+    }
+
+    #[test]
+    fn only_a_file_that_is_gone_is_a_credential_that_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let credential = credential(1);
+        let mut store = open(dir.path(), None).unwrap();
+        store.save_credential(&credential).unwrap();
+        let file = dir.path().join("example.com/01010101.bin");
+        fs::remove_file(&file).unwrap();
+        // It does not open, for root neither.
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        let by_rp = || CredentialFilter::ByRp("example.com".to_string());
+        assert_eq!(
+            store.read(&credential.id).unwrap_err(),
+            soft_fido2::Error::Other
+        );
+        assert_eq!(
+            store.read_first(by_rp()).unwrap_err(),
+            soft_fido2::Error::Other
+        );
+        fs::remove_file(&file).unwrap();
+        assert_eq!(
+            store.read(&credential.id).unwrap_err(),
+            soft_fido2::Error::DoesNotExist
+        );
     }
 
     #[test]
