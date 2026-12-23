@@ -9,6 +9,8 @@ backend_type = "local"
 agents_only = true
 # Debug logging is on by default; every agent decision is also in the audit log under /data.
 # verbose = false
+# Write that audit to standard output too, for a log collector (docs/raa/security.md).
+# audit_stdout = true
 
 [local]
 # Credentials live on the /data volume. Same-user profiles sign with this store.

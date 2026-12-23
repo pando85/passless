@@ -51,6 +51,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_log: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_stdout: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shutdown_grace: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_origins: Option<Vec<String>>,
@@ -119,6 +121,7 @@ pub struct Resolved {
     pub max_sessions: usize,
     pub with_access_tool: bool,
     pub audit_log: Option<PathBuf>,
+    pub audit_stdout: bool,
     pub shutdown_grace: Duration,
     pub allowed_origins: Vec<String>,
     pub trusted_proxies: TrustedProxies,
@@ -177,6 +180,7 @@ impl Settings {
             max_sessions: self.max_sessions.or(lower.max_sessions),
             with_access_tool: self.with_access_tool.or(lower.with_access_tool),
             audit_log: self.audit_log.or(lower.audit_log),
+            audit_stdout: self.audit_stdout.or(lower.audit_stdout),
             shutdown_grace: self.shutdown_grace.or(lower.shutdown_grace),
             allowed_origins: self.allowed_origins.or(lower.allowed_origins),
             trusted_proxies: self.trusted_proxies.or(lower.trusted_proxies),
@@ -220,6 +224,7 @@ impl Settings {
                 .or(Some(DEFAULT_MAX_SESSIONS_PER_TOKEN)),
             max_sessions: self.max_sessions.or(Some(DEFAULT_MAX_SESSIONS)),
             with_access_tool: self.with_access_tool.or(Some(false)),
+            audit_stdout: self.audit_stdout.or(Some(false)),
             shutdown_grace: self.shutdown_grace.or(Some(DEFAULT_SHUTDOWN_GRACE)),
             allowed_origins: self.allowed_origins.or(Some(Vec::new())),
             trusted_proxies: self.trusted_proxies.or(Some(Vec::new())),
@@ -318,6 +323,7 @@ impl Settings {
             max_sessions,
             with_access_tool: settings.with_access_tool.unwrap_or(false),
             audit_log: settings.audit_log,
+            audit_stdout: settings.audit_stdout.unwrap_or(false),
             shutdown_grace: Duration::from_secs(
                 settings.shutdown_grace.unwrap_or(DEFAULT_SHUTDOWN_GRACE),
             ),
@@ -554,6 +560,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.max_sessions, 32);
         assert!(!resolved.with_access_tool);
         assert_eq!(resolved.audit_log, None);
+        assert!(!resolved.audit_stdout);
         assert!(resolved.allowed_origins.is_empty());
         assert!(resolved.trusted_proxies.is_empty());
         assert!(resolved.pass_env.is_empty());

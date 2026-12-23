@@ -18,7 +18,7 @@
 //! is forwarded unchanged: MCP stopped sending them.
 //!
 //! The relay holds no capability and no bearer. It asks its [`AccessTool`] to run a call, which
-//! reaches the daemon through the broker's principal session (or this process's own, when it runs
+//! reaches the daemon through the holder's principal session (or this process's own, when it runs
 //! inside one). It is not part of the trust boundary, but a bug in it can break the MCP
 //! connection, which is why it is opt-in and has its own tests.
 //!
@@ -1124,13 +1124,13 @@ mod tests {
         let broken = Relay::new(access(FakeTool::new(|_| {
             Err(ProtocolError::new(
                 passless_core::agent::protocol::ErrorCode::Internal,
-                "the broker link is broken",
+                "the holder link is broken",
                 passless_core::agent::protocol::RecommendedAction::Retry,
             ))
         })));
         let (error, is_error) = text_of(&broken.answer(&json!(3), &json!({ "rp_id": "a.b" })));
         assert!(is_error);
-        assert_eq!(error["message"], "the broker link is broken");
+        assert_eq!(error["message"], "the holder link is broken");
     }
 
     #[test]

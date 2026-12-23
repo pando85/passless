@@ -1,5 +1,6 @@
 #[cfg(feature = "agent")]
 pub mod agent;
+pub mod audit_stdout;
 pub mod config;
 pub mod error;
 

@@ -18,7 +18,7 @@ audit_path = "/home/alice/.local/state/passless/agent-audit"
 | Field | Meaning |
 |---|---|
 | `enabled` | Master switch (default `false`). |
-| `audit_path` | Required when enabled. Owner-only directory for audit records; must not overlap any storage root. |
+| `audit_path` | Required when enabled. Owner-only directory for audit records; must not overlap any storage root. The top-level `audit_stdout = true` also writes them to standard output ([Audit](audit.md#collected-lines)). |
 | `browser_path` | Browser binary for profiles that set no `browser_command`. Unset, Passless detects one ([Containment](containment.md#supported-browsers)). |
 | `notify_user` | The user whose session bus receives escalation prompts. A root daemon needs it for `request` rules and it must differ from every `principal_user` and `browser_user`; a non-root daemon may only name its own user. Restart-only. |
 | `state_dir` | Absolute path for persistent agent state, such as granted rules. Default `$XDG_STATE_HOME/passless/agent`, or `/var/lib/passless-agent` for a root daemon. Restart-only. |

@@ -49,6 +49,7 @@ included, and exits; `serve --help` lists the flags and their variables.
 ```toml
 tokens = "tokens.toml"
 audit_log = "/var/log/raa-gateway/audit.jsonl"
+audit_stdout = false             # true: to standard output too, for a log collector
 listen = "127.0.0.1:8080"
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900

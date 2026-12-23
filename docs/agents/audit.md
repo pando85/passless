@@ -21,12 +21,54 @@ next start closes open reservations from the newest two segments (`failure_class
 passless agent-admin audit status
 passless agent-admin audit verify
 passless agent-admin audit export --format json   # or csv
+passless agent-admin audit verify-lines [FILE]... # lines that a log collector took: see below
 ```
 
 `verify` checks chain integrity across rotations. `export` prints a JSON envelope with the entry
 count and the `path` of the export, `<audit_path>/audit-export-<unix time>.jsonl` (`.csv` for
 `--format csv`); the entries are in that file, one JSON object per line. Exports hold no secrets, but
 RP IDs, denials and timing are still sensitive account metadata.
+
+### Collected lines
+
+`audit_stdout = true` (above the first `[table]` of `config.toml`), `--audit-stdout` or
+`PASSLESS_AUDIT_STDOUT=true` also writes each record to the daemon's standard output, once the file has it,
+for a log collector. The files stay authoritative: an output that blocks or fails delays no operation, and its
+records are counted and dropped. The daemon's log is on standard error (or in the journal). A line, wrapped
+here, is:
+
+```json
+{"audit":"daemon","pod":"raa-7d9f","chain":"5c1e0f…","sequence":42,"wall_time_ms":1796799599999,
+ "monotonic_ms":81234,"previous_hash":"9a…","hash":"e0…","payload":"{\"v\":7,\"ts\":…}"}
+```
+
+`payload` is the exact record as a string, which the hash covers together with `sequence`, both times and
+`previous_hash`. `chain` names the hash chain, which goes on after a restart with the same audit directory,
+also in another pod. `pod` is `POD_NAME`, else the host name; the hash does not cover it, so nothing shows that
+it was changed. A record too long for one line of 4096 bytes is
+split: `part` of `parts`, each with a piece of the payload. In place of records that were dropped there is a
+line with `dropped` (how many), `first_sequence` and `last_sequence`.
+
+```bash
+passless agent-admin --output plain audit verify-lines collected.log     # or standard input
+```
+
+It needs no daemon and no audit files, and takes the lines of several pods, in any order, repeated, among
+other lines, and with a prefix such as a time. It exits with 0 only if nothing is altered and nothing is
+missing between the first and the last record that the input tells of, in each chain:
+
+| Result | Meaning (also in the output, in JSON as `notes`) |
+|---|---|
+| `ALTERED` | A record does not match its hash, does not follow from the one before, or exists twice with different content. Losing lines does not cause this. |
+| `MISSING` | Records between others, or that the daemon reported as dropped, are not there, or not with all their parts. They were dropped by the daemon (it says how many of them it reported) or lost by the collector, or someone removed them: the lines alone cannot tell. The pod's files have them. |
+| `start` | The input begins after the chain's first record. Normal when the collector no longer keeps older lines. Not an error. |
+| `end` | If the last record is not the daemon's stop, the daemon still runs, or it was killed (as SIGTERM does), or its last lines are missing. **The lines cannot show that their tail is missing.** Compare the last sequence with `entry_count` of `passless agent-admin audit status` while the pod lives. Not an error. |
+
+The hashes have no key. They show damage and careless changes, but whoever can write to the collector, or runs
+code as the daemon's user, can forge a chain. What they do add: a chain that was already collected exposes a
+later change of the pod's files.
+
+### Exports
 
 The export marks the words an agent wrote. A record with an `agent_note` (below) has
 `"agent_supplied": ["agent_note"]` next to its `event` in the JSON export, and the CSV export's last

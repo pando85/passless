@@ -15,6 +15,7 @@ hmac = "0.13"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 libc.workspace = true
 log.workspace = true
+passless-core.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
