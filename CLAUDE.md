@@ -314,6 +314,26 @@ Release process:
 3. Tag with `v*` pattern
 4. CI builds, runs tests, publishes to crates.io, creates GitHub release
 
+### Forkline labels
+
+The [Forkline](https://forkline.dev) bot pushes to open pull requests by itself: it fixes failed CI runs and merges the base
+branch when there are conflicts. Give a pull request that you drive yourself these labels when you create it:
+
+```bash
+gh pr create --label no-ci-auto-fix --label no-merge-conflict-fix ...
+```
+
+| Label | Keeps this routine away |
+|---|---|
+| `no-ci-auto-fix` | [CI auto-fix](https://forkline.dev/docs/automation/ci-auto-fix) |
+| `no-merge-conflict-fix` | [Merge conflict fix](https://forkline.dev/docs/automation/merge-conflicts/) |
+| `no-auto-review` | [Automatic review](https://forkline.dev/docs/automation/auto-pr-review); this repository does not have the label yet |
+
+- There is no single label for all of them.
+- A label does not stop a fix that is already scheduled or running, so don't add it only after CI has failed.
+- Remove a label to let the bot work on the pull request again.
+- If the bot has pushed to a branch, GitHub adds a `Co-authored-by` line for it to the squash message. Delete that line when merging.
+
 ## Documentation Guidelines
 
 ### README Files
