@@ -208,6 +208,14 @@
           "description": "Public URL of the MCP endpoint, to advertise the identity provider to clients without a token.",
           "pattern": "^$|^https://[^?#@]+$"
         },
+        "advertisedScopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Scopes that clients ask the provider for, if not requiredScopes."
+        },
         "jwksUrl": {
           "type": "string",
           "description": "URL of the keys, found through discovery when empty."

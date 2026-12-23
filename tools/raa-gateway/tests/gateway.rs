@@ -1783,6 +1783,7 @@ impl Idp {
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: None,
             resource: None,
+            advertised_scopes: Vec::new(),
             unlock_store: false,
             users: vec![user("alice-id", "alice"), user("bob-id", "bob")],
             rules: Vec::new(),
@@ -1959,6 +1960,27 @@ async fn a_client_without_a_token_is_told_where_to_get_one() {
     assert_eq!(info["principal"], "oidc:idp:alice-id");
     gateway.stop().await;
 
+    // Clients ask for the scope by another name than the token then has.
+    let gateway = start(format!(
+        "{audiences}\nresource = \"https://raa.example/raa/mcp\"\nadvertised_scopes = [\"api://mcp/all\"]"
+    ))
+    .await;
+    let metadata = http(gateway.addr, "GET", PATH, &[], None).await;
+    assert_eq!(
+        metadata.json()["scopes_supported"],
+        json!(["api://mcp/all"])
+    );
+    let reply = gateway.post(None, None, &initialize(1)).await;
+    let challenge = reply.header("www-authenticate").unwrap();
+    assert!(
+        challenge.ends_with(", scope=\"api://mcp/all\""),
+        "{challenge}"
+    );
+    gateway
+        .initialize(&idp.token("alice-id", json!({ "scope": both })))
+        .await;
+    gateway.stop().await;
+
     // Without `resource` nothing is advertised, as before.
     let gateway = start(audiences.to_string()).await;
     assert_eq!(http(gateway.addr, "GET", PATH, &[], None).await.status, 404);
@@ -2021,6 +2043,70 @@ async fn a_token_that_others_could_send_too_is_refused() {
     })
     .await;
     gateway.initialize(&token(shared)).await;
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_provider_cannot_speak_for_another() {
+    let (first, second) = (Idp::start().await, Idp::start().await);
+    // Nobody answers at the address of the third.
+    let gone = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let settings = |name: &str, issuer: &str, profile: &str| {
+        let settings = format!(
+            "name = \"{name}\"\nissuer = \"{issuer}\"\naudiences = [\"mcp-gateway\"]\n\
+             required_scopes = [\"mcp_passless\"]\n\
+             [[users]]\nsubject = \"same-id\"\nprofile = \"{profile}\"\n"
+        );
+        toml::from_str(&settings).unwrap()
+    };
+    let gateway = Gateway::start(Options {
+        oidc: Oidc::new(vec![
+            settings("gone", &gone, "carol"),
+            settings("first", &first.issuer, "alice"),
+            settings("second", &second.issuer, "bob"),
+        ])
+        .unwrap(),
+        ..Options::default()
+    })
+    .await;
+    let outcome = || gateway.audit_lines().last().unwrap()["outcome"].clone();
+
+    // The same subject at two providers: two users, though the third provider is down.
+    let (a, b) = (
+        first.token("same-id", json!({})),
+        second.token("same-id", json!({})),
+    );
+    let (session_a, _, info_a) = gateway.initialize(&a).await;
+    let (session_b, _, info_b) = gateway.initialize(&b).await;
+    assert_eq!(info_a["principal"], "oidc:first:same-id");
+    assert_eq!(info_b["principal"], "oidc:second:same-id");
+    assert_ne!(info_a["argv"], info_b["argv"]);
+    for (token, session, status) in [
+        (&a, &session_a, 200),
+        (&b, &session_b, 200),
+        (&a, &session_b, 404),
+        (&b, &session_a, 404),
+    ] {
+        let reply = gateway
+            .post(Some(token), Some(session), &tools_list(2))
+            .await;
+        assert_eq!(reply.status, status);
+    }
+    let down = first.token("same-id", json!({ "iss": gone }));
+    let reply = gateway.post(Some(&down), None, &initialize(1)).await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(outcome(), "issuer_unavailable");
+
+    // Signed by the second in the name of the first, whose key has the same ID.
+    let forged = second.token("same-id", json!({ "iss": first.issuer }));
+    for session in [None, Some(session_a.as_str())] {
+        let reply = gateway.post(Some(&forged), session, &tools_list(3)).await;
+        assert_eq!(reply.status, 401);
+        assert_eq!(outcome(), "bad_signature");
+    }
     gateway.stop().await;
 }
 
@@ -2106,6 +2192,7 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: None,
             resource: None,
+            advertised_scopes: Vec::new(),
             users: vec![
                 user("alice-id", "alice"),
                 user("mallory-id", "mallory"),
@@ -2466,6 +2553,7 @@ async fn an_unreachable_identity_provider_fails_closed() {
             required_scopes: Vec::new(),
             jwks_url: Some(format!("http://127.0.0.1:{port}/keys")),
             resource: None,
+            advertised_scopes: Vec::new(),
             unlock_store: false,
             users: Vec::new(),
             rules: Vec::new(),

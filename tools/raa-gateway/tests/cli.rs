@@ -552,13 +552,13 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
         printed["oidc"][0]["users"][0]["profile"].as_str(),
         Some("alice")
     );
-    for absent in ["rules", "resource", "sole_audience"] {
+    for absent in ["rules", "resource", "advertised_scopes", "sole_audience"] {
         assert!(printed["oidc"][0].get(absent).is_none(), "{printed}");
     }
 
     let text = &text.replace(
         "required_scopes",
-        "sole_audience = true\nresource = \"https://raa.example/mcp\"\nrequired_scopes",
+        "sole_audience = true\nresource = \"https://raa.example/mcp\"\nadvertised_scopes = [\"api://mcp/x\"]\nrequired_scopes",
     );
     let rule = "[[oidc.users]]\nsubject = \"m\"\nblocked = true\n\
                 [[oidc.rules]]\nclaims = { \"/a.b/c\" = [\"x\", \"y\"], ref = \"main\" }\n\
@@ -567,7 +567,7 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
     let printed = print_config(gateway().arg("serve").arg("--config").arg(&config));
     assert_eq!(printed["oidc"][0]["users"][1]["blocked"], true.into());
     let expected: toml::Value = toml::from_str(&format!("{text}{rule}")).unwrap();
-    for same in ["rules", "resource", "sole_audience"] {
+    for same in ["rules", "resource", "advertised_scopes", "sole_audience"] {
         assert_eq!(printed["oidc"][0][same], expected["oidc"][0][same]);
     }
     // What was printed is a configuration again.

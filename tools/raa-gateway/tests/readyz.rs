@@ -109,6 +109,7 @@ impl Idp {
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: Some(format!("{}/keys", self.url)),
             resource: None,
+            advertised_scopes: Vec::new(),
             unlock_store: false,
             users: vec![UserSettings {
                 subject: "alice-id".into(),

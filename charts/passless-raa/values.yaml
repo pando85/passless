@@ -74,6 +74,9 @@ oidc:
   ## identity provider and sign in by themselves. Leave it empty behind an MCP gateway. The route must also pass
   ## /.well-known/oauth-protected-resource on.
   resource: ""
+  ## What those clients ask the provider for, if that is not `requiredScopes`: for Entra ID
+  ## api://<application ID>/<scope>, though its tokens hold only the last part.
+  advertisedScopes: []
   ## Profiles for users who are not in `users`, by the claims of their tokens; the first that matches decides.
   ## Everyone who matches uses the same passkeys, which `shared: true` confirms. Not with `vault.enabled`.
   ## Match only claims that users cannot change themselves, such as groups and roles.

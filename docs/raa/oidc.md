@@ -141,6 +141,9 @@ names the provider. Then configure the client with the URL alone, for example
 - `resource` must be the exact URL that clients use, or they refuse the metadata. A reverse proxy must also pass
   `/.well-known/oauth-protected-resource/mcp` on: that prefix, then the path of `resource`.
 - Only one `[[oidc]]` table can have it. Tokens of the others, such as a cluster's or a CI's, work all the same.
+- Clients ask the provider for `required_scopes`. If they must ask for them by another name than the token then has,
+  say which: `advertised_scopes = ["api://<application ID>/mcp_passless"]` for Entra ID, whose tokens hold only the last
+  part, `mcp_passless`.
 - The provider must know the client. Without client ID metadata documents or dynamic registration, create a
   client there and give its ID to the MCP client (Claude Code: `--client-id`).
 - `audiences` must name what the provider puts into `aud`: the URL of `resource`, which MCP clients ask for, or a name
@@ -166,6 +169,12 @@ sole_audience = true
 A token that also names another audience is then refused (`other_audience`). `audiences` must have one entry, and not the
 issuer, which is what tokens for the provider itself have. The gateway cannot tell whether other services use that
 name too: do not take the one of the MCP gateway.
+
+Keep `required_scopes` if the exchanged tokens have scopes. Without them, every client that the provider gives a token
+for this server is accepted for the listed users.
+
+With [passkeys in Vault](vault.md), the exchanged token is also what logs in there: set `bound_audiences` of the role to
+the same name. Vault needs only one match, so it still accepts a token that names other audiences too.
 
 In agentgateway, `oauthTokenExchange` with `audiences: [raa]` takes the place of `passthrough` in `backendAuth`. Keycloak
 exchanges tokens since 26.2. Both by their documentation; this combination was not tested.

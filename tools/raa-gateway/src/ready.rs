@@ -249,6 +249,7 @@ mod tests {
             required_scopes: Vec::new(),
             jwks_url: None,
             resource: None,
+            advertised_scopes: Vec::new(),
             unlock_store: false,
             users: Vec::new(),
             rules: Vec::new(),
