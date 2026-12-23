@@ -41,6 +41,15 @@ tests:
       passless.browserCommand: ["/bin/sh", 'a "quoted" \ arg']
     asserts:
       - matchRegex: {path: 'data["config.toml"]', pattern: 'browser_command = \["/bin/sh","a \\"quoted\\" \\\\ arg"\]'}
+  - it: Lets one user sign in at every site
+    set:
+      users:
+        - name: alice
+          rules: [{rpId: "*", authenticate: allow}]
+        - name: bob
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'acknowledge_global_same_user = \["alice"\]'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'rp_id = "\*"\nauthenticate = "allow"\nregister = "deny"'}
   - it: Leaves an existing ConfigMap alone
     set: {existingConfigMap: mine}
     asserts:

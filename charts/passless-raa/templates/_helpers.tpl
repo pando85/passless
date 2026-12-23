@@ -90,6 +90,11 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- range $v.users -}}
 {{- if has .name $names -}}{{- fail (printf "users: %q is listed twice" .name) -}}{{- end -}}
 {{- $names = append $names .name -}}
+{{- range concat $v.rules (.rules | default list) -}}
+{{- if and (eq .rpId "*") (eq (.register | default "deny") "allow") -}}
+{{- fail "rules: rpId \"*\" cannot have register=allow. Passless creates passkeys only at sites with their own rule" -}}
+{{- end -}}
+{{- end -}}
 {{- if .subject -}}
 {{- if not $v.oidc.enabled -}}{{- fail (printf "users: %q has a subject, which needs oidc.enabled" .name) -}}{{- end -}}
 {{- if has .subject $subjects -}}{{- fail (printf "users: the subject of %q is listed twice" .name) -}}{{- end -}}
@@ -111,10 +116,14 @@ integers of the values as floats, which Passless refuses.
 {{- define "passless-raa.config" -}}
 {{- $v := .Values -}}
 {{- $registering := list -}}
+{{- $everywhere := list -}}
 {{- range $user := $v.users -}}
 {{- range concat $v.rules ($user.rules | default list) -}}
 {{- if and (eq (.register | default "deny") "allow") (not (has $user.name $registering)) -}}
 {{- $registering = append $registering $user.name -}}
+{{- end -}}
+{{- if and (eq .rpId "*") (eq (.authenticate | default "deny") "allow") (not (has $user.name $everywhere)) -}}
+{{- $everywhere = append $everywhere $user.name -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -131,6 +140,9 @@ state_dir = "/data/agent-state"
 browser_path = "/usr/local/bin/chromium"
 {{- with $registering }}
 acknowledge_same_user_registration = {{ toJson . }}
+{{- end }}
+{{- with $everywhere }}
+acknowledge_global_same_user = {{ toJson . }}
 {{- end }}
 {{- if $v.vault.enabled }}
 

@@ -98,9 +98,9 @@
               "properties": {
                 "rpId": {
                   "type": "string",
-                  "description": "Domain of the site (WebAuthn RP ID).",
+                  "description": "Domain of the site (WebAuthn RP ID), or `*` for every site without its own rule.",
                   "minLength": 1,
-                  "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+                  "pattern": "^(\\*|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)$"
                 },
                 "authenticate": {
                   "type": "string",
@@ -139,9 +139,9 @@
         "properties": {
           "rpId": {
             "type": "string",
-            "description": "Domain of the site (WebAuthn RP ID).",
+            "description": "Domain of the site (WebAuthn RP ID), or `*` for every site without its own rule.",
             "minLength": 1,
-            "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+            "pattern": "^(\\*|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)$"
           },
           "authenticate": {
             "type": "string",

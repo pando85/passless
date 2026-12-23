@@ -39,6 +39,9 @@ rules: []
 #   authenticate: allow
 #   ## Create one: allow or deny
 #   register: deny
+# ## Every other site: agents sign in wherever the user has a passkey. Creating them needs a rule per site.
+# - rpId: "*"
+#   authenticate: allow
 
 ## Users of an identity provider, by access token.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/oidc.md

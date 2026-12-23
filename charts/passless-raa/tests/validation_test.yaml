@@ -42,6 +42,9 @@ tests:
   - it: Refuses to lose passkeys silently
     set: {persistence.enabled: false}
     asserts: [{failedTemplate: {errorPattern: "loses the passkeys"}}]
+  - it: Refuses to create passkeys at every site
+    set: {rules: [{rpId: "*", authenticate: allow, register: allow}]}
+    asserts: [{failedTemplate: {errorPattern: "cannot have register=allow"}}]
   - it: Refuses unknown values
     set: {gateway.idleTimout: 5}
     asserts: [{failedTemplate: {errorPattern: "idleTimout"}}]
