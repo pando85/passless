@@ -125,6 +125,11 @@ clients as one, and one client's wrong tokens make all of them wait.
 - **Rules** limit where a page can lead an agent to sign in. List the sites, or deny the sensitive ones, if
   the store also has passkeys that are not for agents, as your own password store does.
 
+- **The audit** is in files on the volume. `audit.stdout: true` also writes it to the pod's standard output for
+  your log collector, which you want without `persistence`. It names users and the sites they sign in to, so
+  it is off by default
+  ([details](https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-audit-on-standard-output)).
+
 There is always one pod: it holds the browser sessions, which end when it is replaced.
 
 ## Verifying

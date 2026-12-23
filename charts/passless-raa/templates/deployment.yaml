@@ -88,6 +88,17 @@ spec:
                   name: {{ .Values.firecrawl.existingSecret }}
                   key: {{ .Values.firecrawl.key }}
             {{- end }}
+            {{- if .Values.audit.stdout }}
+            - name: PASSLESS_AUDIT_STDOUT
+              value: "true"
+            - name: RAA_GATEWAY_AUDIT_STDOUT
+              value: "true"
+            # In every line. The host name is cut to 63 characters.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
             {{- if .Values.caBundle.configMap }}
             - name: SSL_CERT_FILE
               value: /etc/passless-ca/{{ .Values.caBundle.key }}

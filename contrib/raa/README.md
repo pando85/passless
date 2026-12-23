@@ -95,6 +95,8 @@ Tokens: `docker exec raa raa-gateway token create --id laptop --profile remote` 
 | `RAA_PASS_GIT_USER_NAME`, `_EMAIL` | `passless RAA`, `passless-raa@localhost` | author of the container's commits |
 | `PASSLESS_PASS_PATH` | `fido2` | the passkeys' directory in the store |
 | `RAA_GATEWAY_CONFIG` | `/etc/raa-gateway/config.toml` | gateway configuration file |
+| `PASSLESS_AUDIT_STDOUT`, `RAA_GATEWAY_AUDIT_STDOUT` | `false` | `true` writes the daemon's and the gateway's audit to standard output too, for a log collector ([security](../../docs/raa/security.md#the-audit-on-standard-output)) |
+| `POD_NAME` | the host name | the name in those lines |
 | `RAA_GATEWAY_TOKENS` | `/data/tokens.toml` | token file, for `serve` and `token` |
 
 With `RAA_BACKEND=pass`, each start rebuilds `/data/gnupg` from the key and copies the SSH files to
