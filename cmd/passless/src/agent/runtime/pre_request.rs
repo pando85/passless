@@ -23,6 +23,23 @@
 //! ceremony's. The answer never says whether the user holds a credential, and never contains
 //! anything the agent sent except the validated RP ID. The note goes to `escalation.requested`
 //! only, sanitized with the prompt's rules and cut to [`passless_core::agent::protocol::MAX_ACCESS_NOTE_BYTES`].
+//!
+//! # Session account selection
+//!
+//! A sign-in request may name the account to sign in as (`account`: a user name or a credential
+//! reference). This deliberately relaxes the rule above, for sites where the profile has a rule
+//! that is not `deny` only: the daemon resolves the name among the credentials that sign-in could
+//! use (the same candidate set as the sign path: pins, registration grants, `credential:<ref>`),
+//! and `ListCredentials { rp_id }` lists those credentials' user names. Both need the profile's
+//! opt-in (`authenticate` in `pre_request_actions`). Outside that scope (no opt-in, no rule, or
+//! `deny`) nothing is resolved or listed. The answer and the prompt name the account by
+//! the stored user name, sanitized, never by the agent's text. The choice is recorded in
+//! [`crate::agent::account_selection`] once the sign-in is allowed: at once under an exact
+//! `allow` (or a granted `request`), when the human approves a prompt naming the account
+//! otherwise, whether or not this call still waits for the decision. Through the `*` rule a prompt is always shown, even when the site is allowed or
+//! granted already, because only a human's approval naming the account may pick one of several
+//! passkeys there. At such a site the prompt only confirms the account ("Allow this session"):
+//! approving it writes no granted rule ([`confirms_account_only`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -33,7 +50,8 @@ use log::info;
 use passless_core::agent::config::validate_rp_id;
 use passless_core::agent::protocol::{
     AccessRequestState, AccessRequestStatus, ErrorCode, GrantAction, MAX_ACCESS_WAIT_MS,
-    PrincipalResponse, ProtocolError, RecommendedAction,
+    PrincipalCredentialList, PrincipalCredentialSummary, PrincipalResponse, ProtocolError,
+    RecommendedAction,
 };
 use passless_core::agent::{
     AgentMode, BrowserScope, ExternalPrincipal, PreRequestAction, PrincipalSessionId, ProfileId,
@@ -41,18 +59,22 @@ use passless_core::agent::{
 };
 
 use super::{AgentRuntime, ProfileRuntime};
+use crate::agent::account_selection::{AccountSelection, PendingSelection, SelectionScope};
 use crate::agent::audit_events::{
     AuditAction, OperationRecord, PolicyDenyBuilder, PolicyDenyReason,
 };
 use crate::agent::escalation::{
-    EscalationRefusal, EscalationRequest, PRE_REQUEST_PENDING_LIMIT, PreRequestParams,
-    PreRequestState, StoreCounter, WaiterSession,
+    AccountChoice, EscalationRefusal, EscalationRequest, PRE_REQUEST_PENDING_LIMIT,
+    PreRequestParams, PreRequestState, StoreCounter, WaiterSession,
 };
-use crate::agent::escalation_prompt::sanitize_agent_note;
+use crate::agent::escalation_prompt::{
+    MAX_PROMPT_ACCOUNT_BYTES, sanitize_agent_note, sanitize_line,
+};
 use crate::agent::granted_rules::{PermittingRule, RequestSource};
 use crate::agent::refusal_ledger::{Admission, RefusalKey, RefusalLedger, SummaryTemplate};
 use crate::agent::register::StorageCounter;
 use crate::agent::session::CeremonyAction;
+use crate::agent::sign::{CandidateSource, PermittedAccount, permitted_accounts};
 
 /// Per principal session bookkeeping of pre-requests: the refusal ledgers (ADR 0014 sections 9
 /// and 12, review M2: refusals are coalesced per session) and the parked calls. Plain
@@ -159,6 +181,136 @@ pub(super) struct AccessRequest<'a> {
     pub action: &'a GrantAction,
     pub note: Option<&'a str>,
     pub wait_ms: Option<u64>,
+    /// The account to sign in as: a user name or a credential reference (sign-in only).
+    pub account: Option<&'a str>,
+}
+
+/// Why an account name did not resolve to exactly one permitted credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountMiss {
+    /// No permitted credential has that user name or reference.
+    None,
+    /// Several permitted credentials share that user name.
+    Ambiguous(usize),
+}
+
+/// The one account among `accounts` that `wanted` names: a credential reference (exact), else a
+/// user name (exact, case-sensitive: the RP chose it).
+pub(crate) fn resolve_account<'a>(
+    accounts: &'a [PermittedAccount],
+    wanted: &str,
+) -> Result<&'a PermittedAccount, AccountMiss> {
+    if let Some(by_ref) = accounts.iter().find(|account| {
+        account
+            .credential_ref
+            .to_string()
+            .eq_ignore_ascii_case(wanted)
+    }) {
+        return Ok(by_ref);
+    }
+    let mut named = accounts
+        .iter()
+        // The raw name, its displayed form, or the label `ListCredentials { rp_id }` shows (the
+        // displayed form with the start of the reference when another account looks the same).
+        .filter(|account| {
+            account.user_name == wanted
+                || sanitize_line(&account.user_name, MAX_PROMPT_ACCOUNT_BYTES) == wanted
+                || account_label(accounts, account) == wanted
+        });
+    match (named.next(), named.count()) {
+        (Some(account), 0) => Ok(account),
+        (Some(_), more) => Err(AccountMiss::Ambiguous(more + 1)),
+        (None, _) => Err(AccountMiss::None),
+    }
+}
+
+/// Whether a sign-in pre-request's prompt only confirms the account it names: a site allowed
+/// already (by its rule or a grant) through `*`, where only a human's approval naming the account
+/// may choose one. Approving it writes no granted rule. A site that needs the human's approval
+/// for the sign-in itself (`request`) escalates as before, and an exact `allow` needs no prompt.
+pub(crate) fn confirms_account_only(
+    matched: &passless_core::agent::MatchedRule,
+    names_account: bool,
+) -> bool {
+    names_account && matched.action == RuleAction::Allow && matched.rule == RuleIdentity::Wildcard
+}
+
+/// Why `ListCredentials { rp_id }` lists nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListRefusal {
+    /// The profile has no `authenticate` in `pre_request_actions`: it may not choose an account,
+    /// so it may not learn which ones there are either.
+    NotEnabled,
+    /// No rule, or `deny`, applies to sign-ins at the site.
+    NoSignIn,
+}
+
+/// Whether a profile may list the accounts it could sign in as at a site, given whether it lists
+/// `authenticate` in `pre_request_actions` (`opted_in`, the same opt-in as choosing one, checked
+/// first as `RequestAccess` does) and how a sign-in there resolves (`matched`). Nothing is read
+/// from the store on a refusal.
+pub(crate) fn may_list_accounts(
+    opted_in: bool,
+    matched: &passless_core::agent::MatchedRule,
+) -> Result<(), ListRefusal> {
+    if !opted_in {
+        return Err(ListRefusal::NotEnabled);
+    }
+    if matched.rule == RuleIdentity::None || matched.action == RuleAction::Deny {
+        return Err(ListRefusal::NoSignIn);
+    }
+    Ok(())
+}
+
+/// How many hex digits of a credential reference tell apart accounts that share a user name.
+const ACCOUNT_REF_PREFIX: usize = 12;
+
+/// An account's name in an answer or a prompt: its user name as displayed, with the start of its
+/// reference when another permitted account displays the same (so the human and the agent can
+/// tell which one is meant), or its reference alone when it has none. Names are compared as
+/// displayed ([`sanitize_line`] to [`MAX_PROMPT_ACCOUNT_BYTES`]), not raw: `bob` and `bob` with
+/// a zero-width space, or two long names that differ only past the cut, look the same.
+/// Bounded to [`MAX_PROMPT_ACCOUNT_BYTES`].
+pub(crate) fn account_label(accounts: &[PermittedAccount], account: &PermittedAccount) -> String {
+    let reference = account.credential_ref.to_string();
+    let displayed = sanitize_line(&account.user_name, MAX_PROMPT_ACCOUNT_BYTES);
+    let shared = accounts
+        .iter()
+        .filter(|other| sanitize_line(&other.user_name, MAX_PROMPT_ACCOUNT_BYTES) == displayed)
+        .count()
+        > 1;
+    if !shared && !displayed.is_empty() {
+        return displayed;
+    }
+    let prefix = &reference[..ACCOUNT_REF_PREFIX.min(reference.len())];
+    // The name, shortened to leave room for " (" + prefix + ")".
+    let name = sanitize_line(
+        &account.user_name,
+        MAX_PROMPT_ACCOUNT_BYTES - ACCOUNT_REF_PREFIX - 3,
+    );
+    if name.is_empty() {
+        reference
+    } else {
+        format!("{name} ({prefix})")
+    }
+}
+
+fn account_error(miss: AccountMiss, rp_id: &str) -> ProtocolError {
+    let message = match miss {
+        AccountMiss::None => format!(
+            "request_access: no passkey this profile may use at {rp_id} has that user name or \
+             credential reference; list them with passless_list_accounts"
+        ),
+        AccountMiss::Ambiguous(count) => format!(
+            "request_access: {count} passkeys this profile may use at {rp_id} share that user \
+             name; name one by its credential reference (passless_list_accounts)"
+        ),
+    };
+    ProtocolError::new(
+        ErrorCode::BadRequest,
+        message,
+        RecommendedAction::FixRequest,
+    )
 }
 
 fn status(
@@ -352,6 +504,17 @@ fn refused_status(
     status(state, rp_id, action, message)
 }
 
+/// The answer's note when the profile's sessions share one browser: the last choice wins.
+fn shared_browser_note(scope: BrowserScope) -> &'static str {
+    match scope {
+        BrowserScope::Session => "",
+        BrowserScope::Profile => {
+            " This profile's sessions share one browser: the last account chosen for this site \
+             applies to all of them."
+        }
+    }
+}
+
 /// Whether `session` may hold a registration pre-approval (ADR 0014 amendment section 2.3): it
 /// owns the browser its registrations run in, or will own the next one. Under
 /// `browser_scope = "session"` every session gets its own browser; under `"profile"` only the
@@ -382,9 +545,13 @@ impl AgentRuntime {
             action,
             note,
             wait_ms,
+            account,
         } = request;
         let respond = |status: AccessRequestStatus| Ok(PrincipalResponse::AccessRequest(status));
         let live_config = self.live_profile_config(profile);
+        // A selection recorded by this call is valid under the epoch of its resolution only: a
+        // revocation after this read drops it.
+        let revocation_epoch = self.policy_runtime.revocation_epoch();
 
         // 1. Opt-in per profile and action.
         if !live_config.pre_request_allows(pre_request_action(action)) {
@@ -438,15 +605,47 @@ impl AgentRuntime {
                 message,
             ))
         };
+        // Through `*`, only a human's approval naming the account may pick one: prompt even when
+        // the site is allowed or granted already. That prompt only confirms the account: the
+        // sign-in needs no grant, so none is written (see `confirms_account_only`).
+        let confirms_account_only = confirms_account_only(&matched, account.is_some());
         let rule = match (matched.action, &matched.rule) {
+            (RuleAction::Allow, RuleIdentity::Wildcard) if confirms_account_only => {
+                PermittingRule::Wildcard
+            }
             (RuleAction::Allow, _) => {
+                let Some(wanted) = account else {
+                    return respond(status(
+                        AccessRequestState::AlreadyAllowed,
+                        rp_id,
+                        action,
+                        format!(
+                            "Already allowed at {rp_id}; navigate there and use the site's normal \
+                             WebAuthn flow."
+                        ),
+                    ));
+                };
+                let chosen =
+                    self.choose_account(profile_id, profile, &requester, rp_id, &matched, wanted)?;
+                let label = chosen.label.clone();
+                self.record_account(
+                    profile_id,
+                    profile,
+                    &requester,
+                    rp_id,
+                    chosen,
+                    false,
+                    revocation_epoch,
+                )?;
                 return respond(status(
                     AccessRequestState::AlreadyAllowed,
                     rp_id,
                     action,
                     format!(
-                        "Already allowed at {rp_id}; navigate there and use the site's normal \
-                         WebAuthn flow."
+                        "Already allowed at {rp_id}. Sign-ins there in this session's browser now \
+                         use the account {label}; navigate there and use the site's normal \
+                         WebAuthn flow.{}",
+                        shared_browser_note(live_config.browser_scope)
                     ),
                 ));
             }
@@ -457,6 +656,12 @@ impl AgentRuntime {
                     "The policy does not let the human approve this at {rp_id}."
                 ));
             }
+        };
+        let chosen = match account {
+            Some(wanted) => {
+                Some(self.choose_account(profile_id, profile, &requester, rp_id, &matched, wanted)?)
+            }
+            None => None,
         };
         let Some(escalation_profile) = self.policy_runtime.escalation_profile(profile_id) else {
             return not_requestable("The profile no longer exists.".to_string());
@@ -514,6 +719,8 @@ impl AgentRuntime {
                 .wildcard_registration_prompts_per_day,
             store_counter,
             external_principal: requester.external_principal.clone(),
+            account: chosen.clone(),
+            confirms_account_only,
         };
         let key = escalation_request.key();
         // `handle_principal` released the session's slot before this call, so the session may
@@ -521,11 +728,25 @@ impl AgentRuntime {
         // refusal ledger is dropped too, as `cleanup_browser_for_session` would have done had it
         // run after this call. The slot is taken alone, with no lock held.
         let session_alive = || self.principal_session_alive(profile_id, &requester.session_id);
+        // The choice is recorded when the human approves, even if this call has stopped waiting
+        // by then: the agent then finds it in effect instead of asking again.
+        let on_approval = chosen.as_ref().map(|chosen| {
+            let (scope, selection) =
+                self.account_selection_for(profile, &requester, chosen, true, revocation_epoch);
+            PendingSelection::new(
+                self.account_selections.clone(),
+                profile_id.clone(),
+                scope,
+                rp_id,
+                selection,
+            )
+        });
         let mut state = self.escalation.pre_request_while(
             PreRequestParams {
                 request: escalation_request,
                 pending_for,
                 session_remaining,
+                on_approval,
             },
             &session_alive,
         );
@@ -573,7 +794,229 @@ impl AgentRuntime {
             "agent pre-request: profile={} rp={} action={:?} -> {:?}",
             profile_id, rp_id, action, state
         );
-        respond(access_status(&state, rp_id, action))
+        let mut answer = access_status(&state, rp_id, action);
+        if let Some(chosen) = chosen
+            && state == PreRequestState::Approved
+        {
+            // The human approved a prompt that named this account; the escalation service
+            // recorded the choice as it settled. Say so only if it is still in effect: the store
+            // may have been full, a newer choice may have replaced it, or a policy change may
+            // have dropped it since.
+            if !self.principal_session_alive(profile_id, &requester.session_id) {
+                self.account_selections.session_ended(&requester.session_id);
+            }
+            let in_effect = self
+                .account_selections
+                .lookup(
+                    profile_id,
+                    Some(&requester.session_id),
+                    rp_id,
+                    Instant::now(),
+                    self.policy_runtime.revocation_epoch(),
+                )
+                .is_some_and(|held| held.credential_ref == chosen.credential_ref);
+            let label = chosen.label;
+            answer.message = if in_effect {
+                format!(
+                    "Sign-in approved for {rp_id} as {label}. Navigate there and use the site's \
+                     normal WebAuthn sign-in; it will not ask the human again.{}",
+                    shared_browser_note(live_config.browser_scope)
+                )
+            } else {
+                format!(
+                    "The human approved signing in at {rp_id} as {label}, but that choice is no \
+                     longer in effect (another account was chosen since, the policy changed, or \
+                     too many choices are held). Ask again naming the account only if you still \
+                     need it."
+                )
+            };
+        }
+        respond(answer)
+    }
+
+    /// The account `wanted` names among the credentials a sign-in at `rp_id` could use under
+    /// `matched` (a rule that is not `deny`). A miss is audited and answered as a malformed call
+    /// that names neither the agent's text nor any user name.
+    fn choose_account(
+        &self,
+        profile_id: &ProfileId,
+        profile: &ProfileRuntime,
+        requester: &Requester,
+        rp_id: &str,
+        matched: &passless_core::agent::MatchedRule,
+        wanted: &str,
+    ) -> Result<AccountChoice, ProtocolError> {
+        let accounts = self.permitted_accounts_for(profile_id, profile, rp_id, matched);
+        match resolve_account(&accounts, wanted) {
+            Ok(account) => Ok(AccountChoice {
+                credential_ref: account.credential_ref.clone(),
+                label: account_label(&accounts, account),
+            }),
+            Err(miss) => {
+                self.audit_pre_request_refusal(
+                    profile_id,
+                    profile,
+                    requester,
+                    &GrantAction::Authenticate,
+                    rp_id,
+                    Some(&matched.rule),
+                    PolicyDenyReason::CredentialNotMatch,
+                );
+                Err(account_error(miss, rp_id))
+            }
+        }
+    }
+
+    /// The credentials a sign-in at `rp_id` resolved to `matched` could choose from (the sign
+    /// path's candidate set before `allowCredentials`). Takes the backend operation lock and the
+    /// storage lock; called with no lock held.
+    pub(super) fn permitted_accounts_for(
+        &self,
+        profile_id: &ProfileId,
+        profile: &ProfileRuntime,
+        rp_id: &str,
+        matched: &passless_core::agent::MatchedRule,
+    ) -> Vec<PermittedAccount> {
+        let Some(source) =
+            CandidateSource::for_match(&self.policy_runtime, profile_id, rp_id, matched)
+        else {
+            return Vec::new();
+        };
+        let _operation = crate::agent::lock_order::lock(
+            &profile.backend.operation_lock,
+            crate::agent::lock_order::LockLevel::Operation,
+        );
+        let mut storage = crate::agent::lock_order::lock(
+            &profile.backend.credential_storage,
+            crate::agent::lock_order::LockLevel::Storage,
+        );
+        permitted_accounts(&mut storage, &source, rp_id, &matched.selection)
+    }
+
+    /// Where `chosen` applies (the requester's browser) and the selection to record there.
+    fn account_selection_for(
+        &self,
+        profile: &ProfileRuntime,
+        requester: &Requester,
+        chosen: &AccountChoice,
+        approved_by_prompt: bool,
+        revocation_epoch: u64,
+    ) -> (SelectionScope, AccountSelection) {
+        let scope = match self.live_profile_config(profile).browser_scope {
+            BrowserScope::Session => SelectionScope::Session(requester.session_id.clone()),
+            BrowserScope::Profile => SelectionScope::Profile,
+        };
+        let selection = AccountSelection {
+            credential_ref: chosen.credential_ref.clone(),
+            approved_by_prompt,
+            selected_by: requester.session_id.clone(),
+            expires_at: requester.deadline,
+            revocation_epoch,
+            chosen_at: Instant::now(),
+        };
+        (scope, selection)
+    }
+
+    /// Record `chosen` as the account sign-ins at `rp_id` use in the requester's browser (see
+    /// [`crate::agent::account_selection`]).
+    #[allow(clippy::too_many_arguments)]
+    fn record_account(
+        &self,
+        profile_id: &ProfileId,
+        profile: &ProfileRuntime,
+        requester: &Requester,
+        rp_id: &str,
+        chosen: AccountChoice,
+        approved_by_prompt: bool,
+        revocation_epoch: u64,
+    ) -> Result<(), ProtocolError> {
+        let (scope, selection) = self.account_selection_for(
+            profile,
+            requester,
+            &chosen,
+            approved_by_prompt,
+            revocation_epoch,
+        );
+        self.account_selections
+            .record(profile_id, scope, rp_id, selection, Instant::now())
+            .map_err(|_| {
+                ProtocolError::new(
+                    ErrorCode::Busy,
+                    "request_access: too many account selections are held; try again later",
+                    RecommendedAction::RetryWithBackoff,
+                )
+            })?;
+        // The session may have ended since its slot was released, and its cleanup found nothing
+        // to forget: forget it now.
+        if !self.principal_session_alive(profile_id, &requester.session_id) {
+            self.account_selections.session_ended(&requester.session_id);
+        }
+        info!(
+            "agent account selection: profile={} rp={} credential={} prompt={}",
+            profile_id, rp_id, chosen.credential_ref, approved_by_prompt
+        );
+        Ok(())
+    }
+
+    /// `PrincipalRequest::ListCredentials { rp_id }`: the accounts this profile may sign in as at
+    /// `rp_id`. Only for a profile that lists `authenticate` in `pre_request_actions` (the opt-in
+    /// to choosing an account), and only for a site where it has a rule that is not `deny` (exact,
+    /// or `*` when it applies); this is where the "answers never reveal whether the user holds a
+    /// credential" rule is deliberately relaxed (see the module documentation). Called with no
+    /// lock held.
+    pub(super) fn list_permitted_accounts(
+        &self,
+        profile_id: &ProfileId,
+        profile: &ProfileRuntime,
+        rp_id: &str,
+    ) -> Result<PrincipalResponse, ProtocolError> {
+        let normalized = validate_rp_id(rp_id).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::BadRequest,
+                format!("list_credentials: invalid RP ID: {e}"),
+                RecommendedAction::FixRequest,
+            )
+        })?;
+        let rp_id = normalized.as_str();
+        let opted_in = self
+            .live_profile_config(profile)
+            .pre_request_allows(PreRequestAction::Authenticate);
+        let matched = self
+            .policy_runtime
+            .resolve(profile_id, &GrantAction::Authenticate, rp_id);
+        if let Err(refusal) = may_list_accounts(opted_in, &matched) {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                match refusal {
+                    ListRefusal::NotEnabled => format!(
+                        "list_credentials: the profile does not allow choosing an account; the \
+                         operator can list authenticate in pre_request_actions (asked for \
+                         {rp_id})"
+                    ),
+                    ListRefusal::NoSignIn => format!(
+                        "list_credentials: the policy does not let this profile sign in at {rp_id}"
+                    ),
+                },
+                RecommendedAction::Abort,
+            ));
+        }
+        let accounts = self.permitted_accounts_for(profile_id, profile, rp_id, &matched);
+        // The user name as the prompt shows it: two accounts that would look the same carry the
+        // start of their reference, so the agent never sees two identical names.
+        let credentials: Vec<PrincipalCredentialSummary> = accounts
+            .iter()
+            .map(|account| PrincipalCredentialSummary {
+                credential_ref: account.credential_ref.clone(),
+                rp_id: rp_id.to_string(),
+                user_name: account_label(&accounts, account),
+                display_name: sanitize_line(&account.display_name, MAX_PROMPT_ACCOUNT_BYTES),
+            })
+            .collect();
+        let total = u32::try_from(credentials.len()).unwrap_or(u32::MAX);
+        Ok(PrincipalResponse::CredentialList(PrincipalCredentialList {
+            credentials,
+            total,
+        }))
     }
 
     /// Whether `session` owns, or would own, the browser its registrations run in (see
@@ -676,6 +1119,7 @@ impl AgentRuntime {
 mod tests {
     use super::*;
 
+    use passless_core::agent::CredentialRef;
     use passless_core::agent::protocol::MAX_ACCESS_NOTE_BYTES;
 
     const RP: &str = "example.org";
@@ -781,6 +1225,198 @@ mod tests {
         let note = sanitize_agent_note(Some(&wide)).unwrap();
         assert!(note.len() <= MAX_ACCESS_NOTE_BYTES);
         assert!(note.chars().all(|c| c == 'é'));
+    }
+
+    fn account(tag: u8, user_name: &str) -> PermittedAccount {
+        PermittedAccount {
+            credential_ref: CredentialRef::with_default_domain(&[tag; 32]),
+            user_name: user_name.to_string(),
+            display_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_account_is_named_by_user_name_or_credential_reference() {
+        let accounts = vec![
+            account(1, "alice"),
+            account(2, "bob"),
+            account(3, "carol"),
+            account(4, "carol"),
+        ];
+        assert_eq!(
+            resolve_account(&accounts, "bob").unwrap().credential_ref,
+            accounts[1].credential_ref
+        );
+        // A reference names exactly one account, in either case.
+        let reference = accounts[3].credential_ref.to_string();
+        assert_eq!(
+            resolve_account(&accounts, &reference)
+                .unwrap()
+                .credential_ref,
+            accounts[3].credential_ref
+        );
+        assert_eq!(
+            resolve_account(&accounts, &reference.to_uppercase())
+                .unwrap()
+                .credential_ref,
+            accounts[3].credential_ref
+        );
+        // Unknown, a near miss, or a shared name: never a guess.
+        for unknown in ["mallory", "Bob", "bo", "", &reference[..12]] {
+            assert!(
+                matches!(resolve_account(&accounts, unknown), Err(AccountMiss::None)),
+                "{unknown}"
+            );
+        }
+        assert!(matches!(
+            resolve_account(&accounts, "carol"),
+            Err(AccountMiss::Ambiguous(2))
+        ));
+        assert!(matches!(
+            resolve_account(&[], "alice"),
+            Err(AccountMiss::None)
+        ));
+        // The error names neither the input nor the other accounts.
+        let error = account_error(AccountMiss::None, RP);
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(!error.message.contains("mallory") && !error.message.contains("alice"));
+    }
+
+    #[test]
+    fn an_account_label_tells_apart_accounts_that_share_a_name() {
+        let accounts = vec![
+            account(1, "alice"),
+            account(3, "carol"),
+            account(4, "carol"),
+        ];
+        assert_eq!(account_label(&accounts, &accounts[0]), "alice");
+        let carol = account_label(&accounts, &accounts[2]);
+        let prefix = &accounts[2].credential_ref.to_string()[..12];
+        assert_eq!(carol, format!("carol ({prefix})"));
+        assert_ne!(carol, account_label(&accounts, &accounts[1]));
+        // A hostile name is one bounded line; an empty one shows the reference.
+        let hostile = vec![account(5, &format!("eve\n<b>{}", "x".repeat(200)))];
+        let label = account_label(&hostile, &hostile[0]);
+        assert!(label.len() <= MAX_PROMPT_ACCOUNT_BYTES);
+        assert!(!label.contains('\n') && !label.contains('<'));
+        let unnamed = vec![account(6, " \u{202e} ")];
+        assert_eq!(
+            account_label(&unnamed, &unnamed[0]),
+            unnamed[0].credential_ref.to_string()
+        );
+    }
+
+    #[test]
+    fn accounts_that_look_the_same_get_distinct_labels() {
+        // A zero-width space is dropped from the displayed name: both would show as `bob`.
+        let lookalike = vec![account(1, "bob"), account(2, "bob\u{200b}")];
+        let labels: Vec<String> = lookalike
+            .iter()
+            .map(|a| account_label(&lookalike, a))
+            .collect();
+        for (label, account) in labels.iter().zip(&lookalike) {
+            let prefix = &account.credential_ref.to_string()[..ACCOUNT_REF_PREFIX];
+            assert_eq!(label, &format!("bob ({prefix})"));
+            // The label names that account alone; the bare name stays ambiguous.
+            assert!(std::ptr::eq(
+                resolve_account(&lookalike, label).unwrap(),
+                account
+            ));
+        }
+        assert_ne!(labels[0], labels[1]);
+        assert!(matches!(
+            resolve_account(&lookalike, "bob"),
+            Err(AccountMiss::Ambiguous(2))
+        ));
+
+        // Two long names that differ only past the displayed 64 bytes.
+        let common = "a".repeat(MAX_PROMPT_ACCOUNT_BYTES);
+        let long = vec![
+            account(3, &format!("{common}-one")),
+            account(4, &format!("{common}-two")),
+        ];
+        let labels: Vec<String> = long.iter().map(|a| account_label(&long, a)).collect();
+        assert_ne!(labels[0], labels[1]);
+        for (label, account) in labels.iter().zip(&long) {
+            assert!(label.len() <= MAX_PROMPT_ACCOUNT_BYTES, "{label}");
+            let prefix = &account.credential_ref.to_string()[..ACCOUNT_REF_PREFIX];
+            assert!(label.ends_with(&format!(" ({prefix})")), "{label}");
+            assert!(std::ptr::eq(
+                resolve_account(&long, label).unwrap(),
+                account
+            ));
+        }
+    }
+
+    fn matched(rule: RuleIdentity, action: RuleAction) -> passless_core::agent::MatchedRule {
+        passless_core::agent::MatchedRule {
+            rule,
+            configured: action,
+            action,
+            granted: false,
+            selection: passless_core::agent::CredentialSelection::Single,
+        }
+    }
+
+    /// Review finding 1: listing a site's accounts needs the same opt-in as choosing one, checked
+    /// before the rule, so a `*` profile without it learns no user names anywhere.
+    #[test]
+    fn listing_accounts_needs_the_authenticate_pre_request_opt_in() {
+        let exact = || RuleIdentity::Exact(RP.to_string());
+        for (rule, action) in [
+            (RuleIdentity::Wildcard, RuleAction::Allow),
+            (exact(), RuleAction::Allow),
+            (exact(), RuleAction::Request),
+            (RuleIdentity::Wildcard, RuleAction::Request),
+        ] {
+            let site = matched(rule, action);
+            assert_eq!(
+                may_list_accounts(false, &site),
+                Err(ListRefusal::NotEnabled),
+                "{site:?}"
+            );
+            assert_eq!(may_list_accounts(true, &site), Ok(()), "{site:?}");
+        }
+        for site in [
+            matched(exact(), RuleAction::Deny),
+            matched(RuleIdentity::Wildcard, RuleAction::Deny),
+            matched(RuleIdentity::None, RuleAction::Deny),
+        ] {
+            assert_eq!(
+                may_list_accounts(true, &site),
+                Err(ListRefusal::NoSignIn),
+                "{site:?}"
+            );
+            assert_eq!(
+                may_list_accounts(false, &site),
+                Err(ListRefusal::NotEnabled)
+            );
+        }
+    }
+
+    /// Review finding 2: through `*`, naming an account at a site allowed already (by the rule or
+    /// a grant) only confirms the account; where the sign-in itself needs approval it escalates
+    /// (and grants) as before.
+    #[test]
+    fn only_an_allowed_wildcard_site_confirms_the_account_alone() {
+        let exact = || RuleIdentity::Exact(RP.to_string());
+        let allowed = matched(RuleIdentity::Wildcard, RuleAction::Allow);
+        assert!(confirms_account_only(&allowed, true));
+        assert!(!confirms_account_only(&allowed, false));
+        let granted = passless_core::agent::MatchedRule {
+            configured: RuleAction::Request,
+            granted: true,
+            ..matched(RuleIdentity::Wildcard, RuleAction::Allow)
+        };
+        assert!(confirms_account_only(&granted, true));
+        for site in [
+            matched(RuleIdentity::Wildcard, RuleAction::Request),
+            matched(exact(), RuleAction::Allow),
+            matched(exact(), RuleAction::Request),
+            matched(RuleIdentity::Wildcard, RuleAction::Deny),
+        ] {
+            assert!(!confirms_account_only(&site, true), "{site:?}");
+        }
     }
 
     #[test]

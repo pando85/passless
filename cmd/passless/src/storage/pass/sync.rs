@@ -5,8 +5,10 @@
 //! (pull) at most once, and all Git-visible writes are finalized in one commit
 //! and push when the outer operation ends.
 
+use super::availability::{Availability, AvailabilityPolicy};
 use git2::Repository;
-use log::{debug, warn};
+use log::{debug, info, warn};
+use passless_core::error::Error;
 use prs_lib::Store;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -30,6 +32,7 @@ const READ_PULL_MIN_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone)]
 pub struct PassGitSync {
     state: Arc<Mutex<SyncState>>,
+    policy: AvailabilityPolicy,
 }
 
 /// An implicit one-call operation (see [`PassGitSync::implicit_operation`]). Dropping it ends
@@ -56,11 +59,127 @@ struct SyncState {
     messages: Vec<String>,
     /// When [`PassGitSync::prepare_for_read`] last pulled outside an operation.
     last_read_pull: Option<Instant>,
+    policy: AvailabilityPolicy,
+    availability: Option<Availability>,
+    availability_epoch: u64,
+    local_only_paths: Vec<PathBuf>,
+    exclude_patterns: Vec<String>,
+    excludes_epoch: Option<u64>,
+    /// Whether the last availability probe failed, to warn once per failure period.
+    probe_failed: bool,
+}
+
+impl SyncState {
+    fn observe_availability(&mut self) -> passless_core::error::Result<u64> {
+        if self.policy == AvailabilityPolicy::Standard {
+            return Ok(0);
+        }
+        let observed = match self.policy.probe(&self.store_path) {
+            Ok(observed) => {
+                self.probe_failed = false;
+                observed
+            }
+            Err(error) => {
+                // Usually a sandbox hiding /proc/self/mountinfo or the store.
+                // Fail closed, but make the cause visible in the normal log.
+                if self.probe_failed {
+                    debug!("Password store availability probe failed: {error}");
+                } else {
+                    warn!(
+                        "Password store availability probe failed for {:?}: {error}",
+                        self.store_path
+                    );
+                }
+                self.probe_failed = true;
+                Availability::Unavailable
+            }
+        };
+        if self.availability != Some(observed) {
+            let was_ready = self.availability.map(Availability::is_ready);
+            if was_ready != Some(observed.is_ready()) {
+                if observed.is_ready() {
+                    info!("Password store at {:?} is available", self.store_path);
+                } else {
+                    info!(
+                        "Password store at {:?} is not available ({observed:?}); refusing access",
+                        self.store_path
+                    );
+                }
+            } else {
+                debug!("Password store identity changed: {observed:?}");
+            }
+            let same_coffin_root = matches!(
+                (self.availability, observed),
+                (
+                    Some(Availability::CoffinReady {
+                        device: a,
+                        inode: b,
+                        ..
+                    }),
+                    Availability::CoffinReady {
+                        device: c,
+                        inode: d,
+                        ..
+                    }
+                ) if a == c && b == d
+            );
+            self.availability = Some(observed);
+            self.availability_epoch = self.availability_epoch.wrapping_add(1);
+            self.prepared = false;
+            self.last_read_pull = None;
+            // A root directory's ctime can also change when our own write
+            // creates a new scope. Preserve pending commits in that case.
+            // A detected closure or changed mount must never be finalized.
+            if !same_coffin_root {
+                self.dirty = false;
+                self.messages.clear();
+            }
+        }
+        if observed.is_ready() {
+            Ok(self.availability_epoch)
+        } else {
+            Err(Error::Storage(format!("Password store is {observed:?}")))
+        }
+    }
+
+    fn ready_for_git(&mut self) -> bool {
+        let Ok(epoch) = self.observe_availability() else {
+            return false;
+        };
+        if self.policy != AvailabilityPolicy::Standard
+            && (!self.store_path.join(".git").exists()
+                || !Repository::open(&self.store_path).is_ok_and(|repo| repo.workdir().is_some()))
+        {
+            // Git is optional. Do not discover an unrelated parent repository.
+            self.excludes_epoch = None;
+            return false;
+        }
+        if self.policy != AvailabilityPolicy::Standard && self.excludes_epoch != Some(epoch) {
+            for path in &self.local_only_paths {
+                PassGitSync::exclude_local_path(&self.store_path, path);
+            }
+            for pattern in &self.exclude_patterns {
+                PassGitSync::exclude_pattern(&self.store_path, pattern);
+            }
+            self.excludes_epoch = Some(epoch);
+        }
+        true
+    }
 }
 
 impl PassGitSync {
     pub fn new(store_path: PathBuf, enabled: bool, auto_push: bool) -> Self {
+        Self::new_with_availability(store_path, enabled, auto_push, AvailabilityPolicy::Standard)
+    }
+
+    pub fn new_with_availability(
+        store_path: PathBuf,
+        enabled: bool,
+        auto_push: bool,
+        policy: AvailabilityPolicy,
+    ) -> Self {
         Self {
+            policy,
             state: Arc::new(Mutex::new(SyncState {
                 store_path,
                 enabled,
@@ -70,15 +189,34 @@ impl PassGitSync {
                 dirty: false,
                 messages: Vec::new(),
                 last_read_pull: None,
+                policy,
+                availability: None,
+                availability_epoch: 0,
+                local_only_paths: Vec::new(),
+                exclude_patterns: Vec::new(),
+                excludes_epoch: None,
+                probe_failed: false,
             })),
         }
+    }
+
+    /// Standard stores bypass the coordinator and perform no additional I/O.
+    pub fn availability_epoch(&self) -> passless_core::error::Result<u64> {
+        if self.policy == AvailabilityPolicy::Standard {
+            return Ok(0);
+        }
+        self.lock_state().observe_availability()
+    }
+
+    pub fn is_managed(&self) -> bool {
+        self.policy != AvailabilityPolicy::Standard
     }
 
     /// Pull once during backend construction so the initial credential index
     /// and PIN state are loaded from the latest local/remote Git state.
     pub fn prepare_startup(&self) {
-        let state = self.lock_state();
-        if !state.enabled {
+        let mut state = self.lock_state();
+        if !state.enabled || !state.ready_for_git() {
             return;
         }
         if let Err(error) = Self::prepare_store(&state.store_path) {
@@ -133,7 +271,7 @@ impl PassGitSync {
     /// Pull at most once for the active operation.
     pub fn prepare_if_needed(&self) {
         let mut state = self.lock_state();
-        if !state.enabled || state.depth == 0 || state.prepared {
+        if !state.enabled || state.depth == 0 || !state.ready_for_git() || state.prepared {
             return;
         }
 
@@ -156,6 +294,9 @@ impl PassGitSync {
     pub fn prepare_for_read(&self) {
         let mut state = self.lock_state();
         if !state.enabled {
+            return;
+        }
+        if !state.ready_for_git() {
             return;
         }
         if state.depth > 0 {
@@ -205,7 +346,7 @@ impl PassGitSync {
             return;
         }
 
-        if !state.dirty {
+        if !state.ready_for_git() || !state.dirty {
             state.prepared = false;
             state.messages.clear();
             return;
@@ -239,9 +380,26 @@ impl PassGitSync {
     /// Add a machine-local path to the repository-local exclude file. This is
     /// intentionally not committed and therefore applies independently per clone.
     pub fn ensure_local_only_path(&self, path: &Path) {
-        let store_path = self.lock_state().store_path.clone();
+        let mut state = self.lock_state();
+        if self.is_managed() {
+            if !state
+                .local_only_paths
+                .iter()
+                .any(|existing| existing == path)
+            {
+                state.local_only_paths.push(path.to_path_buf());
+                state.excludes_epoch = None;
+            }
+            state.ready_for_git();
+            return;
+        }
+        let store_path = state.store_path.clone();
+        drop(state);
+        Self::exclude_local_path(&store_path, path);
+    }
 
-        let Ok(repo) = Repository::discover(&store_path) else {
+    fn exclude_local_path(store_path: &Path, path: &Path) {
+        let Ok(repo) = Repository::discover(store_path) else {
             debug!("No Git repository found while configuring local-only pass state");
             return;
         };
@@ -266,8 +424,26 @@ impl PassGitSync {
     /// (what prs-lib's commit runs) never stages a matching file. Like the local-only paths, this
     /// is not committed and applies per clone.
     pub fn ensure_local_exclude_pattern(&self, pattern: &str) {
-        let store_path = self.lock_state().store_path.clone();
-        let Ok(repo) = Repository::discover(&store_path) else {
+        let mut state = self.lock_state();
+        if self.is_managed() {
+            if !state
+                .exclude_patterns
+                .iter()
+                .any(|existing| existing == pattern)
+            {
+                state.exclude_patterns.push(pattern.to_string());
+                state.excludes_epoch = None;
+            }
+            state.ready_for_git();
+            return;
+        }
+        let store_path = state.store_path.clone();
+        drop(state);
+        Self::exclude_pattern(&store_path, pattern);
+    }
+
+    fn exclude_pattern(store_path: &Path, pattern: &str) {
+        let Ok(repo) = Repository::discover(store_path) else {
             debug!("No Git repository found while configuring a local exclude pattern");
             return;
         };
@@ -438,6 +614,39 @@ fn sync_helper_failure(helper_path: &Path, output: &Output) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_sync_defers_local_excludes_until_vault_is_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = Repository::init(root).unwrap();
+        let exclude = repo.path().join("info/exclude");
+        let before = fs::read(&exclude).unwrap_or_default();
+        fs::create_dir(root.join(".coffin")).unwrap();
+        let archive = root.join(".coffin/coffin.tar.gpg");
+        fs::write(&archive, "archive").unwrap();
+
+        let sync = PassGitSync::new_with_availability(
+            root.to_path_buf(),
+            true,
+            false,
+            AvailabilityPolicy::Coffin,
+        );
+        let pattern = "managed-vault-regression";
+        sync.ensure_local_exclude_pattern(pattern);
+        sync.prepare_startup();
+        sync.begin_operation();
+        sync.mark_dirty("Must not commit a closed vault");
+        sync.end_operation();
+        assert_eq!(fs::read(&exclude).unwrap_or_default(), before);
+        assert!(repo.head().is_err());
+
+        fs::remove_file(archive).unwrap();
+        fs::remove_dir(root.join(".coffin")).unwrap();
+        // No network access: apply only the previously registered excludes.
+        assert!(sync.lock_state().ready_for_git());
+        assert!(fs::read_to_string(exclude).unwrap().contains(pattern));
+    }
 
     #[test]
     fn nested_operations_do_not_finalize_inner_boundary() {

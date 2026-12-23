@@ -221,8 +221,14 @@ fn spawn_agent_runtime(
                 agents_only,
             ) {
                 Ok(runtime) => {
+                    let cleanup_interval = WorkerConfig::default().cache_cleanup_interval;
+                    let mut last_cleanup = std::time::Instant::now();
                     while !shutdown_for_runtime.load(Ordering::Relaxed) {
                         std::thread::sleep(std::time::Duration::from_millis(50));
+                        if last_cleanup.elapsed() >= cleanup_interval {
+                            runtime.cleanup_profile_caches();
+                            last_cleanup = std::time::Instant::now();
+                        }
                     }
                     runtime.shutdown();
                     Ok(())
@@ -296,12 +302,16 @@ fn run_with_service_inner<
         return wait_agents_only(service, shutdown);
     };
 
+    // The human authenticator is attached: tell the user about folders it cannot save into.
+    service.notify_insecure_credential_dirs();
+
     register_yubikey_credential_mgmt(&mut service);
 
     info!("Authenticator is running");
     info!("Press Ctrl+C to stop");
 
     let service_ref = service.storage.clone();
+    let pin_ref = service.pin_storage_handle();
 
     let handler = match operation_lock {
         Some(lock) => ServiceHandler::with_operation_lock(service, lock),
@@ -319,6 +329,9 @@ fn run_with_service_inner<
         shutdown.clone(),
         Box::new(move || {
             storage::lock_shared_storage(&service_ref).cleanup_expired_cache();
+            if let Some(pin) = &pin_ref {
+                pin_storage::lock_pin_storage(pin).cleanup_cache();
+            }
         }),
     );
 
@@ -365,12 +378,18 @@ fn wait_agents_only<
         std::thread::sleep(std::time::Duration::from_millis(50));
         if last_cleanup.elapsed() >= cleanup_interval {
             storage::lock_shared_storage(&service.storage).cleanup_expired_cache();
+            if let Some(pin) = service.pin_storage_handle() {
+                pin_storage::lock_pin_storage(&pin).cleanup_cache();
+            }
             last_cleanup = std::time::Instant::now();
         }
     }
 
     info!("Shutdown signal received, cleaning up...");
     storage::lock_shared_storage(&service.storage).cleanup_expired_cache();
+    if let Some(pin) = service.pin_storage_handle() {
+        pin_storage::lock_pin_storage(&pin).cleanup_cache();
+    }
     info!("Agents-only daemon stopped");
     Ok(())
 }
@@ -395,11 +414,22 @@ fn main() {
         process::exit(agent::escalation_prompt::child_main());
     }
 
+    // SAFETY: nothing has started a thread yet.
+    unsafe { storage::envelope::take_env_keys() };
+
     // Run main logic and format errors cleanly
     if let Err(e) = run() {
         eprintln!("Error: {}", e.format_cli());
         process::exit(1);
     }
+}
+
+/// The cipher of the daemon's own `local` store, when a key is configured.
+fn daemon_store_cipher(
+    security: &passless_core::config::SecurityConfig,
+) -> Result<Option<storage::envelope::StoreCipher>> {
+    use storage::envelope::{DAEMON_STORE, KeyRing, StoreCipher};
+    Ok(KeyRing::load(security)?.map(|keys| StoreCipher::new(keys, DAEMON_STORE)))
 }
 
 fn run() -> Result<()> {
@@ -434,6 +464,14 @@ fn run() -> Result<()> {
     {
         let options = (*inspect_credentials, *by_rp, *output);
         return commands::crypto::audit(&mut args, options.0, options.1, options.2);
+    }
+
+    if let Some(Commands::Crypto {
+        action: passless_core::config::CryptoAction::EncryptStore { dry_run },
+    }) = &args.command
+    {
+        let dry_run = *dry_run;
+        return commands::encrypt_store::run(&mut args, dry_run);
     }
 
     // Handle subcommands first
@@ -618,7 +656,7 @@ fn run() -> Result<()> {
                 .agents
                 .profiles
                 .values()
-                .filter_map(|profile| profile.storage.as_ref().map(|s| s.to_backend_config()))
+                .filter_map(|profile| profile.storage.as_ref()?.to_backend_config())
                 .collect();
 
             info!(
@@ -689,13 +727,16 @@ fn run() -> Result<()> {
 
             match backend {
                 BackendConfig::Local { path } => {
+                    let cipher = daemon_store_cipher(&security_config)?;
                     let storage = LocalStorageAdapter::new_with_options(
                         path.clone().into(),
                         allow_storage_creation,
+                        cipher.clone(),
                     )?;
                     let boxed: Box<dyn CredentialStorage> = Box::new(storage);
                     let shared_storage = Arc::new(Mutex::new(boxed));
-                    let pin_storage_inner = LocalPinStorage::new(path.into());
+                    let pin_storage_inner =
+                        LocalPinStorage::new(path.into()).with_cipher(cipher)?;
                     let boxed_pin: Box<dyn crate::pin_storage::PinStorage> =
                         Box::new(pin_storage_inner);
                     let pin_storage = Arc::new(Mutex::new(boxed_pin));
@@ -728,13 +769,14 @@ fn run() -> Result<()> {
                     gpg_backend,
                 } => {
                     let gpg_backend = gpg_backend.parse::<storage::pass::GpgBackend>()?;
-                    let storage = PassStorageAdapter::new_with_options_and_git_sync(
+                    let storage = PassStorageAdapter::new_with_availability(
                         store_path.clone().into(),
                         path.clone().into(),
                         gpg_backend,
                         allow_storage_creation,
                         pass_git_sync,
                         pass_git_auto_push,
+                        config.pass.availability.parse()?,
                     )?;
                     let pass_sync = storage.sync_handle();
                     let boxed: Box<dyn CredentialStorage> = Box::new(storage);
@@ -919,11 +961,13 @@ fn run() -> Result<()> {
 
         match backend {
             BackendConfig::Local { path } => {
+                let cipher = daemon_store_cipher(&security_config)?;
                 let storage = LocalStorageAdapter::new_with_options(
                     path.clone().into(),
                     allow_storage_creation,
+                    cipher.clone(),
                 )?;
-                let pin_storage = LocalPinStorage::new(path.into());
+                let pin_storage = LocalPinStorage::new(path.into()).with_cipher(cipher)?;
                 let pin_storage = Arc::new(Mutex::new(pin_storage));
                 let service = AuthenticatorService::with_pin_storage(
                     storage,
@@ -939,13 +983,14 @@ fn run() -> Result<()> {
                 gpg_backend,
             } => {
                 let gpg_backend = gpg_backend.parse::<storage::pass::GpgBackend>()?;
-                let storage = PassStorageAdapter::new_with_options_and_git_sync(
+                let storage = PassStorageAdapter::new_with_availability(
                     store_path.clone().into(),
                     path.clone().into(),
                     gpg_backend,
                     allow_storage_creation,
                     pass_git_sync,
                     pass_git_auto_push,
+                    config.pass.availability.parse()?,
                 )?;
                 let pass_sync = storage.sync_handle();
                 let pin_storage = PassPinStorage::new_with_sync(

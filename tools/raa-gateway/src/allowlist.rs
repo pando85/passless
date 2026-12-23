@@ -83,7 +83,7 @@ impl fmt::Display for McpServer {
 }
 
 /// Default Playwright MCP allowlist: tools that neither run arbitrary code nor expose raw CDP,
-/// plus the Passless access tool.
+/// plus the Passless access tool and the signed-in scrape (listed only when configured).
 pub const PLAYWRIGHT_TOOLS: &[&str] = &[
     "browser_navigate",
     "browser_navigate_back",
@@ -101,6 +101,7 @@ pub const PLAYWRIGHT_TOOLS: &[&str] = &[
     "browser_close",
     "browser_resize",
     "passless_request_access",
+    "passless_scrape",
 ];
 
 /// Default chrome-devtools-mcp allowlist (tool names of chrome-devtools-mcp 1.12): navigation,
@@ -164,8 +165,11 @@ pub const PLAYWRIGHT_DENIED_ARGUMENTS: &[(&str, &str)] = &[
 ];
 
 /// Playwright MCP arguments that open a URL (`browser_tabs` with `action: "new"`).
-pub const PLAYWRIGHT_URL_ARGUMENTS: &[(&str, &str)] =
-    &[("browser_navigate", "url"), ("browser_tabs", "url")];
+pub const PLAYWRIGHT_URL_ARGUMENTS: &[(&str, &str)] = &[
+    ("browser_navigate", "url"),
+    ("browser_tabs", "url"),
+    ("passless_scrape", "url"),
+];
 
 /// chrome-devtools-mcp arguments that open a URL (`navigate_page` with `type: "url"`).
 pub const CHROME_DEVTOOLS_URL_ARGUMENTS: &[(&str, &str)] =

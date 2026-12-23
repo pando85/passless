@@ -1,0 +1,721 @@
+//! Access tokens (JWT) of external identity providers (ADR 0015 "Remote principal identity").
+//!
+//! A client, or an MCP gateway in front of this one, sends the user's own access token. It is
+//! verified here whatever the sender already checked: signature against the provider's published
+//! keys, exact issuer, audience, lifetime and required scopes. No header other than
+//! `Authorization` ever names a user. The token's subject then has to be assigned to a profile:
+//! being known to the provider gives no access by itself.
+//!
+//! Only asymmetric algorithms are accepted, and only with a key of the matching type, so a public
+//! key can never serve as an HMAC secret.
+
+use crate::allowlist::McpServer;
+use crate::token::{Credential, Principal};
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jsonwebtoken::errors::ErrorKind;
+use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, PublicKeyUse};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+/// Clock difference tolerated between the provider and this host.
+const LEEWAY_SECS: u64 = 30;
+/// Age after which the keys are fetched again.
+const KEYS_REFRESH: Duration = Duration::from_secs(600);
+/// Age up to which fetched keys are used while the provider does not answer.
+const KEYS_MAX_AGE: Duration = Duration::from_secs(3600);
+/// Least time between two fetches, so that made-up key IDs cannot flood the provider.
+const FETCH_INTERVAL: Duration = Duration::from_secs(10);
+/// The same while the keys in hand still work: a provider that is down delays few requests.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a user whose key is known waits for newer ones.
+const REFRESH_WAIT: Duration = Duration::from_secs(2);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const FETCH_MAX_BYTES: u64 = 256 * 1024;
+/// The daemon's bound on an external principal, `oidc:<name>:<subject>`.
+const MAX_PRINCIPAL_LEN: usize = 128;
+
+const ALGORITHMS: &[Algorithm] = &[
+    Algorithm::ES256,
+    Algorithm::ES384,
+    Algorithm::EdDSA,
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+];
+
+/// One `[[oidc]]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuerSettings {
+    /// Short name used in the audit logs: `oidc:<name>:<subject>`.
+    pub name: String,
+    /// The exact `iss` of its tokens.
+    pub issuer: String,
+    /// Accepted `aud` values; a token needs one of them.
+    pub audiences: Vec<String>,
+    /// Scopes a token needs, all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_scopes: Vec<String>,
+    /// Where its keys are; found through OIDC discovery when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_url: Option<String>,
+    /// Pass the user's access token to the daemon to open their passkey store: needed when their
+    /// profiles have `storage.vault`, and wrong otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlock_store: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<UserSettings>,
+}
+
+/// One `[[oidc.users]]` table: who may use which profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserSettings {
+    /// The exact `sub` of the user's tokens.
+    pub subject: String,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<McpServer>,
+}
+
+/// Why an access token was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// Not a valid token of this provider for this gateway; the reason, for the logs.
+    Invalid(&'static str),
+    /// Valid, without a required scope.
+    Scope { principal: String, scope: String },
+    /// Valid, but its subject has no profile.
+    Unassigned { principal: String, subject: String },
+    /// The provider's keys could not be fetched.
+    Unavailable(String),
+}
+
+impl Refused {
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            Self::Invalid(reason) => reason,
+            Self::Scope { .. } => "insufficient_scope",
+            Self::Unassigned { .. } => "unassigned_subject",
+            Self::Unavailable(_) => "issuer_unavailable",
+        }
+    }
+
+    /// The user, when the token proved who it is.
+    pub fn principal(&self) -> Option<&str> {
+        match self {
+            Self::Scope { principal, .. } | Self::Unassigned { principal, .. } => Some(principal),
+            Self::Invalid(_) | Self::Unavailable(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(reason) => write!(f, "invalid token ({reason})"),
+            Self::Scope { scope, .. } => write!(f, "the access token has no scope '{scope}'"),
+            Self::Unassigned { subject, .. } => write!(
+                f,
+                "signed in, but no Passless profile is assigned to subject '{subject}'; ask the \
+                 operator to add it"
+            ),
+            Self::Unavailable(error) => write!(f, "cannot fetch the issuer's keys: {error}"),
+        }
+    }
+}
+
+/// The configured providers.
+#[derive(Debug, Clone, Default)]
+pub struct Oidc {
+    issuers: Arc<Vec<Issuer>>,
+}
+
+#[derive(Debug)]
+struct Issuer {
+    settings: IssuerSettings,
+    keys: Arc<KeyCache>,
+}
+
+/// A provider's keys. Fetched in a task of its own, so that a client that disconnects cannot throw
+/// the result away.
+#[derive(Debug, Default)]
+struct KeyCache {
+    keys: StdMutex<Keys>,
+    /// Held while fetching: concurrent requests wait for one fetch.
+    fetching: Mutex<()>,
+}
+
+#[derive(Debug, Default)]
+struct Keys {
+    set: Option<(Arc<JwkSet>, Instant)>,
+    last_attempt: Option<Instant>,
+    /// Why the last attempt failed.
+    failure: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Claims {
+    sub: String,
+    #[serde(default)]
+    scope: Option<Value>,
+    /// Entra ID and Okta.
+    #[serde(default)]
+    scp: Option<Value>,
+}
+
+impl Oidc {
+    pub fn new(issuers: Vec<IssuerSettings>) -> Result<Self, String> {
+        let mut names = BTreeSet::new();
+        let mut urls = BTreeSet::new();
+        for issuer in &issuers {
+            issuer.validate()?;
+            if !names.insert(&issuer.name) {
+                return Err(format!("oidc: two issuers are named '{}'", issuer.name));
+            }
+            if !urls.insert(&issuer.issuer) {
+                return Err(format!("oidc: issuer {} is listed twice", issuer.issuer));
+            }
+        }
+        // An open store serves its profile, so nobody else may use that profile.
+        let users = || issuers.iter().flat_map(|issuer| &issuer.users);
+        for user in issuers
+            .iter()
+            .filter(|i| i.unlock_store)
+            .flat_map(|i| &i.users)
+        {
+            if users()
+                .filter(|other| other.profile == user.profile)
+                .count()
+                > 1
+            {
+                return Err(format!(
+                    "oidc: profile '{}' has more than one user: with unlock_store each needs their own",
+                    user.profile
+                ));
+            }
+        }
+        for issuer in &issuers {
+            if issuer.required_scopes.is_empty() {
+                log::warn!(
+                    "oidc '{}': no required_scopes; a token issued for another service with the \
+                     same audience is accepted",
+                    issuer.name
+                );
+            }
+            if issuer.users.is_empty() {
+                log::warn!("oidc '{}': no users; every token is refused", issuer.name);
+            }
+        }
+        Ok(Self {
+            issuers: Arc::new(
+                issuers
+                    .into_iter()
+                    .map(|settings| Issuer {
+                        settings,
+                        keys: Arc::default(),
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
+    /// Whether `profile` belongs to a user whose access token opens its store.
+    pub fn unlocks_profile(&self, profile: &str) -> bool {
+        self.issuers
+            .iter()
+            .filter(|issuer| issuer.settings.unlock_store)
+            .any(|issuer| issuer.settings.users.iter().any(|u| u.profile == profile))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.issuers.is_empty()
+    }
+
+    /// `None` if `token` is not a JWT or no provider is configured: it may be a static token.
+    pub async fn verify(&self, token: &str) -> Option<Result<Principal, Refused>> {
+        if self.is_empty() || token.split('.').count() != 3 {
+            return None;
+        }
+        // Unverified, to choose the keys; `decode` requires the same issuer again.
+        let issuer = unverified_issuer(token);
+        let issuer = self
+            .issuers
+            .iter()
+            .find(|known| Some(&known.settings.issuer) == issuer.as_ref());
+        Some(match issuer {
+            Some(issuer) => issuer.verify(token).await,
+            None => Err(Refused::Invalid("unknown_issuer")),
+        })
+    }
+}
+
+impl IssuerSettings {
+    fn validate(&self) -> Result<(), String> {
+        let name = &self.name;
+        let valid_name = !name.is_empty()
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if !valid_name {
+            return Err(format!(
+                "oidc: invalid name '{name}': use 1 to 32 characters from A-Z, a-z, 0-9, '_', '-'"
+            ));
+        }
+        check_url(&self.issuer).map_err(|e| format!("oidc '{name}': issuer: {e}"))?;
+        if let Some(url) = &self.jwks_url {
+            check_url(url).map_err(|e| format!("oidc '{name}': jwks_url: {e}"))?;
+        }
+        if self.audiences.is_empty() || self.audiences.iter().any(|a| a.trim().is_empty()) {
+            return Err(format!("oidc '{name}': audiences must name at least one"));
+        }
+        if self
+            .required_scopes
+            .iter()
+            .any(|scope| scope.is_empty() || scope.contains(char::is_whitespace))
+        {
+            return Err(format!("oidc '{name}': required_scopes: one scope each"));
+        }
+        let mut subjects = BTreeSet::new();
+        for user in &self.users {
+            let subject = &user.subject;
+            if subject.is_empty()
+                || !subject.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                || self.principal(subject).len() > MAX_PRINCIPAL_LEN
+            {
+                return Err(format!("oidc '{name}': invalid subject '{subject}'"));
+            }
+            if user.profile.is_empty() {
+                return Err(format!("oidc '{name}': subject '{subject}' has no profile"));
+            }
+            if !subjects.insert(subject) {
+                return Err(format!(
+                    "oidc '{name}': subject '{subject}' is listed twice"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn principal(&self, subject: &str) -> String {
+        format!("oidc:{}:{subject}", self.name)
+    }
+}
+
+impl Issuer {
+    async fn verify(&self, token: &str) -> Result<Principal, Refused> {
+        let header =
+            jsonwebtoken::decode_header(token).map_err(|_| Refused::Invalid("malformed_token"))?;
+        if !ALGORITHMS.contains(&header.alg) {
+            return Err(Refused::Invalid("algorithm_not_allowed"));
+        }
+        let key = self.key(header.kid.as_deref(), header.alg).await?;
+        let mut validation = Validation::new(header.alg);
+        validation.leeway = LEEWAY_SECS;
+        validation.validate_nbf = true;
+        validation.set_issuer(&[&self.settings.issuer]);
+        validation.set_audience(&self.settings.audiences);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)
+            .map_err(|e| Refused::Invalid(reason(e.kind())))?
+            .claims;
+        self.assign(&claims)
+    }
+
+    /// The principal of verified claims.
+    fn assign(&self, claims: &Claims) -> Result<Principal, Refused> {
+        let subject = printable(&claims.sub);
+        let principal = self.settings.principal(&subject);
+        let granted = scopes(&[&claims.scope, &claims.scp]);
+        if let Some(scope) = self
+            .settings
+            .required_scopes
+            .iter()
+            .find(|scope| !granted.contains(scope.as_str()))
+        {
+            return Err(Refused::Scope {
+                principal,
+                scope: scope.clone(),
+            });
+        }
+        let Some(user) = self
+            .settings
+            .users
+            .iter()
+            .find(|user| user.subject == claims.sub)
+        else {
+            return Err(Refused::Unassigned { principal, subject });
+        };
+        Ok(Principal {
+            token_id: principal,
+            profile: user.profile.clone(),
+            server: user.server,
+            credential: Credential::Oidc {
+                unlock_store: self.settings.unlock_store,
+            },
+        })
+    }
+
+    /// The provider's key for a token, fetching the keys when they are missing, old or do not
+    /// include it (the provider rotated them).
+    async fn key(&self, kid: Option<&str>, algorithm: Algorithm) -> Result<DecodingKey, Refused> {
+        let usable = match self.keys.find(kid, algorithm) {
+            Some((key, age)) if age < KEYS_REFRESH => return Ok(key),
+            Some((_, age)) => age < KEYS_MAX_AGE,
+            None => false,
+        };
+        let cache = self.keys.clone();
+        let settings = self.settings.clone();
+        let refreshed = tokio::spawn(async move {
+            let interval = if usable {
+                REFRESH_INTERVAL
+            } else {
+                FETCH_INTERVAL
+            };
+            cache.refresh(settings, interval).await;
+        });
+        if usable {
+            // A provider that hangs must not hold up users whose key is known.
+            let _ = tokio::time::timeout(REFRESH_WAIT, refreshed).await;
+        } else {
+            let _ = refreshed.await;
+        }
+        if let Some((key, age)) = self.keys.find(kid, algorithm)
+            && age < KEYS_MAX_AGE
+        {
+            return Ok(key);
+        }
+        let keys = self.keys.lock();
+        match &keys.set {
+            Some((_, at)) if at.elapsed() < KEYS_MAX_AGE => Err(Refused::Invalid("unknown_key")),
+            _ => Err(Refused::Unavailable(
+                keys.failure
+                    .clone()
+                    .unwrap_or_else(|| "the last attempt failed".to_string()),
+            )),
+        }
+    }
+}
+
+impl KeyCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Keys> {
+        self.keys.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The key and how long ago it was fetched.
+    fn find(&self, kid: Option<&str>, algorithm: Algorithm) -> Option<(DecodingKey, Duration)> {
+        let (set, at) = self.lock().set.clone()?;
+        Some((select(&set, kid, algorithm)?, at.elapsed()))
+    }
+
+    /// Fetch the keys, unless that was tried less than `interval` ago.
+    async fn refresh(&self, settings: IssuerSettings, interval: Duration) {
+        let _fetching = self.fetching.lock().await;
+        {
+            let mut keys = self.lock();
+            if keys.last_attempt.is_some_and(|at| at.elapsed() < interval) {
+                return;
+            }
+            keys.last_attempt = Some(Instant::now());
+        }
+        let name = settings.name.clone();
+        let fetched = tokio::task::spawn_blocking(move || fetch_keys(&settings))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        let mut keys = self.lock();
+        match fetched {
+            Ok(set) => {
+                keys.set = Some((Arc::new(set), Instant::now()));
+                keys.failure = None;
+            }
+            Err(e) => {
+                log::error!("oidc '{name}': {e}");
+                keys.failure = Some(e);
+            }
+        }
+    }
+}
+
+/// The signing key named by `kid`; without one, the only key that fits the algorithm.
+fn select(set: &JwkSet, kid: Option<&str>, algorithm: Algorithm) -> Option<DecodingKey> {
+    let mut fitting = set.keys.iter().filter(|jwk| {
+        (kid.is_none() || jwk.common.key_id.as_deref() == kid) && fits(jwk, algorithm)
+    });
+    let key = fitting.next()?;
+    if fitting.next().is_some() {
+        return None;
+    }
+    DecodingKey::from_jwk(key).ok()
+}
+
+fn fits(jwk: &Jwk, algorithm: Algorithm) -> bool {
+    let signs = !matches!(
+        jwk.common.public_key_use,
+        Some(PublicKeyUse::Encryption | PublicKeyUse::Other(_))
+    );
+    let named = |wanted: KeyAlgorithm| jwk.common.key_algorithm.is_none_or(|alg| alg == wanted);
+    // `decode` checks that the key's type matches the algorithm's family.
+    signs
+        && match algorithm {
+            Algorithm::ES256 => named(KeyAlgorithm::ES256),
+            Algorithm::ES384 => named(KeyAlgorithm::ES384),
+            Algorithm::EdDSA => named(KeyAlgorithm::EdDSA),
+            Algorithm::RS256 => named(KeyAlgorithm::RS256),
+            Algorithm::RS384 => named(KeyAlgorithm::RS384),
+            Algorithm::RS512 => named(KeyAlgorithm::RS512),
+            Algorithm::PS256 => named(KeyAlgorithm::PS256),
+            Algorithm::PS384 => named(KeyAlgorithm::PS384),
+            Algorithm::PS512 => named(KeyAlgorithm::PS512),
+            _ => false,
+        }
+}
+
+fn reason(kind: &ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::ExpiredSignature => "expired_token",
+        ErrorKind::ImmatureSignature => "token_not_yet_valid",
+        ErrorKind::InvalidSignature => "bad_signature",
+        ErrorKind::InvalidIssuer => "wrong_issuer",
+        ErrorKind::InvalidAudience => "wrong_audience",
+        ErrorKind::MissingRequiredClaim(_) => "missing_claim",
+        _ => "malformed_token",
+    }
+}
+
+/// `scope` is a space-separated string (RFC 9068) or, from some providers, an array.
+fn scopes<'a>(claims: &[&'a Option<Value>]) -> BTreeSet<&'a str> {
+    let mut scopes = BTreeSet::new();
+    for claim in claims.iter().filter_map(|claim| claim.as_ref()) {
+        match claim {
+            Value::String(text) => scopes.extend(text.split_ascii_whitespace()),
+            Value::Array(items) => scopes.extend(items.iter().filter_map(Value::as_str)),
+            _ => {}
+        }
+    }
+    scopes
+}
+
+/// A subject as it can be logged and shown: printable ASCII, bounded.
+fn printable(subject: &str) -> String {
+    subject
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+        .take(MAX_PRINCIPAL_LEN)
+        .collect()
+}
+
+fn unverified_issuer(token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Issuer {
+        iss: String,
+    }
+    let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    Some(serde_json::from_slice::<Issuer>(&payload).ok()?.iss)
+}
+
+/// `https`, or `http` to this host only: whoever can change the keys in transit can sign tokens.
+fn check_url(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|e| format!("{url}: {e}"))?;
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match parsed.scheme() {
+        "https" if parsed.host().is_some() => Ok(()),
+        "http" if loopback => Ok(()),
+        _ => Err(format!("{url} must be an https URL")),
+    }
+}
+
+fn fetch_keys(settings: &IssuerSettings) -> Result<JwkSet, String> {
+    #[derive(Deserialize)]
+    struct Discovery {
+        issuer: String,
+        jwks_uri: String,
+    }
+    let url = match &settings.jwks_url {
+        Some(url) => url.clone(),
+        None => {
+            let url = format!(
+                "{}/.well-known/openid-configuration",
+                settings.issuer.trim_end_matches('/')
+            );
+            let found: Discovery = fetch(&url)?;
+            if found.issuer != settings.issuer {
+                return Err(format!("{url} is for issuer '{}'", found.issuer));
+            }
+            check_url(&found.jwks_uri)?;
+            found.jwks_uri
+        }
+    };
+    // Key by key: one of a type this gateway does not know must not hide the others.
+    #[derive(Deserialize)]
+    struct Set {
+        keys: Vec<Value>,
+    }
+    let set: Set = fetch(&url)?;
+    let keys: Vec<Jwk> = set
+        .keys
+        .into_iter()
+        .filter_map(|key| serde_json::from_value(key).ok())
+        .collect();
+    if keys.is_empty() {
+        return Err(format!("{url} has no usable key"));
+    }
+    Ok(JwkSet { keys })
+}
+
+fn fetch<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(FETCH_TIMEOUT))
+        // A redirect could leave https.
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into();
+    let mut response = agent
+        .get(url)
+        .header("accept", "application/json")
+        .call()
+        .map_err(|e| format!("{url}: {e}"))?;
+    if response.status() != 200 {
+        return Err(format!("{url} answered {}", response.status()));
+    }
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(FETCH_MAX_BYTES)
+        .read_to_vec()
+        .map_err(|e| format!("{url}: {e}"))?;
+    serde_json::from_slice(&body).map_err(|e| format!("{url}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use serde_json::json;
+
+    #[test]
+    fn a_profile_whose_store_is_unlocked_has_one_user() {
+        let user = |subject: &str| UserSettings {
+            subject: subject.into(),
+            profile: "shared".into(),
+            server: None,
+        };
+        let mut first = settings();
+        first.users = vec![user("a")];
+        let mut second = settings();
+        second.name = "other".into();
+        second.issuer = "https://other.example".into();
+        second.users = vec![user("b")];
+        let new = |unlock_store| {
+            let first = IssuerSettings {
+                unlock_store,
+                ..first.clone()
+            };
+            Oidc::new(vec![first, second.clone()])
+        };
+        assert!(new(false).is_ok());
+        assert!(new(true).unwrap_err().contains("more than one user"));
+        first.users.push(user("c"));
+        second.users.clear();
+        assert!(
+            Oidc::new(vec![IssuerSettings {
+                unlock_store: true,
+                ..first
+            }])
+            .is_err()
+        );
+    }
+
+    fn settings() -> IssuerSettings {
+        toml::from_str(
+            "name = \"idp\"\nissuer = \"https://idp.example/oauth2\"\naudiences = [\"mcp\"]\n\
+             required_scopes = [\"mcp_passless\"]\n\
+             [[users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rejects_unsafe_or_ambiguous_settings() {
+        assert!(Oidc::new(vec![settings()]).is_ok());
+        let refused = |change: fn(&mut IssuerSettings), expected: &str| {
+            let mut changed = settings();
+            change(&mut changed);
+            let error = Oidc::new(vec![changed]).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        };
+        refused(|s| s.issuer = "http://idp.example".into(), "https");
+        refused(
+            |s| s.jwks_url = Some("http://idp.example/keys".into()),
+            "https",
+        );
+        refused(|s| s.name = "a:b".into(), "invalid name");
+        refused(|s| s.audiences.clear(), "audiences");
+        refused(
+            |s| s.required_scopes = vec!["a b".into()],
+            "required_scopes",
+        );
+        refused(|s| s.users.push(s.users[0].clone()), "listed twice");
+        refused(|s| s.users[0].subject = "x".repeat(200), "invalid subject");
+        refused(|s| s.users[0].subject = "a b".into(), "invalid subject");
+        refused(|s| s.users[0].profile.clear(), "no profile");
+        assert!(
+            Oidc::new(vec![settings(), settings()])
+                .unwrap_err()
+                .contains("two issuers")
+        );
+        assert!(check_url("http://127.0.0.1:1/x").is_ok());
+        assert!(check_url("http://localhost.example/x").is_err());
+    }
+
+    #[test]
+    fn reads_scopes_as_text_or_list() {
+        let text = Some(json!("openid mcp_passless"));
+        let list = Some(json!(["a", "b"]));
+        assert_eq!(
+            scopes(&[&text, &list]),
+            BTreeSet::from(["openid", "mcp_passless", "a", "b"])
+        );
+        assert!(!scopes(&[&Some(json!("mcp_passless_admin"))]).contains("mcp_passless"));
+        assert!(scopes(&[&None, &Some(json!(1))]).is_empty());
+    }
+
+    #[test]
+    fn a_shown_subject_cannot_forge_log_lines() {
+        assert_eq!(printable("a\nb c"), "a?b?c");
+    }
+
+    #[tokio::test]
+    async fn static_tokens_are_not_taken_for_jwts() {
+        let oidc = Oidc::new(vec![settings()]).unwrap();
+        assert_eq!(oidc.verify("Zm9v-static").await, None);
+        assert_eq!(Oidc::default().verify("a.b.c").await, None);
+        assert_eq!(
+            oidc.verify("a.b.c").await,
+            Some(Err(Refused::Invalid("unknown_issuer")))
+        );
+    }
+}

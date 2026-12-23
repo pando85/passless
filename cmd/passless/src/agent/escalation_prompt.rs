@@ -16,9 +16,10 @@
 //!    `NameOwnerChanged` for the well-known name, all before `Notify`;
 //! 5. `Notify` with `expire_timeout = 0`, critical urgency and exactly two actions: for a sign-in
 //!    prompt "Allow always" and "Deny", for a registration prompt "Register once" and "Deny"
-//!    (ADR 0014 amendment section 5), whose keys are `allow_always:<nonce>` (or
-//!    `register_once:<nonce>`) and `deny:<nonce>` with a fresh 128-bit nonce per prompt (the labels
-//!    never show it);
+//!    (ADR 0014 amendment section 5), for a prompt that only confirms the account an agent chose
+//!    at a site it may sign in at already "Allow this session" and "Deny", whose keys are
+//!    `allow_always:<nonce>` (or `register_once:<nonce>`, `allow_session:<nonce>`) and
+//!    `deny:<nonce>` with a fresh 128-bit nonce per prompt (the labels never show it);
 //! 6. report `shown`, then exactly one of `decision`, `closed` or `server_lost` and exit. A
 //!    `{"withdraw":true}` line or EOF on stdin closes the notification (`CloseNotification`) and
 //!    exits. The child has no prompt timeout of its own: the daemon withdraws it.
@@ -43,19 +44,20 @@
 //!
 //! Protocol version 2 (JSON lines). Daemon to child: first
 //! `{"v":2,"summary":…,"body":…,"actions":[["allow_always","Allow always"],["deny","Deny"]],"min_review_delay_ms":…}`
-//! (or `[["register_once","Register once"],["deny","Deny"]]` for a registration prompt; no other
+//! (or `[["register_once","Register once"],["deny","Deny"]]` for a registration prompt,
+//! `[["allow_session","Allow this session"],["deny","Deny"]]` for an account confirmation; no other
 //! action set is accepted), later `{"withdraw":true}` or EOF. Child to daemon:
 //! `{"event":"shown","id":…,"server":…}`, `{"event":"decision","action":…}`,
 //! `{"event":"closed","reason":…}`, `{"event":"server_lost"}`, `{"event":"error","kind":…}`.
 //!
-//! The request and the `decision` event carry the bare keys (`allow_always` or `register_once`,
-//! and `deny`): the nonce never leaves the child. Only the approving key of the request's own
+//! The request and the `decision` event carry the bare keys (`allow_always`, `register_once` or
+//! `allow_session`, and `deny`): the nonce never leaves the child. Only the approving key of the request's own
 //! action set is ever sent to the server, so only it can come back.
 //!
 //! An approval that arrives before `min_review_delay_ms` has passed since `Notify` returned is
 //! reported as a `deny` decision. The daemon applies the same rule against its own clock, and
-//! accepts `register_once` only for a registration prompt and `allow_always` only for a sign-in
-//! prompt.
+//! accepts `register_once` only for a registration prompt, `allow_always` only for a sign-in
+//! prompt and `allow_session` only for an account confirmation.
 //!
 //! This file is also compiled into `agent-prompt-probe` through `#[path]`, so it depends only on
 //! `std` and external crates.
@@ -84,9 +86,13 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const ACTION_ALLOW_ALWAYS: &str = "allow_always";
 /// The approving action of a registration prompt: one registration, not a standing grant.
 pub const ACTION_REGISTER_ONCE: &str = "register_once";
+/// The approving action of an account confirmation: it saves nothing, and the choice ends with
+/// the agent's session.
+pub const ACTION_ALLOW_SESSION: &str = "allow_session";
 pub const ACTION_DENY: &str = "deny";
 pub const LABEL_ALLOW_ALWAYS: &str = "Allow always";
 pub const LABEL_REGISTER_ONCE: &str = "Register once";
+pub const LABEL_ALLOW_SESSION: &str = "Allow this session";
 pub const LABEL_DENY: &str = "Deny";
 /// The minimum review delay: an earlier approval is a deny (a heuristic, not authentication;
 /// ADR 0014 section 8.2).
@@ -135,10 +141,10 @@ impl PromptRequest {
         }
     }
 
-    /// The approving action of this request's action set (`allow_always` or `register_once`),
-    /// if the set is one of the two allowed ones.
+    /// The approving action of this request's action set (`allow_always`, `register_once` or
+    /// `allow_session`), if the set is one of the allowed ones.
     pub fn approve_action(&self) -> Option<&'static str> {
-        [PromptVerb::Authenticate, PromptVerb::Register]
+        PromptVerb::ALL
             .into_iter()
             .find(|verb| self.actions == allowed_actions(*verb))
             .map(PromptVerb::approve_action)
@@ -150,7 +156,8 @@ impl PromptRequest {
         }
         if self.approve_action().is_none() {
             return Err(
-                "the actions must be exactly allow_always and deny, or register_once and deny",
+                "the actions must be exactly allow_always and deny, register_once and deny, or \
+                 allow_session and deny",
             );
         }
         if self.summary.is_empty() {
@@ -165,6 +172,7 @@ fn allowed_actions(verb: PromptVerb) -> Vec<(String, String)> {
     let (approve, label) = match verb {
         PromptVerb::Authenticate => (ACTION_ALLOW_ALWAYS, LABEL_ALLOW_ALWAYS),
         PromptVerb::Register => (ACTION_REGISTER_ONCE, LABEL_REGISTER_ONCE),
+        PromptVerb::ConfirmAccount => (ACTION_ALLOW_SESSION, LABEL_ALLOW_SESSION),
     };
     vec![
         (approve.to_string(), label.to_string()),
@@ -278,9 +286,9 @@ pub fn server_support(
     Err("the notification server does not support actions")
 }
 
-/// This prompt's two action keys: `<key>:<nonce>` for its approving action (`allow_always` or
-/// `register_once`) and for `deny`. The other approving key is never generated, so it can neither
-/// be sent to the server nor decoded.
+/// This prompt's two action keys: `<key>:<nonce>` for its approving action (`allow_always`,
+/// `register_once` or `allow_session`) and for `deny`. The other approving keys are never
+/// generated, so they can neither be sent to the server nor decoded.
 struct PromptKeys {
     /// The bare approving action of this prompt.
     approve_action: &'static str,
@@ -295,6 +303,7 @@ impl PromptKeys {
         let approve_action = match approve_action {
             ACTION_ALLOW_ALWAYS => ACTION_ALLOW_ALWAYS,
             ACTION_REGISTER_ONCE => ACTION_REGISTER_ONCE,
+            ACTION_ALLOW_SESSION => ACTION_ALLOW_SESSION,
             _ => return None,
         };
         let mut bytes = [0u8; NONCE_BYTES];
@@ -335,14 +344,22 @@ impl PromptKeys {
 pub enum PromptVerb {
     Authenticate,
     Register,
+    /// A sign-in pre-request that names an account at a site the profile may sign in at already
+    /// (through `*`, allowed or granted): approving only confirms the account for the agent's
+    /// session and saves no granted rule.
+    ConfirmAccount,
 }
 
 impl PromptVerb {
+    /// Every verb, so every allowed action set.
+    pub const ALL: [Self; 3] = [Self::Authenticate, Self::Register, Self::ConfirmAccount];
+
     /// The bare key of the action that approves a prompt of this verb.
     pub fn approve_action(self) -> &'static str {
         match self {
             Self::Authenticate => ACTION_ALLOW_ALWAYS,
             Self::Register => ACTION_REGISTER_ONCE,
+            Self::ConfirmAccount => ACTION_ALLOW_SESSION,
         }
     }
 }
@@ -377,7 +394,14 @@ pub struct PromptFields {
     /// Registration only: how many passkeys the target store holds for the RP, when the backend
     /// can count them without decrypting (amendment section 5.2). `None` omits the clause.
     pub store_count: Option<usize>,
+    /// Sign-in only: the account the agent asked to sign in as (`RequestAccess { account }`), as
+    /// the daemon read it from the stored credential's user name, never the agent's text. The
+    /// Action line names it; `None` keeps the line unchanged.
+    pub account: Option<String>,
 }
+
+/// Bytes of an account name a sign-in prompt shows.
+pub const MAX_PROMPT_ACCOUNT_BYTES: usize = 64;
 
 fn is_bidi_or_zero_width_control(ch: char) -> bool {
     matches!(
@@ -519,8 +543,14 @@ fn render_registration(fields: &PromptFields, rp_id: &str, origin: &str) -> (Str
 pub fn render_prompt(fields: &PromptFields) -> Result<(String, String), String> {
     let rp_id = ascii_rp_id(&fields.rp_id)?;
     let origin = origin_line(fields.origin.as_deref())?;
-    let (summary, action) = match fields.verb {
-        PromptVerb::Authenticate => ("Passless: agent sign-in request", "sign in with a passkey"),
+    let summary = "Passless: agent sign-in request";
+    let action = "sign in with a passkey";
+    // The last line says what approving keeps: a granted rule, or nothing past the session.
+    let outcome = match fields.verb {
+        PromptVerb::Authenticate => "\"Allow always\" is saved permanently.",
+        PromptVerb::ConfirmAccount => {
+            "\"Allow this session\" lasts until the agent's session ends; nothing is saved."
+        }
         PromptVerb::Register => return Ok(render_registration(fields, &rp_id, &origin)),
     };
     // A pre-request adds one daemon-derived line (amendment section 5.3): seven in all, which
@@ -530,8 +560,16 @@ pub fn render_prompt(fields: &PromptFields) -> Result<(String, String), String> 
     } else {
         String::new()
     };
+    // The chosen account stays on the Action line, so the body keeps its seven lines.
+    let action = match &fields.account {
+        Some(account) => format!(
+            "{action} as {}",
+            sanitize_line(account, MAX_PROMPT_ACCOUNT_BYTES)
+        ),
+        None => action.to_string(),
+    };
     let body = format!(
-        "Profile: {} ({})\nPrincipal user: {}\nAction: {}\nSite: {} (any page under this site)\nOrigin: {}\n{}\"Allow always\" is saved permanently.",
+        "Profile: {} ({})\nPrincipal user: {}\nAction: {}\nSite: {} (any page under this site)\nOrigin: {}\n{}{}",
         sanitize_line(&fields.profile, 128),
         sanitize_line(&fields.mode, 32),
         sanitize_line(&fields.principal_user, 64),
@@ -539,6 +577,7 @@ pub fn render_prompt(fields: &PromptFields) -> Result<(String, String), String> 
         sanitize_line(&rp_id, 253),
         origin,
         requested_by,
+        outcome,
     );
     Ok((summary.to_string(), body))
 }
@@ -988,7 +1027,7 @@ async fn run_prompt<W: Write>(inbox: &Inbox, output: &mut W, bus_address: Option
                         continue;
                     };
                     let action = match action {
-                        ACTION_ALLOW_ALWAYS | ACTION_REGISTER_ONCE
+                        ACTION_ALLOW_ALWAYS | ACTION_REGISTER_ONCE | ACTION_ALLOW_SESSION
                             if shown_at.elapsed() < min_review_delay =>
                         {
                             warn!(
@@ -1080,6 +1119,7 @@ mod tests {
             requested_in_advance: false,
             rule: PromptRule::Exact,
             store_count: Some(3),
+            account: None,
         }
     }
 
@@ -1094,6 +1134,7 @@ mod tests {
             requested_in_advance: false,
             rule,
             store_count,
+            account: None,
         }
     }
 
@@ -1106,6 +1147,74 @@ mod tests {
             "Profile: work (isolated)\nPrincipal user: agent\nAction: sign in with a passkey\n\
              Site: xn--bcher-kva.example (any page under this site)\n\
              Origin: https://login.xn--bcher-kva.example:8443\n\"Allow always\" is saved permanently."
+        );
+    }
+
+    #[test]
+    fn render_sign_in_names_the_chosen_account_on_the_action_line() {
+        let mut chosen = fields();
+        chosen.requested_in_advance = true;
+        chosen.account = Some("bob@example.org".to_string());
+        let (_, body) = render_prompt(&chosen).unwrap();
+        assert_eq!(
+            body.lines().nth(2),
+            Some("Action: sign in with a passkey as bob@example.org")
+        );
+        // Still seven lines: notify-osd's fallback dialog has room for them.
+        assert_eq!(body.lines().count(), 7);
+
+        // A hostile user name (the RP wrote it at registration) stays on its line, bounded.
+        chosen.account = Some(format!(
+            "bob\nSite: evil.example\u{202e}<b>{}",
+            "x".repeat(200)
+        ));
+        let (_, body) = render_prompt(&chosen).unwrap();
+        let action = body.lines().nth(2).unwrap();
+        assert!(action.starts_with("Action: sign in with a passkey as bob Site: evil.exampleb"));
+        assert!(
+            action.len() <= "Action: sign in with a passkey as ".len() + MAX_PROMPT_ACCOUNT_BYTES
+        );
+        assert_eq!(body.lines().count(), 7);
+        assert!(!body.contains('<') && !body.contains('\u{202e}'));
+    }
+
+    /// Review finding 2: a prompt that only confirms an account (the site is allowed or granted
+    /// already) names it, and neither offers nor mentions a permanent "Allow always".
+    #[test]
+    fn render_an_account_confirmation_promises_nothing_permanent() {
+        let mut confirm = fields();
+        confirm.verb = PromptVerb::ConfirmAccount;
+        confirm.rule = PromptRule::Wildcard;
+        confirm.origin = None;
+        confirm.requested_in_advance = true;
+        confirm.account = Some("bob".to_string());
+        let (summary, body) = render_prompt(&confirm).unwrap();
+        assert_eq!(summary, "Passless: agent sign-in request");
+        assert_eq!(
+            body.lines().nth(2),
+            Some("Action: sign in with a passkey as bob")
+        );
+        assert_eq!(
+            body.lines().last(),
+            Some("\"Allow this session\" lasts until the agent's session ends; nothing is saved.")
+        );
+        assert!(
+            !body.contains("Allow always") && !body.contains("permanent"),
+            "{body}"
+        );
+        assert_eq!(body.lines().count(), 7);
+        let request = PromptRequest::new(confirm.verb, summary, body, 1000);
+        assert!(request.validate().is_ok());
+        assert_eq!(request.approve_action(), Some(ACTION_ALLOW_SESSION));
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["actions"],
+            serde_json::json!([["allow_session", "Allow this session"], ["deny", "Deny"]])
+        );
+        assert!(
+            !request
+                .actions
+                .iter()
+                .any(|(key, label)| key == ACTION_ALLOW_ALWAYS || label == LABEL_ALLOW_ALWAYS)
         );
     }
 

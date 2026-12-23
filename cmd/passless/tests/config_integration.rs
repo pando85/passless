@@ -30,8 +30,31 @@ fn valid_minimal_toml_loads_with_defaults() {
     assert_eq!(config.backend_type, "local");
     assert!(config.pass.git_sync);
     assert!(config.pass.git_auto_push);
+    assert_eq!(config.pass.availability, "standard");
     assert!(config.security.always_uv);
     assert_eq!(config.pin.min_length, 4);
+}
+
+#[test]
+fn managed_pass_availability_is_opt_in() {
+    let dir = tempdir().unwrap();
+    for policy in ["tomb", "coffin", "mounted"] {
+        let path = write_config(
+            dir.path(),
+            &format!("[pass]\navailability = \"{policy}\"\n"),
+        );
+        let config = load_from_file(&path).unwrap();
+        assert_eq!(config.pass.availability, policy);
+        config.validate().unwrap();
+    }
+}
+
+#[test]
+fn invalid_managed_pass_availability_is_rejected() {
+    let dir = tempdir().unwrap();
+    let path = write_config(dir.path(), "[pass]\navailability = \"unknown\"\n");
+    let config = load_from_file(&path).unwrap();
+    assert!(config.validate().is_err());
 }
 
 #[test]

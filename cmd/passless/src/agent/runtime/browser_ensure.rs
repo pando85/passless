@@ -478,6 +478,7 @@ impl AgentRuntime {
                 operation_lock: profile.backend.operation_lock.clone(),
                 escalation: self.escalation.clone(),
                 audit_deployment: profile.audit_deployment(),
+                account_selections: self.account_selections.clone(),
             });
             if let Err(e) = self.sign_registry.register_pending(
                 bearer_token.to_string(),

@@ -118,6 +118,17 @@ pub struct PassBackendConfig {
     #[serde(default)]
     #[default(true)]
     pub git_auto_push: bool,
+
+    /// Availability policy: standard (default), coffin, tomb, or mounted.
+    #[arg(
+        long = "pass-availability",
+        env = "PASSLESS_PASS_AVAILABILITY",
+        value_name = "POLICY",
+        value_parser = ["standard", "coffin", "tomb", "mounted"]
+    )]
+    #[serde(default)]
+    #[default("standard".to_string())]
+    pub availability: String,
 }
 
 /// Compute default TPM storage path
@@ -235,6 +246,27 @@ pub struct SecurityConfig {
     )]
     #[serde(default)]
     pub enable_credential_backup: bool,
+
+    /// File with the 32-byte master key that encrypts `local` stores and their PIN state; empty: not encrypted.
+    /// Create it with `openssl rand -out FILE 32` and back it up apart from the store.
+    #[arg(
+        long = "encryption-key-file",
+        env = "PASSLESS_ENCRYPTION_KEY_FILE",
+        value_name = "FILE"
+    )]
+    #[serde(default)]
+    #[default(String::new())]
+    pub encryption_key_file: String,
+
+    /// The master key before a rotation: still opens records, no longer writes them.
+    #[arg(
+        long = "encryption-previous-key-file",
+        env = "PASSLESS_ENCRYPTION_PREVIOUS_KEY_FILE",
+        value_name = "FILE"
+    )]
+    #[serde(default)]
+    #[default(String::new())]
+    pub encryption_previous_key_file: String,
 
     /// Always require user verification for all operations
     /// - When PIN is set + pin.enforcement="required": requires PIN
@@ -766,10 +798,24 @@ impl AppConfig {
     /// Validate the configuration
     pub fn validate(&self) -> crate::error::Result<()> {
         self.pin.validate()?;
+        if self.backend_type == "pass"
+            && !matches!(
+                self.pass.availability.as_str(),
+                "standard" | "coffin" | "tomb" | "mounted"
+            )
+        {
+            return Err(Error::Config(format!(
+                "Invalid pass availability policy '{}'; expected standard, coffin, tomb, or mounted",
+                self.pass.availability
+            )));
+        }
         #[cfg(feature = "agent")]
         {
             let human_path = self.backend().ok().map(|b| b.state_path());
             self.agents.validate(human_path.as_deref())?;
+            if self.agents.enabled {
+                self.agents.validate_profile_stores(self.agents_only)?;
+            }
         }
         self.validate_agents_only()
     }
@@ -1139,6 +1185,20 @@ pub enum AdminProfileAction {
         #[arg(value_name = "PROFILE")]
         profile: String,
     },
+    /// Open the profile's Vault store with its user's access token, read from standard input
+    ///
+    /// For a gateway in front of `storage.vault` profiles; lasts 15 minutes at most.
+    Unlock {
+        /// Profile identifier
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+    },
+    /// Lock the profile's Vault store again and revoke its Vault token
+    Lock {
+        /// Profile identifier
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+    },
     /// Disable a profile
     Disable {
         /// Profile identifier
@@ -1373,6 +1433,13 @@ pub enum CryptoAction {
         /// Output format: plain or json
         #[arg(short = 'o', long, default_value = "plain")]
         output: OutputFormat,
+    },
+    /// Encrypt the configured `local` stores with `encryption_key_file`, or re-encrypt them after a
+    /// key rotation; stop Passless first
+    EncryptStore {
+        /// Report what would change, without writing
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -1641,6 +1708,15 @@ pub enum AgentCommand {
         /// Seconds to wait for the human's decision before answering `pending` (0 to 120)
         #[arg(long, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u32).range(0..=120))]
         wait: u32,
+        /// Sign in as this account: a user name or a credential reference listed by
+        /// `agent credential list --rp-id <RP_ID>`. Sign-ins at the site from this session's
+        /// browser then use that passkey (the last selection wins when the browser is shared)
+        #[arg(
+            long,
+            value_name = "USER_NAME|CREDENTIAL_REF",
+            conflicts_with = "register"
+        )]
+        account: Option<String>,
         /// Print the answer as one JSON object instead of text
         #[arg(long)]
         json: bool,
@@ -1817,7 +1893,12 @@ pub enum McpConfigTarget {
 #[derive(Subcommand, Debug, Clone)]
 pub enum AgentCredentialAction {
     /// List credentials for the profile
-    List,
+    List {
+        /// List the accounts a sign-in at this site may use (user names and credential
+        /// references), for `request-access --account`. Only sites with a non-deny rule.
+        #[arg(long, value_name = "RP_ID")]
+        rp_id: Option<String>,
+    },
     /// Show credential details
     Show {
         /// Credential reference (hex)
@@ -2158,6 +2239,7 @@ mod tests {
                     wait,
                     json,
                     fresh_session,
+                    ..
                 },
             ..
         }) = args.command
@@ -3027,6 +3109,61 @@ authenticate = "allow"
         config
             .validate_agents_only()
             .expect("agents enabled with a profile");
+    }
+
+    /// The whole configuration knows `agents_only`, so this is where a same-user profile's own
+    /// storage is refused next to a human authenticator.
+    #[cfg(feature = "agent")]
+    #[test]
+    fn a_same_user_profile_store_needs_agents_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // The daemon must run as `principal_user`'s UID only at run time; any name validates here.
+        let load = |agents_only: bool| {
+            let config_path = root.join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    r#"
+agents_only = {agents_only}
+
+[local]
+path = "{0}/human"
+
+[agents]
+enabled = true
+audit_path = "{0}/audit"
+
+[agents.profiles.alice]
+mode = "same-user"
+principal_user = "alice"
+
+[agents.profiles.alice.storage.local]
+path = "{0}/alice/fido2"
+pin_path = "{0}/alice/pin"
+
+[[agents.profiles.alice.rules]]
+rp_id = "example.com"
+authenticate = "allow"
+"#,
+                    root.display()
+                ),
+            )
+            .unwrap();
+            let mut args = Args::try_parse_from([
+                "passless",
+                "-c",
+                config_path.to_str().unwrap(),
+                "--backend-type",
+                "local",
+            ])
+            .unwrap();
+            AppConfig::load(&mut args).unwrap()
+        };
+        load(true).validate().expect("agents-only");
+        let err = load(false).validate().unwrap_err().to_string();
+        assert!(err.contains("must not specify storage unless"), "{err}");
+        assert!(err.contains("'alice'"), "{err}");
     }
 
     #[cfg(not(feature = "agent"))]

@@ -15,6 +15,7 @@ use passless_core::agent::protocol::{
 use passless_core::agent::{CredentialRef, ProfileId, RuleAction, RuleIdentity};
 use passless_core::config::SecurityConfig;
 
+use super::account_selection::AccountSelections;
 use super::audit::AuditGate;
 use super::audit_events::{AuditAction, CredentialScope, PolicyDenyReason};
 use super::escalation::{
@@ -982,7 +983,12 @@ pub struct SignHandler {
     /// The deployment axes and backend that every operation record of this handler reports
     /// (ADR 0014 section 12).
     pub audit_deployment: AuditDeployment,
+    /// The daemon's session account selections (`RequestAccess { account }`).
+    pub account_selections: Arc<AccountSelections>,
 }
+
+/// The audit's `selection_rule` when the session's account choice picked the credential.
+pub(crate) const SESSION_ACCOUNT_SELECTION: &str = "session-account";
 
 /// Client extensions an authentication request may name. `appid` is honored by never matching a
 /// U2F AppID credential (its output is `false`). `remoteDesktopClientOverride` is browser metadata,
@@ -1239,6 +1245,9 @@ impl Escalation<'_> {
             wildcard_registration_prompts_per_day: profile.wildcard_registration_prompts_per_day,
             store_counter: self.store_counter.clone(),
             external_principal: self.session.external_principal().cloned(),
+            // A ceremony never names an account: the page chose the request.
+            account: None,
+            confirms_account_only: false,
         };
         self.service
             .precheck(&request)
@@ -1435,6 +1444,25 @@ impl CandidateSource {
         }
     }
 
+    /// The source for a sign-in at `rp_id` that resolved to `matched`, with the pins and the
+    /// grant evidence read from the live policy and store, as the sign path reads them.
+    pub(crate) fn for_match(
+        policy: &PolicyRuntime,
+        profile_id: &ProfileId,
+        rp_id: &str,
+        matched: &passless_core::agent::MatchedRule,
+    ) -> Option<Self> {
+        Self::choose(
+            &matched.rule,
+            policy.profile_pins(profile_id).as_ref(),
+            GrantEvidence {
+                upgraded: matched.granted,
+                registration_refs: policy.granted_credential_refs(profile_id, rp_id, &matched.rule),
+                escalation: policy.has_escalation_grant(profile_id, rp_id, &matched.rule),
+            },
+        )
+    }
+
     /// The audit's `credential_scope`.
     pub(crate) fn scope(&self) -> CredentialScope {
         match self {
@@ -1443,6 +1471,61 @@ impl CandidateSource {
             Self::RegistrationPinned(_) => CredentialScope::RegistrationPinned,
         }
     }
+}
+
+/// One credential a sign-in at a site may choose from, with the user it names (as stored; the
+/// RP wrote it at registration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PermittedAccount {
+    pub(crate) credential_ref: CredentialRef,
+    pub(crate) user_name: String,
+    pub(crate) display_name: String,
+}
+
+/// The credentials a sign-in at `rp_id` may choose from: those of `source` that the store holds
+/// for the RP, narrowed by a `credential:<ref>` selection, as the sign path's candidate set before
+/// `allowCredentials`. Only this RP's credentials are read. The caller holds the backend
+/// operation lock and the storage lock.
+pub(crate) fn permitted_accounts(
+    storage: &mut Box<dyn CredentialStorage>,
+    source: &CandidateSource,
+    rp_id: &str,
+    selection: &CredentialSelection,
+) -> Vec<PermittedAccount> {
+    let mut stored = Vec::new();
+    if let Ok(mut credential) =
+        storage.read_first(crate::storage::CredentialFilter::ByRp(rp_id.to_string()))
+    {
+        loop {
+            if credential.rp.id.eq_ignore_ascii_case(rp_id) {
+                stored.push(PermittedAccount {
+                    credential_ref: CredentialRef::with_default_domain(&credential.id),
+                    user_name: credential.user.name.clone().unwrap_or_default(),
+                    display_name: credential.user.display_name.clone().unwrap_or_default(),
+                });
+            }
+            match storage.read_next() {
+                Ok(next) => credential = next,
+                Err(_) => break,
+            }
+        }
+    }
+    let mut accounts: Vec<PermittedAccount> = match source {
+        CandidateSource::Discovered => stored,
+        CandidateSource::Pinned(refs) | CandidateSource::RegistrationPinned(refs) => refs
+            .iter()
+            .filter_map(|pinned| {
+                stored
+                    .iter()
+                    .find(|account| account.credential_ref == *pinned)
+                    .cloned()
+            })
+            .collect(),
+    };
+    if let CredentialSelection::Credential(pinned) = selection {
+        accounts.retain(|account| account.credential_ref == *pinned);
+    }
+    accounts
 }
 
 impl SignHandler {
@@ -1970,22 +2053,11 @@ impl SignHandler {
         // The candidate source follows the matched rule, with the pins read from the live policy
         // and the registration-granted credentials from the live store, before any backend lock
         // is taken (ADR 0014 amendment sections 2.1 and 2.2 item 3).
-        let source = CandidateSource::choose(
-            &matched.rule,
-            self.policy_runtime.profile_pins(&ctx.profile_id).as_ref(),
-            GrantEvidence {
-                upgraded: matched.granted,
-                registration_refs: self.policy_runtime.granted_credential_refs(
-                    &ctx.profile_id,
-                    normalized_rp,
-                    &matched.rule,
-                ),
-                escalation: self.policy_runtime.has_escalation_grant(
-                    &ctx.profile_id,
-                    normalized_rp,
-                    &matched.rule,
-                ),
-            },
+        let source = CandidateSource::for_match(
+            &self.policy_runtime,
+            &ctx.profile_id,
+            normalized_rp,
+            matched,
         )
         .ok_or_else(|| {
             self.deny(
@@ -2001,6 +2073,10 @@ impl SignHandler {
             )
         })?;
         target.audit.credential_scope(source.scope());
+        // The account this session's browser chose for the RP (`RequestAccess { account }`), read
+        // before any backend lock. Under the `*` rule only a choice the human approved through a
+        // prompt naming the account counts; otherwise `*` stays `single`.
+        let session_account = self.session_account(ctx, normalized_rp, &matched.rule);
         // `allow` is the only agent evidence: UP and UV come from the validated agent session,
         // never from a rule field or the RP's `userVerification` request (ADR 0014 section 7).
         let up = true;
@@ -2066,6 +2142,25 @@ impl SignHandler {
             ));
         }
 
+        // The session's account choice narrows last, after the pins and `allowCredentials`: it
+        // never adds a credential. None left is a deny like an `allowCredentials` mismatch.
+        let candidates = match &session_account {
+            Some(chosen) => {
+                let narrowed = Self::narrow_to_account(candidates, chosen);
+                if narrowed.is_empty() {
+                    self.record_policy_deny(target, PolicyDenyReason::CredentialNotMatch);
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        "the account selected for this session is not a permitted credential \
+                         for this request",
+                        RecommendedAction::FixRequest,
+                    ));
+                }
+                narrowed
+            }
+            None => candidates,
+        };
+
         let cred_id =
             Self::select_credential(candidates, &matched.selection).inspect_err(|_| {
                 self.record_policy_deny(target, PolicyDenyReason::CredentialNotMatch);
@@ -2075,11 +2170,19 @@ impl SignHandler {
         //    ends in the ceremony's terminal record (`CeremonyAudit::conclude`), carrying the
         //    credential, how it was selected and the counter before. The credential is read for
         //    key use only after the reservation, as before P8.
-        target.audit.selected(
-            Some(CredentialRef::with_default_domain(&cred_id)),
-            Some(&matched.selection),
-            counters_before.get(&cred_id).copied(),
-        );
+        if session_account.is_some() {
+            target.audit.selected_as(
+                Some(CredentialRef::with_default_domain(&cred_id)),
+                SESSION_ACCOUNT_SELECTION,
+                counters_before.get(&cred_id).copied(),
+            );
+        } else {
+            target.audit.selected(
+                Some(CredentialRef::with_default_domain(&cred_id)),
+                Some(&matched.selection),
+                counters_before.get(&cred_id).copied(),
+            );
+        }
         target.audit.reserve(target)?;
 
         let cred = storage.read(&cred_id).map_err(|_| {
@@ -2263,6 +2366,42 @@ impl SignHandler {
             candidates.retain(|(id, _, _)| allow_credentials.contains(&b64u_encode(id)));
         }
         candidates
+    }
+
+    /// Keep only the session's chosen account (it never adds one).
+    fn narrow_to_account(
+        mut candidates: Vec<(Vec<u8>, CredentialRef, i64)>,
+        chosen: &CredentialRef,
+    ) -> Vec<(Vec<u8>, CredentialRef, i64)> {
+        candidates.retain(|(_, candidate_ref, _)| candidate_ref == chosen);
+        candidates
+    }
+
+    /// The credential this sign-in's browser chose for `rp_id` (see
+    /// [`super::account_selection`]): the owning principal session's choice under the session
+    /// browser scope, the profile's under the profile scope. A choice through the `*` rule counts
+    /// only if the human approved a prompt that named the account.
+    fn session_account(
+        &self,
+        ctx: &SignContext,
+        rp_id: &str,
+        rule: &RuleIdentity,
+    ) -> Option<CredentialRef> {
+        let owner = ctx.session.owning_principal_session(&self.policy_runtime);
+        let selection = self.account_selections.lookup(
+            &ctx.profile_id,
+            owner.as_ref(),
+            rp_id,
+            Instant::now(),
+            self.policy_runtime.revocation_epoch(),
+        )?;
+        match rule {
+            RuleIdentity::Exact(_) => Some(selection.credential_ref),
+            RuleIdentity::Wildcard if selection.approved_by_prompt => {
+                Some(selection.credential_ref)
+            }
+            _ => None,
+        }
     }
 
     fn select_credential(
@@ -3342,6 +3481,8 @@ pub(crate) mod tests {
                 escalation_cooldown: 600,
                 allow_automatic_human_path: false,
                 browser_path: None,
+                firecrawl: None,
+                vault: None,
                 limits: Default::default(),
                 enabled: true,
                 profiles,
@@ -3438,6 +3579,8 @@ pub(crate) mod tests {
                 let key_provider = Arc::new(RecordingKeyProvider::new());
                 let operation_lock = Arc::new(Mutex::new(()));
                 let security_config = SecurityConfig {
+                    encryption_key_file: String::new(),
+                    encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
                     constant_signature_counter: constant_counter,
@@ -3475,6 +3618,7 @@ pub(crate) mod tests {
                         self.audit_gate.clone(),
                     ),
                     audit_deployment: Default::default(),
+                    account_selections: Default::default(),
                 }
             }
 
@@ -4014,6 +4158,7 @@ pub(crate) mod tests {
             escalation: Arc<EscalationService>,
             prompter: Arc<ScriptedPrompter>,
             store: Arc<GrantedRulesStore>,
+            account_selections: Arc<AccountSelections>,
             _state_dir: tempfile::TempDir,
         }
 
@@ -4110,6 +4255,8 @@ pub(crate) mod tests {
                 let key_provider = Arc::new(RecordingKeyProvider::new());
                 let operation_lock = Arc::new(Mutex::new(()));
                 let security_config = SecurityConfig {
+                    encryption_key_file: String::new(),
+                    encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
                     constant_signature_counter: true,
@@ -4139,6 +4286,7 @@ pub(crate) mod tests {
                     escalation,
                     prompter,
                     store,
+                    account_selections: Default::default(),
                     _state_dir: state_dir,
                 }
             }
@@ -4200,6 +4348,7 @@ pub(crate) mod tests {
                     operation_lock: self.operation_lock.clone(),
                     escalation: self.escalation.clone(),
                     audit_deployment: Default::default(),
+                    account_selections: self.account_selections.clone(),
                 }
             }
 
@@ -4984,6 +5133,161 @@ pub(crate) mod tests {
                 vec![allow_rule("example.com")],
                 CredentialSelection::Newest,
             ));
+            let signed = signed_credential(f.make_handler().sign(&f.make_ctx(), &f.make_req()));
+            assert_eq!(signed, id_b());
+        }
+
+        // --- session account selection ---
+
+        /// Record `id` as the account chosen for example.com. Test sessions own no principal
+        /// session, so the sign path looks the choice up in the profile's scope.
+        fn choose_account(f: &AuditTestFixture, id: &[u8], approved_by_prompt: bool) {
+            choose_account_until(f, id, approved_by_prompt, Duration::from_secs(600));
+        }
+
+        fn choose_account_until(
+            f: &AuditTestFixture,
+            id: &[u8],
+            approved_by_prompt: bool,
+            lifetime: Duration,
+        ) {
+            use crate::agent::account_selection::{AccountSelection, SelectionScope};
+            let now = Instant::now();
+            f.account_selections
+                .record(
+                    &f.profile_id,
+                    SelectionScope::Profile,
+                    "example.com",
+                    AccountSelection {
+                        credential_ref: cred_ref_of(id),
+                        approved_by_prompt,
+                        selected_by: passless_core::agent::PrincipalSessionId::new(),
+                        expires_at: now + lifetime,
+                        revocation_epoch: f.policy_runtime.revocation_epoch(),
+                        chosen_at: now,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+
+        #[test]
+        fn session_account_narrows_two_candidates_to_one_and_signs_it() {
+            let f = AuditTestFixture::from_spec(two_credentials_spec(
+                vec![allow_rule("example.com")],
+                CredentialSelection::Single,
+            ));
+            choose_account(&f, &id_b(), false);
+            let signed = signed_credential(f.make_handler().sign(&f.make_ctx(), &f.make_req()));
+            assert_eq!(signed, id_b());
+            let events = read_audit_events(&f.audit_dir);
+            let allow = records_of_kind(&events, "policy.allow")[0];
+            assert_eq!(allow["selection_rule"], SESSION_ACCOUNT_SELECTION);
+            assert_eq!(
+                allow["credential_ref"],
+                serde_json::to_value(cred_ref_of(&id_b())).unwrap()
+            );
+
+            // The last choice wins: A now.
+            choose_account(&f, &id_a(), false);
+            let signed = signed_credential(f.make_handler().sign(&f.make_ctx(), &f.make_req()));
+            assert_eq!(signed, id_a());
+        }
+
+        #[test]
+        fn without_a_session_account_two_candidates_stay_a_conflict() {
+            let f = AuditTestFixture::from_spec(two_credentials_spec(
+                vec![allow_rule("example.com")],
+                CredentialSelection::Single,
+            ));
+            let err = f
+                .make_handler()
+                .sign(&f.make_ctx(), &f.make_req())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Conflict);
+            assert_eq!(f.key_provider.sign_calls(), 0);
+        }
+
+        #[test]
+        fn an_expired_session_account_no_longer_applies() {
+            let f = AuditTestFixture::from_spec(two_credentials_spec(
+                vec![allow_rule("example.com")],
+                CredentialSelection::Single,
+            ));
+            choose_account_until(&f, &id_b(), false, Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(5));
+            let err = f
+                .make_handler()
+                .sign(&f.make_ctx(), &f.make_req())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Conflict);
+            assert_eq!(f.key_provider.sign_calls(), 0);
+        }
+
+        #[test]
+        fn session_account_never_widens_beyond_the_pins_or_allow_credentials() {
+            // The rule pins A; the session chose B: B never signs.
+            let mut rule = allow_rule("example.com");
+            rule.credential_selection = Some(CredentialSelection::Credential(cred_ref_of(&id_a())));
+            let f = AuditTestFixture::from_spec(two_credentials_spec(
+                vec![rule],
+                CredentialSelection::Single,
+            ));
+            choose_account(&f, &id_b(), false);
+            let err = f
+                .make_handler()
+                .sign(&f.make_ctx(), &f.make_req())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Forbidden);
+            assert_eq!(f.key_provider.sign_calls(), 0, "B must never sign");
+            assert_eq!(
+                f.policy_records().last().unwrap().1.as_deref(),
+                Some("credential_not_match")
+            );
+
+            // The page asks for A only; the session chose B: denied, not widened to B.
+            let f = AuditTestFixture::from_spec(two_credentials_spec(
+                vec![allow_rule("example.com")],
+                CredentialSelection::Single,
+            ));
+            choose_account(&f, &id_b(), false);
+            let mut only_a = f.make_req();
+            only_a.allow_credentials = vec![b64u_encode(&id_a())];
+            let err = f.make_handler().sign(&f.make_ctx(), &only_a).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Forbidden);
+            assert_eq!(f.key_provider.sign_calls(), 0);
+
+            // A choice of a credential the store does not hold denies too.
+            let f = AuditTestFixture::from_spec(two_credentials_spec(
+                vec![allow_rule("example.com")],
+                CredentialSelection::Newest,
+            ));
+            choose_account(&f, &[0xC3; 32], false);
+            let err = f
+                .make_handler()
+                .sign(&f.make_ctx(), &f.make_req())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Forbidden);
+            assert_eq!(f.key_provider.sign_calls(), 0);
+        }
+
+        #[test]
+        fn wildcard_takes_a_session_account_only_when_a_human_approved_it() {
+            // Chosen without a prompt naming the account: the wildcard still never picks one.
+            let f = AuditTestFixture::from_spec(two_credentials_spec(
+                vec![allow_rule(ANY_RP_ID)],
+                CredentialSelection::Single,
+            ));
+            choose_account(&f, &id_b(), false);
+            let err = f
+                .make_handler()
+                .sign(&f.make_ctx(), &f.make_req())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Conflict);
+            assert_eq!(f.key_provider.sign_calls(), 0);
+
+            // Approved through the prompt that named it: B signs.
+            choose_account(&f, &id_b(), true);
             let signed = signed_credential(f.make_handler().sign(&f.make_ctx(), &f.make_req()));
             assert_eq!(signed, id_b());
         }

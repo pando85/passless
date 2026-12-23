@@ -23,6 +23,7 @@ function tomlValue(v) {
   if (typeof v === 'string') return q(v);
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
   if (Array.isArray(v)) return `[${v.map(tomlValue).join(', ')}]`;
+  if (v && typeof v === 'object') return `{ ${Object.entries(v).map(([k, x]) => `${k} = ${tomlValue(x)}`).join(', ')} }`;
   throw new Error(`unsupported toml value ${v}`);
 }
 
@@ -33,6 +34,8 @@ function tomlValue(v) {
  *        credential_selection, max_operations, legacyDevice, extra:{...raw profile keys},
  *        legacyRules:[{rp, authenticate, register}] (raw TOML expressions, written verbatim: legacy vocabulary
  *        such as '"autonomous"' or '{ authorization = "confirm", ... }')}
+ * `ownStore: true` gives a same-user profile its own `storage.local`, as isolated profiles have (agents-only daemons, E2E-82).
+ * `vaultStore: true` gives it `storage.vault` instead, with `o.vault` as the `[agents.vault]` table (E2E-84).
  * `*` rules (same-user only) get the profile listed in `acknowledge_global_same_user` automatically; a `*` rule with
  * `register = "request"` (or `"allow"`, which the daemon refuses) also gets `acknowledge_global_registration`, and any
  * registration rule gets `acknowledge_same_user_registration`. `omitAck: ['global_same_user' | 'same_user_registration' |
@@ -79,13 +82,14 @@ function renderConfig(env, o) {
     // mode is what the Playwright-driven scenarios connect to. A profile may pin its own (E2E-52); else the run's axis.
     if ((p.cdpExpose || o.expose) === 'pipe') b.push('browser_cdp_expose = "pipe"');
     else b.push('browser_cdp_expose = "port"', `browser_cdp_port = ${Number(p.cdpPort || 0)}`); // `cdpPort`: a fixed port (E2E-56)
-    if (mode === 'isolated') {
+    if (mode === 'isolated' || p.ownStore) {
       const base = path.join(env.dirs.work, 'iso', name);
-      fs.mkdirSync(path.join(base, 'credentials'), { recursive: true, mode: 0o700 });
-      fs.mkdirSync(path.join(base, 'pin'), { recursive: true, mode: 0o700 });
+      // The daemon creates a same-user profile's own store itself.
+      if (mode === 'isolated') for (const d of ['credentials', 'pin']) fs.mkdirSync(path.join(base, d), { recursive: true, mode: 0o700 });
       b.push('');
       b.push(`[agents.profiles.${name}.storage.local]`, `path = ${q(path.join(base, 'credentials'))}`, `pin_path = ${q(path.join(base, 'pin'))}`);
     }
+    if (p.vaultStore) b.push('', `[agents.profiles.${name}.storage.vault]`);
     // No `[device]` table: agents have no UHID route (ADR 0014 section 5). `legacyDevice: true` writes the old
     // table anyway to prove it is warned about and ignored (R6).
     if (p.legacyDevice) {
@@ -120,6 +124,10 @@ function renderConfig(env, o) {
   if (o.limits) {
     lines.push('', '[agents.limits]');
     for (const [k, v] of Object.entries(o.limits)) lines.push(`${k} = ${tomlValue(v)}`);
+  }
+  if (o.vault) {
+    lines.push('', '[agents.vault]');
+    for (const [k, v] of Object.entries(o.vault)) lines.push(`${k} = ${tomlValue(v)}`);
   }
   lines.push('', profileBlocks.join('\n\n'), '');
   return lines.join('\n');
@@ -290,10 +298,14 @@ async function startDaemon(env, o) {
       return walkFiles(env.dirs.store).filter(f => f.endsWith('.bin'))
         .map(f => ({ file: path.relative(env.dirs.store, f), sha: crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex') }));
     },
-    /** Credential files in an isolated profile's store. */
+    /** Credential files in the own store of an isolated or `ownStore` profile. */
     profileStore(profile) {
       const dir = path.join(env.dirs.work, 'iso', profile, 'credentials');
       return walkFiles(dir).filter(f => f.endsWith('.bin')).map(f => path.relative(dir, f));
+    },
+    /** The same files as absolute paths. */
+    profileStorePaths(profile) {
+      return walkFiles(path.join(env.dirs.work, 'iso', profile, 'credentials')).filter(f => f.endsWith('.bin'));
     },
     /**
      * Stop the daemon. SIGTERM (the default, what `systemctl stop` sends) ends it at once; SIGINT runs its graceful

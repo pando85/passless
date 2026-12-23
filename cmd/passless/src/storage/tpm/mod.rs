@@ -8,6 +8,7 @@ use crate::storage::credential::Credential;
 use crate::storage::index::{
     CredentialCache, CredentialIndexes, CredentialPathInfo, get_credential_path,
     load_credential_paths, update_indexes_on_delete, update_indexes_on_write,
+    warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
 use crate::storage::{CredentialFilter, CredentialStorage};
@@ -288,6 +289,7 @@ impl TpmStorageAdapter {
             log::error!("Failed to load credential paths: {}", e);
             soft_fido2::Error::Other
         })?;
+        warn_insecure_rp_dirs(&storage_dir);
 
         let adapter = Self {
             storage_dir,
@@ -761,7 +763,7 @@ impl TpmStorageAdapter {
 
         let parent = path.parent().ok_or(soft_fido2::Error::Other)?;
         create_secure_dir_all(parent).map_err(|e| {
-            debug!("Failed to create directory: {}", e);
+            log::error!("Failed to create credential directory: {}", e);
             soft_fido2::Error::Other
         })?;
 
@@ -898,6 +900,10 @@ impl CredentialStorage for TpmStorageAdapter {
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
+    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
+        crate::storage::index::insecure_rp_dirs(&self.storage_dir)
+    }
+
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         Some(self.indexes.credentials())
     }

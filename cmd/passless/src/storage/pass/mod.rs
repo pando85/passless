@@ -1,5 +1,6 @@
 //! Pass (password-store) storage adapter
 
+pub mod availability;
 pub mod gpg_id;
 pub mod init;
 pub mod sync;
@@ -8,6 +9,7 @@ use crate::storage::credential::Credential;
 use crate::storage::index::{
     CredentialCache, CredentialIndexes, CredentialPathInfo, get_credential_path,
     load_credential_paths, update_indexes_on_delete, update_indexes_on_write,
+    warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
 use crate::storage::{CredentialFilter, CredentialStorage, RelyingPartyMetadata};
@@ -137,15 +139,31 @@ impl PassStorageAdapter {
 
         debug!("Opening password store at: {:?}", store_path);
 
-        // Ensure the password store is initialized
-        // This will prompt the user via notifications if not initialized
+        // Standard stores retain their existing initialization workflow.
         self::init::ensure_initialized(
             &store_path,
             &path,
             gpg_backend,
             allow_create_without_prompt,
         )?;
+        Self::load_existing(store_path, path, gpg_backend)
+    }
 
+    /// Open an existing store without ever prompting or creating a recipient policy.
+    pub(super) fn open_existing(
+        store_path: PathBuf,
+        path: PathBuf,
+        gpg_backend: GpgBackend,
+    ) -> Result<Self> {
+        if gpg_id::find_nearest_gpg_id_for_dir(&store_path, &store_path.join(&path))?.is_none() {
+            return Err(Error::Storage(
+                "Password store has no effective GPG policy".into(),
+            ));
+        }
+        Self::load_existing(store_path, path, gpg_backend)
+    }
+
+    fn load_existing(store_path: PathBuf, path: PathBuf, gpg_backend: GpgBackend) -> Result<Self> {
         if !store_path.exists() {
             return Err(Error::Storage(format!(
                 "Password store path does not exist: {:?}",
@@ -155,7 +173,22 @@ impl PassStorageAdapter {
 
         debug!("Using GPG backend: {:?}", gpg_backend);
 
-        let mut adapter = Self {
+        let mut adapter = Self::empty(store_path, path, gpg_backend);
+
+        // A crash between GnuPG and the rename leaves a temporary file behind.
+        remove_stale_temp_files(&adapter.get_fido2_path());
+
+        // Load indexes by scanning directory structure (no decryption!)
+        adapter.indexes = load_credential_paths(&adapter.get_fido2_path(), "gpg")
+            .map_err(|e| Error::Storage(format!("Failed to load credential paths: {}", e)))?;
+        warn_insecure_rp_dirs(&adapter.get_fido2_path());
+
+        Ok(adapter)
+    }
+
+    /// Empty in-memory state, with no filesystem access.
+    pub(super) fn empty(store_path: PathBuf, path: PathBuf, gpg_backend: GpgBackend) -> Self {
+        Self {
             store_path,
             path,
             gpg_backend,
@@ -164,16 +197,23 @@ impl PassStorageAdapter {
             iteration_index: Default::default(),
             iteration_entries: Default::default(),
             decryption_affinity: HashMap::new(),
-        };
+        }
+    }
 
-        // A crash between GnuPG and the rename leaves a temporary file behind.
-        remove_stale_temp_files(&adapter.get_fido2_path());
+    #[cfg(test)]
+    pub(super) fn seed_test_cache(&mut self, credential: soft_fido2::Credential) {
+        let path = get_credential_path(
+            &self.get_fido2_path(),
+            &validate_rp_id_for_storage(&credential.rp.id).unwrap(),
+            &credential.id,
+            "gpg",
+        );
+        self.cache.insert(path, credential);
+    }
 
-        // Load indexes by scanning directory structure (no decryption!)
-        adapter.indexes = load_credential_paths(&adapter.get_fido2_path(), "gpg")
-            .map_err(|e| Error::Storage(format!("Failed to load credential paths: {}", e)))?;
-
-        Ok(adapter)
+    #[cfg(test)]
+    pub(super) fn test_cache_is_empty(&self) -> bool {
+        self.cache.is_empty()
     }
 
     /// Get the FIDO path within the password store
@@ -372,7 +412,7 @@ impl PassStorageAdapter {
         // Ensure parent directory exists with secure permissions
         if let Some(parent) = path.parent() {
             create_secure_dir_all(parent).map_err(|e| {
-                debug!("Failed to create directory: {}", e);
+                error!("Failed to create credential directory: {}", e);
                 Error::Storage(format!("Failed to create directory: {}", e))
             })?;
         }
@@ -988,6 +1028,10 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
+    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
+        crate::storage::index::insecure_rp_dirs(&self.get_fido2_path())
+    }
+
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         Some(self.indexes.credentials())
     }

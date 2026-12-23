@@ -1,3 +1,4 @@
+pub mod account_selection;
 pub mod audit;
 pub mod audit_events;
 pub mod backend;

@@ -4,6 +4,12 @@ use std::io::{self, Write};
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 
+/// Quote `text` as a single POSIX shell word, so a command Passless suggests stays safe to paste
+/// whatever the text holds (RP IDs may contain quotes, `$` or `;`).
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -118,11 +124,20 @@ pub fn open_dir_fd<P: AsRef<Path>>(path: P) -> io::Result<i32> {
     Ok(fd)
 }
 
+const TEMP_PREFIX: &str = ".tmp.";
+
 pub fn atomic_write_in_dir<P: AsRef<Path>>(dir: P, filename: &str, data: &[u8]) -> io::Result<()> {
     let dir = dir.as_ref();
     let dir_fd = open_dir_fd(dir)?;
 
-    let tmp_name = format!(".tmp.{}.{}", std::process::id(), filename);
+    // Random: in a container the process ID is the same on every start, and a leftover of an
+    // interrupted write must not block the next one.
+    let tmp_name = format!(
+        "{TEMP_PREFIX}{}.{:08x}.{}",
+        std::process::id(),
+        rand::random::<u32>(),
+        filename
+    );
     let c_tmp = CString::new(tmp_name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid temp filename"))?;
     let c_final = CString::new(filename.as_bytes())
@@ -161,8 +176,31 @@ pub fn atomic_write_in_dir<P: AsRef<Path>>(dir: P, filename: &str, data: &[u8]) 
         return Err(err);
     }
 
+    // The rename itself must survive a power loss too. Some file systems cannot sync a directory.
+    let synced = match unsafe { libc::fsync(dir_fd) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    };
     unsafe { libc::close(dir_fd) };
-    Ok(())
+    match synced {
+        Err(e) if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Delete what interrupted [`atomic_write_in_dir`] calls left in `dir`. Nothing may be writing there.
+pub fn remove_interrupted_writes(dir: &Path) -> io::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX)
+        {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn path_to_cstring(path: &Path) -> io::Result<CString> {

@@ -51,6 +51,17 @@ allowed_origins = []
 trusted_proxies = []
 # trusted_proxies = ["172.30.80.10"]
 
+# Users of an identity provider, by access token (docs/raa/oidc.md), besides the static tokens.
+# [[oidc]]
+# name = "idp"
+# issuer = "https://idp.example/oauth2/openid/mcp"
+# audiences = ["mcp"]
+# required_scopes = ["mcp_passless"]
+# unlock_store = true               # passkeys in Vault: docs/raa/vault.md
+# [[oidc.users]]
+# subject = "5f0c1a2e-..."
+# profile = "remote"
+
 # Back-off on wrong bearer tokens, per client address (defaults shown).
 # [backoff]
 # after = 5

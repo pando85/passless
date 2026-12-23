@@ -240,6 +240,8 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
             window_secs: args.auth_backoff_window_secs,
         },
         allowlist,
+        // Config file only.
+        oidc: Vec::new(),
     };
     Ok(flags.merge(file))
 }
@@ -256,7 +258,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
     let resolved = settings.resolve()?;
     // Fail early on an unreadable or invalid token file.
     let tokens = TokenFile::load(&resolved.tokens).map_err(|e| e.to_string())?;
-    if tokens.tokens.is_empty() {
+    if tokens.tokens.is_empty() && resolved.oidc.is_empty() {
         log::warn!(
             "{} has no tokens: every request is refused until `raa-gateway token create`",
             resolved.tokens.display()
@@ -286,6 +288,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
     let listen = resolved.listen;
     let config = ServeConfig {
         tokens: resolved.tokens,
+        oidc: resolved.oidc,
         wrapper: Wrapper {
             program: resolved.passless,
             with_access_tool: resolved.with_access_tool,

@@ -1,6 +1,6 @@
 # RAA behind Caddy, which terminates TLS. Guide: docs/raa/deploy.md.
 #
-#   cp env.example .env      # set RAA_DOMAIN (and the image version)
+#   cp env.example .env      # set RAA_DOMAIN and PASSLESS_ENCRYPTION_KEY (and the image version)
 #   docker compose up -d
 #   docker compose exec raa raa-gateway token create --id laptop --profile remote
 #
@@ -18,6 +18,8 @@ services:
     restart: unless-stopped
     environment:
       RAA_BACKEND: local
+      # Passkeys are stored encrypted with it. Required, except by the `pass` backend.
+      PASSLESS_ENCRYPTION_KEY: ${PASSLESS_ENCRYPTION_KEY:-}
       # Caddy (below): the gateway believes its X-Forwarded-For. A flag or variable wins over
       # gateway.toml.
       RAA_GATEWAY_TRUSTED_PROXIES: ${RAA_PROXY_IP:-172.30.80.10}
@@ -45,7 +47,7 @@ services:
       - raa
 
   caddy:
-    image: caddy:2.11.9@sha256:05d7be1eb161002c57802c6e55758fb833decec4de0ad085a91306d42c7dba41
+    image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped
     environment:
       RAA_DOMAIN: ${RAA_DOMAIN:?set RAA_DOMAIN to the DNS name of the gateway}

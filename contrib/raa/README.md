@@ -40,11 +40,14 @@ docker run -d --name raa \
   --read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 \
   --shm-size 256m \
   -v raa-data:/data \
+  -e PASSLESS_ENCRYPTION_KEY \
   -v "$PWD/my-config.toml:/etc/passless/config.toml:ro" \
   -p 127.0.0.1:8080:8080 \
   passless-raa
 ```
 
+- `PASSLESS_ENCRYPTION_KEY`, here from your shell's environment, encrypts the stored passkeys. Create it
+  with `openssl rand -base64 32` and keep a copy apart from the volume.
 - `seccomp.json` is Docker's default profile plus `clone`, `unshare` and `chroot`, which Chromium's
   sandbox needs to create its user namespace. Without it the browser does not start ("No usable
   sandbox"). The image never uses `--no-sandbox`. Hosts that restrict unprivileged user namespaces
@@ -81,6 +84,8 @@ Tokens: `docker exec raa raa-gateway token create --id laptop --profile remote` 
 | Variable | Default | |
 | --- | --- | --- |
 | `RAA_BACKEND` | the daemon configuration's (`local`) | `local` or `pass` |
+| `PASSLESS_ENCRYPTION_KEY` | | required except with `RAA_BACKEND=pass`, even if `config.toml` names a key file: 32 bytes, base64 or hexadecimal ([details](../../docs/ENCRYPTED_LOCAL_STORE.md)) |
+| `PASSLESS_ENCRYPTION_PREVIOUS_KEY` | | the old key, during a rotation |
 | `RAA_PASS_GIT_URL` | | the store's repository: `user@host:path`, `ssh://`, `file://` or a path; HTTPS is refused |
 | `RAA_PASS_SSH_KEY_FILE` | `/run/secrets/raa_pass_ssh_key` | SSH deploy key, without a passphrase |
 | `RAA_PASS_KNOWN_HOSTS_FILE` | `/run/secrets/raa_pass_known_hosts` | the git server's host keys |
@@ -103,9 +108,10 @@ machine: [deploy](../../docs/raa/deploy.md#your-password-store-pass-backend) and
 contrib/raa/smoke.sh           # local backend
 contrib/raa/smoke-pass.sh      # pass backend: git over SSH, two containers taking turns
 contrib/raa/smoke-compose.sh   # compose.yaml behind Caddy, both backends
+contrib/raa/smoke-oidc.sh      # users of Kanidm behind agentgateway, passkeys in Vault
 ```
 
-They need docker, node and openssl (`smoke-compose.sh` also curl and docker compose). Each builds
+They need docker, node and openssl (`smoke-compose.sh` and `smoke-oidc.sh` also curl, the first docker compose). Each builds
 the images, starts a test relying party (`https://rp-a.test`, from `tests/agent-e2e`) and, through
 the gateway with allowlisted tools only, creates a passkey and signs in; the relying party confirms
 that both ceremonies verified. `smoke.sh` then tries the browser's DevTools port, local files and
@@ -114,6 +120,9 @@ relying party, and fails if one loads. `smoke-pass.sh` also checks that the entr
 inputs.
 `smoke-compose.sh` goes through Caddy over HTTPS (`raa.localhost`, Caddy's own CA): redirects, 401,
 403 for a foreign `Origin`, the client address in the gateway audit, a chrome-devtools token, and
-the token labels in the daemon audit. `SMOKE_SKIP_BUILD=1` reuses existing images.
+the token labels in the daemon audit.
+`smoke-oidc.sh` logs two users in to Kanidm, checks that neither can use the other's passkeys or session
+and that a user without the scope is refused, then replaces the container and its volume and signs both
+in again. `SMOKE_SKIP_BUILD=1` reuses existing images.
 
 More: [agent docs](../../docs/agents/README.md), [raa-gateway](../../tools/raa-gateway/README.md).

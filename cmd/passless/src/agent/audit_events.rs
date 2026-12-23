@@ -733,15 +733,17 @@ pub enum BackendKind {
     Local,
     Pass,
     Tpm,
+    Vault,
 }
 
 impl BackendKind {
-    /// The name audit records carry (`local`, `pass` or `tpm`).
+    /// The name audit records carry (`local`, `pass`, `tpm` or `vault`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
             Self::Pass => "pass",
             Self::Tpm => "tpm",
+            Self::Vault => "vault",
         }
     }
 }
@@ -1322,7 +1324,7 @@ pub struct OperationRecord {
     approval_source: Option<RequestSource>,
     #[serde(default)]
     selection_rule: Option<String>,
-    /// The storage backend the operation used (`local`, `pass` or `tpm`): the human backend's
+    /// The storage backend the operation used (`local`, `pass`, `tpm` or `vault`): the human backend's
     /// kind for a same-user profile, the profile's own storage kind for an isolated one.
     #[serde(default)]
     backend: Option<String>,

@@ -15,8 +15,11 @@ use crate::audit::{Audit, Event, Extra};
 use crate::backoff::{
     Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
 };
+use crate::oidc::{Oidc, Refused};
 use crate::session::{BridgeError, Session, Wrapper, short};
+use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
+use crate::unlock::Stores;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -83,6 +86,8 @@ pub fn strip_client_capabilities(message: &mut Value) {
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
     pub tokens: PathBuf,
+    /// Identity providers whose access tokens are accepted besides the static tokens.
+    pub oidc: Oidc,
     pub wrapper: Wrapper,
     /// The server of tokens that do not name one.
     pub server: McpServer,
@@ -109,6 +114,7 @@ struct Gateway {
     /// Sessions being started, per token: counted against the limits while their wrapper is
     /// spawned outside the `sessions` lock. Locked after `sessions` when both are held.
     starting: Mutex<HashMap<String, usize>>,
+    stores: Stores,
 }
 
 /// A place for a session being started, released when dropped.
@@ -156,6 +162,7 @@ enum EndReason {
     Idle,
     Revoked,
     Exited,
+    Replaced,
     InitializeFailed,
     Shutdown,
 }
@@ -167,6 +174,7 @@ impl EndReason {
             Self::Idle => "idle_timeout",
             Self::Revoked => "token_revoked",
             Self::Exited => "wrapper_exited",
+            Self::Replaced => "replaced",
             Self::InitializeFailed => "initialize_failed",
             Self::Shutdown => "gateway_shutdown",
         }
@@ -186,6 +194,7 @@ pub async fn serve(
         audit,
         sessions: Mutex::new(HashMap::new()),
         starting: Mutex::new(HashMap::new()),
+        stores: Stores::default(),
     });
     let reaper = tokio::spawn(reap(gateway.clone()));
     let app = Router::new()
@@ -204,6 +213,7 @@ pub async fn serve(
     for session in sessions {
         gateway.end(&session, EndReason::Shutdown).await;
     }
+    gateway.stores.stop(&gateway.config.wrapper).await;
     result
 }
 
@@ -217,17 +227,37 @@ impl Gateway {
     }
 
     /// Hold a place for a new session of `principal`, within both session limits.
-    fn reserve(&self, principal: &Principal) -> Result<Reservation<'_>, Response> {
+    ///
+    /// A token at its limit gives up its longest idle session, which the caller must end: a
+    /// client that exited without `DELETE` does not lock its token out until the idle timeout.
+    fn reserve(
+        &self,
+        principal: &Principal,
+    ) -> Result<(Reservation<'_>, Option<Arc<Session>>), Response> {
         let refusal = {
-            let sessions = self.lock_sessions();
+            let mut sessions = self.lock_sessions();
             let mut starting = self.lock_starting();
             let mine = sessions
                 .values()
                 .filter(|session| session.principal.token_id == principal.token_id)
                 .count()
                 + starting.get(&principal.token_id).copied().unwrap_or(0);
-            let all = sessions.len() + starting.values().sum::<usize>();
-            if mine >= self.config.max_sessions_per_token {
+            let full = mine >= self.config.max_sessions_per_token;
+            let replaced = full
+                .then(|| {
+                    sessions
+                        .values()
+                        .filter(|session| session.principal.token_id == principal.token_id)
+                        // Not one that is still initializing.
+                        .filter(|session| session.protocol_version().is_some())
+                        .filter_map(|session| Some((session.idle_for()?, session)))
+                        .max_by_key(|(idle, _)| *idle)
+                        .map(|(_, session)| session.id.clone())
+                })
+                .flatten();
+            let all =
+                sessions.len() + starting.values().sum::<usize>() - usize::from(replaced.is_some());
+            if full && replaced.is_none() {
                 (
                     "session_limit",
                     StatusCode::TOO_MANY_REQUESTS,
@@ -241,10 +271,14 @@ impl Gateway {
                 )
             } else {
                 *starting.entry(principal.token_id.clone()).or_default() += 1;
-                return Ok(Reservation {
+                let reservation = Reservation {
                     gateway: self,
                     token_id: principal.token_id.clone(),
-                });
+                };
+                let replaced = replaced.and_then(|id| sessions.remove(&id));
+                // Released before the reservation can be dropped, which locks `starting`.
+                drop(starting);
+                return Ok((reservation, replaced));
             }
         };
         let (outcome, status, message) = refusal;
@@ -285,8 +319,17 @@ impl Gateway {
         }
     }
 
-    /// End a session once: forget it, audit the end, stop the wrapper.
-    async fn end(&self, session: &Arc<Session>, reason: EndReason) {
+    /// End a session once: forget it, audit the end, stop the wrapper, lock the user's store.
+    ///
+    /// In its own task, so that it is completed when the client that asked for it disconnects.
+    async fn end(self: &Arc<Self>, session: &Arc<Session>, reason: EndReason) {
+        let (gateway, session) = (self.clone(), session.clone());
+        if let Err(e) = tokio::spawn(async move { gateway.finish(&session, reason).await }).await {
+            log::error!("cannot end a session: {e}");
+        }
+    }
+
+    async fn finish(&self, session: &Arc<Session>, reason: EndReason) {
         {
             let mut sessions = self.lock_sessions();
             if sessions
@@ -314,6 +357,62 @@ impl Gateway {
             reason.as_str(),
         );
         session.shutdown(self.config.shutdown_grace).await;
+        self.close_store(&session.principal).await;
+    }
+
+    /// Lock the user's passkey store unless they have another session.
+    async fn close_store(&self, principal: &Principal) {
+        if !principal.unlocks_store() {
+            return;
+        }
+        let in_use = || {
+            let sessions = self.lock_sessions();
+            self.lock_starting().contains_key(&principal.token_id)
+                || sessions
+                    .values()
+                    .any(|session| session.principal.token_id == principal.token_id)
+        };
+        self.stores
+            .lock(&self.config.wrapper, principal, in_use)
+            .await;
+    }
+
+    /// Open the user's passkey store with the token of this request, if their provider is set to:
+    /// always for a new session (`None`), else when it was opened a while ago.
+    ///
+    /// In its own task, so that a client that disconnects does not leave its state unknown.
+    async fn open_store(
+        self: &Arc<Self>,
+        principal: &Principal,
+        headers: &HeaderMap,
+        session: Option<&Arc<Session>>,
+    ) -> bool {
+        let Some(token) = bearer(headers).filter(|_| principal.unlocks_store()) else {
+            return true;
+        };
+        let (gateway, principal, token) = (self.clone(), principal.clone(), token.to_string());
+        let session = session.cloned();
+        let unlocked = tokio::spawn(async move {
+            let unlocked = gateway
+                .stores
+                .unlock(
+                    &gateway.config.wrapper,
+                    &principal,
+                    &token,
+                    session.is_none(),
+                )
+                .await;
+            if let Err(e) = &unlocked {
+                let user = &principal.token_id;
+                log::error!("cannot open the passkey store of '{user}': {e}");
+            }
+            // Ended meanwhile, perhaps before this opened the store again.
+            if session.is_some_and(|session| session.is_closed()) {
+                gateway.close_store(&principal).await;
+            }
+            unlocked.is_ok()
+        });
+        unlocked.await.unwrap_or(false)
     }
 
     /// The client a request is attributed to, for the back-off.
@@ -350,12 +449,20 @@ impl Gateway {
     /// counts towards the back-off; a missing one (e.g. a client discovering how to authorize)
     /// does not.
     async fn authenticate(
-        &self,
+        self: &Arc<Self>,
         client: ClientKey,
         headers: &HeaderMap,
         session_id: Option<&str>,
     ) -> Result<Principal, Response> {
         let client_text = client.to_string();
+        // Access tokens stay out of the back-off, in both directions. It slows down guessing, and a
+        // signature cannot be guessed; behind an MCP gateway all users share one address, where one
+        // client's stale token must not lock out the others.
+        if let Some(token) = bearer(headers)
+            && let Some(verified) = self.config.oidc.verify(token).await
+        {
+            return verified.map_err(|refused| self.refuse_access_token(&refused, &client_text));
+        }
         let throttle = |throttled: Throttled| {
             let secs = retry_after_secs(throttled.retry_after);
             if throttled.first {
@@ -381,7 +488,7 @@ impl Gateway {
         }
         let tokens = self.load_tokens().await?;
         if let Some(session) = session_id.and_then(|id| self.find(id))
-            && !tokens.contains(&session.principal.token_id, &session.principal.sha256)
+            && tokens.revoked(&session.principal)
         {
             self.end(&session, EndReason::Revoked).await;
         }
@@ -393,7 +500,29 @@ impl Gateway {
             .attempt(client, Instant::now(), presented.is_some(), || {
                 presented.and_then(|token| tokens.verify(token))
             }) {
-            Attempt::Accepted(principal) => return Ok(principal),
+            Attempt::Accepted(principal) => {
+                // Such a store belongs to one user of the provider: while they are active, whoever
+                // else had a session on the profile could use their passkeys.
+                if !self.config.oidc.unlocks_profile(&principal.profile) {
+                    return Ok(principal);
+                }
+                self.audit.log_with(
+                    Event::AuthFailure,
+                    Some(&principal.token_id),
+                    None,
+                    None,
+                    None,
+                    "profile_of_oidc_user",
+                    Extra {
+                        client: Some(&client_text),
+                        ..Extra::default()
+                    },
+                );
+                return Err(plain(
+                    StatusCode::FORBIDDEN,
+                    "this token's profile belongs to a user of the identity provider",
+                ));
+            }
             Attempt::Throttled(throttled) => return Err(throttle(throttled)),
             Attempt::Refused { delay } => delay,
         };
@@ -429,9 +558,58 @@ impl Gateway {
         Err(unauthorized())
     }
 
+    /// Audit a refused access token and answer: `401` makes the client get a new one, `403` tells it
+    /// that a new one would not help.
+    fn refuse_access_token(&self, refused: &Refused, client: &str) -> Response {
+        self.audit.log_with(
+            Event::AuthFailure,
+            refused.principal(),
+            None,
+            None,
+            None,
+            refused.outcome(),
+            Extra {
+                client: Some(client),
+                ..Extra::default()
+            },
+        );
+        log::warn!("access token refused for {client}: {refused}");
+        let (status, challenge, text) = match refused {
+            Refused::Invalid(_) => (
+                StatusCode::UNAUTHORIZED,
+                Some("Bearer error=\"invalid_token\""),
+                "invalid or expired access token".to_string(),
+            ),
+            Refused::Scope { .. } => (
+                StatusCode::FORBIDDEN,
+                Some("Bearer error=\"insufficient_scope\""),
+                refused.to_string(),
+            ),
+            Refused::Unassigned { .. } => (StatusCode::FORBIDDEN, None, refused.to_string()),
+            Refused::Unavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                "the identity provider's keys are unavailable; retry later".to_string(),
+            ),
+        };
+        let mut response = (
+            status,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response();
+        if let Some(challenge) = challenge {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(challenge),
+            );
+        }
+        response
+    }
+
     /// The gates in front of every `/mcp` request but `GET`: origin, then authentication.
     async fn admit(
-        &self,
+        self: &Arc<Self>,
         peer: SocketAddr,
         headers: &HeaderMap,
         session_id: Option<&str>,
@@ -465,15 +643,36 @@ impl Gateway {
     async fn initialize(
         self: &Arc<Self>,
         principal: Principal,
+        headers: &HeaderMap,
         mut message: Value,
         id: Value,
     ) -> Response {
         strip_client_capabilities(&mut message);
         let session = {
-            let reservation = match self.reserve(&principal) {
-                Ok(reservation) => reservation,
+            let (reservation, replaced) = match self.reserve(&principal) {
+                Ok(reserved) => reserved,
                 Err(response) => return response,
             };
+            // Ended first: the daemon limits a profile's sessions too.
+            if let Some(replaced) = replaced {
+                self.end(&replaced, EndReason::Replaced).await;
+            }
+            if !self.open_store(&principal, headers, None).await {
+                drop(reservation);
+                self.close_store(&principal).await;
+                self.audit.log(
+                    Event::SessionStart,
+                    Some(&principal.token_id),
+                    None,
+                    Some("initialize"),
+                    None,
+                    "unlock_failed",
+                );
+                return plain(
+                    StatusCode::BAD_GATEWAY,
+                    "your passkey store cannot be opened; ask the operator of this gateway",
+                );
+            }
             let id = new_session_id();
             // Spawned without the sessions lock: other sessions are served meanwhile.
             let spawned = Session::spawn(
@@ -492,6 +691,7 @@ impl Gateway {
                 }
                 Err(e) => {
                     drop(reservation);
+                    self.close_store(&principal).await;
                     log::error!(
                         "cannot start {}: {e}",
                         self.config.wrapper.program.display()
@@ -753,7 +953,19 @@ async fn post_mcp(
 
     let Some(session_id) = session_id else {
         return match (method.as_deref(), id) {
-            (Some("initialize"), Some(id)) => gateway.initialize(principal, message, id).await,
+            (Some("initialize"), Some(id)) => {
+                // In its own task: a client that gives up while the browser starts leaves a session
+                // that can be replaced, not one that is initializing for ever.
+                let gateway = gateway.clone();
+                tokio::spawn(
+                    async move { gateway.initialize(principal, &headers, message, id).await },
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    log::error!("initialize failed: {e}");
+                    plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                })
+            }
             _ => plain(
                 StatusCode::BAD_REQUEST,
                 "Mcp-Session-Id header required (send initialize first)",
@@ -764,6 +976,11 @@ async fn post_mcp(
         Ok(session) => session,
         Err(response) => return response,
     };
+    // Kept open while the user is active. A failure is logged; the store stays open until the last
+    // unlock ends, and the session goes on.
+    gateway
+        .open_store(&principal, &headers, Some(&session))
+        .await;
     let allowlist = gateway.config.allowlists.get(session.server);
     let refuse = |method: Option<&str>, outcome: &str| {
         gateway.audit.log(
@@ -844,6 +1061,12 @@ async fn post_mcp(
 
     match gateway.forward(&session, message, id.clone()).await {
         Ok(mut response) => {
+            if method == "tools/call"
+                && session.server == McpServer::Playwright
+                && let Some(workdir) = session.workdir()
+            {
+                inline_snapshots(&mut response, &workdir);
+            }
             if method == "tools/list" {
                 let removed = allowlist.filter_tools_list(&mut response);
                 if removed > 0 {
@@ -891,9 +1114,9 @@ async fn reap(gateway: Arc<Gateway>) {
         let tokens = gateway.load_tokens().await.ok();
         let sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
         for session in sessions {
-            let revoked = tokens.as_ref().is_some_and(|tokens| {
-                !tokens.contains(&session.principal.token_id, &session.principal.sha256)
-            });
+            let revoked = tokens
+                .as_ref()
+                .is_some_and(|tokens| tokens.revoked(&session.principal));
             let reason = if revoked {
                 EndReason::Revoked
             } else if session.has_exited() {
