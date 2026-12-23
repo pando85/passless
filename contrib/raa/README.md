@@ -125,7 +125,10 @@ inputs.
 403 for a foreign `Origin`, the client address in the gateway audit, a chrome-devtools token, and
 the token labels in the daemon audit.
 `smoke-oidc.sh` logs two users in to Kanidm, checks that neither can use the other's passkeys or session
-and that a user without the scope is refused, then replaces the container and its volume and signs both
-in again. `SMOKE_SKIP_BUILD=1` reuses existing images.
+and that a user who is not listed and one without the scope are refused, then replaces the container and
+its volume and signs both in again. `SMOKE_SKIP_BUILD=1` reuses existing images.
+
+`make chart-e2e` tests the [Helm chart](../../charts/passless-raa/README.md) with these images in kind
+clusters: with one user, and with the same two users and their agents in the cluster.
 
 More: [agent docs](../../docs/agents/README.md), [raa-gateway](../../tools/raa-gateway/README.md).

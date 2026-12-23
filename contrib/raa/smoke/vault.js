@@ -1,6 +1,6 @@
 'use strict';
-// Vault for contrib/raa/smoke-oidc.sh: the configuration of docs/raa/vault.md, with the root token of
-// a dev server.
+// Vault for contrib/raa/smoke-oidc.sh and the chart's multi-user test: the configuration of
+// docs/raa/vault.md, with the root token of a dev server.
 //
 //   node vault.js   VAULT_URL, ISSUER, ISSUER_CA (PEM file) in the environment
 
