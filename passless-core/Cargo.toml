@@ -9,7 +9,7 @@ version.workspace = true
 [features]
 default = []
 tpm = []
-agent = ["dep:psl"]
+agent = ["dep:psl", "dep:url"]
 
 [dependencies]
 clap.workspace = true
@@ -24,6 +24,7 @@ nix.workspace = true
 thiserror.workspace = true
 soft-fido2.workspace = true
 psl = { workspace = true, optional = true }
+url = { version = "2", optional = true }
 sha2.workspace = true
 hex.workspace = true
 rand.workspace = true

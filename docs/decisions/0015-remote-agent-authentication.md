@@ -197,6 +197,24 @@ first release. Before it is enabled, a proof of concept must show that its
 cookie handling preserves domain scoping across redirects and that
 authenticated requests stay out of shared caches, logs and other tenants.
 
+**Implemented first step: `passless_scrape`.** The MCP wrapper, not a broker in the
+daemon, reads the cookies for one URL over the CDP endpoint it already holds and
+sends them to Firecrawl's REST API with that request. It is limited to the sites in
+`[agents.firecrawl]` where the profile may sign in.
+
+- It works in port mode, the only mode hosted MCP servers support. Behind the
+  gateway the remote agent has no CDP, so the session stays hidden from it. A local
+  port-mode agent could read the session anyway; for it the tool adds convenience,
+  not a boundary.
+- Nothing is stored: the browser is the session's only holder, so there are no
+  handles, leases or renewal yet. Those remain phase 5, with pipe mode.
+- Proof of concept (self-hosted images pinned in `compose.firecrawl.yaml`): cookies
+  did not follow a redirect or a subresource to another host, a later request
+  without them got the signed-out page, and the API logs, Redis, RabbitMQ logs and
+  PostgreSQL held none. The Playwright service logs request headers; the deployment
+  filters that log. Separate Firecrawl tenants were not tested.
+- The Firecrawl MCP server cannot be used: it drops the `headers` argument.
+
 ### Password and TOTP login
 
 The agent controls the managed browser, so it could read a password typed into
