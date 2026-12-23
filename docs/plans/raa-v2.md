@@ -272,7 +272,7 @@ that its browser is new; that work then joins step 2.
 
 ## V2-G. Users without a restart
 
-*Proposed: this was "Later" (phase 8c).* A valid token of a user in an allowed group gets a profile from a
+Decided: this was "Later" (phase 8c), and is the last part of V2. A valid token of a user in an allowed group gets a profile from a
 template, with their own Vault folder; no configuration change and no restart. Removing the user from the
 group ends it.
 
@@ -303,6 +303,8 @@ The rest:
 - E2E: a pod's service-account token maps to the right profile; wrong audience, expired, unknown
   issuer and bad signature are refused; the daemon audit names the service account on every record.
 - E2E: a client without an MCP gateway signs in through the advertised metadata.
+- E2E: a new user of an allowed group signs in with a passkey from their own Vault folder, with no pod
+  replaced; once out of the group, their access ends when their token expires. Others are refused.
 - The V1 cross-user negative tests, repeated from a compromised browser's UID: another user's store,
   browser profile, CDP endpoint and session are unreachable. One user's quota does not affect another.
 - E2E: from the browser's UID, `/data`, the token Secret, the administrative socket and the
