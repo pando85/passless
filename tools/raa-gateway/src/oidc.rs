@@ -452,21 +452,26 @@ impl IssuerSettings {
             return Err(format!("oidc '{name}': audiences must name at least one"));
         }
         if self.sole_audience {
-            let [audience] = self.audiences.as_slice() else {
+            if self.audiences.len() != 1 {
                 return Err(format!(
                     "oidc '{name}': sole_audience needs exactly one of audiences, the name of this server"
                 ));
-            };
-            if *audience == self.issuer {
-                return Err(format!(
-                    "oidc '{name}': the audience {audience} is the issuer itself, not this server"
-                ));
             }
-            if KUBERNETES_API.contains(&audience.trim_end_matches('/')) {
-                return Err(format!(
-                    "oidc '{name}': the audience {audience} is the Kubernetes API, not this server: \
-                     every pod has a token for it"
-                ));
+        }
+        // A rule lets in people whom nobody listed, so the audience must be this server.
+        if self.sole_audience || !self.rules.is_empty() {
+            for audience in &self.audiences {
+                if *audience == self.issuer {
+                    return Err(format!(
+                        "oidc '{name}': the audience {audience} is the issuer itself, not this server"
+                    ));
+                }
+                if KUBERNETES_API.contains(&audience.trim_end_matches('/')) {
+                    return Err(format!(
+                        "oidc '{name}': the audience {audience} is the Kubernetes API, not this server: \
+                         every pod has a token for it"
+                    ));
+                }
             }
         }
         for (key, scopes) in [
@@ -1011,15 +1016,26 @@ mod tests {
             },
             "the issuer itself",
         );
-        for api in KUBERNETES_API {
-            // Also of a cluster whose issuer has another name.
-            let error = {
-                let mut settings = settings();
-                settings.sole_audience = true;
-                settings.audiences = vec![api.into()];
-                Oidc::new(vec![settings]).unwrap_err()
+        // Also of a cluster whose issuer has another name.
+        for other in ["https://idp.example/oauth2"]
+            .into_iter()
+            .chain(KUBERNETES_API)
+        {
+            let not_this_server = |mut settings: IssuerSettings| {
+                settings.audiences.push(other.into());
+                if settings.sole_audience {
+                    settings.audiences.remove(0);
+                }
+                Oidc::new(vec![settings])
             };
-            assert!(error.contains("the Kubernetes API"), "{error}");
+            let mut sole = settings();
+            sole.sole_audience = true;
+            for settings in [sole, settings_with_rules()] {
+                let error = not_this_server(settings).unwrap_err();
+                assert!(error.contains("not this server"), "{error}");
+            }
+            // Accepted before there were rules, and only for those who are listed.
+            assert!(not_this_server(settings()).is_ok());
         }
         assert!(
             Oidc::new(vec![settings(), settings()])

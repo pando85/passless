@@ -100,6 +100,13 @@ tests:
       - matchRegex: {path: 'data["gateway.toml"]', pattern: 'subject = "a"\nprofile = "alice"\n\n\[\[oidc.users\]\]\nsubject = "m"\nblocked = true\n\n\[\[oidc.users\]\]\nsubject = "n"\nblocked = true\n\n\[\[oidc.rules\]\]\nclaims = \{ "role" = "staff" \}'}
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."agents".rules\]\]\nrp_id = "a.example"'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)\[agents.profiles."agents"\]\n.*\[agents.profiles."agents"\]\n'}
+  - it: Accepts a comment about the tables that it refuses
+    set:
+      users: []
+      gateway.extraConfig: "# not here: [[oidc.users]]\n[backoff]\nafter = 1"
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\n# not here: \[\[oidc.users\]\]\n\[backoff\]\n'}
   - it: Needs neither users nor their provider beside workloads
     set:
       users: []

@@ -288,6 +288,8 @@ Such a token lasts a few minutes: ask for a new one each time the client connect
 - **`ref` alone does not say who started the workflow.** `pull_request_target`, `issue_comment` and `workflow_run` run with
   the `ref` of the default branch, and strangers can cause them. If such a workflow runs their code or follows their text,
   they reach the passkeys. So match `event_name` too, or an `environment` whose protection rules ask for a review.
+- **`https://gitlab.com` is an issuer for everyone too.** There, match `project_id` or `namespace_id`, with `ref` and
+  `pipeline_source`. `raa-gateway` does not check that such a rule names the owner.
 
 In the Helm chart, each of these issuers is an entry of `workloadIdentity`, with its own `rules` and `blocked`. The chart's `tests/e2e-workload.sh` tests
 pods in a kind cluster; GitHub's tokens are tested only with claims made like its own.

@@ -487,8 +487,10 @@ where the handle travels.
   after `drain_timeout` (10 minutes). A session idle for 5 minutes counts as finished; both are settings. What
   is left then ends in parallel. With one pod the default is 0: the new pod waits for the old one, so draining
   would be an outage. If the daemon dies, the gateway stops at once.
-- **`/readyz`:** the daemon answers, the gateway is not draining, and it has had each identity provider's keys
-  and, with [slots](#v2-b-process-separation), a slot once. Not whether Vault or the provider answer now: an
+- **`/readyz`:** the daemon answers, the gateway is not draining, and it has had the keys of one identity
+  provider and, with [slots](#v2-b-process-separation), a slot once. One provider is enough, so that another that is
+  down does not keep out everybody; the log names it. With several replicas, a pod without the keys of one provider can
+  then get its users: the high availability gate looks at this again. Not whether Vault or the provider answer now: an
   outage would take every pod out together. The keys do not count while there are static tokens. Done, except for
   draining and slots.
 - **Chart:** `replicaCount`, `RollingUpdate`, `PodDisruptionBudget`, spread over nodes, a grace period derived

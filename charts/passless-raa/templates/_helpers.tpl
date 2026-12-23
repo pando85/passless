@@ -145,6 +145,9 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- if and $v.oidc.rules (not $v.oidc.enabled) -}}
 {{- fail "oidc.rules needs oidc.enabled" -}}
 {{- end -}}
+{{- if and $v.oidc.blocked (not $v.oidc.enabled) -}}
+{{- fail "oidc.blocked needs oidc.enabled" -}}
+{{- end -}}
 {{- if and $v.oidc.rules $v.vault.enabled -}}
 {{- fail "oidc.rules cannot be used with vault.enabled: a store in Vault belongs to one user, and the profile of a rule is shared" -}}
 {{- end -}}
@@ -160,6 +163,18 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- end -}}
 {{- $issuerNames = append $issuerNames .name -}}
 {{- $issuerUrls = append $issuerUrls .issuer -}}
+{{- if eq (trimSuffix "/" .issuer) "https://token.actions.githubusercontent.com" -}}
+{{- $name := .name -}}
+{{- range $rule := .rules -}}
+{{- $owned := false -}}
+{{- range list "sub" "repository_id" "repository_owner_id" "repository" "repository_owner" -}}
+{{- if or (hasKey $rule.claims .) (hasKey $rule.claims (printf "/%s" .)) -}}{{- $owned = true -}}{{- end -}}
+{{- end -}}
+{{- if not $owned -}}
+{{- fail (printf "%s: a rule lets in the workflows of everyone on GitHub: it needs repository_id, or another claim that names the owner" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- range $v.workloadIdentity -}}
 {{- if eq .audience .issuer -}}
@@ -170,7 +185,7 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- end -}}
 {{- end -}}
 {{- /* TOML gives such a table to the last [[oidc]] before it, whichever that is: it could block nobody. */ -}}
-{{- if and $v.workloadIdentity (hasSuffix "." (regexFind `\[\[\s*oidc\s*[.\]]` $v.gateway.extraConfig)) -}}
+{{- if and $v.workloadIdentity (hasSuffix "." (regexFind `(?m)^\s*\[\[\s*["']?oidc["']?\s*[.\]]` $v.gateway.extraConfig)) -}}
 {{- fail "gateway.extraConfig: with workloadIdentity it is not clear whose the [[oidc.users]] and [[oidc.rules]] there are: use the values `blocked` and `rules` of oidc and of each workloadIdentity" -}}
 {{- end -}}
 {{- $withRules := list -}}

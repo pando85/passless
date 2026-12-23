@@ -123,6 +123,25 @@ tests:
       workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
       gateway.extraConfig: "[[oidc.users]]\nsubject = \"m\"\nblocked = true"
     asserts: [{failedTemplate: {errorPattern: "it is not clear whose"}}]
+  - it: Refuses it also below a comment about the provider
+    set:
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+      gateway.extraConfig: "# Added to the last [[oidc]]\n[[oidc.users]]\nsubject = \"m\"\nblocked = true"
+    asserts: [{failedTemplate: {errorPattern: "it is not clear whose"}}]
+  - it: Refuses it also with a quoted key
+    set:
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+      gateway.extraConfig: "  [[ \"oidc\".users ]]\nsubject = \"m\"\nblocked = true"
+    asserts: [{failedTemplate: {errorPattern: "it is not clear whose"}}]
+  - it: Refuses blocked users without their provider
+    set:
+      oidc: {blocked: [m]}
+      users: [{name: alice}]
+    asserts: [{failedTemplate: {errorPattern: "oidc.blocked needs oidc.enabled"}}]
+  - it: Refuses a rule for everyone on GitHub
+    set:
+      workloadIdentity: [{name: github, issuer: "https://token.actions.githubusercontent.com", audience: raa, rules: [{name: agents, claims: {ref: refs/heads/main}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "github: a rule lets in the workflows of everyone"}}]
   - it: Refuses a user who is also blocked
     set:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], blocked: [a]}
