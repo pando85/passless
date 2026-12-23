@@ -165,6 +165,7 @@ server = "chrome-devtools"
 with_access_tool = true
 audit_max_bytes = 2000000
 audit_stdout = true
+metrics_listen = "127.0.0.1:7003"
 allowed_origins = ["https://file.example"]
 
 [backoff]
@@ -189,6 +190,7 @@ chrome-devtools = ["navigate_page"]
     assert_eq!(file["passless"].as_str(), Some("passless"));
     assert_eq!(file["audit_max_bytes"].as_integer(), Some(2_000_000));
     assert_eq!(file["audit_stdout"].as_bool(), Some(true));
+    assert_eq!(file["metrics_listen"].as_str(), Some("127.0.0.1:7003"));
     assert_eq!(file["max_sessions"].as_integer(), Some(32));
     assert_eq!(file["backoff"]["after"].as_integer(), Some(9));
     assert_eq!(file["backoff"]["initial_ms"].as_integer(), Some(1000));
@@ -210,6 +212,7 @@ chrome-devtools = ["navigate_page"]
             .env("RAA_GATEWAY_WITH_ACCESS_TOOL", "false")
             .env("RAA_GATEWAY_AUDIT_MAX_BYTES", "3000000")
             .env("RAA_GATEWAY_AUDIT_STDOUT", "false")
+            .env("RAA_GATEWAY_METRICS_LISTEN", "127.0.0.1:7004")
             .env(
                 "RAA_GATEWAY_ALLOWED_ORIGINS",
                 "https://a.example,https://b.example",
@@ -235,6 +238,7 @@ chrome-devtools = ["navigate_page"]
     assert_eq!(merged["with_access_tool"].as_bool(), Some(false));
     assert_eq!(merged["audit_max_bytes"].as_integer(), Some(3_000_000));
     assert_eq!(merged["audit_stdout"].as_bool(), Some(false));
+    assert_eq!(merged["metrics_listen"].as_str(), Some("127.0.0.1:7004"));
     assert_eq!(
         merged["allowed_origins"],
         toml::Value::try_from(["https://a.example", "https://b.example"]).unwrap()
@@ -274,6 +278,7 @@ chrome-devtools = ["navigate_page"]
     assert_eq!(flag["audit_stdout"].as_bool(), Some(true));
     assert_eq!(flag["server"].as_str(), Some("playwright"));
     assert_eq!(flag["listen"].as_str(), Some("127.0.0.1:8080"));
+    assert!(flag.get("metrics_listen").is_none());
 
     // The printed settings are themselves a valid config file.
     let printed = dir.path().join("printed.toml");

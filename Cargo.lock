@@ -2237,6 +2237,8 @@ dependencies = [
  "env_logger",
  "hex",
  "hmac",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "libc",
  "log",

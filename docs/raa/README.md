@@ -21,7 +21,8 @@ MCP client --HTTPS, bearer token--> Caddy --HTTP--> raa-gateway --> passless age
 5. [Passkeys in Vault](vault.md) (optional): each OIDC user's passkeys in their own Vault folder.
 6. [Reading signed-in pages with Firecrawl](firecrawl.md) (optional): page text behind a login, without
    showing the agent the session.
-7. [Kubernetes](../../charts/passless-raa/README.md): the Helm chart, instead of compose.
+7. [Metrics](metrics.md) (optional): sessions, refusals and durations for Prometheus.
+8. [Kubernetes](../../charts/passless-raa/README.md): the Helm chart, instead of compose.
 
 Reference: [the image](../../contrib/raa/README.md) (build, `docker run` flags, variables, smoke
 tests), [raa-gateway](../../tools/raa-gateway/README.md) (configuration, allowlists, HTTP

@@ -59,6 +59,7 @@ users: [{name: alice}]
 rules: [{rpId: $rp, authenticate: allow, register: allow}]
 gateway: {allowPrivate: [$rp]}
 audit: {stdout: true}
+metrics: {enabled: true}
 # The test certificate is trusted for this browser only, by key pin.
 passless:
   browserCommand: [/usr/local/bin/chromium, --headless=new, --ignore-certificate-errors-spki-list=$spki]
@@ -93,6 +94,11 @@ k logs "$pod" -c raa >"$work/pod.log"
 k exec -i "$pod" -c raa -- passless agent-admin audit verify-lines <"$work/pod.log" | tee "$work/verify.log"
 grep -q "\"pods\":\[\"$pod\"\]" "$work/verify.log"
 grep -q "\"audit\":\"gateway\",\"pod\":\"$pod\".*\"token_id\":\"e2e\"" "$work/pod.log"
+
+say "the metrics count the sessions, in a Service of their own"
+k run metrics --image="$rp_image" --image-pull-policy=Never --restart=Never --attach --rm --quiet --command -- \
+	node -e 'fetch("http://passless-raa-metrics:9090/metrics").then(r => r.text()).then(t => console.log(t))' | tee "$work/metrics.log" | grep -v '_bucket'
+grep -q '^raa_gateway_session_starts_total{outcome="ok"} [1-9]' "$work/metrics.log"
 
 say "the browser's network cannot reach the cluster's API"
 # shellcheck disable=SC2016 # JavaScript
