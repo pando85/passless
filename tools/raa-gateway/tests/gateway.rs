@@ -28,6 +28,9 @@ use tokio::sync::oneshot;
 const FAKE_TOOLS: &[&str] = &["browser_navigate", "browser_evaluate", "browser_click"];
 /// What the fake server lists when run as `agent mcp chrome-devtools`.
 const FAKE_DEVTOOLS_TOOLS: &[&str] = &["navigate_page", "evaluate_script", "take_snapshot"];
+/// A site the gateway lets through. An address, not a name: the gateway looks names up, and a slow DNS
+/// server would fail the test.
+const PUBLIC_URL: &str = "https://192.0.2.1/";
 
 /// The fake MCP server, and the fake `agent-admin profile unlock|lock`, which logs what it was given
 /// next to the wrapper (a token of mallory is refused). A normal test run passes through it as a no-op.
@@ -620,14 +623,17 @@ async fn bridges_a_session_and_enforces_the_allowlist() {
             &call(
                 4,
                 "browser_navigate",
-                json!({ "url": "https://secret-argument.example" }),
+                json!({ "url": "https://192.0.2.1/secret-argument" }),
             ),
         )
         .await;
     assert_eq!(allowed.status, 200);
     assert_eq!(allowed.json()["id"], 4);
     let echo = allowed.echo();
-    assert_eq!(echo["arguments"]["url"], "https://secret-argument.example");
+    assert_eq!(
+        echo["arguments"]["url"],
+        "https://192.0.2.1/secret-argument"
+    );
     // The refused call never reached the server.
     assert_eq!(echo["calls"], json!(["browser_navigate"]));
     // The client's notification was forwarded; the server's request was answered by the gateway.
@@ -1194,7 +1200,7 @@ async fn chrome_devtools_allowlist_and_refused_arguments() {
             &call(
                 4,
                 "navigate_page",
-                json!({ "type": "url", "url": "https://rp.example", "initScript": "steal()" }),
+                json!({ "type": "url", "url": PUBLIC_URL, "initScript": "steal()" }),
             ),
         )
         .await
@@ -1213,7 +1219,7 @@ async fn chrome_devtools_allowlist_and_refused_arguments() {
             &call(
                 5,
                 "navigate_page",
-                json!({ "type": "url", "url": "https://rp.example" }),
+                json!({ "type": "url", "url": PUBLIC_URL }),
             ),
         )
         .await;
@@ -1277,11 +1283,7 @@ async fn refuses_local_and_non_http_navigation_urls() {
             .post(
                 Some(&token),
                 Some(&session),
-                &call(
-                    2,
-                    tool,
-                    json!({ "type": "url", "url": "https://rp.example/" }),
-                ),
+                &call(2, tool, json!({ "type": "url", "url": PUBLIC_URL })),
             )
             .await;
         // Only the allowed navigation reached the server.
