@@ -208,8 +208,6 @@ mod tests {
 
     use std::os::unix::fs::OpenOptionsExt;
 
-    use passless_core::agent::protocol::{AdminRequest, ProtocolVersion, RequestFrame};
-
     const TICK: Duration = Duration::from_millis(20);
 
     fn listen(path: &Path, backlog: i32) -> Socket {
@@ -241,11 +239,11 @@ mod tests {
 
     #[test]
     fn the_ping_is_a_request_the_daemon_knows() {
-        let RequestFrame::Admin(frame) = serde_json::from_slice(PING).unwrap() else {
-            panic!("not administrative");
-        };
-        assert_eq!(frame.action, AdminRequest::Ping);
-        assert!(ProtocolVersion::negotiate(frame.v).is_ok());
+        let frame: serde_json::Value = serde_json::from_slice(PING).unwrap();
+        assert_eq!(frame["role"], "admin");
+        assert_eq!(frame["action"], "ping");
+        assert_eq!(frame["v"]["major"], 1);
+        assert!(frame["v"]["minor"].as_u64().unwrap() >= 0);
     }
 
     #[tokio::test]

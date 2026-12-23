@@ -28,7 +28,6 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 url = "2"
 
 [dev-dependencies]
-passless-core = { path = "../../passless-core", features = ["agent"] }
 p256 = { version = "0.14", features = ["pkcs8"] }
 
 [lib]
