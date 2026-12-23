@@ -95,8 +95,11 @@ pass:
   ## The passkeys' directory in the store
   path: fido2
 
+## The gateway: the MCP endpoint that agents connect to. It authenticates them and gives each session its
+## own browser. Everything it runs is in the image.
 gateway:
-  ## Browser MCP server: playwright or chrome-devtools
+  ## The MCP server that drives the browser, and so the tools that agents see: playwright or
+  ## chrome-devtools. A token can use the other one: `raa-gateway token create --server chrome-devtools`.
   server: playwright
   ## Seconds without a request after which a session and its browser end
   idleTimeout: 900
@@ -130,6 +133,9 @@ caBundle:
   configMap: ""
   key: ca.crt
 
+## Volume for /data: the encrypted passkeys, the access tokens of users without a subject, and the audit
+## logs. With `vault.enabled` the passkeys are in Vault, so it is optional: without it, tokens and audit logs
+## are lost with the pod. With `pass.enabled` too: the store is cloned again on each start.
 persistence:
   enabled: true
   existingClaim: ""
@@ -235,8 +241,19 @@ networkPolicy:
   blockedNetworks6:
     - fc00::/7
     - fe80::/10
-  ## Further egress rules, e.g. for an identity provider or a Vault inside the cluster
+  ## Further egress rules, for services inside the cluster such as an identity provider or Vault. Use the
+  ## port of the pod, not of the Service. The browser can reach them too: agents can open their pages.
   extraEgress: []
+  # - to:
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: vault
+  #       podSelector:
+  #         matchLabels:
+  #           app.kubernetes.io/name: vault
+  #   ports:
+  #     - port: 8200
+  #       protocol: TCP
 
 env: []
 envFrom: []
