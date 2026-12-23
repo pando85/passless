@@ -264,7 +264,7 @@ port, and returns its URL.
   ones are not recorded, unlike with `browser-control`: a page load alone is hundreds. Logs hold method
   names, never a message, the secret path or a cookie.
 - `passless_scrape` cannot open a second connection for the page's cookies, so it asks the daemon
-  (`BrowserCookies`, principal protocol 1.5), which checks the site against `[agents.firecrawl]` and the
+  (`BrowserCookies` of the principal protocol), which checks the site against `[agents.firecrawl]` and the
   profile's rules in its own configuration. Each request is audited as `browser_cookies.read` (session
   hash, profile, host and outcome, never a cookie), and cookies leave only after a `granted` record is
   written.

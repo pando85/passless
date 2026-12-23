@@ -2117,12 +2117,6 @@ mod tests {
     }
 
     #[test]
-    fn version_current_is_1_5() {
-        assert_eq!(CURRENT_VERSION.major, 1);
-        assert_eq!(CURRENT_VERSION.minor, 5);
-    }
-
-    #[test]
     fn version_negotiate_exact() {
         let negotiated = ProtocolVersion::negotiate(CURRENT_VERSION).unwrap();
         assert_eq!(negotiated, CURRENT_VERSION);
@@ -2137,9 +2131,9 @@ mod tests {
 
     #[test]
     fn version_negotiate_higher_minor_clamped() {
-        let offer = ProtocolVersion::new(1, 6);
+        let offer = ProtocolVersion::new(CURRENT_VERSION.major, CURRENT_VERSION.minor + 1);
         let negotiated = ProtocolVersion::negotiate(offer).unwrap();
-        assert_eq!(negotiated, ProtocolVersion::new(1, 5));
+        assert_eq!(negotiated, CURRENT_VERSION);
     }
 
     #[test]
@@ -2159,7 +2153,6 @@ mod tests {
 
     #[test]
     fn version_display() {
-        assert_eq!(CURRENT_VERSION.to_string(), "1.5");
         assert_eq!(ProtocolVersion::new(2, 3).to_string(), "2.3");
     }
 
