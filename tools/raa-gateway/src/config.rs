@@ -393,9 +393,7 @@ fn own_address(address: IpAddr) -> Result<IpAddr, String> {
         || address.is_multicast()
         || address == IpAddr::V4(Ipv4Addr::BROADCAST));
     usable.then_some(address).ok_or_else(|| {
-        format!(
-            "peer_address must be an address that peers can reach this gateway at, not {address}"
-        )
+        format!("peer_address must be this gateway's own address for its peers, not {address}")
     })
 }
 
@@ -505,6 +503,8 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         for (text, expected) in [
             ("idle_timeout = 0", "idle_timeout"),
             ("max_sessions_per_token = 0", "max_sessions_per_token"),
+            ("peer_address = \"0.0.0.0\"", "own address"),
+            ("peer_address = \"ff02::1\"", "own address"),
             ("max_sessions = 0", "max_sessions must"),
             ("audit_max_bytes = 50", "audit_max_bytes must"),
             ("allowed_origins = [\"claude.ai\"]", "invalid origin"),
