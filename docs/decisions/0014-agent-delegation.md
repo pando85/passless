@@ -194,7 +194,7 @@ bearer gates lazy startup only; it does not protect Chromium's listener.
 *Amendment (MCP wrapper across daemon restarts):* outside a principal session, `agent mcp playwright`
 keeps the client's stdio, the Playwright MCP server and this bootstrap in the process the client
 started, and obtains its principal session through the admin socket exactly like `agent run`, as a
-broker that alone holds the capability and only answers "ensure the browser" (`direct_cdp`); a session
+holder that alone holds the capability and only answers "ensure the browser" (`direct_cdp`); a session
 lost with its daemon instance is launched again the same way on the next discovery, one the live
 daemon ended is not, and a profile whose sessions run as another Unix user keeps the server inside the
 session (`commands/mcp_session.rs`, E2E-57). A failed discovery points Playwright at
@@ -677,8 +677,8 @@ and never reveals whether the human holds a credential.
   inside a principal session it uses that session; outside one it re-runs itself in a fresh principal
   session for `authenticate`, and `--register` outside the session that owns the browser is an error. The
   opt-in `passless agent mcp playwright --with-access-tool` adds one MCP tool, `passless_request_access`,
-  answered by the wrapper through its broker (broker protocol 2: `RequestAccess` maps one to one to the
-  principal request on the broker's own session, which owns the browser, so tokens bind correctly); the
+  answered by the wrapper through its holder (holder protocol 2: `RequestAccess` maps one to one to the
+  principal request on the holder's own session, which owns the browser, so tokens bind correctly); the
   wrapper relays the client's stdio byte for byte except the `tools/list` first page and that tool's
   `tools/call`, and without the flag the server inherits the stdio. Every state is a normal result;
   `isError` is only for a malformed call or a broken link. There is no standalone MCP server: it would be a
@@ -1396,7 +1396,7 @@ sessions; external audit checkpoints; RP-integrated session revocation; remote p
   admin authority token: `agent/identity.rs`.
 - Pre-requests: `agent/runtime/pre_request.rs` (the principal request), `agent/escalation.rs` (the
   waiter, adoption and the pre-approval token), `commands/agent.rs` (`request-access`),
-  `commands/mcp_session.rs` and `commands/mcp_relay.rs` (broker protocol 2 and the opt-in stdio relay).
+  `commands/mcp_session.rs` and `commands/mcp_relay.rs` (holder protocol 2 and the opt-in stdio relay).
 - Configuration and policy digest: `passless-core/src/agent/config.rs`, `policy.rs`.
 - Extension: `cmd/passless/assets/agent-extension/`; native host: `cmd/passless/src/bin/sign-proxy.rs`.
 - Systemd units: `contrib/systemd/passless-agent.service`, `contrib/systemd/passless.service`.

@@ -34,7 +34,7 @@ scenario({ id: 'E2E-71', title: 'raa-gateway: DELETE /mcp ends the wrapper, the 
 
   const fp = await footprint(stack, gw, 'remote');
   assert.equal(fp.wrappers.length, 1, `one wrapper for the session: ${JSON.stringify(fp)}`);
-  assert.equal(fp.brokers.length, 1, `one principal session: ${JSON.stringify(fp)}`);
+  assert.equal(fp.holders.length, 1, `one principal session: ${JSON.stringify(fp)}`);
   assert.ok(fp.browsers.length >= 1, `a managed browser: ${JSON.stringify(fp)}`);
   assert.equal(fp.sessions.length, 1, `the daemon lists one principal session: ${JSON.stringify(fp.sessions)}`);
   assert.equal(fp.leases.length, 1, `the daemon audited one browser lease: ${JSON.stringify(fp.leases)}`);
@@ -60,7 +60,7 @@ scenario({ id: 'E2E-71/idle', title: 'raa-gateway: an idle session ends with its
   const client = await openWithBrowser(gw, gw.tokens.agent1, stack.rp.a);
   const sessionId = client.sessionId;
   const fp = await footprint(stack, gw, 'remote');
-  assert.ok(fp.wrappers.length === 1 && fp.brokers.length === 1 && fp.browsers.length >= 1 && fp.sessions.length === 1 && fp.leases.length === 1,
+  assert.ok(fp.wrappers.length === 1 && fp.holders.length === 1 && fp.browsers.length >= 1 && fp.sessions.length === 1 && fp.leases.length === 1,
     `a live session with a browser: ${JSON.stringify(fp)}`);
 
   // No request from here on: the reaper (every idle-timeout / 4) ends the session after 3 s of silence.

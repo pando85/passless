@@ -15,6 +15,40 @@ Add `--scope user` to use it in every project. Then ask Claude to open a site an
 browser runs in the container, and only sites with an `allow` rule in `config.toml` can use a
 passkey.
 
+## opencode
+
+In `opencode.json` (opencode 2):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "passless": {
+        "type": "remote",
+        "url": "https://raa.example.org/mcp",
+        "headers": { "Authorization": "Bearer {env:RAA_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+## Behind agentgateway
+
+Set `statefulMode: stateful` on the MCP backend. With `stateless`, agentgateway opens and closes a session for
+every call, so each call gets a new, empty browser.
+
+```yaml
+policies: { backendAuth: { passthrough: {} } } # the client's token goes on to raa-gateway
+backends:
+  - mcp:
+      targets: [{ name: passless, mcp: { host: raa, port: 8080, path: /mcp } }]
+      statefulMode: stateful
+```
+
+It passes the gateway's 404 to the client, so recovery depends on the client. For users of an identity
+provider, see [OIDC](oidc.md).
+
 ## Other MCP clients
 
 Any client with the Streamable HTTP transport and custom headers works. The usual configuration:
@@ -74,7 +108,8 @@ container itself (`localhost`, `127.0.0.1`), or is on a private network and not 
 - A token has at most `max_sessions_per_token` live sessions: 4 in the image's `gateway.toml` and in the
   chart, so that an agent and its subagents can each have one, and 1 when it is not set. One more
   `initialize` replaces the session idle the longest, whose next request gets 404. Give each client its
-  own token, or they can end each other's sessions.
+  own token, or they can end each other's sessions: over the limit, clients that open a new session by
+  themselves take the browser from each other at every call.
 - All tokens together have at most `max_sessions` (8 in the image and the chart); over it, 503. A client
   that exits without `DELETE` leaves its session, and its browser, open until `idle_timeout`.
 - A session ends on `DELETE`, when a new one replaces it, after `idle_timeout` seconds without a request (default 900), on
@@ -82,6 +117,28 @@ container itself (`localhost`, `127.0.0.1`), or is on a private network and not 
   initialize again.
 - Each session gets its own principal session in the daemon, limited by the profile's
   `max_session_ttl` and `max_operations` ([configuration](../agents/configuration.md)).
+
+### When a session ends under a running client
+
+Tested on 2026-12-23 with the container built from master (after 0.32.0) and its default `playwright` server. The
+session was ended under a client process that kept running, which then called a tool again.
+
+| Client | Tool calls, passkey sign-in | Session ended (404) | Connection dropped during a call | Gateway down, then back |
+| --- | --- | --- | --- | --- |
+| Claude Code 2.1.357 | work | opens a new session and repeats the call | the call fails, the next one works | calls fail, then it opens a new session |
+| opencode 2.6.6 | work | opens a new session and repeats the call | the call fails, the next one works | calls fail, then it opens a new session |
+| Claude Code and opencode behind agentgateway 1.8.1 (`stateful`) | calls work; sign-in not tested | the same: agentgateway passes the 404 on | the call fails with "failed to send message", the next one works | the same |
+| Cursor | not tested | not tested | not tested | not tested |
+
+- The user does not have to do anything. Older versions of these clients were not tested.
+- The 404 came from a restart of the container, and in direct connections also from `idle_timeout`.
+- If the new session is refused too (503), the call fails, and a later call tries again. Tested without agentgateway.
+- Neither client repeated a call whose connection was dropped. The browser may have done it all the same: look at
+  the page before repeating a click.
+- **The agent is not told that its browser is new.** It finds an empty page (`about:blank`), or a click fails with
+  `Ref e6 not found in the current page snapshot`. What it had open or typed is gone, and it must sign in to
+  sites again; its passkeys are kept. It may help to say so in the agent's instructions: "If the page is
+  `about:blank`, the browser was replaced: open the site and sign in again. Do not create a new passkey."
 
 ## Errors
 

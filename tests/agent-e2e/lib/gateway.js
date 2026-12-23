@@ -12,7 +12,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const { ensureBuilt } = require('./build');
 const { descendants, processesMentioning } = require('./env');
 const { HttpMcpClient } = require('./mcp-client');
-const { npxOnPath, brokerProcesses, browserProcesses } = require('./adapters');
+const { npxOnPath, holderProcesses, browserProcesses } = require('./adapters');
 const { auditEvents, waitFor } = require('./helpers');
 const { REPO_ROOT } = require('./paths');
 
@@ -160,7 +160,7 @@ async function liveSessions(stack, profile) {
 
 /**
  * What the gateway's live sessions run now: the wrapper processes and their trees (the Playwright MCP server under each),
- * the principal sessions (`mcp-session-broker`) and managed browsers of the run, the principal sessions the daemon lists
+ * the principal sessions (`mcp-session-holder`) and managed browsers of the run, the principal sessions the daemon lists
  * for `profile`, and the browser leases it has audited for it. Take it while only the session under test is live.
  */
 async function footprint(stack, gw, profile) {
@@ -170,7 +170,7 @@ async function footprint(stack, gw, profile) {
     profile,
     wrappers,
     tree: wrappers.flatMap(pid => [pid, ...descendants(pid)]),
-    brokers: brokerProcesses(stack, processesMentioning),
+    holders: holderProcesses(stack, processesMentioning),
     browsers: browserProcesses(stack, processesMentioning),
     sessions: await liveSessions(stack, profile),
     leases: audit.filter(e => e.kind === 'browser_lease.launch' && e.profile_id === profile).map(e => e.lease_id),
@@ -183,7 +183,7 @@ async function footprint(stack, gw, profile) {
  * (the session that held it ended) and `browser_lease.cleanup`. Returns the revoke records.
  */
 async function assertEnded(stack, fp, what, timeoutMs = 30000) {
-  const live = () => [...fp.tree, ...fp.brokers, ...fp.browsers].filter(alive);
+  const live = () => [...fp.tree, ...fp.holders, ...fp.browsers].filter(alive);
   await waitFor(`${what}: the wrapper, its Playwright MCP server, the principal session and the browser to exit`,
     () => live().length === 0, { timeoutMs, intervalMs: 200 }).catch(e => {
     throw new Error(`${e.message}; still running: ${live().map(pid => `${pid} ${cmdline(pid).slice(0, 4).join(' ')}`).join('; ')}`);

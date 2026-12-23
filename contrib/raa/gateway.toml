@@ -16,6 +16,10 @@ listen = "0.0.0.0:8080"
 # The gateway's audit log (JSON lines, appended): who (token ID), which session, which tool,
 # the outcome, and the client address of authentication failures.
 audit_log = "/data/gateway-audit.jsonl"
+# At this size in bytes it becomes gateway-audit.jsonl.1, .2 and .3; older ones are deleted. 0: never.
+audit_max_bytes = 52428800
+# Write it to standard output too, for a log collector (docs/raa/security.md).
+# audit_stdout = true
 
 # Browser MCP server of the tokens that do not name one (`token create --server`):
 # "playwright" (@playwright/mcp) or "chrome-devtools" (chrome-devtools-mcp).

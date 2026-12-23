@@ -70,6 +70,14 @@ tests:
     asserts:
       - hasDocuments: {count: 0}
 
+  - it: Rotates the gateway's audit log, with the key before the tables
+    values: [values/all.yaml]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '^listen = .*\naudit_log = .*\naudit_max_bytes = 52428800\n'}
+  - it: Rotates the gateway's audit log at another size
+    set: {audit.gatewayMaxBytes: 1073741824}
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\naudit_max_bytes = 1073741824\n'}
   - it: lists the private sites that agents may open
     set:
       gateway.allowPrivate: [10.20.0.0/16, wiki.corp.example]

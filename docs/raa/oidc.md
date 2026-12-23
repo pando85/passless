@@ -92,6 +92,13 @@ backends:
 | 503 | `issuer_unavailable` | the provider's keys cannot be fetched |
 | 502 | `unlock_failed` | the user's [Vault store](vault.md) did not open; the gateway's log has the reason |
 
+## When the provider is down
+
+- **At start:** the gateway fetches the keys of every provider, and retries until it has them, at most 30 seconds
+  apart. Without static tokens nobody could connect yet, so `/readyz` answers 503, and in Kubernetes the pod gets no
+  traffic. All providers count, so remove one that is gone from `gateway.toml`. With static tokens the gateway is ready at once.
+- **Later:** nothing changes for up to an hour, and `/readyz` stays at 200.
+
 ## Security
 
 - **Set `required_scopes`.** MCP servers behind one gateway often share an audience, and each receives

@@ -19,7 +19,7 @@ spec:
     seccompProfile:
       type: RuntimeDefault
   containers:
-    # The gateway answers, and refuses a request without credentials.
+    # The gateway is ready, and refuses a request without credentials.
     - name: test
       image: {{ include "passless-raa.image" . }}
       imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -32,7 +32,7 @@ spec:
             const got = (await fetch(url + path, options)).status;
             if (got !== status) throw new Error(`${path}: ${got}, not ${status}`);
           };
-          expect('/healthz', 200)
+          expect('/readyz', 200)
             .then(() => expect('/mcp', 401, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } }))
             .then(() => console.log('ok'), err => { console.error(err); process.exit(1); });
       securityContext:

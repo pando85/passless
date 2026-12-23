@@ -6,8 +6,9 @@
 #   agents --OAuth--> Kanidm
 #   agents --access token--> agentgateway --same token--> raa-gateway --> each user's browser and store
 #
-# Two users register and sign in with their own passkeys and cannot use each other's; a third, without
-# the scope, is refused. Then the container and its volume are replaced, and both sign in again.
+# Two users register and sign in with their own passkeys and cannot use each other's; a third, whom the
+# gateway does not list, and a fourth, without the scope, are refused. Then the container and its volume
+# are replaced, and both sign in again.
 #
 # Needs docker, node (>= 20), curl and openssl on the host. Run from anywhere:
 #   contrib/raa/smoke-oidc.sh
@@ -91,7 +92,7 @@ docker network create "$run_id" >/dev/null
 docker run -d --name "$run_id-rp" --network "$run_id" --network-alias "$rp_id" -v "$work/rp:/tls:ro" \
 	"$rp_image" "$rp_id" /tls/leaf.key /tls/chain.pem >/dev/null
 
-say "Kanidm: three users, a group with the scope mcp_passless, a public OAuth2 client"
+say "Kanidm: four users, a group with the scope mcp_passless, a public OAuth2 client"
 cat >"$work/kanidm.toml" <<EOT
 version = "2"
 bindaddress = "0.0.0.0:8443"
@@ -105,7 +106,7 @@ docker run -d --name "$run_id-kanidm" --network "$run_id" --network-alias idp.te
 	-p 127.0.0.1::8443 -v "$work/kanidm.toml:/data/server.toml:ro" -v "$work/idp:/tls:ro" \
 	"$kanidm_image" /sbin/kanidmd server -c /data/server.toml >/dev/null
 KANIDM_PORT=$(port kanidm 8443)
-export KANIDM_PORT KANIDM_HOST=$idp KANIDM_CONTAINER=$run_id-kanidm KANIDM_CA=$work/idp/ca.pem
+export KANIDM_PORT KANIDM_HOST=$idp KANIDM_EXEC="docker exec $run_id-kanidm" KANIDM_CA=$work/idp/ca.pem
 wait_for Kanidm curl -fsS --cacert "$KANIDM_CA" --connect-to "$idp:127.0.0.1:$KANIDM_PORT" "https://$idp/status"
 USERS=$(node "$here/smoke/kanidm.js" setup)
 export USERS
@@ -211,7 +212,7 @@ start_raa() {
 		-v "$work/config.toml:/etc/passless/config.toml:ro" \
 		-v "$work/gateway.toml:/etc/raa-gateway/config.toml:ro" \
 		-e PASSLESS_ENCRYPTION_KEY="$key" "$image" >/dev/null
-	wait_for "the RAA container" curl -fsS "$RAA_URL/healthz"
+	wait_for "the RAA container" curl -fsS "$RAA_URL/readyz"
 }
 drive() {
 	MCP_URL=http://127.0.0.1:$(port agentgateway 3000)/passless/mcp RAA_URL=$RAA_URL/mcp \

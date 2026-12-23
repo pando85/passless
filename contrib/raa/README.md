@@ -95,6 +95,8 @@ Tokens: `docker exec raa raa-gateway token create --id laptop --profile remote` 
 | `RAA_PASS_GIT_USER_NAME`, `_EMAIL` | `passless RAA`, `passless-raa@localhost` | author of the container's commits |
 | `PASSLESS_PASS_PATH` | `fido2` | the passkeys' directory in the store |
 | `RAA_GATEWAY_CONFIG` | `/etc/raa-gateway/config.toml` | gateway configuration file |
+| `PASSLESS_AUDIT_STDOUT`, `RAA_GATEWAY_AUDIT_STDOUT` | `false` | `true` writes the daemon's and the gateway's audit to standard output too, for a log collector ([security](../../docs/raa/security.md#the-audit-on-standard-output)) |
+| `POD_NAME` | the host name | the name in those lines |
 | `RAA_GATEWAY_TOKENS` | `/data/tokens.toml` | token file, for `serve` and `token` |
 
 With `RAA_BACKEND=pass`, each start rebuilds `/data/gnupg` from the key and copies the SSH files to
@@ -125,7 +127,10 @@ inputs.
 403 for a foreign `Origin`, the client address in the gateway audit, a chrome-devtools token, and
 the token labels in the daemon audit.
 `smoke-oidc.sh` logs two users in to Kanidm, checks that neither can use the other's passkeys or session
-and that a user without the scope is refused, then replaces the container and its volume and signs both
-in again. `SMOKE_SKIP_BUILD=1` reuses existing images.
+and that a user who is not listed and one without the scope are refused, then replaces the container and
+its volume and signs both in again. `SMOKE_SKIP_BUILD=1` reuses existing images.
+
+`make chart-e2e` tests the [Helm chart](../../charts/passless-raa/README.md) with these images in kind
+clusters: with one user, and with the same two users and their agents in the cluster.
 
 More: [agent docs](../../docs/agents/README.md), [raa-gateway](../../tools/raa-gateway/README.md).
