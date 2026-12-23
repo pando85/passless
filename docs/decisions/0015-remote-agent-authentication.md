@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-09
 - **Decision owners:** Passless maintainers
-- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented; so are OIDC behind an MCP gateway (4a), signed-in scraping (7a), a credential store per user (8a), encrypted stores and Vault, and the Kubernetes chart; see [RAA V1](../plans/raa-v1.md). High availability is planned in [RAA V2](../plans/raa-v2.md), process separation and the rest of phases 4 and 8 in [RAA V3](../plans/raa-v3.md)
+- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented; so are OIDC behind an MCP gateway (4a), signed-in scraping (7a), a credential store per user (8a), encrypted stores and Vault, and the Kubernetes chart; see [RAA V1](../plans/raa-v1.md). High availability, process separation and the rest of phases 4 and 8 are planned in [RAA V2](../plans/raa-v2.md)
 
 ## Context
 
@@ -126,7 +126,7 @@ operator                     Passless                              remote agent
   file is a Secret mounted read-only and revocation is a Secret update.
 - The gateway itself serves plain HTTP. TLS is terminated in front of it (Caddy
   in compose, an Ingress in Kubernetes); in-cluster traffic relies on a mesh or
-  network policy until the gateway terminates TLS itself (V3).
+  network policy until the gateway terminates TLS itself (V2).
 - Every token use is audited with its token ID, never the token.
 - Accepted risk: a copied token impersonates the agent until revoked.
 
@@ -153,9 +153,9 @@ k8s SA, CI OIDC)                   │                                 │
 - A gateway often shares one audience between its backends; the scope required
   per MCP server then stops another backend from replaying a token here, except
   for tokens that hold every scope. Exchanging the token for one whose only
-  audience is this RAA removes the problem and is planned for V3.
+  audience is this RAA removes the problem and is planned for V2.
 - Kubernetes service-account tokens and claim rules follow with the same
-  validation ([V3-A](../plans/raa-v3.md#v3-a-identity-beyond-listed-subjects)).
+  validation ([V2-A](../plans/raa-v2.md#v2-a-identity-beyond-listed-subjects)).
 - Claims map to a **user** (credential owner) and a **profile** (authority).
   This separation is the basis for multi-user support (see
   [Multi-user target](#multi-user-target)).
@@ -262,8 +262,8 @@ the instance's job. It has one replica
 tokens and `pass` inputs from Secrets, policy from a ConfigMap. The
 deployment is the isolation: its passkeys are not meant to be used from a host
 at the same time, so remote profiles stay `same-user`. In V1 every process of
-the pod shares one UID; V3 separates the browser into its own container and UID
-([V3-B](../plans/raa-v3.md#v3-b-process-separation)).
+the pod shares one UID; V2 separates the browser into its own container and UID
+([V2-B](../plans/raa-v2.md#v2-b-process-separation)).
 
 ### Multi-user target
 
@@ -298,9 +298,9 @@ Phase numbers name the work; the order is the one of this table.
 | Done | Encrypted stores and Vault (V1-N) | One envelope for `local` and Vault KV v2; Vault unlocked by the user's login. | A copied volume, or a user's token used directly against Vault, yields no passkey. |
 | Next | One-way sync (V1-O) | The user's client pushes chosen passkeys to the gateway. | A passkey made on a desktop signs in remotely; an agent's token can neither push nor read one. |
 | Done | Kubernetes chart (V1-H) | One pod: single-user, or multi-user listing its users. | Both modes install on kind and pass the smoke checks; the multi-user one passes the cross-user tests. |
-| Next | 9a. Metrics (V2-D) | Prometheus metrics of the gateway and the daemon on their own port; `ServiceMonitor`, alerts and a dashboard in the chart. | A scrape on kind shows a sign-in, a refusal and a failed login; no metric names a user, a site or a session. |
-| Next | 9b. High availability | Several replicas in Vault mode: requests reach the pod that holds their session; rolling upgrades drain it first. | On kind with two replicas, killing one pod leaves the other's sessions alone and its users can sign in again at once; an upgrade ends no active session before the drain limit. |
-| Next | Process separation (V3-B, V3-C) | Pipe-mode CDP behind a filtering relay; a UID per user's browser; own network namespace. | From a browser's UID, every store, the administrative socket and other browsers are unreachable. |
+| Next | 9a. Metrics (V2-E) | Prometheus metrics of the gateway and the daemon on their own port; `ServiceMonitor`, alerts and a dashboard in the chart. | A scrape on kind shows a sign-in, a refusal and a failed login; no metric names a user, a site or a session. |
+| Next | 9b. High availability (V2-F) | Several replicas in Vault mode: requests reach the pod that holds their session; rolling upgrades drain it first. | On kind with two replicas, killing one pod leaves the other's sessions alone and its users can sign in again at once; an upgrade ends no active session before the drain limit. |
+| Next | Process separation (V2-B, V2-C) | Pipe-mode CDP behind a filtering relay; a UID per user's browser; own network namespace. | From a browser's UID, every store, the administrative socket and other browsers are unreachable. |
 | Next | 4b. Identity without listed subjects | Claim and group rules, workload identity, RFC 9728 metadata, token exchange. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
 | Next | 8b. Quotas and audit per user | Limits on sessions, operations and memory; audit by principal. | One user at the limit does not affect another; one user's records can be exported alone. |
 | Later | 8c. User provisioning | A valid token of a new user creates a profile from a template and an empty store. | A new user registers and uses a passkey with no operator action; removing the user ends sessions and access. |
@@ -308,8 +308,8 @@ Phase numbers name the work; the order is the one of this table.
 | Later | 6. Password and TOTP | Credential providers and policy for passwords and TOTP; broker-controlled login context; Password Store interoperability. | Authorized password and TOTP login without exposing secrets to the agent. |
 | Later | 7b. Platform | Remote approvals, management API, dynamic provisioning, further consumers. | A platform such as Forkline provisions instances and approves escalations remotely. |
 
-Phases 1–3 form the remote passkey MVP. V1 adds the rows from 4a to one-way
-sync; V2 is metrics and high availability; V3 the remaining "Next" rows. Cross-user negative tests are a release gate from V1
+Phases 1–3 form the remote passkey MVP. V1 adds the rows from 4a to the chart; V2
+is the remaining "Next" rows. Cross-user negative tests are a release gate from V1
 on. 8c needs process separation first: it lets anyone the IdP accepts into the
 instance, and the daemon must learn to add profiles without a restart.
 
