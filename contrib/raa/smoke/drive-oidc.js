@@ -1,10 +1,11 @@
 'use strict';
-// The remote agents of contrib/raa/smoke-oidc.sh: two Kanidm users, each with their own browser
-// session, through agentgateway to raa-gateway.
+// The remote agents of contrib/raa/smoke-oidc.sh (through agentgateway) and of the chart's multi-user
+// test (through the Service): two Kanidm users, each with their own browser session on raa-gateway.
 //
 //   node drive-oidc.js   (configuration in the environment, see below)
 //
-// MCP_URL       the MCP gateway's endpoint
+// MCP_URL       the endpoint that the agents use
+// RAA_URL       optional: raa-gateway's own endpoint, if MCP_URL is an MCP gateway in front of it
 // USERS         output of `kanidm.js setup`
 // RP_ORIGIN     the relying party, as the browsers open it
 // DRIVE_STEPS   `register,signin` or `signin` (after the container and its volume were replaced)
@@ -13,6 +14,7 @@
 const { accessToken, refresh } = require('./kanidm');
 
 const { MCP_URL, RP_ORIGIN } = process.env;
+const RAA_URL = process.env.RAA_URL || MCP_URL;
 const USERS = JSON.parse(process.env.USERS);
 const REGISTER = process.env.DRIVE_STEPS.includes('register');
 
@@ -22,8 +24,8 @@ function check(condition, message) {
   log(`ok: ${message}`);
 }
 
-function send(token, message, session) {
-  return fetch(MCP_URL, {
+function send(token, message, session, url = MCP_URL) {
+  return fetch(url, {
     method: message ? 'POST' : 'DELETE',
     headers: {
       authorization: `Bearer ${token}`,
@@ -106,16 +108,23 @@ async function main() {
   }
   check(!await bob.signsIn('alice'), "bob cannot use alice's passkey");
   check(!await alice.signsIn('bob'), "alice cannot use bob's passkey");
-  check(await alice.signsIn(), 'alice signs in again');
+  // Without a username the site accepts any passkey: each browser offers only its own user's.
+  for (const agent of agents) {
+    check(await agent.press('Sign in with a passkey', '') === `Signed in as ${agent.name}`, `${agent.name}'s browser finds only the passkey of ${agent.name}`);
+  }
   const other = await bob.call('browser_snapshot', {}, alice.session).then(() => 200, err => err.status);
   check(other === 404, "bob cannot use alice's session (404)");
+  // agentgateway answers 202 to any DELETE, so what counts is that the session goes on.
+  await send(await bob.token(), null, alice.session);
+  check(await alice.signsIn(), "bob cannot end alice's session: alice signs in again");
+  const carol = (await accessToken('carol', USERS.carol.password)).access_token;
+  check((await send(carol, INITIALIZE, undefined, RAA_URL)).status === 403, 'carol, who has the scope but is not a listed user, is refused (403)');
   const refused = await accessToken('mallory', USERS.mallory.password).then(() => false, err => /refused/.test(err.message));
   check(refused, 'Kanidm refuses mallory, who is not in the group, the scope');
   const unscoped = (await accessToken('mallory', USERS.mallory.password, 'openid')).access_token;
   check((await send(unscoped, INITIALIZE)).status === 403, "mallory's token without the scope is refused (403)");
-  if (process.env.RAA_URL) {
-    const direct = await fetch(process.env.RAA_URL, { method: 'POST', headers: { authorization: `Bearer ${unscoped}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', ...INITIALIZE }) });
-    check(direct.status === 403, 'raa-gateway itself refuses it too (403)');
+  if (RAA_URL !== MCP_URL) {
+    check((await send(unscoped, INITIALIZE, undefined, RAA_URL)).status === 403, 'raa-gateway itself refuses it too (403)');
   }
   for (const agent of agents) {
     const ended = await send(await agent.token(), null, agent.session);

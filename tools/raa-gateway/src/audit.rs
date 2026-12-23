@@ -2,11 +2,10 @@
 //! tool) and the outcome. Never the token, tool arguments or results. On request each line goes to
 //! standard output too, for a log collector ([`AuditStdout`]).
 
+use crate::logfile::LogFile;
 use crate::refusals::{Key, Refusals, Suppressed, WINDOW};
 
-use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -61,7 +60,7 @@ pub struct Extra<'a> {
 
 enum Sink {
     Stderr,
-    File(File),
+    File(LogFile),
 }
 
 pub struct Audit {
@@ -81,13 +80,8 @@ impl Audit {
 
     /// Append to `path`, created with mode 0600 if missing.
     pub fn file(path: &Path) -> std::io::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)?;
         Ok(Self {
-            sink: Mutex::new(Sink::File(file)),
+            sink: Mutex::new(Sink::File(LogFile::open(path, 0)?)),
             refusals: Mutex::new(Refusals::new(WINDOW)),
             stdout: None,
         })
@@ -96,6 +90,14 @@ impl Audit {
     /// Count refusals over `window` instead of [`WINDOW`].
     pub fn with_window(mut self, window: Duration) -> Self {
         self.refusals = Mutex::new(Refusals::new(window));
+        self
+    }
+
+    /// Rotate the file before it gets larger than this; 0: never ([`LogFile`]).
+    pub fn with_max_bytes(self, max_bytes: u64) -> Self {
+        if let Sink::File(file) = &mut *self.sink.lock().unwrap_or_else(|e| e.into_inner()) {
+            file.set_max_bytes(max_bytes);
+        }
         self
     }
 
@@ -228,7 +230,7 @@ impl Audit {
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         let result = match &mut *sink {
             Sink::Stderr => std::io::stderr().write_all(&line),
-            Sink::File(file) => file.write_all(&line),
+            Sink::File(file) => file.append(&line),
         };
         if let Err(e) = result {
             log::error!("cannot write the audit log: {e}");
@@ -382,20 +384,52 @@ mod tests {
         assert!(lines[1]["time"].as_str().unwrap().ends_with('Z'));
     }
 
-    #[test]
-    fn standard_output_gets_the_same_records_in_lines_that_a_pipe_keeps_whole() {
-        #[derive(Clone, Default)]
-        struct Output(std::sync::Arc<Mutex<Vec<u8>>>);
-        impl Write for Output {
-            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().write(data)
-            }
+    #[derive(Clone, Default)]
+    struct Output(std::sync::Arc<Mutex<Vec<u8>>>);
 
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+    impl Write for Output {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(data)
         }
 
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn standard_output_gets_every_record_when_the_file_is_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let output = Output::default();
+        let stdout =
+            AuditStdout::with_output("gateway", "pod".to_string(), output.clone(), 1 << 20)
+                .unwrap();
+        let audit = Audit::file(&path)
+            .unwrap()
+            .with_max_bytes(1000)
+            .with_stdout(stdout);
+        for i in 0..100 {
+            let tool = i.to_string();
+            audit.log(Event::Request, None, None, None, Some(&tool), "ok");
+        }
+        audit.finish();
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let tools: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["tool"].clone())
+            .collect();
+        assert_eq!(
+            tools,
+            (0..100).map(|i| i.to_string()).collect::<Vec<String>>()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(file.len() <= 1000 && file.contains("\"99\""), "{file}");
+    }
+
+    #[test]
+    fn standard_output_gets_the_same_records_in_lines_that_a_pipe_keeps_whole() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         let output = Output::default();

@@ -278,12 +278,12 @@ allows it for an exact site, and no user needs it once their passkeys are synced
 
 ## V1-J. Documentation and ADR
 
+Implemented, except the acceptance of the ADR.
+
 - ADR 0015 amended to match V1 (token administration in the gateway, launch through the wrapper,
   Kubernetes deployment, OIDC access tokens forwarded by an MCP gateway, a store per user); accepted
   at the release gate.
-- `docs/raa/security.md`: with the shared UID, a browser escape reaches the daemon's administrative
-  socket (it can launch principal sessions with any external principal) and, in compose, can rewrite
-  `tokens.toml`; with the token file mounted read-only from a Secret it cannot mint tokens.
+- `docs/raa/security.md`: [what the shared user exposes](../raa/security.md#what-the-shared-user-exposes).
 - `docs/raa/clients.md`: agents in the same cluster, and clients behind an MCP gateway.
 
 ## V1-G. Release gate
@@ -314,7 +314,8 @@ V1-N ─▶ V1-O ─────────────────────
 ## Status
 
 V1-A to V1-F are implemented and merged (#677). V1-K to V1-N too: #713 (K), #714 (L),
-#715 (M), #717 and #718 (N). V1-H is merged (#723), and so is V1-I (#729). V1-J and V1-O are planned.
+#715 (M), #717 and #718 (N). V1-H is merged (#723), and so is V1-I (#729, #737). V1-J is done except for the
+acceptance of ADR 0015. V1-O is planned.
 V1-G gate results so far:
 
 | Check | Result |
@@ -324,16 +325,22 @@ V1-G gate results so far:
 | `contrib/raa/smoke.sh`, `smoke-pass.sh`, `smoke-compose.sh` | pass, incl. 120 browser-escape checks (direct and through redirects) |
 | arm64 image (`contrib/raa/smoke.sh` on an arm64 runner, in CI) | pass, incl. the Chromium policy; the test fails without it |
 | Multi-user with Vault (E2E-84) | pass with a real Vault and a stand-in identity provider: two users sign in with their own passkeys after a daemon restart |
+| Chart on kind with several users (`charts/passless-raa/tests/e2e-multi-user.sh`) | pass with Kanidm and Vault behind a private CA: agents in a pod sign in through the `Service`, neither user can use the other's passkeys or session, an unlisted user is refused, and a new pod without a volume finds the passkeys |
+| OIDC refusals (gateway tests) | pass: wrong issuer, audience, scope, signature and algorithm, expired token, unlisted subject |
 | Security review | 1 critical (agent reaching the loopback CDP port through the browser), 1 high (Playwright `filename` writes under `/data`), 1 medium, 6 low: all fixed or documented in [RAA security](../raa/security.md) |
+| Security review of 0.32.0 | 2 medium, 6 low: fixed (#729, #730, #731, #733, #734) or documented (#737) |
+| Threat model | [RAA security](../raa/security.md), with what the shared user exposes |
 | Kanidm, agentgateway and Vault (`contrib/raa/smoke-oidc.sh`) | pass with the published 0.31.0 image: two users sign in through the MCP gateway, neither can use the other's passkeys or session |
-| Claude Code | `initialize` and `tools/list` over HTTP verified; tool calls through a real client still manual |
+| Claude Code 2.1.357, opencode 2.6.6 | pass: tool calls, passkey sign-in, and a new session after theirs ended ([results](../raa/clients.md#when-a-session-ends-under-a-running-client)) |
 
 Open before tagging:
 
-- V1-J and V1-O.
-- V1-H on kind with several users: its test has one.
 - ADR 0015 acceptance.
-- Manual client matrix (Claude Code tool calls, Cursor, opencode), plus an agent in the same cluster
-  through the chart's `Service`.
+- V1-O.
+- The full E2E matrix (`make test-agent-e2e-full`) on the release candidate. The results above are of the CI subset.
+- A security review of the changes since 0.32.0 as a whole.
+- Cross-user tests for two items of the gate: grants, and `passless_scrape` with another user's session. Passkeys
+  and gateway sessions are tested. In the container nobody can approve a request, so no grant is made there.
+- Cursor in the manual client matrix.
 
 Known V1 limitations: the browser runs as the daemon's UID; the gateway checks only the URL of a navigation call, so a redirect, or a name that resolves differently for the browser, gets past it; `pass` concurrency races documented in `contrib/raa/README.md`.

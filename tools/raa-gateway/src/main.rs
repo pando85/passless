@@ -120,6 +120,10 @@ struct ServeArgs {
     /// Audit log file (JSON lines, appended). Standard error when absent.
     #[arg(long, env = "RAA_GATEWAY_AUDIT_LOG")]
     audit_log: Option<PathBuf>,
+    /// Rotate the audit log before it gets larger than this many bytes, and keep the last three; 0:
+    /// never [default: 52428800].
+    #[arg(long, env = "RAA_GATEWAY_AUDIT_MAX_BYTES")]
+    audit_max_bytes: Option<u64>,
     /// Write the audit to standard output too, as JSON lines for a log collector [default: false].
     #[arg(
         long,
@@ -260,6 +264,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         max_sessions: args.max_sessions,
         with_access_tool: args.with_access_tool,
         audit_log: args.audit_log.clone(),
+        audit_max_bytes: args.audit_max_bytes,
         audit_stdout: args.audit_stdout,
         shutdown_grace: args.shutdown_grace,
         allowed_origins: (!args.allowed_origins.is_empty()).then(|| args.allowed_origins.clone()),
@@ -314,7 +319,8 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
     }
     let mut audit = match &resolved.audit_log {
         Some(path) => Audit::file(path)
-            .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?,
+            .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?
+            .with_max_bytes(resolved.audit_max_bytes),
         None => Audit::stderr(),
     };
     if resolved.audit_stdout {

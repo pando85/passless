@@ -31,6 +31,23 @@ The compose file runs the container with no capabilities, `no-new-privileges`, a
 file system and a seccomp profile that adds only what Chromium's sandbox needs. Only Caddy publishes
 ports; the gateway's plain HTTP stays on the compose network.
 
+## What the shared user exposes
+
+Web pages are untrusted, and Chromium's sandbox is what keeps one from the rest of the container. The MCP
+server has no sandbox. Code that gets out of either runs as the daemon's own user, and can:
+
+- read everything in `/data` and the encryption key, so with the `local` and `pass` backends **every user's
+  passkeys**, not only those of the session it came from. With Vault, it can use the stores that are open;
+- use the daemon's administrative socket: start sessions for any profile, under any name in the audit log;
+- control the other users' browsers, with the sites they are signed in to;
+- add a token to `tokens.toml`, unless it is mounted read-only, and come back with it later;
+- connect to whatever the container can reach. The gateway checks the addresses of pages, not these connections;
+- change the audit logs in `/data`, but not the lines that a [log collector](#the-audit-on-standard-output) already has.
+
+It does not reach the host, except through a flaw in its kernel. Until the browser is isolated, for which V2 has a
+[plan](../plans/raa-v2.md#v2-b-process-separation), share a container only between users who trust each
+other, and give it only passkeys that agents need.
+
 ## What a token grants
 
 A token is a bearer secret bound to one profile and one browser server. With it a client can:
@@ -125,18 +142,24 @@ Two logs, both in the volume:
 - **The gateway's**, `/data/gateway-audit.jsonl`: one JSON line per session start and end, request,
   tool refusal and authentication failure, with `token_id`, the gateway's `session_id`, method and
   tool. Failures carry the `client` address. Repeated refusals are counted instead of written, so that nobody
-  fills the volume with them: `suppressed` says how many.
+  fills the volume with them: `suppressed` says how many. At 50 MiB (`audit_max_bytes`) the file becomes
+  `gateway-audit.jsonl.1`, and so on up to `.3`: four files, 200 MiB. A log that was larger before an upgrade
+  is kept until the third rotation after its own. Older lines are deleted. Requests that succeed are not limited,
+  so one busy user can push out the lines of the others: to keep them all, collect [standard
+  output](#the-audit-on-standard-output) elsewhere.
 - **The daemon's**, `/data/agent-audit/`: hash-chained records of every policy decision, ceremony,
   browser lease and principal session ([audit](../agents/audit.md)). The gateway launches each
   session with the external principal `token:<token id>` (`oidc:<name>:<subject>` for [OIDC
   users](oidc.md)), and every record of that session carries
-  it as `external_principal` ([external principal](../agents/audit.md#external-principal)).
+  it as `external_principal` ([external principal](../agents/audit.md#external-principal)). It starts a new file
+  every 64 MiB and never deletes one, since the hash chain covers them all. When the volume is full, nothing is
+  signed any more: watch its free space.
 
 So the token ID joins the two: what a client asked for in the gateway log, what it signed in the
 daemon log.
 
 ```bash
-docker compose exec raa grep '"token_id":"laptop"' /data/gateway-audit.jsonl
+docker compose exec raa sh -c "grep -h '\"token_id\":\"laptop\"' /data/gateway-audit.jsonl*" | sort  # by time
 docker compose exec raa passless agent-admin audit verify
 docker compose exec raa passless agent-admin --output json audit export --format json  # prints the export's path
 docker compose exec raa cat /data/agent-audit/audit-export-<time>.jsonl \
@@ -219,11 +242,9 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
 
 ## Known limitations
 
-- **Same-user mode in one container.** The browser runs as the daemon's user, without bubblewrap:
-  the daemon logs that native-path containment is not required, since the container has no hidraw
-  devices. The browser has the same UID as the daemon: a browser exploit inside the container, or
-  anything that gets past the policy above, reaches the daemon's files and its keys. Running the
-  browser as a separate user is future work.
+- **Same-user mode in one container** ([what it exposes](#what-the-shared-user-exposes)). The browser runs
+  without bubblewrap: the daemon logs that native-path containment is not required, since the container has
+  no hidraw devices.
 - **Bearer tokens only.** No mutual TLS. Anyone who sees a static token can use it until it is
   revoked, and an [OIDC access token](oidc.md) until it expires; it travels in every request, so TLS in front is required.
 - **One trusted hop.** Client addresses are right only when Caddy is the only proxy. Behind a CDN
