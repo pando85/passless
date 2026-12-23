@@ -1026,8 +1026,8 @@ pub struct BrowserLease {
 }
 
 impl BrowserLease {
-    /// The browser is gone: so are its pipes, and the relay that owned them.
-    fn close_cdp(&mut self) {
+    /// Close the browser's pipes, or end the relay that owns them.
+    pub(super) fn close_cdp(&mut self) {
         self.cdp = None;
         self.relay = None;
     }
@@ -2061,6 +2061,22 @@ impl BrowserProcessManager {
     #[cfg(test)]
     pub(crate) fn set_start_url_opener(&mut self, opener: Arc<dyn StartUrlOpener>) {
         self.start_url_opener = opener;
+    }
+
+    /// Give the lease pipes of a browser that says nothing, and return the browser's ends:
+    /// [`DirectExecSpawner`] passes none on.
+    #[cfg(test)]
+    pub(crate) fn set_silent_cdp(
+        &mut self,
+        lease_id: &BrowserLeaseId,
+    ) -> (io::PipeReader, io::PipeWriter) {
+        let (browser_read, to_browser) = io::pipe().unwrap();
+        let (from_browser, browser_write) = io::pipe().unwrap();
+        self.leases.get_mut(lease_id).unwrap().cdp = Some(DaemonCdpEndpoints {
+            to_browser: std::os::fd::OwnedFd::from(to_browser).into(),
+            from_browser: std::os::fd::OwnedFd::from(from_browser).into(),
+        });
+        (browser_read, browser_write)
     }
 
     #[cfg(test)]
@@ -6551,12 +6567,7 @@ mod tests {
         let mut mgr = BrowserProcessManager::new(test_clock());
         let browser = launch_with_a_script(&mut mgr, dir.path(), "wait");
         let lease_id = mgr.lease_ids().remove(0);
-        // The browser's ends stay open.
-        let (to_browser, from_browser, _read, _write) = create_fake_cdp_pair();
-        mgr.leases.get_mut(&lease_id).unwrap().cdp = Some(DaemonCdpEndpoints {
-            to_browser,
-            from_browser,
-        });
+        let _browser_ends = mgr.set_silent_cdp(&lease_id);
         let options = || RelayOptions {
             label: "test".to_string(),
             client_check: Arc::new(|_, _| Ok(())),

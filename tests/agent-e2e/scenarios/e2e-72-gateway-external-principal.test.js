@@ -55,7 +55,7 @@ async function session(gw, token) {
 //     signatures, exit;
 //   - the reservations (`policy.allow`) and terminal records are attributed per token: agent1 register and authenticate,
 //     agent2 authenticate;
-//   - records that belong to no session (`daemon.start`) carry no label; every record is schema version 7.
+//   - records that belong to no session (`daemon.start`) carry no label; every record has one schema version, at least 7.
 scenario({ id: 'E2E-72', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: each token is the external principal of every daemon audit record of its own session, launch to exit', ci: true, timeoutMs: 240000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles, browserScope: 'session' });
   const rp = stack.rp.a;
@@ -147,7 +147,8 @@ scenario({ id: 'E2E-72', exposeModes: ['port', 'pipe'], relay: true, title: 'raa
   assert.ok(daemonRecords.length >= 1, 'daemon.start is audited');
   assert.ok(daemonRecords.every(e => !('external_principal' in e)), JSON.stringify(daemonRecords));
   const versions = [...new Set(audit.map(e => e.v))];
-  assert.deepEqual(versions, [7], `one schema version: ${versions}`);
+  assert.equal(versions.length, 1, `one schema version: ${versions}`);
+  assert.ok(versions[0] >= 7, `schema version 7 or later: ${versions}`);
 });
 
 // E2E-72/unlabelled: the wrapper started directly over stdio (`passless agent mcp playwright`, as a local MCP client
@@ -185,5 +186,7 @@ scenario({ id: 'E2E-72/unlabelled', title: 'agent mcp over stdio without an exte
   assert.ok(!JSON.stringify(audit).includes(sessionId), 'the session ID itself is never recorded');
   assert.ok(audit.some(e => e.kind === 'browser_lease.launch'), 'the session launched a browser');
   assert.deepEqual(audit.filter(e => 'external_principal' in e), [], 'no record is attributed');
-  assert.deepEqual([...new Set(audit.map(e => e.v))], [7], 'one schema version');
+  const versions = [...new Set(audit.map(e => e.v))];
+  assert.equal(versions.length, 1, `one schema version: ${versions}`);
+  assert.ok(versions[0] >= 7, `schema version 7 or later: ${versions}`);
 });

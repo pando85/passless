@@ -2,6 +2,7 @@ use super::*;
 
 use std::io::BufRead;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 
 use tungstenite::client::IntoClientRequest;
 
@@ -66,10 +67,12 @@ struct Setup {
 }
 
 fn start_with(limits: Limits, client_check: ClientCheck, filter: ExtensionCdpFilter) -> Setup {
-    start_short_of_descriptors(limits, client_check, filter, || false)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    start_on(listener, limits, client_check, filter, || false)
 }
 
-fn start_short_of_descriptors(
+fn start_on(
+    listener: TcpListener,
     limits: Limits,
     client_check: ClientCheck,
     filter: ExtensionCdpFilter,
@@ -82,7 +85,7 @@ fn start_short_of_descriptors(
     let refused: Arc<Mutex<Vec<String>>> = Arc::default();
     let on_refused = Arc::clone(&refused);
     let relay = CdpRelay::start(
-        TcpListener::bind("127.0.0.1:0").unwrap(),
+        listener,
         BrowserPipes {
             to_browser,
             from_browser,
@@ -459,7 +462,8 @@ fn a_connection_waits_while_the_daemon_is_short_of_descriptors() {
     static LOW: AtomicBool = AtomicBool::new(false);
     let checked = Arc::new(Mutex::new(0));
     let checks = Arc::clone(&checked);
-    let setup = start_short_of_descriptors(
+    let setup = start_on(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
         Limits::default(),
         Arc::new(move |_, _| {
             *checks.lock().unwrap() += 1;
@@ -483,6 +487,37 @@ fn a_connection_waits_while_the_daemon_is_short_of_descriptors() {
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(waiting);
+}
+
+#[test]
+fn a_failing_accept_is_not_repeated_at_once() {
+    static TRIES: AtomicUsize = AtomicUsize::new(0);
+    // Bound but not listening: `poll` always reports it and `accept` always fails.
+    // SAFETY: plain system calls on a new descriptor, which the listener then owns.
+    let listener = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0);
+        let listener = TcpListener::from_raw_fd(fd);
+        let mut address: libc::sockaddr_in = std::mem::zeroed();
+        address.sin_family = libc::AF_INET as libc::sa_family_t;
+        address.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        let size = std::mem::size_of_val(&address) as libc::socklen_t;
+        assert_eq!(libc::bind(fd, (&raw const address).cast(), size), 0);
+        listener
+    };
+    let _setup = start_on(
+        listener,
+        Limits::default(),
+        Arc::new(|_, _| Ok(())),
+        ExtensionCdpFilter::new(EXTENSION),
+        || {
+            TRIES.fetch_add(1, Ordering::Relaxed);
+            false
+        },
+    );
+    std::thread::sleep(3 * TICK);
+    let tries = TRIES.load(Ordering::Relaxed);
+    assert!((1..=4).contains(&tries), "{tries}");
 }
 
 /// Send `message` again and again without reading, until the relay reads no more of it or

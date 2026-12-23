@@ -313,8 +313,8 @@ happens under the lifecycle lock (10), and the order of the table above is uncha
   request's hold no lock. The filter is plain state on the lease and takes no lock.
 - A relayed browser (`cdp_relay.rs`) is served by a thread of its own, which owns the CDP pipes and
   the filter and takes no lock of this table but the audit gate's, for a refused request (rule 5).
-  The manager talks to it through atomics and an eventfd, and never waits for it. `stop_browsers` ends
-  it before it signals the browser. `BrowserCookies` (`handle_browser_cookies`) takes `agent_config`,
+  The manager talks to it through atomics and an eventfd, and never waits for it. `finish_closing` ends
+  it before it writes a record, and `stop_browsers` before it signals the browser. `BrowserCookies` (`handle_browser_cookies`) takes `agent_config`,
   `active_browser` and `browser_manager` one after the other, and waits for the browser's answer (at
   most `COOKIES_TIMEOUT`, 5 s) holding nothing. Then it looks whether the session is still live (5) and
   takes the audit gate (90), one at a time, also for a refusal, and answers with cookies only after

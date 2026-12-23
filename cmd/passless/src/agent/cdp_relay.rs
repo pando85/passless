@@ -906,6 +906,8 @@ impl Relay {
                 return;
             }
             let Ok((socket, peer)) = self.listener.accept() else {
+                // The connection may still wait, for example at the system's limit of open files.
+                self.accept_from = Instant::now() + TICK;
                 return;
             };
             if socket.set_nonblocking(true).is_err() {

@@ -401,8 +401,8 @@ fn take_dead(browser_mgr: &mut BrowserProcessManager) -> Vec<(BrowserLease, Leas
     dead
 }
 
-/// Close leases that were taken out of the manager and audit it (ADR 0014 section 12): revoke
-/// their bearers, record how each ended, stop their browsers, then remove their directories
+/// Close leases that were taken out of the manager and audit it (ADR 0014 section 12): cut off
+/// whoever drives their browsers, revoke their bearers, record how each ended, stop their browsers, then remove their directories
 /// (`browser_lease.cleanup`, and `quarantine` when that found a problem). It waits for the
 /// browsers to end, so the caller holds no lock.
 fn finish_closing(
@@ -417,6 +417,10 @@ fn finish_closing(
     };
     use super::browser::CleanupSafety;
 
+    // Each record is synced to the disk: a relay would serve its client meanwhile.
+    for (lease, _) in &mut leases {
+        lease.close_cdp();
+    }
     for (lease, end) in &leases {
         sign_registry.revoke_by_lease(lease.id.as_str());
         let id = lease.id.clone();
@@ -6688,6 +6692,82 @@ register = "deny"
         assert_eq!(cleanups.len(), 1, "{cleanups:?}");
         assert_eq!(cleanups[0]["lease_id"].as_str(), Some(lease_id.as_str()));
         assert!(manager.snapshot(&lease_id).is_none());
+    }
+
+    #[test]
+    fn closing_leases_cuts_off_every_relay_client_before_the_first_record() {
+        use super::super::audit::{FaultInjector, FaultPoint};
+        use super::super::cdp_relay::RelayOptions;
+        use std::io::{ErrorKind, Read};
+        use std::net::TcpStream;
+
+        /// Notes at the first record whether each client was cut off.
+        #[derive(Clone, Default)]
+        struct AtFirstRecord {
+            clients: Arc<Mutex<Vec<TcpStream>>>,
+            cut_off: Arc<Mutex<Vec<bool>>>,
+        }
+        impl FaultInjector for AtFirstRecord {
+            fn should_fail(&self, point: FaultPoint) -> bool {
+                if point == FaultPoint::WriteRecord {
+                    for mut client in self.clients.lock().unwrap().drain(..) {
+                        client
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let cut_off = match client.read(&mut [0; 1]) {
+                            Ok(read) => read == 0,
+                            Err(e) => {
+                                !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                            }
+                        };
+                        self.cut_off.lock().unwrap().push(cut_off);
+                    }
+                }
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let observer = AtFirstRecord::default();
+        let audit_gate = AuditGate::open_with_faults(
+            dir.path().join("audit"),
+            1024 * 1024,
+            Box::new(observer.clone()),
+        )
+        .unwrap();
+        let profile = ProfileId::new("test-profile").unwrap();
+        let mut taken = Vec::new();
+        let mut timeouts = None;
+        let mut browser_ends = Vec::new();
+        for name in ["one", "two"] {
+            let (mut manager, lease_id) = launch_sleeping_lease(&dir.path().join(name), &profile);
+            let options = || RelayOptions {
+                label: name.to_string(),
+                client_check: Arc::new(|_, _| Ok(())),
+                on_refused: Box::new(|_| {}),
+                descriptors_low: || false,
+                limits: Default::default(),
+            };
+            browser_ends.push(manager.set_silent_cdp(&lease_id));
+            let endpoint = manager.serve_cdp_relay(&lease_id, options).unwrap();
+            let address = endpoint.trim_start_matches("ws://").split('/').next();
+            let client = TcpStream::connect(address.unwrap()).unwrap();
+            observer.clients.lock().unwrap().push(client);
+            timeouts = Some(manager.stop_timeouts());
+            taken.extend(take_revoked(
+                &mut manager,
+                &[lease_id],
+                RevokeReason::PrincipalExit,
+            ));
+        }
+
+        finish_closing(
+            &audit_gate,
+            &SignContextRegistry::new(),
+            timeouts.unwrap(),
+            taken,
+        );
+        assert_eq!(*observer.cut_off.lock().unwrap(), [true, true]);
     }
 
     #[test]
