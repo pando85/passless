@@ -11,7 +11,7 @@ use crate::credential_protection::{
 use crate::human_prompts::{PromptHandle, desktop_prompts, lock_prompts};
 use crate::notification::NotificationResult;
 use crate::pin_storage::{PinStorage, lock_pin_storage};
-use crate::storage::{CredentialFilter, CredentialStorage, lock_shared_storage};
+use crate::storage::{CredentialFilter, CredentialStorage, credential_ref, lock_shared_storage};
 use crate::util::shell_quote;
 
 use passless_core::config::{PinConfig, PinEnforcement, SecurityConfig};
@@ -47,26 +47,6 @@ fn error_status_byte(error: SoftFido2Error) -> u8 {
     match error {
         SoftFido2Error::CtapError(code) => code,
         error => StatusCode::from(error) as u8,
-    }
-}
-
-/// Borrow every field of a stored credential for a storage write.
-pub(crate) fn credential_ref(credential: &Credential) -> CredentialRef<'_> {
-    CredentialRef {
-        id: &credential.id,
-        rp_id: &credential.rp.id,
-        rp_name: credential.rp.name.as_deref(),
-        user_id: &credential.user.id,
-        user_name: credential.user.name.as_deref(),
-        user_display_name: credential.user.display_name.as_deref(),
-        sign_count: &credential.sign_count,
-        alg: &credential.alg,
-        key: &credential.key,
-        created: &credential.created,
-        discoverable: &credential.discoverable,
-        cred_protect: credential.extensions.cred_protect.as_ref(),
-        backup_state: &credential.backup_state,
-        cred_random: credential.extensions.cred_random.as_ref(),
     }
 }
 

@@ -138,6 +138,16 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH="$GITHUB_WORKSPACE/target/agent-e2e-cache/ms-playwright" \
             node node_modules/playwright-core/cli.js install --with-deps chromium
 
+      - name: Install Vault (E2E-84)
+        env:
+          VERSION: 2.2.3
+          SHA256: 20510e55f84c231b78d216539fa0fc8e0116ce1e67ddd6b0f6d57eb730fc3216
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/vault.zip" "https://releases.hashicorp.com/vault/$VERSION/vault_${VERSION}_linux_amd64.zip"
+          echo "$SHA256  $RUNNER_TEMP/vault.zip" | sha256sum -c
+          sudo unzip -q "$RUNNER_TEMP/vault.zip" vault -d /usr/local/bin
+          vault version
+
       - name: Run agent E2E (CI subset)
         run: make test-agent-e2e
 

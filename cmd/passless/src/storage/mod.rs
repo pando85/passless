@@ -102,6 +102,31 @@ pub struct RelyingPartyMetadata {
     pub credential_count: usize,
 }
 
+/// Borrow every field of a stored credential for a storage write.
+pub(crate) fn credential_ref(credential: &soft_fido2::Credential) -> soft_fido2::CredentialRef<'_> {
+    soft_fido2::CredentialRef {
+        id: &credential.id,
+        rp_id: &credential.rp.id,
+        rp_name: credential.rp.name.as_deref(),
+        user_id: &credential.user.id,
+        user_name: credential.user.name.as_deref(),
+        user_display_name: credential.user.display_name.as_deref(),
+        sign_count: &credential.sign_count,
+        alg: &credential.alg,
+        key: &credential.key,
+        created: &credential.created,
+        discoverable: &credential.discoverable,
+        cred_protect: credential.extensions.cred_protect.as_ref(),
+        backup_state: &credential.backup_state,
+        cred_random: credential.extensions.cred_random.as_ref(),
+    }
+}
+
+/// The signature counter that follows `counter`: the one rule for every backend.
+fn following_counter(counter: u32) -> u32 {
+    counter.saturating_add(1)
+}
+
 /// Trait defining the storage interface for credentials
 ///
 /// Any storage backend must implement this trait.
@@ -117,6 +142,21 @@ pub trait CredentialStorage: Send + Sync {
 
     /// Store a new credential
     fn write(&mut self, cred: soft_fido2::CredentialRef) -> Result<()>;
+
+    /// Store the next signature counter of `credential`, which was read from this store, and return
+    /// it: the counter to sign with.
+    ///
+    /// A backend that others write to at the same time overrides this. The counter it returns can be
+    /// more than one above the counter of `credential`. It must fail if anything else of the
+    /// credential changed since, or if it cannot tell whether the counter was stored.
+    // Agent sign-ins only: soft-fido2 counts for the human path and calls `write`.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    fn next_counter(&mut self, credential: &soft_fido2::Credential) -> Result<u32> {
+        let mut updated = credential.clone();
+        updated.sign_count = following_counter(credential.sign_count);
+        self.write(credential_ref(&updated))?;
+        Ok(updated.sign_count)
+    }
 
     /// Delete a credential by ID
     fn delete(&mut self, id: &[u8]) -> Result<()>;
@@ -258,6 +298,10 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
         (**self).write(cred)
     }
 
+    fn next_counter(&mut self, credential: &soft_fido2::Credential) -> Result<u32> {
+        (**self).next_counter(credential)
+    }
+
     fn delete(&mut self, id: &[u8]) -> Result<()> {
         (**self).delete(id)
     }
@@ -304,5 +348,31 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 
     fn lock(&mut self) {
         (**self).lock()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_next_counter_writes_one_more_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStorageAdapter::new(dir.path().to_path_buf()).unwrap();
+        let mut store: Box<dyn CredentialStorage> = Box::new(store);
+        let mut original = local::tests::credential(1);
+        original.sign_count = 6;
+        store.write(credential_ref(&original)).unwrap();
+        for expected in [7, 8] {
+            let read = store.read(&original.id).unwrap();
+            assert_eq!(
+                CredentialStorage::next_counter(&mut store, &read).unwrap(),
+                expected
+            );
+        }
+        let stored = store.read(&original.id).unwrap();
+        original.sign_count = 8;
+        assert!(Credential::from_soft_fido2(&stored) == Credential::from_soft_fido2(&original));
+        assert_eq!(following_counter(u32::MAX), u32::MAX);
     }
 }
