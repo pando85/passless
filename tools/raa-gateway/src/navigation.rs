@@ -276,9 +276,14 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
+/// Azure's platform (VM agent, DNS, health probes): only its machines reach it, but it is in a public
+/// range. <https://learn.microsoft.com/azure/virtual-network/what-is-ip-address-168-63-129-16>
+const AZURE_PLATFORM: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
+
 /// Networks that are not part of the public Internet: private use, shared address space, protocol
-/// assignments, benchmarking, multicast, reserved, unique local, site-local and local NAT64. Some
-/// clusters number their pods from the less usual ones.
+/// assignments, benchmarking, multicast, reserved, unique local, site-local and local NAT64; and
+/// [`AZURE_PLATFORM`]. Some clusters number their pods from the less usual ones. The metadata services
+/// of other clouds are in these networks or link-local.
 fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
@@ -288,6 +293,7 @@ fn is_private(ip: IpAddr) -> bool {
                 || [a, b, c] == [192, 0, 0]
                 || (a == 198 && (b & 0xfe) == 18)
                 || a >= 224
+                || ip == AZURE_PLATFORM
         }
         IpAddr::V6(ip) => {
             let [a, b, c, ..] = ip.segments();
@@ -357,6 +363,37 @@ mod tests {
             "http://198.20.0.1/",
             "http://223.255.255.255/",
         ] {
+            assert_eq!(check_url(url), Ok(()), "{url}");
+        }
+    }
+
+    #[test]
+    fn refuses_the_platform_addresses_of_clouds() {
+        for url in [
+            // Azure
+            "http://168.63.129.16/?comp=versions",
+            "http://2822734096/",
+            "http://[::ffff:168.63.129.16]/",
+            "http://[64:ff9b::168.63.129.16]/",
+            "http://[2002:a83f:8110::]/",
+            // Alibaba Cloud
+            "http://100.100.100.200/",
+            // AWS, Google Cloud and Oracle Cloud over IPv6
+            "http://[fd00:ec2::254]/",
+            "http://[fd20:ce::254]/",
+            "http://[fd00:c1::a9fe:a9fe]/",
+        ] {
+            assert_eq!(check_url(url), Err(UrlRefusal::Private), "{url}");
+        }
+        for url in [
+            "http://169.254.169.254/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[2002:a9fe:a9fe::]/",
+        ] {
+            assert_eq!(check_url(url), Err(UrlRefusal::LocalHost), "{url}");
+        }
+        for url in ["http://168.63.129.15/", "http://168.63.129.17/"] {
             assert_eq!(check_url(url), Ok(()), "{url}");
         }
     }
