@@ -10,6 +10,7 @@ pub mod audit;
 pub mod backoff;
 pub mod config;
 pub mod handle;
+mod logfile;
 pub mod navigation;
 pub mod oidc;
 pub mod ready;
