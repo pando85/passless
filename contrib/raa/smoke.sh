@@ -147,11 +147,12 @@ say "audit"
 docker exec "$raa" cat /data/gateway-audit.jsonl
 docker exec "$raa" passless agent-admin audit verify 2>&1 | tail -n 3 || true
 
-# Both processes write there, and nothing else does. The last records are out when the container stops.
+# Both processes write there, and nothing else does. The last records are out when the
+# container stops, within the 10 s that Compose gives it.
 say "audit on standard output"
 records=$(docker exec "$raa" passless agent-admin --output json audit status | node -p 'JSON.parse(fs.readFileSync(0)).data.entry_count')
 docker exec "$raa" cat /data/gateway-audit.jsonl >"$work/gateway-audit.jsonl"
-docker stop -t 30 "$raa" >/dev/null
+docker stop -t 10 "$raa" >/dev/null
 docker logs "$raa" 2>/dev/null >"$work/stdout.log"
 if grep -vE '^\{"audit":"(daemon|gateway)","pod":"smoke-pod",' "$work/stdout.log"; then
 	echo "unexpected: other lines on standard output" >&2

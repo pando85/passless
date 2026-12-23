@@ -157,8 +157,9 @@ each configuration file (in `config.toml` above the first `[table]`), or `PASSLE
 - **Standard output has only these lines; messages for people are on standard error.** Every line is a JSON
   object that starts with `audit`, the process that wrote it (`daemon` or `gateway`), and `pod`, the pod's or
   container's name. In a collector that mixes both streams, keep the lines that start with `{"audit":"`.
-- **The files stay authoritative.** Nothing is signed without a record in the daemon's file. Standard output
-  delays neither a signature nor a request: when it blocks, up to 4 MiB wait in memory and later lines are
+- **The files stay authoritative.** Nothing is signed without a record in the daemon's file, and the
+  daemon writes a line only for a record that its file has. The gateway also writes the line when its file could
+  not be written. Standard output delays neither a signature nor a request: when it blocks, up to 4 MiB wait in memory and later lines are
   dropped. A line with `dropped` then says how many, once the output goes on; `passless agent-admin audit
   status` shows the daemon's total (`stdout_dropped`).
 - **Lines can be lost** that way, on their way to the collector, or with a node that dies. Where the files do
@@ -173,6 +174,9 @@ The daemon's lines carry its hash chain, so what was collected can be [verified]
 ```bash
 docker compose logs raa | docker compose exec -T raa passless agent-admin --output plain audit verify-lines
 ```
+
+The check holds the lines in memory. For large logs run it elsewhere, not in the container that serves agents:
+`docker run --rm -i --network none <image> passless agent-admin --output plain audit verify-lines <collected.log`.
 
 ## Headless means fail-closed
 

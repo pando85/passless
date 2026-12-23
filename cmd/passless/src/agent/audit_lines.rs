@@ -12,13 +12,15 @@ use passless_core::audit_stdout::{AuditStdout, Dropped, MAX_LINE, escaped_prefix
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const CHAIN_ID_LEN: usize = 16;
 const DAEMON_STOP: &str = "daemon.stop";
+/// Longest input line that is looked at: one of ours, and what a collector may add to it.
+const MAX_INPUT_LINE: u64 = 256 * 1024;
 /// How every line of the daemon starts, wherever a collector puts it in a line of its own.
 const DAEMON_LINE: &str = "{\"audit\":\"daemon\"";
 
@@ -89,7 +91,8 @@ pub(super) fn to_lines(
     Ok(lines)
 }
 
-/// Records that are not in the input, between two that are or where the daemon says so.
+/// Records that are not in the input: between two that are, with only some of their parts there, or
+/// reported as dropped by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Gap {
     pub first_sequence: u64,
@@ -100,7 +103,7 @@ pub struct Gap {
 
 impl Gap {
     pub fn records(&self) -> u64 {
-        self.last_sequence - self.first_sequence + 1
+        count(self.first_sequence, self.last_sequence)
     }
 }
 
@@ -109,7 +112,7 @@ pub struct ChainReport {
     pub chain: String,
     pub pods: BTreeSet<String>,
     pub records: u64,
-    /// More than 1: the input does not have the chain's start.
+    /// Of the first record that is whole.
     pub first_sequence: u64,
     pub last_sequence: u64,
     pub last_wall_time_ms: u64,
@@ -128,7 +131,7 @@ pub struct ChainReport {
 pub struct LinesReport {
     /// No record is altered and no line damaged.
     pub integrity_ok: bool,
-    /// No record is missing between the first and the last one of each chain.
+    /// No record is missing between the first and the last one that the input tells of, in each chain.
     pub complete: bool,
     /// Lines of the daemon that cannot be read.
     pub damaged_lines: u64,
@@ -155,8 +158,14 @@ impl fmt::Display for LinesReport {
 
 impl fmt::Display for ChainReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let pods: Vec<_> = self.pods.iter().map(String::as_str).collect();
-        writeln!(f, "chain {} (pods: {})", self.chain, pods.join(", "))?;
+        // The only text from the input: it must not add lines or control the terminal.
+        let pods: Vec<_> = self
+            .pods
+            .iter()
+            .map(|pod| pod.escape_debug().to_string())
+            .collect();
+        let chain = self.chain.escape_debug();
+        writeln!(f, "chain {chain} (pods: {})", pods.join(", "))?;
         writeln!(
             f,
             "  records: {}, from sequence {} to {}",
@@ -173,11 +182,16 @@ impl ChainReport {
     /// What the result means, for people.
     fn explain(&self) -> Vec<String> {
         let mut notes = Vec::new();
-        if self.first_sequence > 1 {
+        let start = match self.gaps.first() {
+            Some(gap) if self.records == 0 => gap.first_sequence,
+            Some(gap) => gap.first_sequence.min(self.first_sequence),
+            None => self.first_sequence,
+        };
+        if start > 1 {
             notes.push(format!(
                 "start: records 1 to {} are not in the input. Normal if the collector no longer keeps \
                  them, or audit_stdout was turned on later.",
-                self.first_sequence - 1
+                start - 1
             ));
         }
         if !self.altered.is_empty() {
@@ -260,11 +274,25 @@ pub struct CollectedLines {
 impl CollectedLines {
     pub fn read(&mut self, mut input: impl BufRead) -> io::Result<()> {
         let mut line = Vec::new();
-        while input.read_until(b'\n', &mut line)? > 0 {
-            self.add(String::from_utf8_lossy(&line).trim());
+        loop {
             line.clear();
+            if input
+                .by_ref()
+                .take(MAX_INPUT_LINE)
+                .read_until(b'\n', &mut line)?
+                == 0
+            {
+                return Ok(());
+            }
+            let text = String::from_utf8_lossy(&line);
+            if line.len() as u64 == MAX_INPUT_LINE && !line.ends_with(b"\n") {
+                // Too long for one of ours.
+                self.damaged += u64::from(text.contains(DAEMON_LINE));
+                input.skip_until(b'\n')?;
+            } else {
+                self.add(text.trim());
+            }
         }
-        Ok(())
     }
 
     fn add(&mut self, text: &str) {
@@ -346,11 +374,21 @@ impl CollectedLines {
 impl Chain {
     /// `None` when there is nothing of this chain, not even a report of what was dropped.
     fn report(&self, id: &str) -> Option<ChainReport> {
+        // What is known to exist: every record with a line here, whole or not, and what the daemon
+        // reported as dropped. Outside of it the lines cannot show that some are missing.
+        let sequences = || self.records.keys().map(|(sequence, _)| *sequence);
+        let dropped = self.dropped_ranges();
+        let lowest = dropped.first().map(|(first, _)| *first);
+        let lowest = lowest.into_iter().chain(sequences()).min()?;
+        let highest = dropped.last().map(|(_, last)| *last);
+        let highest = highest.into_iter().chain(sequences()).max()?;
+
         let mut altered = BTreeSet::new();
         let mut gaps = Vec::new();
         let mut first = None;
         let mut last: Option<(&Collected, String)> = None;
         let mut records = 0;
+        let mut expected = lowest;
         for record in self.records.values() {
             // A record without all its parts is a missing one.
             let Some(payload) = record.payload() else {
@@ -362,8 +400,8 @@ impl Chain {
             let previous = last.as_ref().map(|(previous, _)| &previous.line);
             let follows = match previous {
                 Some(previous) if previous.sequence == sequence => false,
-                Some(previous) if sequence - previous.sequence > 1 => {
-                    gaps.push(self.gap(previous.sequence + 1, sequence - 1));
+                _ if sequence > expected => {
+                    gaps.push(gap(&dropped, expected, sequence - 1));
                     true
                 }
                 Some(previous) => previous.hash == record.line.previous_hash,
@@ -376,29 +414,12 @@ impl Chain {
             if !follows || !record.hash_matches(&payload) {
                 altered.insert(sequence);
             }
+            expected = sequence.saturating_add(1);
             last = Some((record, payload));
         }
-
         let end = last.as_ref().map(|(record, _)| record.line.sequence);
-        let dropped = self.dropped.iter().map(|(_, dropped)| *dropped).max();
-        let incomplete = self.records.keys().map(|(sequence, _)| *sequence).max();
-        // After the last record, only what the daemon itself says can show that some are missing.
-        if let Some(known) = dropped.max(incomplete)
-            && end.is_none_or(|end| known > end)
-        {
-            let from = match end {
-                Some(end) => end + 1,
-                None => self
-                    .dropped
-                    .iter()
-                    .map(|(first, _)| *first)
-                    .chain(self.records.keys().map(|(sequence, _)| *sequence))
-                    .min()?,
-            };
-            gaps.push(self.gap(from, known));
-        }
-        if records == 0 && gaps.is_empty() {
-            return None;
+        if end.is_none_or(|end| highest > end) {
+            gaps.push(gap(&dropped, expected, highest));
         }
 
         let mut report = ChainReport {
@@ -422,23 +443,37 @@ impl Chain {
         Some(report)
     }
 
-    fn gap(&self, first: u64, last: u64) -> Gap {
-        let mut reported_dropped = 0;
-        let mut from = first;
-        for (dropped_first, dropped_last) in &self.dropped {
-            let start = from.max(*dropped_first);
-            let end = last.min(*dropped_last);
-            if start <= end {
-                reported_dropped += end - start + 1;
-                from = end + 1;
+    /// `dropped` without overlaps, in order.
+    fn dropped_ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (first, last) in &self.dropped {
+            match ranges.last_mut() {
+                Some(range) if *first <= range.1 => range.1 = range.1.max(*last),
+                _ => ranges.push((*first, *last)),
             }
         }
-        Gap {
-            first_sequence: first,
-            last_sequence: last,
-            reported_dropped,
-        }
+        ranges
     }
+}
+
+/// The gap from `first` to `last`, and how much of it is in the ordered ranges `dropped`.
+fn gap(dropped: &[(u64, u64)], first: u64, last: u64) -> Gap {
+    let start = dropped.partition_point(|range| range.1 < first);
+    let reported_dropped = dropped[start..]
+        .iter()
+        .take_while(|range| range.0 <= last)
+        .map(|range| count(range.0.max(first), range.1.min(last)))
+        .fold(0, u64::saturating_add);
+    Gap {
+        first_sequence: first,
+        last_sequence: last,
+        reported_dropped,
+    }
+}
+
+/// The numbers from `first` to `last`. Saturating: the input may claim any.
+fn count(first: u64, last: u64) -> u64 {
+    (last - first).saturating_add(1)
 }
 
 #[cfg(test)]
@@ -622,6 +657,76 @@ mod tests {
         assert!(
             text.contains("no stop of the daemon after sequence 9"),
             "{text}"
+        );
+    }
+
+    fn dropped(chain: &str, first: u64, last: u64) -> String {
+        format!(
+            "{{\"audit\":\"daemon\",\"pod\":\"pod-1\",\"dropped\":1,\"dropped_total\":1,\
+             \"chain\":\"{chain}\",\"first_sequence\":{first},\"last_sequence\":{last}}}\n"
+        )
+    }
+
+    #[test]
+    fn what_is_lost_before_the_first_whole_record_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let text = run(&dir.path().join("a"), "pod-1", 5);
+        let chain = verify(&text).chains[0].chain.clone();
+        let rest = without(&text, &[1, 2, 3]);
+        let missing = |text: &str| {
+            let report = verify(text);
+            assert!(report.integrity_ok && !report.complete, "{report}");
+            assert!(!report.to_string().contains("start:"), "{report}");
+            report.chains[0].gaps.clone()
+        };
+        let gap = |first_sequence, last_sequence, reported_dropped| Gap {
+            first_sequence,
+            last_sequence,
+            reported_dropped,
+        };
+        let line = dropped(&chain, 1, 3);
+        assert_eq!(missing(&format!("{line}{rest}")), [gap(1, 3, 3)]);
+        assert_eq!(missing(&line), [gap(1, 3, 3)]);
+
+        // One part of two of the first record.
+        let mut part: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        part["part"] = 1.into();
+        part["parts"] = 2.into();
+        assert_eq!(missing(&format!("{part}\n{rest}")), [gap(1, 3, 0)]);
+        // Without either, the input just starts later.
+        assert!(verify(&rest).complete);
+    }
+
+    #[test]
+    fn hostile_input_neither_panics_nor_fakes_output() {
+        let dir = TempDir::new().unwrap();
+        let text = run(&dir.path().join("a"), "pod-1", 2);
+        let chain = verify(&text).chains[0].chain.clone();
+        let max = u64::MAX;
+        let ranges = [(0, max), (max, max), (2, 9), (5, 6), (8, 12)];
+        let ranges: String = ranges
+            .iter()
+            .map(|(first, last)| dropped(&chain, *first, *last))
+            .collect();
+        let last = text.lines().next_back().unwrap();
+        let last = last.replace("\"sequence\":3", &format!("\"sequence\":{max}"));
+        let report = verify(&format!("{text}{ranges}{last}\n"));
+        assert!(!report.integrity_ok && !report.complete);
+        assert_eq!(report.chains[0].gaps.last().unwrap().last_sequence, max - 1);
+        let report = verify(&dropped(&chain, 0, max));
+        assert_eq!(report.chains[0].gaps[0].records(), max);
+
+        let named = text.replace("pod-1", "x\\nintegrity_ok: true\\u001b[2J");
+        let shown = verify(&named).to_string();
+        assert_eq!(shown.matches("\nintegrity_ok").count(), 1, "{shown}");
+        assert!(!shown.contains('\u{1b}'));
+
+        let long = "x".repeat(2 * MAX_INPUT_LINE as usize);
+        let report = verify(&format!("{long}\n{text}{long}\n"));
+        assert!(report.integrity_ok && report.complete);
+        assert_eq!(
+            verify(&format!("{text}{DAEMON_LINE}{long}\n")).damaged_lines,
+            1
         );
     }
 
