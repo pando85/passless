@@ -118,7 +118,7 @@ itself.
   and browser memory. A user at the limit is refused without affecting the others.
 - **Audit per user:** the daemon's audit can be queried and exported by external principal, and the
   gateway logs the same principal, so one user's activity can be handed out without the others'.
-- `/healthz` for liveness; a readiness check that includes the daemon and the credential backend.
+- `/healthz` for liveness; `/readyz` for readiness ([V2-F3](#v2-f3-upgrades-without-cutting-sessions)).
 - **Prometheus metrics** (phase 9a), at `/metrics` on a port of its own, off by default, so that whoever
   reaches the MCP endpoint does not reach them:
   - gateway: live sessions and their limits, session starts and ends by reason, authentication failures
@@ -231,7 +231,8 @@ decides where the handle travels.
   is left then ends in parallel. With one pod the default is 0: the new pod waits for the old one, so draining
   would be an outage. If the daemon dies, the gateway stops at once.
 - **`/readyz`:** the daemon answers, the gateway is not draining, and it has had each identity provider's keys
-  once. Not whether Vault or the provider answer now: an outage would take every pod out together.
+  once. Not whether Vault or the provider answer now: an outage would take every pod out together. The keys do
+  not count while there are static tokens. Done, except for draining.
 - **Chart:** `replicaCount`, `RollingUpdate`, `PodDisruptionBudget`, spread over nodes, a grace period derived
   from the drain limit. Refused at install unless users come from `oidc`, passkeys are in Vault, and the peer
   certificate and key are set. `/data` is an `emptyDir`.

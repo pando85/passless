@@ -173,7 +173,7 @@ start_raa() {
 	port=$(docker port "$name" 8080/tcp | head -n1 | sed 's/.*://')
 	for _ in $(seq 1 200); do
 		[ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || die "$name exited"
-		if curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 \
+		if curl -fsS "http://127.0.0.1:$port/readyz" >/dev/null 2>&1 \
 			&& docker logs "$name" 2>&1 | grep -q 'Agents-only daemon is running'; then
 			docker logs "$name" 2>&1 | grep -E 'raa-entrypoint|WARN|ERROR' | sed "s/^/[$name] /" >&2
 			docker exec "$name" raa-gateway token create --id smoke --profile remote >"$work/$name.token"

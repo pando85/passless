@@ -3,7 +3,7 @@
 # https://raa.localhost with a certificate from its own CA, and the test relying party of smoke.sh
 # on the compose network (https://rp-a.test for the container's browser). Through Caddy:
 #
-#   1. HTTP redirects to HTTPS; /healthz answers.
+#   1. HTTP redirects to HTTPS; /healthz and /readyz answer.
 #   2. No token and a wrong token get 401, a foreign Origin gets 403. The gateway audit records an
 #      authentication failure with the client's address (from Caddy's X-Forwarded-For, Caddy being
 #      the trusted proxy), not Caddy's, and not an X-Forwarded-For the client forged.
@@ -163,7 +163,7 @@ start_stack() {
 		if [ ! -s "$caddy_ca" ]; then
 			dc cp caddy:/data/caddy/pki/authorities/local/root.crt "$caddy_ca" >/dev/null 2>&1 || true
 		fi
-		if [ -s "$caddy_ca" ] && curl_raa -fsS "https://$domain:$https_port/healthz" >/dev/null 2>&1 \
+		if [ -s "$caddy_ca" ] && curl_raa -fsS "https://$domain:$https_port/readyz" >/dev/null 2>&1 \
 			&& dc logs raa 2>&1 | grep -q 'Agents-only daemon is running'; then
 			dc logs raa 2>&1 | grep -E 'raa-entrypoint|listening on|WARN|ERROR' | grep -v dbus | head -n 20 || true
 			echo "ready: https://$domain:$https_port (Caddy's CA: $caddy_ca)"
@@ -224,7 +224,8 @@ stage_local() {
 	[[ $code == 30[18]\ https://$domain/mcp ]] || die "HTTP: expected a redirect to https://$domain/mcp, got '$code'"
 	echo "ok: HTTP redirects to HTTPS ($code)"
 	[ "$(status_of "https://$domain:$https_port/healthz")" = 200 ] || die "/healthz through Caddy"
-	echo "ok: /healthz through Caddy over HTTPS"
+	[ "$(status_of "https://$domain:$https_port/readyz")" = 200 ] || die "/readyz through Caddy"
+	echo "ok: /healthz and /readyz through Caddy over HTTPS"
 	code=$(status_of -X POST -H 'content-type: application/json' --data "$init_body" "https://$domain:$https_port/mcp")
 	[ "$code" = 401 ] || die "no token: expected 401, got $code"
 	echo "ok: initialize without a token: 401"

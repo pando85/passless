@@ -210,7 +210,7 @@ start_raa() {
 		-v "$work/config.toml:/etc/passless/config.toml:ro" \
 		-v "$work/gateway.toml:/etc/raa-gateway/config.toml:ro" \
 		-e PASSLESS_ENCRYPTION_KEY="$key" "$image" >/dev/null
-	wait_for "the RAA container" curl -fsS "$RAA_URL/healthz"
+	wait_for "the RAA container" curl -fsS "$RAA_URL/readyz"
 }
 drive() {
 	MCP_URL=http://127.0.0.1:$(port agentgateway 3000)/passless/mcp RAA_URL=$RAA_URL/mcp \
