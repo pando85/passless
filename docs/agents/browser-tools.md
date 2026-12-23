@@ -252,6 +252,33 @@ chrome-devtools-mcp has no such tool; an agent using it, or any agent with a she
 agent's principal session). While a call waits for you, the wrapper's other requests to the daemon
 (starting or restarting the browser) wait behind it.
 
+### Reading signed-in pages
+
+With a Firecrawl server configured, the wrapper adds the `passless_scrape` tool: the agent signs in with
+its passkey in the managed browser as usual, then reads pages of that site as clean Markdown.
+
+```toml
+[agents.firecrawl]
+url = "http://127.0.0.1:3002"
+sites = ["example.com"]
+```
+
+Restart the MCP client once so that it lists the tool; no flag is needed. The tool takes `url` (`https`)
+and `only_main_content` (default true). The wrapper takes the cookies the browser would send to that URL
+and passes them to Firecrawl with the request; the result holds the page's URL, title, status and text,
+never a cookie.
+
+- **Firecrawl holds a working login while it fetches the page.** Use a server you run and trust. Its
+  Playwright service logs request headers, cookies included: filter that log as
+  [compose.firecrawl.yaml](../../contrib/raa/compose.firecrawl.yaml) does, or treat it as a secret.
+- The request asks for `zeroDataRetention`, so Firecrawl's hosted service refuses it unless your plan
+  includes that.
+- Sites that keep the login outside cookies (local storage, device-bound sessions) show their sign-in
+  page; read those with the browser tools.
+- Playwright MCP only: chrome-devtools-mcp has no such tool.
+- A local agent in port mode already controls the browser, so `sites` limits what this tool does, not
+  what that agent could do. Behind the [MCP gateway](../raa/README.md) it is a real limit.
+
 ## chrome-devtools-mcp
 
 ```bash

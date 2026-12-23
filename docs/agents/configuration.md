@@ -39,6 +39,19 @@ is answered `busy` (the page sees `NotAllowedError`), never dropped: `max_concur
 (default 32), `max_requests_per_profile` (16), `max_requests_per_session` (8),
 `max_requests_per_connection` (8), each 1 to 1024.
 
+`[agents.firecrawl]` lets agents read pages behind a sign-in as Markdown, through a Firecrawl server
+that receives the session cookies ([Reading signed-in pages](browser-tools.md#reading-signed-in-pages)).
+It is read by the MCP wrapper, on every call; a change of `sites` needs no restart.
+
+| Field | Meaning |
+|---|---|
+| `url` | Base URL of the Firecrawl REST API, not of its MCP server. `https`, or `http` for a private address, a container name or a cluster-internal name. |
+| `sites` | Domains whose session may be sent there, each with its subdomains. No `*`. The profile also needs a rule for the site whose `authenticate` is not `deny`. |
+| `timeout` | Seconds one page may take (1 to 300, default 60). |
+
+The API key, when the server wants one, comes from the environment of `passless agent mcp`:
+`PASSLESS_FIRECRAWL_API_KEY`. The MCP server and the browser do not inherit it.
+
 ## Profiles
 
 ```toml

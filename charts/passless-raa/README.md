@@ -69,6 +69,33 @@ rules:
     authenticate: allow
 ```
 
+## Reading signed-in pages with Firecrawl
+
+`firecrawl.url` and `firecrawl.sites` add a tool that returns pages behind a login as Markdown, read by a
+Firecrawl you already run. It gets the session's cookies: read about
+[its logs](https://github.com/pando85/passless/blob/master/docs/raa/firecrawl.md#a-firecrawl-you-already-run)
+first.
+
+```yaml
+firecrawl:
+  enabled: true
+  url: http://firecrawl-api.firecrawl.svc:3002
+  sites: [example.com]
+networkPolicy:
+  enabled: true
+  extraEgress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: firecrawl
+          podSelector:
+            matchLabels:
+              app: firecrawl-api
+      ports:
+        - port: 3002     # the pod's port
+          protocol: TCP
+```
+
 ## Exposing it
 
 The gateway speaks plain HTTP. Keep it inside the cluster behind an MCP gateway, or expose it over TLS with

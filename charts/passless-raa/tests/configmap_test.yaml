@@ -27,6 +27,10 @@ tests:
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."alice".storage.vault\]'}
       - matchRegex: {path: 'data["config.toml"]', pattern: 'namespace = "agents"'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: 'storage.local'}
+  - it: Sends the sessions of the listed sites to Firecrawl
+    values: [values/all.yaml]
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.firecrawl\]\nurl = "http://firecrawl-api.firecrawl.svc:3002"\nsites = \["example.com"\]\ntimeout = 60\n'}
   - it: Uses the password store as it is
     set:
       encryption.existingSecret: ""

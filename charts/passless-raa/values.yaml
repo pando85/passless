@@ -95,6 +95,24 @@ pass:
   ## The passkeys' directory in the store
   path: fido2
 
+## Let agents read pages behind a login as Markdown, through a Firecrawl that you already run: they sign in
+## with the browser, then call the tool `passless_scrape`. Firecrawl gets the session's cookies, the agent
+## does not. See `networkPolicy.extraEgress` for one inside the cluster.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/firecrawl.md
+firecrawl:
+  enabled: false
+  ## Its REST API, not its MCP server: https://, or http:// inside the cluster, e.g.
+  ## http://firecrawl-api.firecrawl.svc:3002
+  url: ""
+  ## Domains whose session may be sent there, each with its subdomains. No "*". The user also needs a rule
+  ## that lets them sign in there.
+  sites: []
+  ## Secret with the API key, if it wants one
+  existingSecret: ""
+  key: api-key
+  ## Seconds that one page may take, up to 300
+  timeout: 60
+
 ## The gateway: the MCP endpoint that agents connect to. It authenticates them and gives each session its
 ## own browser. Everything it runs is in the image.
 gateway:
@@ -124,7 +142,7 @@ passless:
   extraConfig: ""
 
 ## Use your own ConfigMap with the keys config.toml and gateway.toml instead of the generated one. The
-## values `users`, `rules`, `oidc`, `vault.*`, `gateway` and `passless` are then ignored.
+## values `users`, `rules`, `oidc`, `vault`, `firecrawl`, `gateway` and `passless` are then ignored.
 existingConfigMap: ""
 
 ## CA certificates (PEM bundle) for the identity provider and Vault, instead of the system's. The
@@ -244,6 +262,16 @@ networkPolicy:
   ## Further egress rules, for services inside the cluster such as an identity provider or Vault. Use the
   ## port of the pod, not of the Service. The browser can reach them too: agents can open their pages.
   extraEgress: []
+  # - to:
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: firecrawl
+  #       podSelector:
+  #         matchLabels:
+  #           app: firecrawl-api
+  #   ports:
+  #     - port: 3002
+  #       protocol: TCP
   # - to:
   #     - namespaceSelector:
   #         matchLabels:

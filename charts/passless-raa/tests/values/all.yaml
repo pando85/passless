@@ -42,3 +42,8 @@ networkPolicy:
   extraEgress:
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault}}}]
       ports: [{port: 8200, protocol: TCP}]
+firecrawl:
+  enabled: true
+  url: http://firecrawl-api.firecrawl.svc:3002
+  sites: [example.com]
+  existingSecret: firecrawl

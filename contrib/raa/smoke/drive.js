@@ -11,7 +11,8 @@
 // RP_STATE_URL   the RP's /api/state as reachable from here, e.g. https://127.0.0.1:8443/api/state
 // RP_CA          CA certificate (PEM) the RP's certificate chains to
 // RP_ID          RP ID (TLS server name for RP_STATE_URL)
-// DRIVE_STEPS    optional: what to do, in order, e.g. `signin` (default `register,signin`)
+// DRIVE_STEPS    optional: what to do, in order, e.g. `signin` (default `register,signin`). `scrape`, after a
+//                sign-in, reads the RP's private page through Firecrawl (`passless_scrape`)
 //
 // Afterwards the RP must have verified every ceremony it saw (on this or an earlier run against the
 // same RP), with one registered credential, each sign-in with that credential and a sign counter
@@ -33,7 +34,7 @@ const RP_CA = fs.readFileSync(env('RP_CA'));
 const RP_ID = env('RP_ID');
 const USERNAME = 'alice';
 const STEPS = (process.env.DRIVE_STEPS || 'register,signin').split(',');
-if (STEPS.some(s => s !== 'register' && s !== 'signin')) throw new Error(`DRIVE_STEPS: ${STEPS}`);
+if (STEPS.some(s => !['register', 'signin', 'scrape'].includes(s))) throw new Error(`DRIVE_STEPS: ${STEPS}`);
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const log = (...args) => console.log('[drive]', ...args);
@@ -139,6 +140,11 @@ async function main() {
 
   const before = await rpState();
   for (const step of STEPS) {
+    if (step === 'scrape') {
+      const page = text(await call('passless_scrape', { url: `${RP_ORIGIN}/private` }));
+      check(page.includes(`Private page of ${USERNAME}`), `passless_scrape returned the private page (${JSON.stringify(page)})`);
+      continue;
+    }
     const page = text(await call('browser_snapshot'));
     await call('browser_type', { element: 'Username', target: ref(page, 'textbox', 'Username'), text: USERNAME });
     if (step === 'register') {

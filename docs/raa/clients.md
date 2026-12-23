@@ -60,6 +60,9 @@ Chromium and the same passkey rules; they differ in tools.
 | Pages | the current tab | every call names a `pageId` (from `list_pages`) |
 | Use it for | the default; what the image's smoke tests sign in with | clients and prompts written for chrome-devtools-mcp |
 
+With Firecrawl configured, `playwright` sessions also have `passless_scrape`, which reads a signed-in page
+as Markdown ([guide](firecrawl.md)).
+
 Script evaluation, network and console inspection and file access are not available on either
 ([allowlists](../../tools/raa-gateway/README.md#servers-and-allowlists)). A refused tool returns an
 error and an audit `refusal`. So does a navigation to a URL that is not `http` or `https`, or

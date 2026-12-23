@@ -43,6 +43,11 @@ tests:
       - contains: {path: 'spec.template.spec.containers[0].env', content: {name: SSL_CERT_FILE, value: /etc/passless-ca/ca.crt}}
       - equal: {path: 'spec.template.spec.containers[0].securityContext.seccompProfile', value: {type: Localhost, localhostProfile: passless-raa/seccomp.json}}
       - equal: {path: metadata.labels.team, value: agents}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PASSLESS_FIRECRAWL_API_KEY
+            valueFrom: {secretKeyRef: {name: firecrawl, key: api-key}}
   - it: Mounts the password store's keys
     template: templates/deployment.yaml
     set:

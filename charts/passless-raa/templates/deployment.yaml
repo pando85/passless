@@ -81,6 +81,13 @@ spec:
                   key: {{ . }}
             {{- end }}
             {{- end }}
+            {{- if and .Values.firecrawl.enabled .Values.firecrawl.existingSecret }}
+            - name: PASSLESS_FIRECRAWL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.firecrawl.existingSecret }}
+                  key: {{ .Values.firecrawl.key }}
+            {{- end }}
             {{- if .Values.caBundle.configMap }}
             - name: SSL_CERT_FILE
               value: /etc/passless-ca/{{ .Values.caBundle.key }}

@@ -235,6 +235,9 @@ gateway's environment reduced to its allowlist.
 E2E-79 (RAA V1 security review): against the real Playwright MCP, requests other than ping, tools/list and tools/call
 get -32601, other notifications than `notifications/initialized` are dropped, client responses get 400, each audited as a
 refusal; an `initialize` advertising roots, sampling and elicitation still opens a working session.
+E2E-81 (ADR 0015, Firecrawl): with `[agents.firecrawl]` the gateway lists `passless_scrape`; it is refused before a sign-in,
+at a site outside `sites` and at local URLs without a request to Firecrawl; after a passkey sign-in it returns the private
+page, and the session cookie reaches Firecrawl only, never the result, the gateway's log or its audit.
 
 ## Expected failures
 

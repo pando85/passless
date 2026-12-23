@@ -45,6 +45,12 @@ tests:
   - it: Refuses to create passkeys at every site
     set: {rules: [{rpId: "*", authenticate: allow, register: allow}]}
     asserts: [{failedTemplate: {errorPattern: "cannot have register=allow"}}]
+  - it: Needs the sites whose sessions Firecrawl may get
+    set: {firecrawl: {enabled: true, url: "http://firecrawl-api.firecrawl.svc:3002"}}
+    asserts: [{failedTemplate: {errorPattern: "firecrawl.sites"}}]
+  - it: Refuses to send every session to Firecrawl
+    set: {firecrawl: {enabled: true, url: "http://firecrawl-api.firecrawl.svc:3002", sites: ["*"]}}
+    asserts: [{failedTemplate: {errorPattern: "sites"}}]
   - it: Refuses unknown values
     set: {gateway.idleTimout: 5}
     asserts: [{failedTemplate: {errorPattern: "idleTimout"}}]

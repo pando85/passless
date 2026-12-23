@@ -62,6 +62,14 @@ share a name, the `credential_ref`. Choose the account the user asked for; if yo
 ask the user in the chat instead of guessing. The choice lasts for your session; the user's prompt, when
 there is one, names the account.
 
+## Reading pages behind the login
+
+If your tools include `passless_scrape`, use it to read signed-in pages: sign in with the browser first,
+then call it with the page's `url`. It returns the text as Markdown, shorter than a snapshot. Use the
+browser tools to click or type. If it says there is no session, or the text is a sign-in page, sign in again
+in the browser; if that does not help, read the page with `browser_snapshot`. If it says the site is not in
+the operator's list, do not work around it: use the browser or tell the user.
+
 ## What you will see
 
 - **Allowed** (rule `allow`): the site logs you in. This is the normal case for sites the operator trusts.

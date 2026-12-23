@@ -86,8 +86,9 @@ command line; a name without `SERVER:` belongs to the default server.
 
 ## Servers and allowlists
 
-- `playwright`: navigation, snapshots, input, tabs, dialogs, screenshots and
-  `passless_request_access`. Not `browser_evaluate`, `browser_run_code`, file upload, network or
+- `playwright`: navigation, snapshots, input, tabs, dialogs, screenshots,
+  `passless_request_access` and `passless_scrape` (listed when `[agents.firecrawl]` is configured:
+  [reading pages with Firecrawl](../../docs/raa/firecrawl.md)). Not `browser_evaluate`, `browser_run_code`, file upload, network or
   console inspection. Arguments that name a file on the gateway host (`filename` of
   `browser_take_screenshot`, `browser_snapshot` and the other tools that save or load a file,
   `paths` of `browser_file_upload` and `browser_drop`) are refused and hidden from the tool
@@ -103,7 +104,7 @@ command line; a name without `SERVER:` belongs to the default server.
   (writes on the gateway host) are refused and hidden from the tool schemas, whatever the
   allowlist.
 
-Navigation URLs (`browser_navigate.url`, `browser_tabs.url`, `navigate_page.url`,
+URLs (`browser_navigate.url`, `browser_tabs.url`, `passless_scrape.url`, `navigate_page.url`,
 `new_page.url`) must be `http` or `https` and must not name the gateway host: loopback
 (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`,
 `fe80::/10`), IPv4-mapped forms of those, `localhost` and `*.localhost`, in any spelling (numeric,
@@ -133,7 +134,7 @@ directory does not apply to them.
 
 The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, `LOGNAME`,
 `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_{CONFIG,DATA,STATE,CACHE}_HOME`,
-`PASSLESS_CONFIG`, `PASSLESS_AGENT_RUNTIME_DIR`, `PASSLESS_LOG_LEVEL`, `PASSLESS_LOG_STYLE`,
+`PASSLESS_CONFIG`, `PASSLESS_FIRECRAWL_API_KEY`, `PASSLESS_AGENT_RUNTIME_DIR`, `PASSLESS_LOG_LEVEL`, `PASSLESS_LOG_STYLE`,
 `PLAYWRIGHT_BROWSERS_PATH`, `CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS` and
 `CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS` when set, the variables named by `pass_env`
 (`--pass-env NAME`, `RAA_GATEWAY_PASS_ENV`, comma-separated), and

@@ -276,6 +276,44 @@
         }
       }
     },
+    "firecrawl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Let agents read signed-in pages through Firecrawl."
+        },
+        "url": {
+          "type": "string",
+          "description": "Address of Firecrawl's REST API.",
+          "pattern": "^$|^https?://"
+        },
+        "sites": {
+          "type": "array",
+          "description": "Domains whose session may be sent there.",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+          }
+        },
+        "existingSecret": {
+          "type": "string",
+          "description": "Secret with the API key."
+        },
+        "key": {
+          "type": "string",
+          "description": "Key in the Secret.",
+          "minLength": 1
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "Seconds that one page may take.",
+          "minimum": 1,
+          "maximum": 300
+        }
+      }
+    },
     "gateway": {
       "type": "object",
       "additionalProperties": false,

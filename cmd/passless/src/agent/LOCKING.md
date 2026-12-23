@@ -68,7 +68,7 @@ checks (for example `sign_path_follows_the_lock_order`, and the `lock_order` uni
 | 10 T | `ProfileRuntime::lifecycle_lock` | `runtime.rs` (`ProfileRuntime`) | Makes browser launch and delegation single-flight per profile. |
 | 20 T | Backend operation lock | `backend.rs` (`CredentialBackendHandle.operation_lock`); the human one in `main.rs` (`ServiceHandler.operation_lock`) | See rule 4. Admin credential handlers take it before storage. |
 | 25 | Human `ServiceHandler.service` | `main.rs` | Human CTAP path only: operation lock, then service, then storage. |
-| 30 T | `BrowserProcessManager` | `runtime.rs` (`AgentRuntime.browser_manager`) | Launch, status, control, cleanup and the runtime loop. During a ceremony it is taken only by `BrowserLeaseActivation::activate`, after the operation lock is released, and only until the lease is active. `browser-control` (`cdp_round_trip_shared`) takes it only for the request and for slices of at most 50 ms of reading the CDP pipe, and releases it between them: a `Runtime.evaluate` that awaits a WebAuthn ceremony would otherwise hold it while the ceremony waits for it in `activate` (a deadlock until the call's timeout). The lease's `cdp_busy` flag serialises the calls of one lease instead (a second one gets `Busy`). No rank changes. |
+| 30 T | `BrowserProcessManager` | `runtime.rs` (`AgentRuntime.browser_manager`) | Launch, status, control, cleanup and the runtime loop. During a ceremony it is taken only by `BrowserLeaseActivation::activate`, after the operation lock is released, and only until the lease is active. `browser-control` (`cdp_round_trip_shared`) takes it only to check and write the request, to process what the browser wrote (steps that never wait for the browser's output) and to finish. It waits without it, polling its own duplicate of the CDP pipe's descriptor, and checks at least every 100 ms that the lease is still open: a `Runtime.evaluate` that awaits a WebAuthn ceremony would otherwise hold it while the ceremony waits for it in `activate` (a deadlock until the call's timeout). The lease's `cdp_busy` flag serialises the calls of one lease instead (a second one gets `Busy`). No rank changes. |
 | 35 | Profile bookkeeping: `active_browser`, `shared_browsers` | `runtime.rs` (`ProfileRuntime`) | Short sections, under `browser_manager` on the launch path. They never nest with each other. |
 | 40 T | Backend credential storage, and `pin_storage` | `backend.rs`, `runtime.rs` (`ProfileRuntime.credential_storage`) | The browser launch reads storage under `browser_manager`. Ceremonies release storage before key use (see "Fixed in P5"). |
 | 45 T | `AgentRuntime::agent_config` (`RwLock`) | `runtime.rs` | Read for the live profile configuration on launch. A reload holds the write guard across `PolicyRuntime::reload` and releases it before closing browsers. |
@@ -287,11 +287,11 @@ held across another, and the order of the table above is unchanged.
 - A revocation waits for a key use that already passed its re-check (rule 6): one signature or
   one credential write.
 - A pipe-mode `browser-control` request is checked and written under `browser_manager` (30)
-  (`cdp_begin`). That includes the extension filter's own `Target.getTargetInfo` lookups
-  (`cdp_filter.rs`), which the browser answers itself, never through a WebAuthn ceremony, within
-  the call's CDP deadline (at most 30 s). The filter's detaches are written under the manager too,
-  in `cdp_begin` and in the 50 ms read slices. The filter is plain state on the lease and takes no
-  lock.
+  (`cdp_begin`), and so are the extension filter's own `Target.getTargetInfo` lookups and detaches
+  (`cdp_filter.rs`; `cdp_begin`, `cdp_step`). The waits for the lookups' answers and for the
+  request's hold no lock. The filter is plain state on the lease and takes no lock.
+- Opening a deferred start URL (`daemon_cdp_round_trip`) holds `browser_manager` until the browser
+  answers, at most `START_URL_OPEN_TIMEOUT`, 5 s.
 - The human CTAP path holds the operation lock across a whole CTAP command, including its
   user-presence prompt. Agent ceremonies of same-user profiles queue behind it (rule 4 keeps the
   reverse from happening).

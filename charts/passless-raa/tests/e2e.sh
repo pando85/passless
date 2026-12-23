@@ -1,6 +1,7 @@
 #!/bin/bash
 # End-to-end test of the chart in a throwaway kind cluster: installs it beside the smoke tests' relying
-# party, creates a passkey and signs in through the gateway, then replaces the pod and signs in again.
+# party and a stand-in for Firecrawl, creates a passkey, signs in and reads a signed-in page through the
+# gateway, then replaces the pod and signs in again.
 #
 # Needs docker, kind, kubectl, helm, node (>= 20) and openssl, and the images passless-raa:smoke and
 # passless-raa-smoke-rp:smoke (contrib/raa/smoke.sh builds them). Uses its own kubeconfig, never yours.
@@ -81,6 +82,35 @@ spec: {selector: {app: rp}, ports: [{port: 443}]}
 EOT
 k wait --for=condition=Ready pod/rp --timeout=60s >/dev/null
 
+say "Firecrawl stand-in, in its own namespace"
+kubectl create namespace firecrawl >/dev/null
+api_key=$(openssl rand -hex 16)
+kubectl -n firecrawl create configmap firecrawl --from-file="$smoke/firecrawl.js" --from-file="$work/cert.pem" >/dev/null
+kubectl -n firecrawl create secret generic firecrawl --from-literal=api-key="$api_key" >/dev/null
+k create secret generic firecrawl --from-literal=api-key="$api_key" >/dev/null
+kubectl -n firecrawl apply -f - >/dev/null <<EOT
+apiVersion: v1
+kind: Pod
+metadata: {name: firecrawl, labels: {app: firecrawl-api}}
+spec:
+  containers:
+    - name: firecrawl
+      image: passless-raa-smoke-rp:smoke
+      command: [node, /app/firecrawl.js]
+      env:
+        - {name: NODE_EXTRA_CA_CERTS, value: /app/cert.pem}
+        - {name: FIRECRAWL_API_KEY, valueFrom: {secretKeyRef: {name: firecrawl, key: api-key}}}
+      volumeMounts: [{name: app, mountPath: /app}]
+      readinessProbe: {tcpSocket: {port: 3002}, periodSeconds: 1}
+  volumes: [{name: app, configMap: {name: firecrawl}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: firecrawl-api}
+spec: {selector: {app: firecrawl-api}, ports: [{port: 80, targetPort: 3002}]}
+EOT
+kubectl -n firecrawl wait --for=condition=Ready pod/firecrawl --timeout=60s >/dev/null
+
 say "install, with the seccomp profile on the nodes and the network policy"
 k create secret generic raa-key --from-literal=encryption-key="$(openssl rand -base64 32)" >/dev/null
 cat >"$work/values.yaml" <<EOT
@@ -92,18 +122,28 @@ rules: [{rpId: $rp, authenticate: allow, register: allow}]
 passless:
   browserCommand: [/usr/local/bin/chromium, --headless=new, --ignore-certificate-errors-spki-list=$spki]
 seccomp: {type: Localhost, installer: {enabled: true}}
+firecrawl:
+  enabled: true
+  url: http://firecrawl-api.firecrawl.svc
+  sites: [$rp]
+  existingSecret: firecrawl
 networkPolicy:
   enabled: true
-  extraEgress: [{to: [{podSelector: {matchLabels: {app: rp}}}]}]
+  extraEgress:
+    - to: [{podSelector: {matchLabels: {app: rp}}}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: firecrawl}}
+          podSelector: {matchLabels: {app: firecrawl-api}}
+      ports: [{port: 3002, protocol: TCP}]
 EOT
 helm install passless-raa "$chart" -n "$ns" -f "$work/values.yaml" --wait --timeout 120s >/dev/null
 helm test passless-raa -n "$ns" --logs | tee "$work/test.log"
 grep -q Succeeded "$work/test.log"
 
-say "create a passkey and sign in"
+say "create a passkey, sign in and read a signed-in page through Firecrawl"
 token=$(k exec deploy/passless-raa -c raa -- raa-gateway token create --id e2e --profile alice)
 forward pod/rp 18443:443
-drive register,signin
+drive register,signin,scrape
 
 say "the browser's network cannot reach the cluster's API"
 # shellcheck disable=SC2016 # JavaScript

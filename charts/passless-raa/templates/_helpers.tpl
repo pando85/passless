@@ -91,6 +91,9 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- if and $v.vault.enabled (or (not $v.oidc.enabled) (not $v.vault.address)) -}}
 {{- fail "vault.enabled needs vault.address and oidc.enabled: a user's access token opens their store" -}}
 {{- end -}}
+{{- if and $v.firecrawl.enabled (or (not $v.firecrawl.url) (not $v.firecrawl.sites)) -}}
+{{- fail "firecrawl.enabled needs firecrawl.url and firecrawl.sites" -}}
+{{- end -}}
 {{- $names := list -}}
 {{- $subjects := list -}}
 {{- range $v.users -}}
@@ -162,6 +165,13 @@ user_claim = {{ toJson $v.vault.userClaim }}
 {{- with $v.vault.namespace }}
 namespace = {{ toJson . }}
 {{- end }}
+{{- end }}
+{{- if $v.firecrawl.enabled }}
+
+[agents.firecrawl]
+url = {{ toJson $v.firecrawl.url }}
+sites = {{ toJson $v.firecrawl.sites }}
+timeout = {{ int $v.firecrawl.timeout }}
 {{- end }}
 {{- range $user := $v.users }}
 {{- $profile := printf "agents.profiles.%s" (toJson $user.name) }}
