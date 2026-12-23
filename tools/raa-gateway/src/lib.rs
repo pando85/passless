@@ -9,6 +9,7 @@ pub mod allowlist;
 pub mod audit;
 pub mod backoff;
 pub mod config;
+pub mod handle;
 mod logfile;
 pub mod metrics;
 pub mod navigation;
