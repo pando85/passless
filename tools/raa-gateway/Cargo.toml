@@ -12,7 +12,8 @@ clap.workspace = true
 env_logger.workspace = true
 hex.workspace = true
 hmac = "0.13"
-hyper = { version = "1", features = ["http1", "server"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 libc.workspace = true

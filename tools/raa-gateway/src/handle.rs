@@ -121,6 +121,11 @@ impl Handles {
         Ok(Self { peers })
     }
 
+    /// This gateway's own address, if it has peers.
+    pub fn address(&self) -> Option<IpAddr> {
+        self.peers.as_ref().map(|peers| peers.address)
+    }
+
     /// A handle for a new session of `user` on this gateway.
     pub fn issue(&self, user: &Principal) -> Handle {
         let mut random = [0u8; RANDOM_LEN];
@@ -131,7 +136,7 @@ impl Handles {
             Some(peers) => {
                 let mut bytes = octets(peers.address);
                 bytes.extend_from_slice(&random);
-                let mac = peers.current.mac(&bytes, user);
+                let mac = peers.current.mac(&bytes, &user.external());
                 bytes.extend_from_slice(&mac);
                 URL_SAFE_NO_PAD.encode(bytes)
             }
@@ -143,6 +148,11 @@ impl Handles {
     ///
     /// The time taken does not depend on how much of a MAC is right, nor on which key made it.
     pub fn locate(&self, user: &Principal, text: &str) -> Option<Place> {
+        self.locate_for(&user.external(), text)
+    }
+
+    /// The same for a user of whom this gateway only knows the external principal.
+    pub fn locate_for(&self, user: &str, text: &str) -> Option<Place> {
         if text.len() > MAX_TEXT_LEN {
             return None;
         }
@@ -207,13 +217,13 @@ impl Key {
     }
 
     /// The MAC of `signed`, which is an owner's address and a random part, and `user`.
-    fn mac(&self, signed: &[u8], user: &Principal) -> [u8; MAC_LEN] {
+    fn mac(&self, signed: &[u8], user: &str) -> [u8; MAC_LEN] {
         let mut mac = self.0.clone();
         mac.update(MAC_CONTEXT);
         // 20 or 32: it tells the two address families apart, and where the user begins.
         mac.update(&[signed.len() as u8]);
         mac.update(signed);
-        mac.update(user.external().as_bytes());
+        mac.update(user.as_bytes());
         let full = mac.finalize().into_bytes();
         let mut short = [0u8; MAC_LEN];
         short.copy_from_slice(&full[..MAC_LEN]);
@@ -385,7 +395,7 @@ mod tests {
         let mut bytes = URL_SAFE_NO_PAD.decode(text).unwrap();
         assert_eq!(bytes.len(), 20);
         let key = Key::decode(KEY_ENV, &secret(1).unwrap()).unwrap();
-        let mac = key.mac(&bytes, &user("alice"));
+        let mac = key.mac(&bytes, &user("alice").external());
         assert_eq!(hex::encode(mac), "75769681582737a4c247c61c2052022a");
         bytes.extend_from_slice(&mac);
         assert!(
