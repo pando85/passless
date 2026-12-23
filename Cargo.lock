@@ -2236,6 +2236,7 @@ dependencies = [
  "clap",
  "env_logger",
  "hex",
+ "hmac",
  "hyper",
  "hyper-util",
  "jsonwebtoken",
@@ -2255,6 +2256,7 @@ dependencies = [
  "toml",
  "ureq",
  "url",
+ "zeroize",
 ]
 
 [[package]]

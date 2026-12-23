@@ -55,7 +55,7 @@ listen = "127.0.0.1:8080"
 metrics_listen = "127.0.0.1:9090"  # Prometheus metrics at /metrics, without a token; none by default
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900
-max_sessions_per_token = 1       # over it: the longest idle one is replaced
+max_sessions_per_token = 4       # over it: the longest idle one is replaced
 max_sessions = 32                # all tokens together; over it: 503
 allowed_origins = ["https://claude.ai"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
@@ -137,11 +137,33 @@ browser are not caught: block those with the browser policy and a firewall or `N
 A token at `max_sessions_per_token` that sends `initialize` again gets a new session in place of
 its longest idle one (audit `session_end`, outcome `replaced`), so a client that exited without
 `DELETE` is not locked out. It gets 429 only while every session of the token has a request in
-flight. Clients that share a token over the limit end each other's sessions: give each its own.
+flight. Clients that share a token over the limit end each other's sessions: give each its own. The default
+of 4 gives an agent and its subagents a browser each. If the profile's `max_concurrent_sessions` is lower, set it to
+that: the browser calls of sessions over the profile's limit are refused. If `max_sessions` is below 4, it is the
+default here too: with a higher value, a client that exited without `DELETE` finds the gateway full (503) until
+`idle_timeout`.
+
+`Mcp-Session-Id` is an opaque handle of 22 characters. It is a name, not a credential: each request also needs the
+token that opened the session, or a newer access token of the same user. One that ended, never existed or belongs to
+someone else gets the same 404. In the
+audit log, `session_id` is the handle; the log shows its first 8 characters.
 
 A Playwright MCP snapshot taken after an action is written to a file and answered with a link; the
 gateway puts the content (up to 4 MiB) in the response instead. Not for profiles whose MCP server
 runs inside the principal session.
+
+### Several gateways
+
+Not ready for use: gateways do not forward requests to each other yet, so a session is only known to the gateway
+that opened it. What exists is the handle that forwarding needs. With `peer_address` (`RAA_GATEWAY_PEER_ADDRESS`), this
+gateway's own IP address (not loopback), handles also hold that address and a MAC over it and the user: 48
+characters, or 64 with IPv6. `session_id` in the audit is then only the random part of the handle.
+
+The key of the MAC is `RAA_GATEWAY_HANDLE_KEY`, the same on all gateways: 32 random bytes in base64 or hexadecimal
+(`openssl rand -base64 32`). It is read only from the environment, and then wiped there; the gateway does not start
+with a missing or weak one. To change it without ending sessions, take two steps, each on all gateways before the next: first set
+`RAA_GATEWAY_HANDLE_PREVIOUS_KEY` to the new key, then swap the two. Remove the old one after the last session it
+signed has ended.
 
 ## Wrapper processes
 

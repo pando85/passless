@@ -9,6 +9,7 @@
 //! an environment reduced to [`WRAPPER_ENV`] and the operator's `pass_env` names.
 
 use crate::allowlist::{McpServer, error_response};
+use crate::handle::Handle;
 use crate::token::Principal;
 
 use std::ffi::{OsStr, OsString};
@@ -24,7 +25,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 /// After a forced SIGTERM, how long the wrapper has before SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(2);
@@ -132,7 +133,10 @@ struct Reader {
 }
 
 pub struct Session {
+    /// The random part of the handle: names the session in the logs and the audit.
     pub id: String,
+    /// What the client names the session by. Never logged.
+    pub handle: String,
     pub principal: Principal,
     /// The browser MCP server the wrapper runs.
     pub server: McpServer,
@@ -148,6 +152,8 @@ pub struct Session {
     child: Mutex<Option<Child>>,
     last_used: StdMutex<Instant>,
     closed: AtomicBool,
+    /// [`Self::shutdown`] has ended the wrapper.
+    gone: watch::Sender<bool>,
 }
 
 impl Session {
@@ -160,7 +166,7 @@ impl Session {
     /// command line is `passless agent mcp`'s, and a server that runs as another Unix user (inside
     /// the principal session) could not write to a 0700 directory of the gateway's user anyway.
     pub fn spawn(
-        id: String,
+        handle: Handle,
         principal: Principal,
         server: McpServer,
         wrapper: &Wrapper,
@@ -190,7 +196,8 @@ impl Session {
             .take()
             .ok_or_else(|| std::io::Error::other("wrapper stdout is not piped"))?;
         Ok(Self {
-            id,
+            id: handle.id,
+            handle: handle.text,
             principal,
             server,
             protocol_version: OnceLock::new(),
@@ -204,6 +211,7 @@ impl Session {
             child: Mutex::new(Some(child)),
             last_used: StdMutex::new(Instant::now()),
             closed: AtomicBool::new(false),
+            gone: watch::Sender::new(false),
         })
     }
 
@@ -381,6 +389,21 @@ impl Session {
     pub async fn shutdown(&self, grace: Duration) {
         self.end(grace).await;
         self.remove_workdir();
+        self.gone.send_replace(true);
+    }
+
+    /// Wait until [`Self::shutdown`], which another task runs with the same `grace`, is done; no longer
+    /// than it may take.
+    pub async fn wait_gone(&self, grace: Duration) {
+        let mut gone = self.gone.subscribe();
+        // For its standard input, its exit, SIGTERM and SIGKILL.
+        let limit = 2 * (grace + KILL_GRACE);
+        if tokio::time::timeout(limit, gone.wait_for(|gone| *gone))
+            .await
+            .is_err()
+        {
+            log::warn!("session {}: its wrapper may still run", short(&self.id));
+        }
     }
 
     async fn end(&self, grace: Duration) {
@@ -423,7 +446,8 @@ fn signal_group(pid: Option<u32>, signal: libc::c_int) {
     }
 }
 
-/// A session ID prefix for logs (the full ID is a credential-like handle).
+/// A prefix of [`Session::id`] for logs; the audit has the whole ID. Never of a handle, which begins with
+/// its owner's address.
 pub fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
