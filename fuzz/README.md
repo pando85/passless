@@ -13,6 +13,8 @@ The initial scope is intentionally narrow and pure-Rust:
   framed JSON message through each server's tool allowlist: filtered `tools/list` results hold
   only allowed tools without refused arguments, and an accepted `tools/call` names an allowed tool
   with no refused argument.
+- `raa_gateway_handle` reads arbitrary text and changed handles as `raa-gateway`'s session handles: with
+  peers, only a handle exactly as issued names a session, and only for its user.
 
 The security objective is broader than crash resistance: accepted input must have one stable
 interpretation across decode, validation, serialization, and decode again.
@@ -34,6 +36,7 @@ From the repository root:
 cargo +nightly fuzz run agent_protocol_decode -- -max_total_time=60
 cargo +nightly fuzz run agent_request_validation -- -max_total_time=60
 cargo +nightly fuzz run raa_gateway_jsonrpc -- -max_total_time=60
+cargo +nightly fuzz run raa_gateway_handle -- -max_total_time=60
 ```
 
 Or run the bounded smoke campaign used by CI:

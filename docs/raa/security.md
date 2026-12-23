@@ -16,8 +16,9 @@ Inside the container:
   store (`pass`), the token hashes and the audit logs. The passkeys need `PASSLESS_ENCRYPTION_KEY` too.
   Whoever controls the Docker daemon on the host has both.
 - **The key stays with the daemon.** The gateway, the browser and the MCP servers do not inherit it.
-  The container's first process (`tini`) and its entrypoint keep it in their environment, which code
-  running as the container's user could read. With [Vault](vault.md) the key alone opens nothing.
+  The container's first process (`tini`) and its entrypoint keep every secret variable of the
+  container, `RAA_GATEWAY_HANDLE_KEY` too, in `/proc/<pid>/environ`, which code running as the
+  container's user can read. With [Vault](vault.md) the key alone opens nothing.
 - **Nothing reaches the host's authenticator.** There is no `/dev/uhid` and no D-Bus: the host sees
   no security key, and the container cannot sign for a browser outside it.
 - **The browser's DevTools port** (`browser_cdp_expose = "port"`) is bound to 127.0.0.1 inside the
@@ -27,6 +28,23 @@ Inside the container:
 The compose file runs the container with no capabilities, `no-new-privileges`, a read-only root
 file system and a seccomp profile that adds only what Chromium's sandbox needs. Only Caddy publishes
 ports; the gateway's plain HTTP stays on the compose network.
+
+## What the shared user exposes
+
+Web pages are untrusted, and Chromium's sandbox is what keeps one from the rest of the container. The MCP
+server has no sandbox. Code that gets out of either runs as the daemon's own user, and can:
+
+- read everything in `/data` and the encryption key, so with the `local` and `pass` backends **every user's
+  passkeys**, not only those of the session it came from. With Vault, it can use the stores that are open;
+- use the daemon's administrative socket: start sessions for any profile, under any name in the audit log;
+- control the other users' browsers, with the sites they are signed in to;
+- add a token to `tokens.toml`, unless it is mounted read-only, and come back with it later;
+- connect to whatever the container can reach. The gateway checks the addresses of pages, not these connections;
+- change the audit logs in `/data`, but not the lines that a [log collector](#the-audit-on-standard-output) already has.
+
+It does not reach the host, except through a flaw in its kernel. Until the browser is isolated, for which V2 has a
+[plan](../plans/raa-v2.md#v2-b-process-separation), share a container only between users who trust each
+other, and give it only passkeys that agents need.
 
 ## What a token grants
 
@@ -222,11 +240,9 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
 
 ## Known limitations
 
-- **Same-user mode in one container.** The browser runs as the daemon's user, without bubblewrap:
-  the daemon logs that native-path containment is not required, since the container has no hidraw
-  devices. The browser has the same UID as the daemon: a browser exploit inside the container, or
-  anything that gets past the policy above, reaches the daemon's files and its keys. Running the
-  browser as a separate user is future work.
+- **Same-user mode in one container** ([what it exposes](#what-the-shared-user-exposes)). The browser runs
+  without bubblewrap: the daemon logs that native-path containment is not required, since the container has
+  no hidraw devices.
 - **Bearer tokens only.** No mutual TLS. Anyone who sees a static token can use it until it is
   revoked, and an [OIDC access token](oidc.md) until it expires; it travels in every request, so TLS in front is required.
 - **One trusted hop.** Client addresses are right only when Caddy is the only proxy. Behind a CDN

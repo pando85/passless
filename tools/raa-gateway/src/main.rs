@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
@@ -15,6 +15,7 @@ use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Settings, allow_tool_flags};
 use raa_gateway::daemon::Daemon;
+use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
 use raa_gateway::navigation::PrivateSite;
 use raa_gateway::ready::daemon_socket;
@@ -94,7 +95,7 @@ struct ServeArgs {
     /// Seconds without a request after which a session is ended [default: 900].
     #[arg(long, env = "RAA_GATEWAY_IDLE_TIMEOUT")]
     idle_timeout: Option<u64>,
-    /// Live sessions allowed per token [default: 1].
+    /// Live sessions allowed per token [default: 4].
     #[arg(long, env = "RAA_GATEWAY_MAX_SESSIONS_PER_TOKEN")]
     max_sessions_per_token: Option<usize>,
     /// Live sessions allowed on the gateway, all tokens together [default: 32].
@@ -177,6 +178,11 @@ struct ServeArgs {
         value_delimiter = ','
     )]
     pass_env: Vec<String>,
+    /// This gateway's IP address, as its peers reach it, for several gateways behind one address. Session
+    /// handles then name it, signed with the key in RAA_GATEWAY_HANDLE_KEY. Gateways do not forward
+    /// requests to each other yet.
+    #[arg(long, env = "RAA_GATEWAY_PEER_ADDRESS")]
+    peer_address: Option<IpAddr>,
     /// Wrong tokens from one client before it must wait; 0 disables the back-off [default: 5].
     #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_AFTER")]
     auth_backoff_after: Option<u32>,
@@ -195,8 +201,14 @@ struct ServeArgs {
 }
 
 fn main() -> ExitCode {
+    let undumpable = forbid_dumps();
+    // SAFETY: nothing has started a thread yet.
+    let handle_keys = unsafe { take_env_keys() };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    match run(Cli::parse()) {
+    if let Err(e) = undumpable {
+        log::warn!("cannot forbid core dumps and ptrace: {e}");
+    }
+    match run(Cli::parse(), handle_keys) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("raa-gateway: {message}");
@@ -205,7 +217,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+fn run(cli: Cli, handle_keys: EnvKeys) -> Result<(), String> {
     match cli.command {
         Command::Token(TokenCommand::Create {
             tokens,
@@ -247,7 +259,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Serve(args) => serve_command(*args),
+        Command::Serve(args) => serve_command(*args, &handle_keys),
     }
 }
 
@@ -279,6 +291,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         trusted_proxies: (!args.trusted_proxies.is_empty()).then(|| args.trusted_proxies.clone()),
         allow_private: (!args.allow_private.is_empty()).then(|| args.allow_private.clone()),
         pass_env: (!args.pass_env.is_empty()).then(|| args.pass_env.clone()),
+        peer_address: args.peer_address,
         backoff: BackoffSettings {
             after: args.auth_backoff_after,
             initial_ms: args.auth_backoff_initial_ms,
@@ -292,16 +305,18 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
     Ok(flags.merge(file))
 }
 
-fn serve_command(args: ServeArgs) -> Result<(), String> {
+fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     let settings = settings(&args)?;
     if args.print_config {
         // Validate first: never print settings `serve` would refuse.
-        settings.clone().resolve()?;
+        let resolved = settings.clone().resolve()?;
+        Handles::new(resolved.peer_address, handle_keys)?;
         let text = toml::to_string(&settings.with_defaults()).map_err(|e| e.to_string())?;
         print!("{text}");
         return Ok(());
     }
     let resolved = settings.resolve()?;
+    let handles = Handles::new(resolved.peer_address, handle_keys)?;
     // Fail early on an unreadable or invalid token file.
     let tokens = TokenFile::load(&resolved.tokens).map_err(|e| e.to_string())?;
     if tokens.tokens.is_empty() && resolved.oidc.is_empty() {
@@ -360,6 +375,7 @@ fn serve_command(args: ServeArgs) -> Result<(), String> {
             with_access_tool: resolved.with_access_tool,
             pass_env: resolved.pass_env,
         },
+        handles,
         daemon_socket: daemon_socket(),
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
