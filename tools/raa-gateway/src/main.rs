@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand};
+use passless_core::audit_stdout::AuditStdout;
 use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
@@ -121,6 +122,20 @@ struct ServeArgs {
     /// Audit log file (JSON lines, appended). Standard error when absent.
     #[arg(long, env = "RAA_GATEWAY_AUDIT_LOG")]
     audit_log: Option<PathBuf>,
+    /// Rotate the audit log before it gets larger than this many bytes, and keep the last three; 0:
+    /// never [default: 52428800].
+    #[arg(long, env = "RAA_GATEWAY_AUDIT_MAX_BYTES")]
+    audit_max_bytes: Option<u64>,
+    /// Write the audit to standard output too, as JSON lines for a log collector [default: false].
+    #[arg(
+        long,
+        env = "RAA_GATEWAY_AUDIT_STDOUT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = BoolishValueParser::new()
+    )]
+    audit_stdout: Option<bool>,
     /// Accepted `Origin` header value (repeatable). Requests without `Origin` are accepted;
     /// requests with any other origin get 403.
     #[arg(
@@ -272,6 +287,8 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         max_sessions: args.max_sessions,
         with_access_tool: args.with_access_tool,
         audit_log: args.audit_log.clone(),
+        audit_max_bytes: args.audit_max_bytes,
+        audit_stdout: args.audit_stdout,
         shutdown_grace: args.shutdown_grace,
         allowed_origins: (!args.allowed_origins.is_empty()).then(|| args.allowed_origins.clone()),
         trusted_proxies: (!args.trusted_proxies.is_empty()).then(|| args.trusted_proxies.clone()),
@@ -347,11 +364,16 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
             }
         }
     }
-    let audit = match &resolved.audit_log {
+    let mut audit = match &resolved.audit_log {
         Some(path) => Audit::file(path)
-            .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?,
+            .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?
+            .with_max_bytes(resolved.audit_max_bytes),
         None => Audit::stderr(),
     };
+    if resolved.audit_stdout {
+        let stdout = AuditStdout::start("gateway").map_err(|e| format!("audit_stdout: {e}"))?;
+        audit = audit.with_stdout(stdout);
+    }
     log::info!("default server: {}", resolved.server);
     for server in McpServer::ALL {
         log::info!(

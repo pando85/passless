@@ -525,6 +525,20 @@ pub struct AppConfig {
     #[serde(default)]
     pub agents_only: bool,
 
+    /// Write the agents' audit records to standard output too, as JSON lines for a log collector; the files under agents.audit_path stay authoritative
+    #[arg(
+        long = "audit-stdout",
+        env = "PASSLESS_AUDIT_STDOUT",
+        action = ArgAction::Set,
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    #[default(false)]
+    #[serde(default)]
+    pub audit_stdout: bool,
+
     /// Pass backend configuration
     #[clap_serde]
     #[command(flatten)]
@@ -1387,6 +1401,12 @@ pub enum AdminAuditAction {
     Status,
     /// Verify audit log integrity
     Verify,
+    /// Verify audit lines that a log collector took from the daemon's standard output (needs no daemon)
+    VerifyLines {
+        /// Files with the collected lines, of any number of pods; standard input when none is given
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
     /// Export audit log entries
     Export {
         /// Export format
@@ -1669,8 +1689,10 @@ pub enum AgentCommand {
     /// Started by `agent mcp playwright` through the admin socket, never by hand. It holds the
     /// principal session's capability descriptor and answers one request on its stdin, "ensure
     /// the browser", with the CDP endpoint. It exits when its stdin closes.
-    #[command(hide = true)]
-    McpSessionBroker {
+    // The alias is its name up to 0.32: a wrapper that started before an upgrade runs the new
+    // executable by the name it knows when it launches its session again.
+    #[command(hide = true, alias = "mcp-session-broker")]
+    McpSessionHolder {
         /// Profile of the principal session
         #[arg(long, value_name = "PROFILE")]
         profile: String,
@@ -2195,6 +2217,25 @@ mod tests {
                 assert_eq!(output, OutputFormat::Plain);
             }
             _ => panic!("expected AgentAdmin command"),
+        }
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn test_mcp_session_holder_keeps_its_old_name() {
+        for name in ["mcp-session-holder", "mcp-session-broker"] {
+            let args =
+                Args::try_parse_from(["passless", "agent", name, "--profile", "coding"]).unwrap();
+            assert!(
+                matches!(
+                    &args.command,
+                    Some(Commands::Agent {
+                        action: AgentCommand::McpSessionHolder { profile, url: None },
+                        ..
+                    }) if profile == "coding"
+                ),
+                "{name}"
+            );
         }
     }
 
@@ -3043,6 +3084,27 @@ mod tests {
         std::fs::write(&config_path, "agents_only = false\n").unwrap();
         let mut args = Args::try_parse_from(["passless", "-c", path, "--agents-only"]).unwrap();
         assert!(AppConfig::load(&mut args).unwrap().agents_only);
+    }
+
+    #[test]
+    fn test_audit_stdout_from_config_file_and_cli_precedence() {
+        let mut args = Args::try_parse_from(["passless"]).unwrap();
+        assert!(!AppConfig::from(&mut args.config).audit_stdout);
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "audit_stdout = true\n").unwrap();
+        let path = config_path.to_str().unwrap();
+
+        let mut args = Args::try_parse_from(["passless", "-c", path]).unwrap();
+        assert!(AppConfig::load(&mut args).unwrap().audit_stdout);
+
+        let mut args =
+            Args::try_parse_from(["passless", "-c", path, "--audit-stdout=false"]).unwrap();
+        assert!(!AppConfig::load(&mut args).unwrap().audit_stdout);
+
+        std::fs::write(&config_path, "").unwrap();
+        let mut args = Args::try_parse_from(["passless", "-c", path, "--audit-stdout"]).unwrap();
+        assert!(AppConfig::load(&mut args).unwrap().audit_stdout);
     }
 
     #[test]

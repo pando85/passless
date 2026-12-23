@@ -79,10 +79,10 @@ pub fn dispatch(profile: Option<&str>, output: OutputFormat, action: &AgentComma
             command,
             external_principal,
         } => dispatch_run(output, run_profile, command, external_principal.as_ref()),
-        AgentCommand::McpSessionBroker {
-            profile: broker_profile,
+        AgentCommand::McpSessionHolder {
+            profile: holder_profile,
             url,
-        } => super::mcp_session::serve_broker(broker_profile, url.as_deref()),
+        } => super::mcp_session::serve_holder(holder_profile, url.as_deref()),
         AgentCommand::Browser {
             json,
             env,
@@ -150,7 +150,7 @@ pub fn dispatch(profile: Option<&str>, output: OutputFormat, action: &AgentComma
                 } => dispatch_browser_control(output, profile, request, request_file, *timeout_ms),
                 AgentCommand::PlaywrightMcp { .. }
                 | AgentCommand::Run { .. }
-                | AgentCommand::McpSessionBroker { .. }
+                | AgentCommand::McpSessionHolder { .. }
                 | AgentCommand::Browser { .. }
                 | AgentCommand::Mcp { .. }
                 | AgentCommand::RequestAccess { .. } => unreachable!(),

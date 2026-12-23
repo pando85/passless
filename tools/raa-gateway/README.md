@@ -49,6 +49,8 @@ included, and exits; `serve --help` lists the flags and their variables.
 ```toml
 tokens = "tokens.toml"
 audit_log = "/var/log/raa-gateway/audit.jsonl"
+audit_max_bytes = 52428800       # 50 MiB; 0: never rotated (see below)
+audit_stdout = false             # true: to standard output too, for a log collector
 listen = "127.0.0.1:8080"
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900
@@ -78,6 +80,13 @@ required_scopes = ["mcp_passless"]
 subject = "5f0c1a2e-..."
 profile = "alice"    # `server` is optional, as for a token
 ```
+
+The audit log is rotated before it gets larger than `audit_max_bytes` (0, or at least 1 MiB): `audit.jsonl` becomes
+`audit.jsonl.1`, then `.2` and `.3`, and the oldest is deleted. The new file has the mode and group of the one before,
+0600 at first. If rotation fails, for example because the gateway may not write to the directory or another process
+holds the file's lock for a minute, it goes on in the same file, logs an error and tries again after ten minutes.
+A symbolic link or a device is not rotated. Set 0 if
+something else rotates the log. Lines on standard output do not depend on any of this.
 
 `[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md). In the audit
 log its users appear in `token_id` as `oidc:<name>:<subject>`; "token" below means them too.

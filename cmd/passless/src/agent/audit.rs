@@ -4,7 +4,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use nix::dir::Dir;
@@ -14,6 +14,9 @@ use nix::unistd::dup;
 use sha2::{Digest, Sha256};
 
 use super::audit_events::{AuditEvent, DaemonRecoverBuilder, RecoveryReason};
+use super::audit_lines;
+
+use passless_core::audit_stdout::{AuditStdout, ChainPosition, FLUSH_TIMEOUT};
 
 // # Integrity model
 //
@@ -306,7 +309,7 @@ fn compute_header_hash(header_bytes: &[u8]) -> [u8; 32] {
 
 // Unkeyed domain-separated SHA-256.  Tamper-evident under owner-only
 // filesystem controls; NOT an HMAC and NOT tamper-proof.
-fn compute_record_hash(
+pub(super) fn compute_record_hash(
     previous_hash: &[u8; 32],
     sequence: u64,
     wall_time_ms: u64,
@@ -407,13 +410,13 @@ fn decode_frame(data: &[u8]) -> Result<DecodedFrame, AuditError> {
     })
 }
 
-struct DecodedFrame {
-    sequence: u64,
-    wall_time_ms: u64,
-    monotonic_ms: u64,
-    payload: Vec<u8>,
-    previous_hash: [u8; 32],
-    current_hash: [u8; 32],
+pub(super) struct DecodedFrame {
+    pub(super) sequence: u64,
+    pub(super) wall_time_ms: u64,
+    pub(super) monotonic_ms: u64,
+    pub(super) payload: Vec<u8>,
+    pub(super) previous_hash: [u8; 32],
+    pub(super) current_hash: [u8; 32],
 }
 
 // Unkeyed domain-separated SHA-256.  Tamper-evident under owner-only
@@ -564,17 +567,35 @@ pub struct AuditGate {
     /// record cannot interleave with another one between computing its sequence and writing it.
     /// The audit gate is a leaf: nothing outside it is acquired while it is held (LOCKING.md).
     append_lock: Mutex<()>,
+    /// Where each record goes too, once it is in the file.
+    stdout: Option<AuditStdout>,
+    /// [`audit_lines::chain_id`], once known.
+    chain: OnceLock<String>,
+}
+
+impl Drop for AuditGate {
+    fn drop(&mut self) {
+        self.flush_stdout();
+    }
 }
 
 impl AuditGate {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, AuditError> {
+        Self::open_with_stdout(dir, None)
+    }
+
+    /// As [`Self::open`], and write each record to `stdout` too.
+    pub fn open_with_stdout(
+        dir: impl AsRef<Path>,
+        stdout: Option<AuditStdout>,
+    ) -> Result<Self, AuditError> {
         #[cfg(test)]
         {
-            Self::open_internal(dir, DEFAULT_MAX_SEGMENT_SIZE, None)
+            Self::open_internal(dir, DEFAULT_MAX_SEGMENT_SIZE, stdout, None)
         }
         #[cfg(not(test))]
         {
-            Self::open_internal(dir, DEFAULT_MAX_SEGMENT_SIZE)
+            Self::open_internal(dir, DEFAULT_MAX_SEGMENT_SIZE, stdout)
         }
     }
 
@@ -583,7 +604,7 @@ impl AuditGate {
         dir: impl AsRef<Path>,
         max_segment_size: u64,
     ) -> Result<Self, AuditError> {
-        Self::open_internal(dir, max_segment_size, None)
+        Self::open_internal(dir, max_segment_size, None, None)
     }
 
     #[cfg(test)]
@@ -592,12 +613,22 @@ impl AuditGate {
         max_segment_size: u64,
         faults: Box<dyn FaultInjector + Sync>,
     ) -> Result<Self, AuditError> {
-        Self::open_internal(dir, max_segment_size, Some(faults))
+        Self::open_internal(dir, max_segment_size, None, Some(faults))
+    }
+
+    #[cfg(test)]
+    pub fn open_with_stdout_and_faults(
+        dir: impl AsRef<Path>,
+        stdout: AuditStdout,
+        faults: Box<dyn FaultInjector + Sync>,
+    ) -> Result<Self, AuditError> {
+        Self::open_internal(dir, DEFAULT_MAX_SEGMENT_SIZE, Some(stdout), Some(faults))
     }
 
     fn open_internal(
         dir: impl AsRef<Path>,
         max_segment_size: u64,
+        stdout: Option<AuditStdout>,
         #[cfg(test)] fault_injector: Option<Box<dyn FaultInjector + Sync>>,
     ) -> Result<Self, AuditError> {
         let dir = dir.as_ref().to_path_buf();
@@ -641,6 +672,8 @@ impl AuditGate {
             fault_injector: fi,
             segment_file_ino: Mutex::new(0),
             append_lock: Mutex::new(()),
+            stdout,
+            chain: OnceLock::new(),
         };
 
         gate.initialize_or_verify()?;
@@ -1425,6 +1458,16 @@ impl AuditGate {
             return Err(AuditError::Io(format!("fsync record: {}", e)));
         }
 
+        // The file has the record, whatever happens next.
+        self.write_stdout(DecodedFrame {
+            sequence: next_seq,
+            wall_time_ms,
+            monotonic_ms,
+            payload,
+            previous_hash: prev_hash,
+            current_hash,
+        });
+
         #[cfg(test)]
         if self.fault_injector.should_fail(FaultPoint::FsyncDir) {
             self.circuit_broken.store(true, Ordering::SeqCst);
@@ -1468,6 +1511,61 @@ impl AuditGate {
             #[cfg(test)]
             hash: current_hash,
         })
+    }
+
+    /// Hand a durable record to the standard output, which never delays or fails the record.
+    fn write_stdout(&self, record: DecodedFrame) {
+        let Some(stdout) = &self.stdout else { return };
+        let chain = self.chain.get_or_init(|| {
+            let first = if record.sequence == 1 {
+                Ok(record.current_hash)
+            } else {
+                self.first_record_hash()
+            };
+            first.map_or_else(
+                |e| {
+                    log::warn!("audit lines carry no chain name: {e}");
+                    String::new()
+                },
+                |hash| audit_lines::chain_id(&hash),
+            )
+        });
+        match audit_lines::to_lines(stdout, chain, &record) {
+            Ok(lines) => stdout.push(
+                lines,
+                Some(ChainPosition {
+                    chain: chain.clone(),
+                    sequence: record.sequence,
+                }),
+            ),
+            Err(e) => log::error!("audit record {} as a line: {e}", record.sequence),
+        }
+    }
+
+    /// The hash of the chain's first record, which opening the gate has verified.
+    fn first_record_hash(&self) -> Result<[u8; 32], AuditError> {
+        let mut file = open_file_at(
+            &self.dir_fd,
+            "audit-000000.log",
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW,
+            Mode::empty(),
+        )?;
+        file.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
+        let mut frame = Vec::new();
+        file.take(12 + MAX_FRAME_SIZE).read_to_end(&mut frame)?;
+        Ok(decode_frame(&frame)?.current_hash)
+    }
+
+    /// Records that the standard output did not get; `None` when they are not written there.
+    pub fn stdout_dropped(&self) -> Option<u64> {
+        self.stdout.as_ref().map(AuditStdout::dropped)
+    }
+
+    /// Before the process ends: give the standard output a moment to take the last records.
+    pub fn flush_stdout(&self) {
+        if let Some(stdout) = &self.stdout {
+            stdout.flush(FLUSH_TIMEOUT);
+        }
     }
 
     /// Called only from `record`, under `append_lock`.

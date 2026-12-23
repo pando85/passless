@@ -447,7 +447,9 @@ where the handle travels.
   daemon, the fields of its hash chain, so that collected lines can be verified. The chain is per pod.
 - "No record, no signature" holds for the pod's own file. If a node dies before its last lines are collected,
   they are lost: several pods need a log collector, and accept that window. Standard output that blocks never
-  holds up a signature; a metric counts the lines dropped.
+  holds up a signature; a metric counts the lines dropped. Built: `audit_stdout`,
+  [the audit on standard output](../raa/security.md#the-audit-on-standard-output). The metric is not.
+- The gateway's audit file is rotated by size. Built: `audit_max_bytes`.
 
 ### V2-F5. Users and restarts
 
@@ -563,6 +565,10 @@ A lost pod means 404 for its sessions, and the MCP client must open a new one. C
 started to, and not all do. Check Claude Code, opencode, Cursor and an MCP gateway by ending a session under
 each. **If one that matters does not recover**, the gateway opens the new session itself and tells the agent
 that its browser is new; that work then joins step 2.
+
+Result (2026-12-23): Claude Code 2.1.357 and opencode 2.6.6 recover by themselves, directly and behind agentgateway
+1.8.1, which passes the 404 on ([details](../raa/clients.md#when-a-session-ends-under-a-running-client)). So the
+gateway does not open sessions itself. Cursor is not tested yet. Agents are not told that the browser is new.
 
 ## V2-G. Users without a restart
 
