@@ -335,6 +335,7 @@ fn handles_and_their_key_do_not_leak() {
     let created = gateway()
         .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
         .arg(path("tokens.toml"))
+        .env("RAA_GATEWAY_PASSLESS", "/bin/false")
         .output()
         .unwrap();
     let token = String::from_utf8(created.stdout).unwrap();
