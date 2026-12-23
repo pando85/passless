@@ -6,7 +6,8 @@ a browser no longer shares the daemon's UID or another user's. It completes phas
 the hardening V1 left open. Passkeys only.
 
 **Out of V2:** automatic user provisioning (phase 8c), the session broker (phase 5), password and TOTP
-login (phase 6, which needs the broker), remote approvals and the management API (phase 7).
+login (phase 6, which needs the broker), remote approvals and the management API (phase 7), and
+[high availability](#after-v2-high-availability) (phase 9b).
 
 ## Usage it is built for
 
@@ -118,7 +119,16 @@ itself.
 - **Audit per user:** the daemon's audit can be queried and exported by external principal, and the
   gateway logs the same principal, so one user's activity can be handed out without the others'.
 - `/healthz` for liveness; a readiness check that includes the daemon and the credential backend.
-- Prometheus metrics: sessions, authentication failures, refusals, ceremonies, browser memory.
+- **Prometheus metrics** (phase 9a), at `/metrics` on a port of its own, off by default, so that whoever
+  reaches the MCP endpoint does not reach them:
+  - gateway: live sessions and their limits, session starts and ends by reason, authentication failures
+    by reason, refused calls, request duration;
+  - daemon: ceremonies by result, policy denials, Vault or `pass` errors and latency, browser starts,
+    crashes and memory. The gateway collects them over the administrative socket.
+  - No label names a user, a site, a token or a session: that is what the audit logs are for, and it
+    keeps the number of series bounded.
+  - In the chart: a `ServiceMonitor`, alerts (authentication failures, storage errors, sessions at the
+    limit) and a Grafana dashboard, each optional.
 - Gateway audit with rotation and a JSON-lines stdout option for cluster log collection; the daemon's
   hash-chained audit stays in `/data`.
 - Policy changes from the ConfigMap applied with the daemon's policy reload where it allows them,
@@ -145,6 +155,31 @@ V2-B (pipe relay ─▶ UIDs) ─▶ V2-C ──┼─▶ release
 V2-D ───────────────────────────────┤
 V2-E ───────────────────────────────┘
 ```
+
+## After V2: high availability
+
+One pod serves everyone today, so an upgrade or a node failure ends every session. The target is that it
+ends only the sessions of that pod, and that their users can start again at once. Moving a live browser to
+another pod is not a goal: Chromium's state cannot be handed over, and a new passkey sign-in is cheap.
+
+**Vault mode only.** Vault writes already check the version they replace, so two pods cannot overwrite each
+other's changes. `local` and `pass` stay at one replica: their stores have a single writer.
+
+What has to change first:
+
+- **Routing.** A session lives in the pod that started it. Either the proxy in front keeps a session on
+  its pod by `Mcp-Session-Id`, or a pod forwards a request to the owner. Recommended: forwarding, because
+  not every MCP gateway can do the former, and V2-D's sessions by principal need it anyway.
+- **State on `/data`.** Token hashes from a Secret, audit to stdout with a chain per pod, granted rules
+  only from the configuration. The pods then need no volume.
+- **Conflicts.** Two pods that sign with the same passkey at once: the second counter write is refused by
+  Vault. It must read again and retry, never return a signature with a stale counter.
+- **Limits and lockouts.** Sessions per user and the authentication back-off count per pod today. Decide
+  whether to share them or to document them as per pod.
+- **Upgrades.** A stopping pod refuses new sessions and waits for the live ones, up to a limit. The chart
+  moves to `RollingUpdate` with a `PodDisruptionBudget` and spreads the pods over nodes.
+
+It needs the session work of V2-D and the metrics of V2-E.
 
 V2-B's pipe-mode relay is also the base for the session broker (phase 5), whose filter mode denies
 cookie access and redacts cookie headers so an authenticated session cannot be exported.
