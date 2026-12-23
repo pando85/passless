@@ -179,7 +179,7 @@ several gateways are meant for `[[oidc]]` users with passkeys in Vault.
 - **A user whom this gateway does not know**, with a valid token, may be known to another one while a change of the configuration
   is on its way to all of them. So all are asked before the user is refused, and then not again for 10 seconds.
   A removed user in turn keeps their access until the last gateway with the old configuration is gone:
-  [how to cut it at once](../../docs/raa/oidc.md#security).
+  [how to cut it at once](../../docs/raa/oidc.md#removing-a-user).
 - **If a gateway breaks off during a request**, the client is told that the result is unknown: for a tool call this is
   a result with `isError`, otherwise a JSON-RPC error. It is never sent again, as a click may have been carried out. A
   gateway that is gone without a word is noticed within 20 seconds. The audit has `result_unknown` for it on the gateway that

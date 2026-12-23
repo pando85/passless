@@ -49,6 +49,13 @@ ROLE
 One policy serves everyone, so a new user needs nothing in Vault. The scope matters as much here as in the
 gateway: without `bound_claims`, any MCP server that receives a user's token could log in with it.
 
+**Keep `user_claim` at `sub`.** This claim chooses the folder. If it is one that users can change, such as a user
+name or an email address, they can choose someone else's folder. Check what your provider puts in `sub`:
+
+- Vault ignores case in it: `Alice` and `alice` are one user there, and either can read the folder of whoever
+  logged in first. Random IDs are safe.
+- A person who is given the subject of someone who left gets their passkeys. Delete the old folder first.
+
 ## RAA
 
 `config.toml`, with one profile for each person:
@@ -60,7 +67,7 @@ role = "passless"
 # auth_mount = "jwt"
 # kv_mount = "secret"
 # prefix = "passless"
-# user_claim = "sub"              # the role's user_claim
+# user_claim = "sub"              # the same as in the role
 # namespace = "team"              # Vault Enterprise
 
 [agents.profiles.alice.storage.vault]
@@ -106,6 +113,17 @@ refuses static tokens for them.
 - Each passkey is one secret, `<prefix>/<user>/<site>:<credential ID>`. Vault's operators can see which sites a
   user has passkeys for, but not account names or keys. Deleting a passkey removes every version.
 - Renaming a profile changes nothing: the passkeys belong to the user's subject.
+
+To cut someone off from their passkeys at once, disable their entity in Vault:
+
+```sh
+id=$(vault write -field=id identity/lookup/entity alias_name="$subject" alias_mount_accessor="$accessor")
+vault write "identity/entity/id/$id" disabled=true
+```
+
+Vault then refuses their logins, and the tokens it already gave them like revoked ones (above). Do not delete the entity: the next login
+makes a new one, with the same folder. The sites that their browser is already signed in to stay open:
+[end the sessions](oidc.md#removing-a-user) too.
 
 To rotate the encryption key, set the new one and keep the old one in
 `PASSLESS_ENCRYPTION_PREVIOUS_KEY`: old passkeys stay readable and are encrypted again when next written.

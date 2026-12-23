@@ -99,6 +99,31 @@ backends:
   traffic. All providers count, so remove one that is gone from `gateway.toml`. With static tokens the gateway is ready at once.
 - **Later:** nothing changes for up to an hour, and `/readyz` stays at 200.
 
+## Removing a user
+
+`raa-gateway` never asks the provider about a user. It accepts an access token until it expires, and a new one
+from each refresh.
+
+- **Disabled at the provider:** access ends when the last access token expires.
+- **Removed from the group that gives the scope:** some providers check the group only at login, and keep
+  the scope in every refreshed token. Access then lasts until the login session ends, which can take a day or more.
+  Kanidm 1.12 does so. End the user's sessions at the provider, or disable the account.
+
+To end access at once, do not wait for the provider:
+
+```bash
+docker compose exec raa passless agent-admin profile disable alice    # ends their sessions; until a restart
+```
+
+To make it last, remove the subject from `[[oidc.users]]` and restart, which ends everyone's sessions. With
+passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) does it without a restart.
+
+With [several gateways](../../tools/raa-gateway/README.md#several-gateways) a removed subject keeps access until **the last
+gateway with the old configuration is gone**. The new ones send a user whom they do not know on to it, and the user can even
+open a session there. A rolling update may leave it running for long. To end access at once, change the configuration, and then
+delete all old pods with `kubectl delete pod --now POD...`, which returns when they are gone. That ends the sessions of all
+their users.
+
 ## Security
 
 - **Set `required_scopes`.** MCP servers behind one gateway often share an audience, and each receives
@@ -108,13 +133,6 @@ backends:
   refreshes. Another user gets 404 for it.
 - Access tokens do not count towards the authentication back-off: behind a gateway all users share one
   address, and one stale token must not lock out the rest.
-- Disabling a user at the provider takes effect when their access token expires. To cut access at
-  once, remove the subject and restart.
-- With [several gateways](../../tools/raa-gateway/README.md#several-gateways) a removed subject keeps access until **the
-  last gateway with the old configuration is gone**: the new ones send a user whom they do not know on to it, where the user
-  can even open a session. A rolling update may leave it running for long. To cut access at once, change the configuration
-  and then delete all old pods with `kubectl delete pod --now POD...`, which returns when they are gone. This ends the
-  sessions of all their users.
 - Keys are refreshed every 10 minutes and when a token names an unknown one; if the provider does not
   answer, the last ones are used for up to an hour.
 - Users of one container are separated by profile, not by process
