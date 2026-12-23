@@ -77,7 +77,9 @@ unlock_store = true
 ```
 
 Set `PASSLESS_ENCRYPTION_KEY`: the daemon refuses to start without it. The address must be `https`, except on
-loopback. For a private CA, set `SSL_CERT_FILE` to its certificate.
+loopback. For a private CA, set `SSL_CERT_FILE` to its certificate. That file
+replaces the system's certificates for every service that passless calls: it must hold the CA of Vault, of the
+identity provider and of Firecrawl, if you use it.
 
 Keep the Vault role's `token_ttl` at 10 minutes or more: an active user's store is opened again about every
 five. Each profile belongs to one user: the gateway refuses to start if two share one, and
