@@ -8,7 +8,7 @@ const ONE_RP = { rps: { a: { host: 'rp-a.test' } }, profiles: { agent: requestPr
 
 // A parked escalation holds no lock of the human path (plan section 5: the human operation lock can be acquired while a
 // waiter is parked): while an agent request waits for approval, a human ceremony on the daemon's UHID authenticator completes.
-scenario({ id: 'E2E-43', exposeModes: ['port', 'pipe'], title: 'a human ceremony completes while an escalation is pending' }, async ctx => {
+scenario({ id: 'E2E-43', humanDevice: true, exposeModes: ['port', 'pipe'], title: 'a human ceremony completes while an escalation is pending' }, async ctx => {
   const stack = await ctx.stack({ ...ONE_RP, notify: { script: ['ignore'] } });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');
