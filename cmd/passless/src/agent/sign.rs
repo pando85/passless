@@ -2221,42 +2221,20 @@ impl SignHandler {
 
         // 10. Key use: persist the counter, release storage, then sign. The browser lease is
         //     activated by the caller after the operation lock is released (review H1).
+        //     The store chooses the counter: another writer may have counted since `cred` was read.
         let new_sign_count =
             if self.security_config.constant_signature_counter || !cred.discoverable {
                 0
             } else {
-                cred.sign_count.saturating_add(1)
+                storage.next_counter(&cred).map_err(|_| {
+                    self.record_policy_deny(target, PolicyDenyReason::CounterPersistenceFailure);
+                    ProtocolError::new(
+                        ErrorCode::Internal,
+                        "failed to write updated credential",
+                        RecommendedAction::Retry,
+                    )
+                })?
             };
-
-        let write_back = !self.security_config.constant_signature_counter && cred.discoverable;
-        if write_back {
-            let mut updated_cred = cred.clone();
-            updated_cred.sign_count = new_sign_count;
-            let cred_ref = soft_fido2::CredentialRef {
-                id: &updated_cred.id,
-                rp_id: &updated_cred.rp.id,
-                rp_name: updated_cred.rp.name.as_deref(),
-                user_id: &updated_cred.user.id,
-                user_name: updated_cred.user.name.as_deref(),
-                user_display_name: updated_cred.user.display_name.as_deref(),
-                sign_count: &updated_cred.sign_count,
-                alg: &updated_cred.alg,
-                key: &updated_cred.key,
-                created: &updated_cred.created,
-                discoverable: &updated_cred.discoverable,
-                cred_protect: updated_cred.extensions.cred_protect.as_ref(),
-                backup_state: &updated_cred.backup_state,
-                cred_random: updated_cred.extensions.cred_random.as_ref(),
-            };
-            storage.write(cred_ref).map_err(|_| {
-                self.record_policy_deny(target, PolicyDenyReason::CounterPersistenceFailure);
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    "failed to write updated credential",
-                    RecommendedAction::Retry,
-                )
-            })?;
-        }
         target.audit.counter_after(new_sign_count);
         drop(storage);
 
@@ -3212,7 +3190,7 @@ pub(crate) mod tests {
             GeneratedCredentialKey, RelyingParty, SoftwareCredentialKeyProvider, User,
         };
         use std::collections::BTreeMap;
-        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
         use std::time::Instant;
 
         pub struct MockClock {
@@ -3313,10 +3291,13 @@ pub(crate) mod tests {
             /// The RP ID of every credential `read_first` and `read_next` handed out (a backend
             /// reads, and for `pass` decrypts, each of them).
             iterated_rps: Mutex<Vec<String>>,
+            /// Counters that another daemon uses between the read of a credential and its write.
+            pub taken: AtomicU32,
         }
         impl WriteCountingStorage {
             pub fn new() -> Self {
                 Self {
+                    taken: AtomicU32::new(0),
                     creds: Mutex::new(Vec::new()),
                     write_count: AtomicU64::new(0),
                     queue: std::collections::VecDeque::new(),
@@ -3386,6 +3367,15 @@ pub(crate) mod tests {
                     creds.push(owned);
                 }
                 Ok(())
+            }
+            fn next_counter(
+                &mut self,
+                credential: &soft_fido2::Credential,
+            ) -> soft_fido2::Result<u32> {
+                let mut updated = credential.clone();
+                updated.sign_count += self.taken.load(Ordering::Acquire) + 1;
+                self.write(crate::storage::credential_ref(&updated))?;
+                Ok(updated.sign_count)
             }
             fn delete(&mut self, id: &[u8]) -> soft_fido2::Result<()> {
                 self.creds.lock().unwrap().retain(|c| c.id != id);
@@ -6993,6 +6983,25 @@ pub(crate) mod tests {
                 records_of_kind(&events, "policy.deny").is_empty(),
                 "a success writes no refusal"
             );
+        }
+
+        #[test]
+        fn the_counter_the_store_chose_is_signed_and_audited() {
+            let mut f = AuditTestFixture::default_allow();
+            f.security_config.constant_signature_counter = false;
+            get_write_counting_storage(&f.storage)
+                .taken
+                .store(4, Ordering::Release);
+            let response = f.make_handler().sign(&f.make_ctx(), &f.make_req()).unwrap();
+            let PrincipalResponse::SignAssertionResult(response) = response else {
+                panic!("expected SignAssertionResult");
+            };
+            let auth_data = super::b64u_decode(&response.authenticator_data_b64u).unwrap();
+            assert_eq!(auth_data[33..37], 5u32.to_be_bytes());
+            let events = read_audit_events(&f.audit_dir);
+            let terminal = assert_one_terminal_per_reservation(&events)[0];
+            assert_eq!(terminal["counter_before"], 0, "as reserved");
+            assert_eq!(terminal["counter_after"], 5);
         }
 
         #[test]

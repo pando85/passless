@@ -41,6 +41,8 @@ async function waitForPage(context, url, timeoutMs = 15000) {
  *                                             notification server: escalation is denied `escalation_unavailable`)
  * @param {object} [o.agents]                  raw `[agents]` keys, e.g. {escalation_cooldown: 2}
  * @param {boolean} [o.vault]                  start a real Vault (`stack.vault`) and an identity provider (`stack.idp`), for profiles with `vaultStore`
+ * @param {object} [o.sharedWith]              another stack whose test sites, Vault and identity provider this one uses, as a second pod
+ *                                             of one deployment would (no `rps` or `vault` of its own; E2E-84)
  * @param {string} [o.browserScope]            `browser_scope` of every profile (default "profile")
  * @param {boolean} [o.noBrowserCommand]       profiles get no `browser_command`: the daemon picks the browser (`agents.browser_path`)
  * @param {object} [o.daemonEnv]
@@ -54,6 +56,10 @@ async function createStack(label, variant, o) {
     for (const [key, spec] of Object.entries(o.rps || {})) {
       const host = spec.host || 'localhost';
       stack.rp[key] = await new RpServer({ name: key, host, tls: host === 'localhost' ? null : tls, requireUV: spec.requireUV, sessions: spec.sessions }).start();
+    }
+    if (o.sharedWith) {
+      const { rp, idp, vault } = o.sharedWith;
+      Object.assign(stack, { rp, idp, vault, sharesSites: true });
     }
     const rpList = Object.values(stack.rp);
     if (o.notify !== false) stack.notify = await startNotifyDouble(env, o.notify || {});
@@ -270,7 +276,7 @@ async function closeStack(stack, failed) {
   stack.pipeAgents = [];
   if (stack.daemon) { try { await stack.daemon.stop(); } catch { /* gone */ } }
   if (stack.notify) { try { await stack.notify.stop(); } catch { /* gone */ } }
-  for (const rp of Object.values(stack.rp || {})) { try { await rp.stop(); } catch { /* gone */ } }
+  for (const rp of stack.sharesSites ? [] : Object.values(stack.rp || {})) { try { await rp.stop(); } catch { /* gone */ } }
 }
 
 /** Write everything useful for diagnosing a failure. */

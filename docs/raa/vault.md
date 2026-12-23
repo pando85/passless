@@ -92,6 +92,10 @@ refuses static tokens for them.
   decrypted for each use only.
 - A passkey deleted in Vault, or a Vault token revoked there, stops working at once: that write fails, and so
   does the sign-in. With `constant_signature_counter` nothing is written, and it can take a minute.
+- Several RAA containers can use the same Vault at the same time. If another one signed in with a passkey meanwhile, the
+  sign-in reads the signature counter again and takes the next one, so no counter is used twice. It fails if
+  that takes more than 10 seconds, if Vault's answer to the write is lost, or if the passkey itself was
+  replaced. A new passkey shows up in the others' open stores within a minute.
 - A user disabled at the identity provider loses their passkeys at most 15 minutes after their last access token expires.
 - If Vault does not answer, new sessions are refused (502, audit outcome `unlock_failed`; the reason is in the
   gateway's log).

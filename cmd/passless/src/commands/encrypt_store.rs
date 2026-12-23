@@ -224,7 +224,7 @@ mod tests {
         let credential = crate::storage::local::tests::credential(1);
         LocalStorageAdapter::new(root.clone())
             .unwrap()
-            .write(crate::authenticator::credential_ref(&credential))
+            .write(crate::storage::credential_ref(&credential))
             .unwrap();
         fs::write(root.join(PIN_STATE_FILENAME), b"{\"retries\":8}").unwrap();
         let file = root.join("example.com/01010101.bin");
