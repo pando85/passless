@@ -14,6 +14,7 @@ use passless_core::agent::protocol::{
 };
 use passless_core::agent::{CredentialRef, ProfileId, RuleAction, RuleIdentity};
 use passless_core::config::SecurityConfig;
+use passless_core::metrics::StorageOperation;
 
 use super::account_selection::AccountSelections;
 use super::audit::AuditGate;
@@ -2185,7 +2186,9 @@ impl SignHandler {
         }
         target.audit.reserve(target)?;
 
-        let cred = storage.read(&cred_id).map_err(|_| {
+        let metrics = self.audit_gate.metrics();
+        let read = metrics.storage(StorageOperation::Read, || storage.read(&cred_id));
+        let cred = read.map_err(|_| {
             target.audit.fail(PolicyDenyReason::CredentialUnavailable);
             ProtocolError::new(
                 ErrorCode::NotFound,
@@ -2222,19 +2225,21 @@ impl SignHandler {
         // 10. Key use: persist the counter, release storage, then sign. The browser lease is
         //     activated by the caller after the operation lock is released (review H1).
         //     The store chooses the counter: another writer may have counted since `cred` was read.
-        let new_sign_count =
-            if self.security_config.constant_signature_counter || !cred.discoverable {
-                0
-            } else {
-                storage.next_counter(&cred).map_err(|_| {
-                    self.record_policy_deny(target, PolicyDenyReason::CounterPersistenceFailure);
-                    ProtocolError::new(
-                        ErrorCode::Internal,
-                        "failed to write updated credential",
-                        RecommendedAction::Retry,
-                    )
-                })?
-            };
+        let new_sign_count = if self.security_config.constant_signature_counter
+            || !cred.discoverable
+        {
+            0
+        } else {
+            let counted = metrics.storage(StorageOperation::Count, || storage.next_counter(&cred));
+            counted.map_err(|_| {
+                self.record_policy_deny(target, PolicyDenyReason::CounterPersistenceFailure);
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    "failed to write updated credential",
+                    RecommendedAction::Retry,
+                )
+            })?
+        };
         target.audit.counter_after(new_sign_count);
         drop(storage);
         // Storing the counter can take seconds (Vault), in which the request can be cancelled or the
@@ -4005,6 +4010,7 @@ pub(crate) mod tests {
             AgentProfileConfig, AgentRpRule, CredentialSelection, GrantSource,
         };
         use passless_core::config::SecurityConfig;
+        use passless_core::metrics::{CeremonyAction, OperationResult, StorageResult};
 
         use soft_fido2::{
             CredentialBackupState, CredentialKeyProvider, RelyingParty,
@@ -6589,6 +6595,13 @@ pub(crate) mod tests {
             let reasons = f.reasons();
             assert_eq!(reasons.len(), full, "{reasons:?}");
             assert!(reasons.iter().all(|r| r == "bearer_revoked"));
+            let metrics = f.audit_gate.metrics().snapshot();
+            let sign_ins = &metrics.ceremonies[&CeremonyAction::Authenticate];
+            assert_eq!(
+                sign_ins[&OperationResult::Revoked],
+                full as u64 + 4,
+                "all count"
+            );
             // The four refusals past the bound are counted, not lost: the count is written when
             // the session's ledger is flushed (at the latest when the session is dropped).
             ctx.session.refusals().flush();
@@ -7005,6 +7018,13 @@ pub(crate) mod tests {
             let terminal = assert_one_terminal_per_reservation(&events)[0];
             assert_eq!(terminal["counter_before"], 0, "as reserved");
             assert_eq!(terminal["counter_after"], 5);
+
+            let metrics = f.audit_gate.metrics().snapshot();
+            let sign_ins = &metrics.ceremonies[&CeremonyAction::Authenticate];
+            assert_eq!(sign_ins[&OperationResult::Success], 1);
+            for operation in [StorageOperation::Read, StorageOperation::Count] {
+                assert_eq!(metrics.storage[&operation].results[&StorageResult::Ok], 1);
+            }
         }
 
         #[test]

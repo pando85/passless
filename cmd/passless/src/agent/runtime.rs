@@ -22,6 +22,7 @@ use passless_core::agent::{
 };
 use passless_core::audit_stdout::AuditStdout;
 use passless_core::config::SecurityConfig;
+use passless_core::metrics::{DaemonMetrics, Metrics};
 
 use super::account_selection::AccountSelections;
 use super::audit::AuditGate;
@@ -304,6 +305,9 @@ fn close_lease_audited(
     sign_registry.revoke_by_lease(lease_id.as_str());
     let external_principal = browser_mgr.external_principal(lease_id);
     if browser_mgr.revoke(lease_id).is_ok() {
+        if reason == RevokeReason::LaunchFailed {
+            audit_gate.metrics().browser_start_failure();
+        }
         let _ = audit_gate.record(
             super::audit_events::BrowserLeaseRevokeBuilder::new(lease_id.clone(), reason)
                 .build()
@@ -369,11 +373,14 @@ fn retire_dead_lease_audited(
     end: LeaseEnd,
 ) {
     let event = match end {
-        LeaseEnd::Crashed { exit_code } => super::audit_events::BrowserLeaseCrashBuilder::new(
-            lease_id.clone(),
-            exit_code.unwrap_or(-1),
-        )
-        .build(),
+        LeaseEnd::Crashed { exit_code } => {
+            audit_gate.metrics().browser_crash();
+            super::audit_events::BrowserLeaseCrashBuilder::new(
+                lease_id.clone(),
+                exit_code.unwrap_or(-1),
+            )
+            .build()
+        }
         LeaseEnd::Expired => {
             super::audit_events::BrowserLeaseExpireBuilder::new(lease_id.clone()).build()
         }
@@ -391,6 +398,7 @@ fn audit_lease_launch(
     cdp_expose: passless_core::agent::config::CdpExposeMode,
     external_principal: Option<&ExternalPrincipal>,
 ) {
+    audit_gate.metrics().browser_start();
     let _ = audit_gate.record(
         super::audit_events::BrowserLeaseLaunchBuilder::new(lease_id.clone(), profile_id.clone())
             .with_cdp_expose(cdp_expose.to_string())
@@ -653,6 +661,7 @@ fn distinct_credential_count<'a>(
 ///
 /// Fails closed on what validation already refuses: an isolated profile without storage never gets
 /// the human backend, and a same-user profile has its own only in an agents-only daemon.
+#[allow(clippy::too_many_arguments)]
 fn profile_backend(
     profile_id: &ProfileId,
     mode: AgentMode,
@@ -661,6 +670,7 @@ fn profile_backend(
     agents_only: bool,
     keys: Option<&Arc<crate::storage::envelope::KeyRing>>,
     vault: Option<&passless_core::agent::config::VaultConfig>,
+    metrics: &Arc<Metrics>,
 ) -> Result<CredentialBackendHandle, RuntimeError> {
     let storage_config = match (mode, storage) {
         (AgentMode::SameUser, None) => return Ok(human_backend.clone()),
@@ -681,7 +691,7 @@ fn profile_backend(
         storage_config,
         passless_core::agent::config::AgentStorageConfig::Vault {}
     ) {
-        return vault_backend(profile_id, vault, keys);
+        return vault_backend(profile_id, vault, keys, metrics);
     }
     let cipher = keys.map(|keys| {
         crate::storage::envelope::StoreCipher::new(keys.clone(), profile_store_name(profile_id))
@@ -712,6 +722,7 @@ fn vault_backend(
     profile_id: &ProfileId,
     vault: Option<&passless_core::agent::config::VaultConfig>,
     keys: Option<&Arc<crate::storage::envelope::KeyRing>>,
+    metrics: &Arc<Metrics>,
 ) -> Result<CredentialBackendHandle, RuntimeError> {
     let refuse = |reason: String| RuntimeError::Config(format!("profile '{profile_id}': {reason}"));
     let vault = vault.ok_or_else(|| refuse("storage.vault needs [agents.vault]".to_string()))?;
@@ -721,8 +732,9 @@ fn vault_backend(
             crate::storage::envelope::KEY_ENV
         ))
     })?;
-    let storage = crate::storage::vault::VaultStorage::new(vault.clone(), keys.clone())
-        .map_err(|e| refuse(e.to_string()))?;
+    let storage =
+        crate::storage::vault::VaultStorage::new(vault.clone(), keys.clone(), metrics.clone())
+            .map_err(|e| refuse(e.to_string()))?;
     Ok(CredentialBackendHandle::profile_owned(
         profile_id.clone(),
         Arc::new(Mutex::new(Box::new(storage))),
@@ -1602,6 +1614,7 @@ impl AgentRuntime {
                 agents_only,
                 encryption_keys.as_ref(),
                 agent_config.vault.as_ref(),
+                audit_gate.metrics(),
             );
             let backend = match backend_result {
                 Ok(backend) => backend,
@@ -4664,6 +4677,7 @@ impl AgentRuntime {
         ) {
             Ok(id) => id,
             Err(e) => {
+                self.audit_gate.metrics().browser_start_failure();
                 self.sign_registry.revoke_registration(&bearer_token);
                 return Err(ProtocolError::new(
                     ErrorCode::Internal,
@@ -4999,6 +5013,10 @@ impl AdminHandler for AgentRuntime {
             } => self.handle_launch_browser(profile_id, start_url.as_deref()),
             AdminRequest::Shutdown => self.handle_shutdown(),
             AdminRequest::SessionEnd { session_id } => self.handle_session_end(session_id),
+            AdminRequest::Metrics => Ok(AdminResponse::Metrics(DaemonMetrics {
+                audit_stdout_dropped: self.audit_gate.stdout_dropped(),
+                ..self.audit_gate.metrics().snapshot()
+            })),
         }
     }
 }
@@ -5433,6 +5451,7 @@ mod tests {
                 true,
                 None,
                 None,
+                &Arc::default(),
             )
             .unwrap()
         };
@@ -5465,6 +5484,7 @@ mod tests {
                 agents_only,
                 None,
                 None,
+                &Arc::default(),
             )
             .expect("same-user without storage is the human");
             assert!(shared.is_human());
@@ -5480,7 +5500,8 @@ mod tests {
                     &human,
                     agents_only,
                     None,
-                    None
+                    None,
+                    &Arc::default(),
                 ),
                 Err(RuntimeError::Config(_))
             ));
@@ -5493,7 +5514,8 @@ mod tests {
                 &human,
                 false,
                 None,
-                None
+                None,
+                &Arc::default(),
             ),
             Err(RuntimeError::Config(_))
         ));
@@ -6485,6 +6507,7 @@ register = "deny"
         assert!(lease_records(&audit_dir, "browser_lease.revoke").is_empty());
         assert!(manager.snapshot(&lease_id).is_none(), "the lease is gone");
         assert!(manager.check_exits().is_empty(), "a crash is seen once");
+        assert_eq!(audit_gate.metrics().snapshot().browser_crashes, 1);
     }
 
     #[test]

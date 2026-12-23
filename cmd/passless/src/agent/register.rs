@@ -10,6 +10,7 @@ use passless_core::agent::protocol::{
 };
 use passless_core::agent::{CredentialRef, ProfileId, RuleAction, RuleIdentity};
 use passless_core::config::SecurityConfig;
+use passless_core::metrics::StorageOperation;
 
 use super::audit::AuditGate;
 use super::audit_events::{AuditAction, EscalationDenyCause, PolicyDenyReason};
@@ -1005,7 +1006,9 @@ impl RegisterHandler {
             return Err(self.deny(target, session_invalid_error(invalid)));
         }
 
-        storage.write(cred_ref).map_err(|_| {
+        let metrics = self.audit_gate.metrics();
+        let written = metrics.storage(StorageOperation::Create, || storage.write(cred_ref));
+        written.map_err(|_| {
             target.audit.fail(PolicyDenyReason::CredentialWriteFailed);
             ProtocolError::new(
                 ErrorCode::Internal,

@@ -295,6 +295,7 @@ impl AgentRuntime {
         ) {
             Ok(id) => id,
             Err(e) => {
+                self.audit_gate.metrics().browser_start_failure();
                 self.sign_registry.revoke_registration(&bearer_token);
                 return Err(ProtocolError::new(
                     ErrorCode::Internal,

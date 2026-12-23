@@ -28,6 +28,7 @@ use crate::storage::{CredentialFilter, CredentialStorage, following_counter};
 use crate::util::bytes_to_hex;
 
 use passless_core::agent::config::VaultConfig;
+use passless_core::metrics::{Metrics, VaultOperation, VaultResult};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -115,9 +116,13 @@ pub struct VaultStorage {
 }
 
 impl VaultStorage {
-    pub fn new(config: VaultConfig, keys: Arc<KeyRing>) -> passless_core::Result<Self> {
+    pub fn new(
+        config: VaultConfig,
+        keys: Arc<KeyRing>,
+        metrics: Arc<Metrics>,
+    ) -> passless_core::Result<Self> {
         Ok(Self {
-            client: Client::new(config)?,
+            client: Client::new(config, metrics)?,
             keys,
             session: None,
             names: HashMap::new(),
@@ -332,6 +337,7 @@ impl VaultStorage {
             if result != Err(VaultError::Changed) {
                 break result;
             }
+            self.client.metrics.counter_conflict();
             let pause = Duration::from_millis(rand::thread_rng().gen_range(COUNTER_PAUSE_MS));
             if Instant::now() + pause >= deadline {
                 break result;
@@ -540,10 +546,11 @@ struct Client {
     config: VaultConfig,
     /// When the requests of the present operation must have ended, if it has a limit.
     deadline: Option<Instant>,
+    metrics: Arc<Metrics>,
 }
 
 impl Client {
-    fn new(config: VaultConfig) -> passless_core::Result<Self> {
+    fn new(config: VaultConfig, metrics: Arc<Metrics>) -> passless_core::Result<Self> {
         config.validate()?;
         let base = Url::parse(&config.address)
             .map_err(|e| passless_core::Error::Config(format!("vault address: {e}")))?;
@@ -565,6 +572,7 @@ impl Client {
             base,
             config,
             deadline: None,
+            metrics,
         })
     }
 
@@ -590,6 +598,7 @@ impl Client {
 
     fn call(
         &self,
+        operation: VaultOperation,
         method: &str,
         url: &Url,
         token: Option<&str>,
@@ -604,10 +613,34 @@ impl Client {
         if timeout.is_zero() {
             return Err(VaultError::Unavailable("no time left".to_string()));
         }
-        self.call_within(timeout, method, url, token, body)
+        self.call_within(timeout, operation, method, url, token, body)
     }
 
     fn call_within(
+        &self,
+        timeout: Duration,
+        operation: VaultOperation,
+        method: &str,
+        url: &Url,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let answer = self.send(timeout, method, url, token, body);
+        let result = match &answer {
+            Ok(_) => VaultResult::Ok,
+            Err(VaultError::NotFound) => VaultResult::NotFound,
+            // Locked is not for a request.
+            Err(VaultError::Refused(_) | VaultError::Locked) => VaultResult::Refused,
+            Err(VaultError::Changed) => VaultResult::Conflict,
+            Err(VaultError::Unavailable(_)) => VaultResult::Unavailable,
+            Err(VaultError::Invalid(_)) => VaultResult::Invalid,
+        };
+        self.metrics.vault(operation, result, started.elapsed());
+        answer
+    }
+
+    fn send(
         &self,
         timeout: Duration,
         method: &str,
@@ -671,7 +704,7 @@ impl Client {
             url
         };
         let body = json!({ "role": self.config.role, "jwt": user_token });
-        self.call("POST", &url, None, Some(&body))
+        self.call(VaultOperation::Login, "POST", &url, None, Some(&body))
             .map(|mut response| response["auth"].take())
     }
 
@@ -681,9 +714,16 @@ impl Client {
             None => REQUEST_TIMEOUT,
             Some(_) => REVOKE_TIMEOUT,
         };
-        let revoked = self
-            .url("auth/token", &["revoke-self"])
-            .and_then(|url| self.call_within(timeout, "POST", &url, Some(token), None));
+        let revoked = self.url("auth/token", &["revoke-self"]).and_then(|url| {
+            self.call_within(
+                timeout,
+                VaultOperation::Revoke,
+                "POST",
+                &url,
+                Some(token),
+                None,
+            )
+        });
         match revoked {
             // Refused: it had already ended.
             Ok(_) | Err(VaultError::Refused(_)) => {}
@@ -694,7 +734,7 @@ impl Client {
     fn list(&self, token: &str, subject: &str) -> Result<HashMap<Vec<u8>, String>> {
         let mut url = self.secret("metadata", subject, None)?;
         url.set_query(Some("list=true"));
-        let response = match self.call("GET", &url, Some(token), None) {
+        let response = match self.call(VaultOperation::List, "GET", &url, Some(token), None) {
             // A user without credentials.
             Err(VaultError::NotFound) => return Ok(HashMap::new()),
             result => result?,
@@ -714,7 +754,7 @@ impl Client {
 
     fn read(&self, token: &str, subject: &str, name: &str) -> Result<CachedEnvelope> {
         let url = self.secret("data", subject, Some(name))?;
-        let response = self.call("GET", &url, Some(token), None)?;
+        let response = self.call(VaultOperation::Read, "GET", &url, Some(token), None)?;
         let data = &response["data"];
         let bytes = data["data"]["envelope"]
             .as_str()
@@ -745,7 +785,13 @@ impl Client {
             "data": { "envelope": STANDARD.encode(envelope) },
         });
         let method = if cas == 0 { "POST" } else { "PATCH" };
-        self.call(method, &url, Some(token), Some(&body))?["data"]["version"]
+        self.call(
+            VaultOperation::Write,
+            method,
+            &url,
+            Some(token),
+            Some(&body),
+        )?["data"]["version"]
             .as_u64()
             .ok_or_else(|| VaultError::Unavailable("no version in the write response".into()))
     }
@@ -753,7 +799,8 @@ impl Client {
     /// Every version, with the metadata.
     fn delete(&self, token: &str, subject: &str, name: &str) -> Result<()> {
         let url = self.secret("metadata", subject, Some(name))?;
-        self.call("DELETE", &url, Some(token), None).map(|_| ())
+        self.call(VaultOperation::Delete, "DELETE", &url, Some(token), None)
+            .map(|_| ())
     }
 }
 
@@ -924,7 +971,7 @@ mod tests {
     }
 
     fn store(config: &VaultConfig) -> VaultStorage {
-        VaultStorage::new(config.clone(), keyring(1, None)).unwrap()
+        VaultStorage::new(config.clone(), keyring(1, None), Arc::default()).unwrap()
     }
 
     fn requests(vault: &Mutex<FakeVault>) -> Vec<String> {
@@ -1150,6 +1197,23 @@ mod tests {
         assert_eq!(first.next_counter(&read).unwrap(), 3);
         assert_eq!(first.load(&read.id).unwrap().sign_count, 3);
         assert_eq!(version(&vault), 4);
+    }
+
+    #[test]
+    fn requests_and_counter_conflicts_are_counted() {
+        let (_vault, [mut first, mut second]) = two_daemons();
+        let read = first.load(&[1; 4]).unwrap();
+        second.next_counter(&read).unwrap();
+        first.next_counter(&read).unwrap();
+        let metrics = first.client.metrics.snapshot();
+        assert_eq!(metrics.counter_conflicts, 1);
+        let count = |operation, result| metrics.vault[&operation].results[&result];
+        assert_eq!(count(VaultOperation::Write, VaultResult::Conflict), 1);
+        // The passkey, and its counter.
+        assert_eq!(count(VaultOperation::Write, VaultResult::Ok), 2);
+        assert_eq!(count(VaultOperation::Login, VaultResult::Ok), 1);
+        assert!(metrics.vault[&VaultOperation::Write].seconds > 0.0);
+        assert_eq!(second.client.metrics.snapshot().counter_conflicts, 0);
     }
 
     #[test]
