@@ -264,7 +264,7 @@ else
 fi
 # The gateway first, so its sessions end before the daemon goes.
 wait "$gateway" 2>/dev/null || true
-# SIGINT is what the daemon shuts down on, with a last audit record; SIGTERM would end it at once.
+# The daemon ends the browsers that are left, and its last audit record is the stop.
 kill -INT "$daemon" 2>/dev/null || true
 wait "$daemon" 2>/dev/null || true
 exit "$status"

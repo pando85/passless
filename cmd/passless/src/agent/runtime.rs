@@ -1756,6 +1756,10 @@ impl AgentRuntime {
                     &self.browser_manager,
                     super::lock_order::LockLevel::BrowserManager,
                 );
+                if self.shutdown.load(Ordering::Acquire) {
+                    // `shutdown` ends the browsers: those are no crashes.
+                    break;
+                }
                 let exit_infos = browser_mgr.check_exits();
                 for info in &exit_infos {
                     self.revoke_sign_context_for_lease(&info.lease_id);
@@ -2139,6 +2143,8 @@ impl AgentRuntime {
 
         self.shutdown.store(true, Ordering::Release);
 
+        // First, and without the browser manager: a launch can hold it for longer than the daemon has.
+        super::launched::LAUNCHED.end_all(super::launched::STOP_GRACE);
         self.sign_registry.revoke_all();
         self.sign_server_shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.sign_server_handle.lock().unwrap().take() {
