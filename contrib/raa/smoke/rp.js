@@ -40,7 +40,7 @@ const LOGIN_PAGE = `<!doctype html><meta charset="utf-8"><title>RAA smoke RP</ti
 </script>
 `;
 
-const rp = new RpServer({ name: 'raa-smoke', host, tls: { key, cert } });
+const rp = new RpServer({ name: 'raa-smoke', host, tls: { key, cert }, sessions: true });
 const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
   const url = new URL(req.url, 'http://x');
   // An open redirect, for smoke/escape.js: the gateway checks only the URL it is given, so a

@@ -1,0 +1,315 @@
+## Provide a name in place of `passless-raa`
+nameOverride: ""
+
+## String to fully override the name of the resources
+fullnameOverride: ""
+
+additionalLabels: {}
+
+image:
+  repository: ghcr.io/pando85/passless-raa
+  ## Defaults to the chart's appVersion. A digest works too: 0.31.0@sha256:...
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+## The key that encrypts the passkeys, on the volume and in Vault. Required, except with `pass.enabled`.
+## Without it the passkeys are lost: keep a copy outside the cluster.
+##   kubectl create secret generic passless-raa --from-literal=encryption-key="$(openssl rand -base64 32)"
+encryption:
+  existingSecret: ""
+  key: encryption-key
+  ## Key in the same Secret of the previous encryption key, while rotating
+  previousKey: ""
+
+## People (or agents) who may connect. Each gets their own browser profile and passkeys.
+users: []
+# - name: alice
+#   ## The user's `sub` at the identity provider (with `oidc.enabled`). Without one, create a token:
+#   ## kubectl exec deploy/passless-raa -- raa-gateway token create --id laptop --profile alice
+#   subject: 5f0c1a2e-0000-0000-0000-000000000000
+#   ## Rules for this user only, besides the shared `rules` below
+#   rules: []
+
+## Sites where the agents of every user may use passkeys. A user's rules are these and their own.
+##
+## A user without any rule signs in at every site where they have a passkey, as with:
+##   rules:
+##     - rpId: "*"
+##       authenticate: allow
+## With at least one rule, a site that matches none is denied. A page can lead an agent to sign in at any
+## allowed site: list the sites if the store also has passkeys that are not for agents, as with `pass`.
+##
+## rpId          The site's domain (WebAuthn RP ID), without its subdomains. "*" is every site without its
+##               own rule.
+## authenticate  Sign in with a passkey: allow or deny (default)
+## register      Create a passkey: allow or deny (default). Not with "*": it needs a rule for the site.
+rules: []
+# - rpId: "*"
+#   authenticate: allow
+# - rpId: example.com
+#   authenticate: allow
+#   register: allow
+# - rpId: bank.example
+#   authenticate: deny
+
+## Users of an identity provider, by access token.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/oidc.md
+oidc:
+  enabled: false
+  ## Name in the audit logs
+  name: idp
+  issuer: ""
+  audiences: []
+  ## Set a scope that only this server's clients get: without one, another server behind the same MCP
+  ## gateway could replay its callers' tokens here.
+  requiredScopes: []
+  ## Found through discovery when empty
+  jwksUrl: ""
+
+## Keep each user's passkeys in HashiCorp Vault instead of on the volume. Needs `oidc.enabled`.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/vault.md
+vault:
+  enabled: false
+  ## https://, or http:// on loopback only
+  address: ""
+  role: passless
+  authMount: jwt
+  kvMount: secret
+  prefix: passless
+  userClaim: sub
+  ## Vault Enterprise namespace
+  namespace: ""
+
+## Use the passkeys of your password store (https://www.passwordstore.org), over git. For one user.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/deploy.md
+pass:
+  enabled: false
+  ## SSH URL of the store's repository
+  gitUrl: ""
+  ## Secret with the keys gpg-key, ssh-key and known-hosts
+  existingSecret: ""
+  ## The GPG key has a passphrase: the key gpg-passphrase of the same Secret
+  passphrase: false
+  ## The passkeys' directory in the store
+  path: fido2
+
+## Let agents read pages behind a login as Markdown, through a Firecrawl that you already run: they sign in
+## with the browser, then call the tool `passless_scrape`. Firecrawl gets the session's cookies, the agent
+## does not. See `networkPolicy.extraEgress` for one inside the cluster.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/firecrawl.md
+firecrawl:
+  enabled: false
+  ## Its REST API, not its MCP server: https://, or http:// inside the cluster, e.g.
+  ## http://firecrawl-api.firecrawl.svc:3002
+  url: ""
+  ## Domains whose session may be sent there, each with its subdomains. No "*". The user also needs a rule
+  ## that lets them sign in there.
+  sites: []
+  ## Secret with the API key, if it wants one
+  existingSecret: ""
+  key: api-key
+  ## Seconds that one page may take, up to 300
+  timeout: 60
+
+## The gateway: the MCP endpoint that agents connect to. It authenticates them and gives each session its
+## own browser. Everything it runs is in the image.
+gateway:
+  ## The MCP server that drives the browser, and so the tools that agents see: playwright or
+  ## chrome-devtools. A token can use the other one: `raa-gateway token create --server chrome-devtools`.
+  server: playwright
+  ## Seconds without a request after which a session and its browser end
+  idleTimeout: 900
+  ## Live sessions of each user or token
+  maxSessionsPerUser: 4
+  ## Live sessions together. Each is a Chromium of a few hundred MB: see `resources`.
+  maxSessions: 8
+  ## Browser origins allowed to call the gateway. MCP clients that are not web pages need none.
+  allowedOrigins: []
+  ## Addresses or networks of the reverse proxies whose X-Forwarded-For is believed
+  trustedProxies: []
+  ## TOML added to gateway.toml, e.g. [backoff] and [allowlist]
+  extraConfig: ""
+
+passless:
+  ## Seconds and operations after which an agent's session ends
+  maxSessionTtl: 3600
+  maxOperations: 32
+  ## Replaces the browser's command and its default flags; keep --headless=new
+  browserCommand: []
+  ## TOML added to config.toml
+  extraConfig: ""
+
+## Use your own ConfigMap with the keys config.toml and gateway.toml instead of the generated one. The
+## values `users`, `rules`, `oidc`, `vault`, `firecrawl`, `gateway` and `passless` are then ignored.
+existingConfigMap: ""
+
+## CA certificates (PEM bundle) for the identity provider and Vault, instead of the system's. The
+## browser does not use them.
+caBundle:
+  configMap: ""
+  key: ca.crt
+
+## Volume for /data: the encrypted passkeys, the access tokens of users without a subject, and the audit
+## logs. With `vault.enabled` the passkeys are in Vault, so it is optional: without it, tokens and audit logs
+## are lost with the pod. With `pass.enabled` too: the store is cloned again on each start.
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  size: 1Gi
+  annotations: {}
+  ## Keep the claim on `helm uninstall`: it holds the passkeys, unless they are in Vault
+  keep: true
+
+## Seccomp profile of the container. Chromium's sandbox creates a user namespace, which RuntimeDefault
+## forbids; the browser never runs without its sandbox.
+seccomp:
+  ## Unconfined works everywhere, but a namespace with the `baseline` or `restricted` Pod Security
+  ## Standard refuses it. Localhost uses a file on the node, which is the runtime's default profile plus
+  ## what the sandbox needs: install it yourself or with `installer`.
+  type: Unconfined
+  ## Path of the file below the kubelet's seccomp directory
+  localhostProfile: passless-raa/seccomp.json
+  ## A DaemonSet that writes the file on the nodes. It runs as root and mounts `hostPath`.
+  installer:
+    enabled: false
+    hostPath: /var/lib/kubelet/seccomp
+    nodeSelector: {}
+    tolerations: []
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+## Size of /dev/shm, which Chromium needs. It counts as memory of the pod.
+shmSize: 256Mi
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 512Mi
+  # limits:
+  #   memory: 4Gi
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+## The gateway speaks plain HTTP: expose it only over TLS.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  # - host: raa.example.com
+  #   paths:
+  #     - path: /
+  #       pathType: Prefix
+  tls: []
+  # - secretName: raa-tls
+  #   hosts: [raa.example.com]
+
+## Gateway API route, instead of an Ingress
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRefs: []
+  # - name: public
+  #   namespace: gateway-system
+  hostnames: []
+  matches:
+    - path:
+        type: PathPrefix
+        value: /
+
+## Recommended: agents open the pages they are told to, from inside your cluster.
+networkPolicy:
+  enabled: false
+  ## Who may connect to the gateway: NetworkPolicy peers. Empty: anyone.
+  from: []
+  # - namespaceSelector:
+  #     matchLabels:
+  #       kubernetes.io/metadata.name: agentgateway-system
+  ## Networks the pod cannot reach, such as the cluster's and the cloud's metadata service
+  blockedNetworks:
+    - 10.0.0.0/8
+    - 100.64.0.0/10
+    - 169.254.0.0/16
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+  blockedNetworks6:
+    - fc00::/7
+    - fe80::/10
+  ## Further egress rules, for services inside the cluster such as an identity provider or Vault. Use the
+  ## port of the pod, not of the Service. The browser can reach them too: agents can open their pages.
+  extraEgress: []
+  # - to:
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: firecrawl
+  #       podSelector:
+  #         matchLabels:
+  #           app: firecrawl-api
+  #   ports:
+  #     - port: 3002
+  #       protocol: TCP
+  # - to:
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: vault
+  #       podSelector:
+  #         matchLabels:
+  #           app.kubernetes.io/name: vault
+  #   ports:
+  #     - port: 8200
+  #       protocol: TCP
+
+env: []
+envFrom: []
+extraVolumes: []
+extraVolumeMounts: []
+
+podAnnotations: {}
+podLabels: {}
+deploymentAnnotations: {}
+revisionHistoryLimit: 3
+## Sessions end on a stop: give the browsers time to exit
+terminationGracePeriodSeconds: 45
+priorityClassName: ""
+runtimeClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+startupProbe:
+  periodSeconds: 2
+  timeoutSeconds: 2
+  ## The first start with `pass` clones the store
+  failureThreshold: 90
+readinessProbe:
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+livenessProbe:
+  periodSeconds: 20
+  timeoutSeconds: 5
+  failureThreshold: 3

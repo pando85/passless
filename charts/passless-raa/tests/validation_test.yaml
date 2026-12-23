@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+suite: test refused values
+templates: [templates/configmap.yaml]
+values: [values/minimal.yaml]
+tests:
+  - it: Needs an encryption key
+    set: {encryption.existingSecret: ""}
+    asserts: [{failedTemplate: {errorPattern: "encryption.existingSecret is required"}}]
+  - it: Needs a user
+    set: {users: []}
+    asserts: [{failedTemplate: {errorPattern: "users is empty"}}]
+  - it: Refuses the same user twice
+    set: {users: [{name: alice}, {name: alice}]}
+    asserts: [{failedTemplate: {errorPattern: "listed twice"}}]
+  - it: Refuses the same subject twice
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      users: [{name: alice, subject: a}, {name: bob, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "subject of .bob. is listed twice"}}]
+  - it: Needs a scope with an identity provider
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp]}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "oidc.requiredScopes"}}]
+  - it: Refuses a subject without an identity provider
+    set: {users: [{name: alice, subject: a}]}
+    asserts: [{failedTemplate: {errorPattern: "needs oidc.enabled"}}]
+  - it: Needs a subject for each user with Vault
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      vault: {enabled: true, address: "https://vault.example"}
+      users: [{name: alice, subject: a}, {name: bob}]
+    asserts: [{failedTemplate: {errorPattern: "bob. needs a subject"}}]
+  - it: Refuses Vault over plain HTTP
+    set: {vault.address: "http://vault.example"}
+    asserts: [{failedTemplate: {errorPattern: "vault"}}]
+  - it: Refuses a password store for several users
+    set:
+      pass: {enabled: true, gitUrl: "git@git.example:me/store.git", existingSecret: store}
+      users: [{name: alice}, {name: bob}]
+    asserts: [{failedTemplate: {errorPattern: "serves one user"}}]
+  - it: Refuses to lose passkeys silently
+    set: {persistence.enabled: false}
+    asserts: [{failedTemplate: {errorPattern: "loses the passkeys"}}]
+  - it: Refuses to create passkeys at every site
+    set: {rules: [{rpId: "*", authenticate: allow, register: allow}]}
+    asserts: [{failedTemplate: {errorPattern: "cannot have register=allow"}}]
+  - it: Needs the sites whose sessions Firecrawl may get
+    set: {firecrawl: {enabled: true, url: "http://firecrawl-api.firecrawl.svc:3002"}}
+    asserts: [{failedTemplate: {errorPattern: "firecrawl.sites"}}]
+  - it: Refuses to send every session to Firecrawl
+    set: {firecrawl: {enabled: true, url: "http://firecrawl-api.firecrawl.svc:3002", sites: ["*"]}}
+    asserts: [{failedTemplate: {errorPattern: "sites"}}]
+  - it: Refuses unknown values
+    set: {gateway.idleTimout: 5}
+    asserts: [{failedTemplate: {errorPattern: "idleTimout"}}]

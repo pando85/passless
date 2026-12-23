@@ -20,6 +20,8 @@ services:
       RAA_BACKEND: local
       # Passkeys are stored encrypted with it. Required, except by the `pass` backend.
       PASSLESS_ENCRYPTION_KEY: ${PASSLESS_ENCRYPTION_KEY:-}
+      # API key of a Firecrawl that you already run (docs/raa/firecrawl.md).
+      PASSLESS_FIRECRAWL_API_KEY: ${PASSLESS_FIRECRAWL_API_KEY:-}
       # Caddy (below): the gateway believes its X-Forwarded-For. A flag or variable wins over
       # gateway.toml.
       RAA_GATEWAY_TRUSTED_PROXIES: ${RAA_PROXY_IP:-172.30.80.10}

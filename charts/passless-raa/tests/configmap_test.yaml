@@ -1,0 +1,71 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+suite: test generated configuration
+templates: [templates/configmap.yaml]
+release: {name: passless-raa, namespace: raa}
+values: [values/minimal.yaml]
+tests:
+  - it: Gives every user their own profile, store and rules
+    set:
+      users:
+        - name: alice
+        - name: bob
+          rules: [{rpId: bob.example, authenticate: allow, register: allow}]
+      rules: [{rpId: example.com, authenticate: allow}]
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'path = "/data/users/alice/fido2"'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'pin_path = "/data/users/bob/pin"'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'acknowledge_same_user_registration = \["bob"\]'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."bob".rules\]\]\nrp_id = "bob.example"\nauthenticate = "allow"\nregister = "allow"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '"alice".rules\]\]\nrp_id = "bob.example"'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'max_session_ttl = 3600\n'}
+      - notMatchRegex: {path: 'data["gateway.toml"]', pattern: 'oidc'}
+  - it: Maps the users of an identity provider, with their passkeys in Vault
+    values: [values/all.yaml]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'required_scopes = \["mcp_passless"\]\nunlock_store = true'}
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'subject = "b-1"\nprofile = "bob"'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."alice".storage.vault\]'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'namespace = "agents"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: 'storage.local'}
+  - it: Sends the sessions of the listed sites to Firecrawl
+    values: [values/all.yaml]
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.firecrawl\]\nurl = "http://firecrawl-api.firecrawl.svc:3002"\nsites = \["example.com"\]\ntimeout = 60\n'}
+  - it: Uses the password store as it is
+    set:
+      encryption.existingSecret: ""
+      pass: {enabled: true, gitUrl: "git@git.example:me/store.git", existingSecret: store}
+      users: [{name: me}]
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'backend_type = "pass"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '\.storage'}
+  - it: Escapes values in TOML
+    set:
+      users: [{name: alice}]
+      passless.browserCommand: ["/bin/sh", 'a "quoted" \ arg']
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'browser_command = \["/bin/sh","a \\"quoted\\" \\\\ arg"\]'}
+  - it: Lets one user sign in at every site
+    set:
+      users:
+        - name: alice
+          rules: [{rpId: "*", authenticate: allow}]
+        - name: bob
+          rules: [{rpId: bob.example, authenticate: allow}]
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'acknowledge_global_same_user = \["alice"\]'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'rp_id = "\*"\nauthenticate = "allow"\nregister = "deny"'}
+  - it: Lets users without rules sign in at every site
+    set:
+      users:
+        - name: alice
+        - name: bob
+          rules: [{rpId: bob.example, authenticate: allow}]
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'acknowledge_global_same_user = \["alice"\]'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '"alice".rules\]\]\nrp_id = "\*"\nauthenticate = "allow"\nregister = "deny"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '"bob".rules\]\]\nrp_id = "\*"'}
+  - it: Leaves an existing ConfigMap alone
+    set: {existingConfigMap: mine}
+    asserts:
+      - hasDocuments: {count: 0}

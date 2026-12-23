@@ -381,6 +381,22 @@ jobs:
           SMOKE_SKIP_BUILD: 1
         run: contrib/raa/smoke-oidc.sh
 
+      - name: Install Helm
+        uses: azure/setup-helm@v5.1.0
+
+      - name: Install kind and kubectl
+        uses: helm/kind-action@v1.15.2
+        with:
+          install_only: true
+
+      - name: Lint and unit test the Helm chart
+        run: |
+          helm plugin install https://github.com/helm-unittest/helm-unittest.git --version v1.3.0 --verify=false
+          make chart-lint
+
+      - name: Helm chart in a kind cluster
+        run: make chart-e2e
+
       - name: Show AppArmor denials
         if: failure()
         run: sudo dmesg 2>/dev/null | grep -i 'apparmor=.*DENIED' | tail -n 40 || true
@@ -536,3 +552,65 @@ jobs:
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
         run: cosign sign --yes "$IMAGE@$DIGEST"
+
+  # The Helm chart, once the image it runs is published: GPG provenance, as `helm --verify` checks, and
+  # a keyless signature like the image's.
+  chart-publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: raa-image-publish
+    name: Helm chart
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      CHARTS: ghcr.io/pando85/helm-charts
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - name: Install ORAS
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Package and sign the chart
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          export GNUPGHOME=$RUNNER_TEMP/gnupg
+          install -d -m 700 "$GNUPGHOME"
+          gpg --batch --import <<<"$GPG_PRIVATE_KEY"
+          # Helm reads the legacy keyring format.
+          (umask 077 && gpg --batch --export-secret-keys >"$GNUPGHOME/secring.gpg")
+          CHART_SIGNING_KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^uid/ {print $10; exit}')
+          export CHART_SIGNING_KEY CHART_KEYRING=$GNUPGHOME/secring.gpg
+          .ci/package-chart.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/chart"
+          rm -rf "$GNUPGHOME"
+
+      - name: Push and sign (keyless)
+        shell: bash
+        run: |
+          helm push "$RUNNER_TEMP"/chart/passless-raa-*.tgz "oci://$CHARTS" 2>&1 | tee push.log
+          digest=$(awk '/^Digest:/ {print $2}' push.log)
+          cosign sign --yes "$CHARTS/passless-raa@$digest"
+
+      - name: Push the Artifact Hub metadata
+        working-directory: charts/passless-raa
+        run: |
+          oras push "$CHARTS/passless-raa:artifacthub.io" \
+            --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
+            artifacthub-repo.yaml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml

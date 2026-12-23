@@ -42,8 +42,9 @@ to the next call. For pages on private addresses, set `FIRECRAWL_ALLOW_PRIVATE=t
 
 ### A Firecrawl you already run
 
-Leave the overlay out and set `url` to its REST API. Its MCP server will not do: it drops the cookies.
-Put an API key in a file only the container's user can read and name it in `api_key_file`. Then check
+Leave the overlay out and set `url` to its REST API (`firecrawl` in the
+[Helm chart](../../charts/passless-raa/README.md)). Its MCP server will not do: it drops the cookies.
+Set its API key, if it wants one, as `PASSLESS_FIRECRAWL_API_KEY` in `.env`. Then check
 two things on that server:
 
 - **Logs.** Firecrawl's Playwright service logs the headers of every request, cookies included. Copy the

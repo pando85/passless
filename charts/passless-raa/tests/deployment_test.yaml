@@ -1,0 +1,66 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+suite: test deployment
+templates: [templates/deployment.yaml, templates/configmap.yaml]
+release: {name: passless-raa, namespace: raa}
+values: [values/minimal.yaml]
+tests:
+  - it: Runs one hardened pod
+    template: templates/deployment.yaml
+    chart: {appVersion: 1.2.3}
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: spec.strategy.type, value: Recreate}
+      - equal: {path: 'spec.template.spec.containers[0].image', value: "ghcr.io/pando85/passless-raa:1.2.3"}
+      - equal: {path: spec.template.spec.automountServiceAccountToken, value: false}
+      - equal: {path: spec.template.spec.securityContext.runAsNonRoot, value: true}
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: Unconfined}
+      - notExists: {path: spec.template.spec.initContainers}
+      - exists: {path: 'spec.template.metadata.annotations["checksum/config"]'}
+  - it: Reads the encryption key from the Secret
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PASSLESS_ENCRYPTION_KEY
+            valueFrom: {secretKeyRef: {name: raa-key, key: encryption-key}}
+      - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: PASSLESS_ENCRYPTION_PREVIOUS_KEY}, any: true}
+  - it: Renders every option
+    template: templates/deployment.yaml
+    values: [values/all.yaml]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PASSLESS_ENCRYPTION_PREVIOUS_KEY
+            valueFrom: {secretKeyRef: {name: raa-key, key: old-key}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: SSL_CERT_FILE, value: /etc/passless-ca/ca.crt}}
+      - equal: {path: 'spec.template.spec.containers[0].securityContext.seccompProfile', value: {type: Localhost, localhostProfile: passless-raa/seccomp.json}}
+      - equal: {path: metadata.labels.team, value: agents}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PASSLESS_FIRECRAWL_API_KEY
+            valueFrom: {secretKeyRef: {name: firecrawl, key: api-key}}
+  - it: Mounts the password store's keys
+    template: templates/deployment.yaml
+    set:
+      encryption.existingSecret: ""
+      pass: {enabled: true, gitUrl: "git@git.example:me/store.git", existingSecret: store, passphrase: true}
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_BACKEND, value: pass}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_PASS_GPG_PASSPHRASE_FILE, value: /etc/passless-pass/gpg-passphrase}}
+      - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: PASSLESS_ENCRYPTION_KEY}, any: true}
+      - contains: {path: spec.template.spec.volumes, content: {name: pass, secret: {secretName: store, defaultMode: 288}}}
+  - it: Uses an existing claim and ConfigMap
+    template: templates/deployment.yaml
+    set: {persistence.existingClaim: old, existingConfigMap: mine}
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: data, persistentVolumeClaim: {claimName: old}}}
+      - contains: {path: spec.template.spec.volumes, content: {name: config, configMap: {name: mine}}}

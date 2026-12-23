@@ -1,0 +1,866 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "Passless RAA Helm Chart Values Schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object"
+    },
+    "nameOverride": {
+      "type": "string",
+      "description": "Provide a name in place of `passless-raa`."
+    },
+    "fullnameOverride": {
+      "type": "string",
+      "description": "String to fully override the name of the resources."
+    },
+    "additionalLabels": {
+      "type": "object",
+      "description": "Labels added to every resource.",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "description": "Image repository.",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "description": "Image tag, by default the chart's appVersion."
+        },
+        "pullPolicy": {
+          "type": "string",
+          "description": "Image pull policy.",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "description": "Secrets to pull the images with.",
+      "items": {
+        "type": "object"
+      }
+    },
+    "encryption": {
+      "type": "object",
+      "description": "Encryption of the passkeys.",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": {
+          "type": "string",
+          "description": "Secret with the key that encrypts the passkeys."
+        },
+        "key": {
+          "type": "string",
+          "description": "Key in the Secret.",
+          "minLength": 1
+        },
+        "previousKey": {
+          "type": "string",
+          "description": "Key in the same Secret of the previous encryption key, while rotating."
+        }
+      }
+    },
+    "users": {
+      "type": "array",
+      "description": "People or agents who may connect.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Name of the profile.",
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+          },
+          "subject": {
+            "type": "string",
+            "description": "The user's `sub` at the identity provider."
+          },
+          "rules": {
+            "type": "array",
+            "description": "Rules for this user only.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "rpId": {
+                  "type": "string",
+                  "description": "Domain of the site (WebAuthn RP ID), or `*` for every site without its own rule.",
+                  "minLength": 1,
+                  "pattern": "^(\\*|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)$"
+                },
+                "authenticate": {
+                  "type": "string",
+                  "description": "Sign in with a passkey.",
+                  "enum": [
+                    "allow",
+                    "deny"
+                  ]
+                },
+                "register": {
+                  "type": "string",
+                  "description": "Create a passkey. `request` rules cannot be answered in a container.",
+                  "enum": [
+                    "allow",
+                    "deny"
+                  ]
+                }
+              },
+              "required": [
+                "rpId"
+              ]
+            }
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    },
+    "rules": {
+      "type": "array",
+      "description": "Sites where the agents of every user may use passkeys. A user without any rule signs in at every site.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "rpId": {
+            "type": "string",
+            "description": "Domain of the site (WebAuthn RP ID), or `*` for every site without its own rule.",
+            "minLength": 1,
+            "pattern": "^(\\*|[a-z0-9]([a-z0-9.-]*[a-z0-9])?)$"
+          },
+          "authenticate": {
+            "type": "string",
+            "description": "Sign in with a passkey.",
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          },
+          "register": {
+            "type": "string",
+            "description": "Create a passkey. `request` rules cannot be answered in a container.",
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          }
+        },
+        "required": [
+          "rpId"
+        ]
+      }
+    },
+    "oidc": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Accept access tokens of an identity provider."
+        },
+        "name": {
+          "type": "string",
+          "description": "Name in the audit logs.",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "issuer": {
+          "type": "string",
+          "description": "Issuer URL.",
+          "pattern": "^$|^https://|^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])"
+        },
+        "audiences": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Accepted audiences."
+        },
+        "requiredScopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Scopes a token must have."
+        },
+        "jwksUrl": {
+          "type": "string",
+          "description": "URL of the keys, found through discovery when empty."
+        }
+      }
+    },
+    "vault": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Keep each user's passkeys in Vault."
+        },
+        "address": {
+          "type": "string",
+          "description": "Address of Vault: https, or http on loopback.",
+          "pattern": "^$|^https://|^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])"
+        },
+        "role": {
+          "type": "string",
+          "description": "Role of the JWT auth method.",
+          "minLength": 1
+        },
+        "authMount": {
+          "type": "string",
+          "description": "Mount path of the JWT auth method.",
+          "minLength": 1
+        },
+        "kvMount": {
+          "type": "string",
+          "description": "Mount path of the KV version 2 engine.",
+          "minLength": 1
+        },
+        "prefix": {
+          "type": "string",
+          "description": "Folder of the users' folders.",
+          "minLength": 1
+        },
+        "userClaim": {
+          "type": "string",
+          "description": "The role's user_claim.",
+          "minLength": 1
+        },
+        "namespace": {
+          "type": "string",
+          "description": "Vault Enterprise namespace."
+        }
+      }
+    },
+    "pass": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Use the passkeys of a password store, over git."
+        },
+        "gitUrl": {
+          "type": "string",
+          "description": "SSH URL of the store's repository."
+        },
+        "existingSecret": {
+          "type": "string",
+          "description": "Secret with gpg-key, ssh-key and known-hosts."
+        },
+        "passphrase": {
+          "type": "boolean",
+          "description": "The Secret also has gpg-passphrase."
+        },
+        "path": {
+          "type": "string",
+          "description": "The passkeys' directory in the store.",
+          "minLength": 1
+        }
+      }
+    },
+    "firecrawl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Let agents read signed-in pages through Firecrawl."
+        },
+        "url": {
+          "type": "string",
+          "description": "Address of Firecrawl's REST API.",
+          "pattern": "^$|^https?://"
+        },
+        "sites": {
+          "type": "array",
+          "description": "Domains whose session may be sent there.",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+          }
+        },
+        "existingSecret": {
+          "type": "string",
+          "description": "Secret with the API key."
+        },
+        "key": {
+          "type": "string",
+          "description": "Key in the Secret.",
+          "minLength": 1
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "Seconds that one page may take.",
+          "minimum": 1,
+          "maximum": 300
+        }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "server": {
+          "type": "string",
+          "description": "Browser MCP server.",
+          "enum": [
+            "playwright",
+            "chrome-devtools"
+          ]
+        },
+        "idleTimeout": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Seconds without a request after which a session ends."
+        },
+        "maxSessionsPerUser": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Live sessions of each user or token."
+        },
+        "maxSessions": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Live sessions together."
+        },
+        "allowedOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Browser origins allowed to call the gateway."
+        },
+        "trustedProxies": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Reverse proxies whose X-Forwarded-For is believed."
+        },
+        "extraConfig": {
+          "type": "string",
+          "description": "TOML added to gateway.toml."
+        }
+      }
+    },
+    "passless": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxSessionTtl": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Seconds after which an agent's session ends."
+        },
+        "maxOperations": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Passkey operations after which an agent's session ends."
+        },
+        "browserCommand": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Replaces the browser's command."
+        },
+        "extraConfig": {
+          "type": "string",
+          "description": "TOML added to config.toml."
+        }
+      }
+    },
+    "existingConfigMap": {
+      "type": "string",
+      "description": "Your own ConfigMap with config.toml and gateway.toml."
+    },
+    "caBundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "configMap": {
+          "type": "string",
+          "description": "ConfigMap with CA certificates for the identity provider and Vault."
+        },
+        "key": {
+          "type": "string",
+          "description": "Key in the ConfigMap.",
+          "minLength": 1
+        }
+      }
+    },
+    "persistence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Keep /data on a volume."
+        },
+        "existingClaim": {
+          "type": "string",
+          "description": "Claim to use instead of creating one."
+        },
+        "storageClassName": {
+          "type": "string",
+          "description": "Storage class of the claim."
+        },
+        "accessModes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "ReadWriteOnce",
+              "ReadWriteOncePod",
+              "ReadWriteMany"
+            ]
+          }
+        },
+        "size": {
+          "type": "string",
+          "description": "Size of the claim.",
+          "minLength": 1
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "keep": {
+          "type": "boolean",
+          "description": "Keep the claim on `helm uninstall`."
+        }
+      }
+    },
+    "seccomp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Seccomp profile type of the container.",
+          "enum": [
+            "Unconfined",
+            "Localhost",
+            "RuntimeDefault"
+          ]
+        },
+        "localhostProfile": {
+          "type": "string",
+          "description": "Path below the kubelet's seccomp directory.",
+          "minLength": 1
+        },
+        "installer": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Write the profile on the nodes with a DaemonSet."
+            },
+            "hostPath": {
+              "type": "string",
+              "description": "The kubelet's seccomp directory.",
+              "pattern": "^/"
+            },
+            "nodeSelector": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "tolerations": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "podSecurityContext": {
+      "type": "object",
+      "description": "Security context of the pod."
+    },
+    "containerSecurityContext": {
+      "type": "object",
+      "description": "Security context of the containers."
+    },
+    "shmSize": {
+      "type": "string",
+      "description": "Size of /dev/shm.",
+      "minLength": 1
+    },
+    "resources": {
+      "type": "object",
+      "description": "Resources of the container."
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "type": "boolean",
+          "description": "Create a service account."
+        },
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Service type.",
+          "enum": [
+            "ClusterIP",
+            "NodePort",
+            "LoadBalancer"
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Service port.",
+          "maximum": 65535
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Create an Ingress."
+        },
+        "className": {
+          "type": "string",
+          "description": "Ingress class."
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "type": "string",
+                "minLength": 1
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "pattern": "^/"
+                    },
+                    "pathType": {
+                      "type": "string",
+                      "enum": [
+                        "Exact",
+                        "Prefix",
+                        "ImplementationSpecific"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "pathType"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "host",
+              "paths"
+            ]
+          }
+        },
+        "tls": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "httpRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Create a Gateway API HTTPRoute."
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "parentRefs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "hostnames": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Create a NetworkPolicy."
+        },
+        "from": {
+          "type": "array",
+          "description": "Peers that may connect; empty: anyone.",
+          "items": {
+            "type": "object"
+          }
+        },
+        "blockedNetworks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "IPv4 networks the pod cannot reach."
+        },
+        "blockedNetworks6": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "IPv6 networks the pod cannot reach."
+        },
+        "extraEgress": {
+          "type": "array",
+          "description": "Further egress rules.",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "env": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "envFrom": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "extraVolumes": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "extraVolumeMounts": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "podAnnotations": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "podLabels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "deploymentAnnotations": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "revisionHistoryLimit": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Old ReplicaSets to retain."
+    },
+    "terminationGracePeriodSeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Seconds for the sessions to end."
+    },
+    "priorityClassName": {
+      "type": "string"
+    },
+    "runtimeClassName": {
+      "type": "string"
+    },
+    "nodeSelector": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "tolerations": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "affinity": {
+      "type": "object"
+    },
+    "startupProbe": {
+      "type": "object",
+      "description": "Startup probe.",
+      "additionalProperties": false,
+      "properties": {
+        "initialDelaySeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "successThreshold": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "failureThreshold": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "readinessProbe": {
+      "type": "object",
+      "description": "Readiness probe.",
+      "additionalProperties": false,
+      "properties": {
+        "initialDelaySeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "successThreshold": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "failureThreshold": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "livenessProbe": {
+      "type": "object",
+      "description": "Liveness probe.",
+      "additionalProperties": false,
+      "properties": {
+        "initialDelaySeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "successThreshold": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "failureThreshold": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}
