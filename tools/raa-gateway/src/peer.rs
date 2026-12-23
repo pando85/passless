@@ -11,6 +11,7 @@
 //! - One request per connection. What is open at once is limited, and so is the time that each step takes; a
 //!   request itself may take long, and keep-alive ends it when the peer is gone.
 
+use crate::audit::rfc3339_seconds;
 use crate::refusals::WINDOW;
 
 use std::fmt;
@@ -18,7 +19,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum::http::StatusCode;
@@ -26,15 +27,17 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustls::RootCertStore;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use rustls::version::TLS13;
 use sha2::{Digest, Sha256};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
@@ -49,16 +52,17 @@ pub const DEFAULT_PORT: u16 = 8443;
 /// How often the certificate files are looked at.
 pub const DEFAULT_RELOAD: Duration = Duration::from_secs(10);
 
-/// To complete a TLS handshake. A peer waits as long for a connection.
-const HANDSHAKE_LIMIT: Duration = Duration::from_secs(2);
+/// To complete a TLS handshake, or to refuse it. A peer waits twice as long for a connection: if all places
+/// are taken by connections that say nothing, the next ones still get their turn in time.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(1);
 /// To send the head of a request, and then its body.
 const RECEIVE_LIMIT: Duration = Duration::from_secs(10);
 /// Connections that are not through the handshake. Further ones wait in the kernel's queue.
-const MAX_HANDSHAKES: usize = 64;
+const MAX_HANDSHAKES: usize = 256;
+/// Connections in the kernel's queue. When it is full, a peer tries again only after a second.
+const BACKLOG: u32 = 1024;
 /// Requests being served. Further ones are refused with 503, which a peer can tell from a lost gateway.
 const MAX_REQUESTS: usize = 256;
-/// How long a refused connection is drained, so that the peer reads why.
-const ALERT_LINGER: Duration = Duration::from_secs(1);
 /// A silent connection is probed after the first, then at each second one, and is dead at the third: found
 /// within 20 s in all.
 const KEEPALIVE: [Duration; 3] = [
@@ -66,6 +70,13 @@ const KEEPALIVE: [Duration; 3] = [
     Duration::from_secs(4),
     Duration::from_secs(15),
 ];
+
+/// The log tells of a certificate that ends in so many days,
+const EXPIRY_NOTICE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// so often.
+const EXPIRY_REPEAT: Duration = Duration::from_secs(24 * 60 * 60);
+/// No certificate is followed further than this: 100 years.
+const MAX_VALIDITY: u64 = 100 * 365 * 24 * 60 * 60;
 
 /// What a gateway with peers needs, besides the address and the key in [`crate::handle::Handles`].
 #[derive(Debug, Clone)]
@@ -89,6 +100,8 @@ pub struct PeerFiles {
 #[derive(Clone)]
 pub struct PeerTls {
     files: Arc<PeerFiles>,
+    /// What the certificate must be for.
+    name: ServerName<'static>,
     current: Arc<Mutex<Loaded>>,
 }
 
@@ -96,6 +109,8 @@ pub struct PeerTls {
 struct Loaded {
     /// Of the files' content, to see a change.
     digest: [u8; 32],
+    /// Until then peers accept the certificate and its chain.
+    expires: SystemTime,
     server: Arc<rustls::ServerConfig>,
 }
 
@@ -106,11 +121,19 @@ impl fmt::Debug for PeerTls {
 }
 
 impl PeerTls {
-    /// Read the files. A certificate that the peers would refuse is an error.
-    pub fn load(files: PeerFiles) -> Result<Self, String> {
-        let loaded = Loaded::read(&files, None)?.expect("nothing to be equal to");
+    /// Read the files. A certificate that the peers would refuse is an error, at either end of a
+    /// connection. They expect `name` in it: the one they are looked up by.
+    pub fn load(files: PeerFiles, name: &str) -> Result<Self, String> {
+        // In DNS the dot at the end keeps the search list away; a certificate has none.
+        let host = name.strip_suffix('.').unwrap_or(name);
+        let name = match ServerName::try_from(host.to_string()) {
+            Ok(name @ ServerName::DnsName(_)) => name,
+            _ => return Err(format!("peers: '{host}' is not a host name")),
+        };
+        let loaded = Loaded::read(&files, &name, None)?.expect("nothing to be equal to");
         Ok(Self {
             files: Arc::new(files),
+            name,
             current: Arc::new(Mutex::new(loaded)),
         })
     }
@@ -123,16 +146,22 @@ impl PeerTls {
     /// Read the files again. New connections use what changed; an error leaves all as it was.
     pub fn reload(&self) -> Result<bool, String> {
         let before = self.current().digest;
-        let Some(loaded) = Loaded::read(&self.files, Some(before))? else {
+        let Some(loaded) = Loaded::read(&self.files, &self.name, Some(before))? else {
             return Ok(false);
         };
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
         Ok(true)
     }
 
-    /// Keep the certificate current.
+    /// Until when peers accept the current certificate. It is still shown after that: refusing is up to them.
+    pub fn expires(&self) -> SystemTime {
+        self.current().expires
+    }
+
+    /// Keep the certificate current, and tell in the log when it needs a new one.
     pub async fn watch(&self, interval: Duration) {
         let mut problem = None;
+        let mut told: Option<Instant> = None;
         loop {
             tokio::time::sleep(interval).await;
             let tls = self.clone();
@@ -143,6 +172,7 @@ impl PeerTls {
                 Ok(changed) => {
                     if changed {
                         log::info!("peers: read the changed certificate files");
+                        told = None;
                     }
                     problem = None;
                 }
@@ -154,13 +184,39 @@ impl PeerTls {
                     problem = Some(e);
                 }
             }
+            if told.is_none_or(|at| at.elapsed() >= EXPIRY_REPEAT)
+                && let Some((level, notice)) = self.expiry_notice(SystemTime::now())
+            {
+                log::log!(level, "peers: {notice}");
+                told = Some(Instant::now());
+            }
+        }
+    }
+}
+
+impl PeerTls {
+    /// What the log should say at `now` about the end of the certificate.
+    fn expiry_notice(&self, now: SystemTime) -> Option<(log::Level, String)> {
+        let expires = self.expires();
+        let (cert, at) = (self.files.cert.display(), rfc3339_seconds(expires));
+        if expires <= now {
+            let notice = format!("{cert} has expired ({at}), and no peer accepts this gateway");
+            Some((log::Level::Error, notice))
+        } else if expires <= now + EXPIRY_NOTICE {
+            Some((log::Level::Warn, format!("{cert} expires soon: {at}")))
+        } else {
+            None
         }
     }
 }
 
 impl Loaded {
     /// `None` if the files' content has the digest `known`.
-    fn read(files: &PeerFiles, known: Option<[u8; 32]>) -> Result<Option<Self>, String> {
+    fn read(
+        files: &PeerFiles,
+        name: &ServerName<'static>,
+        known: Option<[u8; 32]>,
+    ) -> Result<Option<Self>, String> {
         let read = |path: &Path| {
             std::fs::read(path)
                 .map(Zeroizing::new)
@@ -185,25 +241,49 @@ impl Loaded {
                 .add(ca)
                 .map_err(|e| format!("{}: {e}", files.ca.display()))?;
         }
-        let key = PrivateKeyDer::from_pem_slice(&key)
-            .map_err(|e| format!("{}: no private key: {e}", files.key.display()))?;
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+        // The parser's error has a line of the file in it, and with lost line breaks that is the key.
+        let key = PrivateKeyDer::from_pem_slice(&key).map_err(|_| {
+            format!(
+                "{}: no private key in PEM format, with its line breaks",
+                files.key.display()
+            )
+        })?;
+        let roots = Arc::new(roots);
+        let clients = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider())
             .build()
             .map_err(|e| format!("{}: {e}", files.ca.display()))?;
-        verifier
-            .verify_client_cert(&chain[0], &chain[1..], UnixTime::now())
-            .map_err(|e| {
-                format!(
-                    "{}: peers with the CA of {} refuse it: {e}",
-                    files.cert.display(),
-                    files.ca.display()
-                )
-            })?;
+        let servers = WebPkiServerVerifier::builder_with_provider(roots, provider())
+            .build()
+            .map_err(|e| format!("{}: {e}", files.ca.display()))?;
+        let accepted = |at: u64| {
+            let at = UnixTime::since_unix_epoch(Duration::from_secs(at));
+            clients.verify_client_cert(&chain[0], &chain[1..], at)?;
+            servers.verify_server_cert(&chain[0], &chain[1..], name, &[], at)?;
+            Ok(())
+        };
+        let now = UnixTime::now().as_secs();
+        accepted(now).map_err(|e: rustls::Error| {
+            format!(
+                "{}: peers with the CA of {} refuse it: {e}",
+                files.cert.display(),
+                files.ca.display()
+            )
+        })?;
+        // Found by asking, so that it is what the peers do, also about the rest of the chain.
+        let (mut good, mut bad) = (now, now + MAX_VALIDITY);
+        while bad - good > 1 {
+            let middle = good + (bad - good) / 2;
+            if accepted(middle).is_ok() {
+                good = middle;
+            } else {
+                bad = middle;
+            }
+        }
         let mut server = rustls::ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&TLS13])
             .and_then(|config| {
                 config
-                    .with_client_cert_verifier(verifier)
+                    .with_client_cert_verifier(clients)
                     .with_single_cert(chain, key)
             })
             .map_err(|e| format!("{}: {e}", files.key.display()))?;
@@ -212,6 +292,7 @@ impl Loaded {
         server.send_tls13_tickets = 0;
         Ok(Some(Self {
             digest,
+            expires: SystemTime::UNIX_EPOCH + Duration::from_secs(good),
             server: Arc::new(server),
         }))
     }
@@ -226,9 +307,13 @@ fn provider() -> Arc<CryptoProvider> {
 fn certificates(path: &Path, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
     let all: Vec<_> = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<_, _>>()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        // Without its text, as for the key: that may be in the wrong file.
+        .unwrap_or_default();
     if all.is_empty() {
-        return Err(format!("{}: no certificate in it", path.display()));
+        return Err(format!(
+            "{}: no certificates in PEM format, with their line breaks",
+            path.display()
+        ));
     }
     Ok(all)
 }
@@ -246,6 +331,17 @@ impl Rarely {
         }
         due
     }
+}
+
+/// Open the port of the peers.
+pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(BACKLOG)
 }
 
 /// Serve `app` to peers until `shutdown` completes, and then the requests that are still open.
@@ -304,8 +400,9 @@ async fn serve_connection(
         log::warn!("peers: cannot set up a connection from {from}: {e}");
         return;
     }
+    let limit = tokio::time::Instant::now() + HANDSHAKE_LIMIT;
     let accept = acceptor.accept(stream).into_fallible();
-    let stream = match tokio::time::timeout(HANDSHAKE_LIMIT, accept).await {
+    let stream = match tokio::time::timeout_at(limit, accept).await {
         Ok(Ok(stream)) => stream,
         Ok(Err((e, stream))) => {
             let level = if refused.now() {
@@ -314,7 +411,7 @@ async fn serve_connection(
                 log::Level::Debug
             };
             log::log!(level, "peers: refused a connection from {from}: {e}");
-            linger(stream).await;
+            let _ = tokio::time::timeout_at(limit, linger(stream)).await;
             return;
         }
         Err(_) => {
@@ -350,14 +447,11 @@ async fn serve_connection(
 }
 
 /// Let the peer read the alert that says why it is refused. Closing with unread data would discard it.
-async fn linger(mut stream: TcpStream) {
-    let drained = async {
-        stream.shutdown().await?;
-        let mut unread = [0; 1024];
-        while stream.read(&mut unread).await? > 0 {}
-        std::io::Result::Ok(())
-    };
-    let _ = tokio::time::timeout(ALERT_LINGER, drained).await;
+async fn linger(mut stream: TcpStream) -> std::io::Result<()> {
+    stream.shutdown().await?;
+    let mut unread = [0; 16 * 1024];
+    while stream.read(&mut unread).await? > 0 {}
+    Ok(())
 }
 
 /// Read what a peer sends within [`RECEIVE_LIMIT`].
@@ -415,11 +509,12 @@ mod tests {
             std::fs::write(dir.join(name), content).unwrap();
             dir.join(name)
         };
-        PeerTls::load(PeerFiles {
+        let files = PeerFiles {
             cert: file("cert.pem", cert),
             key: file("key.pem", key),
             ca: file("ca.pem", ca),
-        })
+        };
+        PeerTls::load(files, "peers.test.")
     }
 
     #[test]
@@ -442,9 +537,15 @@ mod tests {
         let (server, server_key) = signed(&issuer, |params| {
             params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         });
+        let (client, client_key) = signed(&issuer, |params| {
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        });
+        let (unnamed, unnamed_key) = signed(&issuer, |params| {
+            params.subject_alt_names.clear();
+        });
         let (other_ca, _) = self::ca();
         for (what, cert, key, ca, expected) in [
-            ("no certificate", "", &key, &ca, "cert.pem: no certificate"),
+            ("no certificate", "", &key, &ca, "cert.pem: no certificates"),
             (
                 "no key",
                 &cert,
@@ -457,7 +558,7 @@ mod tests {
                 &cert,
                 &key,
                 &String::new(),
-                "ca.pem: no certificate",
+                "ca.pem: no certificates",
             ),
             ("another key", &cert, &other_key, &ca, "key.pem"),
             ("another CA", &cert, &key, &other_ca, "peers with the CA of"),
@@ -469,18 +570,86 @@ mod tests {
                 &ca,
                 "peers with the CA of",
             ),
+            (
+                "not for servers",
+                &client,
+                &client_key,
+                &ca,
+                "peers with the CA of",
+            ),
+            (
+                "without a name",
+                &unnamed,
+                &unnamed_key,
+                &ca,
+                "peers with the CA of",
+            ),
         ] {
             let error = load(dir.path(), cert, key, ca).unwrap_err();
             assert!(error.contains(expected), "{what}: {error}");
         }
-        std::fs::remove_file(dir.path().join("key.pem")).unwrap();
         let files = PeerFiles {
             cert: dir.path().join("cert.pem"),
             key: dir.path().join("key.pem"),
             ca: dir.path().join("ca.pem"),
         };
-        let error = PeerTls::load(files).unwrap_err();
+        load(dir.path(), &cert, &key, &ca).unwrap();
+        let error = PeerTls::load(files.clone(), "other.test").unwrap_err();
+        assert!(error.contains("peers with the CA of"), "{error}");
+        for name in ["10.0.0.7", "", "a b"] {
+            let error = PeerTls::load(files.clone(), name).unwrap_err();
+            assert!(error.contains("is not a host name"), "{error}");
+        }
+        std::fs::remove_file(&files.key).unwrap();
+        let error = PeerTls::load(files, "peers.test").unwrap_err();
         assert!(error.contains("cannot read"), "{error}");
+    }
+
+    /// From an environment variable or a badly quoted secret. The errors end up in the log.
+    #[test]
+    fn a_key_that_lost_its_line_breaks_is_not_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, issuer) = ca();
+        let (cert, key) = signed(&issuer, |_| {});
+        let tls = load(dir.path(), &cert, &key, &ca).unwrap();
+        for line_break in ["\\n", " ", ""] {
+            let broken = key.replace('\n', line_break);
+            let path = |name: &str| dir.path().join(name).display().to_string();
+            let no_key = format!(
+                "{}: no private key in PEM format, with its line breaks",
+                path("key.pem")
+            );
+            let no_certificates = |name: &str| {
+                let path = path(name);
+                format!("{path}: no certificates in PEM format, with their line breaks")
+            };
+            let error = load(dir.path(), &cert, &broken, &ca).unwrap_err();
+            assert_eq!(error, no_key);
+            assert_eq!(tls.reload().unwrap_err(), no_key);
+            let error = load(dir.path(), &broken, &key, &ca).unwrap_err();
+            assert_eq!(error, no_certificates("cert.pem"));
+            let error = load(dir.path(), &cert, &key, &broken).unwrap_err();
+            assert_eq!(error, no_certificates("ca.pem"));
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_certificate_is_told_before_it_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, issuer) = ca();
+        let end = rcgen::date_time_ymd(2090, 5, 17);
+        let (cert, key) = signed(&issuer, |params| params.not_after = end);
+        let tls = load(dir.path(), &cert, &key, &ca).unwrap();
+        assert_eq!(tls.expires(), SystemTime::from(end));
+        let days = |n: u64| Duration::from_secs(n * 24 * 60 * 60);
+        assert_eq!(tls.expiry_notice(SystemTime::now()), None);
+        assert_eq!(tls.expiry_notice(tls.expires() - days(8)), None);
+        let (level, notice) = tls.expiry_notice(tls.expires() - days(6)).unwrap();
+        assert_eq!(level, log::Level::Warn);
+        assert!(notice.contains("expires soon: 2090-05-17"), "{notice}");
+        let (level, notice) = tls.expiry_notice(tls.expires() + days(1)).unwrap();
+        assert_eq!(level, log::Level::Error);
+        assert!(notice.contains("has expired (2090-05-17"), "{notice}");
     }
 
     /// Too many requests get an answer, so that their sessions do not seem lost.

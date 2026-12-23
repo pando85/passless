@@ -259,7 +259,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let peer_listener = match &config.peers {
-        Some(peers) => Some(TcpListener::bind(peers.listen).await.map_err(|e| {
+        Some(peers) => Some(peer::listen(peers.listen).map_err(|e| {
             let listen = peers.listen;
             std::io::Error::new(
                 e.kind(),

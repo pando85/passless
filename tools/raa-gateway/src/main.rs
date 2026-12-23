@@ -177,6 +177,10 @@ struct ServeArgs {
     /// below. Gateways do not forward requests to each other yet.
     #[arg(long, env = "RAA_GATEWAY_PEER_ADDRESS")]
     peer_address: Option<IpAddr>,
+    /// DNS name of all these gateways, this one included: a headless Service. The certificate below must
+    /// have this name.
+    #[arg(long, env = "RAA_GATEWAY_PEER_SERVICE")]
+    peer_service: Option<String>,
     /// Address to listen on for peers [default: port 8443 of the peer address].
     #[arg(long, env = "RAA_GATEWAY_PEER_LISTEN")]
     peer_listen: Option<SocketAddr>,
@@ -299,6 +303,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         allow_private: (!args.allow_private.is_empty()).then(|| args.allow_private.clone()),
         pass_env: (!args.pass_env.is_empty()).then(|| args.pass_env.clone()),
         peer_address: args.peer_address,
+        peer_service: args.peer_service.clone(),
         peer_listen: args.peer_listen,
         peer_cert: args.peer_cert.clone(),
         peer_key: args.peer_key.clone(),
@@ -325,7 +330,7 @@ fn peers(resolved: &Resolved, handle_keys: &EnvKeys) -> Result<(Handles, Option<
             warn_if_open(&settings.files.key);
             Ok::<_, String>(Peers {
                 listen: settings.listen,
-                tls: PeerTls::load(settings.files.clone())?,
+                tls: PeerTls::load(settings.files.clone(), &settings.service)?,
                 reload: DEFAULT_RELOAD,
             })
         })

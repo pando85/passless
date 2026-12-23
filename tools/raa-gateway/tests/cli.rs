@@ -325,7 +325,7 @@ fn serve_rejects_bad_settings() {
 const HANDLE_KEY: &str = "AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09o=";
 
 /// Write a certificate for peers into `dir`; returns the options that name it.
-fn peer_certificate(dir: &std::path::Path) -> [(&'static str, std::path::PathBuf); 3] {
+fn peer_certificate(dir: &std::path::Path) -> [(&'static str, std::path::PathBuf); 4] {
     let mut ca = rcgen::CertificateParams::new(Vec::new()).unwrap();
     ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -335,7 +335,7 @@ fn peer_certificate(dir: &std::path::Path) -> [(&'static str, std::path::PathBuf
         .unwrap()
         .signed_by(&key, &rcgen::Issuer::new(ca, ca_key))
         .unwrap();
-    [
+    let [cert, key, ca] = [
         ("RAA_GATEWAY_PEER_CERT", cert.pem()),
         ("RAA_GATEWAY_PEER_KEY", key.serialize_pem()),
         ("RAA_GATEWAY_PEER_CA", ca_pem),
@@ -344,7 +344,13 @@ fn peer_certificate(dir: &std::path::Path) -> [(&'static str, std::path::PathBuf
         let path = dir.join(name);
         std::fs::write(&path, pem).unwrap();
         (name, path)
-    })
+    });
+    [
+        cert,
+        key,
+        ca,
+        ("RAA_GATEWAY_PEER_SERVICE", "peers.test".into()),
+    ]
 }
 
 /// Key, address and certificate go together, and a weak key stops the gateway.

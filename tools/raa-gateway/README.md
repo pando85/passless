@@ -160,7 +160,8 @@ from the others.
 ```toml
 peer_address = "10.0.0.7"       # this gateway's own IP address, as the others reach it; not loopback
 peer_listen = "10.0.0.7:8443"   # the default: port 8443 of that address
-peer_cert = "peers/tls.crt"     # these three are the same on all gateways
+peer_service = "raa-peers.raa.svc.cluster.local"  # a DNS name for all of them, which their certificate must have
+peer_cert = "peers/tls.crt"     # these three, and the name, are the same on all gateways
 peer_key = "peers/tls.key"
 peer_ca = "peers/ca.crt"
 ```
@@ -170,9 +171,10 @@ IPv6. `session_id` in the audit is then only the random part of the handle.
 
 `peer_listen` serves only `/peer/v1/mcp`, with TLS 1.3, to callers with a certificate of `peer_ca`. **Make that CA for these
 gateways alone:** whoever has a certificate of it is believed about the client's address. The users' tokens are
-checked there again. The certificate must be valid for both ends of a connection (server and client authentication), or have no
-extended key usage. The gateway does not start with files that are missing or do not fit together. It looks at them every 10
-seconds and uses changed ones for new connections; if they are broken, it logs that and keeps the previous ones. To change the
+checked there again. The certificate must have `peer_service` as a DNS name (subject alternative name), and be valid for both ends
+of a connection (server and client authentication) or have no extended key usage. The gateway does not start with files that are
+missing or do not fit together. It looks at them every 10 seconds and uses changed ones for new connections; if they are broken,
+it logs that and keeps the previous ones. From 7 days before the certificate expires it says so in the log once a day. To change the
 CA, first add the new one to `peer_ca` on all gateways, then change the certificate, then remove the old CA. Let
 only the other gateways reach the port.
 

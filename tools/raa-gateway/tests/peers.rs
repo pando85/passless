@@ -193,7 +193,7 @@ impl Gateway {
             handles: handles("10.0.0.7"),
             peers: Some(Peers {
                 listen: peer_addr,
-                tls: PeerTls::load(files.clone()).unwrap(),
+                tls: PeerTls::load(files.clone(), NAME).unwrap(),
                 reload: Duration::from_millis(50),
             }),
             daemon_socket: dir.path().join("admin.sock"),
@@ -506,9 +506,17 @@ async fn only_a_certificate_of_the_peers_ca_opens_a_connection() {
 
     // Connections that never say anything do not keep a peer out.
     let mut silent = Vec::new();
-    for _ in 0..32 {
+    for _ in 0..300 {
         silent.push(TcpStream::connect(gateway.peer_addr).await.unwrap());
     }
+    // More than there are places for: a peer waits 2 seconds for its handshake.
+    let stream = TcpStream::connect(gateway.peer_addr).await.unwrap();
+    let handshake = tls_client(&gateway.files, true);
+    let handshake = handshake.connect(ServerName::try_from(NAME).unwrap(), stream);
+    tokio::time::timeout(Duration::from_secs(2), handshake)
+        .await
+        .expect("a handshake in time")
+        .unwrap();
     let opened = gateway
         .ask_as_peer("POST", &gateway.alice, None, Some(&initialize()))
         .await;

@@ -73,7 +73,10 @@ pub struct Settings {
     /// This gateway's address, as its peers reach it (see [`crate::handle`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_address: Option<IpAddr>,
-    /// Where it listens for its peers (see [`crate::peer`]).
+    /// The name that stands for all of them, a headless `Service` (see [`crate::peer`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_service: Option<String>,
+    /// Where it listens for its peers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_listen: Option<SocketAddr>,
     /// The peers' certificate, its key and the CA made for them, as PEM files.
@@ -154,6 +157,7 @@ pub struct Resolved {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerSettings {
     pub address: IpAddr,
+    pub service: String,
     pub listen: SocketAddr,
     pub files: PeerFiles,
 }
@@ -217,6 +221,7 @@ impl Settings {
             allow_private: self.allow_private.or(lower.allow_private),
             pass_env: self.pass_env.or(lower.pass_env),
             peer_address: self.peer_address.or(lower.peer_address),
+            peer_service: self.peer_service.or(lower.peer_service),
             peer_listen: self.peer_listen.or(lower.peer_listen),
             peer_cert: self.peer_cert.or(lower.peer_cert),
             peer_key: self.peer_key.or(lower.peer_key),
@@ -321,20 +326,25 @@ impl Settings {
         let peer_address = settings.peer_address.map(own_address).transpose()?;
         let peers = match (
             peer_address,
+            settings.peer_service,
             settings.peer_listen,
             settings.peer_cert,
             settings.peer_key,
             settings.peer_ca,
         ) {
-            (None, None, None, None, None) => None,
-            (Some(address), Some(listen), Some(cert), Some(key), Some(ca)) => Some(PeerSettings {
-                address,
-                listen,
-                files: PeerFiles { cert, key, ca },
-            }),
+            (None, None, None, None, None, None) => None,
+            (Some(address), Some(service), Some(listen), Some(cert), Some(key), Some(ca)) => {
+                Some(PeerSettings {
+                    address,
+                    service,
+                    listen,
+                    files: PeerFiles { cert, key, ca },
+                })
+            }
             _ => {
                 return Err(
-                    "peers need peer_address, peer_cert, peer_key and peer_ca, all of them".into(),
+                    "peers need peer_address, peer_service, peer_cert, peer_key and peer_ca, all of them"
+                        .into(),
                 );
             }
         };
@@ -468,6 +478,7 @@ allowed_origins = ["https://Claude.ai/"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
 pass_env = ["HTTPS_PROXY"]
 peer_address = "10.0.0.7"
+peer_service = "raa-peers.raa.svc"
 peer_cert = "peers/tls.crt"
 peer_key = "peers/tls.key"
 peer_ca = "/etc/raa/ca.crt"
@@ -506,6 +517,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
             resolved.peers,
             Some(PeerSettings {
                 address: "10.0.0.7".parse().unwrap(),
+                service: "raa-peers.raa.svc".into(),
                 listen: "10.0.0.7:8443".parse().unwrap(),
                 files: PeerFiles {
                     cert: dir.path().join("peers/tls.crt"),
@@ -723,6 +735,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
                 peer_cert: Some("c".into()),
                 peer_key: Some("k".into()),
                 peer_ca: Some("a".into()),
+                peer_service: Some("peers.test".into()),
                 ..Settings::default()
             }
             .resolve()
