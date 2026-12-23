@@ -4,7 +4,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use nix::dir::Dir;
@@ -17,6 +17,7 @@ use super::audit_events::{AuditEvent, DaemonRecoverBuilder, RecoveryReason};
 use super::audit_lines;
 
 use passless_core::audit_stdout::{AuditStdout, ChainPosition, FLUSH_TIMEOUT};
+use passless_core::metrics::Metrics;
 
 // # Integrity model
 //
@@ -571,6 +572,7 @@ pub struct AuditGate {
     stdout: Option<AuditStdout>,
     /// [`audit_lines::chain_id`], once known.
     chain: OnceLock<String>,
+    metrics: Arc<Metrics>,
 }
 
 impl Drop for AuditGate {
@@ -674,6 +676,7 @@ impl AuditGate {
             append_lock: Mutex::new(()),
             stdout,
             chain: OnceLock::new(),
+            metrics: Arc::default(),
         };
 
         gate.initialize_or_verify()?;
@@ -1559,6 +1562,10 @@ impl AuditGate {
     /// Records that the standard output did not get; `None` when they are not written there.
     pub fn stdout_dropped(&self) -> Option<u64> {
         self.stdout.as_ref().map(AuditStdout::dropped)
+    }
+
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
     }
 
     /// Before the process ends: give the standard output a moment to take the last records.

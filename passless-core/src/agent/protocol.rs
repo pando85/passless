@@ -3,6 +3,8 @@ use std::fmt;
 
 use super::ids::{CredentialRef, ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId};
 
+use crate::metrics::DaemonMetrics;
+
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
 
@@ -463,6 +465,9 @@ pub enum AdminRequest {
     SessionEnd {
         session_id: PrincipalSessionId,
     },
+    /// What the daemon counted since it started. It waits for nothing. A daemon that predates it
+    /// refuses the request as malformed.
+    Metrics,
 }
 
 /// Why a principal session ended, as the daemon that ended it recorded it.
@@ -539,6 +544,7 @@ pub enum AdminResponse {
     GrantedRulesRevoked { revoked: u32 },
     ShutdownAccepted,
     SessionEnd(SessionEndResponse),
+    Metrics(DaemonMetrics),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1454,7 +1460,12 @@ impl Validate for AdminRequest {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = Vec::new();
         match self {
-            Self::Ping | Self::Status | Self::Shutdown | Self::AuditStatus | Self::AuditVerify => {}
+            Self::Ping
+            | Self::Status
+            | Self::Shutdown
+            | Self::AuditStatus
+            | Self::AuditVerify
+            | Self::Metrics => {}
             Self::ListCredentials { rp_id } => {
                 if let Some(id) = rp_id {
                     check_str(id, "rp_id", MAX_RP_ID_LEN, &mut errors);

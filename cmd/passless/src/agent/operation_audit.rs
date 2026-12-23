@@ -30,6 +30,7 @@ use passless_core::agent::protocol::ProtocolError;
 use passless_core::agent::{
     AgentMode, CredentialRef, ExternalPrincipal, MatchedRule, ProfileId, RuleIdentity,
 };
+use passless_core::metrics::{CeremonyAction, OperationResult};
 
 use super::audit::{AuditError, AuditGate};
 use super::audit_events::{
@@ -336,6 +337,8 @@ impl CeremonyAudit {
                 state.failure.get_or_insert(reason);
                 return;
             }
+            // Those that are not written in full count too.
+            self.count(reason.into());
             let op = self.base(&state, &Self::snapshot(target));
             drop(state);
             if reason != PolicyDenyReason::ReplayServed {
@@ -409,12 +412,22 @@ impl CeremonyAudit {
         self.terminal(failure);
     }
 
+    fn count(&self, result: OperationResult) {
+        let action = match self.action {
+            AuditAction::Register => CeremonyAction::Register,
+            AuditAction::Authenticate => CeremonyAction::Authenticate,
+        };
+        self.gate.metrics().ceremony(action, result);
+    }
+
     fn terminal(&self, failure: Option<PolicyDenyReason>) {
         let event = {
             let mut state = self.state.borrow_mut();
             let Some(reservation) = state.reservation.take() else {
                 return;
             };
+            let result = failure.map_or(OperationResult::Success, OperationResult::from);
+            self.count(result);
             let op = self.base(&state, &reservation);
             OperationTerminalBuilder::new(op, failure).build()
         };
