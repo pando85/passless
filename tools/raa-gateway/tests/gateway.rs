@@ -17,6 +17,7 @@ use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
+use raa_gateway::refusals::WINDOW;
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::TokenFile;
@@ -28,6 +29,9 @@ use tokio::sync::oneshot;
 const FAKE_TOOLS: &[&str] = &["browser_navigate", "browser_evaluate", "browser_click"];
 /// What the fake server lists when run as `agent mcp chrome-devtools`.
 const FAKE_DEVTOOLS_TOOLS: &[&str] = &["navigate_page", "evaluate_script", "take_snapshot"];
+/// A site the gateway lets through. An address, not a name: the gateway looks names up, and a slow DNS
+/// server would fail the test.
+const PUBLIC_URL: &str = "https://192.0.2.1/";
 
 /// The fake MCP server, and the fake `agent-admin profile unlock|lock`, which logs what it was given
 /// next to the wrapper (a token of mallory is refused). A normal test run passes through it as a no-op.
@@ -181,6 +185,7 @@ struct Options {
     trusted_proxies: TrustedProxies,
     backoff: BackoffConfig,
     oidc: Oidc,
+    refusal_window: Duration,
 }
 
 impl Default for Options {
@@ -197,6 +202,7 @@ impl Default for Options {
             trusted_proxies: TrustedProxies::default(),
             backoff: BackoffConfig::default(),
             oidc: Oidc::default(),
+            refusal_window: WINDOW,
         }
     }
 }
@@ -273,7 +279,9 @@ impl Gateway {
         let (tx, rx) = oneshot::channel();
         let task = tokio::spawn(serve(
             config,
-            Audit::file(&audit).unwrap(),
+            Audit::file(&audit)
+                .unwrap()
+                .with_window(options.refusal_window),
             listener,
             async move {
                 let _ = rx.await;
@@ -621,14 +629,17 @@ async fn bridges_a_session_and_enforces_the_allowlist() {
             &call(
                 4,
                 "browser_navigate",
-                json!({ "url": "https://secret-argument.example" }),
+                json!({ "url": "https://192.0.2.1/secret-argument" }),
             ),
         )
         .await;
     assert_eq!(allowed.status, 200);
     assert_eq!(allowed.json()["id"], 4);
     let echo = allowed.echo();
-    assert_eq!(echo["arguments"]["url"], "https://secret-argument.example");
+    assert_eq!(
+        echo["arguments"]["url"],
+        "https://192.0.2.1/secret-argument"
+    );
     // The refused call never reached the server.
     assert_eq!(echo["calls"], json!(["browser_navigate"]));
     // The client's notification was forwarded; the server's request was answered by the gateway.
@@ -1195,7 +1206,7 @@ async fn chrome_devtools_allowlist_and_refused_arguments() {
             &call(
                 4,
                 "navigate_page",
-                json!({ "type": "url", "url": "https://rp.example", "initScript": "steal()" }),
+                json!({ "type": "url", "url": PUBLIC_URL, "initScript": "steal()" }),
             ),
         )
         .await
@@ -1214,7 +1225,7 @@ async fn chrome_devtools_allowlist_and_refused_arguments() {
             &call(
                 5,
                 "navigate_page",
-                json!({ "type": "url", "url": "https://rp.example" }),
+                json!({ "type": "url", "url": PUBLIC_URL }),
             ),
         )
         .await;
@@ -1278,11 +1289,7 @@ async fn refuses_local_and_non_http_navigation_urls() {
             .post(
                 Some(&token),
                 Some(&session),
-                &call(
-                    2,
-                    tool,
-                    json!({ "type": "url", "url": "https://rp.example/" }),
-                ),
+                &call(2, tool, json!({ "type": "url", "url": PUBLIC_URL })),
             )
             .await;
         // Only the allowed navigation reached the server.
@@ -2117,6 +2124,103 @@ async fn refuses_access_tokens_not_meant_for_it() {
     // Unknown key IDs did not make it fetch the keys each time.
     assert_eq!(idp.fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
     gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_refused_requests_writes_little_and_hides_no_user() {
+    const FLOOD: usize = 3000;
+    let idp = Idp::start().await;
+    let mut gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        trusted_proxies: TrustedProxies::new(vec!["127.0.0.1".parse().unwrap()]),
+        ..Options::default()
+    })
+    .await;
+    for batch in (0..FLOOD).collect::<Vec<_>>().chunks(100) {
+        let requests = batch.iter().map(|i| {
+            // Every other one without a token; from ever new addresses.
+            let mut headers = vec![format!("X-Forwarded-For: 203.0.{}.{}", i / 250, i % 250)];
+            if i % 2 == 0 {
+                headers.push("Authorization: Bearer a.b.c".to_string());
+            }
+            let addr = gateway.addr;
+            tokio::spawn(async move { http(addr, "POST", "/mcp", &headers, None).await.status })
+        });
+        for request in requests.collect::<Vec<_>>() {
+            assert_eq!(request.await.unwrap(), 401);
+        }
+    }
+    let stranger = idp.token("mallory-id", json!({}));
+    let refused = gateway.post(Some(&stranger), None, &initialize(1)).await;
+    assert_eq!(refused.status, 403);
+
+    let _ = gateway.shutdown.take().unwrap().send(());
+    gateway.task.take().unwrap().await.unwrap().unwrap();
+    let audit = gateway.audit_lines();
+    assert!(audit.len() < 70, "{} lines", audit.len());
+    let accounted: u64 = audit
+        .iter()
+        .filter(|line| line["token_id"].is_null())
+        .map(|line| line["suppressed"].as_u64().unwrap_or(1))
+        .sum();
+    assert_eq!(accounted, FLOOD as u64);
+    assert!(
+        audit
+            .iter()
+            .any(|line| line["outcome"] == "unassigned_subject"
+                && line["token_id"].as_str().unwrap().ends_with(":mallory-id"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_are_written_when_the_window_ends_without_another_refusal() {
+    const REQUESTS: u64 = 40;
+    let gateway = Gateway::start(Options {
+        // Also how often the gateway looks for due counts: a quarter of it.
+        idle_timeout: Duration::from_millis(400),
+        refusal_window: Duration::from_secs(1),
+        ..Options::default()
+    })
+    .await;
+    for _ in 0..REQUESTS {
+        assert_eq!(gateway.post(None, None, &initialize(1)).await.status, 401);
+    }
+    let accounted = || -> u64 {
+        let lines = gateway.audit_lines();
+        let counts = lines
+            .iter()
+            .map(|line| line["suppressed"].as_u64().unwrap_or(1));
+        counts.sum()
+    };
+    for _ in 0..100 {
+        if accounted() == REQUESTS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(accounted(), REQUESTS);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_are_written_before_the_sessions_end_at_shutdown() {
+    let mut gateway = Gateway::start(Options::default()).await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    for id in 2..42 {
+        gateway
+            .post(
+                Some(&gateway.alice),
+                Some(&session),
+                &call(id, "browser_evaluate", json!({})),
+            )
+            .await;
+    }
+    let _ = gateway.shutdown.take().unwrap().send(());
+    gateway.task.take().unwrap().await.unwrap().unwrap();
+    let audit = gateway.audit_lines();
+    let counted = audit.iter().position(|line| line["suppressed"] == 10);
+    let ended = audit.iter().position(|line| line["event"] == "session_end");
+    assert!(counted.unwrap() < ended.unwrap(), "{audit:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

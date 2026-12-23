@@ -102,6 +102,9 @@ networkPolicy:
 The gateway speaks plain HTTP. Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
 `ingress` or `httpRoute`. Its sessions are long-lived: raise the proxy's read timeout above a minute.
 
+With static tokens, also set `gateway.trustedProxies` to the proxy's addresses. Otherwise the gateway sees all
+clients as one, and one client's wrong tokens make all of them wait.
+
 ## Security
 
 - **Chromium's sandbox** needs a user namespace, which the `RuntimeDefault` seccomp profile forbids. The
