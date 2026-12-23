@@ -28,6 +28,13 @@ Outside:
 
 The container runs without a seccomp profile. For a stricter setup, set seccomp.type=Localhost (see values.yaml).
 {{- end }}
+{{- with .Values.networkPolicy }}
+{{- if and .enabled $.Values.metrics.enabled .from (not .metricsFrom) }}
+
+Nobody can read the metrics yet: networkPolicy.from limits who may connect. Name your Prometheus in
+networkPolicy.metricsFrom.
+{{- end }}
+{{- end }}
 {{- if not .Values.networkPolicy.enabled }}
 
 Agents can open pages inside your cluster. Set networkPolicy.enabled=true to prevent it.

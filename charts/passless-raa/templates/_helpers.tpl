@@ -78,6 +78,12 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- if and $v.metrics.serviceMonitor.enabled (not $v.metrics.enabled) -}}
 {{- fail "metrics.serviceMonitor.enabled needs metrics.enabled" -}}
 {{- end -}}
+{{- $labels := include "passless-raa.labels" . | fromYaml -}}
+{{- range $label, $_ := $v.metrics.serviceMonitor.labels -}}
+{{- if hasKey $labels $label -}}
+{{- fail (printf "metrics.serviceMonitor.labels: the chart sets %q itself" $label) -}}
+{{- end -}}
+{{- end -}}
 {{- if and $v.persistence.keep (not $v.persistence.enabled) (not $v.vault.enabled) (not $v.pass.enabled) -}}
 {{- fail "persistence.enabled=false loses the passkeys with the pod. Keep them in Vault (vault.enabled), or set persistence.keep=false to accept it" -}}
 {{- end -}}

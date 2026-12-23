@@ -807,6 +807,92 @@ impl Gateway {
         }
     }
 
+    /// Complete `answer` in its own task, so that the audit and the metrics have it even if the client
+    /// disconnects meanwhile.
+    async fn complete(
+        self: &Arc<Self>,
+        answer: impl Future<Output = Response> + Send + 'static,
+    ) -> Response {
+        let gateway = self.clone();
+        tokio::spawn(async move {
+            let mut response = answer.await;
+            gateway.audit.metrics().response(response.status());
+            response.extensions_mut().insert(Counted);
+            response
+        })
+        .await
+        .unwrap_or_else(|e| {
+            log::error!("a request failed: {e}");
+            plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        })
+    }
+
+    /// Answer a request that the allowlist permits.
+    async fn call(
+        self: &Arc<Self>,
+        token_id: &str,
+        session: &Arc<Session>,
+        method: &str,
+        tool: Option<&str>,
+        message: Value,
+        id: Value,
+    ) -> Response {
+        let audit = |outcome: &'static str| {
+            self.audit.log(
+                Event::Request,
+                Some(token_id),
+                Some(&session.id),
+                Some(&crate::allowlist::shorten(method)),
+                tool,
+                outcome,
+            );
+        };
+        match self.forward(session, message, id.clone()).await {
+            Ok(mut response) => {
+                if method == "tools/call"
+                    && session.server == McpServer::Playwright
+                    && let Some(workdir) = session.workdir()
+                {
+                    inline_snapshots(&mut response, &workdir);
+                }
+                if method == "tools/list" {
+                    let allowlist = self.config.allowlists.get(session.server);
+                    let removed = allowlist.filter_tools_list(&mut response);
+                    if removed > 0 {
+                        log::debug!("session {}: hid {removed} tools", short(&session.id));
+                    }
+                }
+                let outcome = if response.get("error").is_some() {
+                    "error"
+                } else if response
+                    .pointer("/result/isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "tool_error"
+                } else {
+                    "ok"
+                };
+                audit(outcome);
+                json_response(StatusCode::OK, &response)
+            }
+            Err(BridgeError::TooLarge) => {
+                audit("response_too_large");
+                jsonrpc_error(
+                    StatusCode::OK,
+                    &id,
+                    INTERNAL_ERROR,
+                    "The MCP server's response exceeds the gateway's size limit",
+                )
+            }
+            Err(BridgeError::Lost) => {
+                audit("wrapper_exited");
+                self.end(session, EndReason::Exited).await;
+                plain(StatusCode::NOT_FOUND, "session ended")
+            }
+        }
+    }
+
     /// Run a request on its session. The exchange runs in its own task: a client that disconnects
     /// does not leave a half-written request or a half-read response in the pipe.
     async fn forward(
@@ -917,8 +1003,14 @@ fn jsonrpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Re
     json_response(status, &error_response(id, code, message))
 }
 
-async fn count_response(State(gateway): State<Arc<Gateway>>, response: Response) -> Response {
-    gateway.audit.metrics().response(response.status());
+/// Marks a response that [`Gateway::complete`] has counted.
+#[derive(Clone)]
+struct Counted;
+
+async fn count_response(State(gateway): State<Arc<Gateway>>, mut response: Response) -> Response {
+    if response.extensions_mut().remove::<Counted>().is_none() {
+        gateway.audit.metrics().response(response.status());
+    }
     response
 }
 
@@ -1028,15 +1120,10 @@ async fn post_mcp(
             (Some("initialize"), Some(id)) => {
                 // In its own task: a client that gives up while the browser starts leaves a session
                 // that can be replaced, not one that is initializing for ever.
-                let gateway = gateway.clone();
-                tokio::spawn(
-                    async move { gateway.initialize(principal, &headers, message, id).await },
-                )
-                .await
-                .unwrap_or_else(|e| {
-                    log::error!("initialize failed: {e}");
-                    plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-                })
+                let starting = gateway.clone();
+                let start =
+                    async move { starting.initialize(principal, &headers, message, id).await };
+                gateway.complete(start).await
             }
             _ => plain(
                 StatusCode::BAD_REQUEST,
@@ -1109,71 +1196,38 @@ async fn post_mcp(
         );
     }
 
-    let audit = |event, tool: Option<&str>, outcome: &'static str| {
-        gateway.audit.log(
-            event,
-            Some(&principal.token_id),
-            Some(&session.id),
-            Some(&crate::allowlist::shorten(&method)),
-            tool,
-            outcome,
-        );
-    };
-
     let mut tool = None;
     if method == "tools/call" {
         match allowlist.check_call_resolved(message.get("params")).await {
             Ok(name) => tool = Some(name),
             Err(refusal) => {
-                audit(Event::Refusal, refusal.tool.as_deref(), refusal.outcome);
+                gateway.audit.log(
+                    Event::Refusal,
+                    Some(&principal.token_id),
+                    Some(&session.id),
+                    Some(&crate::allowlist::shorten(&method)),
+                    refusal.tool.as_deref(),
+                    refusal.outcome,
+                );
                 return jsonrpc_error(StatusCode::OK, &id, REFUSED_CODE, &refusal.message);
             }
         }
     }
 
-    match gateway.forward(&session, message, id.clone()).await {
-        Ok(mut response) => {
-            if method == "tools/call"
-                && session.server == McpServer::Playwright
-                && let Some(workdir) = session.workdir()
-            {
-                inline_snapshots(&mut response, &workdir);
-            }
-            if method == "tools/list" {
-                let removed = allowlist.filter_tools_list(&mut response);
-                if removed > 0 {
-                    log::debug!("session {}: hid {removed} tools", short(&session.id));
-                }
-            }
-            let outcome = if response.get("error").is_some() {
-                "error"
-            } else if response
-                .pointer("/result/isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "tool_error"
-            } else {
-                "ok"
-            };
-            audit(Event::Request, tool.as_deref(), outcome);
-            json_response(StatusCode::OK, &response)
-        }
-        Err(BridgeError::TooLarge) => {
-            audit(Event::Request, tool.as_deref(), "response_too_large");
-            jsonrpc_error(
-                StatusCode::OK,
-                &id,
-                INTERNAL_ERROR,
-                "The MCP server's response exceeds the gateway's size limit",
+    let calling = gateway.clone();
+    let call = async move {
+        calling
+            .call(
+                &principal.token_id,
+                &session,
+                &method,
+                tool.as_deref(),
+                message,
+                id,
             )
-        }
-        Err(BridgeError::Lost) => {
-            audit(Event::Request, tool.as_deref(), "wrapper_exited");
-            gateway.end(&session, EndReason::Exited).await;
-            plain(StatusCode::NOT_FOUND, "session ended")
-        }
-    }
+            .await
+    };
+    gateway.complete(call).await
 }
 
 /// End idle sessions, sessions of revoked tokens and sessions whose wrapper exited.
