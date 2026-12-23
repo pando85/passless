@@ -153,6 +153,11 @@ Common causes:
 - **Sign-in fails at a pinned site** (`credential_not_match`): `credential_refs` pins the exact rules; a
   pin that is missing from the store leaves no candidate and never falls through to `*`. Run
   `agent-admin profile check <profile>` (`pin_health`) to see which pin.
+- **Sign-in fails with `credential_unavailable`** (result `error`): the passkey store did not give what the
+  sign-in needed, so nobody can tell whether the passkey exists. The page sees the same failure as for a
+  missing passkey. The daemon's log says why, such as a file that the daemon may not read, a `gpg` key that is
+  locked, or Vault that does not answer. When the store works again, sign in again; do not register a new
+  passkey.
 - **No notification**: `request` is denied at once when no notification server with action support is
   running on the user's bus (`doctor --agents` fails `notification_bus` when a rule uses `request`, and
   only warns otherwise). Run a supported one (dunst, a mako that does not report version `0.0.0`, a

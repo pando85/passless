@@ -11,7 +11,7 @@ use crate::storage::index::{
     warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
-use crate::storage::{CredentialFilter, CredentialStorage};
+use crate::storage::{CredentialFilter, CredentialStorage, open_error};
 use crate::util::{atomic_write_in_dir, bytes_to_hex, create_secure_dir_all};
 
 use soft_fido2::Result;
@@ -652,7 +652,7 @@ impl TpmStorageAdapter {
 
         let mut file = File::open(path).map_err(|e| {
             log::error!("Failed to open credential file {}: {}", path.display(), e);
-            soft_fido2::Error::DoesNotExist
+            open_error(&e)
         })?;
 
         let mut sealed_data = Vec::new();
@@ -694,7 +694,7 @@ impl TpmStorageAdapter {
 
         let mut file = File::open(path).map_err(|e| {
             log::error!("Failed to open credential file {}: {}", path.display(), e);
-            soft_fido2::Error::DoesNotExist
+            open_error(&e)
         })?;
 
         let mut sealed_data = Vec::new();

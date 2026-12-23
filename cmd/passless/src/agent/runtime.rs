@@ -22,6 +22,7 @@ use passless_core::agent::{
 };
 use passless_core::audit_stdout::AuditStdout;
 use passless_core::config::SecurityConfig;
+use passless_core::metrics::{DaemonMetrics, Metrics};
 
 use super::account_selection::AccountSelections;
 use super::audit::AuditGate;
@@ -304,6 +305,9 @@ fn close_lease_audited(
     sign_registry.revoke_by_lease(lease_id.as_str());
     let external_principal = browser_mgr.external_principal(lease_id);
     if browser_mgr.revoke(lease_id).is_ok() {
+        if reason == RevokeReason::LaunchFailed {
+            audit_gate.metrics().browser_start_failure();
+        }
         let _ = audit_gate.record(
             super::audit_events::BrowserLeaseRevokeBuilder::new(lease_id.clone(), reason)
                 .build()
@@ -312,6 +316,22 @@ fn close_lease_audited(
     }
     let _ = browser_mgr.terminate(lease_id);
     finish_lease_audited(audit_gate, browser_mgr, lease_id);
+}
+
+/// No browser was started, so that there is no lease to close.
+fn launch_failed(
+    audit_gate: &AuditGate,
+    sign_registry: &SignContextRegistry,
+    bearer_token: &str,
+    error: &dyn std::fmt::Display,
+) -> ProtocolError {
+    audit_gate.metrics().browser_start_failure();
+    sign_registry.revoke_registration(bearer_token);
+    ProtocolError::new(
+        ErrorCode::Internal,
+        format!("failed to launch browser: {error}"),
+        RecommendedAction::FixRequest,
+    )
 }
 
 /// Clean up the directory of a lease and forget it, auditing `browser_lease.cleanup` (and
@@ -369,11 +389,14 @@ fn retire_dead_lease_audited(
     end: LeaseEnd,
 ) {
     let event = match end {
-        LeaseEnd::Crashed { exit_code } => super::audit_events::BrowserLeaseCrashBuilder::new(
-            lease_id.clone(),
-            exit_code.unwrap_or(-1),
-        )
-        .build(),
+        LeaseEnd::Crashed { exit_code } => {
+            audit_gate.metrics().browser_crash();
+            super::audit_events::BrowserLeaseCrashBuilder::new(
+                lease_id.clone(),
+                exit_code.unwrap_or(-1),
+            )
+            .build()
+        }
         LeaseEnd::Expired => {
             super::audit_events::BrowserLeaseExpireBuilder::new(lease_id.clone()).build()
         }
@@ -391,6 +414,7 @@ fn audit_lease_launch(
     cdp_expose: passless_core::agent::config::CdpExposeMode,
     external_principal: Option<&ExternalPrincipal>,
 ) {
+    audit_gate.metrics().browser_start();
     let _ = audit_gate.record(
         super::audit_events::BrowserLeaseLaunchBuilder::new(lease_id.clone(), profile_id.clone())
             .with_cdp_expose(cdp_expose.to_string())
@@ -653,6 +677,7 @@ fn distinct_credential_count<'a>(
 ///
 /// Fails closed on what validation already refuses: an isolated profile without storage never gets
 /// the human backend, and a same-user profile has its own only in an agents-only daemon.
+#[allow(clippy::too_many_arguments)]
 fn profile_backend(
     profile_id: &ProfileId,
     mode: AgentMode,
@@ -661,6 +686,7 @@ fn profile_backend(
     agents_only: bool,
     keys: Option<&Arc<crate::storage::envelope::KeyRing>>,
     vault: Option<&passless_core::agent::config::VaultConfig>,
+    metrics: &Arc<Metrics>,
 ) -> Result<CredentialBackendHandle, RuntimeError> {
     let storage_config = match (mode, storage) {
         (AgentMode::SameUser, None) => return Ok(human_backend.clone()),
@@ -681,7 +707,7 @@ fn profile_backend(
         storage_config,
         passless_core::agent::config::AgentStorageConfig::Vault {}
     ) {
-        return vault_backend(profile_id, vault, keys);
+        return vault_backend(profile_id, vault, keys, metrics);
     }
     let cipher = keys.map(|keys| {
         crate::storage::envelope::StoreCipher::new(keys.clone(), profile_store_name(profile_id))
@@ -712,6 +738,7 @@ fn vault_backend(
     profile_id: &ProfileId,
     vault: Option<&passless_core::agent::config::VaultConfig>,
     keys: Option<&Arc<crate::storage::envelope::KeyRing>>,
+    metrics: &Arc<Metrics>,
 ) -> Result<CredentialBackendHandle, RuntimeError> {
     let refuse = |reason: String| RuntimeError::Config(format!("profile '{profile_id}': {reason}"));
     let vault = vault.ok_or_else(|| refuse("storage.vault needs [agents.vault]".to_string()))?;
@@ -721,8 +748,9 @@ fn vault_backend(
             crate::storage::envelope::KEY_ENV
         ))
     })?;
-    let storage = crate::storage::vault::VaultStorage::new(vault.clone(), keys.clone())
-        .map_err(|e| refuse(e.to_string()))?;
+    let storage =
+        crate::storage::vault::VaultStorage::new(vault.clone(), keys.clone(), metrics.clone())
+            .map_err(|e| refuse(e.to_string()))?;
     Ok(CredentialBackendHandle::profile_owned(
         profile_id.clone(),
         Arc::new(Mutex::new(Box::new(storage))),
@@ -1602,6 +1630,7 @@ impl AgentRuntime {
                 agents_only,
                 encryption_keys.as_ref(),
                 agent_config.vault.as_ref(),
+                audit_gate.metrics(),
             );
             let backend = match backend_result {
                 Ok(backend) => backend,
@@ -4056,58 +4085,16 @@ impl AgentRuntime {
         &self,
         credential_ref: &passless_core::agent::CredentialRef,
     ) -> Result<AdminResponse, ProtocolError> {
-        for profile in self.profiles.values() {
-            if profile.mode != AgentMode::Isolated {
-                continue;
-            }
-
-            let _op = super::lock_order::lock(
-                &profile.operation_lock,
-                super::lock_order::LockLevel::Operation,
-            );
-
-            let mut storage = super::lock_order::lock(
-                &profile.credential_storage,
-                super::lock_order::LockLevel::Storage,
-            );
-
-            let found = find_credential_by_ref(&mut **storage, credential_ref).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!(
-                        "failed to read the credential store of profile '{}': {}",
-                        profile.profile_id, e
-                    ),
-                    RecommendedAction::Retry,
-                )
-            })?;
-            let Some(cred) = found else {
-                continue;
-            };
-            storage.delete(&cred.id).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to delete credential: {}", e),
-                    RecommendedAction::Retry,
-                )
-            })?;
-
-            let delete_event = super::audit_events::AdminCredentialDeleteBuilder::new(
-                profile.profile_id.clone(),
-                credential_ref.clone(),
-                &cred.rp.id,
-            )
-            .build();
-            let _ = self.audit_gate.record(delete_event);
-
-            return Ok(AdminResponse::Deleted);
-        }
-
-        Err(ProtocolError::new(
-            ErrorCode::NotFound,
-            "credential not found in any isolated profile",
-            RecommendedAction::FixRequest,
-        ))
+        let isolated = self
+            .profiles
+            .values()
+            .filter(|profile| profile.mode == AgentMode::Isolated);
+        let stores = isolated.map(|profile| ProfileStore {
+            profile_id: &profile.profile_id,
+            operation_lock: &profile.operation_lock,
+            storage: &profile.credential_storage,
+        });
+        delete_credential(stores, &self.audit_gate, credential_ref)
     }
 
     fn handle_admin_rename_credential(
@@ -4670,12 +4657,8 @@ impl AgentRuntime {
         ) {
             Ok(id) => id,
             Err(e) => {
-                self.sign_registry.revoke_registration(&bearer_token);
-                return Err(ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("failed to launch browser: {}", e),
-                    RecommendedAction::FixRequest,
-                ));
+                let registry = &self.sign_registry;
+                return Err(launch_failed(&self.audit_gate, registry, &bearer_token, &e));
             }
         };
         self.audit_launch(&lease_id, profile_id, &config, None);
@@ -5005,6 +4988,10 @@ impl AdminHandler for AgentRuntime {
             } => self.handle_launch_browser(profile_id, start_url.as_deref()),
             AdminRequest::Shutdown => self.handle_shutdown(),
             AdminRequest::SessionEnd { session_id } => self.handle_session_end(session_id),
+            AdminRequest::Metrics => Ok(AdminResponse::Metrics(DaemonMetrics {
+                audit_stdout_dropped: self.audit_gate.stdout_dropped(),
+                ..self.audit_gate.metrics().snapshot()
+            })),
         }
     }
 }
@@ -5211,6 +5198,68 @@ impl PrincipalHandler for AgentRuntime {
             }
         }
     }
+}
+
+/// The credentials of one profile, with their locks in the order to take them.
+struct ProfileStore<'a> {
+    profile_id: &'a ProfileId,
+    operation_lock: &'a Mutex<()>,
+    storage: &'a Mutex<Box<dyn CredentialStorage>>,
+}
+
+/// Delete a credential from the first of `stores` that has it. One that cannot be read does not keep the
+/// others from being searched, and is the error if none has it: it may be there.
+fn delete_credential<'a>(
+    stores: impl Iterator<Item = ProfileStore<'a>>,
+    audit_gate: &AuditGate,
+    credential_ref: &passless_core::agent::CredentialRef,
+) -> Result<AdminResponse, ProtocolError> {
+    use super::lock_order::{LockLevel, lock};
+
+    let mut unreadable = None;
+    for store in stores {
+        let _op = lock(store.operation_lock, LockLevel::Operation);
+        let mut storage = lock(store.storage, LockLevel::Storage);
+        let cred = match find_credential_by_ref(&mut **storage, credential_ref) {
+            Ok(Some(cred)) => cred,
+            Ok(None) => continue,
+            Err(e) => {
+                let message = format!(
+                    "failed to read the credential store of profile '{}': {e}",
+                    store.profile_id
+                );
+                warn!("{message}");
+                unreadable.get_or_insert(message);
+                continue;
+            }
+        };
+        storage.delete(&cred.id).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                format!("failed to delete credential: {e}"),
+                RecommendedAction::Retry,
+            )
+        })?;
+
+        let delete_event = super::audit_events::AdminCredentialDeleteBuilder::new(
+            store.profile_id.clone(),
+            credential_ref.clone(),
+            &cred.rp.id,
+        )
+        .build();
+        let _ = audit_gate.record(delete_event);
+
+        return Ok(AdminResponse::Deleted);
+    }
+
+    Err(match unreadable {
+        Some(message) => ProtocolError::new(ErrorCode::Internal, message, RecommendedAction::Retry),
+        None => ProtocolError::new(
+            ErrorCode::NotFound,
+            "credential not found in any isolated profile",
+            RecommendedAction::FixRequest,
+        ),
+    })
 }
 
 /// The credential of `storage` whose reference is `credential_ref`. `DoesNotExist` ends the
@@ -5439,6 +5488,7 @@ mod tests {
                 true,
                 None,
                 None,
+                &Arc::default(),
             )
             .unwrap()
         };
@@ -5471,6 +5521,7 @@ mod tests {
                 agents_only,
                 None,
                 None,
+                &Arc::default(),
             )
             .expect("same-user without storage is the human");
             assert!(shared.is_human());
@@ -5486,7 +5537,8 @@ mod tests {
                     &human,
                     agents_only,
                     None,
-                    None
+                    None,
+                    &Arc::default(),
                 ),
                 Err(RuntimeError::Config(_))
             ));
@@ -5499,7 +5551,8 @@ mod tests {
                 &human,
                 false,
                 None,
-                None
+                None,
+                &Arc::default(),
             ),
             Err(RuntimeError::Config(_))
         ));
@@ -5605,6 +5658,46 @@ mod tests {
             find_credential_by_ref(&mut broken, &reference),
             Err(soft_fido2::Error::Other)
         ));
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_does_not_keep_a_credential_of_another_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_gate, audit_dir) = lease_audit_gate(dir.path());
+        let credential = crate::storage::local::tests::credential(1);
+        let reference = passless_core::agent::CredentialRef::with_default_domain(&credential.id);
+        let mut local =
+            crate::storage::LocalStorageAdapter::new(dir.path().join("credentials")).unwrap();
+        local
+            .write(crate::storage::credential_ref(&credential))
+            .unwrap();
+        let broken: Box<dyn CredentialStorage> = Box::new(FailingStorage { empty: false });
+        let profiles = [("a", broken), ("b", Box::new(local))].map(|(name, storage)| {
+            let id = ProfileId::new(name).unwrap();
+            (id, Mutex::new(()), Mutex::new(storage))
+        });
+        let delete = |count| {
+            let stores = profiles[..count]
+                .iter()
+                .map(|(id, lock, storage)| ProfileStore {
+                    profile_id: id,
+                    operation_lock: lock,
+                    storage,
+                });
+            delete_credential(stores, &audit_gate, &reference)
+        };
+
+        assert_eq!(delete(0).unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(delete(2).unwrap(), AdminResponse::Deleted);
+        assert_eq!(profiles[1].2.lock().unwrap().count_credentials(), 0);
+        let deletes = lease_records(&audit_dir, "admin.credential_delete");
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0]["profile_id"], "b");
+
+        // Now nobody has it, or "a" does.
+        let error = delete(2).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.message.contains("profile 'a'"), "{}", error.message);
     }
 
     // --- P5: reload re-reads and validates the configuration file (ADR 0014 section 6.4) ---
@@ -6418,6 +6511,28 @@ register = "deny"
         assert_eq!(launches[0]["lease_id"].as_str(), Some(lease_id.as_str()));
         assert_eq!(launches[0]["profile_id"].as_str(), Some("test-profile"));
         assert_eq!(launches[0]["cdp_expose"].as_str(), Some("pipe"));
+        assert_eq!(audit_gate.metrics().snapshot().browser_starts, 1);
+    }
+
+    #[test]
+    fn a_browser_that_does_not_start_or_get_ready_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_gate, _) = lease_audit_gate(dir.path());
+        let registry = SignContextRegistry::new();
+        let failures = || audit_gate.metrics().snapshot().browser_start_failures;
+
+        launch_failed(&audit_gate, &registry, "bearer", &"no such file");
+        assert_eq!(failures(), 1);
+
+        let profile = ProfileId::new("test-profile").unwrap();
+        for (reason, expected) in [
+            (RevokeReason::PrincipalExit, 1),
+            (RevokeReason::LaunchFailed, 2),
+        ] {
+            let (mut manager, lease_id) = launch_sleeping_lease(dir.path(), &profile);
+            close_lease_audited(&audit_gate, &registry, &mut manager, &lease_id, reason);
+            assert_eq!(failures(), expected);
+        }
     }
 
     #[test]
@@ -6491,6 +6606,7 @@ register = "deny"
         assert!(lease_records(&audit_dir, "browser_lease.revoke").is_empty());
         assert!(manager.snapshot(&lease_id).is_none(), "the lease is gone");
         assert!(manager.check_exits().is_empty(), "a crash is seen once");
+        assert_eq!(audit_gate.metrics().snapshot().browser_crashes, 1);
     }
 
     #[test]
