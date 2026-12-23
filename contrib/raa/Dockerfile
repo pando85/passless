@@ -40,9 +40,9 @@ COPY contrib/raa/package.json contrib/raa/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 
 # --- Chromium: Playwright's build for the locked playwright-core, without system packages -----
-# Chrome for Testing (or Playwright's arm64 Chromium), not chrome-headless-shell: the shell loads
-# no extensions. Only the en-US UI locale is kept (Chromium falls back to it); page languages
-# (navigator.language, Accept-Language) do not depend on these files.
+# Chrome for Testing, not chrome-headless-shell: the shell loads no extensions.
+# Only the en-US UI locale is kept (Chromium falls back to it); page languages (navigator.language,
+# Accept-Language) do not depend on these files.
 FROM node-deps AS chromium
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN node node_modules/playwright/cli.js install --no-shell chromium \
@@ -95,8 +95,9 @@ COPY --chmod=0644 contrib/raa/config.toml /etc/passless/
 COPY --chmod=0644 contrib/raa/gateway.toml /etc/raa-gateway/config.toml
 # Managed Chromium policy: the agent's browser cannot open its own DevTools endpoint on loopback,
 # local files, chrome:// or devtools:// pages, or download (docs/raa/security.md). Chrome for
-# Testing (amd64) reads /etc/opt/chrome_for_testing, Chromium (arm64) /etc/chromium. Root-owned;
-# the directories are created above (COPY would make them 0700, and Chromium would skip them).
+# Testing reads /etc/opt/chrome_for_testing. /etc/chromium is for a plain Chromium, which Playwright
+# shipped for arm64 before. Root-owned; the directories are created above (COPY would make them 0700,
+# and Chromium would skip them).
 COPY --chmod=0644 contrib/raa/chromium-policy.json /etc/opt/chrome_for_testing/policies/managed/passless-raa.json
 COPY --chmod=0644 contrib/raa/chromium-policy.json /etc/chromium/policies/managed/passless-raa.json
 COPY --from=build /out/passless /out/sign-proxy /out/raa-gateway /usr/local/bin/

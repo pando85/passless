@@ -67,7 +67,7 @@ Three layers close this:
 - **Chromium policy in the image.** A managed policy
   ([chromium-policy.json](../../contrib/raa/chromium-policy.json), installed root-owned and
   read-only in `/etc/opt/chrome_for_testing/policies/managed/`, and in
-  `/etc/chromium/policies/managed/` for arm64) blocks navigation to loopback (`127.0.0.1`,
+  `/etc/chromium/policies/managed/` for a plain Chromium) blocks navigation to loopback (`127.0.0.1`,
   `localhost` and its subdomains, `[::1]`, `0.0.0.0`), `file://`, `chrome://`, `devtools://`,
   `view-source:` and every extension but Passless's. It also blocks downloads, file pickers,
   printing and the File System Access API. A blocked page shows `ERR_BLOCKED_BY_ADMINISTRATOR`.
@@ -124,7 +124,8 @@ Two logs, both in the volume:
 
 - **The gateway's**, `/data/gateway-audit.jsonl`: one JSON line per session start and end, request,
   tool refusal and authentication failure, with `token_id`, the gateway's `session_id`, method and
-  tool. Failures carry the `client` address.
+  tool. Failures carry the `client` address. Repeated refusals are counted instead of written, so that nobody
+  fills the volume with them: `suppressed` says how many.
 - **The daemon's**, `/data/agent-audit/`: hash-chained records of every policy decision, ceremony,
   browser lease and principal session ([audit](../agents/audit.md)). The gateway launches each
   session with the external principal `token:<token id>` (`oidc:<name>:<subject>` for [OIDC
