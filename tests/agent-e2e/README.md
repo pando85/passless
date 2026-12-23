@@ -238,6 +238,12 @@ refusal; an `initialize` advertising roots, sampling and elicitation still opens
 E2E-81 (ADR 0015, Firecrawl): with `[agents.firecrawl]` the gateway lists `passless_scrape`; it is refused before a sign-in,
 at a site outside `sites` and at local URLs without a request to Firecrawl; after a passkey sign-in it returns the private
 page, and the session cookie reaches Firecrawl only, never the result, the gateway's log or its audit.
+E2E-81/cross-user: tokens `alice` and `bob` with their own profiles and stores, in one agents-only daemon; `bob`'s
+`passless_scrape` finds no session at a site where only `alice` has signed in, and is refused at a site only her profile allows,
+with no request to Firecrawl; once both have signed in, each scrape sends its own user's cookie and returns their page.
+E2E-85: tokens `alice` and `bob` with the same `request` rules, in one daemon and gateway. An approval for `alice` does not let
+`bob` sign in, and his requests get prompts and answers of their own; his deny, his cooldown and the end of his session leave
+her pending request alone; his registration does not use the one she holds an approval for.
 
 ## Expected failures
 
