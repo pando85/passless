@@ -110,9 +110,11 @@ contrib/raa/smoke.sh           # local backend
 contrib/raa/smoke-pass.sh      # pass backend: git over SSH, two containers taking turns
 contrib/raa/smoke-compose.sh   # compose.yaml behind Caddy, both backends
 contrib/raa/smoke-oidc.sh      # users of Kanidm behind agentgateway, passkeys in Vault
+contrib/raa/smoke-firecrawl.sh # Firecrawl's renderer keeps cookies on the host of the page
 ```
 
-They need docker, node and openssl (`smoke-compose.sh` and `smoke-oidc.sh` also curl, the first docker compose). Each builds
+They need docker, node and openssl (`smoke-compose.sh` and `smoke-oidc.sh` also curl, `smoke-compose.sh` and
+`smoke-firecrawl.sh` docker compose). Each but the last builds
 the images, starts a test relying party (`https://rp-a.test`, from `tests/agent-e2e`) and, through
 the gateway with allowlisted tools only, creates a passkey and signs in; the relying party confirms
 that both ceremonies verified. `smoke.sh` then tries the browser's DevTools port, local files and

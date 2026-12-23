@@ -381,6 +381,9 @@ jobs:
           SMOKE_SKIP_BUILD: 1
         run: contrib/raa/smoke-oidc.sh
 
+      - name: Smoke test (cookies in Firecrawl's renderer)
+        run: contrib/raa/smoke-firecrawl.sh
+
       - name: Install Helm
         uses: azure/setup-helm@v5.1.0
 
