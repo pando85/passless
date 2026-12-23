@@ -41,11 +41,11 @@ function stdioHolders(wrapperPid) {
   return [...holders];
 }
 
-/** `passless agent mcp-session-broker` processes of this run: the principal sessions the wrapper keeps. */
-function brokers(stack) {
+/** `passless agent mcp-session-holder` processes of this run: the principal sessions the wrapper keeps. */
+function holders(stack) {
   const cmdline = pid => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0'); } catch { return []; } };
-  return processesMentioning('mcp-session-broker')
-    .filter(pid => { const argv = cmdline(pid); return argv[0] === stack.daemon.bin && argv.includes('mcp-session-broker'); });
+  return processesMentioning('mcp-session-holder')
+    .filter(pid => { const argv = cmdline(pid); return argv[0] === stack.daemon.bin && argv.includes('mcp-session-holder'); });
 }
 
 const leaseLaunches = audit => auditEvents(audit).filter(e => e.kind === 'browser_lease.launch' && e.profile_id === 'agent');
@@ -86,15 +86,15 @@ scenario({ id: 'E2E-57', title: 'agent mcp playwright survives a daemon restart 
   await assertAgentAllowed(stack, { rpId: 'rp-a.test', n: 1 });
 
   const owned = new Set([wrapperPid, ...descendants(wrapperPid)]);
-  const holders = stdioHolders(wrapperPid);
-  assert.deepEqual(holders.filter(pid => !owned.has(pid)), [], `only the wrapper and its descendants hold the MCP stdio (holders ${holders.join(', ')}; owned ${[...owned].join(', ')})`);
+  const stdioPids = stdioHolders(wrapperPid);
+  assert.deepEqual(stdioPids.filter(pid => !owned.has(pid)), [], `only the wrapper and its descendants hold the MCP stdio (holders ${stdioPids.join(', ')}; owned ${[...owned].join(', ')})`);
 
-  const seenBrokers = [];
+  const seenHolders = [];
   for (const signal of ['SIGTERM', 'SIGINT']) {
-    const [broker, ...more] = brokers(stack);
-    assert.ok(broker && !more.length, `${signal}: one principal session (the broker) runs for the wrapper: ${brokers(stack).join(', ')}`);
-    assert.ok(!seenBrokers.includes(broker), `${signal}: a session process of its own`);
-    seenBrokers.push(broker);
+    const [holder, ...more] = holders(stack);
+    assert.ok(holder && !more.length, `${signal}: one principal session (the holder) runs for the wrapper: ${holders(stack).join(', ')}`);
+    assert.ok(!seenHolders.includes(holder), `${signal}: a session process of its own`);
+    seenHolders.push(holder);
     const before = await stack.daemon.audit();
     const leasesBefore = leaseLaunches(before).map(e => e.lease_id);
     const principalsBefore = grantPrincipals(before);
@@ -103,7 +103,7 @@ scenario({ id: 'E2E-57', title: 'agent mcp playwright survives a daemon restart 
     // 2. Stop the daemon (the harness's private one): its session and browser end with it.
     await stack.daemon.stop(signal);
     await waitFor(`${signal}: the browser and the principal session to end with the daemon`,
-      () => browserProcesses(stack, processesMentioning).length === 0 && brokers(stack).length === 0, { timeoutMs: 20000, intervalMs: 200 });
+      () => browserProcesses(stack, processesMentioning).length === 0 && holders(stack).length === 0, { timeoutMs: 20000, intervalMs: 200 });
 
     // 3. The MCP stdio session stays open, and a browser tool call fails fast with a clear error.
     assert.equal(mcp.client.child.exitCode, null, `${signal}: the wrapper exited with the daemon: ${mcp.client.stderr.slice(-600)}`);
@@ -158,7 +158,7 @@ scenario({ id: 'E2E-57', title: 'agent mcp playwright survives a daemon restart 
   await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error(`the wrapper did not exit on stdin EOF: ${mcp.client.stderr.slice(-600)}`)), 30000))]);
   const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
   await waitFor('the wrapper tree, the principal session and the browser to be gone',
-    () => tree.every(pid => !alive(pid)) && brokers(stack).length === 0 && browserProcesses(stack, processesMentioning).length === 0,
+    () => tree.every(pid => !alive(pid)) && holders(stack).length === 0 && browserProcesses(stack, processesMentioning).length === 0,
     { timeoutMs: 30000, intervalMs: 200 });
   const newLease = leases[leases.length - 1];
   await waitFor('the new lease to be closed in the audit', async () =>
@@ -188,24 +188,24 @@ scenario({ id: 'E2E-57/ttl', title: 'agent mcp playwright renews an expired sess
   const wrapperPid = mcp.client.child.pid;
   await mcp.client.initialize();
   const first = await signIn(mcp, rp, 'first sign-in');
-  const [firstBroker] = brokers(stack);
+  const [firstHolder] = holders(stack);
   const [firstSession] = await sessionsOf(stack, 'agent');
   const [firstLease] = leaseLaunches(await stack.daemon.audit()).map(e => e.lease_id);
-  assert.ok(firstBroker && firstSession && firstLease, 'a session, its broker and its lease');
+  assert.ok(firstHolder && firstSession && firstLease, 'a session, its holder and its lease');
 
   // Wait past the TTL: the daemon ends the session and its browser; the wrapper stays.
-  await waitFor('the session to expire', async () => brokers(stack).length === 0 && (await sessionsOf(stack, 'agent')).length === 0
+  await waitFor('the session to expire', async () => holders(stack).length === 0 && (await sessionsOf(stack, 'agent')).length === 0
     && browserProcesses(stack, processesMentioning).length === 0, { timeoutMs: (TTL_SECS + 30) * 1000, intervalMs: 500 });
   await new Promise(r => setTimeout(r, 1500)); // the wrapper notices within a poll interval
   assert.equal(mcp.client.child.exitCode, null, `the wrapper exited on expiry: ${mcp.client.stderr.slice(-600)}`);
 
-  // The next sign-in renews: a new session (through the admin socket), a new broker, a new lease.
+  // The next sign-in renews: a new session (through the admin socket), a new holder, a new lease.
   const again = await signIn(mcp, rp, 'sign-in after the expiry');
   assert.ok(again.counter > first.counter, 'counter increases');
   const [renewedSession, ...more] = await sessionsOf(stack, 'agent');
   assert.ok(renewedSession && !more.length && renewedSession !== firstSession, `a new principal session: ${renewedSession}`);
-  const [renewedBroker] = brokers(stack);
-  assert.ok(renewedBroker && renewedBroker !== firstBroker, 'a new broker process');
+  const [renewedHolder] = holders(stack);
+  assert.ok(renewedHolder && renewedHolder !== firstHolder, 'a new holder process');
   const audit = await stack.daemon.audit();
   const leases = leaseLaunches(audit).map(e => e.lease_id);
   assert.equal(leases.length, 2, `a new lease: ${JSON.stringify(leases)}`);
@@ -222,7 +222,7 @@ scenario({ id: 'E2E-57/ttl', title: 'agent mcp playwright renews an expired sess
   assert.ok(exit, `the wrapper did not exit after the revocation: ${mcp.client.stderr.slice(-600)}`);
   assert.notEqual(exit.code, 0, `a revoked session is an error exit: ${JSON.stringify(exit)}`);
   assert.match(mcp.client.stderr, /principal session \(revoked\); it is not re-established/, mcp.client.stderr.slice(-600));
-  await waitFor('no session, broker or browser left', async () => brokers(stack).length === 0 && (await sessionsOf(stack, 'agent')).length === 0
+  await waitFor('no session, holder or browser left', async () => holders(stack).length === 0 && (await sessionsOf(stack, 'agent')).length === 0
     && browserProcesses(stack, processesMentioning).length === 0, { timeoutMs: 20000, intervalMs: 300 });
   assert.equal(leaseLaunches(await stack.daemon.audit()).length, 2, 'no session was launched after the revocation');
 });
