@@ -145,7 +145,7 @@ accepts ingress only from the MCP gateway.
 
 ## V1-I. Gateway fixes for clusters
 
-Implemented, except the image's default of `max_sessions_per_token` (the chart has it).
+Implemented: #729, then the image's default of `max_sessions_per_token`.
 
 - **Read-only token file.** `serve` already only reads it and rereads it on every request. Accept a
   root-owned file that the gateway's group can read (a Secret mounted with `fsGroup`): warn only when
@@ -153,8 +153,8 @@ Implemented, except the image's default of `max_sessions_per_token` (the chart h
   `warn_if_open`).
 - **Token file format.** `version = 1` in `tokens.toml`; an unknown version is refused, so later
   formats cannot be misread.
-- **Profile check.** `token create` and `serve` check a token's profile against the daemon's profiles
-  instead of failing with 502 at `initialize`.
+- **Profile check.** `token create` and `serve` warn about a profile that the daemon does not have,
+  instead of only failing with 502 at `initialize`.
 - **Private addresses.** The navigation filter also refuses RFC 1918, `100.64.0.0/10` and
   `fc00::/7` (cluster pod and service ranges fall in these), and names that resolve to them, with an `allow_private` list for sites
   an operator needs on a private network (`tools/raa-gateway/src/navigation.rs`).
@@ -163,7 +163,7 @@ Implemented, except the image's default of `max_sessions_per_token` (the chart h
 
 ## V1-K. OIDC behind an MCP gateway
 
-In progress on `feat/raa-oidc`.
+Implemented (#713), and tested with Kanidm and agentgateway (#721).
 
 ```text
 client ─OAuth─▶ MCP gateway ─Bearer <same access token>─▶ raa-gateway ─▶ profile of that user
@@ -203,7 +203,7 @@ tokens only to backends you trust. Removing the shared audience is
 
 ## V1-L. One store per user
 
-In progress on `feat/agent-profile-storage`.
+Implemented (#714).
 
 - `same-user` profiles may set `storage` in agents-only mode; roots must not overlap. With a desktop
   daemon the rule stays as it is: `same-user` uses the human backend.
@@ -314,7 +314,8 @@ V1-N ─▶ V1-O ─────────────────────
 ## Status
 
 V1-A to V1-F are implemented and merged (#677). V1-K to V1-N too: #713 (K), #714 (L),
-#715 (M), #717 and #718 (N). V1-H is merged (#723). V1-I, V1-J and V1-O are planned. V1-G gate results so far:
+#715 (M), #717 and #718 (N). V1-H is merged (#723), and so is V1-I (#729). V1-J and V1-O are planned.
+V1-G gate results so far:
 
 | Check | Result |
 |---|---|
@@ -329,9 +330,9 @@ V1-A to V1-F are implemented and merged (#677). V1-K to V1-N too: #713 (K), #714
 
 Open before tagging:
 
-- V1-I, V1-J and V1-O.
+- V1-J and V1-O.
 - ADR 0015 acceptance.
 - First tag run of the image publishing jobs (push by digest, manifest, attestations, signature) and an arm64 smoke run, including the Chromium policy path of the arm64 browser.
 - Manual client matrix (Claude Code tool calls, Cursor, opencode).
 
-Known V1 limitations: the browser runs as the daemon's UID; a DNS name resolving to loopback is not blocked by URL; `pass` concurrency races documented in `contrib/raa/README.md`.
+Known V1 limitations: the browser runs as the daemon's UID; the gateway checks only the URL of a navigation call, so a redirect, or a name that resolves differently for the browser, gets past it; `pass` concurrency races documented in `contrib/raa/README.md`.
