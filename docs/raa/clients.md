@@ -49,6 +49,12 @@ backends:
 It passes the gateway's 404 to the client, so recovery depends on the client. For users of an identity
 provider, see [OIDC](oidc.md).
 
+## In the same cluster
+
+With the [Helm chart](../../charts/passless-raa/README.md), an agent in a pod uses the `Service`, without TLS:
+`http://passless-raa.<namespace>.svc:8080/mcp`. Keep its token in a Secret of its namespace. If the chart's
+network policy limits who may connect (`networkPolicy.from`), list that namespace.
+
 ## Other MCP clients
 
 Any client with the Streamable HTTP transport and custom headers works. The usual configuration:
