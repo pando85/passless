@@ -6,9 +6,12 @@
 //! MCP client ── stdio ──> wrapper (this process, the client's child)
 //!                           ├── Playwright MCP server (its child; inherits the stdio)
 //!                           │     └── GET /json/version (bearer) ──> discovery bootstrap (in the wrapper)
-//!                           └── broker link (socketpair) ──> `passless agent mcp-session-broker`
+//!                           └── holder link (socketpair) ──> `passless agent mcp-session-holder`
 //!                                 a principal session the daemon launched; it alone holds fd 3
 //! ```
+//!
+//! The holder is this wrapper's helper process and nothing more. The session broker of ADR 0015,
+//! which will keep and lend signed-in browser sessions, is another thing.
 //!
 //! Before, the daemon ran the Playwright MCP server inside the principal session with the client's
 //! stdio, and the wrapper only waited for the session over the admin socket. Stopping the daemon
@@ -22,10 +25,10 @@
 //!   admin request as `agent run` (`LaunchPrincipal`): the peer checks, the profile's
 //!   authorization and limits and the same-user / distinct-UID rules are the daemon's, and grants
 //!   and policy come from whichever daemon launches it;
-//! - the capability descriptor never leaves the broker, and the wrapper holds no daemon-issued
+//! - the capability descriptor never leaves the holder, and the wrapper holds no daemon-issued
 //!   capability or bearer: it never sees fd 3 and never caches an endpoint, each discovery asks
-//!   the current broker. The bootstrap bearer is the wrapper's own, given only to its child;
-//! - the broker answers one request, "ensure the browser" (with `direct_cdp`), and exits on its
+//!   the current holder. The bootstrap bearer is the wrapper's own, given only to its child;
+//! - the holder answers one request, "ensure the browser" (with `direct_cdp`), and exits on its
 //!   stdin's EOF, after a sign that its session is no longer valid, or when its parent (the
 //!   daemon) is gone;
 //! - why a session ended comes from the daemon that ended it (`AdminRequest::SessionEnd`, a
@@ -35,13 +38,13 @@
 //!   Re-established, lazily on the next browser tool call: a session lost with its daemon
 //!   instance (the daemon is gone, or another daemon process answers), an expired one (once per
 //!   expiry, and not a renewal that expired before its first use), and one the wrapper revoked
-//!   itself (its broker did not answer in time, or broke the protocol);
-//! - the broker also answers one more request since protocol 2, "request access" (ADR 0014
+//!   itself (its holder did not answer in time, or broke the protocol);
+//! - the holder also answers one more request since protocol 2, "request access" (ADR 0014
 //!   amendment section 2.3), which it maps one to one to `PrincipalRequest::RequestAccess` on its
 //!   own session. The session owns the browser, so a `register` approval binds to the right
 //!   ceremonies. The wrapper sends it only for the opt-in `--with-access-tool` relay
 //!   ([`super::mcp_relay`]), which is otherwise absent: without the flag the Playwright MCP server
-//!   inherits the client's stdio and the broker never sees that request;
+//!   inherits the client's stdio and the holder never sees that request;
 //! - this applies only when the session runs as the wrapper's own Unix user. A profile whose
 //!   sessions run as another user needs the MCP server to run as that user, inside the session, so
 //!   the wrapper falls back to the in-session server, which does not survive a restart.
@@ -76,36 +79,36 @@ use super::firecrawl::SignedInScrape;
 use super::mcp_relay::{AccessCall, AccessTool, AccountsResult, ScrapeTool, ToolResult, Tools};
 
 /// The hidden subcommand the wrapper launches as its principal session.
-const BROKER_SUBCOMMAND: &str = "mcp-session-broker";
-/// The broker protocol (one JSON object per line). A broker of another version is refused.
+const HOLDER_SUBCOMMAND: &str = "mcp-session-holder";
+/// The holder protocol (one JSON object per line). A holder of another version is refused.
 /// Version 2 adds `RequestAccess`; version 3 its `account` and `ListAccounts`.
-const BROKER_PROTOCOL: u32 = 3;
+const HOLDER_PROTOCOL: u32 = 3;
 /// Bounds on admin requests: a launch, and the cheap ones (probe, revoke).
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long a new broker may take to say hello.
+/// How long a new holder may take to say hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long one "ensure the browser" may take: a launch waits up to 30 s for the extension.
 const ENSURE_TIMEOUT: Duration = Duration::from_secs(90);
 /// What a "request access" may take beyond its own `wait_ms`: the daemon answers within it, so
-/// this only bounds a broker that stopped answering.
+/// this only bounds a holder that stopped answering.
 const ACCESS_MARGIN: Duration = Duration::from_secs(30);
 /// How long a session lost while its daemon still answers may stay undecided: a daemon that is
 /// shutting down stops answering within this time; one that keeps answering ended the session.
 const LOST_GRACE: Duration = Duration::from_secs(10);
-/// How often the wrapper checks its session, and the broker its parent.
+/// How often the wrapper checks its session, and the holder its parent.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the Playwright MCP server gets to exit after SIGTERM.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// The longest line either side accepts.
 const MAX_LINE: u64 = 64 * 1024;
 
-/// What the wrapper asks the broker.
+/// What the wrapper asks the holder.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum BrokerRequest {
+enum HolderRequest {
     Ensure,
-    /// Protocol 2: `PrincipalRequest::RequestAccess` on the broker's own session.
+    /// Protocol 2: `PrincipalRequest::RequestAccess` on the holder's own session.
     RequestAccess {
         rp_id: String,
         action: GrantAction,
@@ -117,16 +120,16 @@ enum BrokerRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
     },
-    /// Protocol 3: `PrincipalRequest::ListCredentials { rp_id }` on the broker's own session.
+    /// Protocol 3: `PrincipalRequest::ListCredentials { rp_id }` on the holder's own session.
     ListAccounts {
         rp_id: String,
     },
 }
 
-/// What the broker says, one line each.
+/// What the holder says, one line each.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum BrokerMessage {
+enum HolderMessage {
     /// The first line: the protocol and the Unix user the session runs as.
     Hello { protocol: u32, uid: u32, gid: u32 },
     /// The managed browser's CDP websocket endpoint.
@@ -139,22 +142,22 @@ enum BrokerMessage {
     /// session is fine. The tool returns the error as the daemon gave it.
     Rejected { error: ProtocolError },
     /// The daemon refused or failed. `session_gone`: the session itself is no longer valid, and
-    /// the broker exits after saying so.
+    /// the holder exits after saying so.
     Failed { message: String, session_gone: bool },
 }
 
 // ---------------------------------------------------------------------------------------------
-// The broker: `passless agent mcp-session-broker`, inside the principal session.
+// The holder: `passless agent mcp-session-holder`, inside the principal session.
 // ---------------------------------------------------------------------------------------------
 
-/// `passless agent mcp-session-broker --profile P [--url U]`.
-pub fn serve_broker(profile: &str, url: Option<&str>) -> Result<()> {
+/// `passless agent mcp-session-holder --profile P [--url U]`.
+pub fn serve_holder(profile: &str, url: Option<&str>) -> Result<()> {
     let base = resolve_runtime_base().map_err(client_error)?;
     match PrincipalClient::connect_launched(&base, profile) {
         Ok(_) => {}
         Err(ClientError::NoControlFd) => {
             return Err(Error::Other(format!(
-                "`agent {BROKER_SUBCOMMAND}` is internal to `agent mcp playwright` and only runs \
+                "`agent {HOLDER_SUBCOMMAND}` is internal to `agent mcp playwright` and only runs \
                  in the principal session that command starts"
             )));
         }
@@ -179,33 +182,33 @@ pub fn serve_broker(profile: &str, url: Option<&str>) -> Result<()> {
         identity,
         &|| unsafe { libc::getppid() } == parent,
         &mut |request| match request {
-            BrokerRequest::Ensure => broker_ensure(profile, url),
-            BrokerRequest::RequestAccess {
+            HolderRequest::Ensure => holder_ensure(profile, url),
+            HolderRequest::RequestAccess {
                 rp_id,
                 action,
                 note,
                 wait_ms,
                 account,
-            } => broker_request_access(profile, rp_id, action, note, wait_ms, account),
-            BrokerRequest::ListAccounts { rp_id } => broker_list_accounts(profile, rp_id),
+            } => holder_request_access(profile, rp_id, action, note, wait_ms, account),
+            HolderRequest::ListAccounts { rp_id } => holder_list_accounts(profile, rp_id),
         },
     )
 }
 
-/// The broker's loop: hello, then one answer per request, until the wrapper closes the link (`Ok`)
+/// The holder's loop: hello, then one answer per request, until the wrapper closes the link (`Ok`)
 /// or the session or its daemon is gone (`Err`).
 fn serve<R: Read + AsRawFd, W: Write>(
     input: R,
     output: &mut W,
     (uid, gid): (u32, u32),
     parented: &dyn Fn() -> bool,
-    handle: &mut dyn FnMut(BrokerRequest) -> BrokerMessage,
+    handle: &mut dyn FnMut(HolderRequest) -> HolderMessage,
 ) -> Result<()> {
-    let io_error = |e: std::io::Error| Error::Other(format!("broker link: {e}"));
+    let io_error = |e: std::io::Error| Error::Other(format!("holder link: {e}"));
     write_message(
         output,
-        &BrokerMessage::Hello {
-            protocol: BROKER_PROTOCOL,
+        &HolderMessage::Hello {
+            protocol: HOLDER_PROTOCOL,
             uid,
             gid,
         },
@@ -225,12 +228,12 @@ fn serve<R: Read + AsRawFd, W: Write>(
         let Some(line) = read_line(&mut reader).map_err(io_error)? else {
             return Ok(());
         };
-        let request: BrokerRequest = serde_json::from_slice(&line)
-            .map_err(|e| Error::Other(format!("broker link: malformed request: {e}")))?;
+        let request: HolderRequest = serde_json::from_slice(&line)
+            .map_err(|e| Error::Other(format!("holder link: malformed request: {e}")))?;
         let reply = handle(request);
         let gone = matches!(
             reply,
-            BrokerMessage::Failed {
+            HolderMessage::Failed {
                 session_gone: true,
                 ..
             }
@@ -246,7 +249,7 @@ fn serve<R: Read + AsRawFd, W: Write>(
 
 /// `EnsureBrowser` for an endpoint (`direct_cdp`: a pipe-mode profile refuses it before anything
 /// starts), over this session's capability.
-fn broker_ensure(profile: &str, url: Option<&str>) -> BrokerMessage {
+fn holder_ensure(profile: &str, url: Option<&str>) -> HolderMessage {
     let result = resolve_runtime_base()
         .and_then(|base| PrincipalClient::connect_launched(&base, profile))
         .and_then(|mut client| {
@@ -258,17 +261,17 @@ fn broker_ensure(profile: &str, url: Option<&str>) -> BrokerMessage {
         });
     match result {
         Ok(PrincipalResponse::BrowserEnsured(status)) => match status.cdp_endpoint {
-            Some(endpoint) => BrokerMessage::Ensured { endpoint },
-            None => BrokerMessage::Failed {
+            Some(endpoint) => HolderMessage::Ensured { endpoint },
+            None => HolderMessage::Failed {
                 message: "agent ensured a browser but returned no CDP endpoint".to_string(),
                 session_gone: false,
             },
         },
-        Ok(_) => BrokerMessage::Failed {
+        Ok(_) => HolderMessage::Failed {
             message: "agent returned an unexpected EnsureBrowser response".to_string(),
             session_gone: false,
         },
-        Err(e) => BrokerMessage::Failed {
+        Err(e) => HolderMessage::Failed {
             session_gone: session_gone(&e),
             message: e.to_string(),
         },
@@ -279,14 +282,14 @@ fn broker_ensure(profile: &str, url: Option<&str>) -> BrokerMessage {
 /// that owns the browser asks, so a `register` approval binds to this browser's ceremonies. The
 /// daemon answers within `wait_ms`; every state is an answer, a refusal of the request itself
 /// (malformed, unauthorized) a `Failed`.
-fn broker_request_access(
+fn holder_request_access(
     profile: &str,
     rp_id: String,
     action: GrantAction,
     note: Option<String>,
     wait_ms: Option<u64>,
     account: Option<String>,
-) -> BrokerMessage {
+) -> HolderMessage {
     let result = resolve_runtime_base()
         .and_then(|base| PrincipalClient::connect_launched(&base, profile))
         .and_then(|mut client| {
@@ -299,8 +302,8 @@ fn broker_request_access(
             })
         });
     match result {
-        Ok(PrincipalResponse::AccessRequest(status)) => BrokerMessage::AccessRequest { status },
-        Ok(_) => BrokerMessage::Failed {
+        Ok(PrincipalResponse::AccessRequest(status)) => HolderMessage::AccessRequest { status },
+        Ok(_) => HolderMessage::Failed {
             message: "agent returned an unexpected RequestAccess response".to_string(),
             session_gone: false,
         },
@@ -310,12 +313,12 @@ fn broker_request_access(
 
 /// `ListCredentials { rp_id }` over this session's capability: the accounts this profile may sign
 /// in as at `rp_id`.
-fn broker_list_accounts(profile: &str, rp_id: String) -> BrokerMessage {
+fn holder_list_accounts(profile: &str, rp_id: String) -> HolderMessage {
     // The daemon answers for the session's own profile; the id only names it.
     let profile_id = match ProfileId::new(profile) {
         Ok(profile_id) => profile_id,
         Err(e) => {
-            return BrokerMessage::Failed {
+            return HolderMessage::Failed {
                 message: format!("invalid profile: {e}"),
                 session_gone: false,
             };
@@ -330,8 +333,8 @@ fn broker_list_accounts(profile: &str, rp_id: String) -> BrokerMessage {
             })
         });
     match result {
-        Ok(PrincipalResponse::CredentialList(list)) => BrokerMessage::Accounts { list },
-        Ok(_) => BrokerMessage::Failed {
+        Ok(PrincipalResponse::CredentialList(list)) => HolderMessage::Accounts { list },
+        Ok(_) => HolderMessage::Failed {
             message: "agent returned an unexpected ListCredentials response".to_string(),
             session_gone: false,
         },
@@ -341,14 +344,14 @@ fn broker_list_accounts(profile: &str, rp_id: String) -> BrokerMessage {
 
 /// A failed tool request: the daemon's own refusal is passed on as it is (`Rejected`), unless it
 /// means the session is gone.
-fn tool_failure(error: ClientError) -> BrokerMessage {
+fn tool_failure(error: ClientError) -> HolderMessage {
     match error {
-        error if session_gone(&error) => BrokerMessage::Failed {
+        error if session_gone(&error) => HolderMessage::Failed {
             message: error.to_string(),
             session_gone: true,
         },
-        ClientError::Protocol(error) => BrokerMessage::Rejected { error },
-        error => BrokerMessage::Failed {
+        ClientError::Protocol(error) => HolderMessage::Rejected { error },
+        error => HolderMessage::Failed {
             message: error.to_string(),
             session_gone: false,
         },
@@ -370,10 +373,10 @@ fn session_gone(error: &ClientError) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The wrapper's view of its session: a small state machine over a daemon and a broker link.
+// The wrapper's view of its session: a small state machine over a daemon and a holder link.
 // ---------------------------------------------------------------------------------------------
 
-/// A launched session: the link to its broker, the daemon instance that launched it, its id.
+/// A launched session: the link to its holder, the daemon instance that launched it, its id.
 pub(crate) struct Launched<L, S> {
     link: L,
     instance: Option<DaemonInstance>,
@@ -412,18 +415,18 @@ pub(crate) enum SessionEnd {
     Unknown,
 }
 
-/// Why the link to a broker is unusable.
+/// Why the link to a holder is unusable.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum LinkLost {
-    /// The broker closed it: the session process is gone.
+    /// The holder closed it: the session process is gone.
     Closed,
-    /// No answer in time, or not one the protocol allows: the broker may still run.
+    /// No answer in time, or not one the protocol allows: the holder may still run.
     Broken,
 }
 
-/// An answer of a live broker.
+/// An answer of a live holder.
 #[derive(Debug, PartialEq)]
-pub(crate) enum BrokerReply {
+pub(crate) enum HolderReply {
     Endpoint(String),
     /// The daemon's answer to a request for access.
     Access(AccessRequestStatus),
@@ -433,7 +436,7 @@ pub(crate) enum BrokerReply {
     Refused(String),
     /// The daemon refused a tool request with this error; the session is fine.
     Rejected(ProtocolError),
-    /// The session is no longer valid (the broker exits).
+    /// The session is no longer valid (the holder exits).
     SessionGone(String),
 }
 
@@ -449,12 +452,12 @@ pub(crate) trait Daemon {
 }
 
 pub(crate) trait Link {
-    fn ensure(&mut self) -> std::result::Result<BrokerReply, LinkLost>;
-    /// Ask the broker's session for access (`RequestAccess`); may wait for the human.
-    fn request_access(&mut self, call: &AccessCall) -> std::result::Result<BrokerReply, LinkLost>;
-    /// Ask the broker's session for the accounts it may sign in as at `rp_id`.
-    fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<BrokerReply, LinkLost>;
-    /// Without blocking: whether the broker went away (`Closed`) or spoke unasked (`Broken`)
+    fn ensure(&mut self) -> std::result::Result<HolderReply, LinkLost>;
+    /// Ask the holder's session for access (`RequestAccess`); may wait for the human.
+    fn request_access(&mut self, call: &AccessCall) -> std::result::Result<HolderReply, LinkLost>;
+    /// Ask the holder's session for the accounts it may sign in as at `rp_id`.
+    fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<HolderReply, LinkLost>;
+    /// Without blocking: whether the holder went away (`Closed`) or spoke unasked (`Broken`)
     /// since the last request.
     fn lost(&mut self) -> Option<LinkLost>;
 }
@@ -526,12 +529,12 @@ impl<D: Daemon> SessionKeeper<D> {
         })
     }
 
-    /// The managed browser's endpoint, from the current session's broker, after re-establishing
+    /// The managed browser's endpoint, from the current session's holder, after re-establishing
     /// the session if its daemon went away or it expired. At most one launch per call, and never
     /// blocks beyond the admin and link timeouts.
     pub(crate) fn ensure(&mut self) -> std::result::Result<String, EnsureError> {
         match self.dispatch(&mut |link| link.ensure())? {
-            BrokerReply::Endpoint(endpoint) => Ok(endpoint),
+            HolderReply::Endpoint(endpoint) => Ok(endpoint),
             _ => Err(unexpected_reply()),
         }
     }
@@ -539,15 +542,15 @@ impl<D: Daemon> SessionKeeper<D> {
     /// Ask the current session's daemon for access (`RequestAccess`), after re-establishing the
     /// session like [`Self::ensure`] does. Blocks for the human's decision, up to the call's
     /// `wait_ms` plus [`ACCESS_MARGIN`]; the keeper is held meanwhile, so the wrapper's other
-    /// requests to its broker queue behind it.
+    /// requests to its holder queue behind it.
     /// The daemon's own refusal of the request is the inner error.
     pub(crate) fn request_access(
         &mut self,
         call: &AccessCall,
     ) -> std::result::Result<ToolResult, EnsureError> {
         match self.dispatch(&mut |link| link.request_access(call))? {
-            BrokerReply::Access(status) => Ok(Ok(status)),
-            BrokerReply::Rejected(error) => Ok(Err(error)),
+            HolderReply::Access(status) => Ok(Ok(status)),
+            HolderReply::Rejected(error) => Ok(Err(error)),
             _ => Err(unexpected_reply()),
         }
     }
@@ -559,8 +562,8 @@ impl<D: Daemon> SessionKeeper<D> {
         rp_id: &str,
     ) -> std::result::Result<AccountsResult, EnsureError> {
         match self.dispatch(&mut |link| link.list_accounts(rp_id))? {
-            BrokerReply::Accounts(list) => Ok(Ok(list)),
-            BrokerReply::Rejected(error) => Ok(Err(error)),
+            HolderReply::Accounts(list) => Ok(Ok(list)),
+            HolderReply::Rejected(error) => Ok(Err(error)),
             _ => Err(unexpected_reply()),
         }
     }
@@ -569,8 +572,8 @@ impl<D: Daemon> SessionKeeper<D> {
     /// re-established when the daemon's answers say so) exactly as for an ensure.
     fn dispatch(
         &mut self,
-        request: &mut dyn FnMut(&mut D::Link) -> std::result::Result<BrokerReply, LinkLost>,
-    ) -> std::result::Result<BrokerReply, EnsureError> {
+        request: &mut dyn FnMut(&mut D::Link) -> std::result::Result<HolderReply, LinkLost>,
+    ) -> std::result::Result<HolderReply, EnsureError> {
         let mut launched = false;
         // Enough for: a lost link, its resolution, a launch, the request on the new link and,
         // if that one is lost too, its resolution (the single launch bounds the rest).
@@ -583,12 +586,12 @@ impl<D: Daemon> SessionKeeper<D> {
                     mut origin,
                 } => match request(&mut link) {
                     Ok(
-                        reply @ (BrokerReply::Endpoint(_)
-                        | BrokerReply::Access(_)
-                        | BrokerReply::Accounts(_)
-                        | BrokerReply::Rejected(_)),
+                        reply @ (HolderReply::Endpoint(_)
+                        | HolderReply::Access(_)
+                        | HolderReply::Accounts(_)
+                        | HolderReply::Rejected(_)),
                     ) => {
-                        if matches!(reply, BrokerReply::Endpoint(_)) {
+                        if matches!(reply, HolderReply::Endpoint(_)) {
                             origin.served = true;
                         }
                         self.state = State::Live {
@@ -599,7 +602,7 @@ impl<D: Daemon> SessionKeeper<D> {
                         };
                         return Ok(reply);
                     }
-                    Ok(BrokerReply::Refused(message)) => {
+                    Ok(HolderReply::Refused(message)) => {
                         self.state = State::Live {
                             link,
                             instance,
@@ -608,7 +611,7 @@ impl<D: Daemon> SessionKeeper<D> {
                         };
                         return Err(EnsureError::from(message));
                     }
-                    Ok(BrokerReply::SessionGone(_)) | Err(LinkLost::Closed) => {
+                    Ok(HolderReply::SessionGone(_)) | Err(LinkLost::Closed) => {
                         self.lose(link, instance, session, origin, false);
                     }
                     Err(LinkLost::Broken) => self.lose(link, instance, session, origin, true),
@@ -685,7 +688,7 @@ impl<D: Daemon> SessionKeeper<D> {
                 origin,
             } = std::mem::replace(&mut self.state, State::Idle { renewal: false })
         {
-            // Data nobody asked for is a protocol violation: that broker may still run.
+            // Data nobody asked for is a protocol violation: that holder may still run.
             self.lose(link, instance, session, origin, how == LinkLost::Broken);
         }
         if matches!(self.state, State::Lost { .. }) {
@@ -697,7 +700,7 @@ impl<D: Daemon> SessionKeeper<D> {
         }
     }
 
-    /// Close the link (the broker exits on its EOF), revoking the session too when asked.
+    /// Close the link (the holder exits on its EOF), revoking the session too when asked.
     pub(crate) fn shutdown(&mut self, revoke: bool) {
         let ended = State::Ended("this MCP server is stopping".to_string());
         if let State::Live { link, session, .. } = std::mem::replace(&mut self.state, ended) {
@@ -708,9 +711,9 @@ impl<D: Daemon> SessionKeeper<D> {
         }
     }
 
-    /// Drop a link that is no longer usable. A broker that may still run (`revoke`) is revoked
+    /// Drop a link that is no longer usable. A holder that may still run (`revoke`) is revoked
     /// (closing the link also makes it exit): when that revocation is what ended the session,
-    /// the wrapper ended it, and a new one may be launched. Otherwise (the broker closed the
+    /// the wrapper ended it, and a new one may be launched. Otherwise (the holder closed the
     /// link, or the daemon no longer had the session) the session is lost, and
     /// [`Self::resolve`] asks the daemon why.
     fn lose(
@@ -853,7 +856,7 @@ fn describe(reason: SessionEndReason) -> &'static str {
 fn unexpected_reply() -> EnsureError {
     EnsureError::new(
         "protocol",
-        "the broker answered a request with a reply of another kind",
+        "the holder answered a request with a reply of another kind",
     )
 }
 
@@ -880,7 +883,7 @@ fn session_ended() -> EnsureError {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The real daemon (the admin socket) and broker link (a socketpair).
+// The real daemon (the admin socket) and holder link (a socketpair).
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) struct AdminDaemon {
@@ -906,18 +909,18 @@ impl AdminDaemon {
 }
 
 impl Daemon for AdminDaemon {
-    type Link = BrokerLink;
+    type Link = HolderLink;
     type Session = PrincipalSessionId;
 
     fn launch(
         &mut self,
-    ) -> std::result::Result<Launched<BrokerLink, PrincipalSessionId>, LaunchError> {
+    ) -> std::result::Result<Launched<HolderLink, PrincipalSessionId>, LaunchError> {
         let mut client = self
             .connect(ADMIN_TIMEOUT)
             .map_err(|e| LaunchError::Unreachable(e.to_string()))?;
         let instance = client.daemon_instance();
         let (ours, theirs) = UnixStream::pair().map_err(|e| LaunchError::Refused {
-            message: format!("cannot create the broker link: {e}"),
+            message: format!("cannot create the holder link: {e}"),
             fatal: false,
         })?;
         let response = client.launch_principal_with_stdio(
@@ -926,7 +929,7 @@ impl Daemon for AdminDaemon {
             self.external_principal.as_ref(),
             [theirs.as_raw_fd(), theirs.as_raw_fd(), libc::STDERR_FILENO],
         );
-        // Only the broker holds the other end now: its exit is this link's EOF.
+        // Only the holder holds the other end now: its exit is this link's EOF.
         drop(theirs);
         let session = match response {
             Ok(AdminResponse::PrincipalLaunched(launched)) => launched.session_id,
@@ -948,7 +951,7 @@ impl Daemon for AdminDaemon {
             }
             Err(e) => return Err(LaunchError::Unreachable(e.to_string())),
         };
-        let link = BrokerLink::new(ours, ENSURE_TIMEOUT);
+        let link = HolderLink::new(ours, ENSURE_TIMEOUT);
         let hello = link
             .map_err(|_| LinkLost::Broken)
             .and_then(|mut link| link.hello(HELLO_TIMEOUT).map(|hello| (link, hello)));
@@ -968,7 +971,7 @@ impl Daemon for AdminDaemon {
             Err(_) => {
                 let _ = self.revoke(&session);
                 Err(LaunchError::Refused {
-                    message: "the principal session started but its broker did not answer"
+                    message: "the principal session started but its holder did not answer"
                         .to_string(),
                     fatal: false,
                 })
@@ -1015,14 +1018,14 @@ impl Daemon for AdminDaemon {
     }
 }
 
-/// The wrapper's end of the link to a broker.
-pub(crate) struct BrokerLink {
+/// The wrapper's end of the link to a holder.
+pub(crate) struct HolderLink {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
     ensure_timeout: Duration,
 }
 
-impl BrokerLink {
+impl HolderLink {
     fn new(stream: UnixStream, ensure_timeout: Duration) -> std::io::Result<Self> {
         Ok(Self {
             reader: BufReader::new(stream.try_clone()?),
@@ -1031,7 +1034,7 @@ impl BrokerLink {
         })
     }
 
-    fn receive(&mut self, timeout: Duration) -> std::result::Result<BrokerMessage, LinkLost> {
+    fn receive(&mut self, timeout: Duration) -> std::result::Result<HolderMessage, LinkLost> {
         self.reader
             .get_ref()
             .set_read_timeout(Some(timeout))
@@ -1043,22 +1046,22 @@ impl BrokerLink {
         }
     }
 
-    /// The broker's first line: (protocol, uid, gid).
+    /// The holder's first line: (protocol, uid, gid).
     fn hello(&mut self, timeout: Duration) -> std::result::Result<(u32, u32, u32), LinkLost> {
         match self.receive(timeout)? {
-            BrokerMessage::Hello { protocol, uid, gid } => Ok((protocol, uid, gid)),
+            HolderMessage::Hello { protocol, uid, gid } => Ok((protocol, uid, gid)),
             _ => Err(LinkLost::Broken),
         }
     }
 }
 
-impl BrokerLink {
-    /// Send one request line and read the broker's one answer line within `timeout`.
+impl HolderLink {
+    /// Send one request line and read the holder's one answer line within `timeout`.
     fn exchange(
         &mut self,
-        request: &BrokerRequest,
+        request: &HolderRequest,
         timeout: Duration,
-    ) -> std::result::Result<BrokerMessage, LinkLost> {
+    ) -> std::result::Result<HolderMessage, LinkLost> {
         let mut line = serde_json::to_vec(request).map_err(|_| LinkLost::Broken)?;
         line.push(b'\n');
         self.writer.write_all(&line).map_err(|e| lost_by(&e))?;
@@ -1066,25 +1069,25 @@ impl BrokerLink {
     }
 }
 
-impl Link for BrokerLink {
-    fn ensure(&mut self) -> std::result::Result<BrokerReply, LinkLost> {
-        match self.exchange(&BrokerRequest::Ensure, self.ensure_timeout)? {
-            BrokerMessage::Ensured { endpoint } => Ok(BrokerReply::Endpoint(endpoint)),
-            BrokerMessage::Failed {
+impl Link for HolderLink {
+    fn ensure(&mut self) -> std::result::Result<HolderReply, LinkLost> {
+        match self.exchange(&HolderRequest::Ensure, self.ensure_timeout)? {
+            HolderMessage::Ensured { endpoint } => Ok(HolderReply::Endpoint(endpoint)),
+            HolderMessage::Failed {
                 message,
                 session_gone: true,
-            } => Ok(BrokerReply::SessionGone(message)),
-            BrokerMessage::Failed { message, .. } => Ok(BrokerReply::Refused(message)),
+            } => Ok(HolderReply::SessionGone(message)),
+            HolderMessage::Failed { message, .. } => Ok(HolderReply::Refused(message)),
             // An answer of the other kind, or a second hello, is not the protocol.
-            BrokerMessage::Hello { .. }
-            | BrokerMessage::AccessRequest { .. }
-            | BrokerMessage::Accounts { .. }
-            | BrokerMessage::Rejected { .. } => Err(LinkLost::Broken),
+            HolderMessage::Hello { .. }
+            | HolderMessage::AccessRequest { .. }
+            | HolderMessage::Accounts { .. }
+            | HolderMessage::Rejected { .. } => Err(LinkLost::Broken),
         }
     }
 
-    fn request_access(&mut self, call: &AccessCall) -> std::result::Result<BrokerReply, LinkLost> {
-        let request = BrokerRequest::RequestAccess {
+    fn request_access(&mut self, call: &AccessCall) -> std::result::Result<HolderReply, LinkLost> {
+        let request = HolderRequest::RequestAccess {
             rp_id: call.rp_id.clone(),
             action: call.action.clone(),
             note: call.note.clone(),
@@ -1093,40 +1096,40 @@ impl Link for BrokerLink {
         };
         let timeout = Duration::from_millis(call.wait_ms) + ACCESS_MARGIN;
         match self.exchange(&request, timeout)? {
-            BrokerMessage::AccessRequest { status } => Ok(BrokerReply::Access(status)),
-            BrokerMessage::Rejected { error } => Ok(BrokerReply::Rejected(error)),
-            BrokerMessage::Failed {
+            HolderMessage::AccessRequest { status } => Ok(HolderReply::Access(status)),
+            HolderMessage::Rejected { error } => Ok(HolderReply::Rejected(error)),
+            HolderMessage::Failed {
                 message,
                 session_gone: true,
-            } => Ok(BrokerReply::SessionGone(message)),
-            BrokerMessage::Failed { message, .. } => Ok(BrokerReply::Refused(message)),
-            BrokerMessage::Hello { .. }
-            | BrokerMessage::Ensured { .. }
-            | BrokerMessage::Accounts { .. } => Err(LinkLost::Broken),
+            } => Ok(HolderReply::SessionGone(message)),
+            HolderMessage::Failed { message, .. } => Ok(HolderReply::Refused(message)),
+            HolderMessage::Hello { .. }
+            | HolderMessage::Ensured { .. }
+            | HolderMessage::Accounts { .. } => Err(LinkLost::Broken),
         }
     }
 
-    fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<BrokerReply, LinkLost> {
-        let request = BrokerRequest::ListAccounts {
+    fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<HolderReply, LinkLost> {
+        let request = HolderRequest::ListAccounts {
             rp_id: rp_id.to_string(),
         };
         // It reads the store, so it answers about as quickly as an ensure at worst.
         match self.exchange(&request, ACCESS_MARGIN)? {
-            BrokerMessage::Accounts { list } => Ok(BrokerReply::Accounts(list)),
-            BrokerMessage::Rejected { error } => Ok(BrokerReply::Rejected(error)),
-            BrokerMessage::Failed {
+            HolderMessage::Accounts { list } => Ok(HolderReply::Accounts(list)),
+            HolderMessage::Rejected { error } => Ok(HolderReply::Rejected(error)),
+            HolderMessage::Failed {
                 message,
                 session_gone: true,
-            } => Ok(BrokerReply::SessionGone(message)),
-            BrokerMessage::Failed { message, .. } => Ok(BrokerReply::Refused(message)),
-            BrokerMessage::Hello { .. }
-            | BrokerMessage::Ensured { .. }
-            | BrokerMessage::AccessRequest { .. } => Err(LinkLost::Broken),
+            } => Ok(HolderReply::SessionGone(message)),
+            HolderMessage::Failed { message, .. } => Ok(HolderReply::Refused(message)),
+            HolderMessage::Hello { .. }
+            | HolderMessage::Ensured { .. }
+            | HolderMessage::AccessRequest { .. } => Err(LinkLost::Broken),
         }
     }
 
     fn lost(&mut self) -> Option<LinkLost> {
-        // Between requests the broker says nothing: EOF or an error means it is gone, data means
+        // Between requests the holder says nothing: EOF or an error means it is gone, data means
         // it broke the protocol.
         if !self.reader.buffer().is_empty() {
             return Some(LinkLost::Broken);
@@ -1154,19 +1157,19 @@ impl Link for BrokerLink {
     }
 }
 
-/// Whether a broker's hello (protocol, uid, gid) is one this wrapper can use: its own protocol,
-/// and the wrapper's own Unix user. A broker of another protocol (passless was upgraded under a
+/// Whether a holder's hello (protocol, uid, gid) is one this wrapper can use: its own protocol,
+/// and the wrapper's own Unix user. A holder of another protocol (passless was upgraded under a
 /// running MCP server, in either direction) is refused for good: restarting the MCP server is the
 /// fix.
 fn check_hello(
     (protocol, uid, gid): (u32, u32, u32),
     own: (u32, u32),
 ) -> std::result::Result<(), LaunchError> {
-    if protocol != BROKER_PROTOCOL {
+    if protocol != HOLDER_PROTOCOL {
         return Err(LaunchError::Refused {
             message: format!(
-                "the principal session speaks broker protocol {protocol}, this MCP server \
-                 {BROKER_PROTOCOL} (passless was upgraded): restart the MCP server"
+                "the principal session speaks holder protocol {protocol}, this MCP server \
+                 {HOLDER_PROTOCOL} (passless was upgraded): restart the MCP server"
             ),
             fatal: true,
         });
@@ -1177,7 +1180,7 @@ fn check_hello(
     Ok(())
 }
 
-/// A closed socket is a gone broker; anything else (a timeout, bad data) is a broken one.
+/// A closed socket is a gone holder; anything else (a timeout, bad data) is a broken one.
 fn lost_by(error: &std::io::Error) -> LinkLost {
     match error.kind() {
         std::io::ErrorKind::BrokenPipe
@@ -1204,7 +1207,7 @@ pub(super) fn run_playwright(
     let executable = super::playwright_mcp::check_command(command)?;
     let daemon = AdminDaemon {
         profile: ProfileId::new(profile).map_err(|e| Error::Other(e.to_string()))?,
-        argv: broker_argv(&broker_executable()?, profile, url),
+        argv: holder_argv(&holder_executable()?, profile, url),
         external_principal: external_principal.cloned(),
         base: None,
     };
@@ -1253,7 +1256,7 @@ pub(super) fn run_playwright(
     result.map(Some)
 }
 
-/// `passless_request_access` through the wrapper's own principal session (its broker).
+/// `passless_request_access` through the wrapper's own principal session (its holder).
 struct KeeperTool {
     keeper: Arc<Mutex<SessionKeeper<AdminDaemon>>>,
 }
@@ -1280,7 +1283,7 @@ impl AccessTool for KeeperTool {
 
 /// This executable, by the path it was started from: after an upgrade replaced the file, a new
 /// session runs the new one (`/proc/self/exe` would name the deleted file).
-fn broker_executable() -> Result<PathBuf> {
+fn holder_executable() -> Result<PathBuf> {
     let exe = std::env::current_exe()
         .map_err(|e| Error::Other(format!("failed to resolve the passless executable: {e}")))?;
     let text = exe.to_string_lossy();
@@ -1290,12 +1293,12 @@ fn broker_executable() -> Result<PathBuf> {
     })
 }
 
-/// The broker's command line: the profile and start URL, nothing secret.
-fn broker_argv(executable: &Path, profile: &str, url: Option<&str>) -> Vec<String> {
+/// The holder's command line: the profile and start URL, nothing secret.
+fn holder_argv(executable: &Path, profile: &str, url: Option<&str>) -> Vec<String> {
     let mut argv = vec![
         executable.to_string_lossy().into_owned(),
         "agent".to_string(),
-        BROKER_SUBCOMMAND.to_string(),
+        HOLDER_SUBCOMMAND.to_string(),
         "--profile".to_string(),
         profile.to_string(),
     ];
@@ -1449,7 +1452,7 @@ fn read_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(line))
 }
 
-fn write_message<W: Write>(output: &mut W, message: &BrokerMessage) -> std::io::Result<()> {
+fn write_message<W: Write>(output: &mut W, message: &HolderMessage) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(message).map_err(std::io::Error::other)?;
     line.push(b'\n');
     output.write_all(&line)?;
@@ -1485,11 +1488,11 @@ mod tests {
         session: u32,
         journal: Arc<Mutex<Journal>>,
         gone: Arc<AtomicBool>,
-        replies: VecDeque<std::result::Result<BrokerReply, LinkLost>>,
+        replies: VecDeque<std::result::Result<HolderReply, LinkLost>>,
     }
 
     impl Link for FakeLink {
-        fn ensure(&mut self) -> std::result::Result<BrokerReply, LinkLost> {
+        fn ensure(&mut self) -> std::result::Result<HolderReply, LinkLost> {
             lock(&self.journal)
                 .calls
                 .push(format!("ensure@{}", self.session));
@@ -1497,7 +1500,7 @@ mod tests {
                 return Err(LinkLost::Closed);
             }
             self.replies.pop_front().unwrap_or_else(|| {
-                Ok(BrokerReply::Endpoint(format!(
+                Ok(HolderReply::Endpoint(format!(
                     "ws://127.0.0.1:9/devtools/browser/{}",
                     self.session
                 )))
@@ -1507,7 +1510,7 @@ mod tests {
         fn request_access(
             &mut self,
             call: &AccessCall,
-        ) -> std::result::Result<BrokerReply, LinkLost> {
+        ) -> std::result::Result<HolderReply, LinkLost> {
             lock(&self.journal)
                 .calls
                 .push(format!("access@{}:{}", self.session, call.rp_id));
@@ -1515,7 +1518,7 @@ mod tests {
                 return Err(LinkLost::Closed);
             }
             self.replies.pop_front().unwrap_or_else(|| {
-                Ok(BrokerReply::Access(AccessRequestStatus {
+                Ok(HolderReply::Access(AccessRequestStatus {
                     state: passless_core::agent::protocol::AccessRequestState::Approved,
                     rp_id: call.rp_id.clone(),
                     action: call.action.clone(),
@@ -1526,7 +1529,7 @@ mod tests {
             })
         }
 
-        fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<BrokerReply, LinkLost> {
+        fn list_accounts(&mut self, rp_id: &str) -> std::result::Result<HolderReply, LinkLost> {
             lock(&self.journal)
                 .calls
                 .push(format!("list@{}:{rp_id}", self.session));
@@ -1534,7 +1537,7 @@ mod tests {
                 return Err(LinkLost::Closed);
             }
             self.replies.pop_front().unwrap_or_else(|| {
-                Ok(BrokerReply::Accounts(PrincipalCredentialList {
+                Ok(HolderReply::Accounts(PrincipalCredentialList {
                     credentials: Vec::new(),
                     total: 0,
                 }))
@@ -1562,7 +1565,7 @@ mod tests {
         next: u32,
         /// The `gone` switch of every link handed out, by session.
         links: Vec<Arc<AtomicBool>>,
-        replies: VecDeque<std::result::Result<BrokerReply, LinkLost>>,
+        replies: VecDeque<std::result::Result<HolderReply, LinkLost>>,
     }
 
     impl FakeDaemon {
@@ -1648,8 +1651,8 @@ mod tests {
         (keeper, journal)
     }
 
-    /// The broker of `session` exits (its daemon went away with it).
-    fn broker_exits(keeper: &SessionKeeper<FakeDaemon>, session: u32) {
+    /// The holder of `session` exits (its daemon went away with it).
+    fn holder_exits(keeper: &SessionKeeper<FakeDaemon>, session: u32) {
         keeper.daemon.links[session as usize - 1].store(true, Ordering::SeqCst);
     }
 
@@ -1670,9 +1673,9 @@ mod tests {
         );
         assert_eq!(keeper.state_name(), "live");
 
-        // The daemon stops: its session's broker exits with it.
+        // The daemon stops: its session's holder exits with it.
         keeper.daemon.up = None;
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         assert_eq!(keeper.poll(), Health::Running, "the wrapper keeps running");
         assert_eq!(
             keeper.state_name(),
@@ -1713,16 +1716,16 @@ mod tests {
         assert_eq!(calls_to(&journal, 2), 1);
         assert!(
             lock(&journal).revoked.is_empty(),
-            "nothing to revoke: the broker had exited"
+            "nothing to revoke: the holder had exited"
         );
     }
 
-    /// The broker's exit is noticed during a request too (no poll in between), and a daemon that
+    /// The holder's exit is noticed during a request too (no poll in between), and a daemon that
     /// is back already serves that same request.
     #[test]
     fn a_request_on_a_lost_session_re_establishes_it_when_the_daemon_changed() {
         let (mut keeper, journal) = keeper(LOST_GRACE);
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         keeper.daemon.up = Some(B);
         assert_eq!(
             keeper.ensure().unwrap(),
@@ -1731,13 +1734,13 @@ mod tests {
         assert_eq!(lock(&journal).launched, [1, 2]);
     }
 
-    /// A broker that says its session is no longer valid (its capability is refused: a daemon
-    /// that restarted while the broker survived) is dropped; the new daemon launches a new one.
+    /// A holder that says its session is no longer valid (its capability is refused: a daemon
+    /// that restarted while the holder survived) is dropped; the new daemon launches a new one.
     #[test]
-    fn a_broker_whose_capability_is_refused_is_replaced_not_reused() {
+    fn a_holder_whose_capability_is_refused_is_replaced_not_reused() {
         let journal = Arc::new(Mutex::new(Journal::default()));
         let mut daemon = FakeDaemon::new(&journal);
-        daemon.replies.push_back(Ok(BrokerReply::SessionGone(
+        daemon.replies.push_back(Ok(HolderReply::SessionGone(
             "capability proof does not match an active principal session".into(),
         )));
         let mut keeper = SessionKeeper::start(daemon, LOST_GRACE).unwrap_or_else(|_| panic!());
@@ -1749,7 +1752,7 @@ mod tests {
         assert_eq!(
             calls_to(&journal, 1),
             1,
-            "the old broker was asked once, never again"
+            "the old holder was asked once, never again"
         );
         keeper.ensure().unwrap();
         assert_eq!(calls_to(&journal, 1), 1);
@@ -1763,7 +1766,7 @@ mod tests {
     fn an_unknown_end_reason_ends_the_wrapper_after_the_grace_period() {
         let (mut keeper, journal) = keeper(Duration::from_millis(200));
         assert_eq!(keeper.daemon.end, SessionEnd::Unknown);
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         assert_eq!(keeper.poll(), Health::Running);
         assert_eq!(keeper.state_name(), "lost");
         assert_eq!(keeper.ensure().unwrap_err().class, Some("session_lost"));
@@ -1785,7 +1788,7 @@ mod tests {
         let (mut keeper, journal) = keeper(LOST_GRACE);
         keeper.ensure().unwrap();
         keeper.daemon.end = SessionEnd::Ended(SessionEndReason::Expired);
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         assert_eq!(
             keeper.poll(),
             Health::Running,
@@ -1808,7 +1811,7 @@ mod tests {
         assert!(lock(&journal).revoked.is_empty());
 
         // The renewed session served, so its own expiry is renewed too (once per expiry).
-        broker_exits(&keeper, 2);
+        holder_exits(&keeper, 2);
         keeper.ensure().unwrap();
         assert_eq!(lock(&journal).launched, [1, 2, 3]);
     }
@@ -1818,7 +1821,7 @@ mod tests {
     fn a_request_on_an_expired_session_renews_it() {
         let (mut keeper, journal) = keeper(LOST_GRACE);
         keeper.daemon.end = SessionEnd::Ended(SessionEndReason::Expired);
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         assert_eq!(
             keeper.ensure().unwrap(),
             "ws://127.0.0.1:9/devtools/browser/2"
@@ -1840,7 +1843,7 @@ mod tests {
         ] {
             let (mut keeper, journal) = keeper(LOST_GRACE);
             keeper.daemon.end = SessionEnd::Ended(reason);
-            broker_exits(&keeper, 1);
+            holder_exits(&keeper, 1);
             match keeper.poll() {
                 Health::Ended(message) => assert!(message.contains(says), "{reason:?}: {message}"),
                 other => panic!("{reason:?}: {other:?}"),
@@ -1859,7 +1862,7 @@ mod tests {
     fn an_end_not_recorded_yet_waits_for_the_reason() {
         let (mut keeper, journal) = keeper(LOST_GRACE);
         keeper.daemon.end = SessionEnd::Running;
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         assert_eq!(keeper.poll(), Health::Running);
         assert_eq!(keeper.state_name(), "lost");
         assert_eq!(keeper.ensure().unwrap_err().class, Some("session_lost"));
@@ -1875,8 +1878,8 @@ mod tests {
     fn a_renewal_that_expires_before_use_is_not_renewed_again() {
         let (mut keeper, journal) = keeper(LOST_GRACE);
         keeper.daemon.end = SessionEnd::Ended(SessionEndReason::Expired);
-        broker_exits(&keeper, 1);
-        // The renewal's broker is gone before it answers its first request.
+        holder_exits(&keeper, 1);
+        // The renewal's holder is gone before it answers its first request.
         keeper.daemon.replies.push_back(Err(LinkLost::Closed));
         let err = keeper.ensure().unwrap_err();
         assert_eq!(err.class, Some("session_ended"), "{err:?}");
@@ -1893,7 +1896,7 @@ mod tests {
     fn one_request_launches_at_most_one_session() {
         let (mut keeper, journal) = keeper(LOST_GRACE);
         keeper.daemon.up = None;
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         keeper.poll();
         keeper.daemon.up = Some(B);
         keeper.daemon.end = SessionEnd::Running;
@@ -1907,7 +1910,7 @@ mod tests {
     #[test]
     fn a_silent_daemon_is_undecided_until_it_is_gone() {
         let (mut keeper, journal) = keeper(Duration::ZERO);
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         keeper.daemon.silent = true;
         assert_eq!(keeper.poll(), Health::Running);
         assert_eq!(keeper.state_name(), "lost");
@@ -1919,7 +1922,7 @@ mod tests {
         assert_eq!(lock(&journal).launched, [1]);
     }
 
-    /// A link that broke (no answer in time, garbage) may still have a live broker: its session
+    /// A link that broke (no answer in time, garbage) may still have a live holder: its session
     /// is revoked first. The wrapper ended that session itself, so it launches a new one.
     #[test]
     fn a_broken_link_revokes_its_session_and_starts_a_new_one() {
@@ -1959,7 +1962,7 @@ mod tests {
     fn a_refusal_keeps_the_session() {
         let journal = Arc::new(Mutex::new(Journal::default()));
         let mut daemon = FakeDaemon::new(&journal);
-        daemon.replies.push_back(Ok(BrokerReply::Refused(
+        daemon.replies.push_back(Ok(HolderReply::Refused(
             "protocol error: Playwright browser discovery requires browser_cdp_expose = 'port'"
                 .into(),
         )));
@@ -1981,7 +1984,7 @@ mod tests {
     fn a_refused_relaunch_is_reported_and_retried() {
         let (mut keeper, journal) = keeper(LOST_GRACE);
         keeper.daemon.up = None;
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         keeper.poll();
         keeper.daemon.up = Some(B);
         keeper.daemon.refuse = Some(("session limit reached".into(), false));
@@ -1998,7 +2001,7 @@ mod tests {
     fn a_relaunch_refused_for_the_profile_ends_the_wrapper() {
         let (mut keeper, journal) = keeper(LOST_GRACE);
         keeper.daemon.up = None;
-        broker_exits(&keeper, 1);
+        holder_exits(&keeper, 1);
         keeper.poll();
         keeper.daemon.up = Some(B);
         keeper.daemon.refuse = Some(("profile 'agent' is disabled".into(), true));
@@ -2037,7 +2040,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut daemon = AdminDaemon {
             profile: ProfileId::new("agent").unwrap(),
-            argv: broker_argv(Path::new("/usr/bin/passless"), "agent", None),
+            argv: holder_argv(Path::new("/usr/bin/passless"), "agent", None),
             external_principal: None,
             base: Some(dir.path().to_path_buf()),
         };
@@ -2049,7 +2052,7 @@ mod tests {
     }
 
     /// Records the external principal of every `LaunchPrincipal` and answers it as launched; the
-    /// broker never says hello (the stdio ends close with the context), so each launch fails
+    /// holder never says hello (the stdio ends close with the context), so each launch fails
     /// after the request reached the daemon.
     struct RecordingAdmin(Arc<Mutex<Vec<Option<ExternalPrincipal>>>>);
 
@@ -2118,7 +2121,7 @@ mod tests {
         let label: ExternalPrincipal = "token:laptop".parse().unwrap();
         let mut daemon = AdminDaemon {
             profile: ProfileId::new("agent").unwrap(),
-            argv: broker_argv(Path::new("/usr/bin/passless"), "agent", None),
+            argv: holder_argv(Path::new("/usr/bin/passless"), "agent", None),
             external_principal: Some(label.clone()),
             base: Some(dir.path().to_path_buf()),
         };
@@ -2136,9 +2139,9 @@ mod tests {
     }
 
     #[test]
-    fn the_broker_command_line_names_the_profile_and_url_only() {
+    fn the_holder_command_line_names_the_profile_and_url_only() {
         assert_eq!(
-            broker_argv(
+            holder_argv(
                 Path::new("/usr/bin/passless"),
                 "coding",
                 Some("https://a.test/")
@@ -2146,7 +2149,7 @@ mod tests {
             [
                 "/usr/bin/passless",
                 "agent",
-                "mcp-session-broker",
+                "mcp-session-holder",
                 "--profile",
                 "coding",
                 "--url",
@@ -2154,74 +2157,74 @@ mod tests {
             ]
         );
         assert_eq!(
-            broker_argv(Path::new("/usr/bin/passless"), "coding", None).len(),
+            holder_argv(Path::new("/usr/bin/passless"), "coding", None).len(),
             5
         );
     }
 
-    /// A broker on one end of a socketpair, the real link on the other.
-    fn broker_pair(
-        mut handle_request: impl FnMut(BrokerRequest) -> BrokerMessage + Send + 'static,
-    ) -> (BrokerLink, std::thread::JoinHandle<Result<()>>) {
+    /// A holder on one end of a socketpair, the real link on the other.
+    fn holder_pair(
+        mut handle_request: impl FnMut(HolderRequest) -> HolderMessage + Send + 'static,
+    ) -> (HolderLink, std::thread::JoinHandle<Result<()>>) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let handle = std::thread::spawn(move || {
             let mut output = theirs.try_clone().unwrap();
             serve(theirs, &mut output, (7, 8), &|| true, &mut handle_request)
         });
         (
-            BrokerLink::new(ours, Duration::from_secs(5)).unwrap(),
+            HolderLink::new(ours, Duration::from_secs(5)).unwrap(),
             handle,
         )
     }
 
     #[test]
-    fn the_link_and_the_broker_speak_the_same_protocol() {
+    fn the_link_and_the_holder_speak_the_same_protocol() {
         let mut answers = vec![
-            BrokerMessage::Failed {
+            HolderMessage::Failed {
                 message: "policy denied".into(),
                 session_gone: false,
             },
-            BrokerMessage::Ensured {
+            HolderMessage::Ensured {
                 endpoint: "ws://127.0.0.1:9/devtools/browser/x".into(),
             },
         ];
-        let (mut link, broker) = broker_pair(move |_| answers.pop().unwrap());
+        let (mut link, holder) = holder_pair(move |_| answers.pop().unwrap());
         assert_eq!(
             link.hello(Duration::from_secs(5)),
-            Ok((BROKER_PROTOCOL, 7, 8))
+            Ok((HOLDER_PROTOCOL, 7, 8))
         );
         assert_eq!(link.lost(), None);
         assert_eq!(
             link.ensure(),
-            Ok(BrokerReply::Endpoint(
+            Ok(HolderReply::Endpoint(
                 "ws://127.0.0.1:9/devtools/browser/x".into()
             ))
         );
         assert_eq!(
             link.ensure(),
-            Ok(BrokerReply::Refused("policy denied".into()))
+            Ok(HolderReply::Refused("policy denied".into()))
         );
-        // The wrapper closes the link: the broker exits cleanly.
+        // The wrapper closes the link: the holder exits cleanly.
         drop(link);
-        broker.join().unwrap().unwrap();
+        holder.join().unwrap().unwrap();
     }
 
     #[test]
-    fn a_broker_whose_session_is_gone_says_so_and_exits() {
-        let (mut link, broker) = broker_pair(|_| BrokerMessage::Failed {
+    fn a_holder_whose_session_is_gone_says_so_and_exits() {
+        let (mut link, holder) = holder_pair(|_| HolderMessage::Failed {
             message: "the passless daemon is not running".into(),
             session_gone: true,
         });
         link.hello(Duration::from_secs(5)).unwrap();
         assert_eq!(
             link.ensure(),
-            Ok(BrokerReply::SessionGone(
+            Ok(HolderReply::SessionGone(
                 "the passless daemon is not running".into()
             ))
         );
-        assert!(broker.join().unwrap().is_err());
+        assert!(holder.join().unwrap().is_err());
         // Its exit is the link's EOF, seen without a request. (A process forked by another test
-        // at this very moment may hold the broker's end of the socket until its exec: wait it
+        // at this very moment may hold the holder's end of the socket until its exec: wait it
         // out.)
         let deadline = Instant::now() + Duration::from_secs(5);
         while link.lost().is_none() && Instant::now() < deadline {
@@ -2232,26 +2235,26 @@ mod tests {
     }
 
     /// Between requests: silence is fine, data nobody asked for is a broken link (whose session
-    /// gets revoked), EOF a gone broker.
+    /// gets revoked), EOF a gone holder.
     #[test]
-    fn the_link_tells_a_gone_broker_from_a_broken_one() {
+    fn the_link_tells_a_gone_holder_from_a_broken_one() {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let mut link = BrokerLink::new(ours, Duration::from_secs(1)).unwrap();
+        let mut link = HolderLink::new(ours, Duration::from_secs(1)).unwrap();
         assert_eq!(link.lost(), None);
         (&theirs).write_all(b"{}\n").unwrap();
         assert_eq!(link.lost(), Some(LinkLost::Broken));
 
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let mut link = BrokerLink::new(ours, Duration::from_secs(1)).unwrap();
+        let mut link = HolderLink::new(ours, Duration::from_secs(1)).unwrap();
         drop(theirs);
         assert_eq!(link.lost(), Some(LinkLost::Closed));
     }
 
-    /// A broker that never answers costs at most the link's timeout.
+    /// A holder that never answers costs at most the link's timeout.
     #[test]
     fn an_unanswered_request_is_bounded() {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let mut link = BrokerLink::new(ours, Duration::from_millis(300)).unwrap();
+        let mut link = HolderLink::new(ours, Duration::from_millis(300)).unwrap();
         let started = Instant::now();
         assert_eq!(link.ensure(), Err(LinkLost::Broken));
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -2259,7 +2262,7 @@ mod tests {
     }
 
     #[test]
-    fn the_broker_refuses_garbage_and_watches_its_parent() {
+    fn the_holder_refuses_garbage_and_watches_its_parent() {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let handle = std::thread::spawn(move || {
             let mut output = theirs.try_clone().unwrap();
@@ -2271,10 +2274,10 @@ mod tests {
         writer.write_all(b"{\"op\":\"exec\"}\n").unwrap();
         assert!(
             handle.join().unwrap().is_err(),
-            "an unknown request ends the broker"
+            "an unknown request ends the holder"
         );
 
-        // An orphaned broker (its daemon is gone) exits on its own.
+        // An orphaned holder (its daemon is gone) exits on its own.
         let (_ours, theirs) = UnixStream::pair().unwrap();
         let started = Instant::now();
         let mut output = theirs.try_clone().unwrap();
@@ -2315,63 +2318,63 @@ mod tests {
         }
     }
 
-    /// Broker protocol 2: a request for access crosses the link as one line each way and maps to
+    /// Holder protocol 2: a request for access crosses the link as one line each way and maps to
     /// the same `PrincipalRequest` fields; every state is an answer, a refusal is not.
     #[test]
     fn a_request_for_access_crosses_the_link_and_every_state_is_an_answer() {
         use passless_core::agent::protocol::AccessRequestState;
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_by_broker = Arc::clone(&seen);
+        let seen_by_holder = Arc::clone(&seen);
         let rejected = ProtocolError::new(
             ErrorCode::BadRequest,
             "request_access: no such account",
             RecommendedAction::FixRequest,
         );
         let mut answers = vec![
-            BrokerMessage::Rejected {
+            HolderMessage::Rejected {
                 error: rejected.clone(),
             },
-            BrokerMessage::Failed {
+            HolderMessage::Failed {
                 message: "malformed".into(),
                 session_gone: false,
             },
-            BrokerMessage::AccessRequest {
+            HolderMessage::AccessRequest {
                 status: access_status(AccessRequestState::Pending),
             },
-            BrokerMessage::AccessRequest {
+            HolderMessage::AccessRequest {
                 status: access_status(AccessRequestState::Approved),
             },
         ];
-        let (mut link, broker) = broker_pair(move |request| {
-            lock(&seen_by_broker).push(request);
+        let (mut link, holder) = holder_pair(move |request| {
+            lock(&seen_by_holder).push(request);
             answers.pop().unwrap()
         });
         link.hello(Duration::from_secs(5)).unwrap();
         assert_eq!(
             link.request_access(&access_call("example.org")),
-            Ok(BrokerReply::Access(access_status(
+            Ok(HolderReply::Access(access_status(
                 AccessRequestState::Approved
             )))
         );
         assert_eq!(
             link.request_access(&access_call("example.org")),
-            Ok(BrokerReply::Access(access_status(
+            Ok(HolderReply::Access(access_status(
                 AccessRequestState::Pending
             )))
         );
         assert_eq!(
             link.request_access(&access_call("example.org")),
-            Ok(BrokerReply::Refused("malformed".into()))
+            Ok(HolderReply::Refused("malformed".into()))
         );
         assert_eq!(
             link.list_accounts("example.org"),
-            Ok(BrokerReply::Rejected(rejected))
+            Ok(HolderReply::Rejected(rejected))
         );
-        // The broker got the call's fields, with the wait in milliseconds, and the same link
+        // The holder got the call's fields, with the wait in milliseconds, and the same link
         // still serves an ensure.
         assert_eq!(
             lock(&seen)[0],
-            BrokerRequest::RequestAccess {
+            HolderRequest::RequestAccess {
                 rp_id: "example.org".into(),
                 action: GrantAction::Register,
                 note: Some("why".into()),
@@ -2380,17 +2383,17 @@ mod tests {
             }
         );
         drop(link);
-        broker.join().unwrap().unwrap();
+        holder.join().unwrap().unwrap();
     }
 
     /// The wire form of the new request, and that a version 1 wrapper's `"ensure"` is unchanged.
     #[test]
-    fn the_broker_requests_have_a_stable_wire_form() {
+    fn the_holder_requests_have_a_stable_wire_form() {
         assert_eq!(
-            serde_json::to_string(&BrokerRequest::Ensure).unwrap(),
+            serde_json::to_string(&HolderRequest::Ensure).unwrap(),
             r#""ensure""#
         );
-        let request = BrokerRequest::RequestAccess {
+        let request = HolderRequest::RequestAccess {
             rp_id: "example.org".into(),
             action: GrantAction::Authenticate,
             note: None,
@@ -2403,11 +2406,11 @@ mod tests {
             r#"{"request_access":{"rp_id":"example.org","action":"authenticate","wait_ms":0}}"#
         );
         assert_eq!(
-            serde_json::from_str::<BrokerRequest>(&json).unwrap(),
+            serde_json::from_str::<HolderRequest>(&json).unwrap(),
             request
         );
         // Protocol 3: the chosen account, and the request for the site's accounts.
-        let chosen = BrokerRequest::RequestAccess {
+        let chosen = HolderRequest::RequestAccess {
             rp_id: "example.org".into(),
             action: GrantAction::Authenticate,
             note: None,
@@ -2420,49 +2423,49 @@ mod tests {
             r#"{"request_access":{"rp_id":"example.org","action":"authenticate","account":"bob"}}"#
         );
         assert_eq!(
-            serde_json::from_str::<BrokerRequest>(&json).unwrap(),
+            serde_json::from_str::<HolderRequest>(&json).unwrap(),
             chosen
         );
-        let list = BrokerRequest::ListAccounts {
+        let list = HolderRequest::ListAccounts {
             rp_id: "example.org".into(),
         };
         let json = serde_json::to_string(&list).unwrap();
         assert_eq!(json, r#"{"list_accounts":{"rp_id":"example.org"}}"#);
-        assert_eq!(serde_json::from_str::<BrokerRequest>(&json).unwrap(), list);
+        assert_eq!(serde_json::from_str::<HolderRequest>(&json).unwrap(), list);
         for bad in [
             r#"{"request_access":{"rp_id":"a.b","action":"authenticate","extra":1}}"#,
             r#"{"request_access":{"action":"authenticate"}}"#,
             r#"{"exec":{}}"#,
         ] {
-            assert!(serde_json::from_str::<BrokerRequest>(bad).is_err(), "{bad}");
+            assert!(serde_json::from_str::<HolderRequest>(bad).is_err(), "{bad}");
         }
     }
 
-    /// A broker of protocol 1 (an older passless under a running MCP server, or the reverse) is
+    /// A holder of protocol 1 (an older passless under a running MCP server, or the reverse) is
     /// refused for good with a message that says what to do; so is a foreign Unix user.
     #[test]
-    fn a_broker_of_another_protocol_is_refused_cleanly() {
-        assert_eq!(check_hello((BROKER_PROTOCOL, 5, 6), (5, 6)), Ok(()));
+    fn a_holder_of_another_protocol_is_refused_cleanly() {
+        assert_eq!(check_hello((HOLDER_PROTOCOL, 5, 6), (5, 6)), Ok(()));
         let Err(LaunchError::Refused { message, fatal }) = check_hello((1, 5, 6), (5, 6)) else {
-            panic!("a protocol 1 broker is refused");
+            panic!("a protocol 1 holder is refused");
         };
         assert!(fatal);
-        assert!(message.contains("broker protocol 1"), "{message}");
+        assert!(message.contains("holder protocol 1"), "{message}");
         assert!(message.contains("restart the MCP server"), "{message}");
         assert!(matches!(
-            check_hello((BROKER_PROTOCOL + 1, 5, 6), (5, 6)),
+            check_hello((HOLDER_PROTOCOL + 1, 5, 6), (5, 6)),
             Err(LaunchError::Refused { fatal: true, .. })
         ));
         assert_eq!(
-            check_hello((BROKER_PROTOCOL, 7, 8), (5, 6)),
+            check_hello((HOLDER_PROTOCOL, 7, 8), (5, 6)),
             Err(LaunchError::ForeignUser { uid: 7, gid: 8 })
         );
         // A hello of the old protocol is read as one: the wrapper learns the version, whatever
         // else the line says.
-        let (mut link, broker) = broker_pair(|_| unreachable!());
+        let (mut link, holder) = holder_pair(|_| unreachable!());
         link.hello(Duration::from_secs(5)).unwrap();
         drop(link);
-        broker.join().unwrap().unwrap();
+        holder.join().unwrap().unwrap();
     }
 
     /// A request for access goes through the same session handling as an ensure: it uses the live
@@ -2481,8 +2484,8 @@ mod tests {
         // It did not count as handing out an endpoint: `served` is for the renewal limit.
         assert_eq!(calls_to(&journal, 1), 0, "no ensure was sent");
 
-        // The broker's daemon is replaced: the next request re-establishes the session.
-        broker_exits(&keeper, 1);
+        // The holder's daemon is replaced: the next request re-establishes the session.
+        holder_exits(&keeper, 1);
         keeper.daemon.up = Some(B);
         let status = keeper
             .request_access(&access_call("example.org"))
@@ -2495,7 +2498,7 @@ mod tests {
         keeper.daemon.replies = VecDeque::new();
         if let State::Live { link, .. } = &mut keeper.state {
             link.replies
-                .push_back(Ok(BrokerReply::Refused("the daemon said no".into())));
+                .push_back(Ok(HolderReply::Refused("the daemon said no".into())));
         }
         let error = keeper
             .request_access(&access_call("example.org"))
@@ -2513,7 +2516,7 @@ mod tests {
         );
         if let State::Live { link, .. } = &mut keeper.state {
             link.replies
-                .push_back(Ok(BrokerReply::Rejected(forbidden.clone())));
+                .push_back(Ok(HolderReply::Rejected(forbidden.clone())));
         }
         assert_eq!(keeper.list_accounts("example.org").unwrap(), Err(forbidden));
         assert_eq!(keeper.state_name(), "live");
@@ -2530,7 +2533,7 @@ mod tests {
     fn an_ensure_that_gets_an_access_answer_is_a_protocol_error() {
         let (mut keeper, _journal) = keeper(LOST_GRACE);
         if let State::Live { link, .. } = &mut keeper.state {
-            link.replies.push_back(Ok(BrokerReply::Access(access_status(
+            link.replies.push_back(Ok(HolderReply::Access(access_status(
                 passless_core::agent::protocol::AccessRequestState::Approved,
             ))));
         }

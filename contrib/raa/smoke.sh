@@ -101,12 +101,13 @@ docker run -d --name "$raa" --network "$net" \
 	-p 127.0.0.1::8080 \
 	-v "$work/config.toml:/etc/passless/config.toml:ro" \
 	-e PASSLESS_ENCRYPTION_KEY="$(openssl rand -base64 32)" -e RAA_GATEWAY_ALLOW_PRIVATE="$rp_id" \
+	-e PASSLESS_AUDIT_STDOUT=true -e RAA_GATEWAY_AUDIT_STDOUT=true -e POD_NAME=smoke-pod \
 	"$image" >/dev/null
 gateway_port=$(docker port "$raa" 8080/tcp | head -n1 | sed 's/.*://')
 rp_port=$(docker port "$rp" 443/tcp | head -n1 | sed 's/.*://')
 
 for _ in $(seq 1 100); do
-	if curl -fsS "http://127.0.0.1:$gateway_port/healthz" >/dev/null 2>&1 \
+	if curl -fsS "http://127.0.0.1:$gateway_port/readyz" >/dev/null 2>&1 \
 		&& docker logs "$raa" 2>&1 | grep -q 'Agents-only daemon is running'; then
 		break
 	fi
@@ -145,4 +146,24 @@ RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$devtools_token" RAA_CON
 say "audit"
 docker exec "$raa" cat /data/gateway-audit.jsonl
 docker exec "$raa" passless agent-admin audit verify 2>&1 | tail -n 3 || true
+
+# Both processes write there, and nothing else does. The last records are out when the
+# container stops, within the 10 s that Compose gives it.
+say "audit on standard output"
+records=$(docker exec "$raa" passless agent-admin --output json audit status | node -p 'JSON.parse(fs.readFileSync(0)).data.entry_count')
+docker exec "$raa" cat /data/gateway-audit.jsonl >"$work/gateway-audit.jsonl"
+docker stop -t 10 "$raa" >/dev/null
+docker logs "$raa" 2>/dev/null >"$work/stdout.log"
+if grep -vE '^\{"audit":"(daemon|gateway)","pod":"smoke-pod",' "$work/stdout.log"; then
+	echo "unexpected: other lines on standard output" >&2
+	exit 1
+fi
+grep -c '"audit":"gateway"' "$work/stdout.log" | awk -v file="$(wc -l <"$work/gateway-audit.jsonl")" \
+	'{ print "gateway lines: " $1 ", in its file before the stop: " file; exit !($1 >= file && file > 0) }'
+docker run --rm -i --network none "$image" passless agent-admin --output json audit verify-lines <"$work/stdout.log" \
+	| node -e '
+		const { chains: [chain], ...report } = JSON.parse(require("fs").readFileSync(0)).data;
+		console.log(report, chain);
+		process.exit(chain.first_sequence === 1 && chain.ends_with_stop && chain.records > process.argv[1] ? 0 : 1);
+	' "$records"
 say "PASS"

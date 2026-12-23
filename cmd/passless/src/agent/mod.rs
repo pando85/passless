@@ -1,6 +1,7 @@
 pub mod account_selection;
 pub mod audit;
 pub mod audit_events;
+pub mod audit_lines;
 pub mod backend;
 pub mod browser;
 pub mod browser_select;

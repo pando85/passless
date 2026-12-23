@@ -253,6 +253,7 @@ fn spawn_agent_runtime(
     shutdown: Arc<AtomicBool>,
     config_source: Option<agent::runtime::AgentConfigSource>,
     agents_only: bool,
+    audit_stdout: bool,
 ) -> Option<std::thread::JoinHandle<Result<()>>> {
     let shutdown_for_runtime = shutdown.clone();
     match std::thread::Builder::new()
@@ -270,6 +271,7 @@ fn spawn_agent_runtime(
                 config_source,
                 notification::human_path_is_automatic(),
                 agents_only,
+                audit_stdout,
             ) {
                 Ok(runtime) => {
                     let cleanup_interval = WorkerConfig::default().cache_cleanup_interval;
@@ -723,6 +725,7 @@ fn run() -> Result<()> {
 
             let shutdown = Arc::new(AtomicBool::new(false));
             let agents_only = config.agents_only;
+            let audit_stdout = config.audit_stdout;
 
             let uhid = if agents_only {
                 info!("Agents-only mode: no UHID device is created");
@@ -800,6 +803,7 @@ fn run() -> Result<()> {
                         shutdown.clone(),
                         agent_config_source.clone(),
                         agents_only,
+                        audit_stdout,
                     );
 
                     let result = run_with_service_and_lock(service, uhid, shutdown, operation_lock);
@@ -850,6 +854,7 @@ fn run() -> Result<()> {
                         shutdown.clone(),
                         agent_config_source.clone(),
                         agents_only,
+                        audit_stdout,
                     );
 
                     let result = run_with_service_and_lock(service, uhid, shutdown, operation_lock);
@@ -897,6 +902,7 @@ fn run() -> Result<()> {
                             shutdown.clone(),
                             agent_config_source.clone(),
                             agents_only,
+                            audit_stdout,
                         );
 
                         let result =
@@ -931,6 +937,7 @@ fn run() -> Result<()> {
                             shutdown.clone(),
                             agent_config_source.clone(),
                             agents_only,
+                            audit_stdout,
                         );
 
                         let result =

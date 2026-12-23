@@ -130,6 +130,7 @@ Records are hash-chained, owner-only JSONL. Details: [Audit](audit.md).
 passless agent-admin audit status
 passless agent-admin audit verify
 passless agent-admin audit export --format json
+passless agent-admin audit verify-lines collected.log   # from a log collector, with audit_stdout = true
 ```
 
 Review regularly for unexpected RPs, registrations, repeated denials, escalations and unusual session

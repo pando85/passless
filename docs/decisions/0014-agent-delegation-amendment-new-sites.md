@@ -272,11 +272,11 @@ Surfaces:
   Inside a principal session (`agent run`) it uses that session. Outside one it re-runs itself in a
   fresh principal session, like the MCP adapters, for `authenticate`; `--register` outside a session
   is an error explaining that the token must belong to the session that owns the browser.
-- **MCP tool (step 2), opt-in:** `passless agent mcp playwright --with-access-tool`. The broker
+- **MCP tool (step 2), opt-in:** `passless agent mcp playwright --with-access-tool`. The holder
   (inside the browser's principal session) gains one request, `RequestAccess`, next to `Ensure`
-  (broker protocol 2), and the wrapper relays the client's stdio to expose one extra tool (§6).
+  (holder protocol 2), and the wrapper relays the client's stdio to expose one extra tool (§6).
   Without the flag the wrapper behaves exactly as today: Playwright MCP inherits the stdio and no
-  tool is added. Since the broker owns the browser's session, `register` tokens issued this way are
+  tool is added. Since the holder owns the browser's session, `register` tokens issued this way are
   consumable by that browser's ceremonies. Each of the motivating user's three agents has its own
   wrapper and principal session, so with `browser_scope = "session"` tokens never cross between
   them. With `browser_scope = "profile"` the agents attached to the shared browser ride on its
@@ -377,7 +377,7 @@ The result is one text content item holding JSON:
 
 `state` is one of `already_allowed`, `pending`, `approved`, `denied`, `expired`, `cooldown`,
 `rate_limited`, `not_requestable`, `not_enabled`, `unavailable` (no usable notification server),
-`busy`. `isError` is false for all of them; it is true only for a malformed call or a broken broker
+`busy`. `isError` is false for all of them; it is true only for a malformed call or a broken holder
 link. `pending` means "call again later with the same arguments". The CLI's `--json` output is the
 same object.
 
@@ -572,7 +572,7 @@ the wrapper relays:
   unchanged and never inspected.
 - The tool is listed even before a session exists (sessions start lazily); a call on a profile
   without `pre_request_actions` answers `not_enabled`.
-- The relay holds no capability or bearer; it only talks to its broker. It is not part of the trust
+- The relay holds no capability or bearer; it only talks to its holder. It is not part of the trust
   boundary, but a bug in it can break the MCP connection, which is why it is opt-in and has its own
   tests.
 - `passless agent mcp --print-config` and `agent mcp install` gain the flag only when asked
@@ -759,8 +759,8 @@ Phase 2:
   200-byte bound.
 - `mcp_session.rs`: relay framing (`tools/list` first page appended, later pages untouched, the
   tool's `tools/call` answered with the client's `id`, everything else byte-identical, oversized and
-  non-JSON lines forwarded); without `--with-access-tool` the stdio is inherited; broker protocol 2
-  refuses a version 1 broker cleanly.
+  non-JSON lines forwarded); without `--with-access-tool` the stdio is inherited; holder protocol 2
+  refuses a version 1 holder cleanly.
 
 ### 11.2 Deterministic validation suite (`tools/agent-validation/test-deterministic.sh`)
 
@@ -827,7 +827,7 @@ Phase 2:
 
 Each phase has a trust-boundary core for an Opus implementer and a CLI, docs, tests and E2E part for
 a Sonnet implementer. The core lands first within a phase; Opus reviews the Sonnet part where it
-touches the relay or the broker.
+touches the relay or the holder.
 
 ### 13.1 Phase 1 (v0.25.0): changes 1 and 2
 
@@ -922,12 +922,12 @@ Core (Opus):
 - `runtime.rs` (`handle_principal`): the lease-ownership check for `register`.
 - `audit_events.rs`: `pre_approval.issued`, `consumed`, `expired`.
 - `config.rs`: `pre_request_actions` accepts `register`.
-- Review of the broker protocol 2 handler (the broker's single new request).
+- Review of the holder protocol 2 handler (the holder's single new request).
 
 Sonnet:
 
-- `cmd/passless/src/commands/mcp_session.rs`: broker protocol 2 (`BrokerRequest::RequestAccess`,
-  its `BrokerMessage`), the stdio relay, the tool definition and result mapping.
+- `cmd/passless/src/commands/mcp_session.rs`: holder protocol 2 (`HolderRequest::RequestAccess`,
+  its `HolderMessage`), the stdio relay, the tool definition and result mapping.
 - `cmd/passless/src/commands/playwright_mcp.rs` and the `agent mcp` CLI: `--with-access-tool`,
   pass-through in `--print-config` and `agent mcp install`.
 - The CLI's `--register`.

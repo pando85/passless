@@ -6,8 +6,9 @@
 #   agents --OAuth--> Kanidm
 #   agents --access token--> agentgateway --same token--> raa-gateway --> each user's browser and store
 #
-# Two users register and sign in with their own passkeys and cannot use each other's; a third, without
-# the scope, is refused. Then the container and its volume are replaced, and both sign in again.
+# Two users register and sign in with their own passkeys and cannot use each other's; a third, whom the
+# gateway does not list, and a fourth, without the scope, are refused. Then the container and its volume
+# are replaced, and both sign in again.
 #
 # Needs docker, node (>= 20), curl and openssl on the host. Run from anywhere:
 #   contrib/raa/smoke-oidc.sh
@@ -73,14 +74,14 @@ if [ "${SMOKE_SKIP_BUILD:-0}" != 1 ]; then
 	docker build -q -f "$repo/contrib/raa/smoke/rp.Dockerfile" -t "$rp_image" "$repo" >/dev/null
 fi
 
-say "TLS: a CA for Kanidm, and the relying party's (tests/agent-e2e/lib/tls.js)"
+say "TLS: a CA for Kanidm and Vault, and the relying party's (tests/agent-e2e/lib/tls.js)"
 mkdir -m 755 "$work/idp" "$work/rp"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=RAA smoke CA" \
 	-keyout "$work/ca.key" -out "$work/idp/ca.pem" 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=idp.test \
 	-keyout "$work/idp/key.pem" -out "$work/idp.csr" 2>/dev/null
 openssl x509 -req -in "$work/idp.csr" -CA "$work/idp/ca.pem" -CAkey "$work/ca.key" -CAcreateserial -days 2 \
-	-out "$work/idp/leaf.pem" -extfile <(printf '%s\n' subjectAltName=DNS:idp.test \
+	-out "$work/idp/leaf.pem" -extfile <(printf '%s\n' subjectAltName=DNS:idp.test,DNS:vault.test \
 	extendedKeyUsage=serverAuth keyUsage=critical,digitalSignature basicConstraints=critical,CA:FALSE) 2>/dev/null
 cat "$work/idp/leaf.pem" "$work/idp/ca.pem" >"$work/idp/chain.pem"
 spki=$(AGENT_E2E_TLS_DIR=$work/rp node -p "require('$repo/tests/agent-e2e/lib/tls.js').ensureTestTls().spki.join(',')")
@@ -91,7 +92,7 @@ docker network create "$run_id" >/dev/null
 docker run -d --name "$run_id-rp" --network "$run_id" --network-alias "$rp_id" -v "$work/rp:/tls:ro" \
 	"$rp_image" "$rp_id" /tls/leaf.key /tls/chain.pem >/dev/null
 
-say "Kanidm: three users, a group with the scope mcp_passless, a public OAuth2 client"
+say "Kanidm: four users, a group with the scope mcp_passless, a public OAuth2 client"
 cat >"$work/kanidm.toml" <<EOT
 version = "2"
 bindaddress = "0.0.0.0:8443"
@@ -105,15 +106,16 @@ docker run -d --name "$run_id-kanidm" --network "$run_id" --network-alias idp.te
 	-p 127.0.0.1::8443 -v "$work/kanidm.toml:/data/server.toml:ro" -v "$work/idp:/tls:ro" \
 	"$kanidm_image" /sbin/kanidmd server -c /data/server.toml >/dev/null
 KANIDM_PORT=$(port kanidm 8443)
-export KANIDM_PORT KANIDM_HOST=$idp KANIDM_CONTAINER=$run_id-kanidm KANIDM_CA=$work/idp/ca.pem
+export KANIDM_PORT KANIDM_HOST=$idp KANIDM_EXEC="docker exec $run_id-kanidm" KANIDM_CA=$work/idp/ca.pem
 wait_for Kanidm curl -fsS --cacert "$KANIDM_CA" --connect-to "$idp:127.0.0.1:$KANIDM_PORT" "https://$idp/status"
 USERS=$(node "$here/smoke/kanidm.js" setup)
 export USERS
 sub() { node -p "JSON.parse(process.env.USERS)['$1'].sub"; }
 
 say "Vault: JWT login with Kanidm's access tokens, one folder per user"
-# The RAA container shares its network, as beside a Vault agent: Passless wants HTTPS or loopback.
+# Passless connects over HTTPS, with the certificate of the private CA; plain HTTP is for the setup.
 start vault --network-alias raa.test --cap-add IPC_LOCK -e VAULT_DEV_ROOT_TOKEN_ID=root \
+	-v "$work/idp:/tls:ro" -e VAULT_LOCAL_CONFIG='{"listener": {"tcp": {"address": "0.0.0.0:8443", "tls_cert_file": "/tls/chain.pem", "tls_key_file": "/tls/key.pem"}}}' \
 	-p 127.0.0.1::8200 -p 127.0.0.1::8080 "$vault_image"
 RAA_URL=http://127.0.0.1:$(port vault 8080)
 VAULT_URL=http://127.0.0.1:$(port vault 8200)
@@ -135,7 +137,7 @@ state_dir = "/data/agent-state"
 acknowledge_same_user_registration = ["alice", "bob"]
 
 [agents.vault]
-address = "http://127.0.0.1:8200"
+address = "https://vault.test:8443"
 role = "passless"
 EOT
 	for user in alice bob; do
@@ -210,7 +212,7 @@ start_raa() {
 		-v "$work/config.toml:/etc/passless/config.toml:ro" \
 		-v "$work/gateway.toml:/etc/raa-gateway/config.toml:ro" \
 		-e PASSLESS_ENCRYPTION_KEY="$key" "$image" >/dev/null
-	wait_for "the RAA container" curl -fsS "$RAA_URL/healthz"
+	wait_for "the RAA container" curl -fsS "$RAA_URL/readyz"
 }
 drive() {
 	MCP_URL=http://127.0.0.1:$(port agentgateway 3000)/passless/mcp RAA_URL=$RAA_URL/mcp \

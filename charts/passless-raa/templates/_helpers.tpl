@@ -213,6 +213,7 @@ register = {{ .register | default "deny" | toJson }}
 {{- $v := .Values -}}
 listen = "0.0.0.0:8080"
 audit_log = "/data/gateway-audit.jsonl"
+audit_max_bytes = {{ int64 $v.audit.gatewayMaxBytes }}
 server = {{ toJson $v.gateway.server }}
 idle_timeout = {{ int $v.gateway.idleTimeout }}
 max_sessions_per_token = {{ int $v.gateway.maxSessionsPerUser }}

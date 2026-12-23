@@ -51,10 +51,13 @@ docker compose run --rm --no-deps raa passless config check
 docker compose run --rm --no-deps raa raa-gateway serve --print-config
 docker compose up -d
 docker compose logs -f raa              # "Agents-only daemon is running"
-curl -fsS https://raa.example.org/healthz
+curl -fsS https://raa.example.org/readyz
 ```
 
-A start fails, with a message in the log, on an invalid configuration or a missing `pass` input.
+A start fails, with a message in the log, on an invalid configuration or a missing `pass` input. `/readyz`
+answers `503` while the daemon does not answer or an
+[identity provider's](oidc.md#when-the-provider-is-down) keys are missing; the log says which. `/healthz` only
+says that the gateway runs.
 
 ## Tokens
 
@@ -164,7 +167,7 @@ The `raa-data` volume holds everything that matters:
 | `fido2/` | passkeys, encrypted (`local` backend); with `pass`, `password-store/` is a clone of your remote |
 | `gnupg/`, `ssh/` | rebuilt from the secrets on every start (`pass`) |
 | `tokens.toml` | token hashes |
-| `gateway-audit.jsonl`, `agent-audit/` | the gateway's and the daemon's audit logs |
+| `gateway-audit.jsonl*`, `agent-audit/` | the gateway's and the daemon's audit logs |
 | `agent-state/` | daemon state (granted rules, sessions) |
 
 Stop the service for a consistent copy, then stream the volume through the image:
