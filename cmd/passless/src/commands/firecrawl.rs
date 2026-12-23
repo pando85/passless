@@ -13,6 +13,7 @@
 use super::mcp_relay::ScrapeTool;
 use super::playwright_mcp::load_agent_config;
 
+use std::collections::HashSet;
 use std::net::TcpStream;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -217,6 +218,10 @@ fn cookies_for(all: &[Value], url: &Url) -> Option<Cookies> {
     }
     // Longer paths first, as a browser sends them.
     matching.sort_by_key(|(path, _, _)| std::cmp::Reverse(*path));
+    // Firecrawl puts them in a browser again, all with the same path: of two with one name it would
+    // keep the last, and sites read the first.
+    let mut names = HashSet::new();
+    matching.retain(|(_, name, _)| names.insert(name.clone()));
     let mut header = Zeroizing::new(String::new());
     for (_, name, value) in &matching {
         if !header.is_empty() {
@@ -453,8 +458,8 @@ fn render(call: &ScrapeCall, status: u16, answer: &Value) -> Result<String, Stri
         .is_some_and(|host| host != call.host);
     if left_site {
         out.push_str(
-            "Note: the site redirected to another host, where the session was not sent; it may \
-             want a new sign-in.\n",
+            "Note: the site redirected to another host, which may not know the session: ask for \
+             that URL instead, or sign in again.\n",
         );
     }
     out.push('\n');
@@ -562,6 +567,19 @@ mod tests {
         ] {
             assert!(parse_arguments(&bad).is_err(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn of_two_cookies_with_one_name_the_most_specific_is_sent() {
+        let all = [
+            cookie("sid", "parent", ".example.com", "/"),
+            cookie("other", "x", "app.example.com", "/"),
+            cookie("sid", "page", "app.example.com", "/admin"),
+        ];
+        assert_eq!(
+            header(&all, "https://app.example.com/admin/users").as_deref(),
+            Some("sid=page; other=x")
+        );
     }
 
     #[test]

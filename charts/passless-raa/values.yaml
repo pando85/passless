@@ -97,7 +97,8 @@ pass:
 
 ## Let agents read pages behind a login as Markdown, through a Firecrawl that you already run: they sign in
 ## with the browser, then call the tool `passless_scrape`. Firecrawl gets the session's cookies, the agent
-## does not. See `networkPolicy.extraEgress` for one inside the cluster.
+## does not. An unmodified Firecrawl shares them with the site's parent domain: see the fix in the guide.
+## See `networkPolicy.extraEgress` for one inside the cluster.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/firecrawl.md
 firecrawl:
   enabled: false

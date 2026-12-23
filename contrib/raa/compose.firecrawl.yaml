@@ -52,12 +52,29 @@ services:
   firecrawl-playwright:
     image: ghcr.io/firecrawl/playwright-service:latest@sha256:937fd57c1f093a2117d40ce0493bee4c9743ecc37f79564653b67425750903d6
     restart: unless-stopped
-    # This service logs the headers of every request, session cookies included. The filter drops
-    # those lines: keep it.
+    # Two changes to this service; keep both. It gives the cookies of a page to every host of the parent
+    # domain, also over plain HTTP: here they stay on the page's own host, over HTTPS. It logs the
+    # headers of every request, session cookies included: here those lines are dropped.
     command:
       - sh
-      - -c
-      - node dist/api.js 2>&1 | sed -u -E 's/.*([Cc]ookie|[Hh]eaders).*/[headers redacted]/'
+      - -ec
+      - |
+        node - <<'EOF'
+        const fs = require('node:fs');
+        let code = fs.readFileSync('dist/api.js', 'utf8');
+        for (const [from, to] of [
+          ["cookieDomain = labels.length > 2 ? labels.slice(-2).join('.') : host;", 'cookieDomain = undefined;'],
+          ['{ name, value, url }', '{ name, value, url: new URL("/", url).href }'],
+        ]) {
+          if (code.split(from).length !== 2) {
+            console.error('This image is not the one the cookie fix was written for: not starting');
+            process.exit(1);
+          }
+          code = code.replace(from, () => to);
+        }
+        fs.writeFileSync('dist/api.patched.js', code);
+        EOF
+        node dist/api.patched.js 2>&1 | sed -u -E 's/.*([Cc]ookie|[Hh]eaders).*/[headers redacted]/'
     environment:
       PORT: "3000"
       ALLOW_LOCAL_WEBHOOKS: ${FIRECRAWL_ALLOW_PRIVATE:-false}

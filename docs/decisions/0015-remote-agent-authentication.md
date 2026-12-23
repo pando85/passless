@@ -233,10 +233,11 @@ sends them to Firecrawl's REST API with that request. It is limited to the sites
 - Nothing is stored: the browser is the session's only holder, so there are no
   handles, leases or renewal yet. Those remain phase 5, with pipe mode.
 - Proof of concept (self-hosted images pinned in `compose.firecrawl.yaml`): cookies
-  did not follow a redirect or a subresource to another host, a later request
+  did not follow a redirect or a subresource to another site, a later request
   without them got the signed-out page, and the API logs, Redis, RabbitMQ logs and
   PostgreSQL held none. The Playwright service logs request headers; the deployment
-  filters that log. Separate Firecrawl tenants were not tested.
+  filters that log. It also gives cookies to the whole parent domain; the deployment
+  keeps them on the page's host. Separate Firecrawl tenants were not tested.
 - The Firecrawl MCP server cannot be used: it drops the `headers` argument.
 
 ### Password and TOTP login
