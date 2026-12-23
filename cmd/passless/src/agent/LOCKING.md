@@ -121,8 +121,8 @@ checks (for example `sign_path_follows_the_lock_order`, and the `lock_order` uni
   and audit (90) for the reservation. For the pre-key-use re-check it takes the session gate
   (66) and the epoch gate (69), then policy (70) to re-resolve.
 - The counter is written (`CredentialStorage::next_counter`; with Vault it may be tried again, for at
-  most 10 seconds in all, since a revocation waits for the gates), storage is released, and the key
-  provider signs. Then the gates and the operation lock are released.
+  most 10 seconds in all, since a revocation waits for the gates), storage is released, the
+  pre-key-use re-check runs again, and the key provider signs. Then the gates and the operation lock are released.
 - With no lock held, `BrowserLeaseActivation` takes `browser_manager` (30) until the lease is
   active. The assertion is released only if that succeeds.
 - On completion it publishes to the in-flight slot (65) and records the outcome in the session

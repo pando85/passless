@@ -82,8 +82,9 @@ reached through `*` behaves once the agent has registered there). See
 [Rules](rules.md#credential-selection).
 
 `counter_before` is the signature counter when the operation was reserved, and `counter_after` the one that
-was signed. With a store that several daemons use ([Vault](../raa/vault.md)), the difference is more than one
-if another daemon signed in with the same passkey in between or shortly before.
+was stored for the signature; if `result` is not `success`, it is used up. With a store that several daemons
+use ([Vault](../raa/vault.md)), the difference is more than one if another daemon signed in with the same
+passkey in between or shortly before.
 
 A reservation and its terminal record share `request_id`. Evidence is always `agent`: agent-derived
 UP and UV are never recorded, or described, as human interaction.

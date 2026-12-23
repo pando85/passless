@@ -50,9 +50,12 @@ pub const UNLOCK_TTL: Duration = Duration::from_secs(15 * 60);
 /// a revocation at once; with `constant_signature_counter` nothing is written.
 pub const LIST_TTL: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long storing a signature counter may take in all. The daemon holds its operation lock and its
-/// key-use gate meanwhile, and a revocation waits for them.
-const COUNTER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long storing a signature counter may take. The daemon holds its operation lock and its key-use
+/// gate meanwhile, and a revocation waits for them: with [`REVOKE_TIMEOUT`], 10 seconds at most.
+const COUNTER_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long revoking the Vault token may take when the session ends while a counter is stored, even if
+/// nothing is left of [`COUNTER_TIMEOUT`].
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The pause, in milliseconds, before a counter that another daemon took is tried again. Random, so that
 /// two daemons do not keep colliding.
 const COUNTER_PAUSE_MS: Range<u64> = 10..100;
@@ -344,7 +347,8 @@ impl VaultStorage {
     /// stored since is never overwritten. After [`VaultError::Changed`] the envelope is read again.
     fn try_count(&mut self, credential: &soft_fido2::Credential) -> Result<u32> {
         let (mut stored, version) = self.load_version(&credential.id)?;
-        let counter = following_counter(stored.sign_count);
+        // Vault can hold an older counter than the caller read: a restored backup or `vault kv rollback`.
+        let counter = following_counter(stored.sign_count.max(credential.sign_count));
         // The caller signs with the key of `credential`, so the rest must still be the same.
         stored.sign_count = credential.sign_count;
         if Credential::from_soft_fido2(&stored) != Credential::from_soft_fido2(credential) {
@@ -585,6 +589,26 @@ impl Client {
         token: Option<&str>,
         body: Option<&Value>,
     ) -> Result<Value> {
+        let timeout = match self.deadline {
+            None => REQUEST_TIMEOUT,
+            Some(deadline) => {
+                REQUEST_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
+            }
+        };
+        if timeout.is_zero() {
+            return Err(VaultError::Unavailable("no time left".to_string()));
+        }
+        self.call_within(timeout, method, url, token, body)
+    }
+
+    fn call_within(
+        &self,
+        timeout: Duration,
+        method: &str,
+        url: &Url,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<Value> {
         let body = Zeroizing::new(body.map(Value::to_string).unwrap_or_default());
         let mut request = ureq::http::Request::builder()
             .method(method)
@@ -602,15 +626,6 @@ impl Client {
         let request = request
             .body(body.as_str())
             .map_err(|e| VaultError::Invalid(e.to_string()))?;
-        let timeout = match self.deadline {
-            None => REQUEST_TIMEOUT,
-            Some(deadline) => {
-                REQUEST_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
-            }
-        };
-        if timeout.is_zero() {
-            return Err(VaultError::Unavailable("no time left".to_string()));
-        }
         let request = self
             .agent
             .configure_request(request)
@@ -656,9 +671,13 @@ impl Client {
 
     /// Best effort: an unreachable Vault lets the token expire by itself.
     fn revoke(&self, token: &str) {
+        let timeout = match self.deadline {
+            None => REQUEST_TIMEOUT,
+            Some(_) => REVOKE_TIMEOUT,
+        };
         let revoked = self
             .url("auth/token", &["revoke-self"])
-            .and_then(|url| self.call("POST", &url, Some(token), None));
+            .and_then(|url| self.call_within(timeout, "POST", &url, Some(token), None));
         match revoked {
             // Refused: it had already ended.
             Ok(_) | Err(VaultError::Refused(_)) => {}
@@ -1122,6 +1141,31 @@ mod tests {
         assert_eq!(first.next_counter(&read).unwrap(), 3);
         assert_eq!(first.load(&read.id).unwrap().sign_count, 3);
         assert_eq!(version(&vault), 4);
+    }
+
+    #[test]
+    fn a_counter_goes_on_when_vault_is_put_back_to_an_older_version() {
+        let (vault, [store, _other]) = two_daemons();
+        let mut store: Box<dyn CredentialStorage> = Box::new(store);
+        let backup = vault.lock().unwrap().secrets[SECRET].clone();
+        assert_eq!([(); 3].map(|()| sign_in(&mut store)), [1, 2, 3]);
+        // A restored backup has the old version number, and `vault kv rollback` a new one.
+        for version in [backup.0, 9] {
+            let old = (version, backup.1.clone());
+            vault.lock().unwrap().secrets.insert(SECRET.into(), old);
+            let next = store.read(&[1; 4]).unwrap().sign_count + 1;
+            assert_eq!(sign_in(&mut store), next);
+        }
+        assert_eq!(store.read(&[1; 4]).unwrap().sign_count, 5);
+    }
+
+    #[test]
+    fn a_session_that_ends_when_no_time_is_left_still_revokes_its_token() {
+        let (vault, [mut store, _other]) = two_daemons();
+        let before = vault.lock().unwrap().tokens.len();
+        store.client.deadline = Some(Instant::now());
+        store.log_out();
+        assert_eq!(vault.lock().unwrap().tokens.len(), before - 1);
     }
 
     #[test]

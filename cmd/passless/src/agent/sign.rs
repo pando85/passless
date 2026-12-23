@@ -2237,6 +2237,9 @@ impl SignHandler {
             };
         target.audit.counter_after(new_sign_count);
         drop(storage);
+        // Storing the counter can take seconds (Vault), in which the request can be cancelled or the
+        // session can end. Its counter is then used up without a signature.
+        self.recheck_before_key_use(ctx, target, cancelled)?;
 
         let backup_flags = cred.backup_state.flags();
 
@@ -7124,6 +7127,37 @@ pub(crate) mod tests {
             assert_eq!(terminal["result"], "aborted");
             assert_eq!(terminal["failure_class"], "aborted");
             assert_eq!(f.key_provider.sign_calls(), 0);
+        }
+
+        #[test]
+        fn what_ends_while_the_counter_is_stored_is_not_signed() {
+            for (session_ends, result, failure_class) in [
+                (false, "aborted", "aborted"),
+                (true, "revoked", "session_expired"),
+            ] {
+                let mut f = AuditTestFixture::default_allow();
+                f.security_config.constant_signature_counter = false;
+                let ctx = f.make_ctx();
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                // The third check is the one after the counter was stored.
+                let cancelled = || {
+                    let now = calls.fetch_add(1, Ordering::AcqRel) == 2;
+                    if now && session_ends {
+                        ctx.session.expire_now();
+                    }
+                    now && !session_ends
+                };
+                let deadline = ceremony_deadline(None, Instant::now());
+                f.make_handler()
+                    .sign_with(&ctx, &f.make_req(), deadline, &cancelled)
+                    .unwrap_err();
+                assert_eq!(f.key_provider.sign_calls(), 0);
+                assert_eq!(get_write_counting_storage(&f.storage).writes(), 1);
+                let terminal = only_terminal(&f);
+                assert_eq!(terminal["result"], result);
+                assert_eq!(terminal["failure_class"], failure_class);
+                assert_eq!(terminal["counter_after"], 1, "used up");
+            }
         }
 
         #[test]
