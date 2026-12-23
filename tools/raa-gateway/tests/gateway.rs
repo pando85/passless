@@ -141,6 +141,7 @@ fn fake_mcp_child() {
                         continue;
                     }
                     "fake_exit" => std::process::exit(3),
+                    "browser_wait_for" => std::thread::sleep(Duration::from_millis(300)),
                     _ => {}
                 }
                 let echo = json!({
@@ -2273,10 +2274,15 @@ async fn an_unreachable_identity_provider_fails_closed() {
 async fn abandon(gateway: &Gateway, token: &str) {
     let mut message = initialize(1);
     message["params"]["clientInfo"]["name"] = json!("slow");
+    post_and_leave(gateway, token, "", &message).await;
+}
+
+/// `headers`: more of them, each with its line end.
+async fn post_and_leave(gateway: &Gateway, token: &str, headers: &str, message: &Value) {
     let body = message.to_string();
     let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
     let request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n{headers}\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
@@ -2310,6 +2316,54 @@ async fn a_client_that_disconnects_while_initializing_does_not_lock_its_token_ou
     abandon(&gateway, &gateway.alice).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     gateway.initialize(&gateway.alice).await;
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_count_even_if_the_client_disconnects() {
+    let gateway = Gateway::start(Options::default()).await;
+    abandon(&gateway, &gateway.alice).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let header = format!("Mcp-Session-Id: {session}\r\n");
+    let wait = call(2, "browser_wait_for", json!({ "time": 1 }));
+    post_and_leave(&gateway, &gateway.alice, &header, &wait).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let text = gateway.metrics().await;
+    for expected in [
+        "raa_gateway_session_starts_total{outcome=\"ok\"} 2",
+        "raa_gateway_requests_total{outcome=\"ok\"} 1",
+        "raa_gateway_request_duration_seconds_count{method=\"tools/call\"} 1",
+        // The two that start a session, one `notifications/initialized` with 202, and the call.
+        "raa_gateway_http_responses_total{code=\"200\"} 3",
+    ] {
+        assert!(
+            text.lines().any(|line| line == expected),
+            "{expected}\n{text}"
+        );
+    }
+    let lines = gateway.audit_lines();
+    let call = lines
+        .iter()
+        .find(|line| line["event"] == "request")
+        .unwrap();
+    assert_eq!(call["tool"], "browser_wait_for");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_connections_do_not_keep_the_metrics() {
+    let gateway = Gateway::start(Options::default()).await;
+    let mut idle = Vec::new();
+    // More than get a place.
+    for _ in 0..12 {
+        idle.push(TcpStream::connect(gateway.metrics).await.unwrap());
+    }
+    let mut closed = [0; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), idle[0].read(&mut closed));
+    assert_eq!(read.await.unwrap().unwrap(), 0);
+    let text = tokio::time::timeout(Duration::from_secs(10), gateway.metrics()).await;
+    assert!(text.unwrap().contains("raa_gateway_sessions 0"));
     gateway.stop().await;
 }
 

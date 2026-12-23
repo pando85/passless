@@ -15,7 +15,11 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::{StatusCode, header};
 use axum::routing::get;
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 /// Upper bounds in seconds: from a tool that only reads the page to one that waits for it. The last one
@@ -210,17 +214,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Serve what `audit` counts at `/metrics`, to whoever reaches `listener`.
-pub async fn serve(
-    listener: TcpListener,
-    audit: Arc<Audit>,
-    max_sessions: usize,
-) -> std::io::Result<()> {
+/// Connections at the same time, and how long each may take. Whoever reaches the port may connect, and
+/// must not use up the file descriptors that the agents' connections need.
+const MAX_CONNECTIONS: usize = 8;
+const CONNECTION_LIMIT: Duration = Duration::from_secs(5);
+
+/// Serve what `audit` counts at `/metrics`, to whoever reaches `listener`. Each connection gets one
+/// answer.
+pub async fn serve(listener: TcpListener, audit: Arc<Audit>, max_sessions: usize) {
     let metrics = move || async move {
         let text = audit.metrics().render(max_sessions, audit.stdout_dropped());
         ([(header::CONTENT_TYPE, CONTENT_TYPE)], text)
     };
-    axum::serve(listener, Router::new().route("/metrics", get(metrics))).await
+    let service = TowerToHyperService::new(Router::new().route("/metrics", get(metrics)));
+    let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    // The semaphore is never closed. Those without a place wait in the listener's queue.
+    while let Ok(place) = places.clone().acquire_owned().await {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                log::warn!("metrics: cannot accept a connection: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let connection = http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(stream), service.clone());
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(CONNECTION_LIMIT, connection).await;
+            drop(place);
+        });
+    }
 }
 
 #[cfg(test)]
