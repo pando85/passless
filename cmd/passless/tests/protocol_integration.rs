@@ -2,10 +2,11 @@
 #![cfg(feature = "agent")]
 
 use passless_core::agent::{
-    AdminRequest, AdminRequestFrame, AdminResponse, AdminResponseFrame, CodecError, CredentialRef,
-    ErrorCode, MAX_MESSAGE_SIZE, PrincipalCapabilityProof, PrincipalRequest, PrincipalRequestFrame,
-    PrincipalResponse, PrincipalResponseFrame, ProtocolError, ProtocolVersion, RecommendedAction,
-    RequestFrame, ResponseFrame, Role, SeqpacketCodec, Validate,
+    AdminRequest, AdminRequestFrame, AdminResponse, AdminResponseFrame, CURRENT_VERSION,
+    CodecError, CredentialRef, ErrorCode, MAX_MESSAGE_SIZE, PrincipalCapabilityProof,
+    PrincipalRequest, PrincipalRequestFrame, PrincipalResponse, PrincipalResponseFrame,
+    ProtocolError, ProtocolVersion, RecommendedAction, RequestFrame, ResponseFrame, Role,
+    SeqpacketCodec, Validate,
 };
 
 use passless_core::agent::{PrincipalSessionId, ProfileId};
@@ -37,7 +38,7 @@ fn version_negotiation_accepts_current_major() {
 fn version_negotiation_accepts_higher_minor() {
     let offer = ProtocolVersion::new(1, 99);
     let negotiated = ProtocolVersion::negotiate(offer).unwrap();
-    assert_eq!(negotiated.minor, 5);
+    assert_eq!(negotiated, CURRENT_VERSION);
 }
 
 #[test]
