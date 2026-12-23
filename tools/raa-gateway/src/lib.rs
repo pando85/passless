@@ -21,6 +21,7 @@ pub mod refusals;
 pub mod rules;
 pub mod server;
 pub mod session;
+pub mod share;
 pub mod snapshot;
 pub mod token;
 pub mod unlock;

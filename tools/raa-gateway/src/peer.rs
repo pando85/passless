@@ -19,8 +19,8 @@ use self::forward::Forwards;
 
 use crate::audit::rfc3339_seconds;
 use crate::refusals::WINDOW;
+use crate::share::Limits;
 
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -29,7 +29,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
 use axum::http::StatusCode;
+use http_body_util::{BodyExt, Limited};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
@@ -54,8 +57,17 @@ use zeroize::Zeroizing;
 pub const PATH: &str = "/peer/v1/mcp";
 /// The address of the client that sent the request, as the gateway that got it found out.
 pub const CLIENT_HEADER: &str = "x-raa-client-address";
+/// What a gateway says about a request that a peer sent on, besides the answer itself: that it dealt with
+/// it, or why it did not begin. An answer without it is not one of a gateway that this one understands.
+pub const VERDICT_HEADER: &str = "x-raa-verdict";
+/// It dealt with the request, and the answer is the client's.
+pub const DONE: &str = "done";
+/// It serves too many requests of peers.
+pub const OVERLOADED: &str = "overloaded";
 /// The port of the peers, unless configured.
 pub const DEFAULT_PORT: u16 = 8443;
+/// As much as a request may have.
+const MAX_DRAINED: usize = 4 * 1024 * 1024;
 /// How often the certificate files are looked at.
 pub const DEFAULT_RELOAD: Duration = Duration::from_secs(10);
 
@@ -63,13 +75,13 @@ pub const DEFAULT_RELOAD: Duration = Duration::from_secs(10);
 /// are taken by connections that say nothing, the next ones still get their turn in time.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(1);
 /// To send the head of a request, and then its body.
-const RECEIVE_LIMIT: Duration = Duration::from_secs(10);
+pub const RECEIVE_LIMIT: Duration = Duration::from_secs(10);
 /// Connections that are not through the handshake. Further ones wait in the kernel's queue.
 const MAX_HANDSHAKES: usize = 256;
 /// Connections in the kernel's queue. When it is full, a peer tries again only after a second.
 const BACKLOG: u32 = 1024;
-/// Requests of peers at once, at least; see [`Limits`]. Further ones are refused with 503, which a peer can
-/// tell from a lost gateway.
+/// Requests of peers at once, at least; see [`limits`]. Further ones are refused with [`OVERLOADED`], so
+/// that their sessions do not seem lost.
 const MIN_REQUESTS: usize = 256;
 /// Requests at once for each session that there may be.
 const REQUESTS_PER_SESSION: usize = 8;
@@ -108,74 +120,17 @@ pub enum Members {
     Fixed(Vec<IpAddr>),
 }
 
-/// How many requests may be on their way between gateways: for peers, and at peers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    pub requests: usize,
-    /// Of these, for one user: calls that queue up for one browser do not keep the others out.
-    pub per_user: usize,
-}
-
-impl Limits {
-    pub fn new(max_sessions: usize, max_sessions_per_token: usize) -> Self {
-        let requests = max_sessions
+/// How many requests may be on their way between gateways: for peers, and at peers. Calls that a user queues
+/// up for one browser do not keep the others out.
+pub fn limits(max_sessions: usize, max_sessions_per_token: usize) -> Limits {
+    let all = max_sessions
+        .saturating_mul(REQUESTS_PER_SESSION)
+        .clamp(MIN_REQUESTS, Semaphore::MAX_PERMITS);
+    Limits {
+        all,
+        per_user: max_sessions_per_token
             .saturating_mul(REQUESTS_PER_SESSION)
-            .clamp(MIN_REQUESTS, Semaphore::MAX_PERMITS);
-        Self {
-            requests,
-            per_user: max_sessions_per_token
-                .saturating_mul(REQUESTS_PER_SESSION)
-                .min(requests / 2),
-        }
-    }
-}
-
-/// Counts the requests of each user.
-#[derive(Debug, Clone)]
-pub struct Shares {
-    per_user: usize,
-    users: Arc<Mutex<HashMap<String, usize>>>,
-}
-
-/// One request of a user, until dropped.
-#[derive(Debug)]
-pub struct Share {
-    shares: Shares,
-    user: String,
-}
-
-impl Shares {
-    pub fn new(limits: Limits) -> Self {
-        Self {
-            per_user: limits.per_user,
-            users: Arc::default(),
-        }
-    }
-
-    /// `None` if `user` has too many requests already.
-    pub fn take(&self, user: &str) -> Option<Share> {
-        let mut users = self.users.lock().unwrap_or_else(|e| e.into_inner());
-        let open = users.entry(user.to_string()).or_default();
-        if *open >= self.per_user {
-            return None;
-        }
-        *open += 1;
-        Some(Share {
-            shares: self.clone(),
-            user: user.to_string(),
-        })
-    }
-}
-
-impl Drop for Share {
-    fn drop(&mut self) {
-        let mut users = self.shares.users.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(open) = users.get_mut(&self.user) {
-            *open -= 1;
-            if *open == 0 {
-                users.remove(&self.user);
-            }
-        }
+            .min(all / 2),
     }
 }
 
@@ -468,7 +423,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
-    let requests = Arc::new(Semaphore::new(limits.requests));
+    let requests = Arc::new(Semaphore::new(limits.all));
     let refused = Arc::new(Rarely::default());
     let mut connections = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
@@ -542,9 +497,11 @@ async fn serve_connection(
         }
         // Counts as a handshake until it has its answer.
         Err(_) => (
-            Router::new().fallback(|| async {
+            Router::new().fallback(|request: Request| async {
+                drain(request.into_body()).await;
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
+                    [(VERDICT_HEADER, OVERLOADED)],
                     "too many requests of peers\n",
                 )
             }),
@@ -571,10 +528,17 @@ async fn linger(mut stream: TcpStream) -> std::io::Result<()> {
 }
 
 /// Read what a peer sends within [`RECEIVE_LIMIT`].
-pub async fn receive<T>(body: impl Future<Output = T>) -> Result<T, StatusCode> {
+async fn receive<T>(body: impl Future<Output = T>) -> Result<T, StatusCode> {
     tokio::time::timeout(RECEIVE_LIMIT, body)
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)
+}
+
+/// Read what is left of a request that is refused, and forget it. If the connection were closed before all of it
+/// has arrived, the sender would see that and not the answer.
+pub async fn drain(body: Body) {
+    let mut body = Limited::new(body, MAX_DRAINED);
+    let _ = receive(async { while let Some(Ok(_)) = body.frame().await {} }).await;
 }
 
 /// Have the kernel end the connection when the other side no longer answers.
@@ -789,24 +753,15 @@ mod tests {
     }
 
     #[test]
-    fn a_user_has_a_share_of_the_requests() {
-        let limits = |sessions, per_token| {
-            let limits = Limits::new(sessions, per_token);
-            (limits.requests, limits.per_user)
-        };
-        assert_eq!(limits(32, 4), (256, 32));
-        assert_eq!(limits(1, 1), (256, 8));
-        assert_eq!(limits(100, 100), (800, 400));
-        assert_eq!(limits(usize::MAX, 1), (Semaphore::MAX_PERMITS, 8));
-
-        let shares = Shares::new(Limits::new(1, 1));
-        let mut alice: Vec<_> = (0..8).map(|_| shares.take("alice").unwrap()).collect();
-        assert!(shares.take("alice").is_none());
-        let bob = shares.take("bob").unwrap();
-        alice.pop();
-        assert!(shares.take("alice").is_some());
-        drop((alice, bob));
-        assert!(shares.users.lock().unwrap().is_empty());
+    fn the_requests_at_once_follow_the_sessions() {
+        for (sessions, per_token, all, per_user) in [
+            (32, 4, 256, 32),
+            (1, 1, 256, 8),
+            (100, 100, 800, 400),
+            (usize::MAX, 1, Semaphore::MAX_PERMITS, 8),
+        ] {
+            assert_eq!(limits(sessions, per_token), Limits { all, per_user });
+        }
     }
 
     /// Too many requests get an answer, so that their sessions do not seem lost.
@@ -857,12 +812,18 @@ mod tests {
             .await
             .unwrap();
         stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3000000\r\n\r\n")
             .await
             .unwrap();
+        // Read to the end, though nothing is done with it: otherwise the answer is lost.
+        let half = vec![b'x'; 1_500_000];
+        stream.write_all(&half).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stream.write_all(&half).await.unwrap();
         let mut answer = String::new();
         stream.read_to_string(&mut answer).await.unwrap();
         assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        assert!(answer.contains("x-raa-verdict: overloaded\r\n"), "{answer}");
         // Its place among the handshakes is free again.
         let _ = handshakes.acquire().await.unwrap();
     }

@@ -5,12 +5,16 @@
 //! a millisecond, against the tenths of a second of a browser's action.
 
 use super::{
-    CLIENT_HEADER, Limits, Members, PATH, PeerTls, Peers, Rarely, Share, Shares, keep_alive,
+    CLIENT_HEADER, DONE, Members, PATH, PeerTls, Peers, Rarely, VERDICT_HEADER, keep_alive,
 };
+
+use crate::share::{Full, Limits, Share, Shares};
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +30,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -35,6 +39,11 @@ use tokio_rustls::client::TlsStream;
 const CONNECT_LIMIT: Duration = Duration::from_secs(2);
 /// How long a gateway that could not be reached gets no new sessions.
 const SKIP: Duration = Duration::from_secs(10);
+/// How long a user is not asked for again whom all gateways refused. Anyone at the identity provider can have
+/// a valid token.
+const REFUSED: Duration = Duration::from_secs(10);
+/// So many such users are remembered.
+const MAX_REFUSED: usize = 10_000;
 /// How long a list of the gateways is good, and how long to wait for one.
 const LOOKUP_AGE: Duration = Duration::from_secs(5);
 const LOOKUP_LIMIT: Duration = Duration::from_secs(2);
@@ -49,7 +58,8 @@ const WEIGHT_CONTEXT: &[u8] = b"raa-gateway/users-gateway/v1";
 const REQUEST_HEADERS: [HeaderName; 3] =
     [header::AUTHORIZATION, header::ACCEPT, header::CONTENT_TYPE];
 /// And with its answer.
-const ANSWER_HEADERS: [HeaderName; 5] = [
+const ANSWER_HEADERS: [HeaderName; 6] = [
+    HeaderName::from_static(VERDICT_HEADER),
     header::CONTENT_TYPE,
     header::CACHE_CONTROL,
     header::ALLOW,
@@ -63,62 +73,55 @@ const MCP_HEADERS: &str = "mcp-";
 pub enum Failed {
     /// No connection to it: nothing was sent.
     NotSent,
-    /// This gateway has too many requests at others: nothing was sent.
+    /// The user has too many requests at others: nothing was sent.
     Busy,
+    /// This gateway has too many requests at others, or no file descriptors: nothing was sent, and it says
+    /// nothing about the other gateway.
+    Overloaded,
     /// It broke off, or took too long. What became of the request is not known.
     Lost,
     /// It answered, with more than a gateway may send.
     TooLarge,
-}
-
-impl Failed {
-    fn text(self) -> &'static str {
-        match self {
-            Self::NotSent => "not_sent",
-            Self::Busy => "busy",
-            Self::Lost => "lost",
-            Self::TooLarge => "too_large",
-        }
-    }
+    /// Nobody waits for the answer any more.
+    GivenUp,
 }
 
 /// How often requests went to other gateways, by how that ended.
 #[derive(Debug, Default)]
-pub struct Forwards {
-    answered: AtomicU64,
-    failed: [AtomicU64; 4],
-}
+pub struct Forwards([AtomicU64; Self::OUTCOMES.len()]);
 
 impl Forwards {
-    const FAILURES: [Failed; 4] = [
-        Failed::NotSent,
-        Failed::Busy,
-        Failed::Lost,
-        Failed::TooLarge,
+    /// The other gateway dealt with it, or said why not; then as in [`Failed`].
+    const OUTCOMES: [&str; 8] = [
+        "answered",
+        "refused",
+        "not_sent",
+        "busy",
+        "overloaded",
+        "lost",
+        "too_large",
+        "given_up",
     ];
 
-    fn count<T>(&self, result: &Result<T, Failed>) {
-        let counter = match result {
-            Ok(_) => &self.answered,
-            Err(failed) => &self.failed[*failed as usize],
+    fn count(&self, result: &Result<Response<Body>, Failed>) {
+        let outcome = match result {
+            Ok(answer) => {
+                let verdict = answer.headers().get(VERDICT_HEADER);
+                usize::from(verdict.is_none_or(|verdict| verdict != DONE))
+            }
+            Err(Failed::NotSent) => 2,
+            Err(Failed::Busy) => 3,
+            Err(Failed::Overloaded) => 4,
+            Err(Failed::Lost) => 5,
+            Err(Failed::TooLarge) => 6,
+            Err(Failed::GivenUp) => 7,
         };
-        counter.fetch_add(1, Ordering::Relaxed);
+        self.0[outcome].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Each outcome and its count, all of them from the start on.
-    pub fn counts(&self) -> [(&'static str, u64); 5] {
-        let failed = |at: usize| {
-            let count = self.failed[at].load(Ordering::Relaxed);
-            (Self::FAILURES[at].text(), count)
-        };
-        let answered = self.answered.load(Ordering::Relaxed);
-        [
-            ("answered", answered),
-            failed(0),
-            failed(1),
-            failed(2),
-            failed(3),
-        ]
+    pub fn counts(&self) -> [(&'static str, u64); Self::OUTCOMES.len()] {
+        std::array::from_fn(|n| (Self::OUTCOMES[n], self.0[n].load(Ordering::Relaxed)))
     }
 }
 
@@ -132,6 +135,11 @@ pub struct Outgoing<'a> {
     /// As the client sent them. Only what the other gateway needs goes along.
     pub headers: &'a HeaderMap,
     pub body: Bytes,
+    /// Ends a stream of events that breaks off. Any other answer is complete, or there is none.
+    pub last_event: Bytes,
+    /// Whether this version knows a verdict other than [`DONE`]. An answer without one that it knows is as good
+    /// as none.
+    pub knows: fn(&str) -> bool,
 }
 
 /// The other gateways, as this one knows them.
@@ -142,14 +150,16 @@ pub struct Others {
     port: u16,
     members: Members,
     tls: PeerTls,
-    /// The members' addresses when they were last looked up.
-    known: Mutex<Option<(Instant, Vec<IpAddr>)>>,
+    /// The members' addresses when they were last looked up, and whether that worked.
+    known: Mutex<Option<(Instant, Vec<IpAddr>, bool)>>,
     /// Those that could not be reached, and when.
     unreachable: StdMutex<HashMap<IpAddr, Instant>>,
-    open: Arc<Semaphore>,
+    /// The users whom all gateways refused, and when.
+    refused: StdMutex<HashMap<String, Instant>>,
     shares: Shares,
     forwards: Arc<Forwards>,
     lookup_failed: Rarely,
+    unreachable_told: Rarely,
 }
 
 impl Others {
@@ -161,10 +171,11 @@ impl Others {
             tls: peers.tls.clone(),
             known: Mutex::default(),
             unreachable: StdMutex::default(),
-            open: Arc::new(Semaphore::new(limits.requests)),
+            refused: StdMutex::default(),
             shares: Shares::new(limits),
             forwards: peers.forwards.clone(),
             lookup_failed: Rarely::default(),
+            unreachable_told: Rarely::default(),
         }
     }
 
@@ -177,8 +188,10 @@ impl Others {
     ///
     /// The order depends only on the user and the addresses (rendezvous hashing), so that all gateways
     /// send a user to the same one, and one that comes or goes changes nothing for the others' users.
-    pub async fn in_order(&self, user: &str) -> Vec<IpAddr> {
-        let addresses = self.addresses().await;
+    ///
+    /// Also returns whether these are all that there are.
+    pub async fn in_order(&self, user: &str) -> (Vec<IpAddr>, bool) {
+        let (addresses, mut complete) = self.addresses().await;
         let mut unreachable = self.lock_unreachable();
         unreachable.retain(|_, since| since.elapsed() < SKIP);
         let mut all: Vec<_> = addresses
@@ -186,25 +199,49 @@ impl Others {
             .map(IpAddr::to_canonical)
             // With two address families each gateway is listed twice.
             .filter(|address| address.is_ipv4() == self.own.is_ipv4() && *address != self.own)
-            .filter(|address| !unreachable.contains_key(address))
+            .filter(|address| {
+                let skipped = unreachable.contains_key(address);
+                complete &= !skipped;
+                !skipped
+            })
             .chain([self.own])
             .collect();
         all.sort_by_cached_key(|address| Reverse(weight(user, *address)));
         all.dedup();
-        all
+        (all, complete)
     }
 
-    async fn addresses(&self) -> Vec<IpAddr> {
+    /// Remember that no gateway knows `user`.
+    pub fn refused_by_all(&self, user: &str) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if refused.len() >= MAX_REFUSED {
+            refused.retain(|_, since| since.elapsed() < REFUSED);
+        }
+        if refused.len() < MAX_REFUSED {
+            refused.insert(user.to_string(), Instant::now());
+        }
+    }
+
+    /// Whether all gateways refused `user` a moment ago.
+    pub fn was_refused(&self, user: &str) -> bool {
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused
+            .get(user)
+            .is_some_and(|since| since.elapsed() < REFUSED)
+    }
+
+    /// The members, and whether these are surely all.
+    async fn addresses(&self) -> (Vec<IpAddr>, bool) {
         let name = match &self.members {
-            Members::Fixed(addresses) => return addresses.clone(),
+            Members::Fixed(addresses) => return (addresses.clone(), true),
             Members::Name(name) => name,
         };
         // Held while looking up: who comes meanwhile waits for the same answer.
         let mut known = self.known.lock().await;
-        if let Some((at, addresses)) = &*known
+        if let Some((at, addresses, all)) = &*known
             && at.elapsed() < LOOKUP_AGE
         {
-            return addresses.clone();
+            return (addresses.clone(), *all);
         }
         let lookup = tokio::net::lookup_host((name.as_str(), self.port));
         let found = match tokio::time::timeout(LOOKUP_LIMIT, lookup).await {
@@ -212,44 +249,57 @@ impl Others {
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("no answer in time".to_string()),
         };
+        let all = found.is_ok();
         let addresses: Vec<_> = found.unwrap_or_else(|e| {
             if self.lookup_failed.now() {
                 log::warn!("peers: cannot look up {name}, using what was known: {e}");
             }
-            known.take().map(|(_, last)| last).unwrap_or_default()
+            known.take().map(|(_, last, _)| last).unwrap_or_default()
         });
-        *known = Some((Instant::now(), addresses.clone()));
-        addresses
+        *known = Some((Instant::now(), addresses.clone(), all));
+        (addresses, all)
     }
 
     fn lock_unreachable(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Instant>> {
         self.unreachable.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Have the gateway at `to` answer. The request is sent once at most.
+    /// Have the gateway at `to` answer, unless `given_up` completes first. The request is sent once at most.
     pub async fn forward(
         &self,
         to: IpAddr,
         outgoing: Outgoing<'_>,
+        given_up: impl Future<Output = ()>,
     ) -> Result<Response<Body>, Failed> {
-        let result = self.send(to, outgoing).await;
+        let result = tokio::select! {
+            result = self.send(to, outgoing) => result,
+            () = given_up => Err(Failed::GivenUp),
+        };
         self.forwards.count(&result);
         result
     }
 
     async fn send(&self, to: IpAddr, outgoing: Outgoing<'_>) -> Result<Response<Body>, Failed> {
-        let open = self.open.clone();
-        let open = (
-            self.shares.take(outgoing.user).ok_or(Failed::Busy)?,
-            open.try_acquire_owned().map_err(|_| Failed::Busy)?,
-        );
+        // The end of a session always gets through: it also ends the calls that wait there.
+        let share = match outgoing.method {
+            Method::DELETE => None,
+            _ => Some(self.shares.take(outgoing.user, 1)),
+        };
+        let share = share.transpose().map_err(|full| match full {
+            Full::User => Failed::Busy,
+            Full::All => Failed::Overloaded,
+        })?;
         let stream = match self.connect(to).await {
             Ok(stream) => {
                 self.lock_unreachable().remove(&to);
                 stream
             }
+            Err(e) if is_local(&e) => {
+                self.tell_unreachable(format_args!("cannot connect to {to}: {e}"));
+                return Err(Failed::Overloaded);
+            }
             Err(e) => {
-                log::warn!("peers: cannot reach {to}: {e}");
+                self.tell_unreachable(format_args!("cannot reach {to}: {e}"));
                 self.lock_unreachable().insert(to, Instant::now());
                 return Err(Failed::NotSent);
             }
@@ -275,16 +325,38 @@ impl Others {
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
                 .await
                 .map_err(|e| lost(&e))?;
-            // Closed when the client goes away, as its own connection is.
+            // Closed when nobody waits for the answer.
             let connection = AbortOnDrop(tokio::spawn(async move {
                 let _ = connection.await;
             }));
-            let answer = sender.send_request(request).await.map_err(|e| lost(&e))?;
+            let answer = match sender.try_send_request(request).await {
+                Ok(answer) => answer,
+                Err(mut failed) => {
+                    let unsent = failed.take_message().is_some();
+                    let e = failed.into_error();
+                    // In TLS 1.3 this end is through the handshake before the other one has checked it.
+                    // Its refusal may arrive before the request has left, or after.
+                    if !unsent && !is_refused_handshake(&e) {
+                        return Err(lost(&source(&e)));
+                    }
+                    self.tell_unreachable(format_args!("{to} takes no request: {}", source(&e)));
+                    self.lock_unreachable().insert(to, Instant::now());
+                    return Err(Failed::NotSent);
+                }
+            };
             let (head, body) = answer.into_parts();
+            let verdict = head.headers.get(VERDICT_HEADER);
+            let verdict = verdict.and_then(|verdict| verdict.to_str().ok());
+            if !verdict.is_some_and(|verdict| verdict == DONE || (outgoing.knows)(verdict)) {
+                return Err(lost(&"this version does not understand what it did"));
+            }
             let body = if is_event_stream(&head.headers) {
                 Body::new(Events {
-                    body,
-                    _open: (connection, open),
+                    body: Some(body),
+                    deadline: Box::pin(tokio::time::sleep_until(deadline)),
+                    pending: Vec::new(),
+                    last_event: outgoing.last_event,
+                    _open: (connection, share),
                 })
             } else {
                 // Complete before anything is passed on: a client that gets half of an answer may ask again.
@@ -306,7 +378,7 @@ impl Others {
 
     /// A connection to the peer at `to`, which has shown the peers' certificate: whatever else has the
     /// address by now gets nothing, above all not the user's token.
-    async fn connect(&self, to: IpAddr) -> Result<TlsStream<TcpStream>, String> {
+    async fn connect(&self, to: IpAddr) -> std::io::Result<TlsStream<TcpStream>> {
         let connect = async {
             let stream = TcpStream::connect(SocketAddr::new(to, self.port)).await?;
             keep_alive(&stream)?;
@@ -314,11 +386,35 @@ impl Others {
                 .connect(self.tls.name().clone(), stream)
                 .await
         };
-        match tokio::time::timeout(CONNECT_LIMIT, connect).await {
-            Ok(connected) => connected.map_err(|e| e.to_string()),
-            Err(_) => Err("no answer in time".to_string()),
-        }
+        tokio::time::timeout(CONNECT_LIMIT, connect)
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("no answer in time")))
     }
+
+    /// While a gateway is gone, each request for its sessions finds that out again.
+    fn tell_unreachable(&self, problem: fmt::Arguments<'_>) {
+        let level = if self.unreachable_told.now() {
+            log::Level::Warn
+        } else {
+            log::Level::Debug
+        };
+        log::log!(level, "peers: {problem}");
+    }
+}
+
+/// Whether this gateway lacks something, so that nothing was found out about the other one.
+fn is_local(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EADDRNOTAVAIL
+                | libc::EAGAIN
+        )
+    )
 }
 
 fn weight(user: &str, address: IpAddr) -> [u8; 32] {
@@ -347,6 +443,35 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.starts_with("text/event-stream"))
 }
 
+/// What `error` is about: hyper's own text only says that something failed.
+fn source(error: &hyper::Error) -> String {
+    std::error::Error::source(error).map_or_else(|| error.to_string(), ToString::to_string)
+}
+
+/// Whether the other side ended the TLS handshake with an alert, so that it read nothing of the request.
+fn is_refused_handshake(error: &hyper::Error) -> bool {
+    use rustls::AlertDescription as Alert;
+    let alert = std::error::Error::source(error)
+        .and_then(|e| e.downcast_ref::<std::io::Error>()?.get_ref())
+        .and_then(|e| e.downcast_ref::<rustls::Error>());
+    // Those with which a server refuses a client's certificate.
+    matches!(
+        alert,
+        Some(rustls::Error::AlertReceived(
+            Alert::BadCertificate
+                | Alert::UnsupportedCertificate
+                | Alert::CertificateRevoked
+                | Alert::CertificateExpired
+                | Alert::CertificateUnknown
+                | Alert::CertificateRequired
+                | Alert::UnknownCA
+                | Alert::AccessDenied
+                | Alert::DecryptError
+                | Alert::HandshakeFailure
+        ))
+    )
+}
+
 /// Ends the task of a connection with whoever waits for it.
 #[derive(Debug)]
 struct AbortOnDrop(JoinHandle<()>);
@@ -357,22 +482,84 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// A stream of events, passed on as it comes.
+/// A stream of events, passed on as it comes, one or more whole events at a time. If it breaks off, the rest
+/// of an event is dropped and `last_event` follows, so that the client has an answer.
 struct Events {
-    body: Incoming,
-    _open: (AbortOnDrop, (Share, OwnedSemaphorePermit)),
+    /// Until it has ended.
+    body: Option<Incoming>,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    /// The beginning of an event.
+    pending: Vec<u8>,
+    last_event: Bytes,
+    _open: (AbortOnDrop, Option<Share>),
 }
 
 impl hyper::body::Body for Events {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = Infallible;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let this = &mut *self;
+        while let Some(body) = &mut this.body {
+            let frame = match Pin::new(body).poll_frame(cx) {
+                Poll::Ready(frame) => frame,
+                Poll::Pending if this.deadline.as_mut().poll(cx).is_pending() => {
+                    return Poll::Pending;
+                }
+                Poll::Pending => {
+                    log::warn!("peers: a stream of events takes too long");
+                    this.body = None;
+                    return Poll::Ready(Some(Ok(Frame::data(this.last_event.clone()))));
+                }
+            };
+            match frame {
+                Some(Ok(frame)) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    // What was there has no end of an event in it, but perhaps the beginning of one.
+                    let looked_at = this.pending.len().saturating_sub(3);
+                    this.pending.extend_from_slice(&data);
+                    let whole = match end_of_events(&this.pending[looked_at..]) {
+                        0 => 0,
+                        end => looked_at + end,
+                    };
+                    if whole > 0 {
+                        let rest = this.pending.split_off(whole);
+                        let events = std::mem::replace(&mut this.pending, rest);
+                        return Poll::Ready(Some(Ok(Frame::data(events.into()))));
+                    }
+                    if this.pending.len() <= MAX_ANSWER_BYTES {
+                        continue;
+                    }
+                    log::warn!("peers: an event is too large");
+                }
+                Some(Err(e)) => log::warn!("peers: a stream of events broke off: {}", source(&e)),
+                None => {
+                    this.body = None;
+                    break;
+                }
+            }
+            this.body = None;
+            return Poll::Ready(Some(Ok(Frame::data(this.last_event.clone()))));
+        }
+        Poll::Ready(None)
     }
+}
+
+/// Where the last whole event in `text` ends: after an empty line.
+fn end_of_events(text: &[u8]) -> usize {
+    [&b"\n\n"[..], b"\r\n\r\n", b"\r\r"]
+        .iter()
+        .filter_map(|end| {
+            let at = text.windows(end.len()).rposition(|part| part == *end)?;
+            Some(at + end.len())
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -411,7 +598,7 @@ mod tests {
             reload: super::super::DEFAULT_RELOAD,
             forwards: Arc::default(),
         };
-        Others::new(own, &peers, Limits::new(1, 1))
+        Others::new(own, &peers, super::super::limits(1, 1))
     }
 
     fn fixed(addresses: &[&str]) -> Members {
@@ -431,18 +618,18 @@ mod tests {
         let mut first: HashMap<IpAddr, usize> = HashMap::new();
         for n in 0..300 {
             let user = format!("oidc:idp:{n}");
-            let order = one.in_order(&user).await;
+            let order = one.in_order(&user).await.0;
             assert_eq!(order.len(), 3);
-            assert_eq!(order, two.in_order(&user).await);
+            assert_eq!(order, two.in_order(&user).await.0);
             *first.entry(order[0]).or_default() += 1;
             // Without the third, only its own users move.
             let mut rest = order.clone();
             rest.retain(|address| address.to_string() != addresses[2]);
-            assert_eq!(rest, fewer.in_order(&user).await);
+            assert_eq!(rest, fewer.in_order(&user).await.0);
         }
         assert!(first.values().all(|users| *users > 60), "{first:?}");
         // Other versions must agree too.
-        let order = one.in_order("oidc:idp:alice").await;
+        let order = one.in_order("oidc:idp:alice").await.0;
         assert_eq!(order.first().unwrap().to_string(), "10.0.0.3");
     }
 
@@ -450,7 +637,7 @@ mod tests {
     async fn a_gateway_that_cannot_be_reached_is_skipped_for_new_sessions() {
         let others = others("127.0.0.1", fixed(&["127.0.0.1", "127.0.0.2"]));
         let away: IpAddr = "127.0.0.2".parse().unwrap();
-        assert!(others.in_order("u").await.contains(&away));
+        assert!(others.in_order("u").await.0.contains(&away));
         let headers = HeaderMap::new();
         let failed = others
             .forward(
@@ -461,22 +648,58 @@ mod tests {
                     method: Method::POST,
                     headers: &headers,
                     body: Bytes::new(),
+                    last_event: Bytes::new(),
+                    knows: |_| false,
                 },
+                std::future::pending(),
             )
             .await
             .unwrap_err();
         assert_eq!(failed, Failed::NotSent);
-        assert_eq!(others.in_order("u").await, [others.own]);
+        assert_eq!(others.in_order("u").await, (vec![others.own], false));
         let long_ago = Instant::now().checked_sub(SKIP).unwrap();
         others.lock_unreachable().insert(away, long_ago);
-        assert!(others.in_order("u").await.contains(&away));
-        assert_eq!(others.forwards.counts()[1], ("not_sent", 1));
+        let (all, complete) = others.in_order("u").await;
+        assert!(all.contains(&away) && complete);
+        assert_eq!(others.forwards.counts()[2], ("not_sent", 1));
+    }
+
+    #[test]
+    fn a_refused_user_is_remembered_for_a_while() {
+        let others = others("127.0.0.1", fixed(&[]));
+        assert!(!others.was_refused("a"));
+        others.refused_by_all("a");
+        assert!(others.was_refused("a") && !others.was_refused("b"));
+        let long_ago = Instant::now().checked_sub(REFUSED).unwrap();
+        let mut refused = others.refused.lock().unwrap();
+        refused.insert("a".to_string(), long_ago);
+        refused.extend((0..MAX_REFUSED).map(|n| (n.to_string(), long_ago)));
+        drop(refused);
+        assert!(!others.was_refused("a"));
+        others.refused_by_all("b");
+        assert!(others.was_refused("b"));
+        assert_eq!(others.refused.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_whole_events_are_passed_on() {
+        for (text, end) in [
+            ("", 0),
+            ("data: 1\n", 0),
+            ("data: 1\n\n", 9),
+            ("data: 1\n\ndata: 2\n", 9),
+            ("data: 1\r\n\r\ndata: 2\r\n\r\n:", 22),
+            ("data: 1\r\rd", 9),
+        ] {
+            assert_eq!(end_of_events(text.as_bytes()), end, "{text:?}");
+        }
     }
 
     #[tokio::test]
     async fn gateways_are_found_by_name() {
         let found = others("127.0.0.9", Members::Name("localhost".to_string()));
-        let mut all = found.in_order("u").await;
+        let (mut all, complete) = found.in_order("u").await;
+        assert!(complete);
         all.sort();
         assert_eq!(
             all.iter().map(IpAddr::to_string).collect::<Vec<_>>(),
@@ -486,8 +709,57 @@ mod tests {
         let long_ago = Instant::now().checked_sub(LOOKUP_AGE).unwrap();
         let last: IpAddr = "127.0.0.7".parse().unwrap();
         let lost = others("127.0.0.9", Members::Name("no such name".to_string()));
-        assert_eq!(lost.in_order("u").await, [lost.own]);
-        *lost.known.lock().await = Some((long_ago, vec![last]));
-        assert!(lost.in_order("u").await.contains(&last));
+        assert_eq!(lost.in_order("u").await, (vec![lost.own], false));
+        *lost.known.lock().await = Some((long_ago, vec![last], true));
+        for _ in 0..2 {
+            let (known, complete) = lost.in_order("u").await;
+            assert!(known.contains(&last) && !complete);
+        }
+    }
+
+    /// Run by [`without_descriptors_nothing_is_found_out_about_the_others`] in a process of its own, as it
+    /// uses up all file descriptors.
+    #[tokio::test]
+    async fn without_descriptors_child() {
+        if std::env::var_os("RAA_WITHOUT_DESCRIPTORS").is_none() {
+            return;
+        }
+        let others = others("127.0.0.1", fixed(&["127.0.0.1", "127.0.0.2"]));
+        let away: IpAddr = "127.0.0.2".parse().unwrap();
+        // SAFETY: plain system calls; the limit is a valid struct.
+        unsafe {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            while libc::dup(0) >= 0 {}
+        }
+        let headers = HeaderMap::new();
+        let outgoing = Outgoing {
+            user: "u",
+            client: away,
+            method: Method::DELETE,
+            headers: &headers,
+            body: Bytes::new(),
+            last_event: Bytes::new(),
+            knows: |_| false,
+        };
+        let result = others.forward(away, outgoing, std::future::pending()).await;
+        assert_eq!(result.unwrap_err(), Failed::Overloaded);
+        assert!(others.in_order("u").await.0.contains(&away));
+        println!("checked");
+    }
+
+    #[test]
+    fn without_descriptors_nothing_is_found_out_about_the_others() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["without_descriptors_child", "--nocapture"])
+            .env("RAA_WITHOUT_DESCRIPTORS", "1")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{output}");
+        assert!(output.contains("checked"), "{output}");
     }
 }
