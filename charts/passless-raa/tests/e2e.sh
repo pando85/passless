@@ -58,6 +58,7 @@ encryption: {existingSecret: raa-key}
 users: [{name: alice}]
 rules: [{rpId: $rp, authenticate: allow, register: allow}]
 gateway: {allowPrivate: [$rp]}
+audit: {stdout: true}
 # The test certificate is trusted for this browser only, by key pin.
 passless:
   browserCommand: [/usr/local/bin/chromium, --headless=new, --ignore-certificate-errors-spki-list=$spki]
@@ -85,6 +86,13 @@ token=$(k exec deploy/passless-raa -c raa -- raa-gateway token create --id e2e -
 forward "$ns" pod/rp 443
 rp_port=$port
 drive register,signin,scrape
+
+say "the audit on standard output verifies and names the pod"
+pod=$(k get pods -l app.kubernetes.io/component=gateway -o jsonpath='{.items[0].metadata.name}')
+k logs "$pod" -c raa >"$work/pod.log"
+k exec -i "$pod" -c raa -- passless agent-admin audit verify-lines <"$work/pod.log" | tee "$work/verify.log"
+grep -q "\"pods\":\[\"$pod\"\]" "$work/verify.log"
+grep -q "\"audit\":\"gateway\",\"pod\":\"$pod\".*\"token_id\":\"e2e\"" "$work/pod.log"
 
 say "the browser's network cannot reach the cluster's API"
 # shellcheck disable=SC2016 # JavaScript

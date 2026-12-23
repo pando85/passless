@@ -27,6 +27,54 @@ mod agent_admin_cli {
         )
     }
 
+    /// A chain of one record, as the daemon writes it (its hash is over exactly these values).
+    fn audit_line(payload: &str) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"passless/audit/record/v1");
+        hasher.update([0u8; 32]);
+        for number in [1u64, 5, 6] {
+            hasher.update(number.to_le_bytes());
+        }
+        hasher.update((payload.len() as u32).to_le_bytes());
+        hasher.update(payload);
+        let hash = hex::encode(hasher.finalize());
+        serde_json::json!({
+            "audit": "daemon", "pod": "raa-1", "chain": &hash[..16], "sequence": 1,
+            "wall_time_ms": 5, "monotonic_ms": 6, "previous_hash": "0".repeat(64), "hash": hash,
+            "payload": payload,
+        })
+        .to_string()
+    }
+
+    /// Collected audit lines are verified without a daemon, and the exit status tells the result.
+    #[test]
+    fn verify_lines_needs_no_daemon_and_fails_on_altered_lines() {
+        let home = tempdir().unwrap();
+        let file = home.path().join("collected.log");
+        let verify = |text: &str| {
+            fs::write(&file, text).unwrap();
+            let args = ["audit", "verify-lines", file.to_str().unwrap()];
+            run_install(home.path(), home.path(), &args)
+        };
+        let line = audit_line(r#"{"kind":"daemon.stop"}"#);
+        let (stdout, stderr, code) = verify(&format!("a log line\n{line}\n"));
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        assert!(
+            stdout.contains("integrity_ok") && stdout.contains("raa-1"),
+            "{stdout}"
+        );
+
+        let (stdout, stderr, code) = verify(&line.replace("daemon.stop", "daemon.stoq"));
+        assert_eq!(code, 1, "{stdout}{stderr}");
+        assert!(stderr.contains("altered"), "{stderr}");
+
+        let (_, stderr, code) = verify("a log line\n");
+        assert_eq!(code, 1);
+        assert!(stderr.contains("audit_stdout"), "{stderr}");
+    }
+
     #[test]
     fn install_creates_skill_for_explicit_opencode_user_scope() {
         let home = tempdir().unwrap();

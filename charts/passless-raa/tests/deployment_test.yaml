@@ -52,6 +52,18 @@ tests:
           content:
             name: PASSLESS_FIRECRAWL_API_KEY
             valueFrom: {secretKeyRef: {name: firecrawl, key: api-key}}
+  - it: Writes the audit to standard output only when asked
+    template: templates/deployment.yaml
+    asserts:
+      - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: PASSLESS_AUDIT_STDOUT}, any: true}
+      - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_AUDIT_STDOUT}, any: true}
+  - it: Writes the audit of both processes to standard output with the pod's name
+    template: templates/deployment.yaml
+    set: {audit.stdout: true}
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: PASSLESS_AUDIT_STDOUT, value: "true"}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_AUDIT_STDOUT, value: "true"}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}}
   - it: Mounts the password store's keys
     template: templates/deployment.yaml
     set:

@@ -21,6 +21,7 @@ vault:
   address: https://vault.example:8200
   namespace: agents
 caBundle: {configMap: corporate-ca}
+audit: {stdout: true}
 seccomp:
   type: Localhost
   installer: {enabled: true}
