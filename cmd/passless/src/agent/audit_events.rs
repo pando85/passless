@@ -4667,12 +4667,12 @@ mod tests {
     #[test]
     fn test_all_event_kinds_constructible() {
         let events = all_test_events();
-        assert_eq!(events.len(), 65);
+        assert_eq!(events.len(), 66);
         let mut kinds = HashSet::new();
         for event in &events {
             kinds.insert(event.kind_name().to_string());
         }
-        assert_eq!(kinds.len(), 65, "duplicate kind names detected");
+        assert_eq!(kinds.len(), 66, "duplicate kind names detected");
     }
 
     #[test]
@@ -4873,6 +4873,7 @@ mod tests {
             "browser_lease.cleanup",
             "browser_lease.quarantine",
             "browser_lease.interception",
+            "browser_cookies.read",
             "intent.create",
             "intent.approve",
             "intent.deny",

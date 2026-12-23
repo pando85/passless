@@ -7,9 +7,7 @@
 //! So the daemon's own commands, which run on the real root session, and what an earlier client left
 //! behind, never mix with this client's messages.
 
-use crate::agent::cdp_filter::{
-    AGENT_ID_LIMIT, ExtensionCdpFilter, Inspected, RequestVerdict, TARGET_DENIED,
-};
+use crate::agent::cdp_filter::{ExtensionCdpFilter, Inspected, RequestVerdict, TARGET_DENIED};
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
