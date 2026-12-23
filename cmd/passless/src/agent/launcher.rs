@@ -876,6 +876,7 @@ unsafe fn mark_inherited_cloexec() -> Result<(), io::Error> {
 /// Arm `PR_SET_PDEATHSIG(signal)` and confirm that `parent` is still this process's parent: if it
 /// died before the signal was armed, the signal will never come, so the child refuses to run
 /// (`ESRCH`). Call it after any credential change, which clears the parent-death signal.
+/// The signal gets its default action back: until `exec` the child has the daemon's handlers.
 /// Async-signal-safe.
 ///
 /// # Safety
@@ -887,6 +888,7 @@ pub(crate) unsafe fn bind_parent_death(
 ) -> Result<(), io::Error> {
     // SAFETY: plain syscalls on this process.
     unsafe {
+        libc::signal(signal, libc::SIG_DFL);
         if libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) < 0 {
             return Err(io::Error::last_os_error());
         }
