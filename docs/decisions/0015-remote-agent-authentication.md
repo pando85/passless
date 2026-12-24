@@ -1,6 +1,6 @@
 # ADR 0015: Remote Agent Authentication and Session Delegation
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-24) for the scope of [RAA V1](../plans/raa-v1.md): the rows marked Done in the [roadmap](#high-level-roadmap). What the others leave open remains a proposal
 - **Date:** 2026-12-09
 - **Decision owners:** Passless maintainers
 - **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented; so are OIDC behind an MCP gateway (4a), signed-in scraping (7a), a credential store per user (8a), encrypted stores and Vault, and the Kubernetes chart; see [RAA V1](../plans/raa-v1.md). Of [RAA V2](../plans/raa-v2.md), the metrics and claim rules for a shared profile are implemented, and gateways forward requests to each other, which the chart does not use yet. The rest of high availability, process separation and the rest of phases 4 and 8 are planned

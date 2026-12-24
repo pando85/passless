@@ -278,7 +278,7 @@ allows it for an exact site, and no user needs it once their passkeys are synced
 
 ## V1-J. Documentation and ADR
 
-Implemented, except the acceptance of the ADR.
+Implemented.
 
 - ADR 0015 amended to match V1 (token administration in the gateway, launch through the wrapper,
   Kubernetes deployment, OIDC access tokens forwarded by an MCP gateway, a store per user); accepted
@@ -314,14 +314,15 @@ V1-N ─▶ V1-O ─────────────────────
 ## Status
 
 V1-A to V1-F are implemented and merged (#677). V1-K to V1-N too: #713 (K), #714 (L),
-#715 (M), #717 and #718 (N). V1-H is merged (#723), and so is V1-I (#729, #737). V1-J is done except for the
-acceptance of ADR 0015. V1-O is planned.
+#715 (M), #717 and #718 (N). V1-H is merged (#723), and so are V1-I (#729, #737) and V1-J (#754). ADR 0015 is
+accepted for this scope with 0.33.0. V1-O comes in the next release.
 V1-G gate results so far:
 
 | Check | Result |
 |---|---|
 | Lints, workspace tests | clean; 2940 passed |
 | Agent E2E (`make test-agent-e2e`) | PASS=75, incl. E2E-72 (external principal), E2E-75 (chrome-devtools), E2E-76..79 (security regressions) |
+| Full agent E2E matrix (`make test-agent-e2e-full`) on 0.33.0 | PASS=860; 12 more, headed with two browsers, pass since a fix of the test harness. Skipped: 48 that need the human device, and 12 for browser-use and agent-browser, which were not installed |
 | `contrib/raa/smoke.sh`, `smoke-pass.sh`, `smoke-compose.sh` | pass, incl. 120 browser-escape checks (direct and through redirects) |
 | arm64 image (`contrib/raa/smoke.sh` on an arm64 runner, in CI) | pass, incl. the Chromium policy; the test fails without it |
 | Multi-user with Vault (E2E-84) | pass with a real Vault and a stand-in identity provider: two users sign in with their own passkeys after a daemon restart |
@@ -330,16 +331,14 @@ V1-G gate results so far:
 | OIDC refusals (gateway tests) | pass: wrong issuer, audience, scope, signature and algorithm, expired token, unlisted subject |
 | Security review | 1 critical (agent reaching the loopback CDP port through the browser), 1 high (Playwright `filename` writes under `/data`), 1 medium, 6 low: all fixed or documented in [RAA security](../raa/security.md) |
 | Security review of 0.32.0 | 2 medium, 6 low: fixed (#729, #730, #731, #733, #734) or documented (#737) |
+| Security review of the changes from 0.32.0 to 0.33.0 | done; findings fixed or documented |
 | Threat model | [RAA security](../raa/security.md), with what the shared user exposes |
 | Kanidm, agentgateway and Vault (`contrib/raa/smoke-oidc.sh`) | pass with the published 0.31.0 image: two users sign in through the MCP gateway, neither can use the other's passkeys or session |
 | Claude Code 2.1.357, opencode 2.6.6 | pass: tool calls, passkey sign-in, and a new session after theirs ended ([results](../raa/clients.md#when-a-session-ends-under-a-running-client)) |
 
-Open before tagging:
+Not in 0.33.0:
 
-- ADR 0015 acceptance.
-- V1-O.
-- The full E2E matrix (`make test-agent-e2e-full`) on the release candidate. The results above are of the CI subset.
-- A security review of the changes since 0.32.0 as a whole.
+- V1-O, the one-way sync: next release.
 - Cursor in the manual client matrix.
 
 Known V1 limitations: the browser runs as the daemon's UID; the gateway checks only the URL of a navigation call, so a redirect, or a name that resolves differently for the browser, gets past it; `pass` concurrency races documented in `contrib/raa/README.md`.
