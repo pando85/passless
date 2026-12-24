@@ -113,10 +113,11 @@ contrib/raa/smoke.sh           # local backend
 contrib/raa/smoke-pass.sh      # pass backend: git over SSH, two containers taking turns
 contrib/raa/smoke-compose.sh   # compose.yaml behind Caddy, both backends
 contrib/raa/smoke-oidc.sh      # users of Kanidm behind agentgateway, passkeys in Vault
+contrib/raa/smoke-sync.sh      # users' own passless sends passkeys through Caddy to Vault
 contrib/raa/smoke-firecrawl.sh # Firecrawl's renderer keeps cookies on the host of the page
 ```
 
-They need docker, node and openssl (`smoke-compose.sh` and `smoke-oidc.sh` also curl, `smoke-compose.sh` and
+They need docker, node and openssl (`smoke-compose.sh`, `smoke-oidc.sh` and `smoke-sync.sh` also curl, `smoke-compose.sh` and
 `smoke-firecrawl.sh` docker compose). Each but the last builds
 the images, starts a test relying party (`https://rp-a.test`, from `tests/agent-e2e`) and, through
 the gateway with allowlisted tools only, creates a passkey and signs in; the relying party confirms
@@ -129,7 +130,11 @@ inputs.
 the token labels in the daemon audit.
 `smoke-oidc.sh` logs two users in to Kanidm, checks that neither can use the other's passkeys or session
 and that a user who is not listed and one without the scope are refused, then replaces the container and
-its volume and signs both in again. It also logs in as a client that knows only the URL of `raa-gateway`. `SMOKE_SKIP_BUILD=1` reuses existing images.
+its volume and signs both in again. It also logs in as a client that knows only the URL of `raa-gateway`.
+`smoke-sync.sh` runs passless as on three computers of one user, two with a local store and one with a password store. They log in
+to Kanidm and send their passkeys, and an agent signs in with one. Then come renames, deletions, missing files, sites off
+the list, a server and a Vault that are away, and a login that ends. The computers are containers without a desktop or a device.
+`SMOKE_SKIP_BUILD=1` reuses existing images.
 
 `make chart-e2e` tests the [Helm chart](../../charts/passless-raa/README.md) with these images in kind
 clusters: with one user, with the same two users and their agents in the cluster, and with pods that connect

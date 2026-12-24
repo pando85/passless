@@ -396,6 +396,7 @@ jobs:
         run: |
           docker build -q -f contrib/raa/smoke/rp.Dockerfile -t passless-raa-smoke-rp:smoke .
           docker build -q -t passless-raa-smoke-git:smoke - < contrib/raa/smoke/git-ssh.Dockerfile
+          docker build -q -f contrib/raa/smoke/pc.Dockerfile -t passless-raa-smoke-pc:smoke .
 
       - name: Smoke test (local backend)
         env:
@@ -416,6 +417,11 @@ jobs:
         env:
           SMOKE_SKIP_BUILD: 1
         run: contrib/raa/smoke-oidc.sh
+
+      - name: Smoke test (passkeys that users send from their computers)
+        env:
+          SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke-sync.sh
 
       - name: Smoke test (cookies in Firecrawl's renderer)
         run: contrib/raa/smoke-firecrawl.sh
