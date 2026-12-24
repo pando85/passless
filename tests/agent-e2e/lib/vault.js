@@ -72,8 +72,14 @@ async function startVault(env, idp) {
     bound_claims: { scope: ['mcp_passless', 'mcp_passless *', '* mcp_passless', '* mcp_passless *'] },
     token_policies: ['passless'], token_ttl: '15m', token_max_ttl: '15m',
   });
+  // For the sync of users' own passkeys (E2E-89): agents' tokens cannot use it.
+  await root('POST', 'auth/jwt/role/passless-sync', {
+    role_type: 'jwt', user_claim: 'sub', bound_audiences: ['passless-sync'], bound_claims_type: 'glob',
+    bound_claims: { scope: ['passless_sync', 'passless_sync *', '* passless_sync', '* passless_sync *'] },
+    token_policies: ['passless'], token_ttl: '5m', token_max_ttl: '5m',
+  });
   return {
-    config: { address, role: 'passless' },
+    config: { address, role: 'passless', sync: { role: 'passless-sync' } },
     root, call,
     /** `METHOD path` of every request with a user's token (or a login) since the last call. */
     requests: (() => {

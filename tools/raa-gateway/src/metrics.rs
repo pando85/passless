@@ -53,6 +53,11 @@ const REQUESTS: Family = Family {
     label: "outcome",
     help: "Requests that sessions answered, without those that start one.",
 };
+const SYNCS: Family = Family {
+    name: "raa_gateway_sync_requests_total",
+    label: "outcome",
+    help: "Requests for the sync of passkeys, by the daemon's answer.",
+};
 const REFUSALS: Family = Family {
     name: "raa_gateway_refusals_total",
     label: "reason",
@@ -68,10 +73,11 @@ const AUTH_BACKOFFS: Family = Family {
     label: "outcome",
     help: "Waits after wrong tokens (blocked), and those in which the client came back (throttled).",
 };
-const FAMILIES: [Family; 6] = [
+const FAMILIES: [Family; 7] = [
     SESSION_STARTS,
     SESSION_ENDS,
     REQUESTS,
+    SYNCS,
     REFUSALS,
     AUTH_FAILURES,
     AUTH_BACKOFFS,
@@ -108,6 +114,7 @@ impl Metrics {
             Event::SessionStart => SESSION_STARTS,
             Event::SessionEnd => SESSION_ENDS,
             Event::Request => REQUESTS,
+            Event::Sync => SYNCS,
             Event::Refusal => REFUSALS,
             Event::AuthFailure => AUTH_FAILURES,
             Event::AuthBackoff => AUTH_BACKOFFS,

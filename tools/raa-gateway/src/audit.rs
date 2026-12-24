@@ -25,6 +25,8 @@ pub enum Event {
     Request,
     Refusal,
     AuthFailure,
+    /// A user's own passless asked for something at `/sync/v1`.
+    Sync,
     /// A client was told to wait (HTTP 429) after repeated authentication failures.
     AuthBackoff,
 }

@@ -18,7 +18,7 @@ use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
-use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
+use raa_gateway::oidc::{IssuerSettings, Oidc, SyncSettings, UserSettings};
 use raa_gateway::peer::forward::{Forwards, Others};
 use raa_gateway::peer::{
     CLIENT_HEADER, DONE, Members, PATH, PeerFiles, PeerTls, Peers, VERDICT_HEADER, ends, limits,
@@ -169,7 +169,9 @@ fn write_fake_wrapper(dir: &Path) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let script = dir.join("fake-passless");
     let text = format!(
-        "#!/bin/sh\nexport RAA_FAKE_MCP=1 RAA_FAKE_CALLS=\"$0.calls\"\nexec '{}' fake_mcp_child --exact \
+        "#!/bin/sh\n\
+         [ \"$1\" != agent-admin ] || {{ echo '{{\"result\":\"created\"}}'; exit; }}\n\
+         export RAA_FAKE_MCP=1 RAA_FAKE_CALLS=\"$0.calls\"\nexec '{}' fake_mcp_child --exact \
          --nocapture --quiet --test-threads=1\n",
         exe.display()
     );
@@ -1199,13 +1201,17 @@ impl Idp {
     }
 
     fn token(&self, subject: &str) -> String {
+        self.token_for(subject, "mcp", "")
+    }
+
+    fn token_for(&self, subject: &str, audience: &str, scope: &str) -> String {
         use p256::pkcs8::EncodePrivateKey;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let claims = json!({ "iss": self.issuer, "sub": subject, "aud": "mcp", "iat": now,
-            "exp": now + 900 });
+        let claims = json!({ "iss": self.issuer, "sub": subject, "aud": audience, "iat": now,
+            "scope": scope, "exp": now + 900 });
         let header = jsonwebtoken::Header {
             kid: Some("k".into()),
             ..jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256)
@@ -1302,6 +1308,59 @@ async fn a_blocked_user_is_not_sent_on() {
     let expected = ("oidc:idp:zoe".to_string(), "blocked_subject".to_string());
     let written = new.refused();
     assert!(!written.is_empty() && written.iter().all(|line| *line == expected));
+    for gateway in [old, new] {
+        gateway.stop().await;
+    }
+}
+
+/// Any gateway answers a request for the sync itself, and none takes one from a peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_for_the_sync_are_not_sent_on() {
+    let (group, idp) = (Group::new(2).await, Idp::start().await);
+    let start = async |n, users: &[&str]| {
+        let sync = SyncSettings {
+            issuer: idp.issuer.clone(),
+            audiences: vec!["sync".into()],
+            required_scopes: vec!["passless_sync".into()],
+            jwks_url: Some(format!("{}/keys", idp.issuer)),
+            users_of: "idp".into(),
+        };
+        let options = Options {
+            oidc: idp.oidc(users).with_sync(sync).unwrap(),
+            ..Options::default()
+        };
+        group.start_with(n, options).await
+    };
+    let (old, new) = (
+        start(0, &["alice"]).await,
+        start(1, &["alice", "zoe"]).await,
+    );
+    let path = "/sync/v1/passkeys/AQEBAQEBAQE";
+    let body = json!({ "v": 1, "rp": "site.example", "key": "k", "sealed": "c2VhbGVk" });
+    let authorization = |user| {
+        let token = idp.token_for(user, "sync", "passless_sync");
+        format!("Authorization: Bearer {token}")
+    };
+    let put = async |gateway: &Gateway, user| {
+        let stream = TcpStream::connect(gateway.addr).await.unwrap();
+        exchange(stream, "PUT", path, &[authorization(user)], Some(&body))
+            .await
+            .unwrap()
+    };
+    for gateway in [&old, &new, &old] {
+        let stored = put(gateway, "alice").await;
+        assert_eq!(stored.status, 200, "{}", stored.body);
+    }
+    // Known to the other one only.
+    assert_eq!(put(&old, "zoe").await.status, 403);
+    assert_eq!(put(&new, "zoe").await.status, 200);
+    for gateway in [&old, &new] {
+        assert!(gateway.forwards.counts().iter().all(|(_, n)| *n == 0));
+        let peer = tls_client(&gateway.files, true);
+        let headers = [authorization("alice"), format!("{CLIENT_HEADER}: {CLIENT}")];
+        let asked = gateway.over_tls(&peer, "PUT", path, &headers, Some(&body));
+        assert_eq!(asked.await.unwrap().status, 404);
+    }
     for gateway in [old, new] {
         gateway.stop().await;
     }

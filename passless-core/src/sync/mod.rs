@@ -174,9 +174,10 @@ pub enum SyncError {
     Unavailable,
 }
 
-impl fmt::Display for SyncError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl SyncError {
+    /// As it is serialized.
+    pub fn name(self) -> &'static str {
+        match self {
             Self::Malformed => "malformed",
             Self::Version => "version",
             Self::TooLarge => "too_large",
@@ -194,7 +195,13 @@ impl fmt::Display for SyncError {
             Self::CounterMode => "counter_mode",
             Self::Busy => "busy",
             Self::Unavailable => "unavailable",
-        })
+        }
+    }
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
