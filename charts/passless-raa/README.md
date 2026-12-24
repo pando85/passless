@@ -3,6 +3,7 @@
 A Helm chart for [Passless RAA](https://github.com/pando85/passless/blob/master/docs/raa/README.md):
 remote AI agents sign in to websites with passkeys, through an authenticated MCP gateway, without ever
 seeing a credential. One release serves several users, each with their own browser and passkeys.
+How it works, with diagrams: [architecture](https://github.com/pando85/passless/blob/master/docs/raa/architecture.md).
 
 Source code can be found here:
 

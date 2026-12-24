@@ -2,7 +2,8 @@
 
 Read the [agent security model](../agents/security.md) first: RAA is agent mode with a network
 front end, and the same limit applies. Passless controls which sites the agent may sign in to with
-which passkey; after a sign-in, the agent can do whatever that browser session can.
+which passkey; after a sign-in, the agent can do whatever that browser session can. The parts, and
+[where the data is](architecture.md#where-the-data-is), are in the [architecture](architecture.md).
 
 ## The trust boundary is the container
 
@@ -13,8 +14,9 @@ Inside the container:
 - **Anyone with a token** can use every passkey its profile's rules allow, within the profile's
   `max_session_ttl` and `max_operations`.
 - **Anyone with the `raa-data` volume** has the encrypted passkeys (`local` backend), the clone of your
-  store (`pass`), the token hashes and the audit logs. The passkeys need `PASSLESS_ENCRYPTION_KEY` too.
-  Whoever controls the Docker daemon on the host has both.
+  store (`pass`), the token hashes and the audit logs. With `local` the passkeys need `PASSLESS_ENCRYPTION_KEY`
+  too. With `pass` the container's GPG key and deploy key are in the volume as well: only a passphrase on the GPG key
+  protects the passkeys there. Whoever controls the Docker daemon on the host has everything.
 - **The key stays with the daemon.** The gateway, the browser and the MCP servers do not inherit it.
   The container's first process (`tini`) and its entrypoint keep every secret variable of the
   container, `RAA_GATEWAY_HANDLE_KEY` too, in `/proc/<pid>/environ`, which code running as the
@@ -209,7 +211,8 @@ The check holds the lines in memory. For large logs run it elsewhere, not in the
 The container runs the daemon with `--agents-only`: there is no human to ask. A ceremony or pre-request
 that a `request` rule would put to a desktop prompt is refused instead, and audited as
 `policy.deny` with reason `headless`. A site without a rule is denied. So the agent can use exactly
-the sites with an `allow` rule, and the shipped `config.toml`, with none, allows nothing. Prefer
+the sites with an `allow` rule, and the shipped `config.toml`, with none, allows nothing. The Helm chart differs: for a
+user without any rule it writes one that allows sign-in at every site. Prefer
 exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
 [`isolated`](../agents/isolated.md) identities where the site allows a separate account.
 
