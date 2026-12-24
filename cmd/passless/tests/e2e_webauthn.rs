@@ -325,6 +325,16 @@ fn test_tpm_registration_and_authentication() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore]
+fn test_tpm_device_bound_registration_and_authentication() -> Result<()> {
+    with_backend(
+        "TPM device-bound (swtpm)",
+        AuthenticatorHarness::with_tpm_device_bound,
+        run_registration_and_authentication_test,
+    )
+}
+
 /// Core test logic for multiple user registration
 fn run_registration_multiple_users_test() -> Result<()> {
     println!("\n╔════════════════════════════════════════════════╗");

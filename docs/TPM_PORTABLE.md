@@ -330,6 +330,7 @@ any authenticator that can be used on multiple devices, including the portable T
 - **Persistent handle `0x81000001` is hardcoded.** The portable parent occupies owner-hierarchy
   persistent handle `0x81000001`. If another application already uses this handle on your TPM,
   provisioning will fail. There is currently no way to select an alternate handle.
+  [Device-bound keys](TPM_DEVICE_BOUND.md) use no persistent handle.
 - **EdDSA credentials require re-registration.** The migration tool (`passless tpm migrate`)
   handles ES256 credentials only. EdDSA (Ed25519) credentials must be re-registered at the
   relying party.
