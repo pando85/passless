@@ -530,15 +530,25 @@ fn info_failure(error: soft_fido2::Error) -> passless_core::Error {
 
 /// Describe a failed request that depends on the stored PIN state.
 fn pin_state_failure(what: &str, error: &soft_fido2::Error) -> passless_core::Error {
-    if matches!(error, soft_fido2::Error::CtapError(code) if *code == soft_fido2::StatusCode::Other as u8)
-    {
-        return passless_core::Error::Other(format!(
-            "{what}: the authenticator refused the request. If it is Passless, its PIN state can't \
-             be read or has just changed: try again, and see the log of the daemon for the reason \
-             (journalctl --user -u passless)"
-        ));
-    }
-    passless_core::Error::Other(format!("{what}: {error:?}"))
+    use soft_fido2::StatusCode;
+
+    let is = |status: StatusCode| matches!(error, soft_fido2::Error::CtapError(code) if *code == status as u8);
+    let reason = if is(StatusCode::Other) {
+        "the authenticator refused the request. If it is Passless, its PIN state can't be read or \
+         saved, or has just changed: try again, and see the log of the daemon for the reason \
+         (journalctl --user -u passless)"
+    } else if is(StatusCode::PinInvalid) {
+        "wrong PIN"
+    } else if is(StatusCode::PinAuthBlocked) {
+        "three wrong PINs in a row. Even the right PIN is refused until Passless is restarted \
+         (systemctl --user restart passless)"
+    } else if is(StatusCode::PinBlocked) {
+        "the PIN is blocked, because no attempts are left. The passkeys are still there: \
+         https://github.com/pando85/passless/blob/master/docs/PIN.md says how to set a new PIN"
+    } else {
+        return passless_core::Error::Other(format!("{what}: {error:?}"));
+    };
+    passless_core::Error::Other(format!("{what}: {reason}"))
 }
 
 /// Check if a soft_fido2 error represents a UV-blocked condition
@@ -607,10 +617,9 @@ fn fallback_to_pin_auth<D: CredMgmtAuthenticator>(
             let token = device.pin_token(&pin).map_err(|e| {
                 // A rejected PIN must not be offered again.
                 *pin_cache = None;
-                passless_core::Error::Other(format!(
-                    "PIN authentication failed: {:?}. UV was also unavailable: {:?}",
-                    e, uv_error
-                ))
+                let what =
+                    format!("PIN authentication failed (UV was also unavailable: {uv_error:?})");
+                pin_state_failure(&what, &e)
             })?;
             *pin_cache = Some(pin);
             Ok(token)
@@ -3339,6 +3348,22 @@ mod tests {
         assert!(!text.contains("CtapError"), "{text}");
         let text = info_failure(ctap(soft_fido2::StatusCode::InvalidCommand)).to_string();
         assert!(!text.contains("PIN state"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_pin_says_what_to_do() {
+        use soft_fido2::StatusCode;
+        for (status, expected) in [
+            (StatusCode::PinInvalid, "wrong PIN"),
+            (
+                StatusCode::PinAuthBlocked,
+                "systemctl --user restart passless",
+            ),
+            (StatusCode::PinBlocked, "docs/PIN.md"),
+        ] {
+            let text = pin_state_failure("Failed to change PIN", &ctap(status)).to_string();
+            assert!(text.contains(expected), "{text}");
+        }
     }
 
     #[test]
