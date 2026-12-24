@@ -12,11 +12,14 @@
 //!   ([`Place::receive`]). One that waits for the server, which checks its request ([`Place::check`]) or serves
 //!   it, is never closed for another. Some places are kept free of such, so that short requests such as health
 //!   checks always get through.
+//! - With a certificate ([`ServerTls`]) a connection begins with a TLS handshake. It is one that waits for its request
+//!   until then, like any other.
 //! - Clients have no share per address: behind a proxy they all have the same. Users have one
 //!   ([`Place::hold`]).
 
 use crate::refusals::Rarely;
 use crate::share::Share;
+use crate::tls::ServerTls;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,11 +40,12 @@ use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Sleep;
+use tokio_rustls::TlsAcceptor;
 
 /// The fewest connections a gateway works with.
 pub const MIN: usize = 16;
@@ -68,7 +72,7 @@ const MAX_THROWN_AWAY: usize = 4 * 1024 * 1024;
 pub struct Limits {
     /// Connections at once.
     pub connections: usize,
-    /// To send the head of a request.
+    /// To send the head of a request, and before that to complete a TLS handshake.
     pub head: Duration,
     /// To send its body.
     pub body: Duration,
@@ -170,6 +174,7 @@ struct Room {
     places: Arc<Semaphore>,
     limits: Limits,
     waiting: Mutex<Waiting>,
+    no_handshake: Rarely,
 }
 
 impl Room {
@@ -365,13 +370,15 @@ pub fn overloaded(text: &'static str) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, retry, text).into_response()
 }
 
-/// Serve `app` on `listener` until `shutdown` completes, and then the requests that are still open, for
-/// [`Limits::last`]. The connections of those that take longer are returned; dropping them closes them.
+/// Serve `app` on `listener`, over HTTPS if there is a certificate, until `shutdown` completes, and then the
+/// requests that are still open, for [`Limits::last`]. The connections of those that take longer are returned;
+/// dropping them closes them.
 ///
 /// Handlers whose requests may take long, or have a body, need [`Place::receive`] or [`Place::accept`], and before it
 /// [`Place::check`] if it takes a while to know whether they are accepted.
 pub async fn serve(
     listener: TcpListener,
+    tls: Option<ServerTls>,
     limits: Limits,
     app: Router,
     shutdown: impl Future<Output = ()>,
@@ -380,6 +387,7 @@ pub async fn serve(
         places: Arc::new(Semaphore::new(limits.connections)),
         limits,
         waiting: Mutex::default(),
+        no_handshake: Rarely::default(),
     });
     let mut connections = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
@@ -410,10 +418,11 @@ pub async fn serve(
         };
         let (place, closed) = Place::new(&room);
         let app = app.clone();
+        let tls = tls.as_ref().map(|tls| TlsAcceptor::from(tls.config()));
         connections.spawn(async move {
             tokio::select! {
                 Ok(()) = closed => log::debug!("closed a connection from {peer} for another"),
-                () = serve_connection(stream, peer, app, place.clone()) => {}
+                () = serve_connection(stream, tls, peer, app, place.clone()) => {}
             }
             place.leave();
             drop(permit);
@@ -442,7 +451,13 @@ pub async fn all_end(connections: &mut JoinSet<()>, limit: Duration) -> bool {
     tokio::time::timeout(limit, all).await.is_ok()
 }
 
-async fn serve_connection(stream: TcpStream, peer: SocketAddr, app: Router, place: Place) {
+async fn serve_connection(
+    stream: TcpStream,
+    tls: Option<TlsAcceptor>,
+    peer: SocketAddr,
+    app: Router,
+    place: Place,
+) {
     let Limits { head, dead, .. } = place.room.limits;
     if let Err(e) = notice_dead(&stream, dead) {
         log::debug!("cannot set up a connection from {peer}: {e}");
@@ -455,6 +470,38 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, app: Router, plac
         end: None,
         thrown_away: 0,
     };
+    let Some(tls) = tls else {
+        return serve_request(stream, peer, app, place).await;
+    };
+    // What the client still sends when it is refused, so that it sees why.
+    place.unread.store(true, Ordering::SeqCst);
+    match tokio::time::timeout(head, tls.accept(stream).into_fallible()).await {
+        Ok(Ok(stream)) => {
+            place.unread.store(false, Ordering::SeqCst);
+            serve_request(stream, peer, app, place).await;
+        }
+        Ok(Err((e, mut stream))) => {
+            // Not of one that says nothing, such as a check whether the port is open.
+            let says = e.kind() == std::io::ErrorKind::InvalidData && place.room.no_handshake.now();
+            let level = if says {
+                log::Level::Warn
+            } else {
+                log::Level::Debug
+            };
+            log::log!(level, "no TLS handshake with {peer}: {e}");
+            let _ = tokio::time::timeout(head, stream.shutdown()).await;
+        }
+        Err(_) => log::debug!("no TLS handshake with {peer} in time"),
+    }
+}
+
+async fn serve_request(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    peer: SocketAddr,
+    app: Router,
+    place: Place,
+) {
+    let Limits { head, .. } = place.room.limits;
     let app = TowerToHyperService::new(app);
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
         let unread = !request.body().is_end_stream();
@@ -474,7 +521,8 @@ async fn serve_connection(stream: TcpStream, peer: SocketAddr, app: Router, plac
     }
 }
 
-/// A connection whose end waits for the rest of a request that is already answered.
+/// A connection whose end waits for the rest of a request that is already answered. TLS is on top of it: what is
+/// thrown away need not be decrypted.
 struct Lingering {
     stream: TcpStream,
     unread: Arc<AtomicBool>,
@@ -560,6 +608,8 @@ fn notice_dead(stream: &TcpStream, dead: Duration) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    use crate::tls;
+
     use axum::Extension;
     use axum::body::Bytes;
     use axum::routing::{get, post};
@@ -576,6 +626,10 @@ mod tests {
     }
 
     async fn start(limits: Limits) -> Server {
+        start_with(limits, None).await
+    }
+
+    async fn start_with(limits: Limits, tls: Option<ServerTls>) -> Server {
         let go_on = Arc::new(Notify::new());
         let waiting = go_on.clone();
         let slow = async move |Extension(place): Extension<Place>, body: axum::body::Body| {
@@ -618,7 +672,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let left = serve(listener, limits, app, async { _ = stopped.await }).await;
+            let left = serve(listener, tls, limits, app, async { _ = stopped.await }).await;
             left.len()
         });
         Server {
@@ -672,13 +726,22 @@ mod tests {
     }
 
     /// What arrives until the connection ends, also by a reset.
-    async fn answer(stream: &mut TcpStream) -> String {
+    async fn answer(stream: &mut (impl AsyncRead + Unpin)) -> String {
         let mut answer = Vec::new();
         let read = async { while matches!(stream.read_buf(&mut answer).await, Ok(1..)) {} };
         tokio::time::timeout(Duration::from_secs(5), read)
             .await
             .expect("the connection ends");
         String::from_utf8(answer).unwrap()
+    }
+
+    /// A server with a certificate, and a client that trusts it.
+    async fn start_tls(limits: Limits) -> (Server, tokio_rustls::TlsConnector) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = tls::tests::issue(dir.path(), |_| {});
+        let client = tls::tests::client(&files);
+        let tls = ServerTls::load(files).unwrap();
+        (start_with(limits, Some(tls)).await, client)
     }
 
     async fn is_open(stream: &mut TcpStream) -> bool {
@@ -961,5 +1024,56 @@ mod tests {
         server.stop.send(()).unwrap();
         let left = tokio::time::timeout(limits.last * 2, server.task).await;
         assert_eq!(left.expect("it ends").unwrap(), 1);
+    }
+
+    /// A handshake counts as waiting for a request: it has the same time, and makes room like one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_without_a_handshake_does_not_stay() {
+        let limits = Limits {
+            head: Duration::from_millis(600),
+            ..Limits::new(4)
+        };
+        let (server, client) = start_tls(limits).await;
+        let started = Instant::now();
+        assert_eq!(answer(&mut server.open("").await).await, "");
+        assert!(started.elapsed() < limits.head * 3);
+
+        let mut silent = Vec::new();
+        for _ in 0..10 {
+            silent.push(server.open("").await);
+        }
+        let name = "gateway.test".try_into().unwrap();
+        let mut stream = client.connect(name, server.open("").await).await.unwrap();
+        let request = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n";
+        stream.write_all(request).await.unwrap();
+        assert!(answer(&mut stream).await.starts_with("HTTP/1.1 200"));
+
+        // One that takes it for HTTP gets an alert (21), not an answer without encryption, and it can
+        // first send everything.
+        let head = "POST /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 3000000\r\n\r\n";
+        let mut plain = server.open(head).await;
+        for _ in 0..3 {
+            plain.write_all(&vec![b'x'; 1_000_000]).await.unwrap();
+            tokio::time::sleep(limits.head / 10).await;
+        }
+        plain.shutdown().await.unwrap();
+        let mut refused = Vec::new();
+        plain.read_to_end(&mut refused).await.unwrap();
+        assert_eq!(refused.first(), Some(&21), "{refused:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_arrives_over_tls_too() {
+        let (server, client) = start_tls(Limits::new(16)).await;
+        let name = "gateway.test".try_into().unwrap();
+        let mut stream = client.connect(name, server.open("").await).await.unwrap();
+        let head = b"POST /refused HTTP/1.1\r\nHost: x\r\nContent-Length: 3000000\r\n\r\n";
+        stream.write_all(head).await.unwrap();
+        for _ in 0..3 {
+            stream.write_all(&vec![b'x'; 1_000_000]).await.unwrap();
+            stream.flush().await.unwrap();
+            settle().await;
+        }
+        assert!(answer(&mut stream).await.starts_with("HTTP/1.1 401"));
     }
 }

@@ -12,7 +12,7 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     - ports:
-        - port: http
+        - port: {{ include "passless-raa.scheme" . }}
           protocol: TCP
       {{- with .Values.networkPolicy.from }}
       from:

@@ -43,7 +43,8 @@ V2 builds on the same validation:
   whose only audience is this RAA, which ends the shared-audience replay described in V1-K. For RAA it
   is configuration: accept only that audience. Done: [`sole_audience`](../raa/oidc.md#which-audiences-are-accepted). To
   verify: which IdPs and MCP gateways support it.
-- Optional TLS listener in the gateway (rustls), for in-cluster traffic without a mesh.
+- Optional TLS listener in the gateway (rustls), for in-cluster traffic without a mesh. Done:
+  [`tls_cert`](../raa/architecture.md#tls-inside-the-cluster).
 
 **Decision: JWKS validation or `TokenReview`.** Recommended: JWKS, as in V1. It needs no Kubernetes API
 access or RBAC and also serves CI and other IdPs. `TokenReview` would also refuse a token whose pod was

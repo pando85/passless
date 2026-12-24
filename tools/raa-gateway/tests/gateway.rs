@@ -302,6 +302,7 @@ impl Gateway {
             },
             handles: options.handles,
             peers: None,
+            tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: options.server,
             idle_timeout: options.idle_timeout,

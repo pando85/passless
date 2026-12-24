@@ -187,11 +187,44 @@ networkPolicy:
 
 ## Exposing it
 
-The gateway speaks plain HTTP. Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
+The gateway speaks plain HTTP, unless it has a [certificate](#tls-inside-the-cluster). Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
 `ingress` or `httpRoute`. Its sessions are long-lived: raise the proxy's read timeout above a minute.
 
 With static tokens, also set `gateway.trustedProxies` to the proxy's addresses. Otherwise the gateway sees all
 clients as one, and one client's wrong tokens make all of them wait.
+
+## TLS inside the cluster
+
+Between the ingress or MCP gateway and the pod, tokens travel in plain HTTP. If neither a service mesh nor your network plugin
+encrypts that, let the gateway do it ([when it helps](https://github.com/pando85/passless/blob/master/docs/raa/architecture.md#tls-inside-the-cluster)).
+For example with cert-manager and a CA of your own:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: raa-tls, namespace: raa}
+spec:
+  secretName: raa-tls
+  dnsNames: [passless-raa.raa.svc, passless-raa.raa.svc.cluster.local]
+  issuerRef: {name: internal-ca, kind: ClusterIssuer}
+```
+
+```yaml
+gateway:
+  tls: {existingSecret: raa-tls}    # with tls.crt and tls.key
+```
+
+- The Service's port then speaks **only HTTPS**, and its name is `https` instead of `http`. Clients in the cluster use
+  `https://passless-raa.raa.svc:8080/mcp` and must trust the CA (Node: `NODE_EXTRA_CA_CERTS`).
+- **What is in front must speak HTTPS to it**, and check the certificate: with `httpRoute` a
+  [BackendTLSPolicy](https://gateway-api.sigs.k8s.io/reference/api-types/policy/backendtlspolicy/) for the Service, in agentgateway
+  [`backendTLS`](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/backend-tls/), with
+  `ingress` the annotations of its controller. The one that turns on HTTPS often checks nothing: ingress-nginx needs
+  `proxy-ssl-secret`, `proxy-ssl-verify: "on"` and `proxy-ssl-name` besides `backend-protocol: HTTPS`.
+- **A renewal needs no restart** and ends no session. Kubernetes takes about a minute to bring the new files into the pod, and the
+  gateway looks at them every 10 seconds.
+- The Secret must exist before the pod starts. Metrics stay plain HTTP.
+- With `existingConfigMap` too, turn it on with this value and not in `gateway.toml`: the probes and the Service follow it.
 
 ## Security
 

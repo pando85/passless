@@ -23,11 +23,17 @@ spec:
     - name: test
       image: {{ include "passless-raa.image" . }}
       imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- if (.Values.gateway.tls).existingSecret }}
+      env:
+        # Its certificate is for other names perhaps, or from a CA of the cluster. Nothing secret is sent.
+        - name: NODE_TLS_REJECT_UNAUTHORIZED
+          value: "0"
+      {{- end }}
       command:
         - node
         - -e
         - |
-          const url = 'http://{{ include "passless-raa.fullname" . }}:{{ .Values.service.port }}';
+          const url = '{{ include "passless-raa.scheme" . }}://{{ include "passless-raa.fullname" . }}:{{ .Values.service.port }}';
           const expect = async (path, status, options) => {
             const got = (await fetch(url + path, options)).status;
             if (got !== status) throw new Error(`${path}: ${got}, not ${status}`);

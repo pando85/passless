@@ -16,6 +16,7 @@ use crate::oidc::{IssuerSettings, Oidc, SyncSettings};
 use crate::peer::{self, DEFAULT_PORT, PeerFiles};
 use crate::server::normalize_origin;
 use crate::session::check_pass_env;
+use crate::tls::CertFiles;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -42,6 +43,11 @@ pub struct Settings {
     pub tokens: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen: Option<SocketAddr>,
+    /// The certificate of `listen` with its chain, and its key, as PEM files: with them it speaks HTTPS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passless: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,6 +148,8 @@ impl BackoffSettings {
 pub struct Resolved {
     pub tokens: PathBuf,
     pub listen: SocketAddr,
+    /// `None`: `listen` speaks plain HTTP.
+    pub tls: Option<CertFiles>,
     pub passless: PathBuf,
     pub server: McpServer,
     pub idle_timeout: Duration,
@@ -214,6 +222,8 @@ impl Settings {
             }
         };
         self.tokens = self.tokens.map(join);
+        self.tls_cert = self.tls_cert.map(join);
+        self.tls_key = self.tls_key.map(join);
         self.audit_log = self.audit_log.map(join);
         self.peer_cert = self.peer_cert.map(join);
         self.peer_key = self.peer_key.map(join);
@@ -235,6 +245,8 @@ impl Settings {
         Self {
             tokens: self.tokens.or(lower.tokens),
             listen: self.listen.or(lower.listen),
+            tls_cert: self.tls_cert.or(lower.tls_cert),
+            tls_key: self.tls_key.or(lower.tls_key),
             passless: self.passless.or(lower.passless),
             server: self.server.or(lower.server),
             idle_timeout: self.idle_timeout.or(lower.idle_timeout),
@@ -270,7 +282,7 @@ impl Settings {
 
     /// Every unset option at its default (the allowlist of every server included), so that
     /// printing the result shows exactly what `serve` would run with. `tokens`, `audit_log` and
-    /// `metrics_listen` have no default, and the `peer_*` options are absent without peers.
+    /// `metrics_listen` have no default, nor have the `tls_*` ones, and the `peer_*` options are absent without peers.
     pub fn with_defaults(self) -> Self {
         let defaults = BackoffConfig::default();
         let max_sessions = self.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
@@ -331,6 +343,11 @@ impl Settings {
         let tokens = settings
             .tokens
             .ok_or("a token file is required (--tokens, RAA_GATEWAY_TOKENS or `tokens` in the config file)")?;
+        let tls = match (settings.tls_cert, settings.tls_key) {
+            (Some(cert), Some(key)) => Some(CertFiles { cert, key }),
+            (None, None) => None,
+            _ => return Err("tls_cert and tls_key are needed together".into()),
+        };
         let idle_timeout = settings.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT);
         if idle_timeout == 0 {
             return Err("idle_timeout must be at least 1".to_string());
@@ -430,6 +447,7 @@ impl Settings {
             listen: settings
                 .listen
                 .unwrap_or_else(|| DEFAULT_LISTEN.parse().expect("valid default")),
+            tls,
             passless: settings
                 .passless
                 .unwrap_or_else(|| PathBuf::from("passless")),

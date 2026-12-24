@@ -20,10 +20,11 @@ use raa_gateway::files::{open_files, raise_limit, restore_limit};
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
 use raa_gateway::navigation::{LOOKUPS, PrivateSite};
-use raa_gateway::peer::{DEFAULT_RELOAD, Members, PeerTls, Peers};
+use raa_gateway::peer::{Members, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
+use raa_gateway::tls::{CertFiles, DEFAULT_RELOAD, ServerTls};
 use raa_gateway::token::TokenFile;
 
 /// Authenticated MCP gateway: bridges MCP Streamable HTTP to `passless agent mcp <server>`.
@@ -84,10 +85,16 @@ struct ServeArgs {
     /// Token file (TOML, mode 0600). Required.
     #[arg(long, env = "RAA_GATEWAY_TOKENS")]
     tokens: Option<PathBuf>,
-    /// Address to listen on [default: 127.0.0.1:8080]. TLS is terminated by a reverse proxy in
-    /// front of the gateway.
+    /// Address to listen on [default: 127.0.0.1:8080]. Plain HTTP, for a reverse proxy in front of the
+    /// gateway that terminates TLS, unless there is a `--tls-cert`.
     #[arg(long, env = "RAA_GATEWAY_LISTEN")]
     listen: Option<SocketAddr>,
+    /// Speak HTTPS on `--listen`, with this certificate and its chain (PEM). It is read again when it changes.
+    #[arg(long, env = "RAA_GATEWAY_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+    /// The key of `--tls-cert` (PEM).
+    #[arg(long, env = "RAA_GATEWAY_TLS_KEY")]
+    tls_key: Option<PathBuf>,
     /// The passless executable each session runs as `agent mcp <server> --profile P`
     /// [default: passless].
     #[arg(long, env = "RAA_GATEWAY_PASSLESS")]
@@ -304,6 +311,8 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
     let flags = Settings {
         tokens: args.tokens.clone(),
         listen: args.listen,
+        tls_cert: args.tls_cert.clone(),
+        tls_key: args.tls_key.clone(),
         passless: args.passless.clone(),
         server: args.server,
         idle_timeout: args.idle_timeout,
@@ -340,6 +349,15 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
     Ok(flags.merge(file))
 }
 
+/// The certificate for clients.
+fn tls(resolved: &Resolved) -> Result<Option<ServerTls>, String> {
+    let load = |files: &CertFiles| {
+        warn_if_open(&files.key);
+        ServerTls::load(files.clone())
+    };
+    resolved.tls.as_ref().map(load).transpose()
+}
+
 /// The session handles, and what else a gateway with peers needs.
 fn peers(resolved: &Resolved, handle_keys: &EnvKeys) -> Result<(Handles, Option<Peers>), String> {
     let settings = resolved.peers.as_ref();
@@ -365,12 +383,15 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         // Validate first: never print settings `serve` would refuse.
         let resolved = settings.clone().resolve()?;
         peers(&resolved, handle_keys)?;
+        tls(&resolved)?;
         let text = toml::to_string(&settings.with_defaults()).map_err(|e| e.to_string())?;
         print!("{text}");
         return Ok(());
     }
     let resolved = settings.resolve()?;
     let (handles, peers) = peers(&resolved, handle_keys)?;
+    let tls = tls(&resolved)?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
     // Fail early on an unreadable or invalid token file.
     let tokens = TokenFile::load(&resolved.tokens).map_err(|e| e.to_string())?;
     if tokens.tokens.is_empty() && resolved.oidc.is_empty() {
@@ -456,6 +477,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         },
         handles,
         peers,
+        tls,
         daemon_socket: daemon_socket(),
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
@@ -480,9 +502,9 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
             .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
         // The bound address, not the requested one: `--listen 127.0.0.1:0` picks a free port.
         let local = listener.local_addr().unwrap_or(listen);
-        log::info!("listening on http://{local}/mcp");
+        log::info!("listening on {scheme}://{local}/mcp");
         if config.oidc.has_sync() {
-            log::info!("sync of passkeys on http://{local}/sync/v1");
+            log::info!("sync of passkeys on {scheme}://{local}/sync/v1");
         }
         if let Some(listen) = resolved.metrics_listen {
             let listener = tokio::net::TcpListener::bind(listen)
