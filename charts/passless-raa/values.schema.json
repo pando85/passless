@@ -464,6 +464,42 @@
         ]
       }
     },
+    "sync": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Let users send passkeys from their own passless."
+        },
+        "issuer": {
+          "type": "string",
+          "description": "Issuer URL of the client for the sync.",
+          "pattern": "^$|^https://|^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])"
+        },
+        "audiences": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Accepted audiences."
+        },
+        "requiredScopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Scopes a token must have, which no agent gets."
+        },
+        "jwksUrl": {
+          "type": "string",
+          "description": "URL of the keys, found through discovery when empty.",
+          "pattern": "^$|^https://|^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/|$)"
+        }
+      }
+    },
     "vault": {
       "type": "object",
       "additionalProperties": false,
@@ -505,6 +541,21 @@
         "namespace": {
           "type": "string",
           "description": "Vault Enterprise namespace."
+        },
+        "sync": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "role": {
+              "type": "string",
+              "description": "Role that takes only tokens of the sync.",
+              "minLength": 1
+            },
+            "authMount": {
+              "type": "string",
+              "description": "Its JWT auth method, if it is not authMount."
+            }
+          }
         }
       }
     },
@@ -688,7 +739,15 @@
         },
         "gatewayMaxBytes": {
           "type": "integer",
-          "anyOf": [{ "const": 0 }, { "minimum": 1048576, "maximum": 1099511627776 }],
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "minimum": 1048576,
+              "maximum": 1099511627776
+            }
+          ],
           "description": "Bytes after which the gateway's audit log is rotated; 0: never."
         }
       }

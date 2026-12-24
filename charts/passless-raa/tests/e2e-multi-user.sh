@@ -8,7 +8,8 @@
 #
 # Two users register and sign in with their own passkeys, and can use neither the other's passkey nor their
 # session; a user who is not listed and one without the scope are refused. Then the pod is replaced, without
-# a volume, and both sign in again.
+# a volume, and both sign in again. A token for the sync of a user's own passkeys (docs/raa/sync-server.md) opens
+# /sync/v1 and Vault, and nothing else.
 #
 # Needs docker, kind, kubectl, helm, node (>= 20) and openssl, and the images of lib.sh.
 #   charts/passless-raa/tests/e2e-multi-user.sh
@@ -20,6 +21,7 @@ vault_image=docker.io/hashicorp/vault:1.15
 idp=idp.services.svc.cluster.local
 vault=vault.services.svc.cluster.local
 issuer=https://$idp:8443/oauth2/openid/mcp
+sync_issuer=https://$idp:8443/oauth2/openid/passless-sync
 
 services() { kubectl -n services "$@"; }
 
@@ -119,7 +121,8 @@ users=$(KANIDM_PORT=$port KANIDM_HOST=$idp:8443 KANIDM_EXEC="kubectl -n services
 stop_forward
 wait_for_service idp services exec vault -- nc -z -w 3 "$idp" 8443
 forward services pod/vault 8200
-VAULT_URL=http://127.0.0.1:$port ISSUER=$issuer ISSUER_CA=$work/ca.crt node "$smoke/vault.js"
+VAULT_URL=http://127.0.0.1:$port ISSUER=$issuer SYNC_ISSUER=$sync_issuer SYNC_CIDR=10.244.0.0/16 \
+	ISSUER_CA=$work/ca.crt node "$smoke/vault.js"
 stop_forward
 sub() { node -p "JSON.parse(process.argv[1])['$1'].sub" "$users"; }
 
@@ -139,7 +142,8 @@ oidc:
   issuer: $issuer
   audiences: [mcp]
   requiredScopes: [mcp_passless]
-vault: {enabled: true, address: "https://$vault:8443"}
+vault: {enabled: true, address: "https://$vault:8443", sync: {authMount: jwt-sync}}
+sync: {enabled: true, issuer: $sync_issuer, audiences: [passless-sync]}
 caBundle: {configMap: private-ca}
 persistence: {enabled: false}
 gateway: {allowPrivate: [$rp]}
@@ -202,6 +206,29 @@ for user in alice bob; do
 	echo "$user: $passkeys"
 	[ "$passkeys" = 1 ]
 done
+
+say "the sync: its token and the agents' token open different paths"
+# shellcheck disable=SC2016 # JavaScript
+kubectl -n agents exec agent -- node -e '
+	const { accessToken, syncToken } = require("/app/kanidm.js");
+	const { password } = JSON.parse(process.env.USERS).alice;
+	const base = new URL(process.env.MCP_URL).origin;
+	const ask = async (path, token, method = "GET") => {
+		const res = await fetch(base + path, { method, headers: { authorization: `Bearer ${token}` } });
+		const text = await res.text();
+		console.log(method, path, res.status, text.slice(0, 300));
+		return { status: res.status, text };
+	};
+	(async () => {
+		const sync = (await syncToken("alice", password)).access_token;
+		const agent = (await accessToken("alice", password)).access_token;
+		const info = await ask("/sync/v1/info", sync);
+		const list = await ask("/sync/v1/passkeys", sync);
+		if (info.status !== 200 || JSON.parse(list.text).items.length !== 1) throw new Error("the sync does not work");
+		for (const { status } of [await ask("/sync/v1/info", agent), await ask("/mcp", sync, "DELETE")]) {
+			if (![401, 403].includes(status)) throw new Error("a token opens the other path");
+		}
+	})().catch(err => { console.error(err.message); process.exit(1); });'
 
 say "only the agents' namespace reaches the gateway"
 # reach NAMESPACE POD: what a connection from there to the gateway's Service ends in.
