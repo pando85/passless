@@ -305,9 +305,27 @@ impl PinStorage for PassPinStorage {
     /// before that and not overwritten.
     fn before_save(&self, state: &soft_fido2::PinState) -> std::result::Result<(), StatusCode> {
         self.check_availability()?;
-        if self.config_changed(&SerializablePinConfig::from(state)) {
+        // The counters of older versions, which were synced, once this machine has its own.
+        let legacy = self.get_legacy_retries_path();
+        let replaced = legacy.exists() && self.get_retries_path().exists();
+        if replaced || self.config_changed(&SerializablePinConfig::from(state)) {
             self.sync.prepare_if_needed();
             self.check_availability()?;
+        }
+        if replaced {
+            match std::fs::remove_file(&legacy) {
+                Ok(()) => {
+                    info!("Removed the old PIN counters {}", legacy.display());
+                    self.sync
+                        .mark_dirty("Remove the old PIN counters of Passless.");
+                }
+                // Already pulled.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warn!(
+                    "Cannot remove the old PIN counters {}: {e}",
+                    legacy.display()
+                ),
+            }
         }
         Ok(())
     }

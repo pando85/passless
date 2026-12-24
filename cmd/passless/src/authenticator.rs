@@ -3427,6 +3427,55 @@ mod pin_state_tests {
             }
         }
 
+        /// The counters of older versions were synced. Those of this machine take over, and the
+        /// old file goes.
+        #[test]
+        fn the_counters_of_an_older_version_are_replaced() {
+            if !test_support::in_isolated_git_process(
+                "authenticator::pin_state_tests::pass::the_counters_of_an_older_version_are_replaced",
+            ) {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (store, remote) = test_support::store_with_remote(dir.path());
+            let other = test_support::clone_of(&remote, &dir.path().join("other"));
+            crate::util::create_secure_dir_all(store.join("fido2")).unwrap();
+            let old = "fido2/pin_retries.gpg";
+            let pin = entry(&pin_state("9999"));
+            test_support::push_file(&other, "fido2/pin_state.gpg", &pin);
+            test_support::push_file(&other, old, br#"{"retries":5,"uv_retries":3}"#);
+            let credentials = dir.path().join("credentials");
+            crate::util::create_secure_dir_all(&credentials).unwrap();
+            let sync = PassGitSync::new(store.clone(), true, true);
+            sync.begin_operation();
+            sync.prepare_if_needed();
+            sync.end_operation();
+            assert!(store.join(old).exists());
+
+            let (mut service, _) =
+                service_with(&credentials, gpg_that_copies(&store, sync.clone()));
+            assert_eq!(pin_retries(&mut service), 5);
+            assert!(store.join(old).exists(), "until they are saved here");
+            for (left, old_stays) in [(4, true), (3, false)] {
+                // Another computer still counts in it.
+                let count = format!(r#"{{"retries":{left},"uv_retries":2}}"#);
+                test_support::push_file(&other, old, count.as_bytes());
+                sync.begin_operation();
+                assert!(use_pin(&mut service, "0000").is_err());
+                sync.end_operation();
+                assert_eq!(store.join(old).exists(), old_stays);
+                assert_eq!(pin_retries(&mut service), left);
+            }
+            let clone = test_support::clone_of(&remote, &dir.path().join("clone"));
+            let files = clone.workdir().unwrap().join("fido2");
+            assert!(files.join("pin_state.gpg").exists());
+            assert!(!files.join("pin_retries.gpg").exists());
+            assert!(!files.join("pin_retries.local.gpg").exists());
+
+            let (mut restarted, _) = service_with(&credentials, gpg_that_copies(&store, sync));
+            assert_eq!(pin_retries(&mut restarted), 3);
+        }
+
         #[test]
         fn a_pin_set_on_another_machine_is_not_overwritten() {
             if !test_support::in_isolated_git_process(

@@ -96,7 +96,8 @@ Stop Passless first. While it runs, it refuses everything when the file is missi
 ```bash
 systemctl --user stop passless
 pass rm fido2/pin_state
-rm -f ~/.password-store/fido2/pin_retries.local.gpg ~/.password-store/fido2/pin_retries.gpg
+rm -f ~/.password-store/fido2/pin_retries.local.gpg
+pass rm fido2/pin_retries   # only if there is a pin_retries.gpg, from an older version
 systemctl --user start passless
 passless client pin set 5678
 ```
@@ -105,9 +106,12 @@ If the store is in Git, `pass rm` also commits. Passless commits and pushes the 
 off `git_sync` or `git_auto_push`.
 
 Other computers with the same store get the new PIN with `pass git pull`. Passless follows it there
-without a restart. If the PIN was blocked there too, stop Passless there, remove both `pin_retries` files
-and start it again. `pin_retries.gpg` is from older versions. Passless removes it, also from Git, once it
-has saved the counters of this computer.
+without a restart. If the PIN was blocked there too, stop Passless there, remove the same two `pin_retries`
+files and start it again.
+
+Passless removes `pin_retries.gpg` itself once it has saved the counters of this computer. With `git_sync`
+on, it also commits that. Passless before 0.18.0 still writes this file, so update all computers that share
+the store.
 
 **local**
 
@@ -144,7 +148,7 @@ seconds, and a changed one at once.
 If the file is damaged for good:
 
 - `pin_retries.local.gpg` and `pin_retries.gpg` (pass) have only the counters. Stop Passless, remove both
-  and start Passless.
+  as [above](#forgotten-or-blocked-pin) and start Passless.
 - The other files have the PIN. Restore the file from a backup. For `pass` in Git, that is an earlier
   commit: `pass git log -- fido2/pin_state.gpg`, then
   `pass git checkout <commit> -- fido2/pin_state.gpg` and `pass git commit`.
