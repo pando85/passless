@@ -69,7 +69,7 @@ every command goes through `passless agent browser-control` and the daemon's CDP
 ## Prerequisites
 
 Node 20+, `npm ci` (done by `run.sh`, again whenever `package-lock.json` changes), `openssl`, `dbus-run-session`, `dbus-send`, `bwrap` (unprivileged user namespaces), `flock`, `xvfb-run` (headed only), a Rust
-toolchain, and `/dev/uhid` access (`modprobe uhid`, user in the `fido` group, udev rule from `CLAUDE.md`):
+toolchain, a C compiler (`cc`), and `/dev/uhid` access (`modprobe uhid`, user in the `fido` group, udev rule from `CLAUDE.md`):
 the daemon always creates the human UHID device. This user must also be able to open new `/dev/hidraw*` security-key nodes: log in at
 the desktop (logind grants them to the active session, not under the login screen), or add a udev rule as the CI workflow does. Browsers: distro `/usr/bin/chromium`; Playwright Chromium and
 Chrome for Testing are downloaded once into `target/agent-e2e-cache/` (never into `~/.cache/ms-playwright`).
@@ -79,7 +79,7 @@ Chrome for Testing are downloaded once into `target/agent-e2e-cache/` (never int
 - `lib/env.js` hermetic env and guards; `lib/daemon.js` config + daemon + product browser launch;
   `lib/browser.js` discovery and matrix; `lib/rp-server.js` + `pages/` test RP; `lib/tls.js` test CA and
   `rp-a.test` ... `rp-j.test` / `evil.test` via `--host-resolver-rules`; `lib/notify-double.js` (Rust tool in
-  `tools/notify-double`); `lib/escalation.js` (helpers of the P7 escalation scenarios, and the pre-request prompt text); `lib/agent-session.js` (`passless agent request-access` outside and inside a principal session); `lib/mcp-client.js` minimal MCP clients (stdio, and Streamable HTTP for the gateway); `lib/gateway.js` `raa-gateway` in front of the wrapper; `lib/scenario.js` matrix, CI tags and xfail.
+  `tools/notify-double`); `lib/escalation.js` (helpers of the P7 escalation scenarios, and the pre-request prompt text); `lib/agent-session.js` (`passless agent request-access` outside and inside a principal session); `lib/mcp-client.js` minimal MCP clients (stdio, and Streamable HTTP for the gateway); `lib/gateway.js` `raa-gateway` in front of the wrapper; `lib/test-dns.c` (preloaded into the gateway) answers its lookups of `.test` hosts, so no scenario needs a DNS server; `lib/scenario.js` matrix, CI tags and xfail.
 - `scenarios/e2e-NN-*.test.js` follow the catalogue in `docs/plans/agent-delegation-implementation.md`.
 - `lib/helpers.js`: `extensionEndpoint` (bearer, socket and build version from the extension worker), `FramedClient`
   (the daemon's wire protocol v2: `hello`, `request`, `abort`), proxy-shaped request bodies, and the daemon log patterns
