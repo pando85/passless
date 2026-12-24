@@ -81,6 +81,13 @@ required_scopes = ["mcp_passless"]
 [[oidc.users]]
 subject = "5f0c1a2e-..."
 profile = "alice"    # `server` is optional, as for a token
+
+[sync]               # take passkeys from the users' own passless (file only; see below)
+issuer = "https://idp.example/oauth2/openid/passless-sync"
+audiences = ["passless-sync"]
+required_scopes = ["passless_sync"]  # the default
+users_of = "idp"     # whose `[[oidc.users]]` these tokens are for
+# jwks_url = "..."   # as in `[[oidc]]`
 ```
 
 The audit log is rotated before it gets larger than `audit_max_bytes` (0, or at least 1 MiB): `audit.jsonl` becomes
@@ -220,6 +227,72 @@ The key of the MAC is `RAA_GATEWAY_HANDLE_KEY`, the same on all gateways: 32 ran
 with a missing or weak one. To change it without ending sessions, take two steps, each on all gateways before the next: first set
 `RAA_GATEWAY_HANDLE_PREVIOUS_KEY` to the new key, then swap the two. Remove the old one after the last session it
 signed has ended.
+
+## Passkeys from the users' own passless
+
+With `[sync]`, the gateway also serves `/sync/v1`: a user's own passless sends copies of their passkeys there, for their
+agents to sign in with. Without it, these paths do not exist (404).
+
+```mermaid
+sequenceDiagram
+    participant P as The user's passless
+    participant G as raa-gateway
+    participant D as passless daemon
+    participant V as Vault or local store
+    P->>G: PUT /sync/v1/passkeys/<id><br>token for the sync, sealed passkey
+    G->>G: verify the token, find its user and profile,<br>check the limits, then read the body
+    G->>D: agent-admin sync put <profile><br>token and request on standard input
+    D->>D: open the sealed passkey
+    D->>V: store it, with this token's own login
+    D-->>G: created
+    G-->>P: 200 {"result": "created"}
+```
+
+Only the daemon can open a passkey; neither a proxy in front nor the gateway's logs see it.
+
+**Who may use it.** The user, their profile and the token that opens their store all come from the one token of the request.
+Nothing else in it names a user.
+
+- The token is an access token of `issuer` with one of `audiences` and all of `required_scopes`. Its subject must be in the
+  `[[oidc.users]]` of the provider that `users_of` names, so both must give a user the same `sub`. If `issuer` is that
+  provider's own, the two kinds of token differ in audience or scope.
+- Static tokens, agents' tokens and users known only by `[[oidc.rules]]` cannot use it. Nor can a user whose profile another
+  subject has too.
+- **A token for the sync does not open `/mcp`**, and one that has the scopes of both opens neither (403). The gateway does not
+  start with settings that would make every token of one kind good for the other.
+- A static token with the profile of such a user can sign in with their passkeys: there is a warning at start.
+
+| Request | Answer |
+| --- | --- |
+| `GET /sync/v1/info` | The daemon's public key, the name of the user's store and how it counts signatures |
+| `GET /sync/v1/passkeys?after=<id>` | IDs and sites of the passkeys in the store, up to 64, and `next` for the rest |
+| `PUT /sync/v1/passkeys/<id>` | `{"result": ..}`: `created`, `updated` or `unchanged` |
+| `DELETE /sync/v1/passkeys/<id>` | `{"result": "deleted"}`, also if there is none |
+
+Everything else is `{"error": "<name>"}`:
+
+| Status | Names |
+| --- | --- |
+| 400 | `malformed`, `version` (this server knows only version 1) |
+| 401 | `expired`, `unauthorized`: a new login helps |
+| 403 | About the user: `not_listed`, `blocked`, `shared_profile`. About the token: `insufficient_scope`, `mixed_scopes`. About the daemon: `no_own_store` (the profile has no encrypted store of its own), `off`. `origin_not_allowed`: from a web page |
+| 408, 413 | `timeout`, `too_large` (a request has at most 4 KiB) |
+| 409 | `different_key`, `unknown_key`, `counter_mode`, `deleted_in_vault`, `not_synced` (a deletion of a passkey that did not come this way), `too_many` (512 in the store), `clock` (the two clocks differ by more than 10 minutes; `time` is the server's) |
+| 422 | `cannot_open`: sealed for another key, store, site or ID |
+| 429 | `busy`, `too_many_requests`, with `Retry-After` |
+| 503 | `unavailable`, with `Retry-After`: the daemon, Vault or the identity provider. The change may have been made; the same request again is safe |
+
+**Limits,** for each gateway: a user has one request at a time and may send 20 at once, then one a second. Eight run at the same time
+for all users. The limits below for connections and memory apply as well. A request that has reached the
+daemon goes on to its end, at most 12 seconds, if the client is gone.
+
+**Several gateways:** whichever gets a request answers it. Nothing is sent on to another one, and `peer_listen` does not serve
+these paths. While a new configuration is on its way to all of them, a new user may get `not_listed` from some.
+
+**Audit:** one line for each request, with the user in `token_id` and `sync/info`, `sync/list`, `sync/put` or `sync/delete` in
+`method`. The event is `sync` if the daemon was asked, with its answer as `outcome`; `refusal` for a limit or a bad request, and
+`auth_failure` for the token. The [limits for refusals](#http-behaviour) hold here too. No log and no metric has the token, the ID of a passkey or its
+site; the daemon's own audit has the site and a short reference to the passkey.
 
 ## Connections
 

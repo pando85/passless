@@ -12,7 +12,7 @@ use crate::token::Principal;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -236,13 +236,41 @@ async fn run(
     profile: &str,
     input: Option<&str>,
 ) -> Result<(), Failure> {
+    let args = ["profile", action, profile];
+    let output = admin(wrapper, &args, input, COMMAND_TIMEOUT).await?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let error = last_line(&output.stderr);
+    Err(Failure {
+        text: format!("{}: {error}", output.status),
+        // The daemon's error code.
+        lasting: error.contains("[not_found]"),
+    })
+}
+
+/// The last line of what a command wrote.
+pub(crate) fn last_line(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    let line = text.trim().rsplit('\n').next();
+    line.unwrap_or_default().to_string()
+}
+
+/// Run `passless agent-admin` with `args`, and `input` on standard input: whatever is secret goes there.
+pub(crate) async fn admin(
+    wrapper: &Wrapper,
+    args: &[&str],
+    input: Option<&str>,
+    limit: Duration,
+) -> Result<Output, Failure> {
     let mut command = Command::new(&wrapper.program);
     command
-        .args(["agent-admin", "profile", action, profile])
+        .arg("agent-admin")
+        .args(args)
         .env_clear()
         .envs(wrapper.environment(std::env::vars_os()))
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     restore_limit(command.as_std_mut());
@@ -258,20 +286,11 @@ async fn run(
         }
         child.wait_with_output().await
     };
-    let output = tokio::time::timeout(COMMAND_TIMEOUT, exchange)
+    let output = tokio::time::timeout(limit, exchange)
         .await
         .map_err(|_| "timed out".to_string())?
         .map_err(|e| e.to_string())?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let error = String::from_utf8_lossy(&output.stderr);
-    let error = error.trim().rsplit('\n').next().unwrap_or_default();
-    Err(Failure {
-        text: format!("{}: {error}", output.status),
-        // The daemon's error code.
-        lasting: error.contains("[not_found]"),
-    })
+    Ok(output)
 }
 
 #[cfg(test)]

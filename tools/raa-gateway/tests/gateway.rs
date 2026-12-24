@@ -20,7 +20,7 @@ use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
-use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
+use raa_gateway::oidc::{IssuerSettings, Oidc, SyncSettings, UserSettings};
 use raa_gateway::refusals::WINDOW;
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
@@ -239,13 +239,26 @@ struct Gateway {
     dir: tempfile::TempDir,
 }
 
+/// The daemon's side of the sync: it logs its arguments and its input, takes as long as `.slow` says, and gives the
+/// answer in `.answer`.
+const FAKE_SYNC: &str = r#"if [ "$1 $2" = "agent-admin sync" ]; then
+    input=$(cat)
+    printf '%s\n%s\n' "$*" "$input" >> "$0.sync"
+    [ ! -e "$0.slow" ] || sleep "$(cat "$0.slow")"
+    cat "$0.answer"
+    echo "no answer" >&2
+    ! grep -q error "$0.answer"
+    exit
+fi
+"#;
+
 fn write_fake_wrapper(dir: &Path) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let script = dir.join("fake-passless");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
+            "#!/bin/sh\n{FAKE_SYNC}export RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
              --exact --nocapture --quiet --test-threads=1\n",
             exe.display()
         ),
@@ -3764,4 +3777,716 @@ async fn stopping_does_not_wait_for_a_call_for_ever() {
     let log = std::fs::read_to_string(audit).unwrap();
     assert!(log.contains("gateway_shutdown"), "{log}");
     drop(dir);
+}
+
+const INFO: &str = "/sync/v1/info";
+const PASSKEYS: &str = "/sync/v1/passkeys";
+/// The ID of a passkey, and a request to store it.
+const ID: &str = "AQEBAQEBAQE";
+
+fn sync_body() -> Value {
+    json!({ "v": 1, "rp": "site.example", "key": "k", "sealed": "c2VhbGVk" })
+}
+
+fn sync_answers() -> [(&'static str, String, Value, &'static str); 4] {
+    let passkey = format!("{PASSKEYS}/{ID}");
+    let info = json!({ "version": 1, "store": "profile:alice", "key": { "id": "k", "public": "p" },
+        "counter": "clock" });
+    let list =
+        json!({ "items": [{ "id": ID, "rp": "site.example", "synced": true }], "next": null });
+    [
+        ("GET", INFO.into(), info, "ok"),
+        ("GET", PASSKEYS.into(), list, "ok"),
+        (
+            "PUT",
+            passkey.clone(),
+            json!({ "result": "created" }),
+            "created",
+        ),
+        ("DELETE", passkey, json!({ "result": "deleted" }), "deleted"),
+    ]
+}
+
+/// `[sync]` with tokens of `idp`, for the users of the first `[[oidc]]` table.
+fn sync_settings(idp: &Idp) -> SyncSettings {
+    SyncSettings {
+        issuer: idp.issuer.clone(),
+        audiences: vec!["passless-sync".into()],
+        required_scopes: vec!["passless_sync".into()],
+        jwks_url: None,
+        users_of: "idp".into(),
+    }
+}
+
+/// A token of `subject` for the sync, with `changes`.
+fn sync_token(idp: &Idp, subject: &str, changes: Value) -> String {
+    let mut claims = json!({ "aud": "passless-sync", "scope": "openid passless_sync" });
+    for (name, value) in changes.as_object().unwrap() {
+        claims[name] = value.clone();
+    }
+    idp.token(subject, claims)
+}
+
+impl Gateway {
+    async fn start_sync(oidc: Oidc) -> Self {
+        let gateway = Self::start(Options {
+            oidc,
+            ..Options::default()
+        })
+        .await;
+        gateway.daemon_says(&json!({ "result": "created" }));
+        gateway
+    }
+
+    fn sync_file(&self, name: &str) -> PathBuf {
+        self.dir.path().join(format!("fake-passless.{name}"))
+    }
+
+    fn daemon_says(&self, answer: &Value) {
+        std::fs::write(self.sync_file("answer"), answer.to_string()).unwrap();
+    }
+
+    /// What the daemon's command was given, each time: its arguments, the token and the request.
+    fn asked(&self) -> Vec<(String, String, Value)> {
+        let log = std::fs::read_to_string(self.sync_file("sync")).unwrap_or_default();
+        let lines: Vec<_> = log.lines().collect();
+        let asked = lines.chunks(3).map(|call| {
+            let request = serde_json::from_str(call[2]).unwrap();
+            (call[0].to_string(), call[1].to_string(), request)
+        });
+        asked.collect()
+    }
+
+    async fn sync(&self, method: &str, path: &str, token: &str, body: Option<&Value>) -> Reply {
+        let authorization = format!("Authorization: Bearer {token}");
+        http(self.addr, method, path, &[authorization], body).await
+    }
+
+    async fn put(&self, token: &str) -> Reply {
+        let path = format!("{PASSKEYS}/{ID}");
+        self.sync("PUT", &path, token, Some(&sync_body())).await
+    }
+
+    /// Everything that it wrote.
+    async fn written(&self) -> String {
+        std::fs::read_to_string(&self.audit).unwrap_or_default() + &self.metrics().await
+    }
+}
+
+fn refused_with(reply: &Reply, status: u16, name: &str) {
+    assert_eq!(
+        (reply.status, reply.json()),
+        (status, json!({ "error": name }))
+    );
+    // A new login helps with these only. The metadata is about `/mcp`.
+    let challenge = (status == 401).then_some("Bearer error=\"invalid_token\"");
+    assert_eq!(reply.header("www-authenticate"), challenge, "{name}");
+    let later = matches!(status, 429 | 503);
+    assert_eq!(reply.header("retry-after").is_some(), later, "{name}");
+}
+
+/// The profile, the user and the token that the daemon gets are those of the verified token, whatever else the request
+/// says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_syncs_with_their_own_profile_only() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    let token = sync_token(
+        &idp,
+        "alice-id",
+        json!({ "profile": "bob", "email": "bob-id" }),
+    );
+    let headers = [
+        format!("Authorization: Bearer {token}"),
+        "X-Forwarded-User: bob-id".into(),
+        "X-Profile: bob".into(),
+        "Mcp-Session-Id: bob".into(),
+    ];
+    let put = sync_body();
+    let delete = json!({ "v": 1, "rp": "site.example" });
+    for (index, (method, path, answer, outcome)) in sync_answers().into_iter().enumerate() {
+        gateway.daemon_says(&answer);
+        let (action, body, request) = [
+            ("info", None, json!({})),
+            ("list", None, json!({ "after": ID })),
+            ("put", Some(&put), json!({ "id": ID, "body": put })),
+            ("delete", Some(&delete), json!({ "id": ID, "body": delete })),
+        ][index]
+            .clone();
+        let query = if action == "list" {
+            format!("?after={ID}")
+        } else {
+            String::new()
+        };
+        let reply = http(
+            gateway.addr,
+            method,
+            &format!("{path}{query}"),
+            &headers,
+            body,
+        )
+        .await;
+        assert_eq!((reply.status, reply.json()), (200, answer), "{action}");
+        assert!(
+            reply.header("date").is_some(),
+            "clients compare their clock"
+        );
+        assert_eq!(reply.header("cache-control"), Some("no-store"));
+        let args =
+            format!("agent-admin sync {action} alice --external-principal oidc:idp:alice-id");
+        assert_eq!(gateway.asked()[index], (args, token.clone(), request));
+
+        let audit = gateway.audit_lines();
+        let line = audit.last().unwrap();
+        let logged = |name: &str| line[name].as_str().unwrap().to_string();
+        assert_eq!(audit.len(), index + 1);
+        assert_eq!(logged("event"), "sync");
+        assert_eq!(logged("token_id"), "oidc:idp:alice-id");
+        assert_eq!(logged("method"), format!("sync/{action}"));
+        assert_eq!(logged("outcome"), outcome);
+    }
+    // Another's name in what they can choose is refused, and does not reach the daemon.
+    let mut named = put.clone();
+    named["profile"] = "bob".into();
+    let passkey = format!("{PASSKEYS}/{ID}");
+    let list = format!("{PASSKEYS}?profile=bob");
+    refused_with(
+        &gateway.sync("PUT", &passkey, &token, Some(&named)).await,
+        400,
+        "malformed",
+    );
+    refused_with(
+        &gateway.sync("GET", &list, &token, None).await,
+        400,
+        "malformed",
+    );
+    assert_eq!(gateway.asked().len(), 4);
+
+    let written = gateway.written().await;
+    assert!(written.contains("raa_gateway_sync_requests_total{outcome=\"created\"} 1\n"));
+    for hidden in [token.as_str(), ID, "site.example", "c2VhbGVk"] {
+        assert!(!written.contains(hidden), "{hidden}: {written}");
+    }
+    gateway.stop().await;
+}
+
+/// Without `[sync]` there is no such path, whatever the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sync_is_off_by_default() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start_sync(idp.oidc()).await;
+    let token = sync_token(&idp, "alice-id", json!({}));
+    for (method, path, ..) in sync_answers() {
+        let reply = gateway.sync(method, &path, &token, None).await;
+        assert_eq!(
+            (reply.status, reply.body.len()),
+            (404, 0),
+            "{method} {path}"
+        );
+    }
+    assert!(gateway.asked().is_empty());
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_tokens_for_the_sync_open_it_and_for_users_with_a_profile_of_their_own() {
+    let idp = Idp::start().await;
+    let settings = format!(
+        "name = \"idp\"\nissuer = \"{}\"\naudiences = [\"mcp-gateway\"]\nrequired_scopes = [\"mcp_passless\"]\n\
+         [[users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n\
+         [[users]]\nsubject = \"mallory-id\"\nblocked = true\n\
+         [[users]]\nsubject = \"bob-id\"\nprofile = \"both\"\n\
+         [[users]]\nsubject = \"carol-id\"\nprofile = \"both\"\n\
+         [[users]]\nsubject = \"dave-id\"\nprofile = \"dave\"\n\
+         [[rules]]\nclaims = {{ role = \"staff\" }}\nprofile = \"team\"\nshared = true\n",
+        idp.issuer
+    );
+    // Whoever has dave's profile at another provider.
+    let other = "name = \"other\"\nissuer = \"https://other.example\"\naudiences = [\"mcp-gateway\"]\n\
+         required_scopes = [\"mcp_passless\"]\n[[users]]\nsubject = \"someone\"\nprofile = \"dave\"\n";
+    let issuers = [settings.as_str(), other].map(|text| toml::from_str(text).unwrap());
+    let oidc = Oidc::new(issuers.into())
+        .unwrap()
+        .with_sync(sync_settings(&idp));
+    let gateway = Gateway::start_sync(oidc.unwrap()).await;
+
+    let token = |subject, changes| sync_token(&idp, subject, changes);
+    let stranger = Idp::start().await;
+    let forged = idp.sign(
+        "key-1",
+        &new_key(),
+        "alice-id",
+        json!({ "aud": "passless-sync", "scope": "passless_sync" }),
+    );
+    let agents =
+        json!({ "aud": ["passless-sync", "mcp-gateway"], "scope": "passless_sync mcp_passless" });
+    let mut unauthorized = 0;
+    for (what, token, status, name, outcome) in [
+        (
+            "a static token",
+            gateway.alice.clone(),
+            401,
+            "unauthorized",
+            "unknown_issuer",
+        ),
+        (
+            "no token at all",
+            "wrong".into(),
+            401,
+            "unauthorized",
+            "unknown_issuer",
+        ),
+        (
+            "expired",
+            token("alice-id", json!({ "exp": 1 })),
+            401,
+            "expired",
+            "expired_token",
+        ),
+        ("forged", forged, 401, "unauthorized", "bad_signature"),
+        (
+            "another issuer",
+            sync_token(&stranger, "alice-id", json!({})),
+            401,
+            "unauthorized",
+            "unknown_issuer",
+        ),
+        (
+            "an agent's token",
+            idp.token("alice-id", json!({})),
+            401,
+            "unauthorized",
+            "wrong_audience",
+        ),
+        (
+            "another audience",
+            token("alice-id", json!({ "aud": "wiki" })),
+            401,
+            "unauthorized",
+            "wrong_audience",
+        ),
+        (
+            "no scope",
+            token("alice-id", json!({ "scope": "openid" })),
+            403,
+            "insufficient_scope",
+            "insufficient_scope",
+        ),
+        (
+            "the agents' scope",
+            token("alice-id", json!({ "scope": "mcp_passless" })),
+            403,
+            "insufficient_scope",
+            "insufficient_scope",
+        ),
+        (
+            "good for /mcp too",
+            token("alice-id", agents),
+            403,
+            "mixed_scopes",
+            "mixed_scopes",
+        ),
+        (
+            "not listed",
+            token("eve-id", json!({})),
+            403,
+            "not_listed",
+            "unassigned_subject",
+        ),
+        (
+            "by a rule",
+            token("erin-id", json!({ "role": "staff" })),
+            403,
+            "not_listed",
+            "unassigned_subject",
+        ),
+        (
+            "blocked",
+            token("mallory-id", json!({})),
+            403,
+            "blocked",
+            "blocked_subject",
+        ),
+        (
+            "two users",
+            token("bob-id", json!({})),
+            403,
+            "shared_profile",
+            "shared_profile",
+        ),
+        (
+            "of two providers",
+            token("dave-id", json!({})),
+            403,
+            "shared_profile",
+            "shared_profile",
+        ),
+    ] {
+        eprintln!("{what}");
+        // Its body is not waited for.
+        let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+        let head = format!(
+            "PUT {PASSKEYS}/{ID} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let answer = answer_now(stream).await;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{answer}"
+        );
+        refused_with(&gateway.sync("GET", INFO, &token, None).await, status, name);
+        let audit = gateway.audit_lines();
+        for line in &audit[audit.len() - 2..] {
+            assert_eq!(
+                (&line["event"], &line["outcome"]),
+                (&json!("auth_failure"), &json!(outcome))
+            );
+        }
+        unauthorized += u32::from(status == 401);
+    }
+    let without = http(gateway.addr, "GET", INFO, &[], None).await;
+    refused_with(&without, 401, "unauthorized");
+    assert_eq!(
+        gateway.audit_lines().last().unwrap()["outcome"],
+        "no_credentials"
+    );
+    assert!(gateway.asked().is_empty());
+
+    // None of this counts as guessing static tokens.
+    assert!(unauthorized > BackoffConfig::default().after);
+    gateway.initialize(&gateway.alice).await;
+    let alice = token("alice-id", json!({}));
+    assert_eq!(gateway.put(&alice).await.status, 200);
+    gateway.stop().await;
+}
+
+/// Also when the sync has a client, and so an issuer, of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_for_the_sync_is_refused_at_mcp() {
+    let (idp, syncs) = (Idp::start().await, Idp::start().await);
+    for issuer in [&idp, &syncs] {
+        let oidc = idp.oidc().with_sync(sync_settings(issuer)).unwrap();
+        let gateway = Gateway::start_sync(oidc).await;
+        let sync = sync_token(issuer, "alice-id", json!({}));
+        assert_eq!(gateway.put(&sync).await.status, 200);
+        let refused = gateway.post(Some(&sync), None, &initialize(1)).await;
+        assert_eq!(refused.status, 401, "{}", refused.text());
+
+        let both = json!({ "aud": ["mcp-gateway", "passless-sync"], "scope": "mcp_passless passless_sync" });
+        let both = idp.token("alice-id", both);
+        let refused = gateway.post(Some(&both), None, &initialize(1)).await;
+        assert_eq!(refused.status, 403, "{}", refused.text());
+        assert_eq!(refused.header("www-authenticate"), None);
+        assert_eq!(
+            gateway.audit_lines().last().unwrap()["outcome"],
+            "sync_token"
+        );
+        gateway.initialize(&idp.token("alice-id", json!({}))).await;
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_checked_before_the_daemon_gets_it() {
+    let idp = Idp::start().await;
+    let mut connections = Limits::new(64);
+    connections.body = Duration::from_millis(500);
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc().with_sync(sync_settings(&idp)).unwrap(),
+        connections,
+        ..Options::default()
+    })
+    .await;
+    gateway.daemon_says(&json!({ "result": "created" }));
+    let alice = sync_token(&idp, "alice-id", json!({}));
+    let with = |change: fn(&mut Value)| {
+        let mut body = sync_body();
+        change(&mut body);
+        body
+    };
+    for (path, body, name) in [
+        (format!("{PASSKEYS}/a.b"), sync_body(), "malformed"),
+        (
+            format!("{PASSKEYS}/{}", "A".repeat(100)),
+            sync_body(),
+            "malformed",
+        ),
+        (format!("{PASSKEYS}/{ID}"), json!([]), "malformed"),
+        (
+            format!("{PASSKEYS}/{ID}"),
+            with(|b| b["id"] = "x".into()),
+            "malformed",
+        ),
+        (
+            format!("{PASSKEYS}/{ID}"),
+            with(|b| b["sealed"] = Value::Null),
+            "malformed",
+        ),
+        (
+            format!("{PASSKEYS}/{ID}"),
+            json!({ "v": 2, "new": 1 }),
+            "version",
+        ),
+    ] {
+        let reply = gateway.sync("PUT", &path, &alice, Some(&body)).await;
+        refused_with(&reply, 400, name);
+    }
+    let other = format!("{PASSKEYS}?after=a.b");
+    refused_with(
+        &gateway.sync("GET", &other, &alice, None).await,
+        400,
+        "malformed",
+    );
+
+    let put = |length: &str| {
+        format!(
+            "PUT {PASSKEYS}/{ID} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {alice}\r\n{length}\r\n\r\n"
+        )
+    };
+    // What is announced is refused at once, and what is not when it gets too long.
+    let long = format!("1100\r\n{}\r\n", "x".repeat(0x1100));
+    for (sent, status) in [
+        (put("Content-Length: 4097"), "413"),
+        (put("Transfer-Encoding: chunked") + &long, "413"),
+        (put("Content-Length: 9") + "{", "408"),
+    ] {
+        let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+        stream.write_all(sent.as_bytes()).await.unwrap();
+        let answer = answer_now(stream).await;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{answer}"
+        );
+        assert!(answer.contains("{\"error\":\""), "{answer}");
+    }
+    let origin = [
+        format!("Authorization: Bearer {alice}"),
+        "Origin: https://evil.example".into(),
+    ];
+    let browser = http(gateway.addr, "GET", INFO, &origin, None).await;
+    refused_with(&browser, 403, "origin_not_allowed");
+    assert!(gateway.asked().is_empty());
+
+    let mut largest = sync_body();
+    let room = 4096 - largest.to_string().len();
+    largest["sealed"] = ("c2VhbGVk".to_string() + &"A".repeat(room)).into();
+    let path = format!("{PASSKEYS}/{ID}");
+    assert_eq!(
+        gateway
+            .sync("PUT", &path, &alice, Some(&largest))
+            .await
+            .status,
+        200
+    );
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_error_of_the_daemon_has_its_answer() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    // Two users: each may ask 20 times at once.
+    let tokens = ["alice-id", "bob-id"].map(|user| sync_token(&idp, user, json!({})));
+    for (index, (name, status)) in [
+        ("malformed", 400),
+        ("version", 400),
+        ("too_large", 413),
+        ("expired", 401),
+        ("unauthorized", 401),
+        ("no_own_store", 403),
+        ("off", 403),
+        ("cannot_open", 422),
+        ("different_key", 409),
+        ("unknown_key", 409),
+        ("counter_mode", 409),
+        ("deleted_in_vault", 409),
+        ("not_synced", 409),
+        ("too_many", 409),
+        ("busy", 429),
+        ("unavailable", 503),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        gateway.daemon_says(&json!({ "error": name }));
+        let token = &tokens[index % 2];
+        refused_with(&gateway.put(token).await, status, name);
+        let audit = gateway.audit_lines();
+        let line = audit.last().unwrap();
+        assert_eq!(
+            (&line["event"], &line["outcome"]),
+            (&json!("sync"), &json!(name))
+        );
+    }
+    gateway.daemon_says(&json!({ "error": "clock", "time": 1_800_000_000 }));
+    let clock = gateway.put(&tokens[0]).await;
+    assert_eq!(clock.status, 409);
+    assert_eq!(
+        clock.json(),
+        json!({ "error": "clock", "time": 1_800_000_000 })
+    );
+
+    // No daemon, or another version of it.
+    for answer in [
+        json!({ "error": "something_new" }),
+        json!({ "result": 1 }),
+        json!(null),
+    ] {
+        gateway.daemon_says(&answer);
+        refused_with(&gateway.put(&tokens[1]).await, 503, "unavailable");
+    }
+    std::fs::remove_file(gateway.dir.path().join("fake-passless")).unwrap();
+    refused_with(&gateway.put(&tokens[1]).await, 503, "unavailable");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_has_one_request_for_the_sync_at_a_time_even_if_they_leave() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    let alice = sync_token(&idp, "alice-id", json!({}));
+    let bob = sync_token(&idp, "bob-id", json!({}));
+    std::fs::write(gateway.sync_file("slow"), "2").unwrap();
+    let (body, authorization) = (
+        sync_body().to_string(),
+        format!("Authorization: Bearer {alice}"),
+    );
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let request = format!(
+        "PUT {PASSKEYS}/{ID} HTTP/1.1\r\nHost: x\r\n{authorization}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    while gateway.asked().is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(stream);
+    std::fs::remove_file(gateway.sync_file("slow")).unwrap();
+    for _ in 0..30 {
+        // More than they may send at once: they do not count.
+        refused_with(&gateway.sync("GET", INFO, &alice, None).await, 429, "busy");
+    }
+    assert_eq!(gateway.put(&bob).await.status, 200);
+    let ended = |line: &Value| line["event"] == "sync" && line["token_id"] == "oidc:idp:alice-id";
+    while !gateway.audit_lines().iter().any(ended) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // One after the other, without a pause.
+    for _ in 0..5 {
+        assert_eq!(gateway.put(&alice).await.status, 200);
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_for_the_sync_are_limited_for_each_user_and_for_all() {
+    let idp = Idp::start().await;
+    let users: String = (0..10)
+        .map(|n| format!("[[users]]\nsubject = \"u{n}\"\nprofile = \"p{n}\"\n"))
+        .collect();
+    let settings = format!(
+        "name = \"idp\"\nissuer = \"{}\"\naudiences = [\"mcp-gateway\"]\nrequired_scopes = [\"mcp_passless\"]\n{users}",
+        idp.issuer
+    );
+    let oidc = Oidc::new(vec![toml::from_str(&settings).unwrap()]).unwrap();
+    let gateway = Gateway::start_sync(oidc.with_sync(sync_settings(&idp)).unwrap()).await;
+    let token = |n: usize| sync_token(&idp, &format!("u{n}"), json!({}));
+
+    // What a client that logs in sends, and more. The others are not kept waiting.
+    let (first, second) = (token(0), token(1));
+    let mut sent = 0;
+    let refused = loop {
+        let reply = gateway.put(&first).await;
+        if reply.status != 200 {
+            break reply;
+        }
+        sent += 1;
+        assert!(sent < 60, "no limit");
+    };
+    assert!(sent >= 20, "{sent}");
+    refused_with(&refused, 429, "too_many_requests");
+    assert_eq!(refused.header("retry-after"), Some("1"));
+    assert_eq!(gateway.put(&second).await.status, 200);
+
+    // The daemon has eight at once.
+    let before = gateway.asked().len();
+    std::fs::write(gateway.sync_file("slow"), "2").unwrap();
+    let mut running = tokio::task::JoinSet::new();
+    for user in 1..9 {
+        let (address, authorization) = (
+            gateway.addr,
+            format!("Authorization: Bearer {}", token(user)),
+        );
+        running.spawn(async move {
+            http(address, "GET", INFO, &[authorization], None)
+                .await
+                .status
+        });
+    }
+    while gateway.asked().len() < before + 8 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    refused_with(&gateway.put(&token(9)).await, 429, "busy");
+    // `info` got the answer to a `put`.
+    assert_eq!(running.join_all().await, [503; 8]);
+    assert_eq!(gateway.put(&token(9)).await.status, 200);
+    gateway.stop().await;
+}
+
+/// What agents have open counts too, for their user and for the connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sync_has_no_more_places_than_other_requests() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc().with_sync(sync_settings(&idp)).unwrap(),
+        allowlists: with_fake_tools(),
+        connections: Limits::new(16),
+        ..Options::default()
+    })
+    .await;
+    gateway.daemon_says(&json!({ "result": "created" }));
+    let users = ["alice-id", "bob-id"];
+    let [alice, bob] = users.map(|user| sync_token(&idp, user, json!({})));
+    let hang = call(2, "fake_hang", json!({}));
+    let mut calls = Vec::new();
+    let agent = idp.token("alice-id", json!({}));
+    for token in [&agent, &gateway.bob] {
+        let (session, _, _) = gateway.initialize(token).await;
+        // The connections of `initialize` have ended.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if token == &agent {
+            assert_eq!(gateway.put(&alice).await.status, 200);
+        } else {
+            // All that alice may have open are her agent's; bob's own passless still gets in.
+            refused_with(&gateway.put(&alice).await, 429, "busy");
+            assert_eq!(gateway.put(&bob).await.status, 200);
+        }
+        // Half of what the gateway serves at once.
+        for _ in 0..7 {
+            calls.push(send(&gateway, token, &session, &hang).await);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    refused_with(&gateway.put(&bob).await, 503, "unavailable");
+    assert_eq!(gateway.asked().len(), 2);
+    drop(calls);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_that_does_not_answer_is_not_waited_for_longer_than_the_client_does() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    std::fs::write(gateway.sync_file("slow"), "17").unwrap();
+    let start = std::time::Instant::now();
+    let reply = gateway.put(&sync_token(&idp, "alice-id", json!({}))).await;
+    refused_with(&reply, 503, "unavailable");
+    // The daemon takes 10 seconds at most, and a client waits for 15.
+    let took = start.elapsed().as_secs();
+    assert!((11..14).contains(&took), "{took} s");
+    gateway.stop().await;
 }

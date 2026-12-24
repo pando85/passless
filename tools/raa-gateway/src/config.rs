@@ -12,7 +12,7 @@ use crate::backoff::{BackoffConfig, IpNet, TrustedProxies};
 use crate::connections::{MAX, MIN, fitting};
 use crate::files::open_files;
 use crate::navigation::{AllowPrivate, PrivateSite};
-use crate::oidc::{IssuerSettings, Oidc};
+use crate::oidc::{IssuerSettings, Oidc, SyncSettings};
 use crate::peer::{self, DEFAULT_PORT, PeerFiles};
 use crate::server::normalize_origin;
 use crate::session::check_pass_env;
@@ -100,6 +100,9 @@ pub struct Settings {
     /// Identity providers (`[[oidc]]`); config file only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oidc: Vec<IssuerSettings>,
+    /// The sync of users' own passkeys, at `/sync/v1` (`[sync]`); config file only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncSettings>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +264,7 @@ impl Settings {
             } else {
                 self.oidc
             },
+            sync: self.sync.or(lower.sync),
         }
     }
 
@@ -417,6 +421,10 @@ impl Settings {
             }
             overrides.insert(server, tools);
         }
+        let mut oidc = Oidc::new(settings.oidc)?;
+        if let Some(sync) = settings.sync {
+            oidc = oidc.with_sync(sync)?;
+        }
         Ok(Resolved {
             tokens,
             listen: settings
@@ -446,7 +454,7 @@ impl Settings {
             allowlists: Allowlists::new(overrides).allow_private(AllowPrivate::new(
                 settings.allow_private.unwrap_or_default(),
             )),
-            oidc: Oidc::new(settings.oidc)?,
+            oidc,
         })
     }
 }

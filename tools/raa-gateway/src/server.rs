@@ -50,6 +50,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
+mod sync;
+
 pub const SESSION_HEADER: &str = "mcp-session-id";
 pub const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 /// MCP protocol versions accepted in `MCP-Protocol-Version`: the revisions of the session-based
@@ -440,6 +442,7 @@ struct Gateway {
     /// spawned outside the `sessions` lock. Locked after `sessions` when both are held.
     starting: Mutex<HashMap<String, usize>>,
     stores: Stores,
+    sync: sync::Requests,
     readiness: Readiness,
     /// No session opens any more. Set before the sessions are looked at, and read with `sessions` locked: so
     /// none is missed.
@@ -559,6 +562,7 @@ pub async fn serve(
         ending: Mutex::default(),
         starting: Mutex::new(HashMap::new()),
         stores: Stores::default(),
+        sync: sync::Requests::default(),
         readiness: Readiness::default(),
         stopping: AtomicBool::new(false),
         token_file_logged: Mutex::default(),
@@ -579,6 +583,7 @@ pub async fn serve(
                 .delete(delete_mcp)
                 .layer(map_response_with_state(gateway.clone(), count_response)),
         )
+        .merge(sync::routes(&gateway.config.oidc))
         .with_state(gateway.clone())
         .merge(resource::routes(gateway.config.oidc.resource()));
     let stopping = gateway.clone();
@@ -1073,15 +1078,13 @@ impl Gateway {
         Err(response.into())
     }
 
-    /// Audit a refused access token and answer: `401` makes the client get a new one, `403` tells it
-    /// that a new one would not help.
-    fn refuse_access_token(&self, refused: &Refused, client: ClientKey) -> Response {
+    fn audit_access_token(&self, refused: &Refused, client: ClientKey, method: Option<&str>) {
         let client = client.to_string();
         let written = self.audit.log_with(
             Event::AuthFailure,
             refused.principal(),
             None,
-            None,
+            method,
             None,
             refused.outcome(),
             Extra {
@@ -1092,6 +1095,12 @@ impl Gateway {
         if written {
             log::warn!("access token refused for {client}: {refused}");
         }
+    }
+
+    /// Audit a refused access token and answer: `401` makes the client get a new one, `403` tells it
+    /// that a new one would not help.
+    fn refuse_access_token(&self, refused: &Refused, client: ClientKey) -> Response {
+        self.audit_access_token(refused, client, None);
         let (status, error, text) = match refused {
             Refused::Invalid(_) => (
                 StatusCode::UNAUTHORIZED,
@@ -1103,9 +1112,12 @@ impl Gateway {
                 Some("insufficient_scope"),
                 refused.to_string(),
             ),
-            Refused::Unassigned { .. } | Refused::Unusable { .. } | Refused::Blocked { .. } => {
-                (StatusCode::FORBIDDEN, None, refused.to_string())
-            }
+            Refused::Unassigned { .. }
+            | Refused::Unusable { .. }
+            | Refused::Blocked { .. }
+            | Refused::ForSync { .. }
+            | Refused::MixedScopes { .. }
+            | Refused::SharedProfile { .. } => (StatusCode::FORBIDDEN, None, refused.to_string()),
             Refused::Unavailable(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 None,

@@ -691,6 +691,76 @@ fn serve_warns_of_a_token_with_the_profile_of_a_rule() {
     assert!(!log.contains("t-alone"), "{log}");
 }
 
+#[test]
+fn sync_settings_survive_print_config_and_serve_warns_of_a_shared_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path().join("tokens.toml");
+    for profile in ["alice", "other", "blocked"] {
+        let created = gateway()
+            .args(["token", "create", "--id", &format!("t-{profile}")])
+            .args(["--profile", profile, "--tokens"])
+            .arg(&tokens)
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+    }
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = dir.path().join("gateway.toml");
+    let text = format!(
+        "tokens = \"tokens.toml\"\nlisten = \"{}\"\npassless = \"/bin/false\"\n\
+         [[oidc]]\nname = \"idp\"\nissuer = \"https://idp.example/a\"\naudiences = [\"mcp\"]\n\
+         required_scopes = [\"agents\"]\n\
+         [[oidc.users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n\
+         [[oidc.users]]\nsubject = \"mallory-id\"\nprofile = \"blocked\"\nblocked = true\n\
+         [sync]\nissuer = \"https://idp.example/s\"\naudiences = [\"passless-sync\"]\nusers_of = \"idp\"\n",
+        taken.local_addr().unwrap()
+    );
+    std::fs::write(&config, &text).unwrap();
+    let printed = print_config(gateway().arg("serve").arg("--config").arg(&config));
+    let expected: toml::Table = toml::from_str(
+        "issuer = \"https://idp.example/s\"\naudiences = [\"passless-sync\"]\n\
+         required_scopes = [\"passless_sync\"]\nusers_of = \"idp\"\n",
+    )
+    .unwrap();
+    assert_eq!(printed["sync"].as_table(), Some(&expected));
+    let again = dir.path().join("printed.toml");
+    std::fs::write(&again, toml::to_string(&printed).unwrap()).unwrap();
+    let again = print_config(gateway().arg("serve").arg("--config").arg(&again));
+    assert_eq!(again["sync"], printed["sync"]);
+
+    let output = gateway()
+        .args(["serve", "--config"])
+        .arg(&config)
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("cannot listen"), "{log}");
+    assert!(
+        log.contains(
+            "token 't-alice' uses the profile 'alice' of user 'alice-id' of 'idp', who can sync"
+        ),
+        "{log}"
+    );
+    assert!(
+        !log.contains("t-other") && !log.contains("t-blocked"),
+        "{log}"
+    );
+
+    std::fs::write(
+        &config,
+        text.replace("users_of = \"idp\"", "users_of = \"it\""),
+    )
+    .unwrap();
+    let output = gateway()
+        .args(["serve", "--print-config", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("no [[oidc]] is named 'it'"), "{error}");
+}
+
 /// A profile the daemon does not have is reported when the token is created, not only when an agent
 /// connects.
 #[test]

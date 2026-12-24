@@ -335,6 +335,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         allowlist,
         // Config file only.
         oidc: Vec::new(),
+        sync: None,
     };
     Ok(flags.merge(file))
 }
@@ -383,6 +384,15 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         for token in tokens.tokens.iter().filter(|t| t.profile == profile) {
             log::warn!(
                 "token '{}' uses the profile '{profile}' of {rule}: they share its passkeys",
+                token.id
+            );
+        }
+    }
+    for (user, profile) in resolved.oidc.sync_profiles() {
+        for token in tokens.tokens.iter().filter(|t| t.profile == profile) {
+            log::warn!(
+                "token '{}' uses the profile '{profile}' of {user}, who can sync: it signs in with their own \
+                 passkeys",
                 token.id
             );
         }
@@ -471,6 +481,9 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         // The bound address, not the requested one: `--listen 127.0.0.1:0` picks a free port.
         let local = listener.local_addr().unwrap_or(listen);
         log::info!("listening on http://{local}/mcp");
+        if config.oidc.has_sync() {
+            log::info!("sync of passkeys on http://{local}/sync/v1");
+        }
         if let Some(listen) = resolved.metrics_listen {
             let listener = tokio::net::TcpListener::bind(listen)
                 .await

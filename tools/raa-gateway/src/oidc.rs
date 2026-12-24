@@ -7,6 +7,9 @@
 //! itself or by a claim rule ([`crate::rules`]): being known to the provider gives no access by
 //! itself.
 //!
+//! Tokens for the sync of passkeys (`[sync]`) are checked in the same way, but are good for nothing else, and
+//! no other token is good for the sync.
+//!
 //! Only asymmetric algorithms are accepted, and only with a key of the matching type, so a public
 //! key can never serve as an HMAC secret.
 
@@ -134,6 +137,45 @@ pub struct UserSettings {
     pub blocked: bool,
 }
 
+/// The `[sync]` table: which access tokens a user's own passless sends passkeys with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncSettings {
+    /// The exact `iss` of the tokens.
+    pub issuer: String,
+    /// Accepted `aud` values; a token needs one of them.
+    pub audiences: Vec<String>,
+    /// Scopes a token needs, all of them. One that has them is refused at `/mcp`.
+    #[serde(default = "sync_scopes")]
+    pub required_scopes: Vec<String>,
+    /// Where the issuer's keys are; found through OIDC discovery when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_url: Option<String>,
+    /// The `name` of the `[[oidc]]` table whose `users` can sync. Never those of its `rules`: they share a
+    /// profile.
+    pub users_of: String,
+}
+
+fn sync_scopes() -> Vec<String> {
+    vec!["passless_sync".into()]
+}
+
+/// Who sends passkeys. All of it comes from one verified token: nothing else in a request says whose it is.
+pub struct SyncUser {
+    /// `oidc:<issuer name>:<subject>`, as at `/mcp`.
+    pub principal: String,
+    pub profile: String,
+    /// The token itself, with which the daemon opens the user's folder in Vault.
+    pub token: String,
+}
+
+/// Without the token.
+impl fmt::Debug for SyncUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SyncUser({}, {})", self.principal, self.profile)
+    }
+}
+
 /// Why an access token was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
@@ -147,6 +189,12 @@ pub enum Refused {
     Unusable { principal: String, subject: String },
     /// Valid, but the operator has blocked its subject.
     Blocked { principal: String },
+    /// Valid at `/mcp`, but it is one for the sync.
+    ForSync { principal: String },
+    /// Valid for the sync, but it could be used at `/mcp` too.
+    MixedScopes { principal: String },
+    /// Valid for the sync, but the user shares the profile: others would get their passkeys.
+    SharedProfile { principal: String },
     /// The provider's keys could not be fetched.
     Unavailable(String),
 }
@@ -159,6 +207,9 @@ impl Refused {
             Self::Unassigned { .. } => "unassigned_subject",
             Self::Unusable { .. } => "unusable_subject",
             Self::Blocked { .. } => "blocked_subject",
+            Self::ForSync { .. } => "sync_token",
+            Self::MixedScopes { .. } => "mixed_scopes",
+            Self::SharedProfile { .. } => "shared_profile",
             Self::Unavailable(_) => "issuer_unavailable",
         }
     }
@@ -169,7 +220,10 @@ impl Refused {
             Self::Scope { principal, .. }
             | Self::Unassigned { principal, .. }
             | Self::Unusable { principal, .. }
-            | Self::Blocked { principal } => Some(principal),
+            | Self::Blocked { principal }
+            | Self::ForSync { principal }
+            | Self::MixedScopes { principal }
+            | Self::SharedProfile { principal } => Some(principal),
             Self::Invalid(_) | Self::Unavailable(_) => None,
         }
     }
@@ -192,6 +246,19 @@ impl fmt::Display for Refused {
                  another one"
             ),
             Self::Blocked { .. } => write!(f, "signed in, but the operator has blocked this user"),
+            Self::ForSync { .. } => write!(f, "the access token is for the sync of passkeys only"),
+            Self::MixedScopes { .. } => {
+                write!(
+                    f,
+                    "the access token for the sync could also be used at /mcp"
+                )
+            }
+            Self::SharedProfile { .. } => {
+                write!(
+                    f,
+                    "the user's profile is also somebody else's, so it gets no passkeys of theirs"
+                )
+            }
             Self::Unavailable(error) => write!(f, "cannot fetch the issuer's keys: {error}"),
         }
     }
@@ -203,6 +270,15 @@ pub struct Oidc {
     issuers: Arc<Vec<Issuer>>,
     /// Advertised to clients without a token.
     resource: Option<Resource>,
+    sync: Option<Arc<Sync>>,
+}
+
+/// The login for the sync of passkeys.
+#[derive(Debug)]
+struct Sync {
+    provider: Issuer,
+    /// Whose users these are, as an index of `issuers`.
+    users_of: usize,
 }
 
 #[derive(Debug)]
@@ -254,6 +330,97 @@ impl Oidc {
         self.issuers
             .iter()
             .flat_map(|issuer| issuer.settings.rule_profiles())
+    }
+
+    /// Accept tokens for the sync of passkeys too.
+    pub fn with_sync(self, settings: SyncSettings) -> Result<Self, String> {
+        let name = &settings.users_of;
+        let users_of = self.issuers.iter().position(|i| i.settings.name == *name);
+        let users_of = users_of.ok_or(format!("sync: users_of: no [[oidc]] is named '{name}'"))?;
+        // As one more provider, which has no users of its own.
+        let provider = IssuerSettings {
+            name: "sync".into(),
+            issuer: settings.issuer,
+            audiences: settings.audiences,
+            sole_audience: false,
+            required_scopes: settings.required_scopes,
+            jwks_url: settings.jwks_url,
+            resource: None,
+            advertised_scopes: Vec::new(),
+            unlock_store: false,
+            users: Vec::new(),
+            rules: Vec::new(),
+        };
+        let checked = provider.validate();
+        checked.map_err(|e| e.replacen("oidc 'sync'", "sync", 1))?;
+        if provider.required_scopes.is_empty() {
+            return Err("sync: required_scopes must name at least one: it tells its tokens from those of agents".into());
+        }
+        for (index, issuer) in self.issuers.iter().enumerate() {
+            let agents = &issuer.settings;
+            let name = &agents.name;
+            let includes = |all: &[String], some: &[String]| some.iter().all(|s| all.contains(s));
+            if includes(&agents.required_scopes, &provider.required_scopes) {
+                return Err(format!(
+                    "sync: oidc '{name}' requires the scopes of the sync, whose tokens are refused at /mcp"
+                ));
+            }
+            if agents.issuer != provider.issuer {
+                continue;
+            }
+            if index != users_of {
+                return Err(format!(
+                    "sync: its issuer is that of oidc '{name}', so users_of must be '{name}'"
+                ));
+            }
+            let shares_audience = agents
+                .audiences
+                .iter()
+                .any(|a| provider.audiences.contains(a));
+            if shares_audience && includes(&provider.required_scopes, &agents.required_scopes) {
+                return Err(format!(
+                    "sync: its tokens would be good for oidc '{name}' too, which must require another scope"
+                ));
+            }
+        }
+        if !self.issuers[users_of]
+            .settings
+            .users
+            .iter()
+            .any(|u| !u.blocked)
+        {
+            log::warn!(
+                "sync: oidc '{}' has no users, so nobody can sync",
+                settings.users_of
+            );
+        }
+        let sync = Sync {
+            provider: Issuer::new(provider, 1),
+            users_of,
+        };
+        Ok(Self {
+            sync: Some(Arc::new(sync)),
+            ..self
+        })
+    }
+
+    pub fn has_sync(&self) -> bool {
+        self.sync.is_some()
+    }
+
+    /// The users who can sync, as text for a log, with their profile.
+    pub fn sync_profiles(&self) -> impl Iterator<Item = (String, &str)> {
+        let issuer = self
+            .sync
+            .iter()
+            .map(|sync| &self.issuers[sync.users_of].settings);
+        issuer.flat_map(|issuer| {
+            let users = issuer.users.iter().filter(|user| !user.blocked);
+            users.map(|user| {
+                let text = format!("user '{}' of '{}'", user.subject, issuer.name);
+                (text, user.profile.as_str())
+            })
+        })
     }
 
     pub fn new(issuers: Vec<IssuerSettings>) -> Result<Self, String> {
@@ -331,14 +498,11 @@ impl Oidc {
             issuers: Arc::new(
                 issuers
                     .into_iter()
-                    .map(|settings| Issuer {
-                        settings,
-                        keys: Arc::default(),
-                        waiting: Semaphore::new(1),
-                    })
+                    .map(|settings| Issuer::new(settings, 1))
                     .collect(),
             ),
             resource,
+            sync: None,
         })
     }
 
@@ -350,14 +514,21 @@ impl Oidc {
     /// Let so many requests wait for the providers' keys at once: each provider has an equal part of the places, and
     /// at least one. Without this it has one.
     pub fn with_waiting(self, most: usize) -> Self {
-        let each = (most / self.issuers.len().max(1)).max(1);
-        let issuers = self.issuers.iter().map(|issuer| Issuer {
+        let providers = self.issuers.len() + usize::from(self.has_sync());
+        let each = (most / providers.max(1)).max(1);
+        let with_places = |issuer: &Issuer| Issuer {
             settings: issuer.settings.clone(),
             keys: issuer.keys.clone(),
             waiting: Semaphore::new(each),
-        });
+        };
         Self {
-            issuers: Arc::new(issuers.collect()),
+            issuers: Arc::new(self.issuers.iter().map(with_places).collect()),
+            sync: self.sync.as_ref().map(|sync| {
+                Arc::new(Sync {
+                    provider: with_places(&sync.provider),
+                    users_of: sync.users_of,
+                })
+            }),
             ..self
         }
     }
@@ -374,7 +545,8 @@ impl Oidc {
     /// current.
     pub async fn fetch_first_keys(&self) {
         let mut fetches = JoinSet::new();
-        for issuer in self.issuers.iter() {
+        let sync = self.sync.iter().map(|sync| &sync.provider);
+        for issuer in self.issuers.iter().chain(sync) {
             let (keys, settings) = (issuer.keys.clone(), issuer.settings.clone());
             fetches.spawn(async move {
                 let mut wait = START_RETRY;
@@ -444,8 +616,65 @@ impl Oidc {
             .iter()
             .find(|known| Some(&known.settings.issuer) == issuer.as_ref());
         Some(match issuer {
-            Some(issuer) => issuer.verify(token).await,
+            Some(issuer) => match issuer.claims(token).await {
+                Ok(claims) => self.assign(&issuer.settings, &claims),
+                Err(refused) => Err(refused),
+            },
             None => Err(Refused::Invalid("unknown_issuer")),
+        })
+    }
+
+    /// The principal of a verified token at `/mcp`.
+    fn assign(&self, issuer: &IssuerSettings, claims: &Claims) -> Result<Principal, Refused> {
+        if let Some(sync) = &self.sync
+            && sync.provider.settings.missing_scope(claims).is_none()
+        {
+            let principal = issuer.principal(&printable(subject(claims)?));
+            return Err(Refused::ForSync { principal });
+        }
+        issuer.assign(claims)
+    }
+
+    /// Who sends passkeys with `token`: one of the listed users, with a profile that is theirs alone.
+    pub async fn verify_sync(&self, token: &str) -> Result<SyncUser, Refused> {
+        let sync = self.sync.as_ref().ok_or(Refused::Invalid("sync_off"))?;
+        if unverified_issuer(token).as_ref() != Some(&sync.provider.settings.issuer) {
+            return Err(Refused::Invalid("unknown_issuer"));
+        }
+        let claims = sync.provider.claims(token).await?;
+        let sub = subject(&claims)?;
+        let agents = &self.issuers[sync.users_of].settings;
+        let subject = printable(sub);
+        let principal = agents.principal(&subject);
+        let user = agents.users.iter().find(|user| user.subject == *sub);
+        if user.is_some_and(|user| user.blocked) {
+            return Err(Refused::Blocked { principal });
+        }
+        if let Some(scope) = sync.provider.settings.missing_scope(&claims) {
+            let scope = scope.clone();
+            return Err(Refused::Scope { principal, scope });
+        }
+        if self
+            .issuers
+            .iter()
+            .any(|i| i.settings.would_accept(&claims))
+        {
+            return Err(Refused::MixedScopes { principal });
+        }
+        let Some(user) = user else {
+            return Err(Refused::Unassigned { principal, subject });
+        };
+        let mut users = self
+            .issuers
+            .iter()
+            .flat_map(|issuer| &issuer.settings.users);
+        if users.any(|other| other.profile == user.profile && other.subject != user.subject) {
+            return Err(Refused::SharedProfile { principal });
+        }
+        Ok(SyncUser {
+            principal,
+            profile: user.profile.clone(),
+            token: token.to_string(),
         })
     }
 }
@@ -571,17 +800,37 @@ impl IssuerSettings {
         warnings
     }
 
+    fn is_audience(&self, claim: &Value) -> bool {
+        let audience = claim.as_str();
+        audience.is_some_and(|audience| self.audiences.iter().any(|a| a == audience))
+    }
+
     /// Whether the token is for this server and for nobody else.
     fn is_sole_audience(&self, claims: &Claims) -> bool {
-        let ours = |audience: &Value| {
-            let audience = audience.as_str();
-            audience.is_some_and(|audience| self.audiences.iter().any(|a| a == audience))
-        };
         match claims.get("aud") {
-            Some(Value::Array(all)) => !all.is_empty() && all.iter().all(ours),
-            Some(one) => ours(one),
+            Some(Value::Array(all)) => !all.is_empty() && all.iter().all(|a| self.is_audience(a)),
+            Some(one) => self.is_audience(one),
             None => false,
         }
+    }
+
+    /// The first of the `required_scopes` that a token does not have.
+    fn missing_scope(&self, claims: &Claims) -> Option<&String> {
+        // `scp`: Entra ID and Okta.
+        let granted = scopes(&[claims.get("scope"), claims.get("scp")]);
+        let mut required = self.required_scopes.iter();
+        required.find(|scope| !granted.contains(scope.as_str()))
+    }
+
+    /// Whether a token that is verified elsewhere has the issuer, an audience and the scopes for this one.
+    fn would_accept(&self, claims: &Claims) -> bool {
+        let for_us = match claims.get("aud") {
+            Some(Value::Array(all)) => all.iter().any(|a| self.is_audience(a)),
+            Some(one) => self.is_audience(one),
+            None => false,
+        };
+        let issuer = claims.get("iss").and_then(Value::as_str);
+        issuer == Some(&self.issuer) && for_us && self.missing_scope(claims).is_none()
     }
 
     /// Whether `subject` can be a principal as it is, so that two users never become one.
@@ -594,10 +843,65 @@ impl IssuerSettings {
     fn principal(&self, subject: &str) -> String {
         format!("oidc:{}:{subject}", self.name)
     }
+
+    /// The principal of verified claims.
+    fn assign(&self, claims: &Claims) -> Result<Principal, Refused> {
+        let sub = subject(claims)?;
+        let subject = printable(sub);
+        let principal = self.principal(&subject);
+        let user = self.users.iter().find(|user| user.subject == *sub);
+        if user.is_some_and(|user| user.blocked) {
+            return Err(Refused::Blocked { principal });
+        }
+        if let Some(scope) = self.missing_scope(claims) {
+            return Err(Refused::Scope {
+                principal,
+                scope: scope.clone(),
+            });
+        }
+        let assigned = match user {
+            Some(user) => Some((&user.profile, user.server)),
+            None if !self.usable(sub) => {
+                return Err(Refused::Unusable { principal, subject });
+            }
+            None => {
+                rules::first_match(&self.rules, claims).map(|rule| (&rule.profile, rule.server))
+            }
+        };
+        let Some((profile, server)) = assigned else {
+            return Err(Refused::Unassigned { principal, subject });
+        };
+        Ok(Principal {
+            token_id: principal,
+            profile: profile.clone(),
+            server,
+            credential: Credential::Oidc {
+                unlock_store: self.unlock_store,
+            },
+        })
+    }
+}
+
+/// The user, as the provider names them.
+fn subject(claims: &Claims) -> Result<&String, Refused> {
+    match claims.get("sub") {
+        Some(Value::String(sub)) => Ok(sub),
+        _ => Err(Refused::Invalid("malformed_token")),
+    }
 }
 
 impl Issuer {
-    async fn verify(&self, token: &str) -> Result<Principal, Refused> {
+    /// With places for so many requests that wait for its keys.
+    fn new(settings: IssuerSettings, waiting: usize) -> Self {
+        Self {
+            settings,
+            keys: Arc::default(),
+            waiting: Semaphore::new(waiting),
+        }
+    }
+
+    /// The claims of a valid token of this provider for this server.
+    async fn claims(&self, token: &str) -> Result<Claims, Refused> {
         let header =
             jsonwebtoken::decode_header(token).map_err(|_| Refused::Invalid("malformed_token"))?;
         if !ALGORITHMS.contains(&header.alg) {
@@ -616,52 +920,7 @@ impl Issuer {
         if self.settings.sole_audience && !self.settings.is_sole_audience(&claims) {
             return Err(Refused::Invalid("other_audience"));
         }
-        self.assign(&claims)
-    }
-
-    /// The principal of verified claims.
-    fn assign(&self, claims: &Claims) -> Result<Principal, Refused> {
-        let Some(Value::String(sub)) = claims.get("sub") else {
-            return Err(Refused::Invalid("malformed_token"));
-        };
-        let subject = printable(sub);
-        let principal = self.settings.principal(&subject);
-        let user = self.settings.users.iter().find(|user| user.subject == *sub);
-        if user.is_some_and(|user| user.blocked) {
-            return Err(Refused::Blocked { principal });
-        }
-        // `scp`: Entra ID and Okta.
-        let granted = scopes(&[claims.get("scope"), claims.get("scp")]);
-        if let Some(scope) = self
-            .settings
-            .required_scopes
-            .iter()
-            .find(|scope| !granted.contains(scope.as_str()))
-        {
-            return Err(Refused::Scope {
-                principal,
-                scope: scope.clone(),
-            });
-        }
-        let assigned = match user {
-            Some(user) => Some((&user.profile, user.server)),
-            None if !self.settings.usable(sub) => {
-                return Err(Refused::Unusable { principal, subject });
-            }
-            None => rules::first_match(&self.settings.rules, claims)
-                .map(|rule| (&rule.profile, rule.server)),
-        };
-        let Some((profile, server)) = assigned else {
-            return Err(Refused::Unassigned { principal, subject });
-        };
-        Ok(Principal {
-            token_id: principal,
-            profile: profile.clone(),
-            server,
-            credential: Credential::Oidc {
-                unlock_store: self.settings.unlock_store,
-            },
-        })
+        Ok(claims)
     }
 
     /// The provider's key for a token. If it is among those in hand, it is returned at once, and old keys are
@@ -1177,6 +1436,91 @@ mod tests {
     }
 
     /// `settings()` with rules for a group and a scope, and a user who is blocked.
+    fn sync_settings() -> SyncSettings {
+        toml::from_str(
+            "issuer = \"https://idp.example/oauth2\"\naudiences = [\"passless-sync\"]\nusers_of = \"idp\"",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn refuses_a_sync_whose_tokens_are_not_apart_from_those_of_agents() {
+        let with = |agents: Vec<IssuerSettings>, sync| Oidc::new(agents).unwrap().with_sync(sync);
+        let oidc = with(vec![settings()], sync_settings()).unwrap();
+        let profiles: Vec<_> = oidc.sync_profiles().collect();
+        assert_eq!(
+            profiles,
+            [("user 'alice-id' of 'idp'".to_string(), "alice")]
+        );
+
+        let refused = |change: fn(&mut IssuerSettings, &mut SyncSettings), expected: &str| {
+            let (mut agents, mut sync) = (settings(), sync_settings());
+            change(&mut agents, &mut sync);
+            let error = with(vec![agents], sync).unwrap_err();
+            assert!(
+                error.starts_with("sync: ") && error.contains(expected),
+                "{error}"
+            );
+        };
+        refused(|_, s| s.users_of = "it".into(), "no [[oidc]] is named 'it'");
+        refused(|_, s| s.required_scopes.clear(), "required_scopes must");
+        refused(
+            |_, s| s.required_scopes = vec!["a b".into()],
+            "one scope each",
+        );
+        refused(|_, s| s.audiences.clear(), "audiences must");
+        refused(|_, s| s.issuer = "http://idp.example".into(), "https");
+        refused(
+            |_, s| s.jwks_url = Some("http://idp.example".into()),
+            "https",
+        );
+        // Every token of the sync would be one for `/mcp`, and is refused then.
+        refused(
+            |agents, sync| {
+                sync.audiences = vec!["mcp".into()];
+                agents.required_scopes.clear();
+            },
+            "must require another scope",
+        );
+        // Every token of an agent would be one for the sync.
+        refused(
+            |agents, _| agents.required_scopes.push("passless_sync".into()),
+            "requires the scopes of the sync",
+        );
+        // One audience is fine if the scopes differ, as with one API of Entra ID.
+        let mut sync = sync_settings();
+        sync.audiences = vec!["mcp".into()];
+        assert!(with(vec![settings()], sync).is_ok());
+
+        // The subjects of one provider are not those of another.
+        let mut other = settings();
+        other.name = "other".into();
+        other.issuer = "https://other.example".into();
+        let mut sync = sync_settings();
+        sync.users_of = "other".into();
+        let error = with(vec![settings(), other], sync).unwrap_err();
+        assert!(error.contains("users_of must be 'idp'"), "{error}");
+    }
+
+    #[test]
+    fn the_sync_has_a_part_of_the_places_for_waiting_requests() {
+        let oidc = Oidc::new(vec![settings()]).unwrap();
+        let oidc = oidc.with_sync(sync_settings()).unwrap().with_waiting(8);
+        let sync = &oidc.sync.as_ref().unwrap().provider;
+        let places = [&oidc.issuers[0], sync].map(|issuer| issuer.waiting.available_permits());
+        assert_eq!(places, [4, 4]);
+    }
+
+    #[test]
+    fn a_user_of_the_sync_is_shown_without_the_token() {
+        let user = SyncUser {
+            principal: "oidc:idp:a".into(),
+            profile: "alice".into(),
+            token: "secret".into(),
+        };
+        assert_eq!(format!("{user:?}"), "SyncUser(oidc:idp:a, alice)");
+    }
+
     fn settings_with_rules() -> IssuerSettings {
         let rules = "[[users]]\nsubject = \"mallory-id\"\nblocked = true\n\
                      [[rules]]\nclaims = { groups = \"staff\" }\nprofile = \"team\"\nshared = true\n\
@@ -1189,7 +1533,7 @@ mod tests {
     fn rules_apply_to_users_who_are_not_listed() {
         let assign = |claims: Value| {
             let oidc = Oidc::new(vec![settings_with_rules()]).unwrap();
-            let assigned = oidc.issuers[0].assign(claims.as_object().unwrap());
+            let assigned = oidc.issuers[0].settings.assign(claims.as_object().unwrap());
             assigned.map(|user| (user.token_id, user.profile, user.server))
         };
         let staff = |sub: &str| json!({ "sub": sub, "scope": "mcp_passless", "groups": ["staff"] });
@@ -1356,7 +1700,7 @@ mod tests {
         let oidc = Oidc::new(vec![settings_with_rules()]).unwrap();
         let assign = |sub: &str| {
             let claims = json!({ "sub": sub, "scope": "mcp_passless", "groups": "staff" });
-            oidc.issuers[0].assign(claims.as_object().unwrap())
+            oidc.issuers[0].settings.assign(claims.as_object().unwrap())
         };
         let longest = "x".repeat(MAX_PRINCIPAL_LEN - "oidc:idp:".len());
         assert_eq!(
