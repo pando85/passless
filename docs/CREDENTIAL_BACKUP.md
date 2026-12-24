@@ -39,6 +39,13 @@ The option is `false` by default. It does two things:
 
 Existing credentials are not migrated. In particular, a credential created with `BE=0` is not exportable: Passless refuses the backup instead of changing its BE bit after registration. This is required because WebAuthn backup eligibility is invariant for a credential's lifetime and strict relying parties can reject a credential whose BE value changes.
 
+A credential keeps the BE of its registration in every sign-in, also when the option changes later. Two kinds of older credentials do not: their registration said `BE=0`, but their sign-ins say `BE=1`.
+
+- Credentials that an [agent](agents/README.md) registered with Passless 0.33.0 or older while the option was on.
+- Credentials that were registered with `BE=0` and exported later with Passless 0.15.0 to 0.17.0, which did not check BE.
+
+Passless does not change them, because it cannot tell which value the site has now: some sites refuse these sign-ins, others accepted the new value and would refuse the old one. If a site refuses such a credential, register a new one there. Do not export one that an agent registered: it then says `BS=1` too, and a site that still has `BE=0` can refuse that.
+
 The same setting is available as `--enable-credential-backup` and `PASSLESS_ENABLE_CREDENTIAL_BACKUP`.
 
 ## Security model

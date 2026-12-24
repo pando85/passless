@@ -4020,6 +4020,7 @@ pub(crate) mod tests {
         use crate::agent::granted_rules::GrantedRulesStore;
         use crate::agent::identity;
         use crate::agent::policy_engine::PolicyRuntime;
+        use crate::agent::register::tests::register_with_backup;
         use crate::storage::CredentialStorage;
 
         use passless_core::agent::{
@@ -7057,6 +7058,30 @@ pub(crate) mod tests {
                     [6_000, 0]
                 ]
             );
+        }
+
+        #[test]
+        fn a_passkey_keeps_the_backup_flags_of_its_registration() {
+            for enabled in [false, true] {
+                let provider = Arc::new(SoftwareCredentialKeyProvider);
+                let (registered, storage) = register_with_backup(provider, enabled);
+                assert_eq!(registered & 0x18, if enabled { 0x08 } else { 0 });
+
+                let mut f = AuditTestFixture::from_spec(FixtureSpec {
+                    dynamic_grant: true,
+                    ..FixtureSpec::new(vec![allow_rule(ANY_RP_ID)], vec!["*"])
+                });
+                f.storage = storage;
+                for setting_later in [enabled, !enabled] {
+                    f.security_config.enable_credential_backup = setting_later;
+                    let response = f.make_handler().sign(&f.make_ctx(), &f.make_req()).unwrap();
+                    let PrincipalResponse::SignAssertionResult(response) = response else {
+                        panic!("expected SignAssertionResult");
+                    };
+                    let signed = super::b64u_decode(&response.authenticator_data_b64u).unwrap()[32];
+                    assert_eq!(signed & 0x18, registered & 0x18, "enabled: {enabled}");
+                }
+            }
         }
 
         #[test]
