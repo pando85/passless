@@ -298,6 +298,10 @@ mod tests {
         let [mut one, mut other] = [(); 2].map(|()| LogFile::open(&path, 4).unwrap());
         one.append(b"abc\n").unwrap();
         one.append(b"def\n").unwrap();
+        // A process that another test starts just now shares the lock of the file that `one` has closed, until its
+        // exec.
+        other.file.lock().unwrap();
+        other.file.unlock().unwrap();
         // It found the file full just before that.
         other.rotate().unwrap();
         assert_eq!(
@@ -383,7 +387,8 @@ mod tests {
         assert!(log.retry_at.is_some());
         assert_eq!(read(&path, 0).len(), 4 * 4);
 
-        drop(other);
+        // Not only closed: a process that another test starts just now shares the lock until its exec.
+        other.unlock().unwrap();
         log.retry_at = None;
         log.append(b"abc\n").unwrap();
         assert_eq!((read(&path, 0).len(), read(&path, 1).len()), (4, 4 * 4));
