@@ -298,13 +298,6 @@ jobs:
           sha256sum ${{ steps.package.outputs.PKG_BASE_NAME }}.tar.gz > ${{ steps.package.outputs.PKG_BASE_NAME }}.tar.gz.sha256
           cat ${{ steps.package.outputs.PKG_BASE_NAME }}.tar.gz.sha256
 
-      - name: Publish crates
-        if: matrix.job.target == 'x86_64-unknown-linux-gnu'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
-        shell: bash
-        run: make publish || true
-
       - name: Get Changelog Entry
         id: changelog_reader
         uses: mindsers/changelog-reader-action@1faaf50aa09d5793d9a100819973df801febfb31 # v2.4.0
@@ -336,6 +329,35 @@ jobs:
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # A job of its own: when crates.io fails, the run is red, but the GitHub release, the image and the chart
+  # are still published. The AUR packages wait until the whole run is green: "Re-run failed jobs" publishes the
+  # crates that are missing, and then the AUR packages.
+  publish-crates:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    name: Publish crates
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Update apt
+        run: sudo apt update
+
+      - name: Install udev and tss2
+        run: sudo apt-get install -y libudev-dev libtss2-dev
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+
+      - name: Publish crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: make publish
 
   raa-image:
     name: RAA image (linux/amd64, smoke tests)
