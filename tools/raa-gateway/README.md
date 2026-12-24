@@ -243,8 +243,8 @@ Idle or slow connections do not keep others from the gateway, nor use up the fil
 - At the limit, a new connection takes the place of the one that has waited longest for its request, if that is a
   quarter of a second or more; one whose token is accepted and whose body is on its way only when there is no other. A
   request whose token is being checked, or that is being served, keeps its place. An eighth of the places may be taken
-  by requests that wait for new keys of an identity provider; further ones get 503 at once, and tokens whose key is
-  known never wait. Another eighth of the places, at most 32,
+  by requests that wait for new keys of an identity provider. Each provider has its own part of them, all the same
+  and at least one; further requests get 503 at once, and tokens whose key is known never wait. Another eighth of the places, at most 32,
   are not for requests to `/mcp`: when the others are taken, those get 503 with `Retry-After`, and `/healthz`,
   `/readyz` and the OAuth metadata still answer.
 - There is no share per client address: behind a proxy or an MCP gateway all clients have the same.

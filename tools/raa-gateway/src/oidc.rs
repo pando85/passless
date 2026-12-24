@@ -198,29 +198,20 @@ impl fmt::Display for Refused {
 }
 
 /// The configured providers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Oidc {
     issuers: Arc<Vec<Issuer>>,
     /// Advertised to clients without a token.
     resource: Option<Resource>,
-    /// Places for requests that wait for a provider: anyone can name a key that is not in hand.
-    waiting: Arc<Semaphore>,
-}
-
-impl Default for Oidc {
-    fn default() -> Self {
-        Self {
-            issuers: Arc::default(),
-            resource: None,
-            waiting: Arc::new(Semaphore::new(1)),
-        }
-    }
 }
 
 #[derive(Debug)]
 struct Issuer {
     settings: IssuerSettings,
     keys: Arc<KeyCache>,
+    /// Places for requests that wait for its keys: anyone can name a key that is not in hand. Each provider has
+    /// its own.
+    waiting: Semaphore,
 }
 
 /// A provider's keys. Fetched in a task of its own, so that a client that disconnects cannot throw
@@ -343,11 +334,11 @@ impl Oidc {
                     .map(|settings| Issuer {
                         settings,
                         keys: Arc::default(),
+                        waiting: Semaphore::new(1),
                     })
                     .collect(),
             ),
             resource,
-            ..Self::default()
         })
     }
 
@@ -356,10 +347,17 @@ impl Oidc {
         self.resource.as_ref()
     }
 
-    /// Let so many requests wait for a provider at once. Otherwise it is one.
+    /// Let so many requests wait for the providers' keys at once: each provider has an equal part of the places, and
+    /// at least one. Without this it has one.
     pub fn with_waiting(self, most: usize) -> Self {
+        let each = (most / self.issuers.len().max(1)).max(1);
+        let issuers = self.issuers.iter().map(|issuer| Issuer {
+            settings: issuer.settings.clone(),
+            keys: issuer.keys.clone(),
+            waiting: Semaphore::new(each),
+        });
         Self {
-            waiting: Arc::new(Semaphore::new(most)),
+            issuers: Arc::new(issuers.collect()),
             ..self
         }
     }
@@ -446,7 +444,7 @@ impl Oidc {
             .iter()
             .find(|known| Some(&known.settings.issuer) == issuer.as_ref());
         Some(match issuer {
-            Some(issuer) => issuer.verify(token, &self.waiting).await,
+            Some(issuer) => issuer.verify(token).await,
             None => Err(Refused::Invalid("unknown_issuer")),
         })
     }
@@ -599,13 +597,13 @@ impl IssuerSettings {
 }
 
 impl Issuer {
-    async fn verify(&self, token: &str, waiting: &Semaphore) -> Result<Principal, Refused> {
+    async fn verify(&self, token: &str) -> Result<Principal, Refused> {
         let header =
             jsonwebtoken::decode_header(token).map_err(|_| Refused::Invalid("malformed_token"))?;
         if !ALGORITHMS.contains(&header.alg) {
             return Err(Refused::Invalid("algorithm_not_allowed"));
         }
-        let key = self.key(header.kid.as_deref(), header.alg, waiting).await?;
+        let key = self.key(header.kid.as_deref(), header.alg).await?;
         let mut validation = Validation::new(header.alg);
         validation.leeway = LEEWAY_SECS;
         validation.validate_nbf = true;
@@ -668,13 +666,8 @@ impl Issuer {
 
     /// The provider's key for a token. If it is among those in hand, it is returned at once, and old keys are
     /// fetched again meanwhile. Otherwise (the provider may have a new one) the request waits for a fetch, if one of
-    /// the places for those that do is free in `waiting`.
-    async fn key(
-        &self,
-        kid: Option<&str>,
-        algorithm: Algorithm,
-        waiting: &Semaphore,
-    ) -> Result<DecodingKey, Refused> {
+    /// the places for those that do is free.
+    async fn key(&self, kid: Option<&str>, algorithm: Algorithm) -> Result<DecodingKey, Refused> {
         let in_hand = || {
             let found = self.keys.find(kid, algorithm);
             found.filter(|(_, age)| *age < KEYS_MAX_AGE)
@@ -691,7 +684,7 @@ impl Issuer {
         }
         let mut answered = true;
         if self.keys.is_due(FETCH_INTERVAL) || self.keys.is_fetching() {
-            let Ok(_place) = waiting.try_acquire() else {
+            let Ok(_place) = self.waiting.try_acquire() else {
                 let reason = "too many requests wait for them";
                 return Err(Refused::Unavailable(reason.to_string()));
             };
@@ -1233,10 +1226,11 @@ mod tests {
         oidc.pretend_asked("idp", true);
         let issuer = &oidc.issuers[0];
         issuer.keys.lock().last_attempt = Some(Instant::now());
-        let waiting = Semaphore::new(0);
+        // It needs no place.
+        let _taken = issuer.waiting.try_acquire().unwrap();
         let refused = async || {
             issuer
-                .key(Some("new"), Algorithm::ES256, &waiting)
+                .key(Some("new"), Algorithm::ES256)
                 .await
                 .err()
                 .unwrap()
@@ -1264,9 +1258,8 @@ mod tests {
         issuer.keys.lock().set = Some((Arc::new(keys), old));
         // A provider that hangs.
         let fetching = issuer.keys.fetching.lock().await;
-        let waiting = Semaphore::new(1);
         let key = async |kid| {
-            let key = issuer.key(Some(kid), Algorithm::ES256, &waiting);
+            let key = issuer.key(Some(kid), Algorithm::ES256);
             tokio::time::timeout(REFRESH_WAIT / 2, key).await
         };
         assert!(key("k").await.expect("at once").is_ok());
@@ -1277,6 +1270,85 @@ mod tests {
         // The place is free again.
         assert!(key("new").await.is_err());
         drop(fetching);
+    }
+
+    #[tokio::test]
+    async fn requests_that_wait_for_one_provider_take_no_places_of_another() {
+        use p256::pkcs8::EncodePrivateKey;
+        let secret = p256::SecretKey::from_slice(&[7; 32]).unwrap();
+        let point = secret.public_key().to_sec1_bytes();
+        let text = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+        let keys = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "new",
+            "x": text(&point[1..33]), "y": text(&point[33..65]) }] })
+        .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jwks_url = Some(format!("http://{}/keys", listener.local_addr().unwrap()));
+        let app = axum::Router::new().route("/keys", axum::routing::get(|| async { keys }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let provider = |name: &str| IssuerSettings {
+            name: name.into(),
+            issuer: format!("https://{name}.example"),
+            jwks_url: jwks_url.clone(),
+            ..settings()
+        };
+        let mut hanging = provider("hanging");
+        hanging.users.clear();
+        let oidc = Oidc::new(vec![hanging, provider("other")]).unwrap();
+        let oidc = oidc.with_waiting(4);
+        let token = |name: &str| {
+            let exp = jsonwebtoken::get_current_timestamp() + 60;
+            let claims = json!({ "iss": format!("https://{name}.example"), "aud": "mcp",
+                "sub": "alice-id", "scope": "mcp_passless", "exp": exp });
+            let header = jsonwebtoken::Header {
+                kid: Some("new".into()),
+                ..jsonwebtoken::Header::new(Algorithm::ES256)
+            };
+            let der = secret.to_pkcs8_der().unwrap();
+            let key = jsonwebtoken::EncodingKey::from_ec_der(der.as_bytes());
+            jsonwebtoken::encode(&header, &claims, &key).unwrap()
+        };
+        // Both had keys, but not this one.
+        oidc.pretend_asked("hanging", true);
+        oidc.pretend_asked("other", true);
+        let _fetching = oidc.issuers[0].keys.fetching.lock().await;
+        let (of_hanging, of_other) = (token("hanging"), token("other"));
+        let ask = async || {
+            let answer = oidc.verify(&of_hanging);
+            tokio::time::timeout(REFRESH_WAIT / 2, answer).await
+        };
+        let ask_other = async {
+            // Once the places are taken.
+            tokio::time::sleep(REFRESH_WAIT / 10).await;
+            assert_eq!(oidc.issuers[0].waiting.available_permits(), 0);
+            let accepted = tokio::time::timeout(REFRESH_WAIT / 2, oidc.verify(&of_other));
+            accepted.await.expect("in time").unwrap()
+        };
+        let (first, second, third, accepted) = tokio::join!(ask(), ask(), ask(), ask_other);
+        assert!(first.is_err() && second.is_err(), "they wait");
+        let refused = third.expect("at once").unwrap().unwrap_err();
+        assert_eq!(refused.outcome(), "issuer_unavailable");
+        assert_eq!(accepted.unwrap().token_id, "oidc:other:alice-id");
+    }
+
+    #[test]
+    fn the_providers_share_the_places_equally() {
+        let places = |count: usize, most| {
+            let provider = |n| IssuerSettings {
+                name: format!("idp-{n}"),
+                issuer: format!("https://idp-{n}.example"),
+                users: Vec::new(),
+                ..settings()
+            };
+            let oidc = Oidc::new((0..count).map(provider).collect()).unwrap();
+            let issuers = oidc.with_waiting(most).issuers;
+            let places = issuers.iter().map(|i| i.waiting.available_permits());
+            places.collect::<Vec<_>>()
+        };
+        assert_eq!(places(1, 8), [8]);
+        assert_eq!(places(3, 8), [2, 2, 2]);
+        assert_eq!(places(3, 2), [1, 1, 1], "nobody is without one");
+        assert!(places(0, 8).is_empty());
     }
 
     #[test]
