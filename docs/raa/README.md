@@ -27,6 +27,7 @@ How the parts work together, with diagrams: [architecture](architecture.md).
    showing the agent the session.
 8. [Metrics](metrics.md) (optional): sessions, refusals and durations for Prometheus.
 9. [Kubernetes](../../charts/passless-raa/README.md): the Helm chart, instead of compose.
+10. [High availability](high-availability.md) (optional): several pods in Kubernetes, and updates that cut no session.
 
 Reference: [the image](../../contrib/raa/README.md) (build, `docker run` flags, variables, smoke
 tests), [raa-gateway](../../tools/raa-gateway/README.md) (configuration, allowlists, HTTP

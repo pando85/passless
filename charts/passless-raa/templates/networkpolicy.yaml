@@ -27,7 +27,26 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     {{- end }}
+    {{- if include "passless-raa.peers" . }}
+    # The pods of this release, to each other
+    - ports:
+        - port: peers
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "passless-raa.selectorLabels" . | nindent 14 }}
+    {{- end }}
   egress:
+    {{- if include "passless-raa.peers" . }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "passless-raa.selectorLabels" . | nindent 14 }}
+      ports:
+        - port: 8443
+          protocol: TCP
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels:
