@@ -1,7 +1,7 @@
 use crate::credential_backup::{
     BACKUP_COMMIT_SUBCOMMAND, BACKUP_PREPARE_SUBCOMMAND, BackupError, CMD_PASSLESS_BACKUP,
     CMD_PASSLESS_RESTORE, backup_commit_auth_data, backup_prepare_auth_data, bundle_token,
-    decrypt_credential, encrypt_credential, restore_auth_data,
+    decrypt_credential, encrypt_credential, new_credential_backup_state, restore_auth_data,
 };
 use crate::credential_protection::{
     CMD_PASSLESS_SET_CRED_PROTECT, CredProtectChange, PlannedChange, apply as apply_cred_protect,
@@ -936,11 +936,10 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             .constant_sign_count(
                 security_config.signature_counter_mode() == SignatureCounter::Constant,
             )
-            .default_credential_backup_state(if security_config.enable_credential_backup {
-                CredentialBackupState::Eligible
-            } else {
-                CredentialBackupState::NotEligible
-            })
+            .default_credential_backup_state(new_credential_backup_state(
+                security_config.enable_credential_backup,
+                &SoftwareCredentialKeyProvider.provider_id(),
+            ))
             .algorithms({
                 let mut algorithms = vec![-7, -19];
                 if security_config.enable_p384 {
@@ -1078,11 +1077,10 @@ impl<
             .constant_sign_count(
                 security_config.signature_counter_mode() == SignatureCounter::Constant,
             )
-            .default_credential_backup_state(if security_config.enable_credential_backup {
-                CredentialBackupState::Eligible
-            } else {
-                CredentialBackupState::NotEligible
-            })
+            .default_credential_backup_state(new_credential_backup_state(
+                security_config.enable_credential_backup,
+                &key_provider.provider_id(),
+            ))
             .algorithms(vec![-7])
             .max_pin_retries(pin_config.max_retries)
             .auto_lock_timeout(pin_config.auto_lock_timeout)
@@ -4630,6 +4628,8 @@ mod protected_credential_tests {
     use super::test_prompts::{Answer, AutoAccept, Prompts};
     use super::*;
 
+    #[cfg(feature = "tpm")]
+    use crate::credential_backup::DeviceBoundTestProvider;
     use crate::storage::LocalStorageAdapter;
 
     use soft_fido2_ctap::SecPinHash;
@@ -4765,10 +4765,14 @@ mod protected_credential_tests {
         ciborium::from_reader(&response[1..]).expect("decode CTAP response")
     }
 
-    fn respond<P: PinStorage + 'static>(
-        service: &mut AuthenticatorService<LocalStorageAdapter, P>,
+    fn respond<P, K>(
+        service: &mut AuthenticatorService<LocalStorageAdapter, P, K>,
         request: &[u8],
-    ) -> Vec<u8> {
+    ) -> Vec<u8>
+    where
+        P: PinStorage + 'static,
+        K: CredentialKeyProvider + Send + Sync + 'static,
+    {
         let mut response = Vec::new();
         service
             .handle(request, &mut response)
@@ -4924,6 +4928,60 @@ mod protected_credential_tests {
             Some(1)
         );
         enrolled
+    }
+
+    /// Backup flags (BE 0x08, BS 0x10) of a registration and a sign-in, and the status of an export.
+    #[cfg(feature = "tpm")]
+    fn backup_flags_and_export<K>(
+        mut service: AuthenticatorService<LocalStorageAdapter, (), K>,
+    ) -> (u8, u8, u8)
+    where
+        K: CredentialKeyProvider + Send + Sync + 'static,
+    {
+        let _prompts = AutoAccept::install();
+        let flags = |response: &[u8]| bytes_at(&decode_success(response), int(2))[32] & 0x18;
+        let registered = flags(&respond(&mut service, &enroll_request(-7, Some(1))));
+        let signed_in = flags(&respond(&mut service, &discoverable_request(SSH_RP_ID)));
+        let export = respond(&mut service, &command(CMD_PASSLESS_BACKUP, Vec::new()));
+        (registered, signed_in, export[0])
+    }
+
+    /// The legacy TPM mode has software keys, which the TPM only seals.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn passkeys_are_backup_eligible_unless_their_keys_are_device_bound() {
+        const UNSUPPORTED: u8 = StatusCode::UnsupportedOption as u8;
+
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let storage = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).expect("create credential directory");
+            LocalStorageAdapter::new(path).expect("create credential storage")
+        };
+        let security_config = SecurityConfig {
+            enable_credential_backup: true,
+            ..security_config(false)
+        };
+        let device_bound = AuthenticatorService::<_, (), _>::with_pin_storage_and_key_provider(
+            storage("device-bound"),
+            None,
+            DeviceBoundTestProvider,
+            security_config.clone(),
+            PinConfig::default(),
+        )
+        .expect("create authenticator service");
+        let software = AuthenticatorService::<_, (), _>::with_pin_storage(
+            storage("software"),
+            None,
+            security_config,
+            PinConfig::default(),
+        )
+        .expect("create authenticator service");
+
+        assert_eq!(backup_flags_and_export(device_bound), (0, 0, UNSUPPORTED));
+        let (registered, signed_in, export) = backup_flags_and_export(software);
+        assert_eq!((registered, signed_in), (0x08, 0x08));
+        assert_ne!(export, UNSUPPORTED);
     }
 
     /// soft-fido2 0.18 stores level 2 after UV when the client asks for no level, so new

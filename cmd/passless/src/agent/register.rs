@@ -32,6 +32,7 @@ use super::sign::{
     verify_origin_context,
 };
 
+use crate::credential_backup::new_credential_backup_state;
 use crate::storage::CredentialStorage;
 
 use soft_fido2::CredentialKeyProvider;
@@ -973,11 +974,10 @@ impl RegisterHandler {
             key: generated.key,
             created: now_ms,
             discoverable: true,
-            backup_state: if self.security_config.enable_credential_backup {
-                soft_fido2::CredentialBackupState::Eligible
-            } else {
-                soft_fido2::CredentialBackupState::NotEligible
-            },
+            backup_state: new_credential_backup_state(
+                self.security_config.enable_credential_backup,
+                &self.key_provider.provider_id(),
+            ),
             extensions: soft_fido2::Extensions::default(),
         };
 
@@ -2510,6 +2510,35 @@ mod tests {
             data: &[u8],
         ) -> Result<Vec<u8>, soft_fido2::CredentialKeyError> {
             self.inner.sign(key, algorithm, data)
+        }
+    }
+
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn device_bound_passkeys_are_not_backup_eligible() {
+        let providers: [(Arc<dyn CredentialKeyProvider + Send + Sync>, _); 2] = [
+            (
+                Arc::new(crate::credential_backup::DeviceBoundTestProvider),
+                CredentialBackupState::NotEligible,
+            ),
+            (
+                Arc::new(SoftwareCredentialKeyProvider),
+                CredentialBackupState::Eligible,
+            ),
+        ];
+        for (key_provider, expected) in providers {
+            let f = RegisterTestFixture::new();
+            let mut handler = f.make_handler();
+            handler.key_provider = key_provider;
+            handler.security_config.enable_credential_backup = true;
+            handler.register(&f.make_ctx(), &f.make_req()).unwrap();
+            let stored = f
+                .storage
+                .lock()
+                .unwrap()
+                .read_first(crate::storage::CredentialFilter::None)
+                .unwrap();
+            assert_eq!(stored.backup_state, expected);
         }
     }
 

@@ -34,7 +34,8 @@ enable_credential_backup = true
 The option is `false` by default. It does two things:
 
 - enables Passless backup/restore vendor commands;
-- makes **newly registered** software credentials backup eligible (`BE=1`).
+- makes **newly registered** credentials backup eligible (`BE=1`), except those with
+  [device-bound TPM keys](TPM_DEVICE_BOUND.md), which nothing can copy.
 
 Existing credentials are not migrated. In particular, a credential created with `BE=0` is not exportable: Passless refuses the backup instead of changing its BE bit after registration. This is required because WebAuthn backup eligibility is invariant for a credential's lifetime and strict relying parties can reject a credential whose BE value changes.
 
@@ -53,7 +54,8 @@ The important boundary is the running authenticator:
 - bundle ciphertext contains an explicit, versioned credential-source schema rather than the Rust `soft_fido2::Credential` serialization;
 - private credential key material and wrapping keys are never placed in command-line arguments, temporary files, logs, or CTAP IPC messages;
 - decrypted plaintext and loaded wrapping-key buffers are zeroized after use;
-- TPM/non-exportable credential providers are rejected.
+- credentials whose key was generated in a TPM (portable or device-bound) are rejected. The legacy TPM
+  mode only seals software keys, so its credentials can be exported.
 
 A successful export is two-phase. Passless first prepares the encrypted bundle. The client writes it with mode `0600`, fsyncs it, atomically renames it into place and fsyncs the parent directory. Only then does the client send a commit token back to the authenticator. The source credential changes from `BE=1, BS=0` to `BE=1, BS=1` only after that commit succeeds.
 
@@ -167,7 +169,7 @@ If you created a v1 bundle, restore it with a pre-v2 Passless build in a control
 Common failures are deliberate and fail closed:
 
 - backup feature disabled → vendor command is unsupported;
-- non-exportable/TPM credential → export rejected;
+- credential with a key generated in a TPM → export rejected;
 - credential has `BE=0` → export rejected without changing BE;
 - missing/insecure wrapping-key file → crypto unavailable/invalid input;
 - wrong wrapping key → authenticated decryption failure;

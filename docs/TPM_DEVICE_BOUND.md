@@ -39,13 +39,18 @@ and `passless tpm migrate` does not convert them. Register new passkeys instead.
 ## There is no backup
 
 Clearing the TPM or losing the machine destroys every credential. **Register a second authenticator at
-each site.**
+each site.** `enable_credential_backup` has no effect in this mode: sites are told that the passkeys
+are not backup eligible, and Passless does not export them.
 
 ## How it works
 
 - The parent is an ECC P-256 storage key that the TPM derives from its owner seed. It is derived again
   for each operation and flushed after it, so nothing stays in the TPM.
-- Credential metadata and PIN state are sealed to this TPM, as in the legacy backend.
+- The parent and the signing keys have `noDA`: they also work while the TPM is in dictionary-attack
+  lockout, for example after too many wrong PINs for disk encryption. Their `authValue` is empty, so
+  there is nothing to guess.
+- Credential metadata and PIN state are sealed under the same parent, as in the legacy backend. They
+  open in lockout too.
 - The provider ID in stored credentials is `tpm-device-v1`.
 
 ## Limits

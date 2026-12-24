@@ -19,7 +19,7 @@ use soft_fido2::Result;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::time::Instant;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -132,10 +132,7 @@ fn aes_gcm_decrypt_with_aad(
                 aad,
             },
         )
-        .map_err(|e| {
-            log::error!("Failed to decrypt data with AES-GCM: {}", e);
-            soft_fido2::Error::Other
-        })
+        .map_err(|_| soft_fido2::Error::Other)
 }
 
 fn build_metadata_aad(credential_id: &[u8], rp_id: &str) -> Vec<u8> {
@@ -185,11 +182,46 @@ fn build_aad_from_path(path: &Path, storage_dir: &Path) -> Result<Vec<u8>> {
     Ok(aad)
 }
 
-/// Create an RSA-2048 primary storage key in the given hierarchy.
+/// Create the parent of the objects that are sealed to this TPM, both passkeys and PIN state.
 ///
-/// Shared helper used by both credential sealing and PIN sealing paths.
-/// Returns the raw `tss_esapi::Error` so callers can map to their own error types.
-pub(crate) fn create_rsa_primary(
+/// New objects have `noDA` and get the ECC parent of the device-bound keys, which has it too: they
+/// also open in dictionary-attack lockout. Their auth value is empty, so there is nothing to guess.
+/// Older versions sealed without `noDA` under an RSA parent, and those objects only open under it:
+/// `no_da`, the attribute of the sealed object, tells which parent it has. The TPM derives the
+/// parents from their templates, so neither template may change. RSA takes seconds on hardware.
+pub(crate) fn create_sealing_primary(
+    context: &mut Context,
+    no_da: bool,
+) -> Result<tss_esapi::handles::KeyHandle> {
+    if no_da {
+        return portable::provider::create_device_primary(context);
+    }
+    create_rsa_primary(context, Hierarchy::Owner).map_err(|e| {
+        log::error!("Failed to create primary key: {}", e);
+        soft_fido2::Error::Other
+    })
+}
+
+/// Whether new objects that are sealed to this TPM get `noDA` and the ECC parent.
+///
+/// A TPM without P-256 cannot have that parent: it seals like older versions.
+pub(crate) fn seals_with_no_da(context: &mut Context) -> bool {
+    static WARNING: Once = Once::new();
+
+    let supported = portable::provider::supports_p256(context).unwrap_or(true);
+    if !supported {
+        WARNING.call_once(|| {
+            log::warn!(
+                "The TPM does not have the curve P-256: passkeys and PIN state are sealed under an \
+                 RSA key, which is slower, and do not open in dictionary-attack lockout"
+            );
+        });
+    }
+    supported
+}
+
+/// Create the RSA-2048 primary storage key of older versions in the given hierarchy.
+fn create_rsa_primary(
     context: &mut Context,
     hierarchy: Hierarchy,
 ) -> std::result::Result<tss_esapi::handles::KeyHandle, tss_esapi::Error> {
@@ -331,24 +363,14 @@ impl TpmStorageAdapter {
         Ok(adapter)
     }
 
-    /// Create a primary storage key in the owner hierarchy
-    ///
-    /// This creates a transient primary key that can be used as a parent for sealing operations.
-    /// The key is created with the same parameters each time, so it has the same handle.
-    fn create_primary_key(&self, context: &mut Context) -> Result<tss_esapi::handles::KeyHandle> {
-        create_rsa_primary(context, Hierarchy::Owner).map_err(|e| {
-            log::error!("Failed to create primary key: {}", e);
-            soft_fido2::Error::Other
-        })
-    }
-
     /// Get the parent key handle for sealing operations.
     ///
     /// In portable mode, returns the persistent portable parent handle.
-    /// In legacy mode, creates and returns a transient primary key.
+    /// In legacy mode, creates and returns a transient primary key, see [`create_sealing_primary`].
     fn sealing_parent_handle(
         &self,
         context: &mut Context,
+        no_da: bool,
     ) -> Result<tss_esapi::handles::KeyHandle> {
         if self.portable {
             let metadata_path = self.storage_dir.join("portable_parent.json");
@@ -390,12 +412,24 @@ impl TpmStorageAdapter {
 
             Ok(tss_esapi::handles::KeyHandle::from(persistent_handle))
         } else {
-            self.create_primary_key(context)
+            create_sealing_primary(context, no_da)
+        }
+    }
+
+    /// Flush the parent of [`Self::sealing_parent_handle`], unless it is the persistent one.
+    ///
+    /// Also after an error: a TPM has few slots, and those that a lockout filled with parents would
+    /// keep the store closed after it.
+    fn close_parent(&self, context: &mut Context, parent: tss_esapi::handles::KeyHandle) {
+        if !self.portable
+            && let Err(e) = context.flush_context(parent.into())
+        {
+            log::warn!("Failed to flush parent key: {}", e);
         }
     }
 
     /// Create a keyed hash object public structure for sealing data
-    fn create_sealing_public(&self) -> Result<Public> {
+    fn create_sealing_public(&self, no_da: bool) -> Result<Public> {
         let fixed_tpm = !self.portable;
         let fixed_parent = !self.portable;
 
@@ -403,6 +437,7 @@ impl TpmStorageAdapter {
             .with_fixed_tpm(fixed_tpm)
             .with_fixed_parent(fixed_parent)
             .with_user_with_auth(true)
+            .with_no_da(no_da)
             .build()
             .map_err(|e| {
                 log::error!("Failed to build sealing object attributes: {}", e);
@@ -455,8 +490,9 @@ impl TpmStorageAdapter {
 
         let mut context = portable::context::lock_context(&self.context);
 
-        let parent_key = self.sealing_parent_handle(&mut context)?;
-        let sealing_pub = self.create_sealing_public()?;
+        let no_da = !self.portable && seals_with_no_da(&mut context);
+        let sealing_pub = self.create_sealing_public(no_da)?;
+        let parent_key = self.sealing_parent_handle(&mut context, no_da)?;
 
         let sensitive_data = tss_esapi::structures::SensitiveData::try_from(aes_key.to_vec())
             .map_err(|e| {
@@ -464,26 +500,19 @@ impl TpmStorageAdapter {
                 soft_fido2::Error::Other
             })?;
 
-        let create_result = context
-            .create(
-                parent_key,
-                sealing_pub,
-                None,
-                Some(sensitive_data),
-                None,
-                None,
-            )
-            .map_err(|e| {
-                log::error!("Failed to create sealed object: {}", e);
-                soft_fido2::Error::Other
-            })?;
-
-        if !self.portable {
-            context.flush_context(parent_key.into()).map_err(|e| {
-                log::error!("Failed to flush parent key: {}", e);
-                soft_fido2::Error::Other
-            })?;
-        }
+        let created = context.create(
+            parent_key,
+            sealing_pub,
+            None,
+            Some(sensitive_data),
+            None,
+            None,
+        );
+        self.close_parent(&mut context, parent_key);
+        let create_result = created.map_err(|e| {
+            log::error!("Failed to create sealed object: {}", e);
+            soft_fido2::Error::Other
+        })?;
 
         let private_tpm: TPM2B_PRIVATE = create_result.out_private.into();
         let private_bytes = private_tpm.buffer[..private_tpm.size as usize].to_vec();
@@ -552,8 +581,6 @@ impl TpmStorageAdapter {
             soft_fido2::Error::Other
         })?;
 
-        let parent_key = self.sealing_parent_handle(&mut context)?;
-
         let mut private_tpm = TPM2B_PRIVATE {
             size: sealed_blob.tpm_private.len() as u16,
             buffer: [0u8; 1550],
@@ -592,27 +619,23 @@ impl TpmStorageAdapter {
             })?
         };
 
-        let sealed_handle = context.load(parent_key, private, public).map_err(|e| {
+        let parent_key =
+            self.sealing_parent_handle(&mut context, public.object_attributes().no_da())?;
+        let loaded = context.load(parent_key, private, public);
+        self.close_parent(&mut context, parent_key);
+        let sealed_handle = loaded.map_err(|e| {
             log::error!("Failed to load sealed object: {}", e);
             soft_fido2::Error::Other
         })?;
 
-        let unsealed_key = context.unseal(sealed_handle.into()).map_err(|e| {
+        let unsealed = context.unseal(sealed_handle.into());
+        if let Err(e) = context.flush_context(sealed_handle.into()) {
+            log::warn!("Failed to flush sealed handle: {}", e);
+        }
+        let unsealed_key = unsealed.map_err(|e| {
             log::error!("Failed to unseal AES key: {}", e);
             soft_fido2::Error::Other
         })?;
-
-        context.flush_context(sealed_handle.into()).map_err(|e| {
-            log::error!("Failed to flush sealed handle: {}", e);
-            soft_fido2::Error::Other
-        })?;
-
-        if !self.portable {
-            context.flush_context(parent_key.into()).map_err(|e| {
-                log::error!("Failed to flush parent key: {}", e);
-                soft_fido2::Error::Other
-            })?;
-        }
 
         drop(context);
 
@@ -629,12 +652,21 @@ impl TpmStorageAdapter {
         full_aad.extend_from_slice(aad);
         full_aad.extend_from_slice(&sealed_blob.tpm_public);
 
-        let decrypted_data = aes_gcm_decrypt_with_aad(
-            aes_key,
-            &sealed_blob.nonce,
-            &sealed_blob.encrypted_data,
-            &full_aad,
-        )?;
+        let decrypt = |aad: &[u8]| {
+            aes_gcm_decrypt_with_aad(
+                aes_key,
+                &sealed_blob.nonce,
+                &sealed_blob.encrypted_data,
+                aad,
+            )
+        };
+        let decrypted_data = match decrypt(&full_aad) {
+            // Up to v0.13.0 there was no AAD. Accepting that weakens no newer file: each file has an
+            // AES key of its own, and what was encrypted with AAD does not decrypt without it.
+            Err(_) if !self.portable => decrypt(&[]),
+            result => result,
+        }
+        .inspect_err(|_| log::error!("Failed to decrypt data with AES-GCM"))?;
 
         debug!("Successfully decrypted {} bytes", decrypted_data.len());
 
