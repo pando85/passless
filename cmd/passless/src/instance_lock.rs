@@ -194,6 +194,14 @@ impl InstanceLock {
         let _ = file.sync_all();
     }
 
+    /// Tell the commands of the sync where its files are.
+    pub fn announce_sync(&self, dir: &Path) {
+        // The metadata was written through the same descriptor: this follows it.
+        let mut file: &File = &self._flock;
+        let _ = file.write_all(format!("sync={}\n", dir.display()).as_bytes());
+        let _ = file.sync_all();
+    }
+
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
     }
@@ -263,6 +271,15 @@ impl DaemonLocks {
 
         Ok(Self { _inner: multi })
     }
+
+    /// [`InstanceLock::announce_sync`] in the lock of `backend`.
+    pub fn announce_sync(&self, backend: &BackendConfig, dir: &Path) {
+        let name = InstanceLock::lock_filename(backend);
+        let locks = &self._inner.backend_locks;
+        if let Some(lock) = locks.iter().find(|lock| lock.lock_path.ends_with(&name)) {
+            lock.announce_sync(dir);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -325,6 +342,32 @@ mod tests {
         let lock2 = InstanceLock::acquire_with_runtime_dir(&backend, Some(&runtime_dir))
             .expect("should reacquire after drop");
         drop(lock2);
+    }
+
+    #[test]
+    fn the_lock_of_the_users_store_tells_where_the_sync_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let [human, agent] =
+            ["human", "agent"].map(|name| test_backend(dir.path().join(name).to_str().unwrap()));
+        let lines = |backend: &BackendConfig| {
+            let name = InstanceLock::lock_filename(backend);
+            let text = fs::read_to_string(dir.path().join("passless").join(name)).unwrap();
+            text.lines().skip(1).map(str::to_string).collect::<Vec<_>>()
+        };
+        let state = |backend: &BackendConfig| format!("state={}", backend.state_path().display());
+
+        let agents = std::slice::from_ref(&agent);
+        let locks = DaemonLocks::acquire(&human, agents, dir.path()).unwrap();
+        assert_eq!(lines(&human), ["backend=local".to_string(), state(&human)]);
+        locks.announce_sync(&human, Path::new("/state/sync/1"));
+        let expected = ["backend=local", &state(&human), "sync=/state/sync/1"];
+        assert_eq!(lines(&human), expected);
+        assert_eq!(lines(&agent).len(), 2);
+        drop(locks);
+
+        let lock = InstanceLock::acquire_with_runtime_dir(&human, Some(dir.path())).unwrap();
+        lock.announce_sync(Path::new("/state/sync/1"));
+        assert_eq!(lines(&human), expected);
     }
 
     #[test]

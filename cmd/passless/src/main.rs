@@ -10,6 +10,8 @@ mod logging;
 mod notification;
 mod pin_storage;
 mod storage;
+#[cfg(feature = "sync")]
+mod sync;
 mod util;
 mod worker;
 
@@ -493,13 +495,18 @@ fn daemon_store_cipher(
 struct HumanStore {
     storage: Arc<Mutex<Box<dyn CredentialStorage>>>,
     pin_storage: Arc<Mutex<Box<dyn PinStorage>>>,
+    /// Where the sync of its passkeys has its files, if there is one.
+    sync_dir: Option<std::path::PathBuf>,
 }
 
-/// Open a `local` or `pass` store of the user, with and without agents.
+/// Open a `local` or `pass` store of the user. With and without agents, this is the only place that
+/// does, so that nothing is written behind the sync.
+#[cfg_attr(not(feature = "sync"), allow(unused_variables))]
 fn open_human_store(
     backend: &BackendConfig,
     config: &AppConfig,
     allow_storage_creation: bool,
+    state_home: Option<&std::path::Path>,
 ) -> Result<HumanStore> {
     let (storage, pin_storage): (Box<dyn CredentialStorage>, Box<dyn PinStorage>) = match backend {
         BackendConfig::Local { path } => {
@@ -540,9 +547,21 @@ fn open_human_store(
             return Err(Error::Config("not a `local` or `pass` store".to_string()));
         }
     };
+    let (storage, sync_dir) = match &config.sync {
+        #[cfg(feature = "sync")]
+        Some(settings) => sync::share(storage, settings, backend, state_home),
+        #[cfg(not(feature = "sync"))]
+        Some(_) => {
+            return Err(Error::Config(
+                "[sync] requires a passless build with the `sync` feature".to_string(),
+            ));
+        }
+        None => (Arc::new(Mutex::new(storage)), None),
+    };
     Ok(HumanStore {
-        storage: Arc::new(Mutex::new(storage)),
+        storage,
         pin_storage: Arc::new(Mutex::new(pin_storage)),
+        sync_dir,
     })
 }
 
@@ -777,7 +796,7 @@ fn run() -> Result<()> {
                 "Acquiring daemon locks (human + {} agent backends)...",
                 agent_backends.len()
             );
-            let _daemon_locks = DaemonLocks::acquire(&backend, &agent_backends, &runtime_dir)?;
+            let daemon_locks = DaemonLocks::acquire(&backend, &agent_backends, &runtime_dir)?;
             debug!("Daemon locks acquired");
 
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -829,7 +848,15 @@ fn run() -> Result<()> {
 
             match backend {
                 BackendConfig::Local { .. } | BackendConfig::Pass { .. } => {
-                    let store = open_human_store(&backend, &config, allow_storage_creation)?;
+                    let store = open_human_store(
+                        &backend,
+                        &config,
+                        allow_storage_creation,
+                        dirs::state_dir().as_deref(),
+                    )?;
+                    if let Some(dir) = &store.sync_dir {
+                        daemon_locks.announce_sync(&backend, dir);
+                    }
                     let backend_kind = match &backend {
                         BackendConfig::Local { .. } => agent::audit_events::BackendKind::Local,
                         _ => agent::audit_events::BackendKind::Pass,
@@ -964,10 +991,10 @@ fn run() -> Result<()> {
         }
     } else {
         info!("Acquiring instance lock...");
-        let _instance_lock = instance_lock::InstanceLock::acquire(&backend)?;
+        let instance_lock = instance_lock::InstanceLock::acquire(&backend)?;
         debug!(
             "Instance lock acquired at {}",
-            _instance_lock.lock_path().display()
+            instance_lock.lock_path().display()
         );
 
         info!("Creating UHID device...");
@@ -1008,7 +1035,15 @@ fn run() -> Result<()> {
 
         match backend {
             BackendConfig::Local { .. } | BackendConfig::Pass { .. } => {
-                let store = open_human_store(&backend, &config, allow_storage_creation)?;
+                let store = open_human_store(
+                    &backend,
+                    &config,
+                    allow_storage_creation,
+                    dirs::state_dir().as_deref(),
+                )?;
+                if let Some(dir) = &store.sync_dir {
+                    instance_lock.announce_sync(dir);
+                }
                 let service = AuthenticatorService::with_shared_storage(
                     store.storage,
                     Some(store.pin_storage),
