@@ -313,7 +313,8 @@ kubectl -n raa get pods -l app.kubernetes.io/instance=passless-raa,app.kubernete
   xargs -r -I{} kubectl -n raa exec {} -c raa -- sh -c 'kill -INT 1'
 ```
 
-With `persistence.enabled: true` the chart uses its earlier volume again, if it is still there.
+If pods are still *Terminating* after a minute, run the last command again: Kubernetes had not begun yet. With
+`persistence.enabled: true` the chart uses its earlier volume again, if it is still there.
 
 ## Changes in two steps
 
@@ -358,6 +359,10 @@ kubectl -n raa get pods -l app.kubernetes.io/instance=passless-raa,app.kubernete
   xargs -r -I{} kubectl -n raa exec {} -c raa -- sh -c 'kill -INT 1'
 ```
 
+The command returns at once, and the pods are gone up to 45 seconds later: the
+[wait command](#changes-in-two-steps) tells when. An error that a pod or container is not found means that it has just
+ended by itself.
+
 **`kubectl delete pod --now` is not enough here:** Kubernetes goes on waiting for a pod that it is already stopping. We
 saw that with Kubernetes 1.37. It ends only a pod that does not drain yet.
 
@@ -394,9 +399,17 @@ open. All ways, with their effects: [removing a user](oidc.md#removing-a-user).
 - **The certificate is in every pod.** Code that breaks out of a browser can read it, and the tokens of users whose
   requests come through that pod. So several pods [do not separate users](security.md#what-the-shared-user-exposes)
   better than one: share a release only between people who trust each other.
-- **After a break-in** into a pod, put a new CA, certificate and key for the session IDs into the Secrets, under the same
-  names, and then stop all pods at once with `kubectl delete pod --now`. That ends all sessions; without `--now` the pods
-  would drain. For those that drain already, take the [other command](#removing-a-user-at-once). It secures only port 8443 again, so also think of the rest that was in the pod:
+- **After a break-in** into a pod, end all pods at once, with other secrets for port 8443:
+  1. Put a new CA and certificate into the Secret of the pods, and a new key for the session IDs, under the same names.
+     With cert-manager, delete the Secret `raa-peers-ca`, wait until its `Certificate` is ready again, and then do the same
+     with `raa-peers`. Changing them by hand or renewing the CA is not enough: cert-manager would go on with the old key.
+  2. `kubectl -n raa delete pod --now -l app.kubernetes.io/instance=passless-raa,app.kubernetes.io/component=gateway`.
+     That ends all sessions; without `--now` the pods would drain. It does not hurry pods that drain already: for these take
+     the [other command](#removing-a-user-at-once).
+  3. See if they are gone after a minute. Code in a pod can keep it from stopping when asked: then stop its container on
+     the node.
+
+  That secures only port 8443 again. Also think of the rest that was in the pod:
   - Access tokens work until they expire: end the users' sessions at the identity provider, and [disable the users in
     Vault](vault.md#how-it-behaves) until then.
   - The [encryption key](#changes-in-two-steps) was in the pod too: rotate it.
