@@ -282,6 +282,62 @@ impl DaemonLocks {
     }
 }
 
+/// A running daemon that syncs its passkeys, from its lock file.
+#[cfg(feature = "sync")]
+#[derive(Debug, PartialEq, Eq)]
+pub struct RunningSync {
+    pub backend: String,
+    pub store: String,
+    /// See [`InstanceLock::announce_sync`].
+    pub dir: PathBuf,
+}
+
+#[cfg(feature = "sync")]
+pub fn running_syncs() -> Vec<RunningSync> {
+    let runtime_dir = InstanceLock::resolve_runtime_dir();
+    let locks = fs::read_to_string("/proc/locks").unwrap_or_default();
+    runtime_dir.map_or_else(|_| Vec::new(), |dir| syncs_in(&dir, &locks))
+}
+
+/// The files that `locks`, in the format of `/proc/locks`, says are held, by the process that wrote them:
+/// a file on another disk can have the same inode number. Trying to lock one could stop a daemon that
+/// starts right now.
+#[cfg(feature = "sync")]
+fn syncs_in(runtime_dir: &Path, locks: &str) -> Vec<RunningSync> {
+    use std::os::unix::fs::MetadataExt;
+
+    let files = fs::read_dir(runtime_dir.join("passless"));
+    let files = files
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|file| file.path());
+    let mut found: Vec<_> = files
+        .filter_map(|path| {
+            let inode = fs::metadata(&path).ok()?.ino().to_string();
+            let text = fs::read_to_string(&path).ok()?;
+            let line = |name: &str| text.lines().find_map(|line| line.strip_prefix(name));
+            let pid = line("pid=")?;
+            // `1: FLOCK ADVISORY WRITE <pid> <device>:<inode> 0 EOF`
+            let is_held = |line: &str| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                matches!(fields[..], [_, "FLOCK", _, _, by, file, ..]
+                    if by == pid && file.rsplit(':').next() == Some(&inode))
+            };
+            if !locks.lines().any(is_held) {
+                return None;
+            }
+            Some(RunningSync {
+                backend: line("backend=")?.to_string(),
+                store: line("state=")?.to_string(),
+                dir: PathBuf::from(line("sync=")?),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.dir.cmp(&b.dir));
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,5 +751,31 @@ mod tests {
             result.is_err(),
             "daemon locks should fail because agent-state lock is held"
         );
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_daemon_that_syncs_is_found_by_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = |name: &str| BackendConfig::Local {
+            path: dir.path().join(name).display().to_string(),
+        };
+        let lock = |name| InstanceLock::acquire_with_runtime_dir(&backend(name), Some(dir.path()));
+        let found = || {
+            let locks = fs::read_to_string("/proc/locks").unwrap();
+            syncs_in(dir.path(), &locks)
+        };
+        let (first, _without) = (lock("a").unwrap(), lock("b").unwrap());
+        assert!(found().is_empty());
+        first.announce_sync(Path::new("/sync/a"));
+        let expected = RunningSync {
+            backend: "local".to_string(),
+            store: backend("a").state_path().display().to_string(),
+            dir: "/sync/a".into(),
+        };
+        assert_eq!(found(), [expected]);
+        // It ended, and its file stays.
+        drop(first);
+        assert!(found().is_empty());
     }
 }

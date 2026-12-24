@@ -1003,11 +1003,7 @@ impl AppConfig {
         }
         self.validate_agents_only()?;
         match &self.sync {
-            Some(sync) => {
-                self.validate_sync(sync)?;
-                // Until it can log in and send.
-                Err(Error::Config("[sync] is not supported yet".to_string()))
-            }
+            Some(sync) => self.validate_sync(sync),
             None => Ok(()),
         }
     }
@@ -1124,6 +1120,50 @@ impl std::fmt::Display for OutputFormat {
     }
 }
 
+#[cfg(feature = "sync")]
+#[derive(Subcommand, Debug, Clone)]
+pub enum SyncCommand {
+    /// Log in at the login provider, also after a lost login or for a new key of the server
+    Login {
+        /// Print the address of the login page for a browser elsewhere, and take the address that it
+        /// ends at
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Show the login, the server, the sites and how many passkeys are in which state
+    Status {
+        /// Output format: plain (default) or json
+        #[arg(
+            short = 'o',
+            long = "output",
+            value_name = "FORMAT",
+            default_value = "plain"
+        )]
+        output: OutputFormat,
+    },
+    /// Compare and send now. GnuPG may ask for your passphrase, and a smartcard for a touch
+    Now {
+        /// Show the deletions that wait for you, and ask whether to go on with them
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Send passkeys again that are gone from the server
+    Resend {
+        /// The site, as its exact RP ID
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        site: Option<String>,
+        /// Those of all sites
+        #[arg(long)]
+        all: bool,
+    },
+    /// End the sync on this computer. The copies stay at the server
+    Logout {
+        /// Delete the copies that this computer sent
+        #[arg(long)]
+        delete_copies: bool,
+    },
+}
+
 /// Subcommands for passless
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
@@ -1159,6 +1199,14 @@ pub enum Commands {
 
         #[command(subcommand)]
         action: ClientAction,
+    },
+    /// Send your passkeys to a remote daemon, for your agents there
+    ///
+    /// These commands need a running passless with `[sync]` in its configuration.
+    #[cfg(feature = "sync")]
+    Sync {
+        #[command(subcommand)]
+        action: SyncCommand,
     },
     /// Agent administration commands
     #[cfg(feature = "agent")]
@@ -3533,18 +3581,14 @@ client_id = "passless-sync"
     }
 
     #[test]
-    fn sync_is_refused_until_it_can_send() {
+    fn sync_needs_a_build_that_has_it() {
         let config = load_sync(SYNC).unwrap();
         let sync = config.sync.as_ref().unwrap();
         assert_eq!(sync.scopes, ["passless_sync"]);
         assert!(sync.exclude.is_empty() && sync.open_login_page);
-        let error = config.validate().unwrap_err().to_string();
-        let expected = if cfg!(feature = "sync") {
-            "not supported yet"
-        } else {
-            "`sync` feature"
-        };
-        assert!(error.contains(expected), "{error}");
+        let error = config.validate().err().map(|e| e.to_string());
+        assert_eq!(error.is_none(), cfg!(feature = "sync"), "{error:?}");
+        assert!(error.is_none_or(|error| error.contains("`sync` feature")));
     }
 
     #[cfg(feature = "sync")]

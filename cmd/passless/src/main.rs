@@ -700,6 +700,13 @@ fn run() -> Result<()> {
                     }
                 },
             },
+            #[cfg(feature = "sync")]
+            Commands::Sync { action } => commands::sync::dispatch(action),
+            // `passless-core` has it for `agent` too.
+            #[cfg(all(feature = "agent", not(feature = "sync")))]
+            Commands::Sync { .. } => Err(Error::Config(
+                "this passless was built without the `sync` feature".to_string(),
+            )),
             #[cfg(feature = "agent")]
             Commands::AgentAdmin { output, action } => {
                 commands::agent_admin::dispatch_admin(*output, action)

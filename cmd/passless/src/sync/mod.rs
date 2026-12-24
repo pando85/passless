@@ -12,27 +12,15 @@
 //! never wait for the thread, and it holds the storage lock only to take a passkey that was just
 //! written out of memory.
 
-// Until the thread and the commands use it.
-#[allow(dead_code)]
-mod client;
+pub mod client;
 mod compare;
-mod engine;
-// Until the thread and the commands use it.
-#[allow(dead_code)]
-mod files;
-// Until the thread and the commands use it.
-#[allow(dead_code)]
-mod login;
+pub mod engine;
+pub mod files;
+pub mod login;
 mod observe;
-// Until the thread and the commands use it.
-#[allow(dead_code)]
-mod page;
-// Until the thread and the commands use it.
-#[allow(dead_code)]
-mod remote;
-// Until the thread and the commands use it.
-#[allow(dead_code)]
-mod state;
+pub mod page;
+pub mod remote;
+pub mod state;
 
 use crate::storage::{CredentialStorage, lock_shared_storage};
 
@@ -87,6 +75,16 @@ impl Sites {
         login.extend(host(page));
     }
 
+    /// The hosts of the login provider that `*` leaves out.
+    pub fn left_out(&self) -> Vec<String> {
+        let login = self.login.read().unwrap_or_else(PoisonError::into_inner);
+        let left_out = login.iter().filter(|_| self.all);
+        left_out
+            .filter(|host| !self.named.contains(*host))
+            .cloned()
+            .collect()
+    }
+
     pub fn contains(&self, rp_id: &str) -> bool {
         let rp_id = rp_id.to_ascii_lowercase();
         if self.exclude.contains(&rp_id) {
@@ -107,6 +105,13 @@ impl Sites {
 
 fn host(url: &str) -> Option<String> {
     Url::parse(url).ok()?.host_str().map(str::to_string)
+}
+
+/// The directories of the stores that are or were synced.
+pub fn all_dirs(state_home: &Path) -> Vec<PathBuf> {
+    let home = BackendConfig::canonicalize_path(state_home).join("passless/sync");
+    let entries = std::fs::read_dir(home).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).collect()
 }
 
 /// The directory of the sync's files for one store. Another store has none of its records, so nothing
