@@ -77,6 +77,42 @@ tests:
       - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)\[agents.profiles."team"\]\n.*\[agents.profiles."team"\]\n'}
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."team".rules\]\]\nrp_id = "a.example"\nauthenticate = "allow"\n'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)rp_id = .*rp_id = '}
+  - it: Maps workloads to shared profiles, and blocks at the provider that is named
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], blocked: [m, n], rules: [{name: team, claims: {role: staff}, shared: true}]}
+      # A provider of its own there is clear.
+      gateway.extraConfig: "[[oidc]]\nname = \"x\"\n[[oidc.users]]\nsubject = \"y\""
+      workloadIdentity:
+        - name: cluster
+          issuer: https://kubernetes.default.svc.cluster.local
+          audience: https://raa.example/mcp
+          blocked: ["system:serviceaccount:agents:old"]
+          rules: [{name: agents, claims: {/kubernetes.io/namespace: agents}, shared: true, rules: [{rpId: a.example, authenticate: allow}]}]
+        - name: ci
+          issuer: https://token.actions.githubusercontent.com
+          audience: raa
+          jwksUrl: https://keys.example
+          rules:
+            - {name: agents, claims: {repository_id: "123", ref: refs/heads/main}, shared: true, server: chrome-devtools}
+      users: [{name: alice, subject: a}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\n\n\[\[oidc\]\]\nname = "cluster"\nissuer = "https://kubernetes.default.svc.cluster.local"\naudiences = \["https://raa.example/mcp"\]\nsole_audience = true\n\n\[\[oidc.users\]\]\nsubject = "system:serviceaccount:agents:old"\nblocked = true\n\n\[\[oidc.rules\]\]\nclaims = \{ "/kubernetes.io/namespace" = "agents" \}\nprofile = "agents"\nshared = true\n\n\[\[oidc\]\]\nname = "ci"\nissuer = "https://token.actions.githubusercontent.com"\naudiences = \["raa"\]\nsole_audience = true\njwks_url = "https://keys.example"\n\n\[\[oidc.rules\]\]\nclaims = \{ "ref" = "refs/heads/main", "repository_id" = "123" \}\nprofile = "agents"\nshared = true\nserver = "chrome-devtools"\n\n\[\[oidc\]\]\nname = "idp"\n'}
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'subject = "a"\nprofile = "alice"\n\n\[\[oidc.users\]\]\nsubject = "m"\nblocked = true\n\n\[\[oidc.users\]\]\nsubject = "n"\nblocked = true\n\n\[\[oidc.rules\]\]\nclaims = \{ "role" = "staff" \}'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."agents".rules\]\]\nrp_id = "a.example"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)\[agents.profiles."agents"\]\n.*\[agents.profiles."agents"\]\n'}
+  - it: Accepts a comment about the tables that it refuses
+    set:
+      users: []
+      gateway.extraConfig: "# not here: [[oidc.users]]\n[backoff]\nafter = 1"
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\n# not here: \[\[oidc.users\]\]\n\[backoff\]\n'}
+  - it: Needs neither users nor their provider beside workloads
+    set:
+      users: []
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: "system:serviceaccount:a:b"}, shared: true}]}]
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."agents"\]\n'}
   - it: Needs no users beside claim rules
     set:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true}]}

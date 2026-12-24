@@ -77,6 +77,8 @@ oidc:
   ## What those clients ask the provider for, if that is not `requiredScopes`: for Entra ID
   ## api://<application ID>/<scope>, though its tokens hold only the last part.
   advertisedScopes: []
+  ## Subjects (the token's `sub`) that are refused, whatever the rules say
+  blocked: []
   ## Profiles for users who are not in `users`, by the claims of their tokens; the first that matches decides.
   ## Everyone who matches uses the same passkeys, which `shared: true` confirms. Not with `vault.enabled`.
   ## Match only claims that users cannot change themselves, such as groups and roles.
@@ -91,6 +93,25 @@ oidc:
   #   ## Sites for this profile only, besides the shared `rules` above. Several entries may name one profile, but
   #   ## only one may set its sites: they belong to the profile, and so to everyone who gets it by any entry.
   #   rules: []
+
+## Workloads that connect with a token of their platform, beside the users above: pods with a service account token, or
+## the jobs of a CI. Each issuer accepts only tokens for this server alone, and its rules are as `oidc.rules`. Not
+## with `vault.enabled`.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#workloads
+workloadIdentity: []
+# - name: cluster              # in the audit logs
+#   issuer: https://kubernetes.default.svc.cluster.local
+#   ## What the workload asks its token for: a name of this server that nothing else uses
+#   audience: https://raa.example.com/mcp
+#   ## Found through discovery when empty
+#   jwksUrl: ""
+#   ## Refused, whatever the rules say, such as system:serviceaccount:agents:old
+#   blocked: []
+#   rules:
+#     - name: agents
+#       claims:
+#         /kubernetes.io/namespace: agents
+#       shared: true
 
 ## Keep each user's passkeys in HashiCorp Vault instead of on the volume. Needs `oidc.enabled`.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/vault.md
@@ -175,7 +196,7 @@ passless:
   extraConfig: ""
 
 ## Use your own ConfigMap with the keys config.toml and gateway.toml instead of the generated one. The
-## values `users`, `rules`, `oidc`, `vault`, `firecrawl`, `gateway` and `passless` are then ignored.
+## values `users`, `rules`, `oidc`, `workloadIdentity`, `vault`, `firecrawl`, `gateway` and `passless` are then ignored.
 existingConfigMap: ""
 
 ## CA certificates (PEM bundle) for the identity provider, Vault and Firecrawl. They replace the system's: include
@@ -382,7 +403,7 @@ startupProbe:
   timeoutSeconds: 2
   ## The first start with `pass` clones the store
   failureThreshold: 90
-## On /readyz: the daemon answers and the identity provider's keys were fetched once
+## On /readyz: the daemon answers and the keys of one identity provider were fetched once
 readinessProbe:
   periodSeconds: 10
   timeoutSeconds: 2

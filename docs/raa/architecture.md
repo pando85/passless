@@ -9,6 +9,7 @@ To set RAA up, start with the [overview of the guides](README.md). RAA is **expe
 
 - [The parts](#the-parts)
 - [A login, and the way of the token](#a-login-and-the-way-of-the-token)
+- [Logins without an MCP gateway](#logins-without-an-mcp-gateway)
 - [Unlocking the passkeys in Vault](#unlocking-the-passkeys-in-vault)
 - [A sign-in with a passkey](#a-sign-in-with-a-passkey)
 - [Reading a signed-in page with Firecrawl](#reading-a-signed-in-page-with-firecrawl)
@@ -80,7 +81,7 @@ container. [What that exposes](security.md#what-the-shared-user-exposes) is the 
 | Port | Who listens | Who connects | Protection |
 | --- | --- | --- | --- |
 | 443, and 80 for the redirect | TLS proxy or MCP gateway | Agents | HTTPS |
-| 8080: `/mcp`, `/healthz`, `/readyz` | raa-gateway | The proxy or MCP gateway, health checks | Plain HTTP. `/mcp` needs a token, the other two do not |
+| 8080: `/mcp`, `/healthz`, `/readyz`, and with `resource` the [OAuth metadata](#logins-without-an-mcp-gateway) | raa-gateway | The proxy or MCP gateway, agents in the same cluster, health checks | Plain HTTP. `/mcp` needs a token, the others do not |
 | 9090: `/metrics` (off by default) | raa-gateway | Prometheus | Plain HTTP without a token: [never publish it](metrics.md) |
 | 8443: `/peer/v1/mcp` (off by default) | raa-gateway | [Other gateways](#several-gateways) | TLS 1.3 with certificates on both sides |
 | Random, on 127.0.0.1 | Chromium's DevTools | The MCP browser server | Only inside the container, [closed to web pages](security.md#the-browsers-own-endpoints) |
@@ -132,6 +133,62 @@ The MCP gateway has two duties: pass the user's token on unchanged, and keep the
 For agentgateway these are `passthrough` and `stateful` ([example](oidc.md#agentgateway)).
 
 Setting it up, the refusals, and what happens when the provider is down: [OIDC](oidc.md).
+
+## Logins without an MCP gateway
+
+In both cases below the agent reaches raa-gateway itself, through a TLS proxy or inside the cluster. What
+raa-gateway checks stays the same: signature, issuer, audience, lifetime and scope of every token.
+
+**A person's client that signs in by itself.** Look at the two answers of raa-gateway before the login: from them the client
+learns which provider to ask, and for which scopes. It knew only the URL.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant G as raa-gateway
+    participant I as Identity provider
+
+    A->>G: request without a token
+    G-->>A: 401, where the metadata is, and the scopes
+    A->>G: GET /.well-known/oauth-protected-resource/mcp
+    G-->>A: metadata: the provider and the scopes
+    A->>I: OAuth login in the user's browser
+    I-->>A: access token of the user
+    A->>G: initialize, with the token
+    G->>G: check the token, subject or claims → profile
+    G-->>A: Mcp-Session-Id
+```
+
+This is off until `resource` names the public URL ([how to set it up](oidc.md#clients-that-sign-in-by-themselves)). Behind an
+MCP gateway leave it off, since that one tells clients where to log in.
+
+**A workload: a pod or a CI job.** Look at what is missing: there is no user, no login and no stored secret. The platform
+that runs the workload vouches for it with a token that lives for minutes or hours.
+
+```mermaid
+sequenceDiagram
+    participant W as Agent in a pod or CI job
+    participant P as Its platform (Kubernetes, GitHub Actions)
+    participant G as raa-gateway
+
+    W->>P: ask for a token for raa-gateway alone
+    P-->>W: short-lived token that names the workload
+    W->>G: initialize, with the token
+    G->>P: fetch the public keys, if not cached
+    G->>G: check signature, issuer, audience, lifetime
+    G->>G: claims, such as the namespace or repository → profile
+    G-->>W: Mcp-Session-Id
+    Note over W,P: a new token before the old one expires
+```
+
+- **The audience takes the place of the scope.** These tokens have no scopes. Set `sole_audience`, so that raa-gateway
+  accepts only those that are for it and for nothing else.
+- **The rule decides who gets in.** Anyone on GitHub can get a token of that issuer. A rule there must name the repository or
+  its owner, or raa-gateway does not start.
+- **Workloads that match one rule share a profile**, with its passkeys. The audit still names each of them.
+
+Users and workloads can use the same gateway: each issuer is one `[[oidc]]` table. If one of the providers is down, the others'
+users still get in. Setting it up: [workloads](oidc.md#workloads).
 
 ## Unlocking the passkeys in Vault
 
@@ -402,7 +459,7 @@ flowchart TB
 ```
 
 - **Public:** 80 and 443. Caddy forwards every path of the gateway: `/mcp`, and `/healthz` and `/readyz`, which only say
-  whether it works.
+  whether it works. With `resource`, also the OAuth metadata, which says only where to log in.
 - **Internal:** 8080 stays on the compose network. If you turn on metrics, do not publish 9090.
 - **`pass`** also gives the container a GPG subkey and a deploy key, which are then on the volume.
   [Its risks](security.md#pass-backend) differ from those of `local`.

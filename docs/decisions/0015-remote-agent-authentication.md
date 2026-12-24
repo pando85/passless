@@ -155,7 +155,7 @@ k8s SA, CI OIDC)                   │                                 │
   for tokens that hold every scope. Exchanging the token for one whose only
   audience is this RAA removes the problem
   ([`sole_audience`](../raa/oidc.md#which-audiences-are-accepted)).
-- Kubernetes service-account tokens and claim rules follow with the same
+- Kubernetes service-account tokens and claim rules use the same
   validation ([V2-A](../plans/raa-v2.md#v2-a-identity-beyond-listed-subjects)).
 - Claims map to a **user** (credential owner) and a **profile** (authority).
   This separation is the basis for multi-user support (see
@@ -303,7 +303,7 @@ Phase numbers name the work; the order is the one of this table.
 | Partly | 9a. Metrics (V2-E) | Done: Prometheus metrics of the gateway and the daemon on their own port; `ServiceMonitor` in the chart. Next: alerts and a dashboard. | A scrape on kind shows a sign-in, a refusal and a failed login; no metric names a user, a site or a session. |
 | Partly | 9b. High availability (V2-F) | Several replicas in Vault mode. Done: signature counters with a shared Vault; requests are forwarded to the gateway that holds their session. Next: rolling upgrades drain a pod first; several replicas in the chart. | On kind with two replicas, killing one pod leaves the other's sessions alone and its users can sign in again at once; an upgrade ends no active session before the drain limit. |
 | Next | Process separation (V2-B, V2-C) | Pipe-mode CDP behind a filtering relay; a UID per user's browser; own network namespace. | From a browser's UID, every store, the administrative socket and other browsers are unreachable. |
-| Partly | 4b. Identity without listed subjects | Done: claim and group rules for a shared profile; RFC 9728 metadata; exchanged tokens. Next: workload identity. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
+| Done | 4b. Identity without listed subjects | Done: claim and group rules for a shared profile; RFC 9728 metadata; exchanged tokens; workload identity. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
 | Next | 8b. Quotas and audit per user | Limits on sessions, operations and memory; audit by principal. | One user at the limit does not affect another; one user's records can be exported alone. |
 | Next | 8c. User provisioning (V2-G) | A valid token of a new user in an allowed group creates a profile from a template, with the user's own Vault folder. | A new user signs in with their own passkey with no operator action and no restart; removing the user ends sessions and access. |
 | Later | 5. Session broker | Extract session state in pipe mode; scoped leases, expiry, revocation and renewal. | Authorized session reuse and rejection of expired or unauthorized leases. |

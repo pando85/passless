@@ -243,10 +243,11 @@ Idle or slow connections do not keep others from the gateway, nor use up the fil
 - At the limit, a new connection takes the place of the one that has waited longest for its request, if that is a
   quarter of a second or more; one whose token is accepted and whose body is on its way only when there is no other. A
   request whose token is being checked, or that is being served, keeps its place. An eighth of the places may be taken
-  by requests that wait for new keys of an identity provider; further ones get 503 at once, and tokens whose key is
-  known never wait. Another eighth of the places, at most 32,
-  are not for requests to `/mcp`: when the others are taken, those get 503 with `Retry-After`, and `/healthz`,
-  `/readyz` and the OAuth metadata still answer.
+  by requests that wait for new keys of an identity provider. Each provider has its own part of them, all the same
+  and at least one, so with many providers and few connections it can be more than an eighth. Further requests get 503
+  at once, and tokens whose key is known never wait. Another eighth of the places, at most 32, are not for requests to
+  `/mcp`: when the others are taken, those get 503 with `Retry-After`, and `/healthz`, `/readyz` and the OAuth metadata
+  still answer.
 - There is no share per client address: behind a proxy or an MCP gateway all clients have the same.
 
 ## Stopping
@@ -284,7 +285,8 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   header is treated as `2025-03-26`, as the specification says.
 - `GET /healthz` gets 200 while the gateway runs. `GET /readyz` gets 200 when it can serve agents and 503
   otherwise, without saying why: the log does. Ready means that the passless daemon answers and that the keys of
-  every `[[oidc]]` provider were fetched once. They are fetched at start, and retried until then; while the
+  one `[[oidc]]` provider were fetched once. Those of all are fetched at start, and retried until then: the log names the
+  providers that do not answer. While the
   token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
   asked every 5 seconds: `/readyz` changes at once if nobody listens on its socket, and after 90 seconds without an
   answer. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is

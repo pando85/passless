@@ -132,6 +132,7 @@ and that a user who is not listed and one without the scope are refused, then re
 its volume and signs both in again. It also logs in as a client that knows only the URL of `raa-gateway`. `SMOKE_SKIP_BUILD=1` reuses existing images.
 
 `make chart-e2e` tests the [Helm chart](../../charts/passless-raa/README.md) with these images in kind
-clusters: with one user, and with the same two users and their agents in the cluster.
+clusters: with one user, with the same two users and their agents in the cluster, and with pods that connect
+with their service account's token.
 
 More: [agent docs](../../docs/agents/README.md), [raa-gateway](../../tools/raa-gateway/README.md).

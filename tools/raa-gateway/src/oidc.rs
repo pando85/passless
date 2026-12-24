@@ -64,6 +64,23 @@ const ALGORITHMS: &[Algorithm] = &[
     Algorithm::PS512,
 ];
 
+/// GitHub Actions: anyone with an account there gets tokens of this issuer.
+const GITHUB: &str = "https://token.actions.githubusercontent.com";
+/// Its claims that say whose workflow it is. A rule needs one of them.
+const GITHUB_OWNER_CLAIMS: [&str; 5] = [
+    "sub",
+    "repository_id",
+    "repository_owner_id",
+    "repository",
+    "repository_owner",
+];
+
+/// The usual audiences of the tokens with which every pod calls the Kubernetes API.
+const KUBERNETES_API: [&str; 2] = [
+    "https://kubernetes.default.svc",
+    "https://kubernetes.default.svc.cluster.local",
+];
+
 /// One `[[oidc]]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,29 +198,20 @@ impl fmt::Display for Refused {
 }
 
 /// The configured providers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Oidc {
     issuers: Arc<Vec<Issuer>>,
     /// Advertised to clients without a token.
     resource: Option<Resource>,
-    /// Places for requests that wait for a provider: anyone can name a key that is not in hand.
-    waiting: Arc<Semaphore>,
-}
-
-impl Default for Oidc {
-    fn default() -> Self {
-        Self {
-            issuers: Arc::default(),
-            resource: None,
-            waiting: Arc::new(Semaphore::new(1)),
-        }
-    }
 }
 
 #[derive(Debug)]
 struct Issuer {
     settings: IssuerSettings,
     keys: Arc<KeyCache>,
+    /// Places for requests that wait for its keys: anyone can name a key that is not in hand. Each provider has
+    /// its own.
+    waiting: Semaphore,
 }
 
 /// A provider's keys. Fetched in a task of its own, so that a client that disconnects cannot throw
@@ -326,11 +334,11 @@ impl Oidc {
                     .map(|settings| Issuer {
                         settings,
                         keys: Arc::default(),
+                        waiting: Semaphore::new(1),
                     })
                     .collect(),
             ),
             resource,
-            ..Self::default()
         })
     }
 
@@ -339,10 +347,17 @@ impl Oidc {
         self.resource.as_ref()
     }
 
-    /// Let so many requests wait for a provider at once. Otherwise it is one.
+    /// Let so many requests wait for the providers' keys at once: each provider has an equal part of the places, and
+    /// at least one. Without this it has one.
     pub fn with_waiting(self, most: usize) -> Self {
+        let each = (most / self.issuers.len().max(1)).max(1);
+        let issuers = self.issuers.iter().map(|issuer| Issuer {
+            settings: issuer.settings.clone(),
+            keys: issuer.keys.clone(),
+            waiting: Semaphore::new(each),
+        });
         Self {
-            waiting: Arc::new(Semaphore::new(most)),
+            issuers: Arc::new(issuers.collect()),
             ..self
         }
     }
@@ -385,12 +400,31 @@ impl Oidc {
             .collect()
     }
 
-    /// As if every provider had answered.
+    /// Whether the keys of a provider were fetched, so that its tokens can be checked.
+    pub fn has_keys(&self) -> bool {
+        self.issuers.iter().any(|issuer| issuer.keys.fetched())
+    }
+
+    /// Those of [`Self::without_keys`] that were asked already.
+    pub fn failing(&self) -> Vec<&str> {
+        let mut names = self.without_keys();
+        names.retain(|name| {
+            let issuer = self.issuers.iter().find(|i| i.settings.name == *name);
+            issuer.is_some_and(|issuer| issuer.keys.lock().failure.is_some())
+        });
+        names
+    }
+
+    /// As if the provider `name` had answered, or failed to.
     #[cfg(test)]
-    pub fn pretend_fetched(&self) {
-        for issuer in self.issuers.iter() {
-            let keys = JwkSet { keys: Vec::new() };
-            issuer.keys.lock().set = Some((Arc::new(keys), Instant::now()));
+    pub fn pretend_asked(&self, name: &str, answered: bool) {
+        let issuer = self.issuers.iter().find(|i| i.settings.name == name);
+        let mut keys = issuer.unwrap().keys.lock();
+        if answered {
+            keys.set = Some((Arc::new(JwkSet { keys: Vec::new() }), Instant::now()));
+            keys.failure = None;
+        } else {
+            keys.failure = Some("down".into());
         }
     }
 
@@ -410,7 +444,7 @@ impl Oidc {
             .iter()
             .find(|known| Some(&known.settings.issuer) == issuer.as_ref());
         Some(match issuer {
-            Some(issuer) => issuer.verify(token, &self.waiting).await,
+            Some(issuer) => issuer.verify(token).await,
             None => Err(Refused::Invalid("unknown_issuer")),
         })
     }
@@ -436,17 +470,25 @@ impl IssuerSettings {
         if self.audiences.is_empty() || self.audiences.iter().any(|a| a.trim().is_empty()) {
             return Err(format!("oidc '{name}': audiences must name at least one"));
         }
-        if self.sole_audience {
-            let [audience] = self.audiences.as_slice() else {
-                return Err(format!(
-                    "oidc '{name}': sole_audience needs exactly one of audiences, the name of this server"
-                ));
-            };
-            // Such as the tokens with which pods call the Kubernetes API.
-            if *audience == self.issuer {
-                return Err(format!(
-                    "oidc '{name}': the audience {audience} is the issuer itself, not this server"
-                ));
+        if self.sole_audience && self.audiences.len() != 1 {
+            return Err(format!(
+                "oidc '{name}': sole_audience needs exactly one of audiences, the name of this server"
+            ));
+        }
+        // A rule lets in people whom nobody listed, so the audience must be this server.
+        if self.sole_audience || !self.rules.is_empty() {
+            for audience in &self.audiences {
+                if *audience == self.issuer {
+                    return Err(format!(
+                        "oidc '{name}': the audience {audience} is the issuer itself, not this server"
+                    ));
+                }
+                if KUBERNETES_API.contains(&audience.trim_end_matches('/')) {
+                    return Err(format!(
+                        "oidc '{name}': the audience {audience} is the Kubernetes API, not this server: \
+                         every pod has a token for it"
+                    ));
+                }
             }
         }
         for (key, scopes) in [
@@ -480,7 +522,20 @@ impl IssuerSettings {
                 ));
             }
         }
-        rules::validate(&self.rules, self.unlock_store).map_err(|e| format!("oidc '{name}': {e}"))
+        rules::validate(&self.rules, self.unlock_store)
+            .map_err(|e| format!("oidc '{name}': {e}"))?;
+        let of_anyone = |rule: &RuleSettings| !rule.names_one_of(&GITHUB_OWNER_CLAIMS);
+        if self.issuer.trim_end_matches('/') == GITHUB
+            && let Some(index) = self.rules.iter().position(of_anyone)
+        {
+            return Err(format!(
+                "oidc '{name}': rule {} lets in the workflows of everyone on GitHub: it needs one of \
+                 the claims {}",
+                index + 1,
+                GITHUB_OWNER_CLAIMS.join(", ")
+            ));
+        }
+        Ok(())
     }
 
     fn rule_profiles(&self) -> impl Iterator<Item = (String, &str)> {
@@ -542,13 +597,13 @@ impl IssuerSettings {
 }
 
 impl Issuer {
-    async fn verify(&self, token: &str, waiting: &Semaphore) -> Result<Principal, Refused> {
+    async fn verify(&self, token: &str) -> Result<Principal, Refused> {
         let header =
             jsonwebtoken::decode_header(token).map_err(|_| Refused::Invalid("malformed_token"))?;
         if !ALGORITHMS.contains(&header.alg) {
             return Err(Refused::Invalid("algorithm_not_allowed"));
         }
-        let key = self.key(header.kid.as_deref(), header.alg, waiting).await?;
+        let key = self.key(header.kid.as_deref(), header.alg).await?;
         let mut validation = Validation::new(header.alg);
         validation.leeway = LEEWAY_SECS;
         validation.validate_nbf = true;
@@ -611,13 +666,8 @@ impl Issuer {
 
     /// The provider's key for a token. If it is among those in hand, it is returned at once, and old keys are
     /// fetched again meanwhile. Otherwise (the provider may have a new one) the request waits for a fetch, if one of
-    /// the places for those that do is free in `waiting`.
-    async fn key(
-        &self,
-        kid: Option<&str>,
-        algorithm: Algorithm,
-        waiting: &Semaphore,
-    ) -> Result<DecodingKey, Refused> {
+    /// the places for those that do is free.
+    async fn key(&self, kid: Option<&str>, algorithm: Algorithm) -> Result<DecodingKey, Refused> {
         let in_hand = || {
             let found = self.keys.find(kid, algorithm);
             found.filter(|(_, age)| *age < KEYS_MAX_AGE)
@@ -634,7 +684,7 @@ impl Issuer {
         }
         let mut answered = true;
         if self.keys.is_due(FETCH_INTERVAL) || self.keys.is_fetching() {
-            let Ok(_place) = waiting.try_acquire() else {
+            let Ok(_place) = self.waiting.try_acquire() else {
                 let reason = "too many requests wait for them";
                 return Err(Refused::Unavailable(reason.to_string()));
             };
@@ -886,7 +936,8 @@ fn fetch<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
         .into();
     let mut response = agent
         .get(url)
-        .header("accept", "application/json")
+        // The second is what keys are served as (RFC 7517), and all that the API of Kubernetes offers them as.
+        .header("accept", "application/json, application/jwk-set+json")
         .call()
         .map_err(|e| format!("{url}: {e}"))?;
     if response.status() != 200 {
@@ -1007,6 +1058,27 @@ mod tests {
             },
             "the issuer itself",
         );
+        // Also of a cluster whose issuer has another name.
+        for other in ["https://idp.example/oauth2"]
+            .into_iter()
+            .chain(KUBERNETES_API)
+        {
+            let not_this_server = |mut settings: IssuerSettings| {
+                settings.audiences.push(other.into());
+                if settings.sole_audience {
+                    settings.audiences.remove(0);
+                }
+                Oidc::new(vec![settings])
+            };
+            let mut sole = settings();
+            sole.sole_audience = true;
+            for settings in [sole, settings_with_rules()] {
+                let error = not_this_server(settings).unwrap_err();
+                assert!(error.contains("not this server"), "{error}");
+            }
+            // Accepted before there were rules, and only for those who are listed.
+            assert!(not_this_server(settings()).is_ok());
+        }
         assert!(
             Oidc::new(vec![settings(), settings()])
                 .unwrap_err()
@@ -1014,6 +1086,34 @@ mod tests {
         );
         assert!(check_url("http://127.0.0.1:1/x").is_ok());
         assert!(check_url("http://localhost.example/x").is_err());
+    }
+
+    #[test]
+    fn a_rule_for_github_names_whose_workflow_it_is() {
+        let new = |issuer: &str, claims: &str| {
+            let settings = format!(
+                "name = \"ci\"\nissuer = \"{issuer}\"\naudiences = [\"raa\"]\nsole_audience = true\n\
+                 [[rules]]\nclaims = {{ repository_id = \"74\" }}\nprofile = \"ci\"\nshared = true\n\
+                 [[rules]]\nclaims = {{ {claims} }}\nprofile = \"ci\"\nshared = true\n"
+            );
+            Oidc::new(vec![toml::from_str(&settings).unwrap()])
+        };
+        for open in [
+            "ref = \"refs/heads/main\"",
+            "event_name = \"push\", environment = \"production\"",
+            // Anyone may call a public reusable workflow.
+            "job_workflow_ref = \"octo-org/octo/.github/workflows/x.yml@refs/heads/main\"",
+            "\"/nested/repository_id\" = \"75\"",
+        ] {
+            let error = new(GITHUB, open).unwrap_err();
+            assert!(error.contains("rule 2 lets in"), "{open}: {error}");
+            assert!(new("https://ci.example", open).is_ok(), "{open}");
+        }
+        for claim in GITHUB_OWNER_CLAIMS {
+            let claims = format!("{claim} = \"75\", ref = \"refs/heads/main\"");
+            assert!(new(GITHUB, &claims).is_ok(), "{claim}");
+            assert!(new(GITHUB, &format!("\"/{claim}\" = \"75\"")).is_ok());
+        }
     }
 
     #[test]
@@ -1123,13 +1223,14 @@ mod tests {
     #[tokio::test]
     async fn a_key_is_unknown_only_after_a_fetch_without_it() {
         let oidc = Oidc::new(vec![settings()]).unwrap();
-        oidc.pretend_fetched();
+        oidc.pretend_asked("idp", true);
         let issuer = &oidc.issuers[0];
         issuer.keys.lock().last_attempt = Some(Instant::now());
-        let waiting = Semaphore::new(0);
+        // It needs no place.
+        let _taken = issuer.waiting.try_acquire().unwrap();
         let refused = async || {
             issuer
-                .key(Some("new"), Algorithm::ES256, &waiting)
+                .key(Some("new"), Algorithm::ES256)
                 .await
                 .err()
                 .unwrap()
@@ -1157,9 +1258,8 @@ mod tests {
         issuer.keys.lock().set = Some((Arc::new(keys), old));
         // A provider that hangs.
         let fetching = issuer.keys.fetching.lock().await;
-        let waiting = Semaphore::new(1);
         let key = async |kid| {
-            let key = issuer.key(Some(kid), Algorithm::ES256, &waiting);
+            let key = issuer.key(Some(kid), Algorithm::ES256);
             tokio::time::timeout(REFRESH_WAIT / 2, key).await
         };
         assert!(key("k").await.expect("at once").is_ok());
@@ -1170,6 +1270,85 @@ mod tests {
         // The place is free again.
         assert!(key("new").await.is_err());
         drop(fetching);
+    }
+
+    #[tokio::test]
+    async fn requests_that_wait_for_one_provider_take_no_places_of_another() {
+        use p256::pkcs8::EncodePrivateKey;
+        let secret = p256::SecretKey::from_slice(&[7; 32]).unwrap();
+        let point = secret.public_key().to_sec1_bytes();
+        let text = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+        let keys = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "new",
+            "x": text(&point[1..33]), "y": text(&point[33..65]) }] })
+        .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jwks_url = Some(format!("http://{}/keys", listener.local_addr().unwrap()));
+        let app = axum::Router::new().route("/keys", axum::routing::get(|| async { keys }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let provider = |name: &str| IssuerSettings {
+            name: name.into(),
+            issuer: format!("https://{name}.example"),
+            jwks_url: jwks_url.clone(),
+            ..settings()
+        };
+        let mut hanging = provider("hanging");
+        hanging.users.clear();
+        let oidc = Oidc::new(vec![hanging, provider("other")]).unwrap();
+        let oidc = oidc.with_waiting(4);
+        let token = |name: &str| {
+            let exp = jsonwebtoken::get_current_timestamp() + 60;
+            let claims = json!({ "iss": format!("https://{name}.example"), "aud": "mcp",
+                "sub": "alice-id", "scope": "mcp_passless", "exp": exp });
+            let header = jsonwebtoken::Header {
+                kid: Some("new".into()),
+                ..jsonwebtoken::Header::new(Algorithm::ES256)
+            };
+            let der = secret.to_pkcs8_der().unwrap();
+            let key = jsonwebtoken::EncodingKey::from_ec_der(der.as_bytes());
+            jsonwebtoken::encode(&header, &claims, &key).unwrap()
+        };
+        // Both had keys, but not this one.
+        oidc.pretend_asked("hanging", true);
+        oidc.pretend_asked("other", true);
+        let _fetching = oidc.issuers[0].keys.fetching.lock().await;
+        let (of_hanging, of_other) = (token("hanging"), token("other"));
+        let ask = async || {
+            let answer = oidc.verify(&of_hanging);
+            tokio::time::timeout(REFRESH_WAIT / 2, answer).await
+        };
+        let ask_other = async {
+            // Once the places are taken.
+            tokio::time::sleep(REFRESH_WAIT / 10).await;
+            assert_eq!(oidc.issuers[0].waiting.available_permits(), 0);
+            let accepted = tokio::time::timeout(REFRESH_WAIT / 2, oidc.verify(&of_other));
+            accepted.await.expect("in time").unwrap()
+        };
+        let (first, second, third, accepted) = tokio::join!(ask(), ask(), ask(), ask_other);
+        assert!(first.is_err() && second.is_err(), "they wait");
+        let refused = third.expect("at once").unwrap().unwrap_err();
+        assert_eq!(refused.outcome(), "issuer_unavailable");
+        assert_eq!(accepted.unwrap().token_id, "oidc:other:alice-id");
+    }
+
+    #[test]
+    fn the_providers_share_the_places_equally() {
+        let places = |count: usize, most| {
+            let provider = |n| IssuerSettings {
+                name: format!("idp-{n}"),
+                issuer: format!("https://idp-{n}.example"),
+                users: Vec::new(),
+                ..settings()
+            };
+            let oidc = Oidc::new((0..count).map(provider).collect()).unwrap();
+            let issuers = oidc.with_waiting(most).issuers;
+            let places = issuers.iter().map(|i| i.waiting.available_permits());
+            places.collect::<Vec<_>>()
+        };
+        assert_eq!(places(1, 8), [8]);
+        assert_eq!(places(3, 8), [2, 2, 2]);
+        assert_eq!(places(3, 2), [1, 1, 1], "nobody is without one");
+        assert!(places(0, 8).is_empty());
     }
 
     #[test]
