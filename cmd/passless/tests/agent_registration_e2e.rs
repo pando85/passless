@@ -22,7 +22,7 @@ mod e2e_tests {
         // E2E flow for registration with TPM backend:
         // 1. Start swtpm or ensure hardware TPM is available
         // 2. Start daemon with TPM backend:
-        //    cargo run -- --backend-type tpm --tpm-tcti "swtpm:path=$HOME/.local/run/swtpm-sock"
+        //    cargo run -- --backend-type tpm --tpm-tcti "swtpm:host=localhost,port=2321"
         // 3. Follow steps 2-7 from test_e2e_registration_via_extension
         // 4. Verify credential is sealed by TPM (file has .tpm extension)
         // 5. Restart daemon and verify credential can be used for authentication

@@ -88,9 +88,9 @@ The portable backend is activated by combining `--backend-type tpm` with `--tpm-
 # Hardware TPM
 passless --backend-type tpm --tpm-portable --tpm-tcti device:/dev/tpmrm0
 
-# swtpm (software TPM for testing)
+# swtpm (software TPM for testing), over TCP: a Unix socket (`swtpm:path=...`) does not work
 passless --backend-type tpm --tpm-portable \
-    --tpm-tcti "swtpm:path=$HOME/.local/run/swtpm-sock"
+    --tpm-tcti "swtpm:host=localhost,port=2321"
 ```
 
 Equivalent environment variables:
