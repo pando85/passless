@@ -26,6 +26,19 @@ Several copies of one passkey can sign in, for example on two computers, or on y
 remote agent, although they do not know of each other's sign-ins. A restored backup works as well. For a
 passkey that exists only once, nothing changes for the site: its counter still goes up at every sign-in.
 
+```mermaid
+sequenceDiagram
+    participant A as Copy A (your computer)
+    participant S as Site
+    participant B as Copy B (remote agent)
+    Note over A,B: Neither copy knows the other's sign-ins
+    B->>S: sign-in at 1798000000: counter 1798000000
+    B->>S: again in the same second: stored + 1 = 1798000001
+    A->>S: sign-in at 1798000060: counter 1798000060
+    Note over S: Higher than the last one: accepted
+    Note over A,S: With "increment", A would send its own small counter and could be refused
+```
+
 - **Sites can no longer detect a cloned passkey by the counter**, as every copy signs in with a counter that
   looks right. If your passkeys exist only once and you want to keep that signal, set `increment`.
 - **Every copy must use `clock`.** A copy with an older passless or with `increment` falls behind, and strict
