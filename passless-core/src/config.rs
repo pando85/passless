@@ -601,19 +601,23 @@ impl SyncConfig {
     /// Every site, in [`Self::sites`].
     pub const ALL_SITES: &str = "*";
 
+    /// Whether tokens and passkeys can go to `url`: `https`, or `http` to this machine.
+    pub fn is_safe_url(url: &str) -> bool {
+        url::Url::parse(url).is_ok_and(|url| {
+            let loopback = match url.host() {
+                Some(url::Host::Domain(name)) => name == "localhost",
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                None => return false,
+            };
+            url.scheme() == "https" || (url.scheme() == "http" && loopback)
+        })
+    }
+
     pub fn validate(&self) -> crate::error::Result<()> {
         let error = |message: String| Err(Error::Config(format!("sync.{message}")));
         for (name, text) in [("server", &self.server), ("issuer", &self.issuer)] {
-            let valid = url::Url::parse(text).is_ok_and(|url| {
-                let loopback = match url.host() {
-                    Some(url::Host::Domain(name)) => name == "localhost",
-                    Some(url::Host::Ipv4(address)) => address.is_loopback(),
-                    Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                    None => return false,
-                };
-                url.scheme() == "https" || (url.scheme() == "http" && loopback)
-            });
-            if !valid {
+            if !Self::is_safe_url(text) {
                 return error(format!("{name} must be an https URL, got '{text}'"));
             }
         }

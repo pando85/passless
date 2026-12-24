@@ -105,19 +105,28 @@ fn key_id(public: &[u8]) -> String {
     hex::encode(&Sha256::digest(public)[..16])
 }
 
+fn recipient(key: &PublicKey) -> Result<Public, SyncError> {
+    let public = URL_SAFE_NO_PAD
+        .decode(&key.public)
+        .map_err(|_| SyncError::UnknownKey)?;
+    if key.id != key_id(&public) {
+        return Err(SyncError::UnknownKey);
+    }
+    Public::from_bytes(&public).map_err(|_| SyncError::UnknownKey)
+}
+
+/// Whether passkeys can be sealed to `key`, and its fingerprint is its own.
+pub fn check_key(key: &PublicKey) -> Result<(), SyncError> {
+    recipient(key).map(drop)
+}
+
 /// Seal `record` to `key`.
 pub fn seal(
     key: &PublicKey,
     binding: Binding<'_>,
     record: &SyncRecordV1,
 ) -> Result<Vec<u8>, SyncError> {
-    let public = URL_SAFE_NO_PAD
-        .decode(&key.public)
-        .map_err(|_| SyncError::UnknownKey)?;
-    let recipient = Public::from_bytes(&public).map_err(|_| SyncError::UnknownKey)?;
-    if key.id != key_id(&public) {
-        return Err(SyncError::UnknownKey);
-    }
+    let recipient = recipient(key)?;
     let (encapsulated, ciphertext) = single_shot_seal::<AesGcm256, HkdfSha256, DhP256HkdfSha256>(
         &OpModeS::Base,
         &recipient,
