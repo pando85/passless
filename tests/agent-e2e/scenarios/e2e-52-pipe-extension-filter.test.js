@@ -113,6 +113,10 @@ scenario({
     await assertDenied('opening the worker script', 'Target.createTarget', { url: `chrome-extension://${EXTENSION_ID}/worker.js` });
     await assertDenied('navigating to chrome://extensions', 'Page.navigate', { url: 'chrome://extensions' }, session);
     await assertDenied('navigating to chrome://inspect', 'Page.navigate', { url: 'chrome://inspect/#service-workers' }, session);
+    for (const url of ['chrome:@extensions', 'edge://extensions', 'unknown:x']) {
+      await assertDenied(`navigating to ${url}`, 'Page.navigate', { url }, session);
+      await assertDenied(`opening ${url}`, 'Target.createTarget', { url });
+    }
     await assertDenied('the Extensions domain', 'Extensions.getStorageItems', { id: EXTENSION_ID, storageArea: 'session' });
     await assertDenied('exposing CDP to the page', 'Target.exposeDevToolsProtocol', { targetId: page.targetId });
     await assertDenied('stopping service workers', 'ServiceWorker.stopAllWorkers', undefined, session);

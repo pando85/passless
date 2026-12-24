@@ -27,7 +27,7 @@ use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
 /// Clock difference tolerated between the provider and this host.
@@ -38,9 +38,9 @@ const KEYS_REFRESH: Duration = Duration::from_secs(600);
 const KEYS_MAX_AGE: Duration = Duration::from_secs(3600);
 /// Least time between two fetches, so that made-up key IDs cannot flood the provider.
 const FETCH_INTERVAL: Duration = Duration::from_secs(10);
-/// The same while the keys in hand still work: a provider that is down delays few requests.
+/// The same for a request whose key is in hand.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-/// How long a user whose key is known waits for newer ones.
+/// How long a request waits for newer keys while there are some.
 const REFRESH_WAIT: Duration = Duration::from_secs(2);
 /// Wait after the first failed fetch at start, doubled up to `START_RETRY_MAX`.
 const START_RETRY: Duration = Duration::from_secs(1);
@@ -181,11 +181,23 @@ impl fmt::Display for Refused {
 }
 
 /// The configured providers.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Oidc {
     issuers: Arc<Vec<Issuer>>,
     /// Advertised to clients without a token.
     resource: Option<Resource>,
+    /// Places for requests that wait for a provider: anyone can name a key that is not in hand.
+    waiting: Arc<Semaphore>,
+}
+
+impl Default for Oidc {
+    fn default() -> Self {
+        Self {
+            issuers: Arc::default(),
+            resource: None,
+            waiting: Arc::new(Semaphore::new(1)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -318,12 +330,21 @@ impl Oidc {
                     .collect(),
             ),
             resource,
+            ..Self::default()
         })
     }
 
     /// What clients without a token are told, if anything.
     pub fn resource(&self) -> Option<&Resource> {
         self.resource.as_ref()
+    }
+
+    /// Let so many requests wait for a provider at once. Otherwise it is one.
+    pub fn with_waiting(self, most: usize) -> Self {
+        Self {
+            waiting: Arc::new(Semaphore::new(most)),
+            ..self
+        }
     }
 
     /// Whether `profile` belongs to a user whose access token opens its store.
@@ -389,7 +410,7 @@ impl Oidc {
             .iter()
             .find(|known| Some(&known.settings.issuer) == issuer.as_ref());
         Some(match issuer {
-            Some(issuer) => issuer.verify(token).await,
+            Some(issuer) => issuer.verify(token, &self.waiting).await,
             None => Err(Refused::Invalid("unknown_issuer")),
         })
     }
@@ -521,13 +542,13 @@ impl IssuerSettings {
 }
 
 impl Issuer {
-    async fn verify(&self, token: &str) -> Result<Principal, Refused> {
+    async fn verify(&self, token: &str, waiting: &Semaphore) -> Result<Principal, Refused> {
         let header =
             jsonwebtoken::decode_header(token).map_err(|_| Refused::Invalid("malformed_token"))?;
         if !ALGORITHMS.contains(&header.alg) {
             return Err(Refused::Invalid("algorithm_not_allowed"));
         }
-        let key = self.key(header.kid.as_deref(), header.alg).await?;
+        let key = self.key(header.kid.as_deref(), header.alg, waiting).await?;
         let mut validation = Validation::new(header.alg);
         validation.leeway = LEEWAY_SECS;
         validation.validate_nbf = true;
@@ -588,42 +609,57 @@ impl Issuer {
         })
     }
 
-    /// The provider's key for a token, fetching the keys when they are missing, old or do not
-    /// include it (the provider rotated them).
-    async fn key(&self, kid: Option<&str>, algorithm: Algorithm) -> Result<DecodingKey, Refused> {
-        let usable = match self.keys.find(kid, algorithm) {
-            Some((key, age)) if age < KEYS_REFRESH => return Ok(key),
-            Some((_, age)) => age < KEYS_MAX_AGE,
-            None => false,
+    /// The provider's key for a token. If it is among those in hand, it is returned at once, and old keys are
+    /// fetched again meanwhile. Otherwise (the provider may have a new one) the request waits for a fetch, if one of
+    /// the places for those that do is free in `waiting`.
+    async fn key(
+        &self,
+        kid: Option<&str>,
+        algorithm: Algorithm,
+        waiting: &Semaphore,
+    ) -> Result<DecodingKey, Refused> {
+        let in_hand = || {
+            let found = self.keys.find(kid, algorithm);
+            found.filter(|(_, age)| *age < KEYS_MAX_AGE)
         };
-        let cache = self.keys.clone();
-        let settings = self.settings.clone();
-        let refreshed = tokio::spawn(async move {
-            let interval = if usable {
-                REFRESH_INTERVAL
-            } else {
-                FETCH_INTERVAL
-            };
-            cache.refresh(settings, interval).await;
-        });
-        if usable {
-            // A provider that hangs must not hold up users whose key is known.
-            let _ = tokio::time::timeout(REFRESH_WAIT, refreshed).await;
-        } else {
-            let _ = refreshed.await;
+        let refresh = |interval| {
+            let (cache, settings) = (self.keys.clone(), self.settings.clone());
+            tokio::spawn(async move { cache.refresh(settings, interval).await })
+        };
+        if let Some((key, age)) = in_hand() {
+            if age >= KEYS_REFRESH && self.keys.is_due(REFRESH_INTERVAL) {
+                refresh(REFRESH_INTERVAL);
+            }
+            return Ok(key);
         }
-        if let Some((key, age)) = self.keys.find(kid, algorithm)
-            && age < KEYS_MAX_AGE
-        {
+        let mut answered = true;
+        if self.keys.is_due(FETCH_INTERVAL) || self.keys.is_fetching() {
+            let Ok(_place) = waiting.try_acquire() else {
+                let reason = "too many requests wait for them";
+                return Err(Refused::Unavailable(reason.to_string()));
+            };
+            let has_keys = self.keys.age().is_some_and(|age| age < KEYS_MAX_AGE);
+            let refreshed = refresh(FETCH_INTERVAL);
+            answered = if has_keys {
+                tokio::time::timeout(REFRESH_WAIT, refreshed).await.is_ok()
+            } else {
+                refreshed.await.is_ok()
+            };
+        }
+        if let Some((key, _)) = in_hand() {
             return Ok(key);
         }
         let keys = self.keys.lock();
+        // Otherwise the key may be a new one, and the client must not give up its login.
+        let complete = answered && keys.failure.is_none();
         match &keys.set {
-            Some((_, at)) if at.elapsed() < KEYS_MAX_AGE => Err(Refused::Invalid("unknown_key")),
+            Some((_, at)) if complete && at.elapsed() < KEYS_MAX_AGE => {
+                Err(Refused::Invalid("unknown_key"))
+            }
             _ => Err(Refused::Unavailable(
                 keys.failure
                     .clone()
-                    .unwrap_or_else(|| "the last attempt failed".to_string()),
+                    .unwrap_or_else(|| "no answer in time".to_string()),
             )),
         }
     }
@@ -650,6 +686,21 @@ impl KeyCache {
     /// Whether the provider has answered once. Its keys are kept for good, though not used for ever.
     fn fetched(&self) -> bool {
         self.lock().set.is_some()
+    }
+
+    /// Whether the last fetch began `interval` ago or more.
+    fn is_due(&self, interval: Duration) -> bool {
+        let last = self.lock().last_attempt;
+        last.is_none_or(|at| at.elapsed() >= interval)
+    }
+
+    fn is_fetching(&self) -> bool {
+        self.fetching.try_lock().is_err()
+    }
+
+    /// How long ago the keys were fetched.
+    fn age(&self) -> Option<Duration> {
+        self.lock().set.as_ref().map(|(_, at)| at.elapsed())
     }
 
     /// The key and how long ago it was fetched.
@@ -1067,6 +1118,58 @@ mod tests {
             outcome(json!({ "sub": 1, "groups": "staff" })),
             "malformed_token"
         );
+    }
+
+    #[tokio::test]
+    async fn a_key_is_unknown_only_after_a_fetch_without_it() {
+        let oidc = Oidc::new(vec![settings()]).unwrap();
+        oidc.pretend_fetched();
+        let issuer = &oidc.issuers[0];
+        issuer.keys.lock().last_attempt = Some(Instant::now());
+        let waiting = Semaphore::new(0);
+        let refused = async || {
+            issuer
+                .key(Some("new"), Algorithm::ES256, &waiting)
+                .await
+                .err()
+                .unwrap()
+        };
+        assert_eq!(refused().await.outcome(), "unknown_key");
+        issuer.keys.lock().failure = Some("down".to_string());
+        assert_eq!(refused().await.outcome(), "issuer_unavailable");
+    }
+
+    #[tokio::test]
+    async fn only_a_key_that_is_not_in_hand_is_waited_for() {
+        // Nobody listens there. The key is the example of RFC 7517.
+        let oidc = Oidc::new(vec![IssuerSettings {
+            jwks_url: Some("http://127.0.0.1:1/keys".into()),
+            ..settings()
+        }])
+        .unwrap();
+        let keys: JwkSet =
+            serde_json::from_value(json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k",
+            "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+            "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0" }] }))
+            .unwrap();
+        let issuer = &oidc.issuers[0];
+        let old = Instant::now().checked_sub(KEYS_REFRESH).unwrap();
+        issuer.keys.lock().set = Some((Arc::new(keys), old));
+        // A provider that hangs.
+        let fetching = issuer.keys.fetching.lock().await;
+        let waiting = Semaphore::new(1);
+        let key = async |kid| {
+            let key = issuer.key(Some(kid), Algorithm::ES256, &waiting);
+            tokio::time::timeout(REFRESH_WAIT / 2, key).await
+        };
+        assert!(key("k").await.expect("at once").is_ok());
+        let (waits, refused) = tokio::join!(key("new"), key("other"));
+        assert!(waits.is_err());
+        let refused = refused.expect("at once").err().unwrap();
+        assert_eq!(refused.outcome(), "issuer_unavailable");
+        // The place is free again.
+        assert!(key("new").await.is_err());
+        drop(fetching);
     }
 
     #[test]

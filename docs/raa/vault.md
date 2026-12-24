@@ -98,6 +98,8 @@ refuses static tokens for them.
 
 - A store opens when its user starts a session, and locks when their last session ends, or 10 to 15
   minutes after they were last active. Locking revokes the Vault token, which its `default` policy must allow.
+  If locking fails, the gateway logs it and tries again, after 5 seconds and then less and less often, until it
+  works or the user starts a session. It does not if the daemon does not know the profile any more.
 - While a store is open, the daemon keeps the list of passkeys and the encrypted passkeys for a minute.
   Within it, a sign-in reads nothing from Vault and only writes the signature counter. Private keys are
   decrypted for each use only.

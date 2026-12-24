@@ -58,7 +58,7 @@ function accessible(node) {
 }
 
 // Port-only: needs the admin-launched lease's pid and a live Playwright connection (a CDP port, ADR 0014 §4.3); containment does not depend on the attach mode.
-scenario({ id: 'E2E-46', title: 'the managed browser runs in a private /dev without hidraw or uhid', ci: true }, async ctx => {
+scenario({ id: 'E2E-46', humanDevice: true, title: 'the managed browser runs in a private /dev without hidraw or uhid', ci: true }, async ctx => {
   const stack = await ctx.stack(ONE_RP);
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');
@@ -90,7 +90,7 @@ scenario({ id: 'E2E-46', title: 'the managed browser runs in a private /dev with
 });
 
 // Port-only: needs the admin-launched lease's pid and a live Playwright connection (a CDP port, ADR 0014 §4.3); containment does not depend on the attach mode.
-scenario({ id: 'E2E-46/refused', title: 'no bwrap and an openable hidraw node: the launch is refused', ci: true }, async ctx => {
+scenario({ id: 'E2E-46/refused', humanDevice: true, title: 'no bwrap and an openable hidraw node: the launch is refused', ci: true }, async ctx => {
   const stack = await ctx.stack({ ...ONE_RP, daemonEnv: { PASSLESS_E2E_DISABLE_BWRAP: '1' } });
   assert.ok(stack.daemon.hidraw && accessible(stack.daemon.hidraw),
     `precondition: this user can open this daemon's human hidraw node (${stack.daemon.hidraw})`);

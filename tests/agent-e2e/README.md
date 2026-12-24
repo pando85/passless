@@ -34,6 +34,7 @@ Chromium's own namespace sandbox abort (exit 134) when the browser runs under bw
 | `AGENT_E2E_ALLOW_SKIP=1` | a SKIP (missing browser, optional tool) no longer fails the run. Without it any SKIP, zero scenarios, or an unmatched filter id exits 1 |
 | `AGENT_E2E_TIMEOUT` | overall limit in whole seconds (default 900 ci, 14400 full); exit 124 when it fires, whole run group stopped (TERM, then KILL after 20 s) |
 | `AGENT_E2E_OFFLINE=1` | never download browsers (a missing browser is a SKIP, i.e. a failure unless allowed) |
+| `AGENT_E2E_SEED` | `device` (default, also in CI): a browser registers the seeded passkeys on this run's own virtual security key. `store`: for a PC where this user cannot open that device; a helper writes them into the human store with the daemon's storage code, and the daemon restarts. This does **not** cover registration on the human device, and "no request reached the human device" then has no positive control. Scenarios that test the device (`humanDevice: true`: E2E-09, 43, 45, 46, 46/refused, 88) are counted as `SKIP-DEVICE`, which does not fail the run |
 | `AGENT_E2E_KEEP=1` | keep the temp root; `AGENT_E2E_DEBUG=1` extra logging |
 | `AGENT_E2E_PASSLESS_BIN`, `AGENT_E2E_NOTIFY_DOUBLE_BIN`, `AGENT_E2E_GATEWAY_BIN`, `AGENT_E2E_NO_BUILD=1` | use prebuilt binaries (all three, or none) |
 
@@ -69,7 +70,8 @@ every command goes through `passless agent browser-control` and the daemon's CDP
 
 Node 20+, `npm ci` (done by `run.sh`, again whenever `package-lock.json` changes), `openssl`, `dbus-run-session`, `dbus-send`, `bwrap` (unprivileged user namespaces), `flock`, `xvfb-run` (headed only), a Rust
 toolchain, and `/dev/uhid` access (`modprobe uhid`, user in the `fido` group, udev rule from `CLAUDE.md`):
-the daemon always creates the human UHID device. Browsers: distro `/usr/bin/chromium`; Playwright Chromium and
+the daemon always creates the human UHID device. This user must also be able to open new `/dev/hidraw*` security-key nodes: log in at
+the desktop (logind grants them to the active session, not under the login screen), or add a udev rule as the CI workflow does. Browsers: distro `/usr/bin/chromium`; Playwright Chromium and
 Chrome for Testing are downloaded once into `target/agent-e2e-cache/` (never into `~/.cache/ms-playwright`).
 
 ## Layout
@@ -180,6 +182,9 @@ E2E-76 (port mode) checks that the managed browser runs without `--remote-allow-
 `Origin` (CDP clients) is accepted, one with a page origin is refused, and pages on another loopback port or at the RP
 cannot open the browser endpoint.
 
+E2E-87 checks that disabling a profile ends a browser that `agent-admin browser launch` started for it, and that none is
+launched until the profile is enabled again.
+
 ## Agents-only daemon (ADR 0015, RAA W1)
 
 `ctx.stack({ agentsOnly: true, ... })` starts the daemon with `--agents-only`: no UHID device, so `stack.daemon.hidraw` is null,
@@ -247,6 +252,8 @@ E2E-85: tokens `alice` and `bob` with the same `request` rules, in one daemon an
 `bob` sign in, and his requests get prompts and answers of their own; his deny, his cooldown and the end of his session leave
 her pending request alone; his registration does not use the one she holds an approval for; his token with her session ID asks for
 nothing. E2E-85/revoke: both hold a grant for the same site; revoking one leaves the other signing in without a prompt, both ways.
+E2E-88: `passless client list` and `rename` wait for a verification prompt that is answered after 600 ms, while the daemon sends
+CTAPHID keepalives.
 
 ## Expected failures
 

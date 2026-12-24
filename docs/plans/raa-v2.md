@@ -38,10 +38,11 @@ V2 builds on the same validation:
   matching `WWW-Authenticate` challenge, so that a client runs the OAuth flow against the IdP by
   itself. Off by default: behind an MCP gateway it advertises the wrong URL, and some clients (Cursor)
   stop sending static headers once a server advertises it. An IdP without dynamic client registration
-  needs a client registered beforehand.
+  needs a client registered beforehand. Done: [`resource`](../raa/oidc.md#clients-that-sign-in-by-themselves).
 - **Token exchange.** The MCP gateway, or an agent, exchanges the caller's token (RFC 8693) for one
   whose only audience is this RAA, which ends the shared-audience replay described in V1-K. For RAA it
-  is configuration: accept only that audience. To verify: which IdPs and MCP gateways support it.
+  is configuration: accept only that audience. Done: [`sole_audience`](../raa/oidc.md#which-audiences-are-accepted). To
+  verify: which IdPs and MCP gateways support it.
 - Optional TLS listener in the gateway (rustls), for in-cluster traffic without a mesh.
 
 **Decision: JWKS validation or `TokenReview`.** Recommended: JWKS, as in V1. It needs no Kubernetes API

@@ -66,6 +66,10 @@ extension: in pipe mode `browser-control` refuses commands that would attach to,
 inspect it, and URLs that name an extension or a `chrome:`/`devtools:` page. Port mode cannot be
 filtered; use pipe mode when the agent is not trusted with the extension.
 
+In pipe mode a URL in a command must be a full URL of web content: `http:`, `https:`, `file:`, `data:`,
+`blob:`, `filesystem:`, `about:blank` or `about:srcdoc`, also behind `view-source:`. Any other scheme
+(`javascript:`, `mailto:`) and a URL without a scheme (`example.com`) are refused.
+
 ### Driving a pipe-mode browser
 
 Inside the principal session (`passless agent run --profile <profile> -- <command>`):

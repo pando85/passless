@@ -5,6 +5,96 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [unreleased]
+
+### Added
+
+- Let MCP clients of raa-gateway find the identity provider and sign in by themselves, with `resource` in `[[oidc]]` ([#765](https://github.com/pando85/passless/pull/765))
+- Accept only access tokens that are for this gateway alone, with `sole_audience` in `[[oidc]]` ([#765](https://github.com/pando85/passless/pull/765))
+
+## [v0.33.0](https://github.com/pando85/passless/tree/v0.33.0) - 2026-12-24
+
+### Breaking changes
+
+These concern the `passless-raa` container, its Helm chart and `raa-gateway`. The desktop authenticator needs no
+change.
+
+- `raa-gateway` refuses to open sites on private networks. List those that agents need in `allow_private`
+  (`gateway.allowPrivate` in the chart).
+- Helm: upgrade with `--values` or `--reset-then-reuse-values`. `--reuse-values` fails, since the chart has new
+  required values. If you set `image.tag`, change it too: the readiness probe needs `/readyz` of this version.
+- `max_sessions_per_token` is 4 by default, no longer 1. If a profile's `max_concurrent_sessions` is lower, set it to
+  that.
+- The gateway's audit log is rotated at 50 MiB, and three old files are kept. `audit_max_bytes = 0` turns that off.
+
+### Added
+
+- Keep agents out of private networks in raa-gateway (#729) ([93b541d](https://github.com/pando85/passless/commit/93b541d7beb160f9695f9f750e3fac08c79b4f8f))
+- Write the RAA audit to standard output too (#745) ([dbdcb99](https://github.com/pando85/passless/commit/dbdcb99c334bed653245415f50aa555ce9f5b7e9))
+- Add /readyz to raa-gateway and use it in the chart (#741) ([f166d7a](https://github.com/pando85/passless/commit/f166d7aff1f51e71304b798923d71291a9bfd675))
+- Rotate the gateway's audit log (#747) ([99eaeee](https://github.com/pando85/passless/commit/99eaeeefaf3f9d69ca2bd996191e495e2a286e67))
+- Give raa-gateway sessions handles that peers can check (#751) ([2167d6e](https://github.com/pando85/passless/commit/2167d6e53acf7f29c30077cf9a8f213713f3fa93))
+- Map claims of access tokens to a shared profile (#763) ([6eaa4d5](https://github.com/pando85/passless/commit/6eaa4d5596eaf46bad3f7981a5ef53629d50b10e))
+- Count what raa-gateway does for Prometheus (#757) ([cf57043](https://github.com/pando85/passless/commit/cf570431a7033c5269ecffaed5b030279263c82e))
+- Show the daemon's numbers in the metrics of raa-gateway (#759) ([8f280f2](https://github.com/pando85/passless/commit/8f280f2dee02b6d7ae98b434247b29397f4e1756))
+- Let raa-gateway serve its peers on a port of their own (#756) ([8fcc989](https://github.com/pando85/passless/commit/8fcc98945ebbfa858d73337d8c060d2576903d5f))
+- Forward requests between raa-gateways (#761) ([aec8510](https://github.com/pando85/passless/commit/aec851020cf2554167b45e469ca683c574b1b14f))
+- Say between raa-gateways what became of a request (#764) ([ae10f28](https://github.com/pando85/passless/commit/ae10f2854d3b9f9a8e9f7fc88d6842a143da2c5f))
+- Give raa-gateway limits for connections, requests and stopping ([#775](https://github.com/pando85/passless/pull/775))
+
+### Fixed
+
+- Keep page cookies on their own host in the Firecrawl overlay (#730) ([35af277](https://github.com/pando85/passless/commit/35af2772a007a6a5ffbb7909ccd96a938de4cea9))
+- Allow four sessions per token in the RAA image (#737) ([98f5c95](https://github.com/pando85/passless/commit/98f5c95533958169bcb0bf8b3e185d3b015b353a))
+- Bound what refused requests write to the gateway's audit (#734) ([29de7c0](https://github.com/pando85/passless/commit/29de7c052a1f36c86e351ffe269d3b3b43ed8112))
+- Keep signature counters right when daemons share a Vault (#739) ([2cccd36](https://github.com/pando85/passless/commit/2cccd364152a7ef4745df4b4d6fdd78f53b4d7cd))
+- Refuse more platform addresses in raa-gateway (#744) ([4616751](https://github.com/pando85/passless/commit/4616751d2024c7354c648d66fdfbf107d2f8b955))
+- Trust the system's certificates for Vault (#733) ([9b3a813](https://github.com/pando85/passless/commit/9b3a813ac672573cb33ff541e6e6d15a04890478))
+- Stop the daemon on SIGTERM as on Ctrl+C (#748) ([6e231e6](https://github.com/pando85/passless/commit/6e231e6c6fcd388b4b505c708c3aa817e7fad5ed))
+- Build the AUR package with the bundled libgit2 (#766) ([4542e27](https://github.com/pando85/passless/commit/4542e27a0346d095b0bf7bf736b329f2dd5bfc48))
+- Let client commands wait for a prompt that is answered late (#770) ([5a5b9da](https://github.com/pando85/passless/commit/5a5b9dabfc86a4d4cc058062b4040f98980f9db4))
+- Keep administrative requests fast with many sessions ([#775](https://github.com/pando85/passless/pull/775))
+- Parse URLs in the browser filter ([#775](https://github.com/pando85/passless/pull/775))
+
+### Documentation
+
+- Plan high availability with Vault first in RAA V2 (#728) ([9b003c1](https://github.com/pando85/passless/commit/9b003c19095f8c0adc4d59ebf355e69ab213fb50))
+- Design the next MCP revision in RAA V2 (#735) ([e2f63a8](https://github.com/pando85/passless/commit/e2f63a8e12c300d5797b3a2bba73e6d742a2d263))
+- Design browser isolation in RAA V2 (#742) ([76f88cf](https://github.com/pando85/passless/commit/76f88cf513dae21adfbb5f7e305e92b8d1596d35))
+- Record how MCP clients recover from an ended RAA session (#740) ([92d1afe](https://github.com/pando85/passless/commit/92d1afef6afeda149a72c5ac328f550fb3624b16))
+- Close the RAA V1 documentation (#754) ([09dd53b](https://github.com/pando85/passless/commit/09dd53beb980023d098f18357392863aa6f997e4))
+- Design users without a restart in RAA V2 (#750) ([8b74d73](https://github.com/pando85/passless/commit/8b74d73a54bcc67d480b307ae86315611cf73681))
+- Record the labels that keep the Forkline bot off a pull request (#772) ([8f33126](https://github.com/pando85/passless/commit/8f331266d73372ac675e8f689d2143dd1cb088f3))
+- Bring the audit, the daemon's stop and the state of RAA up to date ([#775](https://github.com/pando85/passless/pull/775))
+
+### Build
+
+- deps: Update Rust crate thiserror to v2.0.24 (#732) ([03bb708](https://github.com/pando85/passless/commit/03bb70810c90abc93de8a9828a72a47fd5e293c1))
+- deps: Update Rust crate socket2 to v0.6.7 (#755) ([ee379e5](https://github.com/pando85/passless/commit/ee379e55af028422e9ae14342e880d3f6d9d2328))
+- deps: Update Rust crate hyper-util to v0.1.22 (#768) ([57554ae](https://github.com/pando85/passless/commit/57554ae1c0212220156cb2822b291c676339366a))
+- deps: Update soft-fido2 to v0.22.1 (#773) ([76935e6](https://github.com/pando85/passless/commit/76935e657ddfcce8a21c0b1f5e441a4541d36840))
+
+### Refactor
+
+- Rename the MCP wrapper's session broker to session holder (#746) ([07f97ef](https://github.com/pando85/passless/commit/07f97efaae005d7ef44dfb5824e40eb57e885f65))
+
+### Testing
+
+- Keep the raa-gateway tests off the network (#736) ([babad52](https://github.com/pando85/passless/commit/babad52ccaebe38d6cebecd60b3a396fa2f90e95))
+- Run the chart with several users on kind (#743) ([7bcd5b2](https://github.com/pando85/passless/commit/7bcd5b291608555106da74651bcffec75d7de398))
+- Wait for the Services in the chart's multi-user test (#762) ([2bea9b4](https://github.com/pando85/passless/commit/2bea9b4aa75e321ae292697d7c5f351a202d12a2))
+- Check grants and passless_scrape across two users (#760) ([6880ff8](https://github.com/pando85/passless/commit/6880ff85ee4e9ae73fada8c77d05eaed8d8eef56))
+- Say when a browser test cannot open its security key (#767) ([d1da71e](https://github.com/pando85/passless/commit/d1da71e365fe9eaad65234060e4225771c14f95b))
+- Seed browser tests without the human device (#771) ([aa5b907](https://github.com/pando85/passless/commit/aa5b907cf4c761c0cdc33970af4ef28832f7552b))
+- Let a socket go that another test's process still holds ([#775](https://github.com/pando85/passless/pull/775))
+- Keep covered headed browsers drawing in the agent E2E harness ([#775](https://github.com/pando85/passless/pull/775))
+
+### Ci
+
+- Build release images without a shared cache (#731) ([136550f](https://github.com/pando85/passless/commit/136550f699d370252c25dc0c1750f57f5036c132))
+- Run the RAA smoke test on arm64 (#738) ([53cc296](https://github.com/pando85/passless/commit/53cc296176dc5869db8a4710abb6b89d1ee6fcc8))
+- Cancel runs that a newer push replaced (#758) ([d42169d](https://github.com/pando85/passless/commit/d42169df0c6759dfc829bfa3dc1b5cc55f132c06))
+
 ## [v0.32.0](https://github.com/pando85/passless/tree/v0.32.0) - 2026-12-23
 
 ### Added

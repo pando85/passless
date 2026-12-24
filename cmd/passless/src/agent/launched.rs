@@ -4,7 +4,7 @@
 //! would go on, signed in. Nothing here logs or waits for a lock that is held for long, as the stop
 //! limit relies on it.
 
-use super::browser::{ChildState, child_state, kill_descendants, signal_process_group};
+use super::browser::{ChildState, child_state, kill_with_descendants, signal_process_group};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -48,7 +48,7 @@ impl Launched {
     pub fn add(&self, browser: u32) {
         let mut state = self.lock();
         if state.stopping {
-            kill(browser);
+            kill_with_descendants(browser);
         }
         state.browsers.retain(|browser| is_running(*browser));
         state.browsers.push(browser);
@@ -73,19 +73,13 @@ impl Launched {
             }
             browsers.retain(|browser| is_running(*browser));
         }
-        browsers.into_iter().for_each(kill);
+        browsers.into_iter().for_each(kill_with_descendants);
     }
-}
-
-fn kill(browser: u32) {
-    // Its descendants in other groups first: they are not found any more once it is dead.
-    kill_descendants(browser, libc::SIGKILL);
-    signal_process_group(browser, libc::SIGKILL);
 }
 
 /// Whether a process of the browser's group is there, and not only waits to be reaped. The leader can
 /// be a script that ends before the browser it started.
-fn is_running(browser: u32) -> bool {
+pub(super) fn is_running(browser: u32) -> bool {
     match child_state(browser) {
         ChildState::Running => true,
         ChildState::Exited => group_is_running(browser),

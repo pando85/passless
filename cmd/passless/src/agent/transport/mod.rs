@@ -48,7 +48,8 @@ use passless_core::agent::protocol::{ErrorCode, PrincipalResponse};
 
 use super::audit_events::{TransportPeerRefusedBuilder, TransportVersionSkewBuilder};
 use super::capacity::{
-    BusyScope, ConnectionSlots, RequestLimiter, RequestPermit, decrement, try_increment,
+    BusyScope, ConnectionSlots, RequestLimiter, RequestPermit, decrement, descriptors_low,
+    try_increment,
 };
 use super::lock_order::{self, LockLevel};
 use super::session::{MAX_CEREMONY_TIMEOUT, MIN_TRANSPORT_CEREMONY_TIMEOUT};
@@ -425,7 +426,9 @@ impl Shared {
     fn admit(self: &Arc<Self>, stream: UnixStream) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_write_timeout(Some(self.options.write_timeout));
-        if !try_increment(&self.open_connections, self.limiter.max_connections()) {
+        if descriptors_low()
+            || !try_increment(&self.open_connections, self.limiter.max_connections())
+        {
             self.limiter.note_overflow(BusyScope::Connections);
             reject_connection(stream, "busy");
             return;

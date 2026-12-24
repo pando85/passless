@@ -39,6 +39,25 @@ is answered `busy` (the page sees `NotAllowedError`), never dropped: `max_concur
 (default 32), `max_requests_per_profile` (16), `max_requests_per_session` (8),
 `max_requests_per_connection` (8), each 1 to 1024.
 
+The control sockets have fixed limits. The administrative socket handles 48 requests at once. Of
+these, 16 are kept for revoking, locking, disabling, reloading, metrics and listing profiles and sessions:
+with 32 other requests under way, a further one is answered `busy`. Beyond 48, connections wait.
+Agents have connections of their own: 16 for each profile and 64 in all, and
+further ones wait. A connection that sends no request within 10 seconds (1 second on the
+administrative socket) is closed. Revoking a session or disabling a profile does not wait for the
+requests of agents: a browser launch under way is cancelled. A browser gets 500 ms to end by itself.
+Disabling a profile also closes the browsers that `agent-admin browser launch` started for it.
+
+A session launches one browser at a time, and a profile with `browser_scope = "profile"` one in all.
+A further request for a browser waits for that launch at most 40 seconds, and is then answered
+`busy`.
+
+A live session holds no connection, but each uses a process and some open files of the daemon. Close
+to the daemon's limit of open files (`LimitNOFILE`, 1024 in `passless-agent.service`) new sessions and
+browsers are refused as `busy` and agent connections wait: the rest is kept for administrative
+requests. For hundreds of sessions, raise the limit. `max_concurrent_sessions` bounds the sessions of
+a profile.
+
 `[agents.firecrawl]` lets agents read pages behind a sign-in as Markdown, through a Firecrawl server
 that receives the session cookies ([Reading signed-in pages](browser-tools.md#reading-signed-in-pages)).
 It is read by the MCP wrapper, on every call; a change of `sites` needs no restart.

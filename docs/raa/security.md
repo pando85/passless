@@ -142,9 +142,15 @@ Two logs, both in the volume:
   tool. Failures carry the `client` address. Repeated refusals are counted instead of written, so that nobody
   fills the volume with them: `suppressed` says how many. At 50 MiB (`audit_max_bytes`) the file becomes
   `gateway-audit.jsonl.1`, and so on up to `.3`: four files, 200 MiB. A log that was larger before an upgrade
-  is kept until the third rotation after its own. Older lines are deleted. Requests that succeed are not limited,
-  so one busy user can push out the lines of the others: to keep them all, collect [standard
-  output](#the-audit-on-standard-output) elsewhere.
+  is kept until the third rotation after its own. Older lines are deleted. Requests that reach the browser's MCP
+  server are not limited, so whoever has a token can push out all older lines, their own and those of others, with
+  many of them. Turn on [standard output](#the-audit-on-standard-output) and collect it elsewhere to keep them.
+
+  Some answers to a user with a valid token leave no line: 404 for a session that has ended, never existed or is
+  someone else's; 503 for too many or too large requests at once; 408 and 413; and 400, except for a message without a
+  method in a session. The [metrics](metrics.md) count them by status code, without the user. A connection that is
+  closed before its request has arrived leaves no line either, nor does the 503 at the
+  [limit of connections](../../tools/raa-gateway/README.md#connections), which can come before the token is checked.
 - **The daemon's**, `/data/agent-audit/`: hash-chained records of every policy decision, ceremony,
   browser lease and principal session ([audit](../agents/audit.md)). The gateway launches each
   session with the external principal `token:<token id>` (`oidc:<name>:<subject>` for [OIDC

@@ -23,8 +23,8 @@ use tokio::net::UnixStream;
 use tokio::time::Instant;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// How long after its last answer a silent daemon counts as dead. It accepts no connection during a
-/// browser launch, whose limits add up to about 85 s, while its other sessions go on.
+/// How long after its last answer a silent daemon counts as dead. Long, as the sessions it has may go
+/// on meanwhile.
 const DAEMON_SILENCE: Duration = Duration::from_secs(90);
 /// How long the token file may take to read.
 const TOKENS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -285,8 +285,16 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         // Killed: its socket file is still there.
         drop(listen(&path, 8));
-        let error = ask_daemon(&path).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        // A process that another test starts just now may still hold the socket, until its exec.
+        let mut asked = ask_daemon(&path).await;
+        for _ in 0..100 {
+            if asked.is_err() {
+                break;
+            }
+            tokio::time::sleep(TICK).await;
+            asked = ask_daemon(&path).await;
+        }
+        assert_eq!(asked.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[tokio::test]

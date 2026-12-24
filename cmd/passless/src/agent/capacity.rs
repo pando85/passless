@@ -51,6 +51,33 @@ impl BusyScope {
     }
 }
 
+/// File descriptors kept for the administrative socket and the audit log, so that both still work
+/// when sessions, browsers and connections have used up the rest.
+const RESERVED_DESCRIPTORS: u64 = 128;
+
+/// Whether only the reserve is left. What agents can cause without another bound (a session, a
+/// browser, a connection) is refused then.
+pub fn descriptors_low() -> bool {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: plain system calls; the descriptor is closed at once.
+    let next = unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) < 0 {
+            return false;
+        }
+        let fd = libc::open(c"/".as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+        if fd >= 0 {
+            libc::close(fd);
+        }
+        fd
+    };
+    // The kernel gives out the lowest free number, so all below it are in use.
+    let reserve = RESERVED_DESCRIPTORS.min(limit.rlim_cur / 4);
+    u64::try_from(next).map_or(true, |next| next >= limit.rlim_cur - reserve)
+}
+
 /// Concurrent requests carried by one sign-transport connection (the multiplexed `connectNative`
 /// connection of plan D2). Created once per accepted connection.
 #[derive(Debug, Default)]
