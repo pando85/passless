@@ -624,6 +624,8 @@ pub fn verify_public_key_matches(
 /// seed, so that it is the same each time until the TPM is cleared.
 ///
 /// It must be `fixedTPM` itself: the TPM refuses `fixedTPM` children under any other parent.
+/// `noDA` keeps it usable during a dictionary-attack lockout: its auth value is empty, so there is
+/// nothing to guess. Any change to this template gives another parent, and so loses all keys.
 fn create_device_primary(context: &mut Context) -> Result<KeyHandle> {
     let build_error = |e: tss_esapi::Error| {
         error!("Failed to build device primary template: {}", e);
@@ -637,6 +639,7 @@ fn create_device_primary(context: &mut Context) -> Result<KeyHandle> {
         .with_user_with_auth(true)
         .with_decrypt(true)
         .with_restricted(true)
+        .with_no_da(true)
         .build()
         .map_err(build_error)?;
 
@@ -679,6 +682,7 @@ fn build_signing_key_public(device_bound: bool) -> Result<Public> {
         .with_user_with_auth(true)
         .with_sign_encrypt(true)
         .with_restricted(false)
+        .with_no_da(device_bound)
         .build()
         .map_err(|e| {
             error!("Failed to build signing key attributes: {}", e);

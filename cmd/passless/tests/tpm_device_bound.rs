@@ -117,6 +117,7 @@ fn keys_are_fixed_to_the_tpm_and_work_without_provisioning() {
     assert!(attributes.fixed_tpm());
     assert!(attributes.fixed_parent());
     assert!(attributes.sensitive_data_origin());
+    assert!(attributes.no_da());
 
     assert_signs(&provider, &generated);
     // The parent is derived again, so a restarted daemon can use the key.
