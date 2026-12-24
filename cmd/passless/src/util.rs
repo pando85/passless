@@ -10,6 +10,16 @@ pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// Whether two secrets are equal, in a time that does not tell where they differ.
+#[cfg(any(feature = "agent", feature = "sync"))]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let byte = |bytes: &[u8], at: usize| bytes.get(at).copied().unwrap_or(0);
+    let longest = a.len().max(b.len());
+    (0..longest).fold(a.len() ^ b.len(), |differs, at| {
+        differs | usize::from(byte(a, at) ^ byte(b, at))
+    }) == 0
+}
+
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -376,6 +386,29 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::tempdir;
+
+    #[cfg(any(feature = "agent", feature = "sync"))]
+    #[test]
+    fn secrets_are_equal_only_if_all_of_them_is() {
+        for equal in [&b""[..], b"x", b"hello"] {
+            assert!(constant_time_eq(equal, equal));
+        }
+        // The lengths of the last two differ by more than a byte can hold.
+        let (short, long) = ([0; 43], [0; 299]);
+        for (a, b) in [
+            (&b"hello"[..], &b"world"[..]),
+            (b"hello", b"hellp"),
+            (b"hello", b"hell"),
+            (b"", b"x"),
+            (b"", b"\0"),
+            (&short, &long),
+        ] {
+            assert!(
+                !constant_time_eq(a, b) && !constant_time_eq(b, a),
+                "{a:?} {b:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_bytes_to_hex() {

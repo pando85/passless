@@ -34,6 +34,7 @@ use super::session::{
 };
 
 use crate::storage::{CredentialStorage, lowest_counter};
+use crate::util::constant_time_eq;
 
 use soft_fido2::CredentialKeyProvider;
 
@@ -252,17 +253,6 @@ pub fn verify_origin_context(
 
 fn normalize_rp_id(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
-}
-
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = if a.len() > b.len() { a.len() } else { b.len() };
-    let mut diff: usize = a.len() ^ b.len();
-    for i in 0..max_len {
-        let ab = if i < a.len() { a[i] } else { 0 };
-        let bb = if i < b.len() { b[i] } else { 0 };
-        diff |= (ab ^ bb) as usize;
-    }
-    diff == 0
 }
 
 pub fn generate_bearer_token() -> Result<String, String> {
@@ -2828,35 +2818,6 @@ pub(crate) mod tests {
     fn test_b64u_empty() {
         assert_eq!(b64u_encode(b""), "");
         assert_eq!(b64u_decode("").unwrap(), b"");
-    }
-
-    #[test]
-    fn test_constant_time_eq_equal() {
-        assert!(constant_time_eq(b"hello", b"hello"));
-    }
-
-    #[test]
-    fn test_constant_time_eq_not_equal() {
-        assert!(!constant_time_eq(b"hello", b"world"));
-    }
-
-    #[test]
-    fn test_constant_time_eq_different_length() {
-        assert!(!constant_time_eq(b"hello", b"hell"));
-    }
-
-    #[test]
-    fn test_constant_time_eq_43_vs_299_bytes() {
-        let a = vec![0u8; 43];
-        let b = vec![0u8; 299];
-        assert!(!constant_time_eq(&a, &b));
-    }
-
-    #[test]
-    fn test_constant_time_eq_empty_nonempty() {
-        assert!(!constant_time_eq(b"", b"x"));
-        assert!(!constant_time_eq(b"x", b""));
-        assert!(constant_time_eq(b"", b""));
     }
 
     #[test]

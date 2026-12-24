@@ -53,7 +53,9 @@ use super::capacity::{
 };
 use super::lock_order::{self, LockLevel};
 use super::session::{MAX_CEREMONY_TIMEOUT, MIN_TRANSPORT_CEREMONY_TIMEOUT};
-use super::sign::{BearerEntry, SignContextRegistry, constant_time_eq, dom_exception_name};
+use super::sign::{BearerEntry, SignContextRegistry, dom_exception_name};
+
+use crate::util::constant_time_eq;
 
 use self::frame::{FrameError, PROTOCOL_VERSION, WRITE_TIMEOUT, read_frame, write_frame};
 use self::readiness::HelloState;

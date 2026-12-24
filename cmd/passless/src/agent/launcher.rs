@@ -1,3 +1,5 @@
+use crate::util::constant_time_eq;
+
 use std::fmt;
 use std::fs;
 use std::io;
@@ -225,14 +227,6 @@ impl fmt::Display for LauncherError {
 }
 
 impl std::error::Error for LauncherError {}
-
-fn constant_time_eq(a: &[u8; CAPABILITY_BYTES], b: &[u8; CAPABILITY_BYTES]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..CAPABILITY_BYTES {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
-}
 
 pub fn read_peer_cred(fd: RawFd) -> Result<PeerCred, LauncherError> {
     PeerCred::from_fd(fd).map_err(|e| LauncherError::PeerCred {
@@ -1748,20 +1742,6 @@ mod tests {
         let a = SessionCapability::from_bytes(bytes_a);
         let b = SessionCapability::from_bytes(bytes_b);
         assert!(!a.verify(&b));
-    }
-
-    #[test]
-    fn test_constant_time_eq_identical() {
-        let a = [0x42u8; CAPABILITY_BYTES];
-        let b = [0x42u8; CAPABILITY_BYTES];
-        assert!(constant_time_eq(&a, &b));
-    }
-
-    #[test]
-    fn test_constant_time_eq_differ() {
-        let a = [0x00u8; CAPABILITY_BYTES];
-        let b = [0xFFu8; CAPABILITY_BYTES];
-        assert!(!constant_time_eq(&a, &b));
     }
 
     #[test]
