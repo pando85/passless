@@ -1,16 +1,18 @@
 //! The client, the login and the login page against a provider and a server on this machine.
 
 use super::client::{Client, Http, HttpAnswer, HttpRequest, failure};
-use super::files::{Files, LostLogin, Pins, Secret, Token};
+use super::files::{Action, Confirmed, Files, LostLogin, Pins, Request, Secret, Token};
 use super::login::{
     Attempt, Code, LOGIN_TIMEOUT, TokenError, account_in, discover, owner_in, refresh,
 };
 use super::page::{Desk, Desktop, browser_command, is_due};
 use super::remote::{Failure, Notice, Remote, Stop};
+use super::state::{StateFile, Status};
 use super::tests::{LISTED, passkey, settings, wait_for};
 use super::*;
 
-use crate::storage::unix_seconds;
+use crate::storage::local::LocalStorageAdapter;
+use crate::storage::{credential_ref, unix_seconds};
 
 use passless_core::sync::record::SyncRecordV1;
 use passless_core::sync::seal::ServerKey;
@@ -31,8 +33,6 @@ mod fake;
 /// A machine that is logged in at [`Fake`].
 struct Machine {
     fake: Fake,
-    /// It lasts as long as this.
-    #[allow(dead_code)]
     dir: tempfile::TempDir,
     config: SyncConfig,
     files: Files,
@@ -1130,4 +1130,125 @@ fn each_lost_login_has_a_button_of_its_own() {
         "{:?}",
         desktop.texts()
     );
+}
+
+// All of it, in the thread
+
+struct Running {
+    machine: Machine,
+    store: SharedStorage,
+    files: Files,
+}
+
+impl Running {
+    fn start(machine: Machine) -> Self {
+        let store = machine.dir.path().join("store");
+        let backend = BackendConfig::Local {
+            path: store.to_str().unwrap().to_string(),
+        };
+        let home = machine.dir.path().join("state");
+        let files = Files::new(state_dir(&home, &backend));
+        let token = machine.files.token().unwrap().unwrap();
+        let lock = files.lock().unwrap();
+        files.save_login(&machine.pins(), &token).unwrap();
+        drop(lock);
+        machine.fake.log();
+        let inner = Box::new(LocalStorageAdapter::new(store).unwrap());
+        // `share` has the desktop of the user, which tests must not touch.
+        let config = &machine.config;
+        let (store, dir) = share_with(inner, config, &backend, Some(&home), |files| {
+            let desk = Desk::new(
+                Box::new(TestDesktop::default()),
+                config.clone(),
+                files.clone(),
+            );
+            (Box::new(Client::new(config.clone(), files)), desk)
+        });
+        assert_eq!(dir.unwrap(), files.dir());
+        Self {
+            machine,
+            store,
+            files,
+        }
+    }
+
+    fn write(&self, id: u8) {
+        let mut store = lock_shared_storage(&self.store);
+        store.write(credential_ref(&passkey(id, LISTED))).unwrap();
+    }
+
+    fn copies(&self) -> usize {
+        self.machine.fake.state().copies.len()
+    }
+
+    fn ask(&self, action: Action) -> Option<String> {
+        let id = super::login::random();
+        let request = Request {
+            id: id.clone(),
+            action,
+        };
+        self.files.ask(&request).unwrap();
+        let mut error = None;
+        wait_for("answer", || {
+            let answer = self.files.answer().filter(|answer| answer.id == id);
+            error = answer.as_ref().and_then(|answer| answer.error.clone());
+            answer.is_some_and(|answer| answer.done)
+        });
+        error
+    }
+}
+
+#[test]
+fn a_passkey_is_sent_renamed_deleted_and_the_copies_go_with_the_logout() {
+    let running = Running::start(Machine::new());
+    running.write(1);
+    running.write(2);
+    wait_for("copies", || running.copies() == 2);
+    lock_shared_storage(&running.store).delete(&[1; 4]).unwrap();
+    wait_for("deletion", || running.copies() == 1);
+    assert_eq!(
+        running.ask(Action::Now {
+            confirmed: Confirmed::default()
+        }),
+        None
+    );
+    let state = StateFile::read(running.files.dir()).unwrap();
+    assert_eq!(state.items[&key(2)].status, Status::Sent);
+    assert!(state.last_success.is_some() && state.stopped.is_none());
+
+    let logout = Action::Logout {
+        delete_copies: true,
+    };
+    assert_eq!(running.ask(logout), None);
+    assert_eq!(running.copies(), 0);
+    assert!(running.files.pins().unwrap().is_none());
+    // Nothing is remembered or sent after it.
+    running.write(3);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(running.copies(), 0);
+    let state = StateFile::read(running.files.dir()).unwrap();
+    assert!(state.items.is_empty());
+}
+
+#[test]
+fn a_command_hears_why_nothing_is_sent() {
+    let machine = Machine::new();
+    machine.fake.state().refresh_tokens.clear();
+    let running = Running::start(machine);
+    running.write(1);
+    wait_for("stop", || {
+        let state = StateFile::read(running.files.dir()).unwrap();
+        state.stopped == Some(Stop::LoginLost)
+    });
+    let why = running
+        .ask(Action::Now {
+            confirmed: Confirmed::default(),
+        })
+        .unwrap();
+    assert!(why.contains("passless sync login"), "{why}");
+    // The mark waits for the next login.
+    running.machine.log_in("second");
+    let token = running.machine.files.token().unwrap().unwrap();
+    running.files.save_token(&token).unwrap();
+    wait_for("copy", || running.copies() == 1);
 }

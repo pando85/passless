@@ -125,6 +125,11 @@ impl SyncReader for PassReader {
             Credential::from_bytes(&decrypted.plaintext).map_err(|e| format!("{e:?}"))?;
         Ok((credential.to_soft_fido2(), stamp))
     }
+
+    fn locked_file(&self, rp_id: &str, id: &[u8]) -> Option<PathBuf> {
+        let rp_id = rp_id.parse::<ValidatedRpId>().ok()?;
+        Some(get_credential_path(&self.credentials, &rp_id, id, "gpg"))
+    }
 }
 
 #[cfg(test)]

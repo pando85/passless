@@ -1,5 +1,7 @@
-use super::engine::Notice;
+use super::files::{Action, Confirmed, Endpoints, Files, Pins, Request, Secret, Token};
 use super::observe::Event;
+use super::page::{Desk, Desktop};
+use super::remote::{Failure, Notice, Page, Stop};
 use super::state::{Item, Mark, State, Status};
 use super::*;
 
@@ -8,13 +10,15 @@ use crate::storage::local::tests::credential;
 use crate::storage::{CredentialFilter, credential_ref};
 
 use passless_core::AppConfig;
-use passless_core::sync::{decode_id, encode_id};
+use passless_core::sync::record::SyncRecordV1;
+use passless_core::sync::{PublicKey, SyncError, decode_id, encode_id};
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -53,16 +57,32 @@ struct Server {
     /// Do what is asked, but do not answer.
     mute: bool,
     refuse: Option<SyncError>,
+    /// Answers nothing but this.
+    stop: Option<Stop>,
+    /// The answer to the check of the server, with the first page of its list.
+    list_stop: Option<Stop>,
+    /// The method that Vault does not allow.
+    forbids: Option<&'static str>,
+    /// How long each answer takes.
+    slow: Duration,
+    /// Copies that did not come through the sync, for example of an agent.
+    unmarked: BTreeSet<String>,
+    /// The time that it saw last in a record.
+    sealed_at: u64,
+    /// How many copies fit on a page, if not 64.
+    page: Option<usize>,
+    /// The page after this ID gets no answer.
+    page_fails: Option<String>,
+    /// How many requests the gateway counted.
+    requests: u32,
     /// How often it was asked for its list since [`World::log`].
     lists: u32,
     /// The passkey that it never answers for.
     stuck: Option<String>,
     /// Copies that its list lacks.
     unlisted: BTreeSet<String>,
-    /// Copies without the mark that they came through the sync.
-    unmarked: BTreeSet<String>,
-    /// The time that it saw last in a record.
-    sealed_at: u64,
+    /// Why the provider does not end a login.
+    not_ended: Option<String>,
 }
 
 /// The server as one machine reaches it.
@@ -70,22 +90,62 @@ struct Server {
 struct Link {
     server: Arc<Mutex<Server>>,
     pc: usize,
+    pins: Arc<Mutex<Option<Box<Pins>>>>,
+    /// [`Self::pins`] as the thread knows them.
+    known: Option<Box<Pins>>,
+}
+
+pub(super) fn pins() -> Pins {
+    let config = settings(&[]);
+    Pins {
+        server: config.server,
+        issuer: config.issuer,
+        client_id: config.client_id,
+        store: "profile:alice".to_string(),
+        key: PublicKey {
+            id: "1".to_string(),
+            public: String::new(),
+        },
+        endpoints: Endpoints {
+            authorization: "https://login.example.org/authorize".to_string(),
+            token: "https://login.example.org/token".to_string(),
+            revocation: None,
+            userinfo: None,
+        },
+    }
 }
 
 impl Link {
+    fn new(server: &Arc<Mutex<Server>>, pc: usize) -> Self {
+        let pins = Some(Box::new(pins()));
+        Self {
+            server: server.clone(),
+            pc,
+            known: pins.clone(),
+            pins: Arc::new(Mutex::new(pins)),
+        }
+    }
+
     fn change(
-        &self,
+        &mut self,
         method: &'static str,
         id: &str,
         apply: impl FnOnce(&mut Server),
-    ) -> Result<(), SyncError> {
+    ) -> Result<(), Failure> {
         crash_point();
         let mut server = self.server.lock().unwrap();
+        server.requests += 1;
         if server.down || server.stuck.as_deref() == Some(id) {
-            return Err(SyncError::Unavailable);
+            return Err(Failure::Later(None));
+        }
+        if let Some(why) = &server.stop {
+            return Err(Failure::Stopped(why.clone()));
+        }
+        if server.forbids == Some(method) {
+            return Err(Failure::Stopped(Stop::Unauthorized));
         }
         if let Some(why) = server.refuse {
-            return Err(why);
+            return Err(Failure::Refused(why));
         }
         apply(&mut server);
         server.log.push((self.pc, method, id.to_string()));
@@ -93,46 +153,82 @@ impl Link {
         drop(server);
         crash_point();
         if mute {
-            return Err(SyncError::Unavailable);
+            return Err(Failure::Later(None));
         }
         Ok(())
     }
 }
 
 impl Remote for Link {
-    fn list(&mut self) -> Result<BTreeMap<String, bool>, SyncError> {
+    fn list(&mut self, after: Option<&str>) -> Result<Page, Failure> {
         let mut server = self.server.lock().unwrap();
-        server.lists += 1;
+        // The first page comes with the information about the server.
+        let requests = 1 + u32::from(after.is_none());
+        server.lists += requests - 1;
+        server.requests += requests;
+        std::thread::sleep(server.slow);
         if server.down || server.mute {
-            return Err(SyncError::Unavailable);
+            return Err(Failure::Later(None));
         }
-        let ids = server.copies.keys();
-        let ids = ids.filter(|id| !server.unlisted.contains(*id));
-        Ok(ids
-            .map(|id| (id.clone(), !server.unmarked.contains(id)))
-            .collect())
-    }
-
-    fn put(&mut self, id: &str, record: SyncRecordV1) -> Result<(), SyncError> {
-        let sealed_at = record.sealed_at();
-        let name = record.into_credential(decode_id(id).unwrap()).user.name;
-        self.change("PUT", id, |server| {
-            server.copies.insert(id.to_string(), name.unwrap());
-            server.unmarked.remove(id);
-            server.sealed_at = sealed_at;
+        if let Some(why) = &server.stop {
+            return Err(Failure::Stopped(why.clone()));
+        }
+        if let Some(why) = server.list_stop.as_ref().filter(|_| after.is_none()) {
+            return Err(Failure::Stopped(why.clone()));
+        }
+        if server.page_fails.is_some() && after.map(str::to_string) == server.page_fails {
+            return Err(Failure::Later(Some(MINUTE)));
+        }
+        let is_listed = |id: &&String| {
+            !server.unlisted.contains(*id) && after.is_none_or(|after| id.as_str() > after)
+        };
+        let listed: Vec<_> = server.copies.keys().filter(is_listed).collect();
+        let size = server.page.unwrap_or(64);
+        let next = listed.get(size - 1).filter(|_| listed.len() > size);
+        let copies = listed.iter().take(size);
+        let copies = copies.map(|id| (id.to_string(), !server.unmarked.contains(*id)));
+        Ok(Page {
+            copies: copies.collect(),
+            next: next.map(|id| id.to_string()),
+            ahead: after.is_none().then_some(0),
         })
     }
 
-    fn delete(&mut self, id: &str, _rp_id: &str) -> Result<(), SyncError> {
+    fn put(&mut self, id: &str, record: SyncRecordV1) -> Result<(), Failure> {
+        let sealed_at = record.sealed_at();
+        let name = record.into_credential(decode_id(id).unwrap()).user.name;
+        self.change("PUT", id, |server| {
+            server.sealed_at = sealed_at;
+            server.unmarked.remove(id);
+            server.copies.insert(id.to_string(), name.unwrap());
+        })
+    }
+
+    fn delete(&mut self, id: &str, _rp_id: &str) -> Result<(), Failure> {
         {
             let server = self.server.lock().unwrap();
             if !server.down && server.unmarked.contains(id) {
-                return Err(SyncError::NotSynced);
+                return Err(Failure::Refused(SyncError::NotSynced));
             }
         }
         self.change("DELETE", id, |server| {
             server.copies.remove(id);
         })
+    }
+
+    fn pinned(&self) -> Option<&Pins> {
+        self.known.as_deref()
+    }
+
+    fn reload(&mut self) -> bool {
+        let known = self.pins.lock().unwrap().clone();
+        std::mem::replace(&mut self.known, known) != self.known
+    }
+
+    fn log_out(&mut self) -> Result<Option<String>, String> {
+        *self.pins.lock().unwrap() = None;
+        self.known = None;
+        Ok(self.server.lock().unwrap().not_ended.clone())
     }
 }
 
@@ -185,10 +281,7 @@ impl Pc {
         let open = Box::new(move || {
             Box::new(LocalStorageAdapter::new(dir.clone()).unwrap()) as Box<dyn CredentialStorage>
         });
-        let link = Link {
-            server: server.clone(),
-            pc,
-        };
+        let link = Link::new(server, pc);
         Self::with_store(root, backend, open, link)
     }
 
@@ -229,7 +322,16 @@ impl Pc {
         let weak = Arc::downgrade(&store);
         let take =
             Box::new(move |id: &[u8]| lock_shared_storage(&*weak.upgrade()?).take_written(id));
-        let mut engine = Engine::new(sites, reader, take, Box::new(link.clone()), file, state);
+        let config = config.clone();
+        let mut engine = Engine::new(
+            config,
+            sites,
+            reader,
+            take,
+            Box::new(link.clone()),
+            file,
+            state,
+        );
         let _ = engine.scan();
         engine.notices.clear();
         (store, events, engine)
@@ -330,22 +432,13 @@ impl Pc {
         fs::read_to_string(dir.join("items.json")).unwrap_or_default()
     }
 
-    /// The user confirms the deletions they were shown, and that lost copies were deleted on purpose.
     fn confirm(&mut self, ids: &BTreeSet<String>) {
-        let state = &mut self.engine.state;
-        for id in ids {
-            let Some(item) = state.items.get_mut(id) else {
-                continue;
-            };
-            if state.lost.remove(id) {
-                (item.status, item.mark) = (Status::Gone, None);
-            } else if item.status == Status::Held {
-                item.mark = Some(Mark::Deleted);
-                if !self.config.sites.contains(&item.rp) {
-                    item.status = Status::Withdrawn;
-                }
-            }
-        }
+        // The user says yes to all that they are shown.
+        let (lost, held) = ids
+            .iter()
+            .cloned()
+            .partition(|id| self.engine.state.lost.contains(id));
+        self.engine.confirm(&Confirmed { lost, held }, self.now);
     }
 
     fn held(&self) -> BTreeSet<String> {
@@ -396,7 +489,7 @@ impl World {
         for id in 1..=count {
             pc.write(&passkey(id, LISTED));
         }
-        pc.run(MINUTE);
+        pc.run(MINUTE.max(Duration::from_secs(2) * u32::from(count)));
         assert_eq!(self.copies(), (1..=count).map(key).collect());
         self.log();
         pc
@@ -573,8 +666,8 @@ fn a_deletion_is_sent_although_the_list_lacks_the_copy() {
     pc.run(MINUTE);
     world.log();
     pc.list(&[LISTED]);
-    // It is marked by one comparison, and the next one is before the request.
-    assert!(pc.run_until_crash(2, MINUTE));
+    // The new list is saved, one comparison marks it, and the next one is before the request.
+    assert!(pc.run_until_crash(3, MINUTE));
     pc.restart();
     assert_eq!(pc.item(4).unwrap().mark, Some(Mark::Deleted));
     world.server().unlisted = [key(4)].into();
@@ -624,20 +717,16 @@ fn a_refused_passkey_is_sent_again_after_a_change_or_a_restart() {
 }
 
 #[test]
-fn a_busy_server_is_asked_again() {
-    use SyncError::{Busy, Clock, Expired, Unavailable};
-    for why in [Busy, Clock, Expired, Unavailable] {
-        let world = World::new();
-        let mut pc = world.pc(0);
-        world.server().refuse = Some(why);
-        pc.write(&passkey(1, LISTED));
-        pc.run(MINUTE);
-        world.server().refuse = None;
-        pc.run(MINUTE * 20);
-        assert_eq!(world.copies().len(), 1);
-        // The record is made anew for each try.
-        assert!(world.server().sealed_at > CLOCK + 60);
-    }
+fn the_record_is_made_anew_for_each_try() {
+    let world = World::new();
+    let mut pc = world.pc(0);
+    world.server().stuck = Some(key(1));
+    pc.write(&passkey(1, LISTED));
+    pc.run(MINUTE);
+    world.server().stuck = None;
+    pc.run(MINUTE * 20);
+    assert_eq!(world.copies().len(), 1);
+    assert!(world.server().sealed_at >= CLOCK + 60);
 }
 
 /// Such as one that an agent registered: it may have no second copy.
@@ -1027,6 +1116,91 @@ fn another_store_has_no_records_of_this_one() {
     assert_ne!(state_dir(home, &local("/store")), state_dir(home, &pass));
 }
 
+/// "It was deleted there on purpose, so do not send it again" is not "delete it there".
+#[test]
+fn a_yes_to_one_question_is_none_to_the_other() {
+    let world = World::new();
+    let mut pc = world.synced(5);
+    let copies = std::mem::take(&mut world.server().copies);
+    pc.run(DAY);
+    let shown = Confirmed {
+        lost: pc.engine.state.lost.iter().cloned().collect(),
+        held: Vec::new(),
+    };
+    assert_eq!(shown.lost.len(), 5);
+    // While the question waits, the data of the server is back, and Git removes a file.
+    world.server().copies = copies.clone();
+    fs::remove_file(pc.file(1, LISTED)).unwrap();
+    pc.run(DAY);
+    assert_eq!(pc.held(), [key(1)].into());
+    pc.engine.confirm(&shown, pc.now);
+    pc.run(DAY);
+    assert!(world.log().is_empty() && pc.held() == [key(1)].into());
+
+    // The other way round.
+    let shown = Confirmed {
+        lost: Vec::new(),
+        held: vec![key(2)],
+    };
+    world.server().copies.clear();
+    pc.run(DAY);
+    assert!(pc.engine.state.lost.contains(&key(2)));
+    pc.engine.confirm(&shown, pc.now);
+    assert!(pc.engine.state.lost.contains(&key(2)));
+    world.server().copies = copies;
+    pc.run(DAY);
+    assert_eq!(world.log(), []);
+}
+
+/// The server that answered had no data, or gets an old backup.
+#[test]
+fn a_deleted_passkey_that_is_back_at_the_server_is_told() {
+    let world = World::new();
+    let mut pc = world.synced(5);
+    let copies = world.server().copies.clone();
+    for id in [1, 2, 3] {
+        pc.delete(id);
+    }
+    pc.run(MINUTE);
+    assert_eq!(world.log().len(), 3);
+    pc.restart();
+    world.server().copies = copies.clone();
+    // This one is an agent's now, and this one was put back here.
+    world.server().unmarked.insert(key(2));
+    pc.write(&passkey(3, LISTED));
+    pc.run(DAY);
+    assert_eq!(pc.held(), [key(1)].into());
+    assert_eq!(pc.engine.notices, [Notice::Held(1)], "told once");
+    assert_eq!(
+        (pc.status(3), pc.engine.state.unknown),
+        (Some(Status::Sent), 0)
+    );
+    let deleted = |pc: &Pc| pc.engine.state.deleted.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(deleted(&pc), [key(1), key(2)]);
+
+    world.log();
+    pc.confirm(&[key(1)].into());
+    pc.run(DAY);
+    assert_eq!(world.log(), [(0, "DELETE", key(1))]);
+    // Also the second time.
+    world.server().copies = copies;
+    pc.engine.notices.clear();
+    pc.run(DAY);
+    assert_eq!(pc.engine.notices, [Notice::Held(1)]);
+
+    // The memory has an end.
+    let state = &mut pc.engine.state;
+    let now = 200 * 24 * 3600;
+    state.deleted.clear();
+    for n in 0..600u64 {
+        state.remember_deletion(&n.to_string(), LISTED.to_string(), now + n);
+    }
+    assert_eq!(state.deleted.len(), 512);
+    assert!(!state.deleted.contains_key("87") && state.deleted.contains_key("88"));
+    state.forget_old_deletions(now + 88 + 180 * 24 * 3600);
+    assert_eq!(state.deleted.len(), 511);
+}
+
 #[test]
 fn a_server_without_most_copies_stops_the_sync() {
     let world = World::new();
@@ -1238,6 +1412,690 @@ fn nothing_is_requested_that_is_not_on_disk() {
     assert_eq!(world.log().len(), 2);
 }
 
+// The mark of the sync at the server
+
+/// An older passless at the server signs in for an agent, and writes the passkey without the mark.
+#[test]
+fn a_copy_that_lost_its_mark_is_sent_again_and_can_be_deleted_then() {
+    let world = World::new();
+    let mut pc = world.synced(3);
+    world.server().unmarked.insert(key(1));
+    // An agent registered this one.
+    world.server().copies.insert(key(9), "agent".to_string());
+    world.server().unmarked.insert(key(9));
+    pc.run(DAY);
+    assert_eq!(world.log(), [(0, "PUT", key(1))]);
+    pc.delete(1);
+    pc.run(DAY);
+    assert_eq!(world.log(), [(0, "DELETE", key(1))]);
+    assert!(pc.engine.notices.is_empty(), "{:?}", pc.engine.notices);
+    assert_eq!(pc.engine.state.not_synced, 1);
+}
+
+#[test]
+fn the_user_is_told_of_a_copy_that_the_server_does_not_delete() {
+    let world = World::new();
+    let mut pc = world.synced(5);
+    world.server().unmarked.extend([1, 2].map(key));
+    pc.delete(1);
+    pc.delete(2);
+    pc.run(MINUTE);
+    assert_eq!(pc.engine.notices, [Notice::NotDeleted(2)]);
+    let text = pc.engine.notices[0].to_string();
+    for part in [
+        "Passkeys are still at the server (2)",
+        "vault kv metadata delete",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    pc.engine.notices.clear();
+    // Neither asked for again nor shown as a deletion that waits.
+    pc.run(DAY);
+    assert!(pc.engine.notices.is_empty());
+    assert!(pc.item(1).is_none() && pc.item(2).is_none());
+    let deletions = world.log().into_iter().filter(|(_, m, _)| *m == "DELETE");
+    assert_eq!(deletions.count(), 0, "no request worked");
+    assert!(world.copies().is_superset(&[1, 2].map(key).into()));
+}
+
+// The login and what stops the sync
+
+fn stopped(why: Stop, deletions: usize) -> Notice {
+    Notice::Stopped { why, deletions }
+}
+
+#[test]
+fn nothing_is_remembered_before_the_first_login() {
+    let world = World::new();
+    let mut pc = world.pc(0);
+    *pc.link.pins.lock().unwrap() = None;
+    pc.link.known = None;
+    pc.restart();
+    pc.write(&passkey(1, LISTED));
+    pc.run(DAY);
+    assert!(!pc.state_text().contains(LISTED));
+    assert_eq!(world.server().lists, 0);
+    assert!(world.log().is_empty());
+
+    *pc.link.pins.lock().unwrap() = Some(Box::new(pins()));
+    assert!(pc.log_in());
+    pc.run(MINUTE);
+    assert_eq!(world.log(), [(0, "PUT", key(1))]);
+}
+
+#[test]
+fn a_lost_login_is_told_once_and_each_day_while_a_deletion_waits() {
+    let world = World::new();
+    let mut pc = world.synced(2);
+    world.server().stop = Some(Stop::LoginLost);
+    pc.rename(1, "bob");
+    pc.run(DAY * 3);
+    assert_eq!(pc.engine.notices, [stopped(Stop::LoginLost, 0)]);
+    assert_eq!(pc.engine.state.stopped, Some(Stop::LoginLost));
+    pc.delete(2);
+    pc.run(DAY * 3);
+    let daily = &pc.engine.notices[1..];
+    assert!((3..=4).contains(&daily.len()), "{daily:?}");
+    assert!(daily.iter().all(|n| *n == stopped(Stop::LoginLost, 1)));
+
+    world.server().stop = None;
+    pc.run(DAY);
+    assert!(world.log().is_empty(), "only a login can help");
+    pc.log_in();
+    pc.run(MINUTE);
+    assert_eq!(world.log(), [(0, "DELETE", key(2)), (0, "PUT", key(1))]);
+    assert_eq!(pc.engine.state.stopped, None);
+}
+
+#[test]
+fn a_stop_that_ends_by_itself_is_looked_at_again() {
+    for (why, soon) in [
+        (Stop::Clock { ahead: 3600 }, true),
+        (Stop::Off, true),
+        (Stop::Unauthorized, true),
+        (Stop::KeyChanged, false),
+        (Stop::OtherStore, false),
+        (Stop::Version, false),
+        (Stop::CounterMode, false),
+    ] {
+        let world = World::new();
+        let mut pc = world.synced(1);
+        world.server().stop = Some(why.clone());
+        pc.rename(1, "bob");
+        pc.run(MINUTE * 40);
+        assert_eq!(pc.engine.notices, [stopped(why.clone(), 0)], "told once");
+        world.server().stop = None;
+        pc.run(MINUTE * 16);
+        assert_eq!(world.name(1).unwrap() == "bob", soon, "{why}");
+        pc.run(DAY);
+        assert_eq!(world.name(1).unwrap(), "bob", "{why}");
+        assert_eq!(pc.engine.state.stopped, None);
+    }
+}
+
+#[test]
+fn what_vault_forbids_is_told_once_and_holds_up_nothing_else() {
+    for method in ["DELETE", "PUT"] {
+        let world = World::new();
+        let mut pc = world.synced(4);
+        world.server().forbids = Some(method);
+        pc.delete(1);
+        pc.rename(2, "bob");
+        pc.rename(3, "bob");
+        pc.run(MINUTE * 40);
+        let allowed: &[_] = match method {
+            "DELETE" => &[(0, "PUT", key(2)), (0, "PUT", key(3))],
+            _ => &[(0, "DELETE", key(1))],
+        };
+        assert_eq!(world.log(), allowed);
+        pc.run(DAY * 3);
+        // A deletion that waits is told each day, and nothing else twice.
+        let told = pc.engine.notices.len();
+        assert!(
+            if method == "PUT" {
+                told == 1
+            } else {
+                told <= 4
+            },
+            "{told}"
+        );
+        let text = pc.engine.notices[0].to_string();
+        assert!(text.contains("Vault whether the policy"), "{text}");
+
+        world.server().forbids = None;
+        pc.run(DAY);
+        assert_eq!(pc.engine.state.stopped, None);
+        assert!(world.copies().len() == 3 && pc.status(2) == Some(Status::Sent));
+        // It is told again if it comes back.
+        world.server().forbids = Some("PUT");
+        pc.engine.notices.clear();
+        pc.rename(4, "carol");
+        pc.run(DAY);
+        assert_eq!(pc.engine.notices, [stopped(Stop::Unauthorized, 0)]);
+    }
+}
+
+#[test]
+fn many_deletions_that_vault_forbids_hold_up_a_change_no_longer_than_one() {
+    let world = World::new();
+    let mut pc = world.synced(20);
+    world.server().forbids = Some("DELETE");
+    for id in 1..=19 {
+        pc.delete(id);
+    }
+    pc.rename(20, "bob");
+    pc.run(MINUTE * 20);
+    assert_eq!(world.log(), [(0, "PUT", key(20))]);
+    // All of them go when they may.
+    world.server().forbids = None;
+    pc.run(DAY);
+    assert_eq!(world.copies(), [key(20)].into());
+}
+
+#[test]
+fn a_wait_counts_from_the_end_of_the_request() {
+    let world = World::new();
+    let mut pc = world.synced(3);
+    let first = world.copies().into_iter().next();
+    {
+        let mut server = world.server();
+        server.slow = Duration::from_millis(300);
+        server.page = Some(1);
+        // "Retry-After: 60"
+        server.page_fails = first;
+    }
+    pc.restart();
+    while pc.engine.failures() == 0 {
+        pc.now = pc.engine.due(pc.now).max(pc.now);
+        pc.engine.work(pc.now, CLOCK);
+    }
+    // The clock of this test stood still during the request.
+    let least = MINUTE + Duration::from_millis(300);
+    assert!(pc.engine.due(pc.now) >= pc.now + least);
+}
+
+/// The clock of the thread stands still while the machine sleeps.
+#[test]
+fn the_time_that_the_machine_slept_counts() {
+    let world = World::new();
+    let mut pc = world.synced(1);
+    world.server().lists = 0;
+    pc.engine.wake(Duration::from_millis(5), pc.now);
+    pc.run(MINUTE);
+    assert_eq!(world.server().lists, 0);
+    pc.engine.wake(DAY, pc.now);
+    pc.run(MINUTE);
+    assert_eq!(world.server().lists, 1);
+
+    world.server().stop = Some(Stop::KeyChanged);
+    pc.engine.wake(DAY, pc.now);
+    pc.run(MINUTE);
+    world.server().stop = None;
+    pc.engine.wake(DAY, pc.now);
+    pc.run(MINUTE);
+    assert_eq!(pc.engine.state.stopped, None);
+}
+
+#[test]
+fn a_long_outage_is_told_once() {
+    let world = World::new();
+    let mut pc = world.synced(1);
+    world.server().down = true;
+    pc.rename(1, "bob");
+    pc.run(DAY - MINUTE * 30);
+    assert!(pc.engine.notices.is_empty());
+    pc.run(DAY * 3);
+    assert_eq!(pc.engine.notices, [Notice::LongOutage]);
+    world.server().down = false;
+    pc.run(MINUTE * 20);
+    assert_eq!(world.name(1).unwrap(), "bob");
+}
+
+#[test]
+fn a_new_server_or_a_longer_list_is_told_once() {
+    let world = World::new();
+    let mut pc = world.pc(0);
+    let mut told = |sites: &[&str], change: fn(&mut Pins)| {
+        if let Some(pins) = pc.link.pins.lock().unwrap().as_mut() {
+            change(pins);
+        }
+        pc.link.known = pc.link.pins.lock().unwrap().clone();
+        pc.config = settings(sites);
+        let before = pc.engine.state.destination.clone();
+        // It forgets what is told at the start.
+        pc.restart();
+        pc.engine.state.destination = before;
+        pc.engine.take_login(pc.now);
+        pc.engine.work(pc.now, CLOCK);
+        let is_told = |notice: &Notice| matches!(notice, Notice::Destination(_));
+        pc.engine.notices.iter().any(is_told)
+    };
+    assert!(!told(&[LISTED], |_| {}));
+    assert!(told(&[LISTED, LATER], |_| {}));
+    assert!(!told(&[LISTED], |_| {}));
+    assert!(told(&["*"], |_| {}));
+    assert!(told(&["*"], |pins| pins.key.id = "2".to_string()));
+    assert!(told(&["*"], |pins| pins.server = "https://b.example".to_string()));
+    assert!(!told(&["*"], |_| {}));
+}
+
+/// Let the machine work second by second, with the limit of the gateway: 20 requests at once, and then
+/// one a second.
+fn run_within_the_limit(world: &World, pc: &mut Pc, seconds: u32) {
+    let mut allowed: i64 = 20;
+    world.server().requests = 0;
+    for _ in 0..seconds {
+        pc.run(Duration::from_secs(1));
+        let made = std::mem::take(&mut world.server().requests);
+        allowed = (allowed + 1).min(20) - i64::from(made);
+        // Room for what the user does meanwhile, for example `sync login`.
+        assert!(allowed >= 10, "{allowed}");
+    }
+}
+
+#[test]
+fn many_passkeys_are_sent_without_too_many_requests() {
+    let world = World::new();
+    let mut pc = world.pc(0);
+    for id in 0..200 {
+        pc.write(&passkey(id, LISTED));
+    }
+    pc.restart();
+    run_within_the_limit(&world, &mut pc, 600);
+    assert_eq!(world.copies().len(), 200);
+}
+
+// A list of many pages
+
+/// Answers with a page, or not at all, as the test says.
+struct Script<F>(F, Pins);
+
+impl<F: FnMut() -> Result<Page, Failure> + Send> Remote for Script<F> {
+    fn list(&mut self, _after: Option<&str>) -> Result<Page, Failure> {
+        (self.0)()
+    }
+
+    fn put(&mut self, _id: &str, _record: SyncRecordV1) -> Result<(), Failure> {
+        (self.0)().map(drop)
+    }
+
+    fn delete(&mut self, _id: &str, _rp_id: &str) -> Result<(), Failure> {
+        (self.0)().map(drop)
+    }
+
+    fn pinned(&self) -> Option<&Pins> {
+        Some(&self.1)
+    }
+
+    fn reload(&mut self) -> bool {
+        false
+    }
+
+    fn log_out(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
+/// A server whose store is slow sends one copy on each page.
+#[test]
+fn a_list_of_short_pages_is_complete_before_anything_is_compared() {
+    let world = World::new();
+    let mut pc = world.synced(100);
+    {
+        let mut server = world.server();
+        server.page = Some(1);
+        server.copies.remove(&key(70));
+        server.unmarked.insert(key(80));
+    }
+    fs::remove_file(pc.file(90, LISTED)).unwrap();
+    pc.restart();
+    let before = pc.engine.state.items.clone();
+    run_within_the_limit(&world, &mut pc, 90);
+    assert_eq!(pc.engine.state.items, before, "the list is not complete");
+    assert!(world.log().is_empty());
+    // It looks a second time before it asks about the missing one.
+    run_within_the_limit(&world, &mut pc, 300);
+    assert_eq!(pc.status(70), Some(Status::Gone));
+    assert_eq!(pc.held(), [key(90)].into());
+    assert_eq!(world.log(), [(0, "PUT", key(80))]);
+    assert_eq!(pc.engine.notices, [Notice::Held(1)]);
+}
+
+/// The sync sends 512 at most, but agents can register more.
+#[test]
+fn a_list_with_many_copies_of_agents_is_complete_too() {
+    let world = World::new();
+    let mut pc = world.synced(1);
+    let agents = (0..4000u32).map(|id| encode_id(&id.to_be_bytes()));
+    world.server().unmarked.extend(agents.clone());
+    let copies = agents.map(|id| (id, "agent".to_string()));
+    world.server().copies.extend(copies);
+    pc.restart();
+    run_within_the_limit(&world, &mut pc, 90);
+    assert_eq!(pc.engine.state.not_synced, 4000);
+    assert_eq!(world.server().lists, 1);
+    assert!(pc.engine.notices.is_empty() && world.log().is_empty());
+}
+
+#[test]
+fn a_page_without_an_answer_is_no_reason_to_change_anything() {
+    let world = World::new();
+    let mut pc = world.synced(20);
+    world.server().page = Some(3);
+    let middle = world.copies().into_iter().nth(8).unwrap();
+    world.server().page_fails = Some(middle);
+    pc.restart();
+    let before = pc.engine.state.items.clone();
+    pc.run(Duration::from_secs(10));
+    assert_eq!(pc.engine.failures(), 1);
+    // Not sooner than the server said.
+    world.server().requests = 0;
+    pc.run(Duration::from_secs(50));
+    assert_eq!(world.server().requests, 0);
+    pc.run(MINUTE * 5);
+    assert_eq!(pc.engine.state.items, before);
+    assert!(world.log().is_empty() && pc.engine.notices.is_empty());
+    // It goes on from there.
+    let lists = world.server().lists;
+    world.server().page_fails = None;
+    pc.run(MINUTE * 16);
+    assert_eq!(world.server().lists, lists);
+    assert!(pc.engine.state.last_success.is_some() && pc.engine.notices.is_empty());
+    assert!(
+        pc.engine
+            .state
+            .items
+            .values()
+            .all(|item| item.status == Status::Sent)
+    );
+
+    // Much later it starts again from the first page.
+    let middle = world.copies().into_iter().nth(8).unwrap();
+    world.server().page_fails = Some(middle);
+    pc.restart();
+    pc.run(MINUTE * 50);
+    assert!(world.server().lists > lists + 1);
+}
+
+#[test]
+fn what_changes_while_the_list_comes_is_sent_and_is_not_missing_then() {
+    let world = World::new();
+    let mut pc = world.synced(60);
+    world.server().page = Some(1);
+    pc.restart();
+    pc.run(Duration::from_secs(20));
+    // The page of the first one came already.
+    pc.write(&passkey(0, LISTED));
+    pc.write(&passkey(200, LISTED));
+    pc.rename(1, "bob");
+    pc.delete(2);
+    let last = world.copies().into_iter().next_back().unwrap();
+    let last = decode_id(&last).unwrap()[0];
+    pc.delete(last);
+    pc.run(Duration::from_secs(10));
+    // Before the last page.
+    assert_eq!(world.log().len(), 5);
+    pc.run(MINUTE * 5);
+    assert!(world.log().is_empty() && pc.engine.notices.is_empty());
+    for id in [0, 1, 200] {
+        assert_eq!(pc.status(id), Some(Status::Sent), "{id}");
+    }
+    assert!(pc.item(2).is_none() && pc.item(last).is_none());
+
+    // One that gets no answer does not hold up the list.
+    world.server().stuck = Some(key(1));
+    pc.rename(1, "carol");
+    pc.take_events();
+    let success = pc.engine.state.last_success.take();
+    assert!(success.is_some());
+    pc.restart();
+    world.server().copies.remove(&key(3));
+    pc.run(DAY);
+    assert_eq!(pc.status(3), Some(Status::Gone));
+}
+
+#[test]
+fn a_list_without_an_end_is_given_up() {
+    /// The IDs that it lists, and what comes next.
+    type Next = fn(usize) -> (Vec<String>, String);
+
+    let empty_and_on: Next = |n| (Vec::new(), format!("{n:08}"));
+    let many: Next = |n| {
+        let ids = (0..60).map(|id| format!("{n:04}{id:04}"));
+        (ids.collect(), format!("{n:08}"))
+    };
+    let same: Next = |_| (Vec::new(), "AAAA".to_string());
+    let back: Next = |n| (Vec::new(), format!("{:08}", 9000 - n));
+    for (next, pages) in [(empty_and_on, 4097), (many, 69), (same, 2), (back, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStorageAdapter::new(dir.path().join("store")).unwrap();
+        let (file, state) = StateFile::open(dir.path().join("state")).unwrap();
+        let config = settings(&[LISTED]);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let list = move || {
+            let (ids, next) = next(count.fetch_add(1, Ordering::SeqCst) + 1);
+            Ok(Page {
+                copies: ids.into_iter().map(|id| (id, true)).collect(),
+                next: Some(next),
+                ahead: None,
+            })
+        };
+        let mut engine = Engine::new(
+            config.clone(),
+            Arc::new(Sites::new(&config)),
+            store.sync_reader().unwrap(),
+            Box::new(|_| None),
+            Box::new(Script(list, pins())),
+            file,
+            state,
+        );
+        engine.notices.clear();
+        let mut now = Instant::now();
+        while engine.notices.is_empty() {
+            now = engine.due(now).max(now);
+            engine.work(now, CLOCK);
+            assert!(asked.load(Ordering::SeqCst) <= pages, "{pages}");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), pages);
+        // One notice, and then it leaves the server alone for hours.
+        assert_eq!(engine.notices, [stopped(Stop::List, 0)]);
+        assert!(engine.due(now) > now + MINUTE * 60 * 5);
+    }
+}
+
+// The commands
+
+impl Pc {
+    fn log_in(&mut self) -> bool {
+        let pins = self.link.pins.lock().unwrap().clone();
+        self.link.known = pins;
+        // The engine has a link of its own.
+        let changed = self.engine.reload();
+        self.engine.take_login(self.now);
+        changed
+    }
+
+    fn ask(&mut self, action: Action) -> Option<String> {
+        let id = "1".to_string();
+        self.take_events();
+        self.engine.take_request(Request { id, action }, self.now);
+        for _ in 0..1000 {
+            let answer = self.engine.progress(self.now).unwrap();
+            if answer.done {
+                return answer.error;
+            }
+            self.run(Duration::from_secs(1));
+        }
+        panic!("the request does not end");
+    }
+}
+
+#[test]
+fn resend_sends_what_is_gone_from_the_server() {
+    let world = World::new();
+    let mut pc = world.synced(6);
+    for id in [1, 2] {
+        world.server().copies.remove(&key(id));
+    }
+    pc.run(DAY);
+    assert_eq!(pc.status(1), Some(Status::Gone));
+    let site = Some(LATER.to_string());
+    assert_eq!(pc.ask(Action::Resend { site }), None);
+    assert!(world.log().is_empty(), "another site");
+    fs::remove_file(pc.file(2, LISTED)).unwrap();
+    let site = Some(LISTED.to_string());
+    assert_eq!(pc.ask(Action::Resend { site }), None);
+    assert_eq!(world.log(), [(0, "PUT", key(1))]);
+
+    // After the server lost its data. The first page alone does not say how much is missing.
+    world.server().copies.clear();
+    pc.run(DAY);
+    assert!(!pc.engine.state.lost.is_empty());
+    let others = (100..104).map(|id| (key(id), "agent".to_string()));
+    world.server().copies.extend(others);
+    world.server().page = Some(1);
+    let lists = world.server().lists;
+    let now = Action::Now {
+        confirmed: Confirmed::default(),
+    };
+    assert_eq!(pc.ask(now), None);
+    assert_eq!(pc.engine.state.unknown, 4, "the whole list");
+    assert_eq!(world.server().lists, lists + 1);
+    world.server().page = None;
+    (100..104).for_each(|id| drop(world.server().copies.remove(&key(id))));
+    assert_eq!(pc.ask(Action::Resend { site: None }), None);
+    assert_eq!(world.copies().len(), 5);
+}
+
+#[test]
+fn now_sends_at_once_and_also_what_was_refused() {
+    let world = World::new();
+    let mut pc = world.synced(1);
+    world.server().refuse = Some(SyncError::TooMany);
+    pc.rename(1, "bob");
+    pc.run(MINUTE);
+    assert!(matches!(pc.status(1), Some(Status::Refused(_))));
+    world.server().refuse = None;
+    let now = || Action::Now {
+        confirmed: Confirmed::default(),
+    };
+    assert_eq!(pc.ask(now()), None);
+    assert_eq!(world.name(1).unwrap(), "bob");
+
+    world.server().down = true;
+    assert!(pc.ask(now()).unwrap().contains("no answer"));
+    world.server().down = false;
+    world.server().stop = Some(Stop::KeyChanged);
+    assert_eq!(pc.ask(now()), Some(Stop::KeyChanged.to_string()));
+    // Only a login helps, so it does not even ask.
+    world.server().stop = Some(Stop::LoginLost);
+    pc.ask(now());
+    let lists = world.server().lists;
+    assert_eq!(pc.ask(now()), Some(Stop::LoginLost.to_string()));
+    assert_eq!(world.server().lists, lists);
+}
+
+#[test]
+fn a_logout_leaves_the_copies_or_deletes_them_across_a_restart() {
+    let world = World::new();
+    let mut pc = world.synced(3);
+    let logout = |delete_copies| Action::Logout { delete_copies };
+    assert_eq!(pc.ask(logout(false)), None);
+    assert!(world.log().is_empty() && world.copies().len() == 3);
+    assert_eq!(pc.state_text(), "");
+    pc.rename(1, "bob");
+    pc.run(DAY);
+    assert!(world.log().is_empty() && !pc.state_text().contains(LISTED));
+    assert_eq!(pc.engine.notices, [], "the user knows it");
+
+    let world = World::new();
+    let mut pc = world.synced(4);
+    world.server().unmarked.insert(key(4));
+    pc.rename(1, "bob");
+    pc.take_events();
+    let id = "1".to_string();
+    let action = logout(true);
+    pc.engine.take_request(Request { id, action }, pc.now);
+    world.server().not_ended = Some("it answered 503".to_string());
+    // It looks at the server first.
+    pc.run(Duration::from_millis(2500));
+    assert_eq!(world.log().len(), 1);
+    pc.write(&passkey(5, LISTED));
+    pc.restart();
+    pc.write(&passkey(6, LISTED));
+    pc.run(MINUTE);
+    // Of the new ones nothing was sent, so there is nothing to delete.
+    assert_eq!(world.log(), [(0, "DELETE", key(2)), (0, "DELETE", key(3))]);
+    assert_eq!(world.copies(), [key(4)].into());
+    assert_eq!(pc.engine.notices, [Notice::NotDeleted(1)]);
+    assert!(pc.link.pins.lock().unwrap().is_none());
+    // The passkeys themselves stay.
+    assert!(pc.file(1, LISTED).exists());
+    // No command waited for the end of this login, and the next login is another one.
+    *pc.link.pins.lock().unwrap() = Some(Box::new(pins()));
+    assert!(pc.log_in());
+    let (id, action) = ("2".to_string(), Action::Hello { read: false });
+    pc.engine.take_request(Request { id, action }, pc.now);
+    pc.engine.progress(pc.now);
+    let (id, action) = ("3".to_string(), Action::Resend { site: None });
+    pc.engine.take_request(Request { id, action }, pc.now);
+    assert_eq!(pc.engine.progress(pc.now).unwrap().not_ended, None);
+
+    // Of another store for the user nothing is deleted, whether that is known already or not.
+    for is_known in [true, false] {
+        let world = World::new();
+        let mut pc = world.synced(2);
+        world.server().stop = Some(Stop::OtherStore);
+        if is_known {
+            pc.rename(1, "bob");
+            pc.run(MINUTE);
+        }
+        let error = pc.ask(logout(true)).unwrap();
+        assert!(error.contains("another store"), "{error}");
+        assert_eq!(pc.engine.state.leaving, !is_known);
+        // Deletions do not look at the store.
+        world.server().stop = None;
+        world.server().list_stop = Some(Stop::OtherStore);
+        pc.run(DAY);
+        assert_eq!(world.copies().len(), 2);
+    }
+
+    // It cannot delete them without a login.
+    let world = World::new();
+    let mut pc = world.synced(1);
+    world.server().stop = Some(Stop::LoginLost);
+    pc.rename(1, "bob");
+    pc.run(MINUTE);
+    assert!(pc.ask(logout(true)).unwrap().contains("cannot be deleted"));
+    assert_eq!(pc.ask(logout(false)), None);
+}
+
+/// Also the copy of a passkey that was deleted here before the logout.
+#[test]
+fn a_logout_that_lost_its_login_deletes_all_copies_after_the_next_one() {
+    let world = World::new();
+    let mut pc = world.synced(3);
+    world.server().down = true;
+    pc.delete(1);
+    pc.take_events();
+    let (id, delete_copies) = ("1".to_string(), true);
+    let action = Action::Logout { delete_copies };
+    pc.engine.take_request(Request { id, action }, pc.now);
+    {
+        let mut server = world.server();
+        (server.down, server.stop) = (false, Some(Stop::LoginLost));
+    }
+    pc.run(DAY);
+    assert_eq!(world.copies().len(), 3);
+    pc.restart();
+    world.server().stop = None;
+    pc.log_in();
+    pc.run(DAY);
+    assert!(world.copies().is_empty());
+    assert!(pc.link.pins.lock().unwrap().is_none());
+}
+
 // The user never waits, and the store works as before
 
 pub(super) fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -1248,28 +2106,20 @@ pub(super) fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Tells when it is asked, and never answers.
-struct Hanging(Sender<()>, Receiver<()>);
+/// What a user without a desktop has.
+struct NoDesktop;
 
-impl Hanging {
-    fn hang<T>(&self) -> Result<T, SyncError> {
-        let _ = self.0.send(());
-        let _ = self.1.recv();
-        Err(SyncError::Unavailable)
-    }
-}
-
-impl Remote for Hanging {
-    fn list(&mut self) -> Result<BTreeMap<String, bool>, SyncError> {
-        self.hang()
+impl Desktop for NoDesktop {
+    fn is_visible(&self) -> bool {
+        false
     }
 
-    fn put(&mut self, _id: &str, _record: SyncRecordV1) -> Result<(), SyncError> {
-        self.hang()
+    fn open(&self, _url: &str) -> Result<(), String> {
+        Err("no desktop".to_string())
     }
 
-    fn delete(&mut self, _id: &str, _rp_id: &str) -> Result<(), SyncError> {
-        self.hang()
+    fn show(&self, _text: &str, _: Option<&dyn Fn() -> bool>) -> Result<bool, String> {
+        Err("no desktop".to_string())
     }
 }
 
@@ -1282,10 +2132,20 @@ fn nobody_waits_for_a_server_that_hangs() {
     };
     let inner = Box::new(LocalStorageAdapter::new(store).unwrap());
     let (asked, is_asked) = channel();
-    let (answer, answers) = channel();
-    let remote = Box::new(Hanging(asked, answers));
+    let (answer, answers) = channel::<()>();
+    let hang = move || {
+        let _ = asked.send(());
+        let _ = answers.recv();
+        Err(Failure::Later(None))
+    };
+    let remote = Box::new(Script(hang, pins()));
     let config = settings(&[LISTED]);
-    let (store, sync_dir) = share_with(inner, &config, &backend, Some(dir.path()), remote);
+    let (store, sync_dir) = share_with(inner, &config, &backend, Some(dir.path()), |files| {
+        (
+            remote,
+            Desk::new(Box::new(NoDesktop), config.clone(), files),
+        )
+    });
     assert!(sync_dir.is_some());
     let write = |id| {
         let passkey = passkey(id, LISTED);
@@ -1330,6 +2190,14 @@ fn the_store_of_both_start_paths_tells_the_sync() {
     drop(store);
 
     config.sync = Some(settings(&[LISTED]));
+    let files = Files::new(state_dir(&home, &backend));
+    let token = Token {
+        login: "1".to_string(),
+        refresh: Secret::new("token".to_string()),
+    };
+    let lock = files.lock().unwrap();
+    files.save_login(&pins(), &token).unwrap();
+    drop(lock);
     let store = open(&config).unwrap();
     let items = store.sync_dir.unwrap().join("items.json");
     let mut storage = lock_shared_storage(&store.storage);
@@ -1342,6 +2210,56 @@ fn the_store_of_both_start_paths_tells_the_sync() {
     wait_for("mark of the deletion", || {
         fs::read_to_string(&items).is_ok_and(|text| text.contains("deleted"))
     });
+}
+
+/// Tells the test what it shows.
+struct Shown(Sender<String>);
+
+impl Desktop for Shown {
+    fn is_visible(&self) -> bool {
+        true
+    }
+
+    fn open(&self, _url: &str) -> Result<(), String> {
+        Err("no page".to_string())
+    }
+
+    fn show(&self, text: &str, _: Option<&dyn Fn() -> bool>) -> Result<bool, String> {
+        let _ = self.0.send(text.to_string());
+        Ok(false)
+    }
+}
+
+#[test]
+fn a_state_that_cannot_be_read_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let backend = BackendConfig::Local {
+        path: store.to_str().unwrap().to_string(),
+    };
+    let state = state_dir(dir.path(), &backend);
+    let mut dirs = fs::DirBuilder::new();
+    dirs.recursive(true).mode(0o700).create(&state).unwrap();
+    // Of a newer version.
+    fs::write(state.join("items.json"), r#"{"v":2,"items":{}}"#).unwrap();
+    let config = settings(&[LISTED]);
+    let inner = Box::new(LocalStorageAdapter::new(store).unwrap());
+    let (show, shown) = channel();
+    let server = Arc::default();
+    let (_, sync_dir) = share_with(inner, &config, &backend, Some(dir.path()), |files| {
+        let desk = Desk::new(Box::new(Shown(show)), config.clone(), files);
+        (Box::new(Link::new(&server, 0)), desk)
+    });
+    assert!(sync_dir.is_none());
+    let text = shown.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(
+        text.contains("not synced") && text.contains("version 2"),
+        "{text}"
+    );
+    assert!(
+        shown.recv_timeout(Duration::from_millis(300)).is_err(),
+        "once"
+    );
 }
 
 #[test]
@@ -1435,10 +2353,7 @@ fn a_locked_password_store_is_synced_from_memory_or_after_the_next_sign_in() {
         );
         Box::new(adapter.unwrap()) as Box<dyn CredentialStorage>
     });
-    let link = Link {
-        server: world.server.clone(),
-        pc: 0,
-    };
+    let link = Link::new(&world.server, 0);
     let mut pc = Pc::with_store(root, backend, open, link);
     fs::write(bin.join("locked"), "").unwrap();
     let fetched = store_path.join(".git/FETCH_HEAD");
@@ -1511,9 +2426,38 @@ fn a_locked_password_store_is_synced_from_memory_or_after_the_next_sign_in() {
         .filter(|line| line.contains("--list-packets"))
         .count();
     assert_eq!(after, before);
+    // `sync now` may use it, but it ends when nobody touches it.
+    fs::write(bin.join("locked"), "").unwrap();
+    assert_eq!(
+        pc.ask(Action::Now {
+            confirmed: Confirmed::default()
+        }),
+        None
+    );
+    assert_ne!(world.name(3).unwrap(), "bob");
+    fs::remove_file(bin.join("locked")).unwrap();
+    assert_eq!(
+        pc.ask(Action::Now {
+            confirmed: Confirmed::default()
+        }),
+        None
+    );
+    assert_eq!(world.name(3).unwrap(), "bob");
+    // Afterwards the card is left alone again.
+    world.server().down = true;
+    pc.rename(3, "carol");
+    pc.run(MINUTE);
+    world.server().down = false;
+    let decrypted = || {
+        let is_reader = |line: &&str| line.contains("--decrypt") && line.contains("error");
+        asked().lines().filter(is_reader).count()
+    };
+    let before = decrypted();
+    pc.run(DAY);
+    assert_eq!(decrypted(), before);
     fs::remove_file(bin.join("card")).unwrap();
     pc.run(DAY);
-    assert_eq!(world.name(3).unwrap(), "bob");
+    assert_eq!(world.name(3).unwrap(), "carol");
 
     // Closed: neither compared nor deleted, and no notice.
     let coffin = store_path.join(".coffin");

@@ -293,6 +293,11 @@ pub trait SyncReader: Send {
         id: &[u8],
         card: bool,
     ) -> std::result::Result<(soft_fido2::Credential, Stamp), ReadError>;
+
+    /// The file of a credential, if GnuPG may have to ask the user before it opens it.
+    fn locked_file(&self, _rp_id: &str, _id: &[u8]) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Trait defining the storage interface for credentials

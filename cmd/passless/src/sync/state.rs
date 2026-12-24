@@ -249,10 +249,6 @@ impl StateFile {
         }
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.0
-    }
-
     /// After a crash the file is the old or the new one.
     pub fn save(&self, state: &State) -> std::io::Result<()> {
         #[cfg(test)]

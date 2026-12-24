@@ -92,6 +92,20 @@ pub fn compare(
             state.items.insert(id.clone(), Item::new(file.rp.clone()));
         }
     }
+
+    state.deleted.retain(|id, _| !local.contains_key(id));
+    for (id, deletion) in &state.deleted {
+        // Back at the server: with its old data, or from another machine that still has the passkey.
+        if server.get(id) == Some(&true) && !state.items.contains_key(id) {
+            let item = Item {
+                status: Status::Held,
+                copy: true,
+                ..Item::new(deletion.rp.clone())
+            };
+            state.items.insert(id.clone(), item);
+            outcome.held += 1;
+        }
+    }
     outcome
 }
 
