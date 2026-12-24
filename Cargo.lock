@@ -2956,9 +2956,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2"
-version = "0.22.1"
+version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d70ae525261e76f3ac885d5f1c7acf133092506e550442da62d1b7d9ee136a0"
+checksum = "e691283e80db9eb171c5571d1e00acbb99e154cccff91c9dbd7882d37cfdaff8"
 dependencies = [
  "aes",
  "cbc",
@@ -2982,9 +2982,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2-crypto"
-version = "0.22.1"
+version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68746096f51f539758096ad892fd2d64560ba5decc48dfeeb44f601d08082b96"
+checksum = "927697bbf014f0eb9fb312ccf3ac9fe1c966937ece2bbc2c4dfead969b9f1e14"
 dependencies = [
  "aes",
  "cbc",
@@ -3003,9 +3003,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2-ctap"
-version = "0.22.1"
+version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddf7a4ae794a1384d8c2889e2623b8a273393639d78fc8fbd2a2ae05f1200d7e"
+checksum = "ee972a24c15fed6edee0f37d3f67975449102088d4336b00c8bf455081e61f19"
 dependencies = [
  "cbor4ii",
  "hkdf",
@@ -3023,9 +3023,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2-transport"
-version = "0.22.1"
+version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac9fc7063fc4204d0a4583319bde6e7993a10ed2ca3fcbe499068a9e472acbd2"
+checksum = "a239aa634d5ce37c536a456b104ccafbd37c03fb9da0c9ffa4f0efbaab0972ea"
 dependencies = [
  "hex",
  "hidapi",
