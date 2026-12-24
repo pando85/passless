@@ -702,11 +702,6 @@ fn run() -> Result<()> {
             },
             #[cfg(feature = "sync")]
             Commands::Sync { action } => commands::sync::dispatch(action),
-            // `passless-core` has it for `agent` too.
-            #[cfg(all(feature = "agent", not(feature = "sync")))]
-            Commands::Sync { .. } => Err(Error::Config(
-                "this passless was built without the `sync` feature".to_string(),
-            )),
             #[cfg(feature = "agent")]
             Commands::AgentAdmin { output, action } => {
                 commands::agent_admin::dispatch_admin(*output, action)
@@ -721,6 +716,13 @@ fn run() -> Result<()> {
             } => commands::agent::dispatch(profile.as_deref(), *output, action),
             #[cfg(feature = "tpm")]
             Commands::Tpm { action } => commands::tpm::dispatch(action),
+            // `passless-core` can have `Commands::Sync` when this crate lacks `sync`: `agent` and
+            // `raa-gateway`, in the same build, turn it on there.
+            #[cfg(not(feature = "sync"))]
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Config(
+                "this passless was built without the `sync` feature".to_string(),
+            )),
         };
     }
 
