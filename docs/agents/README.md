@@ -33,7 +33,7 @@ application-level authorization proxy.
   [registration testing](../AGENT_REGISTRATION_TESTING.md).
 - [ADR 0014](../decisions/0014-agent-delegation.md): the design and its security invariants.
 - [Remote agent access](../raa/README.md): the container, `raa-gateway` and Caddy, for MCP clients on
-  other machines.
+  other machines, and its [architecture](../raa/architecture.md).
 
 ## Two identity modes
 

@@ -10,7 +10,8 @@ agent --passless_scrape(url)--> raa-gateway --> passless agent mcp --cookies of 
       <-------- Markdown -----------------------------------------------------------------
 ```
 
-Agents need nothing new: same URL, same token, one more tool in the list.
+Agents need nothing new: same URL, same token, one more tool in the list. As a diagram:
+[architecture](architecture.md#reading-a-signed-in-page-with-firecrawl).
 
 ## Set up
 

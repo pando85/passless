@@ -2,6 +2,7 @@
 
 The gateway is an MCP server over Streamable HTTP at `https://<RAA_DOMAIN>/mcp`, authenticated with
 `Authorization: Bearer <token>`. Create one token per client ([deploy](deploy.md#tokens)).
+What happens behind that address: [architecture](architecture.md).
 
 ## Claude Code
 

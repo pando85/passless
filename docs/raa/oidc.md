@@ -12,7 +12,8 @@ MCP client --user's access token--> MCP gateway --same token--> raa-gateway --> 
 
 The MCP gateway handles the OAuth login. `raa-gateway` does not trust it for identity: it checks every
 token again (signature, issuer, audience, lifetime, scope) and ignores headers such as
-`X-Forwarded-User`. Static tokens keep working beside it.
+`X-Forwarded-User`. Static tokens keep working beside it. Step by step, as a diagram:
+[a login, and the way of the token](architecture.md#a-login-and-the-way-of-the-token).
 
 ## Set up
 

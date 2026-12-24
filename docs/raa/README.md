@@ -13,6 +13,8 @@ MCP client --HTTPS, bearer token--> Caddy --HTTP--> raa-gateway --> passless age
                                                                     (one per session)      passless daemon
 ```
 
+How the parts work together, with diagrams: [architecture](architecture.md).
+
 1. [Deploy](deploy.md): compose, DNS and TLS, the `pass` backend's secrets, upgrades, backups.
 2. [Clients](clients.md): Claude Code and other MCP clients, Playwright or chrome-devtools per token.
 3. [Security](security.md): the trust boundary, what a token grants, revocation, the audit trail,
