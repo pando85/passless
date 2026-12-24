@@ -1215,6 +1215,35 @@ impl PrincipalSession {
         None
     }
 
+    /// Kill the process without waiting for its end, which dropping the session does. `false` if
+    /// the pid is no longer the session's.
+    pub fn kill(&self) -> bool {
+        let pid = self.child.id() as i32;
+
+        if let Some(ref pidfd) = self.pidfd {
+            try_pidfd_send_signal(pidfd, libc::SIGKILL);
+            true
+        } else if verify_process_identity(
+            pid,
+            &self.proc_root,
+            self.identity.start_time,
+            &self.identity.cgroup_path,
+        ) {
+            if Self::verify_leader_and_pgid(pid, &self.proc_root) {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            } else {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     fn verify_leader_and_pgid(pid: i32, proc_root: &Path) -> bool {
         let stat_path = proc_root.join(format!("{}/stat", pid));
         let content = match fs::read_to_string(&stat_path) {
@@ -1240,32 +1269,7 @@ impl PrincipalSession {
 
 impl Drop for PrincipalSession {
     fn drop(&mut self) {
-        let pid = self.child.id() as i32;
-
-        let verified = if let Some(ref pidfd) = self.pidfd {
-            try_pidfd_send_signal(pidfd, libc::SIGKILL);
-            true
-        } else if verify_process_identity(
-            pid,
-            &self.proc_root,
-            self.identity.start_time,
-            &self.identity.cgroup_path,
-        ) {
-            if Self::verify_leader_and_pgid(pid, &self.proc_root) {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            } else {
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-            true
-        } else {
-            false
-        };
-
-        if verified {
+        if self.kill() {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             loop {
                 match self.child.try_wait() {
@@ -1310,7 +1314,10 @@ pub fn spawn_principal(config: SpawnConfig) -> Result<PrincipalSession, Launcher
         });
     }
     let parent_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let child_fd = fds[1];
+    // The child has its own copy (`pre_exec`). This one is kept until the capability is sent, so
+    // that a command that ends at once does not fail its launch, and is then closed.
+    let child_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let child_fd = child_end.as_raw_fd();
 
     let capability = SessionCapability::generate();
 
@@ -1348,7 +1355,8 @@ pub fn spawn_principal(config: SpawnConfig) -> Result<PrincipalSession, Launcher
         });
     }
 
-    let child = cmd.spawn().map_err(|e| LauncherError::SpawnFailed {
+    // Not from this request's thread, whose end would send the child its parent-death signal.
+    let child = spawn_on_launcher_thread(cmd).map_err(|e| LauncherError::SpawnFailed {
         detail: format!("exec {} failed: {}", config.program.display(), e),
     })?;
 
@@ -1395,6 +1403,7 @@ pub fn spawn_principal(config: SpawnConfig) -> Result<PrincipalSession, Launcher
     send_capability(parent_fd.as_raw_fd(), &capability).inspect_err(|_e| {
         kill_verified_process_group(child_pid);
     })?;
+    drop(child_end);
 
     let identity = PeerIdentity::new(
         actual_uid,

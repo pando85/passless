@@ -219,6 +219,7 @@ chrome-devtools = ["navigate_page"]
             )
             .env("RAA_GATEWAY_AUTH_BACKOFF_AFTER", "4")
             .env("RAA_GATEWAY_MAX_SESSIONS", "7")
+            .env("RAA_GATEWAY_MAX_CONNECTIONS", "99")
             .env(
                 "RAA_GATEWAY_ALLOW_TOOLS",
                 "take_snapshot,playwright:browser_click",
@@ -235,6 +236,7 @@ chrome-devtools = ["navigate_page"]
     assert_eq!(merged["idle_timeout"].as_integer(), Some(333));
     assert_eq!(merged["max_sessions_per_token"].as_integer(), Some(3));
     assert_eq!(merged["max_sessions"].as_integer(), Some(7));
+    assert_eq!(merged["max_connections"].as_integer(), Some(99));
     assert_eq!(merged["with_access_tool"].as_bool(), Some(false));
     assert_eq!(merged["audit_max_bytes"].as_integer(), Some(3_000_000));
     assert_eq!(merged["audit_stdout"].as_bool(), Some(false));
@@ -768,4 +770,174 @@ fn a_hanging_identity_provider_does_not_delay_the_exit() {
     child.wait().unwrap();
     // A fetch may take 5 seconds.
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// `serve` on a free port, as a process that may have `soft` files open and raise that to `hard`.
+struct Limited {
+    child: Child,
+    stderr: BufReader<std::process::ChildStderr>,
+    log: String,
+    addr: String,
+}
+
+impl Limited {
+    fn start(dir: &Path, passless: &Path, (soft, hard): (u64, u64), args: &[&str]) -> Self {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = gateway();
+        command
+            .args(["serve", "--listen", "127.0.0.1:0", "--tokens"])
+            .arg(dir.join("tokens.toml"))
+            .arg("--passless")
+            .arg(passless)
+            .args(args)
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("RUST_LOG_STYLE", "never")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: setrlimit(2) is async-signal-safe and reads the valid struct it is given.
+        unsafe {
+            command.pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: soft,
+                    rlim_max: hard,
+                };
+                match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut limited = Self {
+            child,
+            stderr,
+            log: String::new(),
+            addr: String::new(),
+        };
+        while limited.addr.is_empty() {
+            let mut line = String::new();
+            let read = limited.stderr.read_line(&mut line).unwrap();
+            assert_ne!(read, 0, "{}", limited.log);
+            limited.log += &line;
+            if let Some((_, rest)) = line.split_once("listening on http://") {
+                limited.addr = rest.trim_end().strip_suffix("/mcp").unwrap().to_string();
+            }
+        }
+        limited
+    }
+
+    fn answer(&self, request: &str) -> String {
+        let mut stream = TcpStream::connect(&self.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    }
+}
+
+/// Not left behind when the test fails.
+impl Drop for Limited {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// More idle connections than the gateway may have open files, and it still answers.
+#[test]
+fn idle_connections_do_not_use_up_the_open_files() {
+    const OPEN_FILES: u64 = 256;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tokens.toml"), "").unwrap();
+    let limits = (OPEN_FILES, OPEN_FILES);
+    let sessions = ["--max-sessions", "4"];
+    let gateway = Limited::start(dir.path(), Path::new("/bin/false"), limits, &sessions);
+    let log = &gateway.log;
+    assert!(log.contains("at most 88 connections"), "{log}");
+    let idle: Vec<_> = (0..OPEN_FILES + 100)
+        .map(|_| TcpStream::connect(&gateway.addr).unwrap())
+        .collect();
+    for (request, expected) in [
+        ("GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n", "HTTP/1.1 200"),
+        (
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer x\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 401",
+        ),
+    ] {
+        let answer = gateway.answer(request);
+        assert!(answer.starts_with(expected), "{answer}");
+    }
+    let files = std::fs::read_dir(format!("/proc/{}/fd", gateway.child.id()));
+    // Closed to others since the gateway cannot be dumped; root may look.
+    if let Ok(files) = files {
+        assert!(files.count() < 88 + 64);
+    }
+    drop(idle);
+}
+
+/// The gateway uses all the files it may have open; what it starts gets the limit that it was given.
+#[test]
+fn the_limit_on_open_files_is_raised_for_the_gateway_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let script = "#!/bin/sh\necho \"$2 $(ulimit -Sn)\" >> \"${0%/*}/log\"\nexit 1\n";
+    std::fs::write(&source, script).unwrap();
+    let passless = dir.path().join("passless");
+    // By another process: a file that is written here may be open in what another test starts just then,
+    // and could not be run.
+    let installed = Command::new("install")
+        .args(["-m", "700"])
+        .args([&source, &passless])
+        .status();
+    assert!(installed.unwrap().success());
+    let created = gateway()
+        .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
+        .arg(dir.path().join("tokens.toml"))
+        .env("RAA_GATEWAY_PASSLESS", "/bin/false")
+        .output()
+        .unwrap();
+    let token = String::from_utf8(created.stdout).unwrap();
+    let sessions = ["--max-sessions", "4"];
+    let gateway = Limited::start(dir.path(), &passless, (256, 1024), &sessions);
+    let log = &gateway.log;
+    assert!(log.contains("at most 472 connections"), "{log}");
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let answer = gateway.answer(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+        token.trim(),
+        body.len()
+    ));
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    let limits = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert_eq!(limits, "profile 256\nmcp 256\n");
+}
+
+/// It says so once, goes on, and still stops at once.
+#[test]
+fn a_gateway_without_open_files_does_not_fill_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tokens.toml"), "").unwrap();
+    let connections = ["--max-connections", "1000"];
+    let passless = Path::new("/bin/false");
+    let mut gateway = Limited::start(dir.path(), passless, (40, 40), &connections);
+    let _idle: Vec<_> = (0..60)
+        .map(|_| TcpStream::connect(&gateway.addr).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(3500));
+    let stopping = std::time::Instant::now();
+    // SAFETY: kill(2) on our own child's pid; it has no memory effects.
+    unsafe {
+        libc::kill(gateway.child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let mut log = String::new();
+    gateway.stderr.read_to_string(&mut log).unwrap();
+    assert!(gateway.child.wait().unwrap().success(), "{log}");
+    assert!(stopping.elapsed() < Duration::from_secs(5), "{log}");
+    let failed = log.matches("cannot accept connections").count();
+    assert_eq!(failed, 1, "{log}");
 }

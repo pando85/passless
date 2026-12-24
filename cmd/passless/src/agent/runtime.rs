@@ -31,13 +31,20 @@ use super::audit_events::{
     PrincipalLaunchBuilder, ProfileCreateBuilder, ProfileFailBuilder, RevokeReason, StopReason,
 };
 use super::backend::CredentialBackendHandle;
-use super::browser::{BrowserConfig, BrowserProcessManager, Clock, SystemClock};
+use super::browser::{
+    BrowserConfig, BrowserLease, BrowserProcessManager, Clock, StopTimeouts, SystemClock,
+    await_interception, clean_up_lease, stop_browsers,
+};
+use super::capacity::{decrement, descriptors_low, try_increment};
 use super::escalation::{
     EscalationDeps, EscalationService, HeadlessPrompter, Prompter, StoreGrantWriter,
     UnavailablePrompter,
 };
 use super::granted_rules::GrantedRulesStore;
-use super::ipc::{AdminHandler, IpcServer, PrincipalHandler, ProfileAccess, RuntimeDir};
+use super::ipc::{
+    ADMIN_CONNECTIONS, AdminHandler, IpcServer, PendingWait, PrincipalHandler, ProfileAccess,
+    RuntimeDir,
+};
 use super::launcher::{
     PrincipalSession, SessionCapability, SpawnConfig, dup_fd_cloexec, spawn_principal,
     verify_process_ancestry,
@@ -54,12 +61,30 @@ use crate::storage::CredentialStorage;
 mod browser_ensure;
 mod gates;
 mod interception;
+mod launches;
 mod pre_request;
 
-pub(crate) const MAX_WORKERS: usize = 16;
+/// Connections of all principal sockets handled at once; the administrative socket has its own
+/// ([`ADMIN_CONNECTIONS`]). A request can keep one as long as it waits (a browser launch, an
+/// approval), a live session keeps none.
+const PRINCIPAL_CONNECTIONS: usize = 64;
+/// How many of them one profile may use.
+pub(crate) const PRINCIPAL_CONNECTIONS_PER_PROFILE: usize = 16;
+/// `WaitPrincipal` requests waiting at once: one for each `passless agent run`. Beyond it they are
+/// told to wait again, which they do at once: more than the sessions a daemon has files for by default.
+const MAX_PENDING_WAITS: usize = 1024;
 const MAX_COMPLETED_SESSIONS: usize = 256;
 const COMPLETED_SESSION_TTL: Duration = Duration::from_secs(600);
-const WAIT_PRINCIPAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Connections accepted from one socket before it is the next one's turn.
+const ACCEPTS_PER_SOCKET: usize = 8;
+/// How often the runtime looks for connections, ended sessions and expired leases.
+const LOOP_INTERVAL: Duration = Duration::from_millis(50);
+/// The same after the administrative socket had a full share of connections, so more may wait: each
+/// `passless agent run` asks once a second, and hundreds of them would keep its queue full. Not for
+/// agents, which could make the daemon work without pause, and not with [`HURRY_BELOW`] requests
+/// under way: these take longer, as launches do, and more of them would be refused.
+const BUSY_INTERVAL: Duration = Duration::from_millis(5);
+const HURRY_BELOW: usize = 8;
 const TERMINATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct RuntimeStartParams<'a> {
@@ -162,6 +187,30 @@ fn build_escalation_service(
     })
 }
 
+/// Refuses a session or a browser of a disabled profile.
+fn require_enabled(profile_id: &ProfileId, profile: &ProfileRuntime) -> Result<(), ProtocolError> {
+    if profile.enabled.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    Err(ProtocolError::new(
+        ErrorCode::Forbidden,
+        format!("profile '{profile_id}' is disabled"),
+        RecommendedAction::FixRequest,
+    ))
+}
+
+/// Refuses a session or a browser that would use the descriptors kept for the operator.
+fn check_descriptors() -> Result<(), ProtocolError> {
+    if descriptors_low() {
+        return Err(ProtocolError::new(
+            ErrorCode::Busy,
+            "the daemon is close to its limit of open files (LimitNOFILE); end some sessions",
+            RecommendedAction::RetryWithBackoff,
+        ));
+    }
+    Ok(())
+}
+
 /// A finished process's exit code, or the signal that ended it.
 fn exit_parts(exit_status: Option<std::process::ExitStatus>) -> (Option<i32>, Option<i32>) {
     match exit_status {
@@ -256,22 +305,6 @@ pub(crate) fn revoke_granted_rule(
     Ok(outcome)
 }
 
-/// Close the leases named by `lease_ids` (see [`close_lease_audited`]); a lease that is already
-/// gone, or an id that does not parse, is skipped.
-fn close_leases_by_id(
-    audit_gate: &AuditGate,
-    sign_registry: &SignContextRegistry,
-    browser_mgr: &mut BrowserProcessManager,
-    lease_ids: &[String],
-    reason: RevokeReason,
-) {
-    for raw in lease_ids {
-        if let Ok(lease_id) = raw.parse::<BrowserLeaseId>() {
-            close_lease_audited(audit_gate, sign_registry, browser_mgr, &lease_id, reason);
-        }
-    }
-}
-
 /// Revoke the session grants of a closed lease and return the principal sessions they belonged
 /// to, so the caller can drop those sessions' pre-approvals. A grant the registries no longer
 /// hold (a policy reload replaced them) or that already expired is ignored: the slot is free
@@ -290,35 +323,7 @@ fn revoke_grants_of_closed_lease(
     principals
 }
 
-/// Revoke, terminate and clean up one lease and audit it (ADR 0014 section 12):
-/// `browser_lease.revoke` with `reason`, then `browser_lease.cleanup` (and `quarantine` when the
-/// cleanup found a problem). A lease that is already gone writes nothing, so each teardown is
-/// audited once however many paths race to it. The audit gate is a terminal leaf (LOCKING.md,
-/// rule 5), so it may be called under the browser manager.
-fn close_lease_audited(
-    audit_gate: &AuditGate,
-    sign_registry: &SignContextRegistry,
-    browser_mgr: &mut BrowserProcessManager,
-    lease_id: &BrowserLeaseId,
-    reason: RevokeReason,
-) {
-    sign_registry.revoke_by_lease(lease_id.as_str());
-    let external_principal = browser_mgr.external_principal(lease_id);
-    if browser_mgr.revoke(lease_id).is_ok() {
-        if reason == RevokeReason::LaunchFailed {
-            audit_gate.metrics().browser_start_failure();
-        }
-        let _ = audit_gate.record(
-            super::audit_events::BrowserLeaseRevokeBuilder::new(lease_id.clone(), reason)
-                .build()
-                .attributed_to(external_principal.as_ref()),
-        );
-    }
-    let _ = browser_mgr.terminate(lease_id);
-    finish_lease_audited(audit_gate, browser_mgr, lease_id);
-}
-
-/// No browser was started, so that there is no lease to close.
+/// Count a launch that failed before there was a lease to close.
 fn launch_failed(
     audit_gate: &AuditGate,
     sign_registry: &SignContextRegistry,
@@ -334,76 +339,118 @@ fn launch_failed(
     )
 }
 
-/// Clean up the directory of a lease and forget it, auditing `browser_lease.cleanup` (and
-/// `quarantine`). A lease the manager no longer holds is only forgotten: nothing was cleaned.
-fn finish_lease_audited(
+/// Take the lease of a launch that failed out of the manager, and count the failure. One that was
+/// `cancelled` did not fail by itself, and one that is already gone was closed by somebody else.
+fn take_failed_launch(
     audit_gate: &AuditGate,
     browser_mgr: &mut BrowserProcessManager,
     lease_id: &BrowserLeaseId,
-) {
-    let external_principal = browser_mgr.external_principal(lease_id);
-    let quarantine = match browser_mgr.cleanup(lease_id) {
-        Ok(super::browser::CleanupSafety::Clean) => None,
-        Ok(super::browser::CleanupSafety::Quarantined { .. }) => {
-            Some(super::audit_events::QuarantineReason::IntegrityViolation)
-        }
-        Ok(super::browser::CleanupSafety::Failed { .. }) => {
-            Some(super::audit_events::QuarantineReason::ManifestTampered)
-        }
-        // Already gone: nothing was closed, nothing to audit.
-        Err(_) => {
-            browser_mgr.remove(lease_id);
-            return;
-        }
-    };
-    let _ = audit_gate.record(
-        super::audit_events::BrowserLeaseCleanupBuilder::new(lease_id.clone())
-            .build()
-            .attributed_to(external_principal.as_ref()),
-    );
-    if let Some(reason) = quarantine {
-        let _ = audit_gate.record(
-            super::audit_events::BrowserLeaseQuarantineBuilder::new(lease_id.clone(), reason)
-                .build()
-                .attributed_to(external_principal.as_ref()),
-        );
+    cancelled: bool,
+) -> Vec<(BrowserLease, LeaseEnd)> {
+    let lease_id = std::slice::from_ref(lease_id);
+    let taken = take_revoked(browser_mgr, lease_id, RevokeReason::LaunchFailed);
+    if !cancelled && matches!(taken[..], [(_, LeaseEnd::Revoked(_))]) {
+        audit_gate.metrics().browser_start_failure();
     }
-    browser_mgr.remove(lease_id);
+    taken
 }
 
-/// How a lease ended without anyone revoking it.
+/// How a lease ended.
 enum LeaseEnd {
+    /// `browser_lease.revoke` with the reason.
+    Revoked(RevokeReason),
     /// The browser exited on its own (`browser_lease.crash`, with the exit code, -1 for a signal).
     Crashed { exit_code: Option<i32> },
     /// The login or session deadline passed (`browser_lease.expire`).
     Expired,
+    /// It had ended before; only its cleanup is recorded.
+    Ended,
 }
 
-/// Audit the end of a lease the runtime loop found dead (`browser_lease.crash` or `expire`), then
-/// clean it up and audit that. The loop finds each dead lease once: `check_exits` marks the child
-/// reaped and `check_expired` moves the lease out of the live states.
-fn retire_dead_lease_audited(
-    audit_gate: &AuditGate,
+/// Take the leases of `lease_ids` out of the manager, to be closed by [`finish_closing`]. A lease
+/// that is already gone is skipped, so each teardown is audited once however many paths race to it.
+fn take_revoked(
     browser_mgr: &mut BrowserProcessManager,
-    lease_id: &BrowserLeaseId,
-    end: LeaseEnd,
+    lease_ids: &[BrowserLeaseId],
+    reason: RevokeReason,
+) -> Vec<(BrowserLease, LeaseEnd)> {
+    lease_ids
+        .iter()
+        .filter_map(|lease_id| {
+            let end = match browser_mgr.revoke(lease_id) {
+                Ok(_) => LeaseEnd::Revoked(reason),
+                Err(_) => LeaseEnd::Ended,
+            };
+            Some((browser_mgr.remove(lease_id)?, end))
+        })
+        .collect()
+}
+
+/// Take the leases out of the manager whose browser exited or whose time is over.
+fn take_dead(browser_mgr: &mut BrowserProcessManager) -> Vec<(BrowserLease, LeaseEnd)> {
+    let mut dead = Vec::new();
+    for exit in browser_mgr.check_exits() {
+        let exit_code = exit.exit_code;
+        let lease = browser_mgr.remove(&exit.lease_id);
+        dead.extend(lease.map(|lease| (lease, LeaseEnd::Crashed { exit_code })));
+    }
+    for lease_id in browser_mgr.check_expired() {
+        let lease = browser_mgr.remove(&lease_id);
+        dead.extend(lease.map(|lease| (lease, LeaseEnd::Expired)));
+    }
+    dead
+}
+
+/// Close leases that were taken out of the manager and audit it (ADR 0014 section 12): revoke
+/// their bearers, record how each ended, stop their browsers, then remove their directories
+/// (`browser_lease.cleanup`, and `quarantine` when that found a problem). It waits for the
+/// browsers to end, so the caller holds no lock.
+fn finish_closing(
+    audit_gate: &AuditGate,
+    sign_registry: &SignContextRegistry,
+    timeouts: StopTimeouts,
+    mut leases: Vec<(BrowserLease, LeaseEnd)>,
 ) {
-    let event = match end {
-        LeaseEnd::Crashed { exit_code } => {
-            audit_gate.metrics().browser_crash();
-            super::audit_events::BrowserLeaseCrashBuilder::new(
-                lease_id.clone(),
-                exit_code.unwrap_or(-1),
-            )
-            .build()
-        }
-        LeaseEnd::Expired => {
-            super::audit_events::BrowserLeaseExpireBuilder::new(lease_id.clone()).build()
-        }
+    use super::audit_events::{
+        BrowserLeaseCleanupBuilder, BrowserLeaseCrashBuilder, BrowserLeaseExpireBuilder,
+        BrowserLeaseQuarantineBuilder, BrowserLeaseRevokeBuilder, QuarantineReason,
     };
-    let _ =
-        audit_gate.record(event.attributed_to(browser_mgr.external_principal(lease_id).as_ref()));
-    finish_lease_audited(audit_gate, browser_mgr, lease_id);
+    use super::browser::CleanupSafety;
+
+    for (lease, end) in &leases {
+        sign_registry.revoke_by_lease(lease.id.as_str());
+        let id = lease.id.clone();
+        let event = match end {
+            LeaseEnd::Revoked(reason) => BrowserLeaseRevokeBuilder::new(id, *reason).build(),
+            LeaseEnd::Crashed { exit_code } => {
+                audit_gate.metrics().browser_crash();
+                BrowserLeaseCrashBuilder::new(id, exit_code.unwrap_or(-1)).build()
+            }
+            LeaseEnd::Expired => BrowserLeaseExpireBuilder::new(id).build(),
+            LeaseEnd::Ended => continue,
+        };
+        let _ = audit_gate.record(event.attributed_to(lease.external_principal()));
+    }
+    stop_browsers(leases.iter_mut().map(|(lease, _)| lease), timeouts);
+    for (lease, _) in &leases {
+        let quarantine = match clean_up_lease(lease) {
+            CleanupSafety::Clean => None,
+            CleanupSafety::Quarantined { .. } => Some(QuarantineReason::IntegrityViolation),
+            CleanupSafety::Failed { .. } => Some(QuarantineReason::ManifestTampered),
+        };
+        let _ = audit_gate.record(
+            BrowserLeaseCleanupBuilder::new(lease.id.clone())
+                .build()
+                .attributed_to(lease.external_principal()),
+        );
+        if let Some(reason) = quarantine {
+            let _ = audit_gate.record(
+                BrowserLeaseQuarantineBuilder::new(lease.id.clone(), reason)
+                    .build()
+                    .attributed_to(lease.external_principal()),
+            );
+        }
+    }
 }
 
 /// Audit `browser_lease.launch` for a lease that was spawned and recorded.
@@ -565,7 +612,10 @@ pub struct ProfileRuntime {
     pub profile_id: ProfileId,
     pub uid: u32,
     pub gid: u32,
+    /// Held for short sections only: it makes the launches and the two maps of browsers below
+    /// change together.
     pub lifecycle_lock: Mutex<()>,
+    pub launches: launches::Launches,
     pub security_config: SecurityConfig,
     pub operation_lock: Arc<Mutex<()>>,
     pub mode: AgentMode,
@@ -1038,30 +1088,20 @@ fn validate_principal_executable(
 struct WorkerTracker {
     handles: Mutex<Vec<JoinHandle<()>>>,
     active: AtomicUsize,
+    max: usize,
 }
 
 impl WorkerTracker {
-    fn new() -> Self {
+    fn new(max: usize) -> Self {
         Self {
+            max,
             handles: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
         }
     }
 
     fn try_acquire(&self) -> bool {
-        loop {
-            let current = self.active.load(Ordering::Acquire);
-            if current >= MAX_WORKERS {
-                return false;
-            }
-            if self
-                .active
-                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return true;
-            }
-        }
+        try_increment(&self.active, self.max)
     }
 
     fn release(&self) {
@@ -1092,6 +1132,27 @@ impl WorkerTracker {
         };
         for h in handles {
             let _ = h.join();
+        }
+    }
+}
+
+/// The slot of one connection, given back when its thread ends.
+struct WorkerSlot {
+    runtime: Arc<AgentRuntime>,
+    /// The profile of a principal connection; `None` for an administrative one.
+    profile: Option<ProfileId>,
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        match &self.profile {
+            None => self.runtime.admin_workers.release(),
+            Some(profile) => {
+                self.runtime.principal_workers.release();
+                if let Some(connections) = self.runtime.profile_connections.get(profile) {
+                    decrement(connections);
+                }
+            }
         }
     }
 }
@@ -1151,8 +1212,13 @@ pub struct AgentRuntime {
     shutdown: Arc<AtomicBool>,
     shutdown_requested: AtomicBool,
     runtime_cleanup_started: AtomicBool,
-    runtime_loop: Mutex<Option<JoinHandle<()>>>,
-    worker_tracker: WorkerTracker,
+    /// The accept loop and the runtime loop.
+    loops: Mutex<Vec<JoinHandle<()>>>,
+    admin_workers: WorkerTracker,
+    principal_workers: WorkerTracker,
+    /// Principal connections being handled, by profile.
+    profile_connections: BTreeMap<ProfileId, AtomicUsize>,
+    pending_waits: Mutex<Vec<PendingWait>>,
     daemon_uid: u32,
     daemon_gid: u32,
     agent_config: std::sync::RwLock<AgentConfig>,
@@ -1651,6 +1717,7 @@ impl AgentRuntime {
                     uid: resolved.uid,
                     gid: resolved.gid,
                     lifecycle_lock: Mutex::new(()),
+                    launches: launches::Launches::default(),
                     security_config: security_config.clone(),
                     operation_lock: backend.operation_lock.clone(),
                     mode: profile.mode,
@@ -1679,6 +1746,11 @@ impl AgentRuntime {
             managed_sessions.insert(profile_id.clone(), Mutex::new(Vec::new()));
         }
 
+        let profile_connections = managed_sessions
+            .keys()
+            .map(|profile_id| (profile_id.clone(), AtomicUsize::new(0)))
+            .collect();
+
         let runtime = Arc::new(Self {
             ipc_server: ipc_server.clone(),
             audit_gate,
@@ -1690,8 +1762,11 @@ impl AgentRuntime {
             shutdown: shutdown.clone(),
             shutdown_requested: AtomicBool::new(false),
             runtime_cleanup_started: AtomicBool::new(false),
-            runtime_loop: Mutex::new(None),
-            worker_tracker: WorkerTracker::new(),
+            loops: Mutex::new(Vec::new()),
+            admin_workers: WorkerTracker::new(ADMIN_CONNECTIONS),
+            principal_workers: WorkerTracker::new(PRINCIPAL_CONNECTIONS),
+            profile_connections,
+            pending_waits: Mutex::new(Vec::new()),
             daemon_uid,
             daemon_gid,
             agent_config: std::sync::RwLock::new(agent_config.clone()),
@@ -1709,22 +1784,60 @@ impl AgentRuntime {
             account_selections: Arc::new(AccountSelections::default()),
         });
 
-        let runtime_for_loop = Arc::clone(&runtime);
-        let loop_handle = std::thread::Builder::new()
-            .name("agent-runtime-loop".to_string())
-            .spawn(move || {
-                runtime_for_loop.runtime_loop();
-            })
-            .map_err(|e| RuntimeError::Service(format!("failed to spawn runtime loop: {}", e)))?;
-
-        *runtime.runtime_loop.lock().unwrap() = Some(loop_handle);
+        runtime.spawn_loop("agent-accept-loop", Self::accept_loop)?;
+        runtime.spawn_loop("agent-runtime-loop", Self::runtime_loop)?;
 
         Ok(runtime)
     }
 
+    fn spawn_loop(self: &Arc<Self>, name: &str, run: fn(&Arc<Self>)) -> Result<(), RuntimeError> {
+        let runtime = Arc::clone(self);
+        let handle = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || run(&runtime))
+            .map_err(|e| RuntimeError::Service(format!("failed to spawn {name}: {e}")))?;
+        self.loops.lock().unwrap().push(handle);
+        Ok(())
+    }
+
+    /// Accepts connections, on a thread that takes no lock of the runtime: the runtime loop can wait
+    /// for a browser to end, and a revocation must not wait with it.
+    fn accept_loop(self: &Arc<Self>) {
+        let mut profiles: std::collections::VecDeque<&ProfileId> = self.profiles.keys().collect();
+        while !self.shutdown.load(Ordering::Acquire) {
+            // Whether there may be more.
+            let accept_all = |accept: &dyn Fn() -> Result<bool, String>| {
+                (0..ACCEPTS_PER_SOCKET).all(|_| {
+                    accept().unwrap_or_else(|e| {
+                        debug!("Accept error: {}", e);
+                        false
+                    })
+                })
+            };
+            let more = accept_all(&|| self.accept_and_dispatch_admin());
+            // Another profile is first each time: with all connections in use, each of them gets
+            // its share of those that become free.
+            if !profiles.is_empty() {
+                profiles.rotate_left(1);
+            }
+            for profile_id in &profiles {
+                accept_all(&|| self.accept_and_dispatch_principal(profile_id));
+            }
+
+            self.admin_workers.reap_finished();
+            self.principal_workers.reap_finished();
+            if more {
+                std::thread::sleep(BUSY_INTERVAL);
+                if self.admin_workers.active.load(Ordering::Acquire) < HURRY_BELOW {
+                    continue;
+                }
+            }
+            std::thread::sleep(LOOP_INTERVAL);
+        }
+    }
+
     fn runtime_loop(self: &Arc<Self>) {
         info!("Agent runtime loop started");
-        let loop_sleep = Duration::from_millis(50);
 
         while !self.shutdown.load(Ordering::Acquire) {
             if self.shutdown_requested.load(Ordering::Acquire) {
@@ -1733,171 +1846,125 @@ impl AgentRuntime {
                 break;
             }
 
-            if let Err(e) = self.accept_and_dispatch_admin() {
-                debug!("Admin accept error: {}", e);
-            }
-
-            for profile_id in self.profiles.keys().cloned().collect::<Vec<_>>() {
-                if let Err(e) = self.accept_and_dispatch_principal(&profile_id) {
-                    debug!("Principal accept error for {}: {}", profile_id, e);
-                }
-            }
-
-            self.worker_tracker.reap_finished();
             self.reap_expired_sessions();
+            self.answer_pending_waits(false);
             // Pre-request deadlines and pre-approval TTLs (ADR 0014 amendment section 2.3).
             self.escalation.sweep_pre_requests();
             self.prune_completed_sessions();
             // Write the late-use refusal counts of revoked bearers whose window has ended.
             self.sign_registry.flush_due_revoked_refusals();
 
-            {
-                let mut browser_mgr = super::lock_order::lock(
-                    &self.browser_manager,
-                    super::lock_order::LockLevel::BrowserManager,
-                );
+            let dead = {
+                let mut browser_mgr = self.manager();
                 if self.shutdown.load(Ordering::Acquire) {
                     // `shutdown` ends the browsers: those are no crashes.
                     break;
                 }
-                let exit_infos = browser_mgr.check_exits();
-                for info in &exit_infos {
-                    self.revoke_sign_context_for_lease(&info.lease_id);
-                    self.forget_lease_in_profiles(&info.lease_id);
-                    retire_dead_lease_audited(
-                        &self.audit_gate,
-                        &mut browser_mgr,
-                        &info.lease_id,
-                        LeaseEnd::Crashed {
-                            exit_code: info.exit_code,
-                        },
-                    );
-                }
                 self.report_interception_transitions(&mut browser_mgr);
-                let expired_leases = browser_mgr.check_expired();
-                for lease_id in &expired_leases {
-                    self.revoke_sign_context_for_lease(lease_id);
-                    self.forget_lease_in_profiles(lease_id);
-                    retire_dead_lease_audited(
-                        &self.audit_gate,
-                        &mut browser_mgr,
-                        lease_id,
-                        LeaseEnd::Expired,
-                    );
-                }
+                take_dead(&mut browser_mgr)
+            };
+            for (lease, _) in &dead {
+                self.forget_lease_in_profiles(&lease.id);
             }
+            self.finish_closing(dead);
 
-            std::thread::sleep(loop_sleep);
+            std::thread::sleep(LOOP_INTERVAL);
         }
 
         info!("Agent runtime loop exiting");
     }
 
-    fn accept_and_dispatch_admin(self: &Arc<Self>) -> Result<(), String> {
+    /// Answer the waits whose session ended or whose time is over; `last` answers all of them.
+    fn answer_pending_waits(&self, last: bool) {
+        let waits = std::mem::take(&mut *self.pending_waits.lock().unwrap());
+        let waiting: Vec<_> = waits
+            .into_iter()
+            .filter_map(|wait| wait.poll(self, last))
+            .collect();
+        self.pending_waits.lock().unwrap().extend(waiting);
+    }
+
+    /// Hand the next administrative connection to a thread; `false` if there is none. With every
+    /// slot taken, connections wait in the socket's queue.
+    fn accept_and_dispatch_admin(self: &Arc<Self>) -> Result<bool, String> {
+        if !self.admin_workers.try_acquire() {
+            return Ok(false);
+        }
+        let slot = WorkerSlot {
+            runtime: Arc::clone(self),
+            profile: None,
+        };
         let client_fd = match self.ipc_server.accept_admin_connection() {
             Ok(Some(fd)) => fd,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(false),
             Err(e) => return Err(format!("admin accept failed: {}", e)),
         };
-
-        if !self.worker_tracker.try_acquire() {
-            debug!("Worker limit reached, rejecting admin connection");
-            drop(client_fd);
-            return Ok(());
-        }
-
-        let ipc = Arc::clone(&self.ipc_server);
-        let runtime = Arc::clone(self);
 
         let handle = std::thread::Builder::new()
             .name("admin-worker".to_string())
             .spawn(move || {
-                struct WorkerExitGuard(Arc<AgentRuntime>);
-                impl Drop for WorkerExitGuard {
-                    fn drop(&mut self) {
-                        self.0.worker_tracker.release();
-                    }
-                }
-                let _guard = WorkerExitGuard(runtime.clone());
-                match ipc.handle_one_admin(client_fd, &*runtime) {
-                    Ok(Some(child_pid)) => {
-                        // Keep this thread alive until the child exits.
-                        // PR_SET_PDEATHSIG tracks the parent thread, so if this thread exits
-                        // the kernel delivers SIGTERM to the child.  By waiting here we ensure
-                        // the signal is only delivered when the daemon process itself dies.
-                        // We use kill(pid, 0) to poll without reaping the child, so that
-                        // handle_wait_principal can still reap it.
-                        loop {
-                            let ret = unsafe { libc::kill(child_pid, 0) };
-                            if ret != 0 {
-                                let errno = std::io::Error::last_os_error();
-                                if errno.raw_os_error() == Some(libc::ESRCH) {
-                                    break;
-                                }
-                                debug!("kill({}, 0) failed: {}", child_pid, errno);
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(100));
+                let runtime = &slot.runtime;
+                match runtime.ipc_server.handle_one_admin(client_fd, &**runtime) {
+                    Ok(Some(wait)) => {
+                        let mut waits = runtime.pending_waits.lock().unwrap();
+                        if waits.len() < MAX_PENDING_WAITS {
+                            waits.push(wait);
+                        } else {
+                            drop(waits);
+                            wait.answer_running();
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => {
-                        debug!("Admin handler error: {}", e);
-                    }
+                    Err(e) => debug!("Admin handler error: {}", e),
                 }
             })
-            .map_err(|e| {
-                self.worker_tracker.release();
-                format!("failed to spawn admin worker: {}", e)
-            })?;
+            .map_err(|e| format!("failed to spawn admin worker: {}", e))?;
 
-        self.worker_tracker.push_handle(handle);
-        Ok(())
+        self.admin_workers.push_handle(handle);
+        Ok(true)
     }
 
     fn accept_and_dispatch_principal(
         self: &Arc<Self>,
         profile_id: &ProfileId,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let Some(connections) = self.profile_connections.get(profile_id) else {
+            return Ok(false);
+        };
+        if descriptors_low() || !try_increment(connections, PRINCIPAL_CONNECTIONS_PER_PROFILE) {
+            return Ok(false);
+        }
+        if !self.principal_workers.try_acquire() {
+            decrement(connections);
+            return Ok(false);
+        }
+        let slot = WorkerSlot {
+            runtime: Arc::clone(self),
+            profile: Some(profile_id.clone()),
+        };
         let client_fd = match self.ipc_server.accept_principal_connection(profile_id) {
             Ok(Some(fd)) => fd,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(false),
             Err(e) => return Err(format!("principal accept failed: {}", e)),
         };
 
-        if !self.worker_tracker.try_acquire() {
-            debug!(
-                "Worker limit reached, rejecting principal connection for {}",
-                profile_id
-            );
-            drop(client_fd);
-            return Ok(());
-        }
-
-        let ipc = Arc::clone(&self.ipc_server);
-        let runtime = Arc::clone(self);
         let profile_id = profile_id.clone();
-
         let handle = std::thread::Builder::new()
             .name(format!("principal-worker-{}", profile_id))
             .spawn(move || {
-                struct WorkerExitGuard(Arc<AgentRuntime>);
-                impl Drop for WorkerExitGuard {
-                    fn drop(&mut self) {
-                        self.0.worker_tracker.release();
-                    }
-                }
-                let _guard = WorkerExitGuard(runtime.clone());
-                if let Err(e) = ipc.handle_one_principal(client_fd, &profile_id, &*runtime) {
+                let runtime = &slot.runtime;
+                if let Err(e) =
+                    runtime
+                        .ipc_server
+                        .handle_one_principal(client_fd, &profile_id, &**runtime)
+                {
                     debug!("Principal handler error for {}: {}", profile_id, e);
                 }
             })
-            .map_err(|e| {
-                self.worker_tracker.release();
-                format!("failed to spawn principal worker: {}", e)
-            })?;
+            .map_err(|e| format!("failed to spawn principal worker: {}", e))?;
 
-        self.worker_tracker.push_handle(handle);
-        Ok(())
+        self.principal_workers.push_handle(handle);
+        Ok(true)
     }
 
     /// Credentials across the distinct backends the configured profiles use (a same-user profile
@@ -1928,58 +1995,57 @@ impl AgentRuntime {
         self.escalation.principal_session_ended(session_id);
         self.pre_request_refusals.session_ended(session_id);
         self.account_selections.session_ended(session_id);
-        let _lifecycle = super::lock_order::lock(
-            &profile.lifecycle_lock,
-            super::lock_order::LockLevel::ProfileLifecycle,
-        );
+        let mut created = {
+            let _lifecycle = super::lock_order::lock(
+                &profile.lifecycle_lock,
+                super::lock_order::LockLevel::ProfileLifecycle,
+            );
+            let mut created = profile.launches.cancel(Some(session_id));
+            created
+                .leases
+                .extend(self.forget_browser_of_session(profile, session_id));
+            created
+        };
+        self.close_cancelled(&mut created, RevokeReason::PrincipalExit);
+    }
 
+    /// Drop `session_id` from the bookkeeping of the profile's browsers, and return the browser
+    /// that ends with it. Called under the lifecycle lock.
+    fn forget_browser_of_session(
+        &self,
+        profile: &ProfileRuntime,
+        session_id: &PrincipalSessionId,
+    ) -> Option<BrowserLeaseId> {
         let active = profile
             .active_browser
             .lock()
             .ok()
-            .and_then(|mut active| active.remove(session_id));
-
-        if profile.profile_config.browser_scope == BrowserScope::Profile {
-            if active.is_none() {
-                return;
-            }
-            let should_terminate = {
-                let mut shared = profile.shared_browsers.lock().ok();
-                if let Some(ref mut shared) = shared {
-                    match detach_session_from_shared(shared, &profile.profile_id, session_id) {
-                        SharedDetachOutcome::Terminate(lease_id) => Some(lease_id),
-                        SharedDetachOutcome::Keep => None,
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some(lease_id) = should_terminate {
-                // Sessions still attached to the closing browser (the owner left first) lose it;
-                // their next `EnsureBrowser` launches one bound to themselves.
-                if let Ok(mut active) = profile.active_browser.lock() {
-                    active.retain(|_, other| other.lease_id != lease_id);
-                }
-                let mut browser_mgr = super::lock_order::lock(
-                    &self.browser_manager,
-                    super::lock_order::LockLevel::BrowserManager,
-                );
-                self.close_lease(&mut browser_mgr, &lease_id, RevokeReason::PrincipalExit);
-            }
-            return;
+            .and_then(|mut active| active.remove(session_id))?;
+        if profile.profile_config.browser_scope != BrowserScope::Profile {
+            return Some(active.lease_id);
         }
 
-        if let Some(active) = active {
-            let mut browser_mgr = super::lock_order::lock(
-                &self.browser_manager,
-                super::lock_order::LockLevel::BrowserManager,
-            );
-            self.close_lease(
-                &mut browser_mgr,
-                &active.lease_id,
-                RevokeReason::PrincipalExit,
-            );
+        let detached = {
+            let mut shared = profile.shared_browsers.lock().ok()?;
+            detach_session_from_shared(&mut shared, &profile.profile_id, session_id)
+        };
+        let SharedDetachOutcome::Terminate(lease_id) = detached else {
+            return None;
+        };
+        // Sessions still attached to the closing browser (the owner left first) lose it; their
+        // next `EnsureBrowser` launches one bound to themselves.
+        if let Ok(mut active) = profile.active_browser.lock() {
+            active.retain(|_, other| other.lease_id != lease_id);
         }
+        Some(lease_id)
+    }
+
+    /// Close what cancelled launches had created. Their threads end the launches themselves.
+    fn close_cancelled(&self, created: &mut launches::Cancelled, reason: RevokeReason) {
+        for bearer in created.bearers.drain(..) {
+            self.sign_registry.revoke_registration(&bearer);
+        }
+        self.close_leases(&created.leases, reason);
     }
 
     /// What the managed browser of `profile` runs (ADR 0014 section 4.2, R14, V-H7), see
@@ -2069,51 +2135,37 @@ impl AgentRuntime {
     /// Revoke, terminate, clean up and audit the leases named by `lease_ids` (a lease that is
     /// already gone is skipped).
     fn close_revoked_leases(&self, lease_ids: &[String]) {
-        if lease_ids.is_empty() {
-            return;
-        }
-        let mut browser_mgr = super::lock_order::lock(
-            &self.browser_manager,
-            super::lock_order::LockLevel::BrowserManager,
-        );
-        close_leases_by_id(
-            &self.audit_gate,
-            &self.sign_registry,
-            &mut browser_mgr,
-            lease_ids,
-            RevokeReason::PolicyReload,
-        );
+        let lease_ids: Vec<BrowserLeaseId> =
+            lease_ids.iter().filter_map(|id| id.parse().ok()).collect();
+        self.close_leases(&lease_ids, RevokeReason::PolicyReload);
     }
 
+    /// Close the browsers of the profile, also those an administrator launched, and cancel the
+    /// launches under way.
     fn cleanup_all_browsers_for_profile(&self, profile: &ProfileRuntime, reason: RevokeReason) {
-        let mut leases: Vec<BrowserLeaseId> = profile
-            .active_browser
-            .lock()
-            .map(|mut active| active.drain().map(|(_, lease)| lease.lease_id).collect())
-            .unwrap_or_default();
-        let shared_lease = {
-            let mut shared = profile.shared_browsers.lock().ok();
-            if let Some(ref mut shared) = shared {
-                cleanup_all_shared_for_profile(shared, &profile.profile_id)
-            } else {
-                None
+        let mut created = {
+            let _lifecycle = super::lock_order::lock(
+                &profile.lifecycle_lock,
+                super::lock_order::LockLevel::ProfileLifecycle,
+            );
+            let mut created = profile.launches.cancel(None);
+            if let Ok(mut active) = profile.active_browser.lock() {
+                created
+                    .leases
+                    .extend(active.drain().map(|(_, lease)| lease.lease_id));
             }
+            if let Ok(mut shared) = profile.shared_browsers.lock() {
+                created.leases.extend(cleanup_all_shared_for_profile(
+                    &mut shared,
+                    &profile.profile_id,
+                ));
+            }
+            created
+                .leases
+                .extend(self.manager().leases_of_profile(&profile.profile_id));
+            created
         };
-        if let Some(lease_id) = shared_lease {
-            leases.push(lease_id);
-        }
-        if leases.is_empty() {
-            return;
-        }
-        let mut seen = std::collections::HashSet::new();
-        leases.retain(|id| seen.insert(id.clone()));
-        let mut browser_mgr = super::lock_order::lock(
-            &self.browser_manager,
-            super::lock_order::LockLevel::BrowserManager,
-        );
-        for lease_id in leases {
-            self.close_lease(&mut browser_mgr, &lease_id, reason);
-        }
+        self.close_cancelled(&mut created, reason);
     }
 
     /// Drop expired decrypted credentials from the stores the profiles own, which would otherwise
@@ -2143,7 +2195,7 @@ impl AgentRuntime {
 
         self.shutdown.store(true, Ordering::Release);
 
-        // First, and without the browser manager: a launch can hold it for longer than the daemon has.
+        // First: what follows can take longer than the daemon has.
         super::launched::LAUNCHED.end_all(super::launched::STOP_GRACE);
         self.sign_registry.revoke_all();
         self.sign_server_shutdown.store(true, Ordering::Release);
@@ -2153,26 +2205,23 @@ impl AgentRuntime {
 
         self.ipc_server.cancel();
 
-        if let Some(handle) = self.runtime_loop.lock().unwrap().take() {
+        let loops = std::mem::take(&mut *self.loops.lock().unwrap());
+        for handle in loops {
             let _ = handle.join();
         }
 
         self.shutdown_all_sessions();
 
-        {
-            let mut browser_mgr = super::lock_order::lock(
-                &self.browser_manager,
-                super::lock_order::LockLevel::BrowserManager,
-            );
-            // Every lease still held (admin-launched ones live only here) is closed and audited
-            // before the stop record; `terminate_all` stays as the backstop.
-            for lease_id in browser_mgr.lease_ids() {
-                self.close_lease(&mut browser_mgr, &lease_id, RevokeReason::DaemonShutdown);
-            }
-            browser_mgr.terminate_all();
+        for profile in self.profiles.values() {
+            self.cleanup_all_browsers_for_profile(profile, RevokeReason::DaemonShutdown);
         }
-
-        self.worker_tracker.join_all();
+        self.admin_workers.join_all();
+        self.principal_workers.join_all();
+        // Every lease still held (admin-launched ones live only in the manager) is closed and
+        // audited before the stop record. No launch is left that could add one.
+        let lease_ids = self.manager().lease_ids();
+        self.close_leases(&lease_ids, RevokeReason::DaemonShutdown);
+        self.answer_pending_waits(true);
 
         let stop_event = DaemonStopBuilder::new(StopReason::GracefulShutdown, 0).build();
         let _ = self.audit_gate.record(stop_event);
@@ -2202,20 +2251,29 @@ impl AgentRuntime {
         }
     }
 
-    /// [`close_lease_audited`] with this runtime's audit gate and sign registry.
-    pub(super) fn close_lease(
-        &self,
-        browser_mgr: &mut BrowserProcessManager,
-        lease_id: &BrowserLeaseId,
-        reason: RevokeReason,
-    ) {
-        close_lease_audited(
-            &self.audit_gate,
-            &self.sign_registry,
-            browser_mgr,
-            lease_id,
-            reason,
-        );
+    /// Revoke and close `lease_ids`; those that are already gone are skipped. It waits for the
+    /// browsers to end, so the caller holds no lock.
+    pub(super) fn close_leases(&self, lease_ids: &[BrowserLeaseId], reason: RevokeReason) {
+        if lease_ids.is_empty() {
+            return;
+        }
+        let taken = take_revoked(&mut self.manager(), lease_ids, reason);
+        self.finish_closing(taken);
+    }
+
+    /// Close the lease of a launch that does not go on.
+    fn close_failed_launch(&self, lease_id: &BrowserLeaseId, turn: &launches::LaunchTurn<'_>) {
+        let cancelled = turn.is_cancelled();
+        let taken = take_failed_launch(&self.audit_gate, &mut self.manager(), lease_id, cancelled);
+        self.finish_closing(taken);
+    }
+
+    fn finish_closing(&self, leases: Vec<(BrowserLease, LeaseEnd)>) {
+        if leases.is_empty() {
+            return;
+        }
+        let timeouts = self.manager().stop_timeouts();
+        finish_closing(&self.audit_gate, &self.sign_registry, timeouts, leases);
     }
 
     /// [`audit_lease_launch`] with this runtime's audit gate.
@@ -2233,10 +2291,6 @@ impl AgentRuntime {
             config.cdp_expose,
             external_principal,
         );
-    }
-
-    fn revoke_sign_context_for_lease(&self, lease_id: &BrowserLeaseId) {
-        self.sign_registry.revoke_by_lease(lease_id.as_str());
     }
 
     fn build_effective_authority(
@@ -2387,14 +2441,6 @@ impl AgentRuntime {
             )
         })?;
 
-        if !profile.enabled.load(Ordering::Acquire) {
-            return Err(ProtocolError::new(
-                ErrorCode::Forbidden,
-                format!("profile '{}' is disabled", profile_id),
-                RecommendedAction::FixRequest,
-            ));
-        }
-
         if command.is_empty() {
             return Err(ProtocolError::new(
                 ErrorCode::BadRequest,
@@ -2405,6 +2451,7 @@ impl AgentRuntime {
 
         // Reap exited/expired principals before applying the configured live-session limit.
         self.reap_expired_sessions();
+        check_descriptors()?;
 
         let session_slot = self.managed_sessions.get(profile_id).ok_or_else(|| {
             ProtocolError::new(
@@ -2415,6 +2462,16 @@ impl AgentRuntime {
         })?;
         let mut sessions =
             super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
+        // Under the slot: whoever disables the profile, or stops the daemon, ends the sessions that
+        // are in it afterwards.
+        require_enabled(profile_id, profile)?;
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "the daemon is stopping",
+                RecommendedAction::Retry,
+            ));
+        }
         gates::check_session_limit(
             profile_id,
             sessions.len(),
@@ -2605,94 +2662,70 @@ impl AgentRuntime {
         Ok(AdminResponse::PrincipalTerminated)
     }
 
+    /// Whether the session still runs, answered at once: the wait itself is [`PendingWait`]'s.
     fn handle_wait_principal(
         &self,
         session_id: &PrincipalSessionId,
-        timeout_ms: u32,
     ) -> Result<AdminResponse, ProtocolError> {
-        let timeout = Duration::from_millis(timeout_ms as u64).min(Duration::from_secs(30));
-        let deadline = Instant::now() + timeout;
-
-        loop {
-            let mut found = false;
-            for (profile_id, session_slot) in &self.managed_sessions {
-                let mut sessions = super::lock_order::lock(
-                    session_slot,
-                    super::lock_order::LockLevel::ManagedSession,
-                );
-                if let Some(pos) = sessions
-                    .iter()
-                    .position(|managed| managed.session_id == *session_id)
-                {
-                    found = true;
-                    match sessions[pos].session.child.try_wait() {
-                        Ok(Some(status)) => {
-                            let managed = Self::end_session_in_slot(
-                                &self.completed_sessions,
-                                &mut sessions,
-                                pos,
-                                Some(status),
-                                SessionEndReason::Exited,
-                            );
-                            drop(sessions);
-                            let (exit_code, signal) = exit_parts(Some(status));
-                            if let Some(profile) = self.profiles.get(profile_id) {
-                                self.cleanup_browser_for_session(profile, session_id);
-                            }
-                            self.audit_principal_exit(
-                                &managed,
-                                Some(status),
-                                SessionEndReason::Exited,
-                            );
-                            return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
-                                running: false,
-                                exit_code,
-                                signal,
-                            }));
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            return Err(ProtocolError::new(
-                                ErrorCode::Internal,
-                                format!("try_wait failed: {}", e),
-                                RecommendedAction::Retry,
-                            ));
-                        }
-                    }
-                    break;
-                }
-            }
-
-            if !found {
-                let mut completed_map = super::lock_order::lock(
-                    &self.completed_sessions,
-                    super::lock_order::LockLevel::CompletedSessions,
-                );
-                if let Some(completed) = completed_map.remove(&session_id.to_string()) {
-                    return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
-                        running: false,
-                        exit_code: completed.exit_code,
-                        signal: completed.signal,
-                    }));
-                }
-                return Err(ProtocolError::new(
-                    ErrorCode::NotFound,
-                    format!("session '{}' not found", session_id),
-                    RecommendedAction::FixRequest,
-                ));
-            }
-
-            if Instant::now() >= deadline {
+        for (profile_id, session_slot) in &self.managed_sessions {
+            let mut sessions =
+                super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
+            let Some(pos) = sessions
+                .iter()
+                .position(|managed| managed.session_id == *session_id)
+            else {
+                continue;
+            };
+            let status = sessions[pos].session.child.try_wait().map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    format!("try_wait failed: {}", e),
+                    RecommendedAction::Retry,
+                )
+            })?;
+            let Some(status) = status else {
                 return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
                     running: true,
                     exit_code: None,
                     signal: None,
                 }));
+            };
+            let managed = Self::end_session_in_slot(
+                &self.completed_sessions,
+                &mut sessions,
+                pos,
+                Some(status),
+                SessionEndReason::Exited,
+            );
+            drop(sessions);
+            let (exit_code, signal) = exit_parts(Some(status));
+            if let Some(profile) = self.profiles.get(profile_id) {
+                self.cleanup_browser_for_session(profile, session_id);
             }
-
-            let remaining = deadline - Instant::now();
-            std::thread::sleep(WAIT_PRINCIPAL_POLL_INTERVAL.min(remaining));
+            self.audit_principal_exit(&managed, Some(status), SessionEndReason::Exited);
+            return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
+                running: false,
+                exit_code,
+                signal,
+            }));
         }
+
+        let mut completed_map = super::lock_order::lock(
+            &self.completed_sessions,
+            super::lock_order::LockLevel::CompletedSessions,
+        );
+        if let Some(completed) = completed_map.remove(&session_id.to_string()) {
+            return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
+                running: false,
+                exit_code: completed.exit_code,
+                signal: completed.signal,
+            }));
+        }
+        Err(ProtocolError::new(
+            ErrorCode::NotFound,
+            format!("session '{}' not found", session_id),
+            RecommendedAction::FixRequest,
+        ))
     }
 
     fn is_pid_alive(pid: i32) -> bool {
@@ -2983,6 +3016,10 @@ impl AgentRuntime {
                 ),
                 SessionEndReason::DaemonShutdown,
             );
+            // All at once: below, each is waited for.
+            for managed in &ending {
+                managed.session.kill();
+            }
             for managed in ending {
                 info!(
                     "Shutting down principal session {} for profile {}",
@@ -3626,28 +3663,35 @@ impl AgentRuntime {
 
         profile.enabled.store(false, Ordering::Release);
 
-        self.cleanup_all_browsers_for_profile(profile, RevokeReason::AdminRevoked);
-
-        if let Some(session_slot) = self.managed_sessions.get(profile_id) {
+        // The sessions go first. The launch of a session looks at `enabled` under the slot, so none
+        // is added after them; that of a browser looks at both before it is finished
+        // (`while_wanted`), so none is left behind the cleanup of the browsers.
+        let ending = match self.managed_sessions.get(profile_id) {
             // Recorded before the processes are killed, so their ends always have a reason.
-            let ending = Self::end_all_sessions_in_slot(
+            Some(session_slot) => Self::end_all_sessions_in_slot(
                 &self.completed_sessions,
                 &mut super::lock_order::lock(
                     session_slot,
                     super::lock_order::LockLevel::ManagedSession,
                 ),
                 SessionEndReason::ProfileDisabled,
+            ),
+            None => Vec::new(),
+        };
+        for managed in &ending {
+            info!(
+                "Disabling profile '{}' terminates session {} (pid {})",
+                profile_id,
+                managed.session_id,
+                managed.session.child.id()
             );
-            for managed in ending {
-                info!(
-                    "Disabling profile '{}' terminates session {} (pid {})",
-                    profile_id,
-                    managed.session_id,
-                    managed.session.child.id()
-                );
-                self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
-                drop(managed.session);
-            }
+            managed.session.kill();
+        }
+
+        self.cleanup_all_browsers_for_profile(profile, RevokeReason::AdminRevoked);
+
+        for managed in ending {
+            self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
         }
 
         let disable_event =
@@ -3666,13 +3710,7 @@ impl AgentRuntime {
             )
         })?;
 
-        if !profile.enabled.load(Ordering::Acquire) {
-            return Err(ProtocolError::new(
-                ErrorCode::Forbidden,
-                format!("profile '{}' is disabled", profile_id),
-                RecommendedAction::FixRequest,
-            ));
-        }
+        require_enabled(profile_id, profile)?;
 
         let generation = self.policy_runtime.current_generation();
         let snapshot = generation.find_snapshot(profile_id).ok_or_else(|| {
@@ -4298,6 +4336,7 @@ impl AgentRuntime {
     fn handle_list_sessions(
         &self,
         profile_filter: Option<&ProfileId>,
+        after: Option<&PrincipalSessionId>,
     ) -> Result<AdminResponse, ProtocolError> {
         let wall_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4332,12 +4371,8 @@ impl AgentRuntime {
             }
         }
 
-        let total = sessions_out.len() as u32;
         Ok(AdminResponse::SessionList(
-            passless_core::agent::SessionList {
-                sessions: sessions_out,
-                total,
-            },
+            passless_core::agent::SessionList::page(sessions_out, after),
         ))
     }
 
@@ -4418,6 +4453,7 @@ impl AgentRuntime {
                 .build()
                 .attributed_to(managed.external_principal.as_ref());
                 let _ = self.audit_gate.record(revoke_event);
+                managed.session.kill();
 
                 if let Some(profile) = self.profiles.get(profile_id) {
                     self.cleanup_browser_for_session(profile, session_id);
@@ -4516,6 +4552,24 @@ impl AgentRuntime {
             )
         })?;
 
+        let turn = self.launch_turn(profile_id, profile, None)?;
+        let result = self.launch_admin_browser(profile_id, profile, start_url, &turn);
+        if result.is_err() && turn.is_cancelled() {
+            // Whatever step found it first.
+            return Err(browser_ensure::launch_cancelled());
+        }
+        result
+    }
+
+    fn launch_admin_browser(
+        &self,
+        profile_id: &ProfileId,
+        profile: &ProfileRuntime,
+        start_url: Option<&str>,
+        turn: &launches::LaunchTurn<'_>,
+    ) -> Result<AdminResponse, ProtocolError> {
+        check_descriptors()?;
+
         let profile_config = &profile.profile_config;
 
         // The same selection and refusals as the principal's `EnsureBrowser` (R14, V-H7).
@@ -4558,27 +4612,18 @@ impl AgentRuntime {
             bind_parent_death: true,
         };
 
-        let mut browser_manager = super::lock_order::lock(
-            &self.browser_manager,
-            super::lock_order::LockLevel::BrowserManager,
-        );
-
         // A live lease whose bearers were all revoked (a grant revocation or a reload is closing
         // it) is not reusable: close it here and launch a fresh browser.
-        if let Some(stale) = browser_manager.find_live_lease_for_profile(profile_id)
+        let found = self.manager().find_live_lease_for_profile(profile_id);
+        if let Some(stale) = found
             && !self
                 .sign_registry
                 .has_live_bearer_for_lease(stale.id.as_str())
         {
-            close_lease_audited(
-                &self.audit_gate,
-                &self.sign_registry,
-                &mut browser_manager,
-                &stale.id,
-                RevokeReason::PolicyReload,
-            );
+            self.close_leases(&[stale.id], RevokeReason::PolicyReload);
         }
 
+        let mut browser_manager = self.manager();
         if let Some(existing_snapshot) = browser_manager.find_live_lease_for_profile(profile_id) {
             let cdp_endpoint = browser_manager
                 .lease_cdp_endpoint(&existing_snapshot.id)
@@ -4600,6 +4645,8 @@ impl AgentRuntime {
                 },
             ));
         }
+
+        drop(browser_manager);
 
         // The browser's relay must be able to reach a sign socket of its own UID; refuse up front
         // rather than time out waiting for an attach that cannot happen.
@@ -4650,26 +4697,25 @@ impl AgentRuntime {
             bearer_token: bearer_token.clone(),
         };
 
-        let lease_id = match browser_manager.launch_pending_with_agent_endpoint(
-            &config,
-            profile_id.clone(),
-            Some(&metadata),
-        ) {
+        turn.set_bearer(&bearer_token);
+        let lease_id = match self.start_browser(&config, profile_id, None, &metadata, turn) {
             Ok(id) => id,
             Err(e) => {
                 let registry = &self.sign_registry;
+                if turn.is_cancelled() {
+                    registry.revoke_registration(&bearer_token);
+                    return Err(browser_ensure::launch_cancelled());
+                }
                 return Err(launch_failed(&self.audit_gate, registry, &bearer_token, &e));
             }
         };
-        self.audit_launch(&lease_id, profile_id, &config, None);
-
         // The registration bearer lives and dies with the browser lease.
         if let Err(e) = self
             .sign_registry
             .bind_registration_lease(&bearer_token, lease_id.to_string())
         {
             self.sign_registry.revoke_registration(&bearer_token);
-            self.close_lease(&mut browser_manager, &lease_id, RevokeReason::LaunchFailed);
+            self.close_failed_launch(&lease_id, turn);
             return Err(ProtocolError::new(
                 ErrorCode::Internal,
                 format!("failed to bind registration context to lease: {}", e),
@@ -4681,7 +4727,8 @@ impl AgentRuntime {
         // lease's worker said hello with `attached = true`. The registration bearer was registered
         // before the spawn, so the transport accepts that hello even if it arrives before the
         // binding above. Otherwise the launch fails closed like any other launch failure.
-        let readiness = match browser_manager.await_interception(
+        let readiness = match await_interception(
+            &self.browser_manager,
             &lease_id,
             &self.sign_readiness,
             super::browser::INTERCEPTION_ATTACH_TIMEOUT,
@@ -4690,7 +4737,7 @@ impl AgentRuntime {
             Err(e) => {
                 warn!("browser launch for profile={} failed: {}", profile_id, e);
                 self.sign_registry.revoke_registration(&bearer_token);
-                self.close_lease(&mut browser_manager, &lease_id, RevokeReason::LaunchFailed);
+                self.close_failed_launch(&lease_id, turn);
                 return Err(ProtocolError::new(
                     ErrorCode::Internal,
                     format!("failed to launch browser: {}", e),
@@ -4699,7 +4746,7 @@ impl AgentRuntime {
             }
         };
 
-        let snapshot = browser_manager.snapshot(&lease_id).ok_or_else(|| {
+        let snapshot = self.manager().snapshot(&lease_id).ok_or_else(|| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 "browser lease not found after launch",
@@ -4745,6 +4792,19 @@ impl AgentRuntime {
         }
 
         drop(storage);
+
+        // Nothing until the activation waits. From here on whoever cancels the launch finds the lease
+        // with its grant and its sign context, or this finds the launch cancelled and grants nothing.
+        let lifecycle = super::lock_order::lock(
+            &profile.lifecycle_lock,
+            super::lock_order::LockLevel::ProfileLifecycle,
+        );
+        if turn.is_cancelled() {
+            drop(lifecycle);
+            self.sign_registry.revoke_registration(&bearer_token);
+            self.close_failed_launch(&lease_id, turn);
+            return Err(browser_ensure::launch_cancelled());
+        }
         let dynamic_credential_scope = profile_config.credential_refs.is_none();
         // With a `*` rule the pins constrain exact-rule matches only and the sign path reads them
         // from the live policy, so the grant is created even when no pinned credential is in the
@@ -4755,6 +4815,7 @@ impl AgentRuntime {
             .iter()
             .any(|rp| rp == passless_core::agent::config::ANY_RP_ID);
         let empty_credentials_allowed = dynamic_credential_scope || wildcard_scope;
+        let mut signs = true;
         if !config.rp_ids.is_empty() && (empty_credentials_allowed || !credential_refs.is_empty()) {
             let session_id = passless_core::agent::PrincipalSessionId::new();
             let grant_params = super::grant::GrantRequestParams {
@@ -4809,11 +4870,13 @@ impl AgentRuntime {
                                 sign_handler,
                             ) {
                                 log::error!("failed to register sign context: {}", e);
+                                signs = false;
                             } else if let Err(e) = self
                                 .sign_registry
                                 .bind_lease(&bearer_token, lease_id.to_string())
                             {
                                 log::error!("failed to bind sign context to lease: {}", e);
+                                signs = false;
                             } else {
                                 info!(
                                     "sign context registered and bound to lease for profile={}",
@@ -4840,17 +4903,35 @@ impl AgentRuntime {
         // An admin-launched browser is active from the start (no principal assertion activates
         // it): without this the lease stays authentication-pending and is expired at the login
         // deadline, killing the browser mid-session.
-        if let Err(e) = browser_manager.activate_after_assertion(&lease_id, config.ttl) {
+        let activated = self
+            .manager()
+            .activate_after_assertion(&lease_id, config.ttl);
+        if let Err(e) = &activated {
             warn!(
                 "browser lease {} for profile={} could not be activated: {}",
                 lease_id, profile_id, e
             );
         }
+        drop(lifecycle);
+        if activated.is_err() || !signs {
+            // A policy reload closes the lease before it cancels the launch.
+            self.sign_registry.revoke(&bearer_token);
+            self.sign_registry.revoke_registration(&bearer_token);
+            if let Some(grant_id) = session.grant_id() {
+                self.policy_runtime.rollback_grant(grant_id);
+            }
+            self.close_failed_launch(&lease_id, turn);
+            return Err(browser_ensure::launch_cancelled());
+        }
 
         // The start URL is opened only now that interception is attached and the bearer's
         // contexts are registered (defect B2).
-        self.open_deferred_start_url(&mut browser_manager, &lease_id);
-        let cdp_endpoint = browser_manager.lease_cdp_endpoint(&lease_id).flatten();
+        self.open_deferred_start_url(&lease_id);
+        if turn.is_cancelled() {
+            self.close_failed_launch(&lease_id, turn);
+            return Err(browser_ensure::launch_cancelled());
+        }
+        let cdp_endpoint = self.manager().lease_cdp_endpoint(&lease_id).flatten();
 
         Ok(AdminResponse::BrowserLaunched(
             passless_core::agent::protocol::BrowserLaunchedResponse {
@@ -4923,10 +5004,9 @@ impl AdminHandler for AgentRuntime {
             AdminRequest::TerminatePrincipal { profile_id } => {
                 self.handle_terminate_principal(profile_id)
             }
-            AdminRequest::WaitPrincipal {
-                session_id,
-                timeout_ms,
-            } => self.handle_wait_principal(session_id, *timeout_ms),
+            AdminRequest::WaitPrincipal { session_id, .. } => {
+                self.handle_wait_principal(session_id)
+            }
             AdminRequest::ListProfiles => self.handle_listprofiles(),
             AdminRequest::ShowProfile { profile_id } => self.handle_showprofile(profile_id),
             AdminRequest::ProfileStatus { profile_id } => self.handle_showprofile(profile_id),
@@ -4962,8 +5042,8 @@ impl AdminHandler for AgentRuntime {
             }
             AdminRequest::ShowDelegation { grant_id } => self.handle_show_grant(grant_id),
             AdminRequest::RevokeDelegation { grant_id } => self.handle_revoke_grant(grant_id),
-            AdminRequest::ListSessions { profile_id } => {
-                self.handle_list_sessions(profile_id.as_ref())
+            AdminRequest::ListSessions { profile_id, after } => {
+                self.handle_list_sessions(profile_id.as_ref(), after.as_ref())
             }
             AdminRequest::ShowSession { session_id } => self.handle_show_session(session_id),
             AdminRequest::RevokeSession { session_id } => self.handle_revoke_session(session_id),
@@ -5021,13 +5101,7 @@ impl PrincipalHandler for AgentRuntime {
             )
         })?;
 
-        if !profile.enabled.load(Ordering::Acquire) {
-            return Err(ProtocolError::new(
-                ErrorCode::Forbidden,
-                format!("profile '{}' is disabled", profile_id),
-                RecommendedAction::FixRequest,
-            ));
-        }
+        require_enabled(&profile_id, profile)?;
 
         if cred.uid != profile.uid || cred.gid != profile.gid {
             return Err(ProtocolError::new(
@@ -5062,8 +5136,6 @@ impl PrincipalHandler for AgentRuntime {
         let session = &managed.session;
 
         let proc_root = &session.proc_root;
-        // Everything else answers under the slot; a pre-request may wait for the human, so it
-        // copies what it needs and releases the slot first (LOCKING.md rule 3).
         let peer_pid = cred.pid;
 
         if identity.uid != session.identity.uid {
@@ -5103,6 +5175,21 @@ impl PrincipalHandler for AgentRuntime {
             ));
         }
 
+        if matches!(request, PrincipalRequest::Authority) {
+            return Ok(PrincipalResponse::Authority(
+                self.build_effective_authority(&profile_id, profile, managed),
+            ));
+        }
+
+        // Everything else may wait: for a browser, a store or the human. It gets a copy of what it
+        // needs, and the slot is released, so that the session can end meanwhile (LOCKING.md
+        // rule 3). What it then hands out, it checks against the session again.
+        let session_id = managed.session_id.clone();
+        let process_digest = managed.process_digest.clone();
+        let deadline = managed.deadline;
+        let external_principal = managed.external_principal.clone();
+        drop(sessions);
+
         match request {
             PrincipalRequest::Ping => Ok(PrincipalResponse::Pong),
             PrincipalRequest::Status => {
@@ -5115,9 +5202,7 @@ impl PrincipalHandler for AgentRuntime {
                     credential_count,
                 }))
             }
-            PrincipalRequest::Authority => Ok(PrincipalResponse::Authority(
-                self.build_effective_authority(&profile_id, profile, managed),
-            )),
+            PrincipalRequest::Authority => unreachable!("answered above"),
             PrincipalRequest::Instructions => {
                 let mode_str = format!("{:?}", profile.mode);
                 Ok(PrincipalResponse::Instructions(PrincipalInstructions {
@@ -5137,13 +5222,9 @@ impl PrincipalHandler for AgentRuntime {
             PrincipalRequest::ListCredentials {
                 profile_id: _req_profile_id,
                 rp_id,
-            } => {
-                // Reads the store under the backend locks: release the session's slot first.
-                drop(sessions);
-                self.handle_list_credentials(&profile_id, profile, rp_id.as_deref())
-            }
+            } => self.handle_list_credentials(&profile_id, profile, rp_id.as_deref()),
             PrincipalRequest::BrowserStatus => {
-                self.handle_browser_status(&profile_id, &managed.session_id, profile)
+                self.handle_browser_status(&profile_id, &session_id, profile)
             }
             PrincipalRequest::EnsureBrowser {
                 start_url,
@@ -5151,9 +5232,9 @@ impl PrincipalHandler for AgentRuntime {
                 direct_cdp,
             } => self.handle_ensure_browser(
                 &profile_id,
-                &managed.session_id,
-                &managed.process_digest,
-                managed.external_principal.as_ref(),
+                &session_id,
+                &process_digest,
+                external_principal.as_ref(),
                 start_url.as_deref(),
                 *headed,
                 *direct_cdp,
@@ -5162,14 +5243,19 @@ impl PrincipalHandler for AgentRuntime {
             PrincipalRequest::BrowserControl {
                 request_json,
                 timeout_ms,
-            } => self.handle_browser_control(
-                &profile_id,
-                &managed.session_id,
-                managed.external_principal.as_ref(),
-                request_json,
-                *timeout_ms,
-                profile,
-            ),
+            } => {
+                let response = self.handle_browser_control(
+                    &profile_id,
+                    &session_id,
+                    external_principal.as_ref(),
+                    request_json,
+                    *timeout_ms,
+                    profile,
+                )?;
+                // A shared browser outlives the session that asked.
+                self.live_session_slot(&profile_id, profile, &session_id)?;
+                Ok(response)
+            }
             PrincipalRequest::RequestAccess {
                 rp_id,
                 action,
@@ -5178,11 +5264,10 @@ impl PrincipalHandler for AgentRuntime {
                 account,
             } => {
                 let requester = pre_request::Requester {
-                    session_id: managed.session_id.clone(),
-                    deadline: managed.deadline,
-                    external_principal: managed.external_principal.clone(),
+                    session_id,
+                    deadline,
+                    external_principal,
                 };
-                drop(sessions);
                 self.handle_request_access(
                     &profile_id,
                     profile,
@@ -5883,8 +5968,8 @@ register = "deny"
 
     #[test]
     fn worker_tracker_try_acquire_respects_limit() {
-        let tracker = WorkerTracker::new();
-        for _ in 0..MAX_WORKERS {
+        let tracker = WorkerTracker::new(2);
+        for _ in 0..2 {
             assert!(tracker.try_acquire());
         }
         assert!(!tracker.try_acquire());
@@ -5892,8 +5977,8 @@ register = "deny"
 
     #[test]
     fn worker_tracker_release_allows_new_acquire() {
-        let tracker = WorkerTracker::new();
-        for _ in 0..MAX_WORKERS {
+        let tracker = WorkerTracker::new(2);
+        for _ in 0..2 {
             assert!(tracker.try_acquire());
         }
         assert!(!tracker.try_acquire());
@@ -5904,7 +5989,7 @@ register = "deny"
 
     #[test]
     fn worker_tracker_reap_finished_removes_completed_handles() {
-        let tracker = WorkerTracker::new();
+        let tracker = WorkerTracker::new(2);
         let h1 = std::thread::spawn(|| {});
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let gate_clone = gate.clone();
@@ -5947,7 +6032,7 @@ register = "deny"
 
     #[test]
     fn worker_tracker_join_all_waits_for_completion() {
-        let tracker = WorkerTracker::new();
+        let tracker = WorkerTracker::new(2);
         let flag = Arc::new(AtomicBool::new(false));
         let flag_clone = flag.clone();
 
@@ -5964,7 +6049,7 @@ register = "deny"
 
     #[test]
     fn worker_tracker_active_count_tracks_acquire_release() {
-        let tracker = WorkerTracker::new();
+        let tracker = WorkerTracker::new(2);
 
         assert!(tracker.try_acquire());
         assert!(tracker.try_acquire());
@@ -6416,6 +6501,17 @@ register = "deny"
         }
     }
 
+    fn close(
+        audit_gate: &AuditGate,
+        registry: &SignContextRegistry,
+        manager: &mut BrowserProcessManager,
+        lease_id: &BrowserLeaseId,
+        reason: RevokeReason,
+    ) {
+        let taken = take_revoked(manager, std::slice::from_ref(lease_id), reason);
+        finish_closing(audit_gate, registry, manager.stop_timeouts(), taken);
+    }
+
     #[test]
     fn a_stale_bearers_lease_is_terminated_and_audited_though_only_the_manager_holds_it() {
         use super::super::audit::test_support::read_audit_events;
@@ -6453,11 +6549,11 @@ register = "deny"
         assert!(!registry.has_live_bearer_for_lease(lease_id.as_str()));
         assert!(manager.find_live_lease_for_profile(&profile).is_some());
 
-        close_leases_by_id(
+        close(
             &audit_gate,
             &registry,
             &mut manager,
-            &stale.lease_ids,
+            &lease_id,
             RevokeReason::PolicyReload,
         );
 
@@ -6487,12 +6583,12 @@ register = "deny"
         // The late bearer is remembered, so its use is audited, not silently unauthorized.
         assert!(registry.lookup_revoked_sign(&token).is_some());
 
-        // Closing a lease that is already gone, or an id that is not one, is harmless.
-        close_leases_by_id(
+        // Closing a lease that is already gone is harmless.
+        close(
             &audit_gate,
             &registry,
             &mut manager,
-            &[lease_id.to_string(), "not-a-lease".to_string()],
+            &lease_id,
             RevokeReason::PolicyReload,
         );
     }
@@ -6525,12 +6621,14 @@ register = "deny"
         assert_eq!(failures(), 1);
 
         let profile = ProfileId::new("test-profile").unwrap();
-        for (reason, expected) in [
-            (RevokeReason::PrincipalExit, 1),
-            (RevokeReason::LaunchFailed, 2),
-        ] {
+        for (cancelled, expected) in [(true, 1), (false, 2)] {
             let (mut manager, lease_id) = launch_sleeping_lease(dir.path(), &profile);
-            close_lease_audited(&audit_gate, &registry, &mut manager, &lease_id, reason);
+            let mut end = || {
+                let taken = take_failed_launch(&audit_gate, &mut manager, &lease_id, cancelled);
+                finish_closing(&audit_gate, &registry, manager.stop_timeouts(), taken);
+            };
+            end();
+            end();
             assert_eq!(failures(), expected);
         }
     }
@@ -6543,7 +6641,7 @@ register = "deny"
         let (mut manager, lease_id) = launch_sleeping_lease(dir.path(), &profile);
         let registry = SignContextRegistry::new();
 
-        close_lease_audited(
+        close(
             &audit_gate,
             &registry,
             &mut manager,
@@ -6551,7 +6649,7 @@ register = "deny"
             RevokeReason::PrincipalExit,
         );
         // A second teardown path racing to the same lease writes nothing.
-        close_lease_audited(
+        close(
             &audit_gate,
             &registry,
             &mut manager,
@@ -6580,23 +6678,17 @@ register = "deny"
         // The browser dies on its own (a signal: no exit code).
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         let started = Instant::now();
-        let exits = loop {
-            let exits = manager.check_exits();
-            if !exits.is_empty() {
-                break exits;
+        let dead = loop {
+            let dead = take_dead(&mut manager);
+            if !dead.is_empty() {
+                break dead;
             }
             assert!(started.elapsed() < Duration::from_secs(10), "exit not seen");
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(exits.len(), 1);
-        retire_dead_lease_audited(
-            &audit_gate,
-            &mut manager,
-            &exits[0].lease_id,
-            LeaseEnd::Crashed {
-                exit_code: exits[0].exit_code,
-            },
-        );
+        assert_eq!(dead.len(), 1);
+        let registry = SignContextRegistry::new();
+        finish_closing(&audit_gate, &registry, manager.stop_timeouts(), dead);
 
         let crashes = lease_records(&audit_dir, "browser_lease.crash");
         assert_eq!(crashes.len(), 1, "{crashes:?}");
@@ -6605,7 +6697,7 @@ register = "deny"
         assert_eq!(lease_records(&audit_dir, "browser_lease.cleanup").len(), 1);
         assert!(lease_records(&audit_dir, "browser_lease.revoke").is_empty());
         assert!(manager.snapshot(&lease_id).is_none(), "the lease is gone");
-        assert!(manager.check_exits().is_empty(), "a crash is seen once");
+        assert!(take_dead(&mut manager).is_empty(), "a crash is seen once");
         assert_eq!(audit_gate.metrics().snapshot().browser_crashes, 1);
     }
 
@@ -6617,18 +6709,18 @@ register = "deny"
         let (mut manager, lease_id, clock) = launch_sleeping_lease_with_clock(dir.path(), &profile);
 
         clock.advance(Duration::from_secs(301));
-        let expired = manager.check_expired();
-        assert_eq!(expired, vec![lease_id.clone()]);
-        for id in &expired {
-            retire_dead_lease_audited(&audit_gate, &mut manager, id, LeaseEnd::Expired);
-        }
+        let expired = take_dead(&mut manager);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].0.id, lease_id);
+        let registry = SignContextRegistry::new();
+        finish_closing(&audit_gate, &registry, manager.stop_timeouts(), expired);
 
         let expires = lease_records(&audit_dir, "browser_lease.expire");
         assert_eq!(expires.len(), 1, "{expires:?}");
         assert_eq!(expires[0]["lease_id"].as_str(), Some(lease_id.as_str()));
         assert_eq!(lease_records(&audit_dir, "browser_lease.cleanup").len(), 1);
         assert!(manager.snapshot(&lease_id).is_none(), "the lease is gone");
-        assert!(manager.check_expired().is_empty(), "an expiry is seen once");
+        assert!(take_dead(&mut manager).is_empty(), "an expiry is seen once");
     }
 
     /// A principal session that has already exited (`true`), as the runtime holds it.

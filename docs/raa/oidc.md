@@ -304,7 +304,7 @@ pods in a kind cluster; GitHub's tokens are tested only with claims made like it
 | 403 | `unassigned_subject` | the subject is not in `[[oidc.users]]`, and no rule matches |
 | 403 | `unusable_subject` | the `sub` has a space or a character outside ASCII, or is longer than 128 characters together with `oidc:<name>:`; it can be neither listed nor matched by a rule, so configure another `sub` at the provider |
 | 403 | `blocked_subject` | the subject is `blocked` in `[[oidc.users]]` |
-| 503 | `issuer_unavailable` | the provider's keys cannot be fetched |
+| 503 | `issuer_unavailable` | the provider's keys cannot be fetched, or not in time |
 | 502 | `unlock_failed` | the user's [Vault store](vault.md) did not open; the gateway's log has the reason |
 
 ## When the provider is down
@@ -313,7 +313,7 @@ pods in a kind cluster; GitHub's tokens are tested only with claims made like it
   apart. Without static tokens nobody could connect yet, so `/readyz` answers 503, and in Kubernetes the pod gets no
   traffic. The keys of one provider are enough. The log names each of the others, whose users get a 503 until it answers.
   With static tokens the gateway is ready at once.
-- **Later:** nothing changes for up to an hour, and `/readyz` stays at 200.
+- **Later:** nothing changes for up to an hour, and `/readyz` stays at 200. Only a token with a new key gets 503.
 
 ## Removing a user
 

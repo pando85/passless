@@ -1,9 +1,9 @@
 # ADR 0015: Remote Agent Authentication and Session Delegation
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-24) for the scope of [RAA V1](../plans/raa-v1.md): the rows marked Done in the [roadmap](#high-level-roadmap). What the others leave open remains a proposal
 - **Date:** 2026-12-09
 - **Decision owners:** Passless maintainers
-- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented; so are OIDC behind an MCP gateway (4a), signed-in scraping (7a), a credential store per user (8a), encrypted stores and Vault, and the Kubernetes chart; see [RAA V1](../plans/raa-v1.md). High availability, process separation and the rest of phases 4 and 8 are planned in [RAA V2](../plans/raa-v2.md)
+- **Implementation status:** Phases 1–3 (headless mode, gateway-asserted remote identity, MCP gateway) implemented; so are OIDC behind an MCP gateway (4a), signed-in scraping (7a), a credential store per user (8a), encrypted stores and Vault, and the Kubernetes chart; see [RAA V1](../plans/raa-v1.md). Of [RAA V2](../plans/raa-v2.md), the metrics and claim rules for a shared profile are implemented, and gateways forward requests to each other, which the chart does not use yet. The rest of high availability, process separation and the rest of phases 4 and 8 are planned
 
 ## Context
 
@@ -153,8 +153,9 @@ k8s SA, CI OIDC)                   │                                 │
 - A gateway often shares one audience between its backends; the scope required
   per MCP server then stops another backend from replaying a token here, except
   for tokens that hold every scope. Exchanging the token for one whose only
-  audience is this RAA removes the problem and is planned for V2.
-- Kubernetes service-account tokens and claim rules follow with the same
+  audience is this RAA removes the problem
+  ([`sole_audience`](../raa/oidc.md#which-audiences-are-accepted)).
+- Kubernetes service-account tokens and claim rules use the same
   validation ([V2-A](../plans/raa-v2.md#v2-a-identity-beyond-listed-subjects)).
 - Claims map to a **user** (credential owner) and a **profile** (authority).
   This separation is the basis for multi-user support (see
@@ -299,10 +300,10 @@ Phase numbers name the work; the order is the one of this table.
 | Done | Encrypted stores and Vault (V1-N) | One envelope for `local` and Vault KV v2; Vault unlocked by the user's login. | A copied volume, or a user's token used directly against Vault, yields no passkey. |
 | Next | One-way sync (V1-O) | The user's client pushes chosen passkeys to the gateway. | A passkey made on a desktop signs in remotely; an agent's token can neither push nor read one. |
 | Done | Kubernetes chart (V1-H) | One pod: single-user, or multi-user listing its users. | Both modes install on kind and pass the smoke checks; the multi-user one passes the cross-user tests. |
-| Next | 9a. Metrics (V2-E) | Prometheus metrics of the gateway and the daemon on their own port; `ServiceMonitor`, alerts and a dashboard in the chart. | A scrape on kind shows a sign-in, a refusal and a failed login; no metric names a user, a site or a session. |
-| Next | 9b. High availability (V2-F) | Several replicas in Vault mode: requests reach the pod that holds their session; rolling upgrades drain it first. | On kind with two replicas, killing one pod leaves the other's sessions alone and its users can sign in again at once; an upgrade ends no active session before the drain limit. |
+| Partly | 9a. Metrics (V2-E) | Done: Prometheus metrics of the gateway and the daemon on their own port; `ServiceMonitor` in the chart. Next: alerts and a dashboard. | A scrape on kind shows a sign-in, a refusal and a failed login; no metric names a user, a site or a session. |
+| Partly | 9b. High availability (V2-F) | Several replicas in Vault mode. Done: signature counters with a shared Vault; requests are forwarded to the gateway that holds their session. Next: rolling upgrades drain a pod first; several replicas in the chart. | On kind with two replicas, killing one pod leaves the other's sessions alone and its users can sign in again at once; an upgrade ends no active session before the drain limit. |
 | Next | Process separation (V2-B, V2-C) | Pipe-mode CDP behind a filtering relay; a UID per user's browser; own network namespace. | From a browser's UID, every store, the administrative socket and other browsers are unreachable. |
-| Next | 4b. Identity without listed subjects | Claim and group rules, workload identity, RFC 9728 metadata, token exchange. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
+| Done | 4b. Identity without listed subjects | Done: claim and group rules for a shared profile; RFC 9728 metadata; exchanged tokens; workload identity. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
 | Next | 8b. Quotas and audit per user | Limits on sessions, operations and memory; audit by principal. | One user at the limit does not affect another; one user's records can be exported alone. |
 | Next | 8c. User provisioning (V2-G) | A valid token of a new user in an allowed group creates a profile from a template, with the user's own Vault folder. | A new user signs in with their own passkey with no operator action and no restart; removing the user ends sessions and access. |
 | Later | 5. Session broker | Extract session state in pipe mode; scoped leases, expiry, revocation and renewal. | Authorized session reuse and rejection of expired or unauthorized leases. |
@@ -310,7 +311,7 @@ Phase numbers name the work; the order is the one of this table.
 | Later | 7b. Platform | Remote approvals, management API, dynamic provisioning, further consumers. | A platform such as Forkline provisions instances and approves escalations remotely. |
 
 Phases 1–3 form the remote passkey MVP. V1 adds the rows from 4a to the chart; V2
-is the remaining "Next" rows. Cross-user negative tests are a release gate from V1
+is what the "Partly" and "Next" rows leave open. Cross-user negative tests are a release gate from V1
 on. 8c needs process separation first: it lets anyone the IdP accepts into the
 instance, and the daemon must learn to add profiles without a restart.
 

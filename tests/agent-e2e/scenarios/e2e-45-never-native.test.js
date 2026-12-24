@@ -20,7 +20,7 @@ const { stopExtensionWorker, extensionWorkerTargets } = require('../lib/browser'
 // Not covered here: an unloaded extension (chrome.runtime.reload()); no product path unloads it (plan D1), and D6
 // layer 3 (no device access, E2E-46) is what contains it.
 // Port-only: lists worker targets and creates browser contexts over a CDP port; the extension worker is hidden from the agent in pipe mode by design (ADR 0014 §4.3, E2E-52).
-scenario({ id: 'E2E-45', title: 'never native: before attach, conditional mediation, worker stopped', ci: true }, async ctx => {
+scenario({ id: 'E2E-45', humanDevice: true, title: 'never native: before attach, conditional mediation, worker stopped', ci: true }, async ctx => {
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' } },
     profiles: { agent: { mode: 'same-user', rules: [{ rp: 'rp-a.test', authenticate: 'allow', register: 'deny' }] } },

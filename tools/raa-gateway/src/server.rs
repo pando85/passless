@@ -15,6 +15,7 @@ use crate::audit::{Audit, Event, Extra};
 use crate::backoff::{
     Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
 };
+use crate::connections::{self, Place as Connection, all_end};
 use crate::handle::{Handles, Place};
 use crate::oidc::{Oidc, Refused};
 use crate::peer::forward::{Failed, Others, Outgoing};
@@ -22,7 +23,7 @@ use crate::peer::{self, Peers};
 use crate::ready::Readiness;
 use crate::refusals::{NO_CREDENTIALS, WINDOW};
 use crate::resource;
-use crate::session::{BridgeError, Session, Wrapper, short};
+use crate::session::{BridgeError, Session, Wrapper, longest_end, short};
 use crate::share::{Full, Limits, Share, Shares};
 use crate::snapshot::inline_snapshots;
 use crate::token::{Principal, TokenFile};
@@ -32,20 +33,22 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::Router;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::map_response_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Extension, Router};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 
 pub const SESSION_HEADER: &str = "mcp-session-id";
 pub const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
@@ -56,23 +59,31 @@ pub const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2025-06-18", "2025-11-25"];
 /// Largest accepted request body.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-/// The bytes of request bodies at once, for as long as the requests take. Parsed, one can need 16 times as
-/// much.
+/// What a request takes of the memory besides its text: buffers, and the task that serves it.
+const REQUEST_BYTES: usize = 16 * 1024;
+/// The bytes of requests at once, for as long as they take. Parsed, a body can need 16 times as much.
 const BODIES: Limits = Limits {
     all: 32 * 1024 * 1024,
     per_user: 8 * 1024 * 1024,
 };
-/// A client has this long to send the body of a request.
-const BODY_LIMIT: Duration = Duration::from_secs(30);
 /// The same for users whom this gateway does not know. Anyone at the identity provider can be one, and all that
 /// they can ask for is a session at another gateway, which takes a short message.
 const STRANGERS: Limits = Limits {
-    all: 1024 * 1024,
-    per_user: 64 * 1024,
+    all: 2 * 1024 * 1024,
+    per_user: 128 * 1024,
 };
+/// Largest request body accepted from them.
+const MAX_STRANGERS_REQUEST_BYTES: usize = 64 * 1024;
 /// How long a request at another gateway goes on when the client is gone: long enough to have been sent, and
 /// for most answers. The other gateway deals with it in any case.
 const GIVEN_UP: Duration = Duration::from_secs(5);
+/// Requests of a user at once for each session they may have: calls that they queue up for one browser do not
+/// keep the others out.
+const REQUESTS_PER_SESSION: usize = 8;
+/// For the answers to the requests whose sessions ended because the gateway stops.
+const LAST_ANSWERS: Duration = Duration::from_secs(1);
+/// How often a gateway that stops looks for sessions that were still starting.
+const STOP_CHECK: Duration = Duration::from_millis(100);
 /// Largest wrapper line inspected (screenshots arrive base64-encoded).
 pub const DEFAULT_MAX_LINE: usize = 32 * 1024 * 1024;
 /// JSON-RPC codes used by the gateway itself.
@@ -123,6 +134,7 @@ pub struct ServeConfig {
     pub max_sessions_per_token: usize,
     /// Most sessions at once, all tokens together.
     pub max_sessions: usize,
+    pub connections: connections::Limits,
     pub allowlists: Allowlists,
     /// Accepted `Origin` values, normalized (see [`normalize_origin`]). Requests without an
     /// `Origin` header are accepted.
@@ -161,6 +173,8 @@ enum NotOpened {
     /// The user's sessions are at their limit, and all busy.
     UserLimit,
     GatewayLimit,
+    /// The gateway is stopping: it takes no new sessions.
+    Draining,
     /// The user's passkey store cannot be opened.
     Store,
     Spawn,
@@ -172,6 +186,7 @@ impl NotOpened {
         match self {
             Self::UserLimit => (Event::Refusal, "session_limit"),
             Self::GatewayLimit => (Event::Refusal, "gateway_session_limit"),
+            Self::Draining => (Event::Refusal, "gateway_stopping"),
             Self::Store => (Event::SessionStart, "unlock_failed"),
             Self::Spawn => (Event::SessionStart, "spawn_failed"),
         }
@@ -187,6 +202,7 @@ impl NotOpened {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "too many sessions on this gateway",
             ),
+            Self::Draining => plain(StatusCode::SERVICE_UNAVAILABLE, "this gateway is stopping"),
             Self::Store => plain(
                 StatusCode::BAD_GATEWAY,
                 "your passkey store cannot be opened; ask the operator of this gateway",
@@ -197,17 +213,16 @@ impl NotOpened {
 }
 
 /// Who sent a request to this gateway: both with the address of the client.
-#[derive(Debug, Clone, Copy)]
 enum Sender {
-    Client(IpAddr),
+    Client(IpAddr, Connection),
     /// Another gateway, for its client.
     Peer(IpAddr),
 }
 
 impl Sender {
-    fn client(self) -> IpAddr {
+    fn client(&self) -> IpAddr {
         match self {
-            Self::Client(address) | Self::Peer(address) => address,
+            Self::Client(address, _) | Self::Peer(address) => *address,
         }
     }
 }
@@ -308,8 +323,6 @@ enum Unserved {
     /// The session ended during the request.
     SessionEnded,
     NotOpened(NotOpened),
-    /// The gateway is stopping: it takes no new sessions.
-    Draining,
     /// It has too many requests, or lacks something else.
     Overloaded,
     /// The user has too many requests, or too large ones.
@@ -335,7 +348,7 @@ impl Unserved {
     const VERDICTS: [(&str, Self); 10] = [
         ("unknown_session", Self::UnknownSession),
         ("session_ended", Self::SessionEnded),
-        ("draining", Self::Draining),
+        ("draining", Self::NotOpened(NotOpened::Draining)),
         ("pod_full", Self::NotOpened(NotOpened::GatewayLimit)),
         ("unknown_user", Self::UnknownUser),
         ("user_limit", Self::NotOpened(NotOpened::UserLimit)),
@@ -354,7 +367,7 @@ impl Unserved {
         match self {
             Self::UnknownSession => "unknown_session",
             Self::SessionEnded => "session_ended",
-            Self::Draining => "draining",
+            Self::NotOpened(NotOpened::Draining) => "draining",
             Self::NotOpened(NotOpened::GatewayLimit) => "pod_full",
             Self::UnknownUser => "unknown_user",
             Self::NotOpened(NotOpened::UserLimit) => "user_limit",
@@ -371,8 +384,7 @@ impl Unserved {
     /// or their store cannot be opened: that would multiply the limit, or the outage.
     fn try_next(self) -> bool {
         match self {
-            Self::Draining
-            | Self::NotOpened(NotOpened::GatewayLimit)
+            Self::NotOpened(NotOpened::Draining | NotOpened::GatewayLimit)
             | Self::Overloaded
             | Self::UnknownUser
             | Self::Unreachable => true,
@@ -392,15 +404,10 @@ impl Unserved {
             }
             Self::SessionEnded => plain(StatusCode::NOT_FOUND, "session ended"),
             Self::NotOpened(reason) => reason.response(),
-            Self::Draining => plain(StatusCode::SERVICE_UNAVAILABLE, "this gateway is stopping"),
-            Self::Overloaded => plain(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many requests on this gateway",
-            ),
-            Self::Busy => plain(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many or too large requests of this user at once",
-            ),
+            Self::Overloaded => connections::overloaded("too many requests on this gateway"),
+            Self::Busy => {
+                connections::overloaded("too many or too large requests of this user at once")
+            }
             Self::UnknownUser => plain(
                 StatusCode::FORBIDDEN,
                 "signed in, but the gateway of this session has no Passless profile for you",
@@ -415,6 +422,10 @@ struct Gateway {
     others: Option<Others>,
     /// Of the requests that peers send on.
     peer_shares: Shares,
+    /// Of those of clients.
+    requests: Shares,
+    /// The ends of sessions of clients, which do not count among their requests.
+    ends: Shares,
     /// The bytes of request bodies in memory.
     bodies: Shares,
     /// Those of users whom this gateway does not know.
@@ -430,6 +441,9 @@ struct Gateway {
     starting: Mutex<HashMap<String, usize>>,
     stores: Stores,
     readiness: Readiness,
+    /// No session opens any more. Set before the sessions are looked at, and read with `sessions` locked: so
+    /// none is missed.
+    stopping: AtomicBool,
     /// When a problem with the token file was last logged: every request finds it again.
     token_file_logged: Mutex<Option<Instant>>,
 }
@@ -500,7 +514,7 @@ impl EndReason {
 
 /// Serve on `listener` until `shutdown` completes, then end every session.
 pub async fn serve(
-    config: ServeConfig,
+    mut config: ServeConfig,
     audit: impl Into<Arc<Audit>>,
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -515,15 +529,27 @@ pub async fn serve(
         })?),
         None => None,
     };
+    // Those places are never given to others.
+    let waiting = (config.connections.connections / 8).max(1);
+    config.oidc = config.oidc.with_waiting(waiting);
     let limits = peer::limits(config.max_sessions, config.max_sessions_per_token);
+    let ends = peer::ends(limits, config.max_sessions_per_token);
     let others = config
         .handles
         .address()
         .zip(config.peers.as_ref())
-        .map(|(own, peers)| Others::new(own, peers, limits));
+        .map(|(own, peers)| Others::new(own, peers, limits, ends));
     let gateway = Arc::new(Gateway {
         others,
         peer_shares: Shares::new(limits),
+        requests: Shares::new(request_limits(
+            &config.connections,
+            config.max_sessions_per_token,
+        )),
+        ends: Shares::new(end_limits(
+            &config.connections,
+            config.max_sessions_per_token,
+        )),
         bodies: Shares::new(BODIES),
         strangers: Shares::new(STRANGERS),
         backoff: Backoff::new(config.backoff),
@@ -534,6 +560,7 @@ pub async fn serve(
         starting: Mutex::new(HashMap::new()),
         stores: Stores::default(),
         readiness: Readiness::default(),
+        stopping: AtomicBool::new(false),
         token_file_logged: Mutex::default(),
     });
     let reaper = tokio::spawn(reap(gateway.clone()));
@@ -556,37 +583,65 @@ pub async fn serve(
         .merge(resource::routes(gateway.config.oidc.resource()));
     let stopping = gateway.clone();
     let (stop_peers, stopped) = oneshot::channel::<()>();
-    let clients = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let limits_of_clients = gateway.config.connections;
+    let clients = connections::serve(listener, limits_of_clients, app, async move {
         shutdown.await;
         // Now: open requests and sessions take a while to end, and the gateway may be killed before.
         stopping.audit.flush();
+        stopping.stopping.store(true, Ordering::SeqCst);
         drop(stop_peers);
     });
     let peers = async {
-        if let (Some(listener), Some(peers)) = (peer_listener, &gateway.config.peers) {
-            let app = peer_app(gateway.clone());
-            tokio::select! {
-                () = peer::serve(listener, peers.tls.clone(), app, limits, async { _ = stopped.await }) => {}
-                () = peers.tls.watch(peers.reload) => {}
-            }
+        let (Some(listener), Some(peers)) = (peer_listener, &gateway.config.peers) else {
+            return JoinSet::new();
+        };
+        let app = peer_app(gateway.clone());
+        let last = limits_of_clients.last;
+        let stopped = async { _ = stopped.await };
+        tokio::select! {
+            left = peer::serve(listener, peers.tls.clone(), app, limits, last, stopped) => left,
+            () = peers.tls.watch(peers.reload) => JoinSet::new(),
         }
     };
-    let (result, ()) = tokio::join!(clients, peers);
+    let (mut left, mut left_peers) = tokio::join!(clients, peers);
     reaper.abort();
     keys.abort();
     watcher.abort();
-    let mut sessions: Vec<_> = gateway.lock_sessions().values().cloned().collect();
-    sessions.extend(gateway.lock_ending().iter().cloned());
-    for session in sessions {
-        gateway.end(&session, EndReason::Shutdown).await;
+    gateway.stores.open_no_more();
+    // What is still open gets its answer from here on: that the result is unknown.
+    if let Some(others) = &gateway.others {
+        others.cut_off();
     }
+    gateway.end_all().await;
+    // Their requests have an answer now.
+    tokio::join!(
+        all_end(&mut left, LAST_ANSWERS),
+        all_end(&mut left_peers, LAST_ANSWERS)
+    );
     gateway.stores.stop(&gateway.config.wrapper).await;
     gateway.audit.finish();
-    result
+    Ok(())
+}
+
+/// How many requests may be open at once, for each user: at most half of what the connections allow, which
+/// limit them all together.
+fn request_limits(connections: &connections::Limits, max_sessions_per_token: usize) -> Limits {
+    Limits {
+        all: usize::MAX,
+        per_user: max_sessions_per_token
+            .saturating_mul(REQUESTS_PER_SESSION)
+            .min(connections.requests() / 2),
+    }
+}
+
+/// How many sessions each user may end at once: at most a quarter of what the connections allow.
+fn end_limits(connections: &connections::Limits, max_sessions_per_token: usize) -> Limits {
+    Limits {
+        all: usize::MAX,
+        per_user: max_sessions_per_token
+            .max(peer::MIN_ENDS)
+            .min(connections.requests() / 4),
+    }
 }
 
 impl Gateway {
@@ -611,6 +666,9 @@ impl Gateway {
         principal: &Principal,
     ) -> Result<(Reservation<'_>, Option<Arc<Session>>), NotOpened> {
         let mut sessions = self.lock_sessions();
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(NotOpened::Draining);
+        }
         let mut starting = self.lock_starting();
         let mine = sessions
             .values()
@@ -775,6 +833,38 @@ impl Gateway {
         self.stores
             .lock(&self.config.wrapper, principal, in_use)
             .await;
+    }
+
+    /// Whether there is no session: none open, none that starts and none that ends.
+    fn is_empty(&self) -> bool {
+        let sessions = self.lock_sessions();
+        sessions.is_empty() && self.lock_starting().is_empty() && self.lock_ending().is_empty()
+    }
+
+    /// End all sessions, at the same time. New ones do not open any more, but some may be starting.
+    ///
+    /// With the open requests before ([`connections::Limits::last`]), the stores after and then the daemon, all
+    /// of it has to fit into the time that the container has to stop: 45 s in `charts/` and `contrib/raa/`.
+    async fn end_all(self: &Arc<Self>) {
+        let ended = async {
+            while !self.is_empty() {
+                let mut sessions: Vec<_> = self.lock_sessions().values().cloned().collect();
+                sessions.extend(self.lock_ending().iter().cloned());
+                if sessions.is_empty() {
+                    tokio::time::sleep(STOP_CHECK).await;
+                }
+                let mut ending = JoinSet::new();
+                for session in sessions {
+                    let gateway = self.clone();
+                    ending.spawn(async move { gateway.end(&session, EndReason::Shutdown).await });
+                }
+                while ending.join_next().await.is_some() {}
+            }
+        };
+        let limit = longest_end(self.config.shutdown_grace) + Duration::from_secs(1);
+        if tokio::time::timeout(limit, ended).await.is_err() {
+            log::warn!("some sessions did not end in time");
+        }
     }
 
     /// End the sessions of static tokens that are gone. The request that notices does not wait for it: it
@@ -1034,13 +1124,22 @@ impl Gateway {
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, challenge);
         }
+        if let Refused::Unavailable(_) = refused {
+            let after = HeaderValue::from_static("5");
+            response.headers_mut().insert(header::RETRY_AFTER, after);
+        }
         response
     }
 
     /// The gate in front of every `/mcp` request but `GET`, before authentication: the origin.
-    fn admit(&self, peer: SocketAddr, headers: &HeaderMap) -> Result<Sender, Response> {
+    fn admit(
+        &self,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+        connection: Connection,
+    ) -> Result<Sender, Response> {
         self.check_origin(headers)?;
-        Ok(Sender::Client(self.client(peer, headers)))
+        Ok(Sender::Client(self.client(peer, headers), connection))
     }
 
     /// The server a principal's sessions run.
@@ -1306,25 +1405,50 @@ async fn get_mcp(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> Res
 async fn delete_mcp(
     State(gateway): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(connection): Extension<Connection>,
     headers: HeaderMap,
 ) -> Response {
-    let sender = gateway.admit(peer, &headers);
-    serve_mcp(gateway, sender, headers, None, to_client).await
+    let sender = gateway.admit(peer, &headers, connection);
+    serve_mcp(gateway, sender, headers, None, to_client, false).await
+}
+
+/// A request that is not read yet.
+struct Unread {
+    /// The size of what came before the body. It stays in memory as long as the headers do.
+    head: usize,
+    body: Body,
+}
+
+impl From<Request> for Unread {
+    fn from(request: Request) -> Self {
+        let target = request
+            .uri()
+            .path_and_query()
+            .map_or(0, |t| t.as_str().len());
+        let headers = request.headers().iter();
+        let headers = headers.map(|(name, value)| name.as_str().len() + value.len());
+        Self {
+            head: target + headers.sum::<usize>(),
+            body: request.into_body(),
+        }
+    }
 }
 
 async fn post_mcp(
     State(gateway): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(connection): Extension<Connection>,
     request: Request,
 ) -> Response {
     let headers = request.headers().clone();
-    let sender = gateway.admit(peer, &headers);
+    let sender = gateway.admit(peer, &headers, connection);
     serve_mcp(
         gateway,
         sender,
         headers,
-        Some(request.into_body()),
+        Some(request.into()),
         to_client,
+        false,
     )
     .await
 }
@@ -1368,13 +1492,21 @@ fn peer_client(headers: &HeaderMap) -> Result<Sender, Response> {
 
 async fn peer_delete(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     let sender = peer_client(&headers);
-    serve_mcp(gateway, sender, headers, None, to_peer).await
+    serve_mcp(gateway, sender, headers, None, to_peer, true).await
 }
 
 async fn peer_post(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
     let headers = request.headers().clone();
     let sender = peer_client(&headers);
-    serve_mcp(gateway, sender, headers, Some(request.into_body()), to_peer).await
+    serve_mcp(
+        gateway,
+        sender,
+        headers,
+        Some(request.into()),
+        to_peer,
+        true,
+    )
+    .await
 }
 
 /// Answer the request of `sender`, or say why it is refused, in the form that `answer` gives it.
@@ -1382,14 +1514,18 @@ async fn peer_post(State(gateway): State<Arc<Gateway>>, request: Request) -> Res
 /// In a task of its own, to the end also if the sender goes away: the audit and the metrics have what became of
 /// the request, it keeps its share of the memory for as long as it needs it, and a client that gives up while the
 /// browser starts leaves a session that can be replaced, not one that is initializing for ever. Its place among
-/// those of other gateways is free as soon as nobody waits: many calls to a browser that hangs do not shut the
-/// user out.
+/// the user's requests is free as soon as nobody waits: many calls to a browser that hangs do not shut the user
+/// out.
+///
+/// If it `drains`, what still comes of a request that is refused is read before the answer. For clients the
+/// connection does that after it ([`connections`]).
 async fn serve_mcp(
     gateway: Arc<Gateway>,
     sender: Result<Sender, Response>,
     headers: HeaderMap,
-    mut unread: Option<Body>,
+    mut unread: Option<Unread>,
     answer: fn(&Gateway, Result<Response, Unserved>) -> Response,
+    drains: bool,
 ) -> Response {
     // Dropped with this future, and then `waiter` is closed.
     let (waiter, _place) = mpsc::channel(1);
@@ -1400,8 +1536,8 @@ async fn serve_mcp(
             Err(response) => Ok(response),
         };
         let response = answer(&serving, served);
-        if let Some(body) = unread {
-            peer::drain(body).await;
+        if let Some(unread) = unread.filter(|_| drains) {
+            peer::drain(unread.body).await;
         }
         response
     };
@@ -1412,21 +1548,23 @@ async fn serve_mcp(
     })
 }
 
-/// Read what a message holds, `most` bytes. `user` has a share of the memory for it, which grows as it arrives: what
-/// is only announced takes nothing from others. What is refused stays in `body`.
+/// Read what a message holds, `most` bytes. `user` has a share of the memory for the request, which grows as the
+/// body arrives: what is only announced takes nothing from others. What is refused stays in `unread`.
 async fn read_body(
     memory: &Shares,
     most: usize,
     user: &str,
-    body: &mut Body,
+    unread: &mut Unread,
 ) -> Result<Result<(Bytes, Share), Response>, Unserved> {
     let too_large = || plain(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
+    let Unread { head, body } = unread;
     let length = body.size_hint().lower();
     let length = usize::try_from(length).unwrap_or(usize::MAX);
     if length > most {
         return Ok(Err(too_large()));
     }
-    let mut share = memory.take(user, 0)?;
+    let besides = *head + REQUEST_BYTES;
+    let mut share = memory.take(user, besides)?;
     let mut read = Vec::new();
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
@@ -1439,7 +1577,7 @@ async fn read_body(
         if read.len() + data.len() > most {
             return Ok(Err(too_large()));
         }
-        share.grow_to(read.len() + data.len())?;
+        share.grow_to(besides + read.len() + data.len())?;
         read.extend_from_slice(&data);
     }
     Ok(Ok((read.into(), share)))
@@ -1509,7 +1647,7 @@ impl Message {
 /// Whoever waits for an answer: closed when they are gone. A share that they are given is theirs until then.
 type Waiter = mpsc::Sender<Share>;
 
-/// Answer a request at `/mcp`, or one that a peer sent on. `unread` is the body of a `POST`; it is read only for
+/// Answer a request at `/mcp`, or one that a peer sent on. `unread` has the body of a `POST`; it is read only for
 /// users who are known, or may be elsewhere. A `DELETE` has none.
 ///
 /// A client's request goes to the owner of the session that it names, or, if it opens one, to the first of
@@ -1518,20 +1656,30 @@ async fn handle(
     gateway: Arc<Gateway>,
     sender: Sender,
     headers: HeaderMap,
-    unread: &mut Option<Body>,
+    unread: &mut Option<Unread>,
     waiter: Waiter,
 ) -> Result<Response, Unserved> {
     let client = ClientKey::new(sender.client());
     let others = match sender {
-        Sender::Client(_) => gateway.others.as_ref(),
+        Sender::Client(..) => gateway.others.as_ref(),
         Sender::Peer(_) => None,
     };
-    let user = match gateway.authenticate(client, &headers).await {
+    let authenticate = gateway.authenticate(client, &headers);
+    let user = match &sender {
+        Sender::Client(_, connection) => {
+            match connection.check(async { Ok(authenticate.await) }).await {
+                Ok(user) => user,
+                Err(response) => return Ok(response),
+            }
+        }
+        Sender::Peer(_) => authenticate.await,
+    };
+    let user = match user {
         Ok(principal) => Ok(principal),
         Err(Denied::Unknown(refused)) if others.is_some() => Err(refused),
         Err(Denied::Unknown(refused)) => {
             return match sender {
-                Sender::Client(_) => Ok(gateway.refuse_access_token(&refused, client)),
+                Sender::Client(..) => Ok(gateway.refuse_access_token(&refused, client)),
                 // The one that sent it on may find who serves them, and writes it down if nobody does.
                 Sender::Peer(_) => Err(Unserved::UnknownUser),
             };
@@ -1554,29 +1702,49 @@ async fn handle(
         if owner.is_some() || unread.is_none() || others.was_refused(&name) {
             return Ok(gateway.refuse_access_token(refused, client));
         }
-        memory = (&gateway.strangers, STRANGERS.per_user);
+        memory = (&gateway.strangers, MAX_STRANGERS_REQUEST_BYTES);
     }
-    // The end of a session always gets through: it also ends the calls that wait there.
-    if let (Sender::Peer(_), Some(_)) = (&sender, &unread) {
-        let share = gateway.peer_shares.take(&name, 1)?;
-        // Or they are gone already.
-        let _ = waiter.try_send(share);
+    // The end of a session does not count among the requests: it also ends the calls that wait there.
+    match (&sender, unread.is_some()) {
+        (Sender::Client(_, connection), true) => {
+            connection.hold(gateway.requests.take(&name, 1)?);
+        }
+        (Sender::Client(_, connection), false) => connection.hold(gateway.ends.take(&name, 1)?),
+        (Sender::Peer(_), true) => {
+            let share = gateway.peer_shares.take(&name, 1)?;
+            // Or they are gone already.
+            let _ = waiter.try_send(share);
+        }
+        (Sender::Peer(_), false) => {}
     }
     let (ask, body, memory) = match unread {
-        None => (Ask::End, Bytes::new(), None),
-        Some(body) => {
+        None => {
+            // Many clients do not wait for the answer: their session ends all the same.
+            if let Sender::Client(_, connection) = &sender
+                && let Err(response) = connection.accept()
+            {
+                return Ok(response);
+            }
+            (Ask::End, Bytes::new(), None)
+        }
+        Some(request) => {
             let (memory, most) = memory;
-            let limit = match sender {
-                Sender::Client(_) => BODY_LIMIT,
-                Sender::Peer(_) => peer::RECEIVE_LIMIT,
+            let read = read_body(memory, most, &name, request);
+            let read = match &sender {
+                Sender::Client(_, connection) => {
+                    let read = async { read.await.unwrap_or_else(|e| Err(e.response())) };
+                    connection.receive(read).await
+                }
+                Sender::Peer(_) => match tokio::time::timeout(peer::RECEIVE_LIMIT, read).await {
+                    Ok(read) => read?,
+                    Err(_) => {
+                        // Nothing more is waited for.
+                        *unread = None;
+                        return Ok(StatusCode::REQUEST_TIMEOUT.into_response());
+                    }
+                },
             };
-            let read = read_body(memory, most, &name, body);
-            let Ok(read) = tokio::time::timeout(limit, read).await else {
-                // Nothing more is waited for.
-                *unread = None;
-                return Ok(StatusCode::REQUEST_TIMEOUT.into_response());
-            };
-            let (body, memory) = match read? {
+            let (body, memory) = match read {
                 Ok(read) => read,
                 Err(response) => return Ok(response),
             };

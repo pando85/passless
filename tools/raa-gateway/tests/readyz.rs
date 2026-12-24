@@ -9,6 +9,7 @@ use std::time::Duration;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::connections::Limits;
 use raa_gateway::handle::Handles;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::server::{ServeConfig, serve};
@@ -156,6 +157,7 @@ impl Gateway {
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
             max_sessions: 1,
+            connections: Limits::new(64),
             allowlists: Allowlists::default(),
             allowed_origins: Vec::new(),
             trusted_proxies: TrustedProxies::default(),

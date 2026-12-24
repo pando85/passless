@@ -9,6 +9,7 @@
 //! an environment reduced to [`WRAPPER_ENV`] and the operator's `pass_env` names.
 
 use crate::allowlist::{McpServer, error_response};
+use crate::files::restore_limit;
 use crate::handle::Handle;
 use crate::token::Principal;
 
@@ -178,7 +179,8 @@ impl Session {
             .prefix("raa-session-")
             .permissions(Permissions::from_mode(0o700))
             .tempdir()?;
-        let mut child = Command::new(&wrapper.program)
+        let mut command = Command::new(&wrapper.program);
+        command
             .args(wrapper.args(server, &principal.profile))
             .current_dir(workdir.path())
             .env_clear()
@@ -190,8 +192,9 @@ impl Session {
             // Own process group: a terminal Ctrl+C reaches the gateway, which ends the sessions,
             // and a forced end reaches everything the wrapper started in its group.
             .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        restore_limit(command.as_std_mut());
+        let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child
             .stdout
@@ -399,9 +402,7 @@ impl Session {
     /// than it may take.
     pub async fn wait_gone(&self, grace: Duration) {
         let mut gone = self.gone.subscribe();
-        // For its standard input, its exit, SIGTERM and SIGKILL.
-        let limit = 2 * (grace + KILL_GRACE);
-        if tokio::time::timeout(limit, gone.wait_for(|gone| *gone))
+        if tokio::time::timeout(longest_end(grace), gone.wait_for(|gone| *gone))
             .await
             .is_err()
         {
@@ -435,6 +436,11 @@ impl Session {
             let _ = child.kill().await;
         }
     }
+}
+
+/// How long [`Session::shutdown`] may take: for the wrapper's standard input, its exit, SIGTERM and SIGKILL.
+pub fn longest_end(grace: Duration) -> Duration {
+    2 * (grace + KILL_GRACE)
 }
 
 /// Signal the wrapper's process group (its pid: it was started with `process_group(0)`). Only

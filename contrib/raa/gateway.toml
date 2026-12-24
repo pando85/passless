@@ -40,6 +40,10 @@ max_sessions_per_token = 4
 # this container; the gateway's default is 32.
 max_sessions = 8
 
+# Connections open at once. Unset, as many as the open files allow (tools/raa-gateway/README.md,
+# "Connections").
+# max_connections = 464
+
 # Environment of the MCP server wrappers: the gateway clears it and passes a fixed list (PATH,
 # HOME, LANG, LC_*, TZ, XDG_*, PASSLESS_*, PLAYWRIGHT_BROWSERS_PATH, CHROME_DEVTOOLS_MCP_*, ...;
 # tools/raa-gateway/README.md, "Wrapper processes"), which is all the image needs. Name extra
