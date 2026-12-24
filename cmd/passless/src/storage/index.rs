@@ -1,5 +1,7 @@
 use crate::storage::CredentialFilter;
 use crate::storage::rp_id::ValidatedRpId;
+#[cfg(feature = "sync")]
+use crate::storage::{Stamp, StoredFile};
 use crate::util::{bytes_to_hex, shell_quote};
 
 use std::collections::HashMap;
@@ -196,6 +198,13 @@ impl CredentialCache {
         }
     }
 
+    /// Remove an entry and return its credential, unless it expired.
+    #[cfg(feature = "sync")]
+    pub fn take(&mut self, path: &Path) -> Option<soft_fido2::Credential> {
+        let cached = self.cache.remove(path)?;
+        (Instant::now() < cached.expires_at).then_some(cached.credential)
+    }
+
     pub fn evict_expired(&mut self) {
         let now = Instant::now();
 
@@ -338,6 +347,55 @@ pub fn load_credential_paths(
 
     debug!("Loaded {} credentials into indexes", indexes.id.len());
     Ok(indexes)
+}
+
+/// Every credential file under `storage_dir`; `None` if there is no such directory. Unlike
+/// [`load_credential_paths`] it fails if any part cannot be read: a caller deletes what is missing.
+#[cfg(feature = "sync")]
+pub fn scan_credentials(
+    storage_dir: &Path,
+    extension: &str,
+) -> std::io::Result<Option<Vec<StoredFile>>> {
+    match scan_credentials_once(storage_dir, extension) {
+        // Somebody deleted a file meanwhile.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            scan_credentials_once(storage_dir, extension)
+        }
+        found => found,
+    }
+}
+
+#[cfg(feature = "sync")]
+fn scan_credentials_once(
+    storage_dir: &Path,
+    extension: &str,
+) -> std::io::Result<Option<Vec<StoredFile>>> {
+    let entries = match std::fs::read_dir(storage_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let hidden = entry.file_name().as_encoded_bytes().starts_with(b".");
+        if hidden || !std::fs::metadata(entry.path())?.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(entry.path())? {
+            let path = file?.path();
+            if path.extension().is_none_or(|found| found != extension) {
+                continue;
+            }
+            if let Some(named) = CredentialPathInfo::from_path(&path, extension) {
+                files.push(StoredFile {
+                    rp_id: named.rp_id.to_string(),
+                    id: named.cred_id,
+                    stamp: Stamp::of(&path)?,
+                });
+            }
+        }
+    }
+    Ok(Some(files))
 }
 
 /// Relying-party directories under `storage_dir` that the current user owns but that grant group
@@ -563,5 +621,62 @@ mod tests {
     fn insecure_rp_dirs_is_empty_for_a_missing_storage_dir() {
         let dir = tempfile::tempdir().unwrap();
         assert!(insecure_rp_dirs(&dir.path().join("missing")).is_empty());
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_scan_finds_every_credential_file_and_nothing_else() {
+        let dir = unreadable_store("gpg");
+        std::fs::write(dir.path().join("pin.gpg"), b"x").unwrap();
+        std::fs::write(dir.path().join("example.com/notes.gpg"), b"x").unwrap();
+        let mut found: Vec<_> = scan_credentials(dir.path(), "gpg")
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|file| (file.rp_id, file.id))
+            .collect();
+        found.sort();
+        let indexes = load_credential_paths(dir.path(), "gpg").unwrap();
+        assert_eq!(found, indexes.credentials());
+
+        let missing = scan_credentials(&dir.path().join("missing"), "gpg");
+        assert_eq!(missing.unwrap(), None);
+    }
+
+    /// `load_credential_paths` answers "empty" for all of these.
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_scan_fails_if_any_part_of_the_store_cannot_be_read() {
+        // Links to themselves: they do not open, for root neither.
+        let unreadable = |path: &Path| std::os::unix::fs::symlink(path, path).unwrap();
+        let dir = unreadable_store("bin");
+        scan_credentials(dir.path(), "bin").unwrap();
+
+        let file = dir.path().join("example.com/ff.bin");
+        unreadable(&file);
+        assert!(scan_credentials(dir.path(), "bin").is_err(), "a file");
+        std::fs::remove_file(&file).unwrap();
+
+        let site = dir.path().join("example.net");
+        unreadable(&site);
+        assert!(scan_credentials(dir.path(), "bin").is_err(), "a site");
+
+        assert!(scan_credentials(&site, "bin").is_err(), "the store");
+        let file = dir.path().join("example.com/aa.bin");
+        assert!(scan_credentials(&file, "bin").is_err(), "not a directory");
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_stamp_tells_a_file_from_the_one_that_replaced_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("aa.bin");
+        std::fs::write(&file, b"one").unwrap();
+        let first = Stamp::of(&file).unwrap();
+        assert_eq!(Stamp::of(&file).unwrap(), first);
+        let next = dir.path().join("next");
+        std::fs::write(&next, b"two").unwrap();
+        std::fs::rename(&next, &file).unwrap();
+        assert_ne!(Stamp::of(&file).unwrap(), first);
     }
 }

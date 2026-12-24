@@ -10,6 +10,8 @@ use crate::storage::index::{
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
 use crate::storage::{CANNOT_OPEN, CredentialFilter, CredentialStorage, open_error};
+#[cfg(feature = "sync")]
+use crate::storage::{ReadError, ScanError, Stamp, StoredFile, SyncReader, ValidatedRpId, index};
 use crate::util::{atomic_write_in_dir, create_secure_dir_all};
 
 use soft_fido2::Result;
@@ -70,37 +72,6 @@ impl LocalStorageAdapter {
         })
     }
 
-    fn load_credential_from_path(&self, path: &Path) -> Result<soft_fido2::Credential> {
-        self.read_record(path).map(|record| record.to_soft_fido2())
-    }
-
-    fn read_record(&self, path: &Path) -> Result<Credential<'static>> {
-        debug!("Loading credential");
-        // The identity the file claims by its name, which the envelope has to confirm. The name holds
-        // the credential ID, so only the site is logged.
-        let named = CredentialPathInfo::from_path(path, "bin").ok_or(CANNOT_OPEN)?;
-        let rp_id = named.rp_id.as_str();
-        let mut file = fs::File::open(path).map_err(|e| {
-            error!("Failed to open a credential file of {rp_id}: {e}");
-            open_error(&e)
-        })?;
-        let mut contents = Zeroizing::new(Vec::new());
-        file.read_to_end(&mut contents).map_err(|e| {
-            error!("Failed to read a credential file of {rp_id}: {e}");
-            soft_fido2::Error::Other
-        })?;
-        let record = Record::Credential {
-            rp_id,
-            id: &named.cred_id,
-        };
-        let contents = open_record(self.cipher.as_ref(), record, contents).map_err(|e| {
-            error!("Cannot open a credential of {rp_id}: {e}");
-            CANNOT_OPEN
-        })?;
-
-        Credential::from_bytes(&contents).map_err(|_| CANNOT_OPEN)
-    }
-
     /// `synced`: mark it. Otherwise it keeps the mark that it has.
     fn save_credential(&mut self, cred: &soft_fido2::Credential, synced: bool) -> Result<()> {
         let mut our_cred = Credential::from_soft_fido2(cred);
@@ -111,8 +82,9 @@ impl LocalStorageAdapter {
         let path_info = CredentialPathInfo::new(rp_id, cred.id.clone(), "bin".to_string());
 
         let path = path_info.to_path(&self.storage_dir);
-        our_cred.synced =
-            synced || path.exists() && self.read_record(&path).is_ok_and(|old| old.synced);
+        our_cred.synced = synced
+            || path.exists()
+                && read_record(&path, self.cipher.as_ref()).is_ok_and(|old| old.synced);
 
         let parent = path.parent().ok_or(soft_fido2::Error::Other)?;
         create_secure_dir_all(parent).map_err(|e| {
@@ -159,7 +131,65 @@ impl LocalStorageAdapter {
         let path = &self.iteration_files[self.iteration_index];
         self.iteration_index += 1;
 
-        self.load_credential_from_path(path)
+        load_credential(path, self.cipher.as_ref())
+    }
+}
+
+fn load_credential(path: &Path, cipher: Option<&StoreCipher>) -> Result<soft_fido2::Credential> {
+    read_record(path, cipher).map(|record| record.to_soft_fido2())
+}
+
+fn read_record(path: &Path, cipher: Option<&StoreCipher>) -> Result<Credential<'static>> {
+    debug!("Loading credential");
+    // The identity the file claims by its name, which the envelope has to confirm. The name holds
+    // the credential ID, so only the site is logged.
+    let named = CredentialPathInfo::from_path(path, "bin").ok_or(CANNOT_OPEN)?;
+    let rp_id = named.rp_id.as_str();
+    let mut file = fs::File::open(path).map_err(|e| {
+        error!("Failed to open a credential file of {rp_id}: {e}");
+        open_error(&e)
+    })?;
+    let mut contents = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut contents).map_err(|e| {
+        error!("Failed to read a credential file of {rp_id}: {e}");
+        soft_fido2::Error::Other
+    })?;
+    let record = Record::Credential {
+        rp_id,
+        id: &named.cred_id,
+    };
+    let contents = open_record(cipher, record, contents).map_err(|e| {
+        error!("Cannot open a credential of {rp_id}: {e}");
+        CANNOT_OPEN
+    })?;
+
+    Credential::from_bytes(&contents).map_err(|_| CANNOT_OPEN)
+}
+
+#[cfg(feature = "sync")]
+struct LocalReader {
+    storage_dir: PathBuf,
+    cipher: Option<StoreCipher>,
+}
+
+#[cfg(feature = "sync")]
+impl SyncReader for LocalReader {
+    fn scan(&self) -> std::result::Result<Option<Vec<StoredFile>>, ScanError> {
+        index::scan_credentials(&self.storage_dir, "bin")
+            .map_err(|e| ScanError::Failed(e.to_string()))
+    }
+
+    fn read(
+        &self,
+        rp_id: &str,
+        id: &[u8],
+    ) -> std::result::Result<(soft_fido2::Credential, Stamp), ReadError> {
+        let rp_id = rp_id.parse::<ValidatedRpId>().map_err(|e| e.to_string())?;
+        let path = index::get_credential_path(&self.storage_dir, &rp_id, id, "bin");
+        let stamp = Stamp::of(&path).map_err(|e| e.to_string())?;
+        let credential =
+            load_credential(&path, self.cipher.as_ref()).map_err(|e| format!("{e:?}"))?;
+        Ok((credential, stamp))
     }
 }
 
@@ -189,7 +219,7 @@ impl CredentialStorage for LocalStorageAdapter {
             .ok_or(soft_fido2::Error::DoesNotExist)?;
 
         let path = path_info.to_path(&self.storage_dir);
-        self.load_credential_from_path(&path)
+        load_credential(&path, self.cipher.as_ref())
     }
 
     fn write(&mut self, cred_ref: soft_fido2::CredentialRef) -> Result<()> {
@@ -207,7 +237,7 @@ impl CredentialStorage for LocalStorageAdapter {
         let path = info
             .ok_or(soft_fido2::Error::DoesNotExist)?
             .to_path(&self.storage_dir);
-        self.read_record(&path).map(|record| record.synced)
+        read_record(&path, self.cipher.as_ref()).map(|record| record.synced)
     }
 
     fn delete(&mut self, id: &[u8]) -> Result<()> {
@@ -247,6 +277,14 @@ impl CredentialStorage for LocalStorageAdapter {
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         Some(self.indexes.credentials())
+    }
+
+    #[cfg(feature = "sync")]
+    fn sync_reader(&self) -> Option<Box<dyn SyncReader>> {
+        Some(Box::new(LocalReader {
+            storage_dir: self.storage_dir.clone(),
+            cipher: self.cipher.clone(),
+        }))
     }
 }
 

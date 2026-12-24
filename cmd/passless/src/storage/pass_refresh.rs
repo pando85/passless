@@ -6,6 +6,8 @@ use crate::storage::pass::{
     GpgBackend, PassStorageAdapter as InnerPassStorageAdapter, TEMP_FILE_EXCLUDE_PATTERN,
 };
 use crate::storage::{CredentialFilter, CredentialStorage, RelyingPartyMetadata};
+#[cfg(feature = "sync")]
+use crate::storage::{Stamp, SyncReader, pass::reader::PassReader};
 use git2::{Oid, Repository};
 use log::{debug, warn};
 use passless_core::error::Result;
@@ -486,6 +488,28 @@ impl CredentialStorage for PassStorageAdapter {
 
     fn disable_user_verification(&self) -> bool {
         self.inner.disable_user_verification()
+    }
+
+    #[cfg(feature = "sync")]
+    fn sync_reader(&self) -> Option<Box<dyn SyncReader>> {
+        Some(Box::new(PassReader::new(
+            self.store_path.clone(),
+            &self.path,
+            self.sync.policy(),
+        )))
+    }
+
+    #[cfg(feature = "sync")]
+    fn keep_written(&mut self, credential: &soft_fido2::CredentialRef) {
+        // Not in a store that was closed right after the write.
+        if self.availability_epoch.is_some() {
+            self.inner.keep_written(credential);
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    fn take_written(&mut self, id: &[u8]) -> Option<(soft_fido2::Credential, Stamp)> {
+        self.inner.take_written(id)
     }
 
     fn cleanup_expired_cache(&mut self) {

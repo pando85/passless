@@ -3,8 +3,12 @@
 pub mod availability;
 pub mod gpg_id;
 pub mod init;
+#[cfg(feature = "sync")]
+pub(super) mod reader;
 pub mod sync;
 
+#[cfg(feature = "sync")]
+use crate::storage::Stamp;
 use crate::storage::credential::Credential;
 use crate::storage::index::{
     CredentialCache, CredentialIndexes, CredentialPathInfo, get_credential_path,
@@ -16,6 +20,7 @@ use crate::util::{create_dir_all_for_encrypted, dirs_others_can_write, is_sticky
 use passless_core::error::{Error, Result};
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -294,7 +299,8 @@ impl PassStorageAdapter {
             .and_then(|policy| self.decryption_affinity.get(policy))
             .cloned();
 
-        let first = decrypt_with_gnupg_binary(binary, ciphertext, preferred.as_deref());
+        let first =
+            decrypt_with_gnupg_binary(binary, &try_secret_key(preferred.as_deref()), ciphertext);
         let output = match first {
             Ok(output) => output,
             Err(error) if preferred.is_some() => {
@@ -305,7 +311,7 @@ impl PassStorageAdapter {
                 if let Some(policy) = &policy {
                     self.decryption_affinity.remove(policy);
                 }
-                decrypt_with_gnupg_binary(binary, ciphertext, None)?
+                decrypt_with_gnupg_binary(binary, &[], ciphertext)?
             }
             Err(error) => return Err(error),
         };
@@ -910,17 +916,22 @@ fn run_gnupg_encrypt(
     Ok(())
 }
 
+fn try_secret_key(preferred: Option<&str>) -> Vec<&str> {
+    preferred
+        .into_iter()
+        .flat_map(|key| ["--try-secret-key", key])
+        .collect()
+}
+
 fn decrypt_with_gnupg_binary(
     binary: &Path,
+    options: &[&str],
     ciphertext: &[u8],
-    preferred_secret_key: Option<&str>,
 ) -> Result<GpgDecryptOutput> {
     let mut command = Command::new(binary);
-    command.arg("--quiet").arg("--status-fd").arg("2");
-    if let Some(key) = preferred_secret_key {
-        command.arg("--try-secret-key").arg(key);
-    }
     command
+        .args(["--quiet", "--status-fd", "2"])
+        .args(options)
         .arg("--decrypt")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -971,31 +982,39 @@ fn parse_gpg_decryption_key(status: &str) -> Option<String> {
 /// running `gpg --list-packets --verbose`.
 #[allow(dead_code)]
 fn extract_gpg_key_ids(path: &Path) -> Result<Vec<String>> {
-    let output = std::process::Command::new("gpg")
-        .args(["--batch", "--no-tty", "--list-packets", "--verbose"])
-        .arg(path)
-        .output()
-        .map_err(|e| {
-            Error::Storage(format!(
-                "Failed to run gpg --list-packets on {}: {}",
-                path.display(),
-                e
-            ))
-        })?;
+    let arguments = ["--batch", "--no-tty", "--list-packets", "--verbose"].map(OsStr::new);
+    let arguments = [&arguments[..], &[path.as_os_str()]].concat();
+    let packets = run_gpg(Path::new("gpg"), &arguments, &[])
+        .map_err(|e| Error::Storage(format!("{}: {e}", path.display())))?;
+    Ok(parse_recipient_key_ids(&packets))
+}
 
+/// The output of `gpg`, which gets `input`.
+fn run_gpg(binary: &Path, arguments: &[&OsStr], input: &[u8]) -> Result<String> {
+    let error = |e: std::io::Error| Error::Storage(format!("Failed to run gpg: {e}"));
+    let mut child = Command::new(binary)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(error)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // It may not read all of it: its status tells.
+        let _ = stdin.write_all(input);
+    }
+    let output = child.wait_with_output().map_err(error)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::Storage(format!(
-            "gpg --list-packets failed for {}: {}",
-            path.display(),
-            stderr.trim()
-        )));
+        return Err(Error::Storage(format!("gpg failed: {}", stderr.trim())));
     }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+fn parse_recipient_key_ids(packets: &str) -> Vec<String> {
     let mut key_ids: Vec<String> = Vec::new();
 
-    for line in stdout.lines() {
+    for line in packets.lines() {
         if line.contains("pubkey enc packet")
             && let Some(after_keyid) = line.split("keyid ").nth(1)
         {
@@ -1011,7 +1030,7 @@ fn extract_gpg_key_ids(path: &Path) -> Result<Vec<String>> {
         }
     }
 
-    Ok(key_ids)
+    key_ids
 }
 
 /// Result of comparing expected vs actual recipients for a single credential file.
@@ -1153,6 +1172,22 @@ impl CredentialStorage for PassStorageAdapter {
 
     fn cleanup_expired_cache(&mut self) {
         self.cache.evict_expired();
+    }
+
+    #[cfg(feature = "sync")]
+    fn keep_written(&mut self, credential: &soft_fido2::CredentialRef) {
+        if let Some(named) = self.indexes.id.get(credential.id) {
+            let path = named.to_path(&self.get_fido2_path());
+            self.cache.evict_oldest_if_full();
+            self.cache.insert(path, credential.to_owned());
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    fn take_written(&mut self, id: &[u8]) -> Option<(soft_fido2::Credential, Stamp)> {
+        let path = self.indexes.id.get(id)?.to_path(&self.get_fido2_path());
+        let credential = self.cache.take(&path)?;
+        Some((credential, Stamp::of(&path).ok()?))
     }
 }
 
