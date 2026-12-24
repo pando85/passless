@@ -298,13 +298,48 @@ fn create_single_dir(path: &Path, require_private: bool) -> io::Result<()> {
 }
 
 pub fn create_secure_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    let path = path.as_ref();
+    create_dir_all(path.as_ref(), true)
+}
+
+/// For files that are encrypted before they are written, as in a password store: other users may read
+/// an existing directory, but not write to it. New ones are private.
+pub fn create_dir_all_for_encrypted(path: &Path) -> io::Result<()> {
+    create_dir_all(path, false)
+}
+
+/// The directories on the way to `path`, itself included, that keep
+/// [`create_dir_all_for_encrypted`] from using it, because other users can write to them.
+pub fn dirs_others_can_write(path: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = current_uid();
+    let mut dirs: Vec<PathBuf> = path
+        .ancestors()
+        .filter(|dir| dir.parent().is_some())
+        .filter(|dir| {
+            fs::symlink_metadata(dir)
+                .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 != 0)
+        })
+        .map(Path::to_path_buf)
+        .collect();
+    dirs.reverse();
+    dirs
+}
+
+/// Whether `dir` is meant for all users, as `/tmp`.
+pub fn is_sticky(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    fs::symlink_metadata(dir).is_ok_and(|meta| meta.mode() & libc::S_ISVTX != 0)
+}
+
+fn create_dir_all(path: &Path, private: bool) -> io::Result<()> {
     let mut current = PathBuf::new();
 
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
         current.push(component);
-        let require_private = components.peek().is_none();
+        let require_private = private && components.peek().is_none();
 
         if current == Path::new("/") {
             continue;
@@ -492,6 +527,35 @@ mod tests {
             "must reject existing dir with insecure permissions"
         );
         assert!(result.unwrap_err().to_string().contains("insecure"));
+    }
+
+    #[test]
+    fn others_may_read_but_not_write_a_directory_for_encrypted_files() {
+        let dir = tempdir().unwrap();
+        let store = dir.path().join("store");
+        let target = store.join("fido2");
+        create_dir_all_for_encrypted(&target).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&store), mode(&target)), (0o700, 0o700));
+
+        for (of_store, of_target, refused) in [
+            (0o755, 0o755, vec![]),
+            (0o700, 0o750, vec![]),
+            (0o700, 0o775, vec![&target]),
+            (0o777, 0o755, vec![&store]),
+            (0o775, 0o775, vec![&store, &target]),
+        ] {
+            fs::set_permissions(&store, fs::Permissions::from_mode(of_store)).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(of_target)).unwrap();
+            let case = format!("{of_store:o} {of_target:o}");
+            let result = create_dir_all_for_encrypted(&target);
+            assert_eq!(result.is_ok(), refused.is_empty(), "{case}");
+            assert_eq!(
+                dirs_others_can_write(&target).iter().collect::<Vec<_>>(),
+                refused
+            );
+            assert_eq!(mode(&target), of_target, "not changed");
+        }
     }
 
     #[test]

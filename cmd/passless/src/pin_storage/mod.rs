@@ -394,6 +394,11 @@ pub trait PinStorage: Send + Sync {
         Ok(())
     }
 
+    /// Why the state can't be saved, with the fix, when that is a directory other users can write to.
+    fn write_blocked(&self) -> Option<String> {
+        None
+    }
+
     /// Discard cached state when externally managed storage is unavailable.
     fn cleanup_cache(&self) {}
 }
@@ -424,6 +429,10 @@ impl PinStorage for Box<dyn PinStorage> {
 
     fn before_save(&self, state: &PinState) -> Result<(), StatusCode> {
         (**self).before_save(state)
+    }
+
+    fn write_blocked(&self) -> Option<String> {
+        (**self).write_blocked()
     }
 
     fn cleanup_cache(&self) {

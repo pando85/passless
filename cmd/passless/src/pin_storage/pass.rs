@@ -5,8 +5,8 @@ use crate::pin_storage::{
     read_stored,
 };
 use crate::storage::pass::sync::PassGitSync;
-use crate::storage::pass::{GpgBackend, encrypt_pin_state, gpg_id};
-use crate::util::create_secure_dir_all;
+use crate::storage::pass::{Entries, GpgBackend, encrypt_pin_state, gpg_id, write_blocked};
+use crate::util::create_dir_all_for_encrypted;
 
 use passless_core::error::{Error, Result};
 
@@ -241,7 +241,7 @@ impl PassPinStorage {
             })?;
 
         if let Some(parent) = path.parent() {
-            create_secure_dir_all(parent).map_err(|e| {
+            create_dir_all_for_encrypted(parent).map_err(|e| {
                 warn!("Failed to create directory: {}", e);
                 StatusCode::Other
             })?;
@@ -292,6 +292,10 @@ impl PassPinStorage {
 }
 
 impl PinStorage for PassPinStorage {
+    fn write_blocked(&self) -> Option<String> {
+        write_blocked(&self.store_path, &self.fido2_path, Entries::Pin)
+    }
+
     fn cleanup_cache(&self) {
         let _ = self.check_availability();
     }
@@ -392,6 +396,7 @@ pub(crate) mod tests {
     use super::*;
 
     use crate::storage::pass::tests::{FAKE_GPG_WRITES_OUTPUT, write_fake_gpg};
+    use crate::util::create_secure_dir_all;
 
     /// Decrypt with a fake `gpg`, as [`PassPinStorage::decrypt`] does with the real one.
     pub(super) fn decrypt_with(

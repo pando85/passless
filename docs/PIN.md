@@ -77,7 +77,7 @@ already blocked, the wait starts with the next start of Passless.
 | "Passless must be restarted to use the PIN", or the browser asks you to insert the key again | Three wrong PINs in a row | `systemctl --user restart passless` |
 | The PIN is blocked, or the key is locked | No attempts are left | [Remove the PIN](#forgotten-or-blocked-pin) |
 | "Passless can't read its PIN state" | Passless refuses everything, because a PIN may be set | [See below](#the-pin-state-cant-be-read) |
-| Even the right PIN gives an error, and no attempt is used up | Passless can't save its PIN state. In a freshly cloned password store, other users can often read the folder, and then Passless doesn't write to it | Look in the log. For the cloned store: `chmod 700 ~/.password-store/fido2` |
+| "The PIN can't be used", or even the right PIN gives an error | Passless can't save its PIN state, so it compares no PIN and uses up no attempt. For `pass`, one reason is that [other users can write to the store](NOTIFICATIONS.md#credential-folders-that-cannot-be-written) | Run the command in the notification, or look in the log |
 | User verification (UV) is blocked | You have no PIN, and answered too many notifications with **Deny** | `passless client pin uv-reset` |
 
 ## Forgotten or blocked PIN

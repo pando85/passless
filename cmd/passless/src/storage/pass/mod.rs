@@ -9,11 +9,10 @@ use crate::storage::credential::Credential;
 use crate::storage::index::{
     CredentialCache, CredentialIndexes, CredentialPathInfo, get_credential_path,
     load_credential_paths, update_indexes_on_delete, update_indexes_on_write,
-    warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
 use crate::storage::{CredentialFilter, CredentialStorage, RelyingPartyMetadata};
-use crate::util::create_secure_dir_all;
+use crate::util::{create_dir_all_for_encrypted, dirs_others_can_write, is_sticky, shell_quote};
 use passless_core::error::{Error, Result};
 
 use std::collections::HashMap;
@@ -181,7 +180,9 @@ impl PassStorageAdapter {
         // Load indexes by scanning directory structure (no decryption!)
         adapter.indexes = load_credential_paths(&adapter.get_fido2_path(), "gpg")
             .map_err(|e| Error::Storage(format!("Failed to load credential paths: {}", e)))?;
-        warn_insecure_rp_dirs(&adapter.get_fido2_path());
+        if let Some(blocked) = adapter.write_blocked(None) {
+            warn!("Passless can't save to the password store. {blocked}");
+        }
 
         Ok(adapter)
     }
@@ -411,7 +412,7 @@ impl PassStorageAdapter {
 
         // Ensure parent directory exists with secure permissions
         if let Some(parent) = path.parent() {
-            create_secure_dir_all(parent).map_err(|e| {
+            create_dir_all_for_encrypted(parent).map_err(|e| {
                 error!("Failed to create credential directory: {}", e);
                 Error::Storage(format!("Failed to create directory: {}", e))
             })?;
@@ -610,6 +611,73 @@ impl PassStorageAdapter {
         info!("Re-encrypted credential");
         Ok(())
     }
+}
+
+/// What is written to a password store.
+pub(crate) enum Entries<'a> {
+    Pin,
+    PasskeysOf(&'a str),
+    All,
+}
+
+/// Why Passless does not write `entries` to `store_path/path`, with the fix, when that is a
+/// directory other users can write to.
+///
+/// The entries are encrypted, so others may read the directories, as in a store that Git just cloned.
+pub(crate) fn write_blocked(store_path: &Path, path: &Path, entries: Entries) -> Option<String> {
+    let scope = store_path.join(path);
+    let mut dirs = dirs_others_can_write(&match &entries {
+        Entries::PasskeysOf(rp_id) => scope.join(validate_rp_id_for_storage(rp_id).ok()?.as_str()),
+        Entries::Pin | Entries::All => scope.clone(),
+    });
+    if matches!(entries, Entries::All) {
+        let sites = std::fs::read_dir(&scope).into_iter().flatten().flatten();
+        dirs.extend(
+            sites
+                .filter(|site| !site.file_name().to_string_lossy().starts_with('.'))
+                .flat_map(|site| dirs_others_can_write(&site.path())),
+        );
+        dirs.sort();
+        dirs.dedup();
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    let quoted = |dirs: &[PathBuf]| {
+        let dirs: Vec<_> = dirs
+            .iter()
+            .map(|dir| shell_quote(&dir.to_string_lossy()))
+            .collect();
+        dirs.join(" ")
+    };
+    // One command for the whole store, which also covers files that a later pull makes writable. A
+    // directory above it is only changed itself, and never one like /tmp.
+    let (inside, above): (Vec<_>, Vec<_>) = dirs
+        .iter()
+        .cloned()
+        .partition(|dir| dir.starts_with(store_path));
+    let fix = if above.iter().any(|dir| is_sticky(dir)) {
+        "Move the store to a folder that only you can write to.".to_string()
+    } else {
+        let mut commands = Vec::new();
+        if !above.is_empty() {
+            commands.push(format!("chmod go-w {}", quoted(&above)));
+        }
+        if !inside.is_empty() {
+            let store = quoted(&[store_path.to_path_buf()]);
+            commands.push(format!("chmod -R go-rwx {store}"));
+        }
+        format!("Fix it with:\n{}", commands.join("\n"))
+    };
+    Some(format!(
+        "Other users can write to {}{}, so Passless doesn't save there.\n{fix}",
+        dirs[0].display(),
+        match dirs.len() - 1 {
+            0 => String::new(),
+            1 => " and 1 more folder".to_string(),
+            more => format!(" and {more} more folders"),
+        }
+    ))
 }
 
 /// Encrypt `plaintext` to `output_path` atomically.
@@ -1066,8 +1134,12 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
-    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
-        crate::storage::index::insecure_rp_dirs(&self.get_fido2_path())
+    fn write_blocked(&self, rp_id: Option<&str>) -> Option<String> {
+        write_blocked(
+            &self.store_path,
+            &self.path,
+            rp_id.map_or(Entries::All, Entries::PasskeysOf),
+        )
     }
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
@@ -1681,6 +1753,58 @@ printf plaintext
     /// Shell lines of a fake `gpg` that writes its stdin to the `--output` file.
     #[cfg(unix)]
     pub(crate) const FAKE_GPG_WRITES_OUTPUT: &str = "out=\nprev=\nfor a in \"$@\"; do [ \"$prev\" = --output ] && out=\"$a\"; prev=\"$a\"; done\ncat > \"$out\"\n";
+
+    #[test]
+    fn the_fix_for_a_shared_folder_fits_the_folder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let above = dir.path().join("it's above");
+        let store = above.join("store");
+        fs::create_dir_all(store.join("fido2/example.org")).unwrap();
+        let above_fix = format!("chmod go-w {}", shell_quote(&above.to_string_lossy()));
+        let store_fix = format!("chmod -R go-rwx {}", shell_quote(&store.to_string_lossy()));
+        let move_it = "Move the store to a folder that only you can write to.".to_string();
+        let modes = [&above, &store, &store.join("fido2/example.org")];
+        for (above_mode, store_mode, site_mode, fix) in [
+            (0o755, 0o755, 0o755, None),
+            (0o755, 0o775, 0o755, Some(store_fix.clone())),
+            (0o775, 0o755, 0o755, Some(above_fix.clone())),
+            (
+                0o775,
+                0o775,
+                0o755,
+                Some(format!("{above_fix}\n{store_fix}")),
+            ),
+            (0o1777, 0o775, 0o755, Some(move_it)),
+            (0o755, 0o755, 0o775, Some(store_fix)),
+        ] {
+            for (folder, mode) in modes.iter().zip([above_mode, store_mode, site_mode]) {
+                fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let blocked = |entries| write_blocked(&store, Path::new("fido2"), entries);
+            for (entries, applies) in [
+                (Entries::All, true),
+                (Entries::PasskeysOf("example.org"), true),
+                (Entries::PasskeysOf("example.com"), site_mode == 0o755),
+                (Entries::Pin, site_mode == 0o755),
+            ] {
+                match (blocked(entries), fix.as_ref().filter(|_| applies)) {
+                    (None, None) => {}
+                    (Some(text), Some(fix)) => {
+                        assert_eq!(
+                            text.split_once('\n')
+                                .unwrap()
+                                .1
+                                .trim_start_matches("Fix it with:\n"),
+                            fix
+                        );
+                    }
+                    other => panic!("{above_mode:o} {store_mode:o} {site_mode:o}: {other:?}"),
+                }
+            }
+        }
+    }
 
     fn leftover_temporaries(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)

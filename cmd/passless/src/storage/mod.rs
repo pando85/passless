@@ -308,6 +308,12 @@ pub trait CredentialStorage: Send + Sync {
         Vec::new()
     }
 
+    /// Why this storage does not write for `rp_id` (`None`: for any site), with the fix, when that
+    /// is a directory other users can write to. For stores that accept directories they can read.
+    fn write_blocked(&self, _rp_id: Option<&str>) -> Option<String> {
+        None
+    }
+
     /// Check if user verification should be disabled for this backend
     ///
     /// Some backends (like pass) don't support user verification.
@@ -401,6 +407,10 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 
     fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
         (**self).insecure_credential_dirs()
+    }
+
+    fn write_blocked(&self, rp_id: Option<&str>) -> Option<String> {
+        (**self).write_blocked(rp_id)
     }
 
     fn disable_user_verification(&self) -> bool {

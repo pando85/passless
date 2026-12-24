@@ -237,6 +237,8 @@ fn is_uv_blocked_response(response: &[u8]) -> bool {
 /// authenticatorClientPIN.
 const CMD_CLIENT_PIN: u8 = 0x06;
 
+const STORE_BLOCKED_TITLE: &str = "Passless can't save to the password store";
+
 const PIN_RESTART_HINT: &str = "Three wrong PINs in a row. Even the right PIN is refused until \
      Passless is restarted: systemctl --user restart passless";
 
@@ -569,6 +571,25 @@ fn write_blocked_message(
         (
             format!("Passkey for {rp_id} can't be updated"),
             format!("{reason}, and the request failed.\nFix it, then try again:\n{fix}"),
+        )
+    })
+}
+
+/// The same for a storage that says itself why it does not write ([`CredentialStorage::write_blocked`]).
+fn shared_dir_message(
+    rp_id: &str,
+    is_new: Option<bool>,
+    blocked: &str,
+) -> Option<(String, String)> {
+    Some(if is_new == Some(true) {
+        (
+            format!("Passkey for {rp_id} not saved"),
+            format!("{blocked}\nThen register again."),
+        )
+    } else {
+        (
+            format!("Passkey for {rp_id} can't be updated"),
+            format!("{blocked}\nThen try again."),
         )
     })
 }
@@ -925,6 +946,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
 
         if let Err(e) = storage.write(*credential) {
             let insecure = storage.insecure_credential_dirs();
+            let blocked = storage.write_blocked(Some(credential.rp_id));
             // From the path index only: nothing is decrypted on this error path.
             let is_new = storage.indexed_credentials().map(|credentials| {
                 !credentials
@@ -933,6 +955,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             });
             drop(storage);
             if let Some((title, body)) = write_blocked_message(credential.rp_id, is_new, &insecure)
+                .or_else(|| shared_dir_message(credential.rp_id, is_new, &blocked?))
             {
                 lock_prompts(&self.prompts).storage_problem(&title, &body);
             }
@@ -1101,6 +1124,8 @@ pub struct AuthenticatorService<
     pin_problem_shown: bool,
     /// The user was told that the PIN works again only after a restart.
     pin_restart_shown: bool,
+    /// The notification that the PIN state can't be saved is out.
+    pin_blocked_shown: bool,
     /// Storage backend (injected dependency)
     pub storage: Arc<Mutex<S>>,
     /// Whether every request needs user verification (advertised as the `alwaysUv` option).
@@ -1281,6 +1306,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             held_pin_state,
             pin_problem_shown: false,
             pin_restart_shown: false,
+            pin_blocked_shown: false,
             storage,
             always_uv: security_config.always_uv,
             configured_always_uv: security_config.always_uv,
@@ -1444,6 +1470,7 @@ impl<
             held_pin_state,
             pin_problem_shown: false,
             pin_restart_shown: false,
+            pin_blocked_shown: false,
             storage,
             always_uv: security_config.always_uv,
             configured_always_uv: security_config.always_uv,
@@ -1540,6 +1567,31 @@ impl<
             lock_prompts(&self.prompts).storage_problem(
                 "Passless must be restarted to use the PIN",
                 PIN_RESTART_HINT,
+            );
+        }
+    }
+
+    /// Say why no PIN is accepted when other users can write to the folder of the PIN state.
+    fn report_blocked_pin_save(&mut self, response: &[u8]) {
+        let failed = response == [StatusCode::Other as u8];
+        let Some(storage) = &self.pin_storage else {
+            return;
+        };
+        if !failed && !self.pin_blocked_shown {
+            return;
+        }
+        let Some(blocked) = lock_pin_storage(storage).write_blocked() else {
+            self.pin_blocked_shown = false;
+            return;
+        };
+        if !failed {
+            return;
+        }
+        error!("The PIN state can't be saved, so no PIN is accepted. {blocked}");
+        if !std::mem::replace(&mut self.pin_blocked_shown, true) {
+            lock_prompts(&self.prompts).storage_problem(
+                "The PIN can't be used",
+                &format!("{blocked}\nThen try again."),
             );
         }
     }
@@ -2081,6 +2133,7 @@ impl<
         }
         if result.is_ok() && request.first() == Some(&CMD_CLIENT_PIN) {
             self.report_pin_restart(response_buffer);
+            self.report_blocked_pin_save(response_buffer);
         }
         result
     }
@@ -2207,9 +2260,18 @@ impl<
     ///
     /// Human (UHID) path only: agent-only daemons do not call it.
     pub fn notify_insecure_credential_dirs(&self) {
-        let insecure = lock_shared_storage(&self.storage).insecure_credential_dirs();
+        let (insecure, blocked) = {
+            let storage = lock_shared_storage(&self.storage);
+            (
+                storage.insecure_credential_dirs(),
+                storage.write_blocked(None),
+            )
+        };
         if let Some((title, body)) = insecure_dirs_startup_message(&insecure) {
             lock_prompts(&self.prompts).storage_problem(&title, &body);
+        }
+        if let Some(blocked) = blocked {
+            lock_prompts(&self.prompts).storage_problem(STORE_BLOCKED_TITLE, &blocked);
         }
     }
 
@@ -2270,7 +2332,7 @@ mod pin_state_tests {
     #[derive(Clone, Default)]
     struct Accepting {
         asked: Arc<Mutex<usize>>,
-        told: Arc<Mutex<usize>>,
+        told: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     impl HumanPrompts for Accepting {
@@ -2310,8 +2372,8 @@ mod pin_state_tests {
             Ok(false)
         }
 
-        fn storage_problem(&mut self, _: &str, _: &str) {
-            *self.told.lock().unwrap() += 1;
+        fn storage_problem(&mut self, title: &str, body: &str) {
+            self.told.lock().unwrap().push((title.into(), body.into()));
         }
     }
 
@@ -2411,7 +2473,11 @@ mod pin_state_tests {
                 assert_eq!(answer(&mut service, request), REFUSED, "{request:02x?}");
             }
             assert_eq!(*prompts.asked.lock().unwrap(), 0);
-            assert_eq!(*prompts.told.lock().unwrap(), 1, "told once, not each time");
+            assert_eq!(
+                prompts.told.lock().unwrap().len(),
+                1,
+                "told once, not each time"
+            );
 
             // No save replaces the state either.
             service.authenticator.reset_uv_retries().unwrap();
@@ -2432,7 +2498,7 @@ mod pin_state_tests {
             // A new problem is told again.
             fs::write(&path, damaged).unwrap();
             assert_eq!(answer(&mut service, GET_INFO), REFUSED);
-            assert_eq!(*prompts.told.lock().unwrap(), 2);
+            assert_eq!(prompts.told.lock().unwrap().len(), 2);
         }
     }
 
@@ -2457,7 +2523,7 @@ mod pin_state_tests {
         assert_eq!(options(&mut service), (false, true));
         assert_eq!(answer(&mut service, GET_KEY_AGREEMENT)[0], 0x00);
         assert_eq!(answer(&mut service, RESET_UV_RETRIES)[0], 0x00);
-        assert_eq!(*prompts.told.lock().unwrap(), 0);
+        assert_eq!(prompts.told.lock().unwrap().len(), 0);
         assert!(
             !dir.path().join("pin_state.json").exists(),
             "nothing to save yet"
@@ -2867,7 +2933,7 @@ mod pin_state_tests {
         let dir = tempfile::tempdir().unwrap();
         with_pin(dir.path(), 8);
         let (mut service, prompts) = service(dir.path());
-        let problems = || *prompts.told.lock().unwrap();
+        let problems = || prompts.told.lock().unwrap().len();
         for expected in [StatusCode::PinInvalid, StatusCode::PinInvalid] {
             assert_eq!(use_pin(&mut service, "0000"), Err(expected as u8));
         }
@@ -3424,6 +3490,117 @@ mod pin_state_tests {
                 fs::remove_file(store.join("fido2/pin_retries.local.gpg")).unwrap();
                 let (mut service, _) = service_with(dir.path(), local_only(&store));
                 assert_eq!(options(&mut service), (true, false));
+            }
+        }
+
+        /// Git makes folders that others can read, or write with umask 002. The entries are encrypted,
+        /// so only the second is refused.
+        #[test]
+        fn a_cloned_store_works_unless_others_can_write_to_it() {
+            use crate::storage::PassStorageAdapter;
+            use crate::storage::pass::GpgBackend;
+            use crate::storage::pass::tests::{FAKE_GPG_WRITES_OUTPUT, write_fake_gpg};
+
+            use std::os::unix::fs::PermissionsExt;
+
+            if !test_support::in_isolated_git_process(
+                "authenticator::pin_state_tests::pass::a_cloned_store_works_unless_others_can_write_to_it",
+            ) {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            write_fake_gpg(
+                &bin.join("gpg"),
+                &format!("#!/bin/sh\n{FAKE_GPG_WRITES_OUTPUT}"),
+            );
+            let path = std::env::var("PATH").unwrap();
+            // SAFETY: this process runs only this test.
+            unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+
+            let (_, remote) = test_support::store_with_remote(dir.path());
+            let other = test_support::clone_of(&remote, &dir.path().join("other"));
+            test_support::push_file(&other, "fido2/pin_state.gpg", &entry(&pin_state("9999")));
+            let site = Path::new("fido2").join(RP_ID);
+            test_support::push_file(&other, site.join(".keep").to_str().unwrap(), b"");
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+            for shared in [0o755, 0o775] {
+                let store = dir.path().join(format!("{shared:o}"));
+                test_support::clone_of(&remote, &store);
+                let folders = [store.clone(), store.join("fido2"), store.join(&site)];
+                for folder in &folders {
+                    fs::set_permissions(folder, fs::Permissions::from_mode(shared)).unwrap();
+                }
+                let sync = PassGitSync::new(store.clone(), false, false);
+                let mut service = AuthenticatorService::with_pin_storage(
+                    PassStorageAdapter::new_with_options_and_git_sync(
+                        store.clone(),
+                        "fido2".into(),
+                        GpgBackend::GnupgBin,
+                        true,
+                        false,
+                        false,
+                    )
+                    .unwrap(),
+                    Some(Arc::new(Mutex::new(gpg_that_copies(&store, sync)))),
+                    SecurityConfig {
+                        always_uv: false,
+                        ..SecurityConfig::default()
+                    },
+                    PinConfig::default(),
+                )
+                .unwrap();
+                let prompts = Accepting::default();
+                service.set_prompts(prompts.clone());
+                let told = || std::mem::take(&mut *prompts.told.lock().unwrap());
+                let passkeys = || {
+                    fs::read_dir(store.join(&site))
+                        .unwrap()
+                        .map(|file| file.unwrap().path())
+                        .filter(|file| file.extension().is_some_and(|gpg| gpg == "gpg"))
+                        .collect::<Vec<_>>()
+                };
+
+                service.notify_insecure_credential_dirs();
+                if shared == 0o775 {
+                    let fix = format!("chmod -R go-rwx '{}'", store.display());
+                    let titles = |told: Vec<(String, String)>| {
+                        assert!(told.iter().all(|(_, body)| body.contains(&fix)), "{told:?}");
+                        told.into_iter().map(|(title, _)| title).collect::<Vec<_>>()
+                    };
+                    assert_eq!(titles(told()), [STORE_BLOCKED_TITLE]);
+                    for _ in 0..2 {
+                        let refused = Err(StatusCode::Other as u8);
+                        assert_eq!(use_pin(&mut service, "9999"), refused);
+                        assert_eq!(pin_retries(&mut service), 8);
+                    }
+                    assert_eq!(titles(told()), ["The PIN can't be used"], "told once");
+                    let response = answer(&mut service, &register_with(Vec::new()));
+                    assert_ne!(response[0], 0x00);
+                    let not_saved = format!("Passkey for {RP_ID} not saved");
+                    assert_eq!(titles(told()), [not_saved]);
+                    assert!(passkeys().is_empty());
+
+                    let fixed = std::process::Command::new("sh").args(["-c", &fix]).status();
+                    assert!(fixed.unwrap().success());
+                    service.notify_insecure_credential_dirs();
+                }
+                assert_eq!(
+                    use_pin(&mut service, "0000"),
+                    Err(StatusCode::PinInvalid as u8)
+                );
+                assert_eq!(use_pin(&mut service, "9999"), Ok(()));
+                let response = answer(&mut service, &register_with(Vec::new()));
+                assert_eq!(response[0], 0x00, "{shared:o}");
+                assert_eq!(told(), []);
+                let passkeys = passkeys();
+                assert_eq!(passkeys.len(), 1);
+                let counters = store.join("fido2/pin_retries.local.gpg");
+                assert_eq!((mode(&passkeys[0]), mode(&counters)), (0o600, 0o600));
+                let left = if shared == 0o775 { 0o700 } else { shared };
+                assert_eq!(folders.map(|folder| mode(&folder)), [left; 3]);
             }
         }
 
