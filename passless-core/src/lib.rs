@@ -4,6 +4,8 @@ pub mod audit_stdout;
 pub mod config;
 pub mod error;
 pub mod metrics;
+#[cfg(feature = "sync")]
+pub mod sync;
 
 #[cfg(feature = "agent")]
 pub use agent::{

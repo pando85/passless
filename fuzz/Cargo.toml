@@ -42,5 +42,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "sync_record"
+path = "fuzz_targets/sync_record.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]
