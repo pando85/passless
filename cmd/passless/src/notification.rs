@@ -91,6 +91,27 @@ pub fn interaction_mode_is_automatic() -> Result<bool, String> {
     Ok(configured_interaction_mode()? == InteractionMode::Automatic)
 }
 
+/// Every notification starts here. Its body can hold names that a site, a server or a file chose.
+fn new_notification(summary: &str, body: &str) -> Notification {
+    let capabilities = notify_rust::get_capabilities().ok();
+    let mut notification = Notification::new();
+    notification
+        .summary(summary)
+        .body(&body_text(body, capabilities.as_deref()));
+    notification
+}
+
+/// `body` for a notification server with `capabilities`: one that shows markup must not take a part of
+/// the text for it, such as a link. The others would show the escapes.
+fn body_text(body: &str, capabilities: Option<&[String]>) -> String {
+    if capabilities.is_some_and(|all| !all.iter().any(|one| one == "body-markup")) {
+        return body.to_string();
+    }
+    body.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NotificationActionMode {
     Explicit,
@@ -282,10 +303,8 @@ fn show_prompt(
     let action_result = Arc::new(Mutex::new(None));
     let action_result_clone = action_result.clone();
 
-    let mut notification = Notification::new();
+    let mut notification = new_notification(summary, &message);
     notification
-        .summary(summary)
-        .body(&message)
         .icon("security-high")
         .timeout(Timeout::Milliseconds(timeout_seconds * 1000))
         .urgency(Urgency::Critical);
@@ -407,10 +426,8 @@ pub fn show_yes_no_notification(title: &str, question: &str) -> Result<YesNoResu
     let action_result = Arc::new(Mutex::new(None));
     let action_result_clone = action_result.clone();
 
-    let mut notification = Notification::new();
+    let mut notification = new_notification(title, question);
     notification
-        .summary(title)
-        .body(question)
         .icon("dialog-question")
         .timeout(Timeout::Never)
         .urgency(Urgency::Critical);
@@ -465,9 +482,7 @@ pub fn show_yes_no_notification(title: &str, question: &str) -> Result<YesNoResu
 pub fn show_info_notification(title: &str, message: &str) -> Result<(), String> {
     info!("Showing info notification: {}", title);
 
-    Notification::new()
-        .summary(title)
-        .body(message)
+    new_notification(title, message)
         .icon("dialog-information")
         .timeout(Timeout::Milliseconds(5000))
         .show()
@@ -489,9 +504,7 @@ pub fn show_info_notification(title: &str, message: &str) -> Result<(), String> 
 pub fn show_error_notification(title: &str, error_message: &str) -> Result<(), String> {
     warn!("Showing error notification: {}", title);
 
-    Notification::new()
-        .summary(title)
-        .body(error_message)
+    new_notification(title, error_message)
         .icon("dialog-error")
         .timeout(Timeout::Milliseconds(8000))
         .show()
@@ -510,6 +523,17 @@ mod tests {
         assert_eq!(NotificationResult::Denied, NotificationResult::Denied);
         assert_ne!(NotificationResult::Accepted, NotificationResult::Denied);
         assert_ne!(NotificationResult::Denied, NotificationResult::Dismissed);
+    }
+
+    #[test]
+    fn a_body_is_shown_as_it_is_written() {
+        let body = "Relying Party: <a href='https://evil.example'>x</a>\nUser: a&b &lt;";
+        let escaped = "Relying Party: &lt;a href='https://evil.example'&gt;x&lt;/a&gt;\n\
+                       User: a&amp;b &amp;lt;";
+        let markup = ["body", "body-markup"].map(str::to_string);
+        assert_eq!(body_text(body, Some(&markup)), escaped);
+        assert_eq!(body_text(body, None), escaped);
+        assert_eq!(body_text(body, Some(&markup[..1])), body);
     }
 
     #[test]
