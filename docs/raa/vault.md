@@ -110,8 +110,17 @@ refuses static tokens for them.
   sign-in reads the signature counter again and takes the next one, so no counter is used twice. It fails if
   that takes more than 8 seconds, if Vault's answer to the write is lost, or if it finds that the passkey itself
   was replaced. A new passkey shows up in the others' open stores within a minute.
-- Do not delete a passkey with its metadata and write another by hand under the same name while its user is
-  active: its version numbers start again, so an open store can take it for the one it knows and overwrite it.
+- Vault numbers the versions of a passkey from 1 again if it was deleted with its metadata and stored once
+  more. So a store that was open meanwhile in another RAA container, or while you did that by hand, can take
+  the new one for the one it read before. For a minute at most, a sign-in there can then use the old copy and
+  write it over the new one. Deleting the passkey and sending it again repairs that. The container that syncs
+  a passkey reads Vault again at once.
+- To delete a passkey, use `vault kv metadata delete`. After `vault kv delete` no agent can sign in with it,
+  but Vault still lists it, and sync refuses to store it again (`deleted_in_vault`) until you delete its
+  metadata or run `vault kv undelete`.
+- Sync deletes only passkeys that came through it. Each says so inside what is encrypted, so Vault's operators
+  cannot see or change it. An older passless that signs in with a passkey removes that mark; the user's
+  passless sees that and sends the passkey again.
 - A user disabled at the identity provider loses their passkeys at most 15 minutes after their last access token expires.
 - If Vault does not answer, new sessions are refused (502, audit outcome `unlock_failed`; the reason is in the
   gateway's log).

@@ -18,7 +18,7 @@ use passless_core::agent::protocol::{
 };
 use passless_core::agent::{
     AgentConfig, AgentMode, AgentProfileConfig, BrowserLeaseId, BrowserScope, DaemonStatus,
-    ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId, SessionEndReason,
+    ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId, SessionEndReason, SyncAction,
 };
 use passless_core::audit_stdout::AuditStdout;
 use passless_core::config::SecurityConfig;
@@ -631,6 +631,8 @@ pub struct ProfileRuntime {
     pub enabled: AtomicBool,
     pub backend: CredentialBackendHandle,
     pub credential_storage: Arc<Mutex<Box<dyn CredentialStorage>>>,
+    /// [`CredentialStorage::outdated`], which can be set without the lock of the storage.
+    outdated: Option<crate::storage::vault::Outdated>,
 }
 
 impl core::fmt::Debug for ProfileRuntime {
@@ -1085,6 +1087,9 @@ fn validate_principal_executable(
     Ok(canonical)
 }
 
+/// How long the stop of the daemon waits for its connections, of the five seconds it has.
+const WORKER_STOP_GRACE: Duration = Duration::from_secs(1);
+
 struct WorkerTracker {
     handles: Mutex<Vec<JoinHandle<()>>>,
     active: AtomicUsize,
@@ -1125,13 +1130,19 @@ impl WorkerTracker {
         *handles = remaining;
     }
 
-    fn join_all(&self) {
-        let handles: Vec<_> = {
-            let mut guard = self.handles.lock().unwrap();
-            std::mem::take(&mut *guard)
-        };
-        for h in handles {
-            let _ = h.join();
+    /// Wait for the workers until `deadline`, and leave those that take longer.
+    fn join_until(&self, deadline: Instant) {
+        loop {
+            self.reap_finished();
+            let left = self.handles.lock().unwrap().len();
+            if left == 0 {
+                return;
+            }
+            if Instant::now() >= deadline {
+                warn!("the daemon stops although {left} connection(s) still work");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -1243,6 +1254,7 @@ pub struct AgentRuntime {
     pre_request_refusals: pre_request::PreRequestRefusals,
     /// The session account selections (`RequestAccess { account }`), in memory only.
     account_selections: Arc<AccountSelections>,
+    sync: super::sync::SyncService,
 }
 
 impl AgentRuntime {
@@ -1709,6 +1721,11 @@ impl AgentRuntime {
                 }
             };
 
+            let outdated = super::lock_order::lock(
+                &backend.credential_storage,
+                super::lock_order::LockLevel::Storage,
+            )
+            .outdated();
             profiles.insert(
                 profile_id.clone(),
                 ProfileRuntime {
@@ -1734,6 +1751,7 @@ impl AgentRuntime {
                     browser_gid,
                     enabled: AtomicBool::new(true),
                     credential_storage: backend.credential_storage.clone(),
+                    outdated,
                     backend,
                 },
             );
@@ -1750,6 +1768,14 @@ impl AgentRuntime {
             .keys()
             .map(|profile_id| (profile_id.clone(), AtomicUsize::new(0)))
             .collect();
+
+        let sync = super::sync::SyncService::new(
+            encryption_keys,
+            agent_config.vault.as_ref(),
+            &security_config,
+            audit_gate.clone(),
+            shutdown.clone(),
+        );
 
         let runtime = Arc::new(Self {
             ipc_server: ipc_server.clone(),
@@ -1782,6 +1808,7 @@ impl AgentRuntime {
             human_path_automatic,
             pre_request_refusals: pre_request::PreRequestRefusals::default(),
             account_selections: Arc::new(AccountSelections::default()),
+            sync,
         });
 
         runtime.spawn_loop("agent-accept-loop", Self::accept_loop)?;
@@ -2215,8 +2242,11 @@ impl AgentRuntime {
         for profile in self.profiles.values() {
             self.cleanup_all_browsers_for_profile(profile, RevokeReason::DaemonShutdown);
         }
-        self.admin_workers.join_all();
-        self.principal_workers.join_all();
+        // Bounded: one that waits for Vault must not cost the records below.
+        let deadline = Instant::now() + WORKER_STOP_GRACE;
+        self.admin_workers.join_until(deadline);
+        self.principal_workers.join_until(deadline);
+        self.sync.close();
         // Every lease still held (admin-launched ones live only in the manager) is closed and
         // audited before the stop record. No launch is left that could add one.
         let lease_ids = self.manager().lease_ids();
@@ -3616,6 +3646,34 @@ impl AgentRuntime {
         Ok(AdminResponse::ProfileLocked)
     }
 
+    fn handle_sync(
+        &self,
+        profile_id: &ProfileId,
+        user_token: &str,
+        external_principal: Option<&ExternalPrincipal>,
+        action: &SyncAction,
+    ) -> Result<AdminResponse, ProtocolError> {
+        let profile = self.profiles.get(profile_id).ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::NotFound,
+                format!("profile '{profile_id}' not found"),
+                RecommendedAction::FixRequest,
+            )
+        })?;
+        let own = !profile.backend.is_human();
+        let store = super::sync::SyncStore {
+            profile_id,
+            config: profile.profile_config.storage.as_ref().filter(|_| own),
+            operation_lock: &profile.operation_lock,
+            storage: &profile.credential_storage,
+            outdated: profile.outdated.as_ref(),
+        };
+        let answer = self
+            .sync
+            .answer(&store, user_token, external_principal, action);
+        Ok(AdminResponse::Sync(answer))
+    }
+
     fn handle_enableprofile(&self, profile_id: &ProfileId) -> Result<AdminResponse, ProtocolError> {
         let profile = self.profiles.get(profile_id).ok_or_else(|| {
             ProtocolError::new(
@@ -5007,6 +5065,25 @@ impl AdminHandler for AgentRuntime {
             AdminRequest::WaitPrincipal { session_id, .. } => {
                 self.handle_wait_principal(session_id)
             }
+            AdminRequest::Sync {
+                profile_id,
+                user_token,
+                external_principal,
+                action,
+            } => self.handle_sync(
+                profile_id,
+                user_token.expose(),
+                external_principal.as_ref(),
+                action,
+            ),
+            AdminRequest::SyncKey => match self.sync.public_key() {
+                Some(key) => Ok(AdminResponse::SyncKey(key.clone())),
+                None => Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    format!("sync needs {}", crate::storage::envelope::KEY_ENV),
+                    RecommendedAction::FixRequest,
+                )),
+            },
             AdminRequest::ListProfiles => self.handle_listprofiles(),
             AdminRequest::ShowProfile { profile_id } => self.handle_showprofile(profile_id),
             AdminRequest::ProfileStatus { profile_id } => self.handle_showprofile(profile_id),
@@ -6028,11 +6105,11 @@ register = "deny"
             *lock.lock().unwrap() = true;
             cvar.notify_all();
         }
-        tracker.join_all();
+        tracker.join_until(Instant::now() + Duration::from_secs(10));
     }
 
     #[test]
-    fn worker_tracker_join_all_waits_for_completion() {
+    fn worker_tracker_waits_for_completion_but_not_forever() {
         let tracker = WorkerTracker::new(2);
         let flag = Arc::new(AtomicBool::new(false));
         let flag_clone = flag.clone();
@@ -6043,9 +6120,17 @@ register = "deny"
         });
         tracker.push_handle(h);
 
-        tracker.join_all();
+        tracker.join_until(Instant::now() + Duration::from_secs(10));
         assert!(flag.load(Ordering::Acquire));
         assert!(tracker.handles.lock().unwrap().is_empty());
+
+        let (end, stuck) = std::sync::mpsc::channel::<()>();
+        tracker.push_handle(std::thread::spawn(move || {
+            let _ = stuck.recv();
+        }));
+        tracker.join_until(Instant::now() + Duration::from_millis(50));
+        assert_eq!(tracker.handles.lock().unwrap().len(), 1, "left running");
+        drop(end);
     }
 
     #[test]

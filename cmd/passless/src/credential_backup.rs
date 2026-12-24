@@ -510,7 +510,7 @@ fn validate_recipient(recipient: &str) -> Result<(), BackupError> {
     Ok(())
 }
 
-fn valid_portable_software_key(algorithm: i32, version: u16, material: &[u8]) -> bool {
+pub(crate) fn valid_portable_software_key(algorithm: i32, version: u16, material: &[u8]) -> bool {
     match (algorithm, version) {
         (-7 | -8 | -19, 1) => material.len() == 32,
         (-35 | -51, 2) => soft_fido2_crypto::ecdsa_p384::valid_private_key(material),

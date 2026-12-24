@@ -76,11 +76,11 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 7; readers accept every version
+Every record carries its schema version as `v`. This is version 8; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
 and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
 `headless` deny reason, version 7 `external_principal` and the `principal.launch` and
-`principal.exit` records.
+`principal.exit` records, version 8 the `sync.*` records.
 
 ## External principal
 
@@ -185,6 +185,16 @@ either a record or part of a count. `suppressed` is null on every other record.
   `principal.launch` cannot be written is not started.
 - Browser sessions: `grant.request` and `grant.approve` (profile, principal, RP scope, TTL), and
   browser lease creation, expiry, revocation, exit and cleanup.
+- Sync (schema 8), for the passkeys that a user's own passless copies into a profile's store: `sync.put`
+  (`result` = `created`, `updated`, `unchanged` or `unknown`), `sync.delete` (`deleted`, `missing` or
+  `unknown`) and `sync.refused` (why), each with `profile_id`, `rp_id` and `credential_ref`. The last two
+  are null if the request named no passkey. `external_principal` is whom the gateway named. `unknown`:
+  the store did not confirm the change, or the daemon stopped meanwhile, so it may have been carried
+  out; the client asks again, and the record of that request can then say `unchanged` or `missing`. A
+  request that changed nothing because the store does not answer, or because the profile has another one in
+  progress, writes no record. Of the same refusals of a profile within a minute only the first is recorded;
+  `suppressed` in the next record says how many followed it. That number is lost if the daemon stops. While
+  the audit cannot be written, the daemon changes nothing.
 - Daemon: start, stop, degraded state and recovery, including the human backend kind.
 
 Request caps answered `busy` before a ceremony exists write no operation record.

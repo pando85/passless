@@ -70,6 +70,9 @@ pub enum LockLevel {
     /// under it, and the records it summarizes are written after it is released. Ranked above
     /// every lock a refusal can be raised under, and below the audit gate.
     RefusalLedger = 85,
+    /// The requests of sync in progress (`sync::SyncService::requests`). Held while the end of one is
+    /// recorded, so that the stop of the daemon and the request do not both record it.
+    SyncRequests = 88,
 }
 
 impl LockLevel {

@@ -4,6 +4,8 @@ pub mod audit_stdout;
 pub mod config;
 pub mod error;
 pub mod metrics;
+#[cfg(feature = "sync")]
+pub mod sync;
 
 #[cfg(feature = "agent")]
 pub use agent::{
@@ -15,8 +17,9 @@ pub use agent::{
 pub use config::{
     AdminAuditAction, AdminAuditExportFormat, AdminBrowserAction, AdminCredentialAction,
     AdminGrantAction, AdminGrantsAction, AdminPolicyAction, AdminPrincipalsAction,
-    AdminProfileAction, AdminSessionsAction, AgentAdminAction, AgentCommand, AgentCredentialAction,
-    McpAdapter, McpAdapterKind, McpConfigTarget, McpInstallClient,
+    AdminProfileAction, AdminSessionsAction, AdminSyncAction, AdminSyncTarget, AgentAdminAction,
+    AgentCommand, AgentCredentialAction, McpAdapter, McpAdapterKind, McpConfigTarget,
+    McpInstallClient,
 };
 pub use config::{
     AgentSkillScope, AgentSkillTarget, AppConfig, Args, BackendConfig, ClientAction, Commands,

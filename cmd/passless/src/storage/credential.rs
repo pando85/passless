@@ -135,8 +135,12 @@ pub struct Extensions {
     pub hmac_secret: Option<bool>,
     /// HMAC secret credential random (32 bytes)
     /// Used to compute HMAC outputs for the hmac-secret extension
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub cred_random: Option<Vec<u8>>,
+    #[serde(
+        with = "optional_sec_bytes_serde",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub cred_random: Option<SecBytes>,
 }
 
 /// Storage credential (internal to storage module)
@@ -176,6 +180,11 @@ pub struct Credential<'a> {
 
     #[serde(default)]
     pub extensions: Extensions,
+
+    /// Whether the user's own passless sent it, so that it may also delete it. Every write keeps the
+    /// mark. A version that does not know it reads the credential and drops the mark when it writes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
 }
 
 impl<'a> Credential<'a> {
@@ -206,8 +215,9 @@ impl<'a> Credential<'a> {
             extensions: Extensions {
                 cred_protect: cred.extensions.cred_protect,
                 hmac_secret: cred.extensions.hmac_secret,
-                cred_random: cred.extensions.cred_random.as_ref().map(|cr| cr.to_vec()),
+                cred_random: cred.extensions.cred_random.clone(),
             },
+            synced: false,
         }
     }
 
@@ -247,8 +257,9 @@ impl<'a> Credential<'a> {
             extensions: Extensions {
                 cred_protect: cred_ref.cred_protect.copied(),
                 hmac_secret: None,
-                cred_random: cred_ref.cred_random.map(|cr| cr.to_vec()),
+                cred_random: cred_ref.cred_random.cloned(),
             },
+            synced: false,
         }
     }
 
@@ -286,11 +297,7 @@ impl<'a> Credential<'a> {
             extensions: soft_fido2::Extensions {
                 cred_protect: self.extensions.cred_protect,
                 hmac_secret: self.extensions.hmac_secret,
-                cred_random: self
-                    .extensions
-                    .cred_random
-                    .as_ref()
-                    .map(|cr| soft_fido2_ctap::SecBytes::from_slice(cr)),
+                cred_random: self.extensions.cred_random.clone(),
             },
         }
     }
@@ -311,12 +318,14 @@ impl<'a> Credential<'a> {
             discoverable: self.discoverable,
             backup_state: self.backup_state,
             extensions: self.extensions,
+            synced: self.synced,
         }
     }
 
     /// Serialize to our stable storage format
     pub fn to_bytes(&self) -> Result<Vec<u8>, soft_fido2::Error> {
-        let mut buf = Vec::new();
+        // Growing would leave copies of the key behind.
+        let mut buf = Vec::with_capacity(4096);
         soft_fido2_ctap::cbor::into_writer(self, &mut buf).map_err(|_| soft_fido2::Error::Other)?;
         Ok(buf)
     }
@@ -388,6 +397,8 @@ impl<'a> Credential<'a> {
             backup_state: soft_fido2::CredentialBackupState,
             #[serde(default)]
             extensions: Extensions,
+            #[serde(default)]
+            synced: bool,
         }
 
         #[derive(serde::Deserialize)]
@@ -432,6 +443,7 @@ impl<'a> Credential<'a> {
             discoverable: owned.discoverable,
             backup_state: owned.backup_state,
             extensions: owned.extensions,
+            synced: owned.synced,
         })
     }
 }
@@ -496,8 +508,7 @@ mod sec_bytes_serde {
     where
         S: Serializer,
     {
-        let bytes: Vec<u8> = sec_bytes.as_slice().to_vec();
-        bytes.serialize(serializer)
+        sec_bytes.as_slice().serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<SecBytes, D::Error>
@@ -509,9 +520,64 @@ mod sec_bytes_serde {
     }
 }
 
+/// The same bytes as for an `Option<Vec<u8>>`.
+mod optional_sec_bytes_serde {
+    use soft_fido2_ctap::SecBytes;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        bytes: &Option<SecBytes>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        bytes.as_ref().map(SecBytes::as_slice).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SecBytes>, D::Error> {
+        Option::<Vec<u8>>::deserialize(deserializer).map(|bytes| bytes.map(SecBytes::new))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What passless 0.33.0 reads of a stored credential, as far as it matters here.
+    #[derive(Deserialize)]
+    struct Older {
+        id: Vec<u8>,
+        sign_count: u32,
+        extensions: OlderExtensions,
+    }
+
+    #[derive(Deserialize)]
+    struct OlderExtensions {
+        cred_random: Option<Vec<u8>>,
+    }
+
+    #[test]
+    fn the_mark_of_a_synced_credential_changes_nothing_else() {
+        let mut credential = crate::storage::local::tests::credential(1);
+        credential.extensions.cred_random = Some(SecBytes::new(vec![4; 32]));
+        let mut stored = Credential::from_soft_fido2(&credential);
+        let unmarked = stored.to_bytes().unwrap();
+        let has_mark = |bytes: &[u8]| bytes.windows(6).any(|part| part == b"synced");
+        assert!(!has_mark(&unmarked), "as an older version writes it");
+        assert!(!Credential::from_bytes(&unmarked).unwrap().synced);
+
+        stored.synced = true;
+        let marked = stored.to_bytes().unwrap();
+        assert!(has_mark(&marked));
+        let read = Credential::from_bytes(&marked).unwrap();
+        assert!(read.synced && read.to_soft_fido2() == credential);
+        for bytes in [unmarked, marked] {
+            let older: Older = soft_fido2_ctap::cbor::decode(&bytes).unwrap();
+            assert_eq!((older.id, older.sign_count), (vec![1; 4], 0));
+            assert_eq!(older.extensions.cred_random, Some(vec![4; 32]));
+        }
+    }
 
     #[test]
     fn test_relying_party_zero_copy() {
@@ -710,6 +776,7 @@ mod tests {
             discoverable: true,
             backup_state: soft_fido2::CredentialBackupState::NotEligible,
             extensions: Extensions::default(),
+            synced: false,
         };
 
         let our_bytes = our_cred.to_bytes().expect("Should serialize our format");
