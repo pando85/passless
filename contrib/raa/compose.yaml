@@ -16,6 +16,8 @@ services:
   raa:
     image: ${RAA_IMAGE:-ghcr.io/pando85/passless-raa:latest}
     restart: unless-stopped
+    # Open calls, then the sessions and their browsers, end first (tools/raa-gateway/README.md, "Stopping").
+    stop_grace_period: 45s
     environment:
       RAA_BACKEND: local
       # Passkeys are stored encrypted with it. Required, except by the `pass` backend.

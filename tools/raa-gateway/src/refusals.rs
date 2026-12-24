@@ -16,6 +16,7 @@
 use crate::audit::Event;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const WINDOW: Duration = Duration::from_secs(60);
@@ -175,6 +176,21 @@ impl Refusals {
             .into_iter()
             .map(|(key, count)| Suppressed { key, count })
             .collect()
+    }
+}
+
+/// Lets a message through once a minute: anyone who reaches the port can cause it.
+#[derive(Debug, Default)]
+pub(crate) struct Rarely(Mutex<Option<Instant>>);
+
+impl Rarely {
+    pub(crate) fn now(&self) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|at| at.elapsed() >= WINDOW);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
     }
 }
 

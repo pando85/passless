@@ -14,13 +14,14 @@ use std::time::Duration;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::peer::forward::{Forwards, Others};
 use raa_gateway::peer::{
-    CLIENT_HEADER, DONE, Members, PATH, PeerFiles, PeerTls, Peers, VERDICT_HEADER, limits,
+    CLIENT_HEADER, DONE, Members, PATH, PeerFiles, PeerTls, Peers, VERDICT_HEADER, ends, limits,
 };
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
@@ -153,7 +154,7 @@ struct Gateway {
     alice: String,
     bob: String,
     dir: tempfile::TempDir,
-    shutdown: oneshot::Sender<()>,
+    shutdown: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
@@ -197,6 +198,7 @@ fn address(n: u8) -> IpAddr {
 struct Options {
     oidc: Oidc,
     max_sessions: Option<usize>,
+    connections: Option<Limits>,
     /// Another CA that signed its certificate.
     signed_by: Option<Ca>,
 }
@@ -278,6 +280,7 @@ impl Group {
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 4,
             max_sessions: options.max_sessions.unwrap_or(32),
+            connections: options.connections.unwrap_or(Limits::new(1024)),
             allowlists: Allowlists::new(BTreeMap::from([(McpServer::Playwright, tools)])),
             allowed_origins: Vec::new(),
             trusted_proxies: TrustedProxies::default(),
@@ -318,7 +321,7 @@ impl Group {
             alice: self.alice.clone(),
             bob: self.bob.clone(),
             dir,
-            shutdown,
+            shutdown: Some(shutdown),
             task,
         }
     }
@@ -333,7 +336,8 @@ impl Group {
             reload: Duration::from_secs(60),
             forwards: Arc::default(),
         };
-        let others = Others::new(address(n), &peers, limits(1, 1));
+        let limits = limits(1, 1);
+        let others = Others::new(address(n), &peers, limits, ends(limits, 1));
         for name in names {
             if others.in_order(&format!("oidc:idp:{name}")).await.0[0] == address(n) {
                 return name;
@@ -366,8 +370,10 @@ impl Gateway {
         Group::new(1).await.start(0).await
     }
 
-    async fn stop(self) {
-        let _ = self.shutdown.send(());
+    async fn stop(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
         self.task.await.unwrap().unwrap();
     }
 
@@ -1306,7 +1312,8 @@ async fn a_user_with_many_calls_does_not_keep_others_out() {
     asked.push(ask(&group.bob, group.handle(1, "bob")));
     let expected: Vec<u16> = [[202; 33].as_slice(), &[503; 8]].concat();
     assert_eq!(statuses(asked).await, expected);
-    assert_eq!(gateway.forwarded("busy"), 8);
+    // Refused before they are sent on.
+    assert_eq!(gateway.forwarded("busy"), 0);
     stub.stop().await;
 
     // As the owner, for what a peer sends on.
@@ -2093,6 +2100,173 @@ async fn a_user_is_refused_only_when_all_gateways_have_answered() {
     }
 }
 
+/// The owner stops in time, and its peer hears what became of the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_stops_does_not_wait_for_a_peers_call_for_ever() {
+    let group = Group::new(2).await;
+    let options = Options {
+        connections: Some(Limits {
+            last: Duration::from_secs(1),
+            ..Limits::new(64)
+        }),
+        ..Options::default()
+    };
+    let (other, owner) = (group.start(0).await, group.start_with(1, options).await);
+    let opened = owner
+        .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
+        .await;
+    let session = opened.session().to_string();
+    let other = Arc::new(other);
+    let calling = {
+        let (other, alice) = (other.clone(), group.alice.clone());
+        let wait = call("fake_wait", json!({ "ms": 30_000 }));
+        tokio::spawn(async move { other.ask("POST", &alice, Some(&session), Some(&wait)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = std::time::Instant::now();
+    owner.stop().await;
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let called = calling.await.unwrap();
+    assert_eq!(called.status, 200);
+    assert!(called.body.contains("the result is unknown"));
+    // It did not just break off.
+    assert_eq!(other.forwarded("answered"), 1);
+    Arc::into_inner(other).unwrap().stop().await;
+}
+
+/// The session goes on at its owner, but this gateway will not have the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_was_sent_on_has_an_unknown_result_when_the_gateway_stops() {
+    let group = Group::new(2).await;
+    let options = Options {
+        connections: Some(Limits {
+            last: Duration::from_secs(1),
+            ..Limits::new(64)
+        }),
+        ..Options::default()
+    };
+    let (mut stopping, owner) = (group.start_with(0, options).await, group.start(1).await);
+    let opened = owner
+        .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
+        .await;
+    let session = opened.session().to_string();
+    let shutdown = stopping.shutdown.take().unwrap();
+    let hang = call("fake_wait", json!({ "ms": 60_000 }));
+    let (answer, ()) = tokio::join!(
+        stopping.ask("POST", &group.alice, Some(&session), Some(&hang)),
+        async {
+            while owner.calls().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let _ = shutdown.send(());
+        }
+    );
+    assert_eq!(answer.status, 200);
+    let unknown = answer.body.contains("the result is unknown");
+    assert!(unknown, "{}", answer.body);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), &mut stopping.task).await;
+    stopped.expect("stopped").unwrap().unwrap();
+    assert_eq!(stopping.forwarded("lost"), 1);
+    let audit = stopping.audit();
+    let told = audit
+        .iter()
+        .filter(|line| line["outcome"] == "result_unknown");
+    assert_eq!(told.count(), 1);
+    assert!(
+        !owner
+            .audit()
+            .iter()
+            .any(|line| line["event"] == "session_end")
+    );
+    owner.stop().await;
+}
+
+/// `DELETE` needs none of the user's places, but one user does not fill this gateway or another one with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ends_of_sessions_have_a_limit_of_their_own() {
+    let group = Group::new(2).await;
+    let gateway = group.start(0).await;
+    let files = group.ca.write(&gateway.dir.path().join("stub"));
+    let done = http("204 No Content", Some("done"), "");
+    let at = SocketAddr::new(address(1), group.port);
+    let stub = Stub::start(at, Some(&files), vec![(4000, done)]).await;
+    let ask = async |method: &str, token: &str, user: &str, wait: u64| {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let handle = group.handle(1, user);
+        let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+        let body = (method == "POST").then_some(&list);
+        gateway.ask(method, token, Some(&handle), body).await.status
+    };
+    // Their clients are gone, but the other gateway still has them.
+    let headers = [
+        format!("Authorization: Bearer {}", group.alice),
+        format!("Mcp-Session-Id: {}", group.handle(1, "alice")),
+    ];
+    let mut gone = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let (at, headers) = (gateway.addr, headers.clone());
+        gone.spawn(async move {
+            let stream = TcpStream::connect(at).await.unwrap();
+            exchange(stream, "DELETE", "/mcp", &headers, None).await
+        });
+    }
+    while stub.got().len() < 6 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    gone.shutdown().await;
+    let end = || ask("DELETE", &group.alice, "alice", 200);
+    let (a, b, c, d, call, bob) = tokio::join!(
+        end(),
+        end(),
+        end(),
+        end(),
+        ask("POST", &group.alice, "alice", 500),
+        ask("DELETE", &group.bob, "bob", 500),
+    );
+    let mut statuses = [a, b, c, d];
+    statuses.sort();
+    assert_eq!(statuses, [204, 204, 503, 503]);
+    assert_eq!((call, bob), (204, 204));
+    // All of it is free again.
+    assert_eq!(end().await, 204);
+    stub.stop().await;
+    gateway.stop().await;
+}
+
+/// The same where clients ask: a user whose sessions take long to end leaves places for the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ends_of_sessions_do_not_take_all_places() {
+    let group = Group::new(2).await;
+    let options = Options {
+        connections: Some(Limits::new(16)),
+        ..Options::default()
+    };
+    let gateway = Arc::new(group.start_with(0, options).await);
+    let files = group.ca.write(&gateway.dir.path().join("stub"));
+    let done = http("204 No Content", Some("done"), "");
+    let at = SocketAddr::new(address(1), group.port);
+    let stub = Stub::start(at, Some(&files), vec![(4000, done)]).await;
+    let end = |token: &str, user: &str| {
+        let (gateway, token, handle) = (gateway.clone(), token.to_string(), group.handle(1, user));
+        tokio::spawn(async move {
+            let ended = gateway.ask("DELETE", &token, Some(&handle), None).await;
+            ended.status
+        })
+    };
+    let ends: Vec<_> = (0..12).map(|_| end(&group.alice, "alice")).collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(end(&group.bob, "bob").await.unwrap(), 204);
+    let mut statuses = Vec::new();
+    for ended in ends {
+        statuses.push(ended.await.unwrap());
+    }
+    statuses.sort();
+    // A quarter of the 14 places for requests.
+    assert_eq!(statuses, [[204; 3].as_slice(), &[503; 9]].concat());
+    stub.stop().await;
+    Arc::into_inner(gateway).unwrap().stop().await;
+}
+
 /// The beginning of a request with `length` bytes, of which `sent` are there.
 async fn begin(at: SocketAddr, token: &str, length: usize, sent: usize) -> TcpStream {
     let mut stream = TcpStream::connect(at).await.unwrap();
@@ -2122,11 +2296,13 @@ async fn users_whom_the_gateway_does_not_know_get_little_memory() {
     assert!(answer(large).await.starts_with("HTTP/1.1 413 "));
     // As much as they all may have.
     let mut stalled = Vec::new();
-    for n in 0..16 {
-        let token = idp.token(&format!("stranger{n}"));
-        stalled.push(begin(gateway.addr, &token, 65_536, 65_535).await);
+    for (strangers, sent) in [(0..25, 65_535), (25..30, 1)] {
+        for n in strangers {
+            let token = idp.token(&format!("stranger{n}"));
+            stalled.push(begin(gateway.addr, &token, 65_536, sent).await);
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
     }
-    tokio::time::sleep(Duration::from_millis(1000)).await;
     let ask = async |user: &str| {
         let token = idp.token(user);
         gateway.ask("POST", &token, None, Some(&initialize())).await

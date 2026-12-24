@@ -152,9 +152,11 @@ session was ended under a client process that kept running, which then called a 
 | 401 | no token, or a wrong or revoked one |
 | 403 | an `Origin` not in `allowed_origins`, or an OIDC user without the scope or a profile ([more](oidc.md#refusals)) |
 | 404 | the session ended: initialize again |
+| 408 | the request did not arrive within 30 seconds |
+| 413 | the request is larger than 4 MiB |
 | 429 | too many wrong tokens from this address (`Retry-After`), or the token's sessions are at the limit and all busy |
 | 502 | the browser server did not start: see `docker compose logs raa` |
-| 503 | `max_sessions` live sessions already, from all tokens, too many or too large requests at once ([limits](../../tools/raa-gateway/README.md#http-behaviour)), or the identity provider's keys cannot be fetched: retry later |
+| 503 | `max_sessions` live sessions already, from all tokens; too many or too large requests at once, of this user or in all ([limits](../../tools/raa-gateway/README.md#connections)); the identity provider's keys cannot be fetched; or the gateway is stopping: retry later |
 
 A passkey refused by policy is not an HTTP error: the page's WebAuthn call fails, and the daemon
 audit records a `policy.deny` with its reason.

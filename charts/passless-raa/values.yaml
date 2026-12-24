@@ -359,7 +359,7 @@ podAnnotations: {}
 podLabels: {}
 deploymentAnnotations: {}
 revisionHistoryLimit: 3
-## Sessions end on a stop: give the browsers time to exit
+## Sessions end on a stop: give the browsers time to exit (tools/raa-gateway/README.md, "Stopping")
 terminationGracePeriodSeconds: 45
 priorityClassName: ""
 runtimeClassName: ""

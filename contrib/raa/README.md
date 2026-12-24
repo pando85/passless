@@ -34,7 +34,7 @@ tests.
 ## Run
 
 ```bash
-docker run -d --name raa \
+docker run -d --name raa --stop-timeout 45 \
   --security-opt seccomp=contrib/raa/seccomp.json \
   --security-opt no-new-privileges --cap-drop ALL \
   --read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 \
