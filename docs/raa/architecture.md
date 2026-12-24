@@ -81,7 +81,7 @@ container. [What that exposes](security.md#what-the-shared-user-exposes) is the 
 | Port | Who listens | Who connects | Protection |
 | --- | --- | --- | --- |
 | 443, and 80 for the redirect | TLS proxy or MCP gateway | Agents | HTTPS |
-| 8080: `/mcp`, `/healthz`, `/readyz`, and with `resource` the [OAuth metadata](#logins-without-an-mcp-gateway) | raa-gateway | The proxy or MCP gateway, health checks | Plain HTTP. `/mcp` needs a token, the others do not |
+| 8080: `/mcp`, `/healthz`, `/readyz`, and with `resource` the [OAuth metadata](#logins-without-an-mcp-gateway) | raa-gateway | The proxy or MCP gateway, agents in the same cluster, health checks | Plain HTTP. `/mcp` needs a token, the others do not |
 | 9090: `/metrics` (off by default) | raa-gateway | Prometheus | Plain HTTP without a token: [never publish it](metrics.md) |
 | 8443: `/peer/v1/mcp` (off by default) | raa-gateway | [Other gateways](#several-gateways) | TLS 1.3 with certificates on both sides |
 | Random, on 127.0.0.1 | Chromium's DevTools | The MCP browser server | Only inside the container, [closed to web pages](security.md#the-browsers-own-endpoints) |
