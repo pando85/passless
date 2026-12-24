@@ -58,6 +58,9 @@ token again (signature, issuer, audience, lifetime, scope) and ignores headers s
 To find a user's subject, let them connect once: the refusal they see and the gateway's log name it.
 Being known to the identity provider gives no access until the subject is listed, or a rule matches.
 
+To let users send their own passkeys from their computers, add a second client with another scope: [sync](sync-server.md). One client
+with both scopes is refused.
+
 ### One profile for a group
 
 A rule gives a profile to everyone whose token has certain claims, without listing them. They all use the same
@@ -306,6 +309,8 @@ its own.
 | 403 | `unassigned_subject` | the subject is not in `[[oidc.users]]`, and no rule matches |
 | 403 | `unusable_subject` | the `sub` has a space or a character outside ASCII, or is longer than 128 characters together with `oidc:<name>:`; it can be neither listed nor matched by a rule, so configure another `sub` at the provider |
 | 403 | `blocked_subject` | the subject is `blocked` in `[[oidc.users]]` |
+| 403 | `sync_token` | the token is for the [sync](sync-server.md), and opens only `/sync/v1` |
+| 403 | `profile_of_oidc_user` | a static token has the profile of a user who can sync |
 | 503 | `issuer_unavailable` | the provider's keys cannot be fetched, or not in time |
 | 502 | `unlock_failed` | the user's [Vault store](vault.md) did not open; the gateway's log has the reason |
 
@@ -316,6 +321,8 @@ its own.
   traffic. The keys of one provider are enough. The log names each of the others, whose users get a 503 until it answers.
   With static tokens the gateway is ready at once.
 - **Later:** nothing changes for up to an hour, and `/readyz` stays at 200. Only a token with a new key gets 503.
+- **The [sync](sync-server.md)** has a provider of its own, `oidc 'sync'` in the log. Without its keys, users' computers get 503 and try
+  again later. `/readyz` does not mention it, since agents can work without it.
 
 ## Removing a user
 
@@ -335,6 +342,9 @@ To end access at once, do not wait for the provider:
 ```bash
 docker compose exec raa passless agent-admin profile disable alice    # ends their sessions; until a restart
 ```
+
+This stops their agents, not their [sync](sync-server.md#when-a-user-leaves): their computers can still send passkeys, which nobody
+can use then. The next step ends both.
 
 To make it last, remove the subject from `[[oidc.users]]` and restart, which ends everyone's sessions. With
 passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) does it without a restart. If a rule may match

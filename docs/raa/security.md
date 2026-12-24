@@ -61,7 +61,7 @@ A token is a bearer secret bound to one profile and one browser server. With it 
 
 It does not grant the daemon's administrative interface, the configuration, or a shell. Tokens have
 no expiry: rotate them yourself, or use an identity provider's
-[access tokens](oidc.md) instead.
+[access tokens](oidc.md) instead. A static token may not have the profile of a user who can [sync](#passkeys-that-users-send).
 
 The gateway stores only each token's SHA-256. It checks `Origin` (403 before authentication when not
 in `allowed_origins`), and after `backoff.after` wrong tokens from one address it answers 429 for a
@@ -135,6 +135,9 @@ a passkey away from the agent, remove its rule from `config.toml` and restart, o
 passkey at the site. With the Helm chart, add a rule with `authenticate: deny` for the site instead: a
 user without any rule may sign in at every site.
 
+To end a user's [sync](#passkeys-that-users-send), set `blocked = true` or [end their login](sync-server.md#ending-a-login) at the
+identity provider. The copies that they sent stay: delete them in the store, and before somebody else gets the profile, empty it.
+
 ## The audit trail
 
 Two logs, both in the volume:
@@ -150,7 +153,7 @@ Two logs, both in the volume:
 
   Some answers to a user with a valid token leave no line: 404 for a session that has ended, never existed or is
   someone else's; 503 for too many or too large requests at once; 408 and 413; and 400, except for a message without a
-  method in a session. The [metrics](metrics.md) count them by status code, without the user. A connection that is
+  method in a session. (At `/sync/v1` they do leave one, except for 404.) The [metrics](metrics.md) count them by status code, without the user. A connection that is
   closed before its request has arrived leaves no line either, nor does the 503 at the
   [limit of connections](../../tools/raa-gateway/README.md#connections), which can come before the token is checked.
 - **The daemon's**, `/data/agent-audit/`: hash-chained records of every policy decision, ceremony,
@@ -163,6 +166,10 @@ Two logs, both in the volume:
 
 So the token ID joins the two: what a client asked for in the gateway log, what it signed in the
 daemon log.
+
+The sync has events of its own: `sync` at the gateway, with `method` (`sync/put`, `sync/delete`...), the user and the outcome, and
+`sync.put`, `sync.delete` and `sync.refused` at the daemon, with the site. If the gateway stops while a change is on its way, only the
+daemon's line may be there.
 
 ```bash
 docker compose exec raa sh -c "grep -h '\"token_id\":\"laptop\"' /data/gateway-audit.jsonl*" | sort  # by time
@@ -205,6 +212,45 @@ docker compose logs raa | docker compose exec -T raa passless agent-admin --outp
 
 The check holds the lines in memory. For large logs run it elsewhere, not in the container that serves agents:
 `docker run --rm -i --network none <image> passless agent-admin --output plain audit verify-lines <collected.log`.
+
+## Passkeys that users send
+
+With [sync](sync.md), users' computers send copies of their passkeys. Each user has a login for it at the identity provider, whose
+token has a scope of its own. In the diagram, look at what each of the two tokens opens, and at what neither does:
+
+```mermaid
+flowchart LR
+    st["Token for the sync<br>on the user's computer"]
+    at["Token for agents"]
+    subgraph gw["raa-gateway"]
+        s["/sync/v1"]
+        m["/mcp"]
+    end
+    subgraph own["The user's own store"]
+        sent["Passkeys that the user sent"]
+        reg["Passkeys that an agent registered"]
+    end
+    st -->|"add, rename, delete"| s
+    st --x|"401 or 403"| m
+    at --x|"401 or 403"| s
+    at --> m
+    s --> sent
+    s -.->|"site and ID only"| reg
+    m -->|"sign in, where the rules allow it"| sent
+    m --> reg
+```
+
+- **Nobody gets a passkey out.** `/sync/v1` lists IDs and sites, and takes passkeys. No request returns one.
+- **A user reaches only their own store.** The user, the profile and the login at Vault all come from the one token of the request. A
+  profile that somebody else has too is refused.
+- **A stolen token for the sync** can list the sites, add passkeys of the thief's own accounts, delete what came through the sync, and
+  hold up its user's own requests. Another key under the ID of a passkey is refused, so it cannot replace one.
+- **Agents cannot reach it.** There is no tool for it, and `/mcp` and `/sync/v1` refuse each other's tokens. An agent that can sign in at
+  the identity provider as the user could get any token, so leave that site out of the user's passkeys; `*` does so by itself.
+- **Passkeys are sealed for the daemon** by the user's computer. Proxies and logs never have one in the clear. The key comes from
+  `PASSLESS_ENCRYPTION_KEY`: whoever gets that, also years later, can open recorded requests.
+- **A compromised server has everything that was sent to it.** The user's page says
+  [what that means and what to do](sync.md#what-a-compromised-server-means).
 
 ## Headless means fail-closed
 
@@ -263,6 +309,8 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
   and back-off events, not on successful requests; Caddy's access log (off by default) has them.
 - **Policy is per profile, not per token.** Tokens bound to the same profile share its rules and
   passkeys; for different permissions, define another profile and bind tokens to it.
+- **A stolen token for the sync can keep its user from syncing.** Each user has one request at a time, and a slow one can take 10
+  seconds. The user's own sign-ins, and their agents, do not notice.
 - **No prompts.** `request` rules and escalations cannot be approved from the container.
 - **Unprivileged user namespaces** must be allowed on the host for Chromium's sandbox
   ([requirements](deploy.md#requirements)).

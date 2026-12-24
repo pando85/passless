@@ -137,7 +137,7 @@ vault write "identity/entity/id/$id" disabled=true
 
 Vault then refuses their logins, and the tokens it already gave them like revoked ones (above). Do not delete the entity: the next login
 makes a new one, with the same folder. The sites that their browser is already signed in to stay open:
-[end the sessions](oidc.md#removing-a-user) too.
+[end the sessions](oidc.md#removing-a-user) too. If [sync](sync-server.md#2-vault) has a login of its own, disable the user's entity there as well.
 
 To rotate the encryption key, set the new one and keep the old one in
 `PASSLESS_ENCRYPTION_PREVIOUS_KEY`: old passkeys stay readable and are encrypted again when next written.

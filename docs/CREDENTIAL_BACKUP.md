@@ -48,6 +48,8 @@ Passless does not change them, because it cannot tell which value the site has n
 
 The same setting is available as `--enable-credential-backup` and `PASSLESS_ENABLE_CREDENTIAL_BACKUP`.
 
+The [sync to a remote agent server](raa/sync.md#the-signature-counter) also copies credentials with `BE=0`, and never changes their flags.
+
 ## Security model
 
 Backup/restore uses Passless vendor CTAP commands (`0x43` and `0x44`) and the normal credential-management PIN/UV authorization path. The CLI additionally requires an explicit acknowledgement flag for export and restore.
