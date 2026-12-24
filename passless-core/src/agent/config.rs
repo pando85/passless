@@ -543,6 +543,8 @@ pub enum AgentStorageConfig {
         pin_path: PathBuf,
         #[serde(default)]
         portable: bool,
+        #[serde(default)]
+        device_bound: bool,
     },
     /// The user's folder in the Vault of `[agents.vault]`, opened with the user's own token.
     Vault {},
@@ -686,11 +688,13 @@ impl AgentStorageConfig {
                 path,
                 tcti,
                 portable,
+                device_bound,
                 ..
             } => crate::config::BackendConfig::Tpm {
                 path: path.display().to_string(),
                 tcti: tcti.clone(),
                 portable: *portable,
+                device_bound: *device_bound,
             },
         })
     }
@@ -750,6 +754,16 @@ impl AgentStorageConfig {
                 }
             }
             Self::Local { .. } | Self::Vault {} => {}
+            #[cfg(feature = "tpm")]
+            Self::Tpm {
+                portable: true,
+                device_bound: true,
+                ..
+            } => {
+                return Err(Error::Config(
+                    "TPM options 'portable' and 'device_bound' exclude each other".to_string(),
+                ));
+            }
             #[cfg(feature = "tpm")]
             Self::Tpm { .. } => {}
         }
@@ -3750,6 +3764,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 tcti,
                 pin_path,
                 portable,
+                ..
             }) => {
                 assert_eq!(path, &PathBuf::from("/var/lib/passless-agent/secure/tpm"));
                 assert_eq!(tcti, "swtpm:path=/tmp/swtpm-sock");
@@ -4174,6 +4189,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             tcti: "swtpm:host=127.0.0.1,port=2321".to_string(),
             pin_path: PathBuf::from("/tmp/tpm-pin"),
             portable: true,
+            device_bound: false,
         };
         let backend = storage.to_backend_config().unwrap();
         match backend {
@@ -4181,6 +4197,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 path,
                 tcti,
                 portable,
+                ..
             } => {
                 assert_eq!(path, "/tmp/tpm-creds");
                 assert_eq!(tcti, "swtpm:host=127.0.0.1,port=2321");
@@ -4198,6 +4215,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             tcti: "device:/dev/tpmrm0".to_string(),
             pin_path: PathBuf::from("/tmp/tpm-pin"),
             portable: false,
+            device_bound: false,
         };
         let backend = storage.to_backend_config().unwrap();
         match backend {
@@ -4205,6 +4223,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 path,
                 tcti,
                 portable,
+                ..
             } => {
                 assert_eq!(path, "/tmp/tpm-creds");
                 assert_eq!(tcti, "device:/dev/tpmrm0");
@@ -4212,6 +4231,28 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             }
             _ => panic!("expected Tpm backend"),
         }
+    }
+
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn tpm_storage_portable_and_device_bound_exclude_each_other() {
+        let storage = |portable| AgentStorageConfig::Tpm {
+            path: PathBuf::from("/tmp/tpm-creds"),
+            tcti: "device:/dev/tpmrm0".to_string(),
+            pin_path: PathBuf::from("/tmp/tpm-pin"),
+            portable,
+            device_bound: true,
+        };
+        assert!(storage(false).validate().is_ok());
+        assert!(storage(true).validate().is_err());
+        assert!(matches!(
+            storage(false).to_backend_config(),
+            Some(crate::config::BackendConfig::Tpm {
+                portable: false,
+                device_bound: true,
+                ..
+            })
+        ));
     }
 
     #[cfg(feature = "tpm")]
@@ -4245,6 +4286,7 @@ portable = true
                 tcti,
                 pin_path,
                 portable,
+                ..
             }) => {
                 assert_eq!(path, &PathBuf::from("/var/lib/passless-agent/secure/tpm"));
                 assert_eq!(tcti, "swtpm:path=/tmp/swtpm-sock");

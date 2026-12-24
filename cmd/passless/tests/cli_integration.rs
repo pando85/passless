@@ -61,6 +61,47 @@ fn config_print_contains_expected_sections() {
 }
 
 #[test]
+fn the_signature_counter_can_come_from_the_environment() {
+    let print = |variable: Option<&str>| {
+        let mut command = Command::new(passless_bin());
+        command
+            .args(["config", "print"])
+            .env("HOME", "/tmp/passless-cli-test-home")
+            .env_remove("PASSLESS_SIGNATURE_COUNTER");
+        if let Some(value) = variable {
+            command.env("PASSLESS_SIGNATURE_COUNTER", value);
+        }
+        let output = command.output().expect("failed to run passless binary");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    assert!(print(None).contains("\n# signature_counter = <not set>\n"));
+    assert!(print(Some("increment")).contains("\nsignature_counter = \"increment\"\n"));
+}
+
+#[test]
+fn config_check_warns_when_the_old_constant_counter_beats_the_new_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let config = dir.path().join("config.toml");
+    let text = format!(
+        "backend_type = \"local\"\n[local]\npath = \"{}\"\n[security]\nconstant_signature_counter = true\n",
+        store.display()
+    );
+    std::fs::write(&config, text).unwrap();
+    let config = config.to_str().unwrap();
+    let check = |flag: &[&str]| {
+        let (stdout, stderr, code) =
+            run_cli(&[flag, &["--config-path", config, "config", "check"]].concat());
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        stdout.contains("warning: security.signature_counter is not used")
+    };
+    assert!(!check(&[]));
+    assert!(!check(&["--signature-counter=constant"]));
+    assert!(check(&["--signature-counter=clock"]));
+}
+
+#[test]
 fn unknown_subcommand_fails() {
     let (_, stderr, code) = run_cli(&["nonexistent-command"]);
     assert_ne!(code, 0);

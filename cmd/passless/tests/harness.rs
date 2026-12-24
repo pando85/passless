@@ -265,6 +265,7 @@ impl BackendSetup for PassBackend {
 pub struct TpmBackend {
     temp_dir: TempDir,
     swtpm_process: Option<Child>,
+    device_bound: bool,
     vendor_id: Option<u16>,
     product_id: Option<u16>,
 }
@@ -277,9 +278,17 @@ impl TpmBackend {
         Ok(Self {
             temp_dir,
             swtpm_process: None,
+            device_bound: false,
             vendor_id: None,
             product_id: None,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn device_bound() -> Result<Self, Box<dyn std::error::Error>> {
+        let mut backend = Self::new()?;
+        backend.device_bound = true;
+        Ok(backend)
     }
 
     /// Start swtpm process
@@ -341,6 +350,9 @@ impl BackendSetup for TpmBackend {
             "PASSLESS_E2E_AUTO_ACCEPT_STORAGE".to_string(),
             "1".to_string(),
         );
+        if self.device_bound {
+            env.insert("PASSLESS_TPM_DEVICE_BOUND".to_string(), "true".to_string());
+        }
 
         if let Some(vendor_id) = self.vendor_id {
             env.insert(
@@ -435,6 +447,11 @@ impl AuthenticatorHarness {
     #[allow(dead_code)]
     pub fn with_tpm() -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self::new(Box::new(TpmBackend::new()?)))
+    }
+
+    #[allow(dead_code)]
+    pub fn with_tpm_device_bound() -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self::new(Box::new(TpmBackend::device_bound()?)))
     }
 
     #[allow(dead_code)]

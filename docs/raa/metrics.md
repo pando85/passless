@@ -1,7 +1,7 @@
 # Metrics
 
 `raa-gateway` can serve what it and the `passless` daemon beside it count, for
-[Prometheus](https://prometheus.io/). It is off by default.
+[Prometheus](https://prometheus.io/). It is off by default. All ports of RAA: [architecture](architecture.md#ports).
 
 - **Helm chart:** `metrics.enabled: true` serves them at `/metrics` on port 9090 of the pod, in a Service of
   their own, `<release>-metrics`. With the Prometheus operator, also set `metrics.serviceMonitor.enabled: true`

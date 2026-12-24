@@ -255,9 +255,8 @@ passless tpm migrate --all --backup-dir /path/to/backups
 
 - **ES256 only.** EdDSA (Ed25519, COSE algorithm `-8`) credentials cannot be migrated and must
   be re-registered at the relying party.
-- **Signature counter reset.** The migrated portable record uses a constant signature counter
-  (zero). Relying parties that enforce monotonic counters may flag this; enable
-  `--constant-signature-counter` for new credentials to avoid this class of issue.
+- **Signature counter.** The migrated record keeps its counter. Do not switch to a constant counter with
+  the migration: relying parties that enforce monotonic counters may then refuse the credential.
 - **Prior plaintext exposure.** The legacy software key existed in plaintext on disk before
   migration. Non-exportability is guaranteed only from migration onward.
 - **Rollback.** Restore the backup file from `.backup/{rp_id}/{cred_id_hex}.tpm` to the
@@ -296,21 +295,15 @@ is a known limitation shared with the legacy backend.
 
 ## Signature counter
 
-Portable credentials should use a **constant signature counter** enabled via
-`--constant-signature-counter` (or `PASSLESS_CONSTANT_SIGNATURE_COUNTER=true`). The default is
-`false` (mutable counter), which is problematic for portable mode.
+By default the counter follows the clock, so devices that share a credential and do not see each
+other's sign-ins all count upwards. Every device must use that default and have the right time. See
+[Signature counter](SIGNATURE_COUNTER.md).
 
-Rationale: a mutable global signature counter cannot be safely synchronized across offline
-devices. If device A increments the counter to 42 and device B increments it to 17 independently,
-syncing the two state directories produces an inconsistent counter that relying parties may
-reject as evidence of cloning. A constant counter avoids this class of sync hazard at the cost
-of not providing RPs with clone-detection via counter regression.
+Do not use `signature_counter = "increment"` for a credential on several devices: if device A counts
+to 42 and device B to 17, strict relying parties reject device B as a clone.
 
-**Recommendation:** Always enable `--constant-signature-counter` when using the portable TPM
-backend.
-
-Relying parties that strictly enforce monotonic signature counters will reject credentials from
-any authenticator that can be used on multiple devices, including the portable TPM backend.
+Earlier versions of this page recommended `--constant-signature-counter`. Credentials that have used
+it since their first sign-in keep working with it. It can be removed, on all devices at once.
 
 ## Known limitations
 
@@ -330,6 +323,7 @@ any authenticator that can be used on multiple devices, including the portable T
 - **Persistent handle `0x81000001` is hardcoded.** The portable parent occupies owner-hierarchy
   persistent handle `0x81000001`. If another application already uses this handle on your TPM,
   provisioning will fail. There is currently no way to select an alternate handle.
+  [Device-bound keys](TPM_DEVICE_BOUND.md) use no persistent handle.
 - **EdDSA credentials require re-registration.** The migration tool (`passless tpm migrate`)
   handles ES256 credentials only. EdDSA (Ed25519) credentials must be re-registered at the
   relying party.

@@ -666,6 +666,9 @@ fn run() -> Result<()> {
         error!("{}", e.format_cli());
         return Err(e);
     }
+    for warning in config.security.warnings() {
+        warn!("{warning}");
+    }
 
     if config.verbose && log_level != log::LevelFilter::Debug {
         info!("Enabling verbose logging...");
@@ -865,11 +868,20 @@ fn run() -> Result<()> {
                     path,
                     tcti,
                     portable,
+                    device_bound,
                 } => {
-                    if portable {
-                        use storage::tpm::portable::build_portable_bundle;
+                    if portable || device_bound {
+                        use storage::tpm::portable::{
+                            TpmCredentialKeyProvider, build_device_bound_bundle,
+                            build_portable_bundle,
+                        };
 
-                        let (provider, storage, pin_storage) = build_portable_bundle(
+                        let build_bundle = if device_bound {
+                            build_device_bound_bundle
+                        } else {
+                            build_portable_bundle
+                        };
+                        let (provider, storage, pin_storage) = build_bundle(
                             path.clone().into(),
                             Some(tcti.clone()),
                             allow_storage_creation,
@@ -879,10 +891,14 @@ fn run() -> Result<()> {
                         let pin_storage: Arc<Mutex<Box<dyn crate::pin_storage::PinStorage>>> =
                             Arc::new(Mutex::new(Box::new(pin_storage)));
                         let agent_key_provider: Arc<dyn CredentialKeyProvider + Send + Sync> =
-                            Arc::new(storage::tpm::portable::TpmCredentialKeyProvider::new(
-                                path.clone().into(),
-                                Some(tcti.clone()),
-                            )?);
+                            Arc::new(if device_bound {
+                                TpmCredentialKeyProvider::new_device_bound(Some(tcti.clone()))?
+                            } else {
+                                TpmCredentialKeyProvider::new(
+                                    path.clone().into(),
+                                    Some(tcti.clone()),
+                                )?
+                            });
                         let service = AuthenticatorService::with_shared_storage_and_key_provider(
                             shared_storage.clone(),
                             Some(pin_storage.clone()),
@@ -1049,11 +1065,19 @@ fn run() -> Result<()> {
                 path,
                 tcti,
                 portable,
+                device_bound,
             } => {
-                if portable {
-                    use storage::tpm::portable::build_portable_bundle;
+                if portable || device_bound {
+                    use storage::tpm::portable::{
+                        build_device_bound_bundle, build_portable_bundle,
+                    };
 
-                    let (provider, storage, pin_storage) = build_portable_bundle(
+                    let build_bundle = if device_bound {
+                        build_device_bound_bundle
+                    } else {
+                        build_portable_bundle
+                    };
+                    let (provider, storage, pin_storage) = build_bundle(
                         path.clone().into(),
                         Some(tcti.clone()),
                         allow_storage_creation,

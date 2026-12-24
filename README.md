@@ -62,11 +62,13 @@ Users should choose the solution that best fits their own security and practical
 - Storage backends:
   - [pass](https://www.passwordstore.org/) (encrypted, git-synced)
   - TPM 2.0 (Experimental), including a [portable TPM backend](docs/TPM_PORTABLE.md)
-    with TPM-resident non-exportable keys syncable across devices via a recovery seed
+    with TPM-resident non-exportable keys syncable across devices via a recovery seed, and
+    [device-bound keys](docs/TPM_DEVICE_BOUND.md) that never leave one TPM
   - Local filesystem (testing only)
 - Security hardening (memory locking, core dump prevention)
 - Credential management via CTAP commands
 - Encrypted credential [backup and restore](docs/CREDENTIAL_BACKUP.md) (software credentials)
+- [Signature counters](docs/SIGNATURE_COUNTER.md) that follow the clock, so that several copies of a passkey can sign in
 - Change a credential's [credProtect level](docs/CRED_PROTECT.md), for example for SSH keys after `always_uv = false`
 
 ## Agent authentication (experimental)
@@ -105,7 +107,8 @@ To let an agent sign in through Playwright MCP, follow the [agent quick start](d
 See the [agent-mode overview](docs/agents/README.md) for configuration and threat-model guidance,
 and read the [agent security model](docs/agents/security.md) before enabling autonomous
 authentication. For agents on other machines, deploy the
-[remote agent access container](docs/raa/README.md).
+[remote agent access container](docs/raa/README.md); its [architecture](docs/raa/architecture.md) is explained
+with diagrams.
 
 ## Android
 

@@ -12,7 +12,8 @@ MCP client --user's access token--> MCP gateway --same token--> raa-gateway --> 
 
 The MCP gateway handles the OAuth login. `raa-gateway` does not trust it for identity: it checks every
 token again (signature, issuer, audience, lifetime, scope) and ignores headers such as
-`X-Forwarded-User`. Static tokens keep working beside it.
+`X-Forwarded-User`. Static tokens keep working beside it. Step by step, as a diagram:
+[a login, and the way of the token](architecture.md#a-login-and-the-way-of-the-token).
 
 ## Set up
 
@@ -291,8 +292,9 @@ Such a token lasts a few minutes: ask for a new one each time the client connect
 - **`https://gitlab.com` is an issuer for everyone too.** There, match `project_id` or `namespace_id`, with `ref` and
   `pipeline_source`. `raa-gateway` does not check that such a rule names the owner.
 
-In the Helm chart, each of these issuers is an entry of `workloadIdentity`, with its own `rules` and `blocked`. The chart's `tests/e2e-workload.sh` tests
-pods in a kind cluster; GitHub's tokens are tested only with claims made like its own.
+In the Helm chart, each of these issuers is an entry of `workloadIdentity`, with its own `rules` and `blocked`.
+The chart's `tests/e2e-workload.sh` tests pods in a kind cluster; GitHub's tokens are tested only with claims made like
+its own.
 
 ## Refusals
 

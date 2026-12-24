@@ -328,12 +328,17 @@ impl VaultStorage {
         }
     }
 
-    /// Store the next counter of `credential` within `limit`, and return it.
-    fn count(&mut self, credential: &soft_fido2::Credential, limit: Duration) -> Result<u32> {
+    /// Store the next counter of `credential`, not below `at_least`, within `limit`, and return it.
+    fn count(
+        &mut self,
+        credential: &soft_fido2::Credential,
+        at_least: u32,
+        limit: Duration,
+    ) -> Result<u32> {
         let deadline = Instant::now() + limit;
         self.client.deadline = Some(deadline);
         let counted = loop {
-            let result = self.try_count(credential);
+            let result = self.try_count(credential, at_least);
             if result != Err(VaultError::Changed) {
                 break result;
             }
@@ -351,10 +356,10 @@ impl VaultStorage {
 
     /// The counter and the version it replaces come from one envelope, so a counter that somebody else
     /// stored since is never overwritten. After [`VaultError::Changed`] the envelope is read again.
-    fn try_count(&mut self, credential: &soft_fido2::Credential) -> Result<u32> {
+    fn try_count(&mut self, credential: &soft_fido2::Credential, at_least: u32) -> Result<u32> {
         let (mut stored, version) = self.load_version(&credential.id)?;
         // Vault can hold an older counter than the caller read: a restored backup or `vault kv rollback`.
-        let counter = following_counter(stored.sign_count.max(credential.sign_count));
+        let counter = following_counter(stored.sign_count.max(credential.sign_count), at_least);
         // The caller signs with the key of `credential`, so the rest must still be the same.
         stored.sign_count = credential.sign_count;
         if Credential::from_soft_fido2(&stored) != Credential::from_soft_fido2(credential) {
@@ -445,8 +450,13 @@ impl CredentialStorage for VaultStorage {
         self.store(&credential.to_owned()).map_err(reported)
     }
 
-    fn next_counter(&mut self, credential: &soft_fido2::Credential) -> soft_fido2::Result<u32> {
-        self.count(credential, COUNTER_TIMEOUT).map_err(reported)
+    fn next_counter(
+        &mut self,
+        credential: &soft_fido2::Credential,
+        at_least: u32,
+    ) -> soft_fido2::Result<u32> {
+        self.count(credential, at_least, COUNTER_TIMEOUT)
+            .map_err(reported)
     }
 
     fn delete(&mut self, id: &[u8]) -> soft_fido2::Result<()> {
@@ -1144,7 +1154,7 @@ mod tests {
     /// As a sign-in does: read the passkey, then store its next counter.
     fn sign_in(store: &mut Box<dyn CredentialStorage>) -> u32 {
         let credential = store.read(&[1; 4]).unwrap();
-        CredentialStorage::next_counter(store, &credential).unwrap()
+        CredentialStorage::next_counter(store, &credential, 0).unwrap()
     }
 
     #[test]
@@ -1189,22 +1199,45 @@ mod tests {
     fn a_counter_is_right_when_the_cache_ends_between_the_read_and_the_write() {
         let (vault, [mut first, mut second]) = two_daemons();
         let read = first.load(&[1; 4]).unwrap();
-        assert_eq!(second.next_counter(&read).unwrap(), 1);
-        assert_eq!(second.next_counter(&read).unwrap(), 2);
+        assert_eq!(second.next_counter(&read, 0).unwrap(), 1);
+        assert_eq!(second.next_counter(&read, 0).unwrap(), 2);
         // The next access reads the version that `second` wrote, which the old counter must not replace.
         first.envelopes.get_mut(&read.id).unwrap().read_at =
             Instant::now().checked_sub(LIST_TTL).unwrap();
-        assert_eq!(first.next_counter(&read).unwrap(), 3);
+        assert_eq!(first.next_counter(&read, 0).unwrap(), 3);
         assert_eq!(first.load(&read.id).unwrap().sign_count, 3);
         assert_eq!(version(&vault), 4);
+    }
+
+    #[test]
+    fn daemons_count_from_the_clock_and_above_a_counter_that_was_taken() {
+        let (vault, daemons) = two_daemons();
+        let [mut first, mut second] =
+            daemons.map(|daemon| Box::new(daemon) as Box<dyn CredentialStorage>);
+        let read = first.read(&[1; 4]).unwrap();
+        let count = |daemon: &mut Box<dyn CredentialStorage>, now| {
+            requests(&vault);
+            let counter = CredentialStorage::next_counter(daemon, &read, now).unwrap();
+            let writes = requests(&vault);
+            let writes = writes.iter().filter(|r| r.starts_with("PATCH")).count();
+            (counter, writes)
+        };
+        assert_eq!(count(&mut second, 1_000), (1_000, 1));
+        // In the same second, with the version that `second` replaced: refused, and tried again.
+        assert_eq!(count(&mut first, 1_000), (1_001, 2));
+        // The clock of `second` is behind, and it holds an old version.
+        assert_eq!(count(&mut second, 400), (1_002, 2));
+        assert_eq!(count(&mut first, 2_000), (2_000, 2));
+        assert_eq!(count(&mut first, 2_000), (2_001, 1));
+        assert_eq!(first.read(&[1; 4]).unwrap().sign_count, 2_001);
     }
 
     #[test]
     fn requests_and_counter_conflicts_are_counted() {
         let (_vault, [mut first, mut second]) = two_daemons();
         let read = first.load(&[1; 4]).unwrap();
-        second.next_counter(&read).unwrap();
-        first.next_counter(&read).unwrap();
+        second.next_counter(&read, 0).unwrap();
+        first.next_counter(&read, 0).unwrap();
         let metrics = first.client.metrics.snapshot();
         assert_eq!(metrics.counter_conflicts, 1);
         let count = |operation, result| metrics.vault[&operation].results[&result];
@@ -1248,12 +1281,12 @@ mod tests {
         requests(&vault);
         vault.lock().unwrap().lose_answer = true;
         assert!(matches!(
-            store.count(&read, COUNTER_TIMEOUT),
+            store.count(&read, 0, COUNTER_TIMEOUT),
             Err(VaultError::Unavailable(_))
         ));
         assert_eq!(requests(&vault).len(), 1, "not repeated");
         assert_eq!(version(&vault), 2, "although it was written");
-        assert_eq!(store.next_counter(&read).unwrap(), 2, "1 may be in use");
+        assert_eq!(store.next_counter(&read, 0).unwrap(), 2, "1 may be in use");
     }
 
     #[test]
@@ -1278,7 +1311,7 @@ mod tests {
             // At once from the cached copy, whose version is gone, and again from the new one.
             for _ in 0..2 {
                 assert!(matches!(
-                    first.count(&read, COUNTER_TIMEOUT),
+                    first.count(&read, 0, COUNTER_TIMEOUT),
                     Err(VaultError::Invalid(_))
                 ));
             }
@@ -1289,7 +1322,7 @@ mod tests {
         let read = store.load(&[1; 4]).unwrap();
         vault.lock().unwrap().secrets.clear();
         assert_eq!(
-            store.count(&read, COUNTER_TIMEOUT),
+            store.count(&read, 0, COUNTER_TIMEOUT),
             Err(VaultError::NotFound)
         );
         assert!(vault.lock().unwrap().secrets.is_empty(), "not brought back");
@@ -1302,7 +1335,7 @@ mod tests {
         let limit = Duration::from_millis(500);
         let timed = |store: &mut VaultStorage| {
             let start = Instant::now();
-            let result = store.count(&read, limit);
+            let result = store.count(&read, 0, limit);
             let took = start.elapsed();
             assert!(took < limit + Duration::from_secs(1), "{took:?}");
             result

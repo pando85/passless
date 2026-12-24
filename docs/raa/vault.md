@@ -11,7 +11,8 @@ user's access token --> raa-gateway --> passless daemon --login with the same to
 ```
 
 A sign-in needs both parts. Vault, its operators and its backups see only ciphertext; the container
-without a user's token has only a key and no passkeys.
+without a user's token has only a key and no passkeys. Step by step, as a diagram:
+[unlocking the passkeys](architecture.md#unlocking-the-passkeys-in-vault).
 
 ## Vault
 
