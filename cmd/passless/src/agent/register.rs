@@ -1281,6 +1281,7 @@ mod tests {
             encryption_previous_key_file: String::new(),
             check_mlock: false,
             disable_core_dumps: false,
+            signature_counter: None,
             constant_signature_counter: false,
             enable_p384: false,
             enable_ml_dsa: false,

@@ -132,7 +132,7 @@ raa_run() {
 		-v "$work/config.toml:/etc/passless/config.toml:ro" \
 		-v "$keys/deploy:/run/secrets/raa_pass_ssh_key:ro" \
 		-v "$keys/gpg-passkeys.asc:/run/secrets/raa_pass_gpg_key:ro" \
-		-e RAA_BACKEND=pass -e RAA_PASS_GIT_URL="$git_url" -e RAA_GATEWAY_ALLOW_PRIVATE="$rp_id" \
+		-e RAA_BACKEND=pass -e PASSLESS_SIGNATURE_COUNTER=increment -e RAA_PASS_GIT_URL="$git_url" -e RAA_GATEWAY_ALLOW_PRIVATE="$rp_id" \
 		--name "$name" "$@"
 }
 
@@ -219,7 +219,7 @@ raa_port=$(start_raa "$raa" -e RAA_PASS_GIT_USER_NAME=raa)
 drive "$raa" "$raa_port" signin
 await_remote_commits 4
 
-# The other clone is now behind: each sign-in must pull the counter first.
+# The other clone is now behind: each sign-in must pull the counter first (it goes up by one here, not by the clock).
 drive "$host" "$host_port" signin
 await_remote_commits 5
 drive "$raa" "$raa_port" signin

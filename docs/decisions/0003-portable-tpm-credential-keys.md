@@ -50,6 +50,8 @@ explicit opt-in (`--tpm-portable` / `PASSLESS_TPM_PORTABLE`). The first implemen
   registrations, in addition to plain re-registration. See [Migration](#migration).
 - Prefers the existing **constant zero signature counter** for portable credentials (a mutable
   global counter does not synchronize safely across offline devices).
+  **Superseded:** counters now follow the clock by default, which works across offline devices, and
+  migration keeps the stored counter. See [Signature counter](../SIGNATURE_COUNTER.md).
 
 The software-key provider remains the default in `soft-fido2`; existing software credentials remain
 readable. The `local` and `pass` backends are unchanged.
@@ -272,6 +274,7 @@ passless tpm migrate [--credential-id <ID> | --all] [--dry-run] [--backup-dir <P
 - `cred_random` is carried into the new sealed metadata so `hmac-secret` keeps working.
 - Migrated credentials use the **constant zero signature counter** like other portable credentials;
   any legacy counter value is not carried forward (documented RP clone-detection implication).
+  Superseded, see [Decision summary](#decision-summary).
 - Migration **cannot retroactively guarantee** the key never existed outside hardware — the legacy
   key was software. This is documented; the non-exportability guarantee applies from migration
   onward.
