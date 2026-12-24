@@ -456,11 +456,9 @@ dialog, does not: the request is refused with `CTAP2_ERR_USER_ACTION_TIMEOUT` an
 as they were. Servers without a Deny button (notify-osd 1.0, mako 0.0.0 and quickshell use
 default-action mode) can therefore never spend a retry.
 
-Refusing by policy does not count either. When the cached PIN hint is stale (a synchronized
-password store that gained a PIN while the daemon still believed there was none), passless refuses
-built-in UV to force the PIN. That refusal spends no retry: requests keep answering
-`CTAP2_ERR_PUAT_REQUIRED` while a PIN is set, so the platform can fall back to the PIN, and
-`getPinUvAuthTokenUsingUv` answers `CTAP2_ERR_OPERATION_DENIED`. UV never becomes blocked this way.
+Refusing by policy does not count either. A synchronized password store can bring in a PIN during a
+request. passless may then refuse built-in UV for that request, which spends no retry. From the next
+request on, the PIN is used.
 
 **Fix:**
 
@@ -480,9 +478,10 @@ denials until it restarts, after which the stored counter is clamped to `pin.max
 With a PIN set, built-in UV is not offered at all: GetInfo advertises `uv: false`, requests that
 ask for `uv` fail with `CTAP2_ERR_INVALID_OPTION` and `getPinUvAuthTokenUsingUv` with
 `CTAP2_ERR_NOT_ALLOWED`, before any prompt, whatever `pin.enforcement` and `always_uv` say. The
-PIN is then the only way to verify. `pin.enforcement` only matters when the PIN hint is stale:
+PIN is then the only way to verify ([PIN](PIN.md)). `pin.enforcement` only matters when a synchronized
+password store brings in the PIN during a request:
 
-| `pin.enforcement` | `always_uv` | Behavior with a PIN set and a stale hint |
+| `pin.enforcement` | `always_uv` | Behavior in that request |
 |-------------------|-------------|------------------------------------------|
 | `required` | any | Built-in UV denied; PIN required |
 | `optional` | `true` | Built-in UV denied; PIN required |

@@ -139,79 +139,24 @@ Password Store (Passkey Edition) is available from:
 
 ## PIN Support
 
-Passless supports optional PIN-based user verification. When a PIN is set, the authenticator
-requires PIN verification for WebAuthn operations based on the configured enforcement policy.
-
-### PIN Enforcement Policies
-
-| Policy | `always_uv=false` | `always_uv=true` |
-|--------|-------------------|------------------|
-| `never` | Notification | Notification |
-| `optional` | Notification | **PIN required** |
-| `required` | **PIN required** | **PIN required** |
-
-**Default:** `enforcement=optional`, `always_uv=true`
-
-### Behavior Matrix
-
-| PIN Set | `enforcement` | `always_uv` | User Verification Method |
-|---------|---------------|-------------|--------------------------|
-| No | any | any | Desktop notification |
-| Yes | `never` | `false` | Desktop notification |
-| Yes | `never` | `true` | Desktop notification |
-| Yes | `optional` | `false` | Desktop notification |
-| Yes | `optional` | `true` | PIN required |
-| Yes | `required` | `false` | PIN required |
-| Yes | `required` | `true` | PIN required |
-
-For OpenSSH `-sk` keys and `always_uv`, see
-[Client Compatibility](docs/CLIENT_COMPATIBILITY.md#openssh-security-keys--sk).
-
-### Setting a PIN
+With a PIN, you type it in the browser instead of clicking a notification:
 
 ```bash
-# Set a new PIN
 passless client pin set 1234
-
-# Change existing PIN
 passless client pin change 1234 5678
 ```
 
-### Configuration
+By default (`security.always_uv = true`) every sign-in and every new passkey needs it, and it is blocked
+after 8 wrong attempts:
 
 ```toml
 [pin]
-# PIN enforcement policy: "never", "optional", "required"
-enforcement = "optional"
-
-# Minimum PIN length (4-63 characters)
-min_length = 4
-
-# Maximum PIN retry attempts before lockout
 max_retries = 8
-
-# Maximum user verification retry attempts before UV is blocked
-# Use `passless client pin uv-reset` to restore after authentication
-max_uv_retries = 8
+enforcement = "optional"
 ```
 
-### When the PIN state can't be read
-
-If the stored PIN state exists but can't be read (the GPG key or the TPM is not available, wrong
-permissions, a damaged file), or if it disappears while Passless runs, Passless refuses every request
-and shows a notification. The log names the file:
-
-- `pin_state.json` (local), `pin_state.json.tpm` or `pin_state.json.tpm.portable` (TPM) and
-  `pin_state.gpg` (pass): the PIN. If it is damaged for good, restore it from a backup. For pass, that
-  is an earlier commit of the store, if it is in Git. Without a backup, stop Passless, remove the
-  file, start Passless and set a new PIN at once: until then no PIN protects the passkeys. Then
-  restart Passless on other machines that share the store.
-- `pin_retries.local.gpg` (pass): only the counters of this machine. It is not in Git. Passless needs
-  it only when a PIN is set. If it is damaged, or keeps a new PIN blocked after a failed save, stop
-  Passless and remove it.
-
-Passless works again when it can read the state, without a restart. It tries the same file again
-after ten seconds, and a changed one at once.
+See [docs/PIN.md](docs/PIN.md) for what it protects, and for what to do when it is forgotten, blocked or
+can't be read.
 
 Note: For enhanced security with hardware-backed protection, consider using the TPM backend
 which seals credentials to the TPM hardware. The experimental

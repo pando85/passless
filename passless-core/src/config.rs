@@ -459,8 +459,8 @@ pub struct PinConfig {
     #[default(8)]
     pub max_uv_retries: u8,
 
-    /// Auto-lock timeout in seconds after max failed attempts (0 = disabled)
-    /// After lockout, authenticator must be reset to use PIN again
+    /// Seconds after which a blocked PIN has all attempts again (0 = never: the PIN stays blocked
+    /// until it is removed, see docs/PIN.md)
     #[arg(
         long = "pin-auto-lock-timeout",
         env = "PASSLESS_PIN_AUTO_LOCK_TIMEOUT",
@@ -1557,7 +1557,8 @@ pub enum ClientAction {
     Devices,
     /// Get authenticator information (capabilities, AAGUID, versions, etc.)
     Info,
-    /// Reset the authenticator (WARNING: deletes ALL credentials)
+    /// Reset the authenticator (WARNING: deletes ALL credentials). Not needed for a forgotten PIN: see
+    /// docs/PIN.md
     Reset {
         /// Confirmation flag that must be provided twice for safety
         #[arg(long = "yes-i-really-want-to-reset-my-device", action = ArgAction::Count)]
@@ -1651,7 +1652,7 @@ pub enum ClientAction {
         #[arg(long = "yes-i-understand-this-restores-a-passkey")]
         confirm: bool,
     },
-    /// PIN management commands
+    /// PIN management commands (docs/PIN.md has the steps for a forgotten or blocked PIN)
     Pin {
         #[command(subcommand)]
         action: PinAction,
