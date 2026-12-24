@@ -174,4 +174,6 @@ Common failures are deliberate and fail closed:
 - modified ciphertext or recipient metadata → authenticated decryption failure;
 - malformed/unknown bundle version → invalid bundle;
 - restore ID collision without `--replace` → collision error;
+- `--replace` when the stored credential with that ID is for another site → restore refused (`0x22`; the reason is in the daemon's log);
+- the restored credential cannot be stored → error, and with `--replace` the old credential stays;
 - output path already exists → client refuses overwrite.
