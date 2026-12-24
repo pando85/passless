@@ -34,6 +34,7 @@ tpm = ["passless-core/tpm", "tss-esapi", "p256", "aes", "cipher"]
 agent = ["passless-core/agent", "dep:tungstenite", "dep:ureq"]
 experimental-ml-dsa = ["soft-fido2/experimental-ml-dsa", "soft-fido2-ctap/experimental-ml-dsa", "soft-fido2-crypto/experimental-ml-dsa"]
 agent-validation = ["agent"]
+sync = ["passless-core/sync"]
 
 [dependencies]
 passless-core.workspace = true

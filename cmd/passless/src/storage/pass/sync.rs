@@ -208,6 +208,11 @@ impl PassGitSync {
         self.lock_state().observe_availability()
     }
 
+    #[cfg(feature = "sync")]
+    pub fn policy(&self) -> AvailabilityPolicy {
+        self.policy
+    }
+
     pub fn is_managed(&self) -> bool {
         self.policy != AvailabilityPolicy::Standard
     }

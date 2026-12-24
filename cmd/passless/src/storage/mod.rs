@@ -213,6 +213,86 @@ fn open_error(error: &std::io::Error) -> soft_fido2::Error {
     }
 }
 
+/// What tells a credential file from the one that replaces it, without opening either.
+#[cfg(feature = "sync")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Stamp(String);
+
+#[cfg(feature = "sync")]
+impl Stamp {
+    pub fn of(file: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::metadata(file)?;
+        Ok(Self(format!(
+            "{}.{:09}-{}-{}",
+            file.mtime(),
+            file.mtime_nsec(),
+            file.size(),
+            file.ino()
+        )))
+    }
+}
+
+/// A credential file that [`SyncReader::scan`] found.
+#[cfg(feature = "sync")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    pub rp_id: String,
+    pub id: Vec<u8>,
+    pub stamp: Stamp,
+}
+
+/// Why [`SyncReader::scan`] cannot tell what the store holds.
+#[cfg(feature = "sync")]
+#[derive(Debug)]
+pub enum ScanError {
+    /// The user closed the store, or has not opened it yet.
+    Closed(String),
+    Failed(String),
+}
+
+/// Why [`SyncReader::read`] has no credential.
+#[cfg(feature = "sync")]
+#[derive(Debug)]
+pub enum ReadError {
+    /// Its key is on a smartcard, which may ask for a touch.
+    OnCard,
+    Failed(String),
+}
+
+#[cfg(feature = "sync")]
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OnCard => f.write_str("its key is on a smartcard"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+#[cfg(feature = "sync")]
+impl From<String> for ReadError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+/// Reads the files of a store for the sync of the user's passkeys, on a thread of its own and without
+/// the storage lock. It asks the user nothing and changes nothing.
+#[cfg(feature = "sync")]
+pub trait SyncReader: Send {
+    /// Every credential file, or an error if any part of the store cannot be read. `None`: the store
+    /// has no directory.
+    fn scan(&self) -> std::result::Result<Option<Vec<StoredFile>>, ScanError>;
+
+    /// A credential, and the stamp of a file that is not newer than it.
+    fn read(
+        &self,
+        rp_id: &str,
+        id: &[u8],
+    ) -> std::result::Result<(soft_fido2::Credential, Stamp), ReadError>;
+}
+
 /// Trait defining the storage interface for credentials
 ///
 /// Any storage backend must implement this trait.
@@ -392,8 +472,27 @@ pub trait CredentialStorage: Send + Sync {
     fn is_synced(&mut self, _id: &[u8]) -> Result<bool> {
         Ok(false)
     }
+
+    /// What the sync reads the store with. `None` if the credentials cannot leave it.
+    #[cfg(feature = "sync")]
+    fn sync_reader(&self) -> Option<Box<dyn SyncReader>> {
+        None
+    }
+
+    /// Keep the credential that was just written for [`Self::take_written`]. Only a store that may have
+    /// to ask the user before it can read needs this.
+    #[cfg(feature = "sync")]
+    fn keep_written(&mut self, _credential: &soft_fido2::CredentialRef) {}
+
+    /// Take what [`Self::keep_written`] keeps out of memory, with the stamp of its file.
+    #[cfg(feature = "sync")]
+    fn take_written(&mut self, _id: &[u8]) -> Option<(soft_fido2::Credential, Stamp)> {
+        None
+    }
 }
 
+// A default method that is not forwarded would be lost silently.
+#[deny(clippy::missing_trait_methods)]
 impl CredentialStorage for Box<dyn CredentialStorage> {
     fn read_first(&mut self, filter: CredentialFilter) -> Result<soft_fido2::Credential> {
         (**self).read_first(filter)
@@ -480,6 +579,21 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
     #[cfg(feature = "agent")]
     fn is_synced(&mut self, id: &[u8]) -> Result<bool> {
         (**self).is_synced(id)
+    }
+
+    #[cfg(feature = "sync")]
+    fn sync_reader(&self) -> Option<Box<dyn SyncReader>> {
+        (**self).sync_reader()
+    }
+
+    #[cfg(feature = "sync")]
+    fn keep_written(&mut self, credential: &soft_fido2::CredentialRef) {
+        (**self).keep_written(credential)
+    }
+
+    #[cfg(feature = "sync")]
+    fn take_written(&mut self, id: &[u8]) -> Option<(soft_fido2::Credential, Stamp)> {
+        (**self).take_written(id)
     }
 }
 

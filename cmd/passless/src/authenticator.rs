@@ -1256,6 +1256,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
     }
 
     /// Create a new authenticator service with optional PIN storage
+    #[cfg(any(test, feature = "tpm"))]
     pub fn with_pin_storage(
         storage: S,
         pin_storage: Option<Arc<Mutex<P>>>,
