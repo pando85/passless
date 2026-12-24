@@ -1167,6 +1167,13 @@ mod tests {
 
     #[test]
     fn exec_command_directly_rejects_nonexistent_binary() {
+        // A failed `exec` leaves SIGPIPE at its default action, which would end the process of all
+        // the other tests when one of them writes to a program that has ended.
+        if !crate::storage::pass::sync::test_support::in_isolated_git_process(
+            "commands::agent::tests::exec_command_directly_rejects_nonexistent_binary",
+        ) {
+            return;
+        }
         let result = exec_command_directly(&[PathBuf::from("/nonexistent/binary")]);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("failed to exec"));
