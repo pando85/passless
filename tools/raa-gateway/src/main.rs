@@ -391,8 +391,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     for (user, profile) in resolved.oidc.sync_profiles() {
         for token in tokens.tokens.iter().filter(|t| t.profile == profile) {
             log::warn!(
-                "token '{}' uses the profile '{profile}' of {user}, who can sync: it signs in with their own \
-                 passkeys",
+                "token '{}' is refused: its profile '{profile}' is for the passkeys that {user} syncs",
                 token.id
             );
         }

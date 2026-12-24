@@ -383,16 +383,8 @@ impl Oidc {
                 ));
             }
         }
-        if !self.issuers[users_of]
-            .settings
-            .users
-            .iter()
-            .any(|u| !u.blocked)
-        {
-            log::warn!(
-                "sync: oidc '{}' has no users, so nobody can sync",
-                settings.users_of
-            );
+        for warning in self.sync_warnings(&provider, &self.issuers[users_of].settings) {
+            log::warn!("sync: {warning}");
         }
         let sync = Sync {
             provider: Issuer::new(provider, 1),
@@ -404,19 +396,55 @@ impl Oidc {
         })
     }
 
+    /// What is allowed, but may not be meant, if the users of `agents` sync with tokens of `provider`.
+    fn sync_warnings(&self, provider: &IssuerSettings, agents: &IssuerSettings) -> Vec<String> {
+        let name = &agents.name;
+        let mut warnings = Vec::new();
+        if agents.users.iter().all(|user| user.blocked) {
+            warnings.push(format!("oidc '{name}' has no users, so nobody can sync"));
+        }
+        // Not the port: two clients of one provider may have an issuer each.
+        let host = |issuer: &str| url::Url::parse(issuer).ok()?.host_str().map(str::to_string);
+        if host(&provider.issuer) != host(&agents.issuer) {
+            warnings.push(format!(
+                "its issuer is on another host than that of oidc '{name}': whoever can choose their subject \
+                 there can sync as any user"
+            ));
+        }
+        // Also for one who is blocked: what they sent before is still there.
+        for user in agents.users.iter().filter(|user| !user.profile.is_empty()) {
+            let (subject, profile) = (&user.subject, &user.profile);
+            if self.shares_profile(user) {
+                warnings.push(format!(
+                    "user '{subject}' of oidc '{name}' cannot sync: another entry has the profile '{profile}' \
+                     too. Whoever uses it can sign in with the passkeys that are already in its store"
+                ));
+            }
+        }
+        warnings
+    }
+
+    /// Whether another entry has the profile of `user`, one of these users. Also one with the same subject: at another
+    /// provider that may be somebody else.
+    fn shares_profile(&self, user: &UserSettings) -> bool {
+        let users = self.issuers.iter().flat_map(|i| &i.settings.users);
+        let with_profile = users.filter(|other| other.profile == user.profile);
+        with_profile.count() > 1
+    }
+
     pub fn has_sync(&self) -> bool {
         self.sync.is_some()
     }
 
-    /// The users who can sync, as text for a log, with their profile.
+    /// The users of the sync, as text for a log, with their profile. Also those who are blocked: their passkeys
+    /// stay.
     pub fn sync_profiles(&self) -> impl Iterator<Item = (String, &str)> {
         let issuer = self
             .sync
             .iter()
             .map(|sync| &self.issuers[sync.users_of].settings);
         issuer.flat_map(|issuer| {
-            let users = issuer.users.iter().filter(|user| !user.blocked);
-            users.map(|user| {
+            issuer.users.iter().map(|user| {
                 let text = format!("user '{}' of '{}'", user.subject, issuer.name);
                 (text, user.profile.as_str())
             })
@@ -533,12 +561,12 @@ impl Oidc {
         }
     }
 
-    /// Whether `profile` belongs to a user whose access token opens its store.
-    pub fn unlocks_profile(&self, profile: &str) -> bool {
-        self.issuers
-            .iter()
-            .filter(|issuer| issuer.settings.unlock_store)
-            .any(|issuer| issuer.settings.users.iter().any(|u| u.profile == profile))
+    /// Whether `profile` belongs to one user, whose access token opens its store or who syncs passkeys to it.
+    pub fn is_personal(&self, profile: &str) -> bool {
+        let unlocks = self.issuers.iter().filter(|i| i.settings.unlock_store);
+        let mut unlocked = unlocks.flat_map(|i| &i.settings.users);
+        unlocked.any(|user| user.profile == profile)
+            || self.sync_profiles().any(|(_, synced)| synced == profile)
     }
 
     /// Fetch every provider's keys, each until it has answered once. After that, tokens keep them
@@ -664,11 +692,7 @@ impl Oidc {
         let Some(user) = user else {
             return Err(Refused::Unassigned { principal, subject });
         };
-        let mut users = self
-            .issuers
-            .iter()
-            .flat_map(|issuer| &issuer.settings.users);
-        if users.any(|other| other.profile == user.profile && other.subject != user.subject) {
+        if self.shares_profile(user) {
             return Err(Refused::SharedProfile { principal });
         }
         Ok(SyncUser {
@@ -1435,7 +1459,6 @@ mod tests {
         assert!(error.contains("only one issuer"), "{error}");
     }
 
-    /// `settings()` with rules for a group and a scope, and a user who is blocked.
     fn sync_settings() -> SyncSettings {
         toml::from_str(
             "issuer = \"https://idp.example/oauth2\"\naudiences = [\"passless-sync\"]\nusers_of = \"idp\"",
@@ -1503,6 +1526,77 @@ mod tests {
     }
 
     #[test]
+    fn warns_of_a_sync_that_may_reach_somebody_else() {
+        let warnings = |change: fn(&mut Vec<IssuerSettings>, &mut IssuerSettings)| {
+            let (mut agents, mut provider) = (vec![settings()], settings());
+            change(&mut agents, &mut provider);
+            let users_of = agents[0].clone();
+            let oidc = Oidc::new(agents).unwrap();
+            oidc.sync_warnings(&provider, &users_of).join("\n")
+        };
+        // Kanidm and authentik have an issuer for each client.
+        let own_issuer = |_: &mut _, provider: &mut IssuerSettings| {
+            provider.issuer = "https://idp.example:8443/sync".into();
+        };
+        assert_eq!(warnings(own_issuer), "");
+        let elsewhere = warnings(|_, sync| sync.issuer = "https://login.example/oauth2".into());
+        assert!(
+            elsewhere.contains("on another host than that of oidc 'idp'"),
+            "{elsewhere}"
+        );
+        let nobody = warnings(|agents, _| agents[0].users.clear());
+        assert_eq!(nobody, "oidc 'idp' has no users, so nobody can sync");
+
+        let second = warnings(|agents, _| {
+            let mut bob = agents[0].users[0].clone();
+            bob.subject = "bob-id".into();
+            agents[0].users.push(bob);
+        });
+        assert!(
+            second.contains("user 'alice-id' of oidc 'idp' cannot sync"),
+            "{second}"
+        );
+        assert!(
+            second.contains("user 'bob-id' of oidc 'idp' cannot sync"),
+            "{second}"
+        );
+        let same_subject = warnings(|agents, _| {
+            let mut other = settings();
+            other.name = "other".into();
+            other.issuer = "https://other.example".into();
+            agents.push(other);
+        });
+        assert!(
+            same_subject.contains("another entry has the profile 'alice'"),
+            "{same_subject}"
+        );
+        let blocked = warnings(|agents, _| {
+            let mut other = settings();
+            other.name = "other".into();
+            other.issuer = "https://other.example".into();
+            agents[0].users[0].blocked = true;
+            agents[0].users.push(UserSettings {
+                subject: "mallory-id".into(),
+                profile: String::new(),
+                server: None,
+                blocked: true,
+            });
+            agents[0].users.push(UserSettings {
+                subject: "eve-id".into(),
+                profile: String::new(),
+                server: None,
+                blocked: true,
+            });
+            agents.push(other);
+        });
+        assert!(
+            blocked.contains("user 'alice-id' of oidc 'idp' cannot sync"),
+            "{blocked}"
+        );
+        assert!(!blocked.contains("mallory-id"), "{blocked}");
+    }
+
+    #[test]
     fn the_sync_has_a_part_of_the_places_for_waiting_requests() {
         let oidc = Oidc::new(vec![settings()]).unwrap();
         let oidc = oidc.with_sync(sync_settings()).unwrap().with_waiting(8);
@@ -1521,6 +1615,7 @@ mod tests {
         assert_eq!(format!("{user:?}"), "SyncUser(oidc:idp:a, alice)");
     }
 
+    /// `settings()` with rules for a group and a scope, and a user who is blocked.
     fn settings_with_rules() -> IssuerSettings {
         let rules = "[[users]]\nsubject = \"mallory-id\"\nblocked = true\n\
                      [[rules]]\nclaims = { groups = \"staff\" }\nprofile = \"team\"\nshared = true\n\

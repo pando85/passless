@@ -4002,9 +4002,9 @@ async fn only_tokens_for_the_sync_open_it_and_for_users_with_a_profile_of_their_
          [[rules]]\nclaims = {{ role = \"staff\" }}\nprofile = \"team\"\nshared = true\n",
         idp.issuer
     );
-    // Whoever has dave's profile at another provider.
+    // Whoever that is at another provider.
     let other = "name = \"other\"\nissuer = \"https://other.example\"\naudiences = [\"mcp-gateway\"]\n\
-         required_scopes = [\"mcp_passless\"]\n[[users]]\nsubject = \"someone\"\nprofile = \"dave\"\n";
+         required_scopes = [\"mcp_passless\"]\n[[users]]\nsubject = \"dave-id\"\nprofile = \"dave\"\n";
     let issuers = [settings.as_str(), other].map(|text| toml::from_str(text).unwrap());
     let oidc = Oidc::new(issuers.into())
         .unwrap()
@@ -4488,5 +4488,52 @@ async fn a_daemon_that_does_not_answer_is_not_waited_for_longer_than_the_client_
     // The daemon takes 10 seconds at most, and a client waits for 15.
     let took = start.elapsed().as_secs();
     assert!((11..14).contains(&took), "{took} s");
+    gateway.stop().await;
+}
+
+/// Also one that was made after the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_static_token_does_not_open_the_profile_of_a_user_who_syncs() {
+    let idp = Idp::start().await;
+    for syncs in [true, false] {
+        let mut oidc = idp.oidc();
+        if syncs {
+            oidc = oidc.with_sync(sync_settings(&idp)).unwrap();
+        }
+        let gateway = Gateway::start_sync(oidc).await;
+        let mut file = TokenFile::load(&gateway.tokens).unwrap();
+        let token = file.create("late", "alice", "now".into()).unwrap();
+        file.store(&gateway.tokens).unwrap();
+        let opened = gateway.post(Some(&token), None, &initialize(1)).await;
+        assert_eq!(opened.status, if syncs { 403 } else { 200 });
+        if syncs {
+            let audit = gateway.audit_lines();
+            let line = audit.last().unwrap();
+            assert_eq!(line["token_id"], "late");
+            assert_eq!(line["outcome"], "profile_of_oidc_user");
+        }
+        // Another profile, and the user's own agent.
+        gateway.initialize(&gateway.bob).await;
+        gateway.initialize(&idp.token("bob-id", json!({}))).await;
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_body_does_not_keep_the_users_place_for_long() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    let alice = sync_token(&idp, "alice-id", json!({}));
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let head = format!(
+        "PUT {PASSKEYS}/{ID} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {alice}\r\nContent-Length: 9\r\n\r\n{{"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    refused_with(&gateway.put(&alice).await, 429, "busy");
+    let answer = answer_now(stream).await;
+    assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+    assert_eq!(gateway.put(&alice).await.status, 200);
     gateway.stop().await;
 }

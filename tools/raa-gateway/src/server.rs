@@ -1008,9 +1008,8 @@ impl Gateway {
                 presented.and_then(|token| tokens.verify(token))
             }) {
             Attempt::Accepted(principal) => {
-                // Such a store belongs to one user of the provider: while they are active, whoever
-                // else had a session on the profile could use their passkeys.
-                if !self.config.oidc.unlocks_profile(&principal.profile) {
+                // Whoever else had a session on the profile could use this user's passkeys.
+                if !self.config.oidc.is_personal(&principal.profile) {
                     return Ok(principal);
                 }
                 self.audit.log_with(

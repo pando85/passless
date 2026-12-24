@@ -738,14 +738,13 @@ fn sync_settings_survive_print_config_and_serve_warns_of_a_shared_store() {
     assert!(log.contains("cannot listen"), "{log}");
     assert!(
         log.contains(
-            "token 't-alice' uses the profile 'alice' of user 'alice-id' of 'idp', who can sync"
+            "token 't-alice' is refused: its profile 'alice' is for the passkeys that user 'alice-id' of 'idp' syncs"
         ),
         "{log}"
     );
-    assert!(
-        !log.contains("t-other") && !log.contains("t-blocked"),
-        "{log}"
-    );
+    // What a blocked user sent before is still there.
+    assert!(log.contains("token 't-blocked' is refused"), "{log}");
+    assert!(!log.contains("t-other"), "{log}");
 
     std::fs::write(
         &config,

@@ -38,6 +38,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const PASSKEYS: &str = "/sync/v1/passkeys";
+/// For a request of 4 KiB. Until it is here, its user cannot send another one.
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longer than the daemon takes at most (10 s), so that it has ended when its user may ask again. Clients wait 15 s.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
 /// Each of all requests at once is a process here, and the daemon answers no more than these.
@@ -111,12 +113,7 @@ enum Action {
 impl Action {
     /// As the daemon's command calls it.
     fn name(self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::List => "list",
-            Self::Put => "put",
-            Self::Delete => "delete",
-        }
+        self.method().trim_start_matches("sync/")
     }
 
     /// As audited.
@@ -151,13 +148,6 @@ impl Failed {
         }
     }
 
-    fn later(status: StatusCode, name: &'static str, after: Duration) -> Self {
-        Self {
-            retry_after: Some(after),
-            ..Self::new(status, name)
-        }
-    }
-
     fn unavailable() -> Self {
         SyncError::Unavailable.into()
     }
@@ -175,29 +165,26 @@ impl Failed {
 
 impl From<SyncError> for Failed {
     fn from(error: SyncError) -> Self {
-        use StatusCode as Code;
-        let (status, name) = match error {
-            SyncError::Malformed => (Code::BAD_REQUEST, "malformed"),
-            SyncError::Version => (Code::BAD_REQUEST, "version"),
-            SyncError::TooLarge => (Code::PAYLOAD_TOO_LARGE, "too_large"),
-            SyncError::TooMany => (Code::CONFLICT, "too_many"),
-            SyncError::Expired => (Code::UNAUTHORIZED, "expired"),
-            SyncError::Unauthorized => (Code::UNAUTHORIZED, "unauthorized"),
-            SyncError::NoOwnStore => (Code::FORBIDDEN, "no_own_store"),
-            SyncError::Off => (Code::FORBIDDEN, "off"),
-            SyncError::CannotOpen => (Code::UNPROCESSABLE_ENTITY, "cannot_open"),
-            SyncError::DifferentKey => (Code::CONFLICT, "different_key"),
-            SyncError::DeletedInVault => (Code::CONFLICT, "deleted_in_vault"),
-            SyncError::UnknownKey => (Code::CONFLICT, "unknown_key"),
-            SyncError::CounterMode => (Code::CONFLICT, "counter_mode"),
-            SyncError::NotSynced => (Code::CONFLICT, "not_synced"),
-            SyncError::Clock => (Code::CONFLICT, "clock"),
-            SyncError::Busy => return Self::later(Code::TOO_MANY_REQUESTS, "busy", BUSY),
-            SyncError::Unavailable => {
-                return Self::later(Code::SERVICE_UNAVAILABLE, "unavailable", UNAVAILABLE);
-            }
+        let (status, retry_after) = match error {
+            SyncError::Malformed | SyncError::Version => (StatusCode::BAD_REQUEST, None),
+            SyncError::Expired | SyncError::Unauthorized => (StatusCode::UNAUTHORIZED, None),
+            SyncError::NoOwnStore | SyncError::Off => (StatusCode::FORBIDDEN, None),
+            SyncError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, None),
+            SyncError::CannotOpen => (StatusCode::UNPROCESSABLE_ENTITY, None),
+            SyncError::TooMany
+            | SyncError::DifferentKey
+            | SyncError::DeletedInVault
+            | SyncError::UnknownKey
+            | SyncError::CounterMode
+            | SyncError::NotSynced
+            | SyncError::Clock => (StatusCode::CONFLICT, None),
+            SyncError::Busy => (StatusCode::TOO_MANY_REQUESTS, Some(BUSY)),
+            SyncError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, Some(UNAVAILABLE)),
         };
-        Self::new(status, name)
+        Self {
+            retry_after,
+            ..Self::new(status, error.name())
+        }
     }
 }
 
@@ -306,8 +293,10 @@ async fn answer(
     connection.hold(share.map_err(|_| refuse(SyncError::Busy.into()))?);
     let counted = gateway.sync.rates.take(&user.principal, Instant::now());
     counted.map_err(|wait| {
-        let status = StatusCode::TOO_MANY_REQUESTS;
-        refuse(Failed::later(status, "too_many_requests", wait))
+        refuse(Failed {
+            retry_after: Some(wait),
+            ..Failed::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests")
+        })
     })?;
     let input = gateway.sync_input(&connection, &user, request, action);
     let input = input.await.map_err(refuse)?;
@@ -381,7 +370,7 @@ impl Gateway {
                 let mut unread = Unread::from(request);
                 let read = read_body(&self.bodies, MAX_BODY_LEN, &user.principal, &mut unread);
                 let read = async { read.await.unwrap_or_else(|full| Err(full.response())) };
-                let read = connection.receive(read).await;
+                let read = connection.receive_within(BODY_TIMEOUT, read).await;
                 let (body, _memory) = read.map_err(|refused| Failed::from_text(&refused))?;
                 let id = uri.path().rsplit('/').next().unwrap_or_default();
                 decode_id(id)?;

@@ -256,11 +256,19 @@ Nothing else in it names a user.
 - The token is an access token of `issuer` with one of `audiences` and all of `required_scopes`. Its subject must be in the
   `[[oidc.users]]` of the provider that `users_of` names, so both must give a user the same `sub`. If `issuer` is that
   provider's own, the two kinds of token differ in audience or scope.
-- Static tokens, agents' tokens and users known only by `[[oidc.rules]]` cannot use it. Nor can a user whose profile another
-  subject has too.
-- **A token for the sync does not open `/mcp`**, and one that has the scopes of both opens neither (403). The gateway does not
+  If the two issuers are on different hosts, there is a warning at start: whoever can choose their `sub` at the one for the
+  sync can sync as any user.
+- Static tokens, agents' tokens and users known only by `[[oidc.rules]]` cannot use it.
+- **No token with all of `required_scopes` opens `/mcp`** (401, or 403 if it is valid there otherwise). One that `/mcp` would take without them, because it also has the
+  audience and the scopes of agents, does not open the sync either (`mixed_scopes`). The gateway does not
   start with settings that would make every token of one kind good for the other.
-- A static token with the profile of such a user can sign in with their passkeys: there is a warning at start.
+- **The profile is the user's alone.** If any other `[[oidc.users]]` entry has it too, even with the same `sub` at another provider,
+  the user cannot sync (`shared_profile`), and there is a warning at start. A static token with the profile of a user of `users_of` is
+  refused at `/mcp` (403, audit outcome `profile_of_oidc_user`).
+
+**Before a profile with a `local` store gets a second user or another one, empty its store.** The gateway does not know what is in it, and
+the new user's agents could sign in with the passkeys of the one before. `passless sync logout --delete-copies` on that user's computer
+deletes the copies that they sent, but not what their agents registered. With `storage.vault`, each `sub` has a folder of its own.
 
 | Request | Answer |
 | --- | --- |
@@ -283,8 +291,8 @@ Everything else is `{"error": "<name>"}`:
 | 503 | `unavailable`, with `Retry-After`: the daemon, Vault or the identity provider. The change may have been made; the same request again is safe |
 
 **Limits,** for each gateway: a user has one request at a time and may send 20 at once, then one a second. Eight run at the same time
-for all users. The limits below for connections and memory apply as well. A request that has reached the
-daemon goes on to its end, at most 12 seconds, if the client is gone.
+for all users. The limits below for connections and memory apply as well. A body must arrive within 10
+seconds. A request that has reached the daemon goes on to its end, at most 12 seconds, if the client is gone.
 
 **Several gateways:** whichever gets a request answers it. Nothing is sent on to another one, and `peer_listen` does not serve
 these paths. While a new configuration is on its way to all of them, a new user may get `not_listed` from some.

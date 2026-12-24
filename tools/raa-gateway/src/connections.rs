@@ -309,8 +309,17 @@ impl Place {
         &self,
         read: impl Future<Output = Result<T, Response>>,
     ) -> Result<T, Response> {
+        self.receive_within(self.room.limits.body, read).await
+    }
+
+    /// Like [`Self::receive`], with another `limit` if that is shorter.
+    pub async fn receive_within<T>(
+        &self,
+        limit: Duration,
+        read: impl Future<Output = Result<T, Response>>,
+    ) -> Result<T, Response> {
         self.enter(Stage::Receiving);
-        let received = tokio::time::timeout(self.room.limits.body, read)
+        let received = tokio::time::timeout(limit.min(self.room.limits.body), read)
             .await
             .unwrap_or_else(|_| Err(StatusCode::REQUEST_TIMEOUT.into_response()))
             .inspect_err(|_| self.enter(Stage::Silent))?;
