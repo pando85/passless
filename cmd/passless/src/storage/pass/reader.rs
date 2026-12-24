@@ -1,5 +1,5 @@
 //! Reads a password store for the sync of the user's passkeys, beside the adapter: no Git pull, no
-//! notification, no GnuPG prompt.
+//! notification, no GnuPG prompt. Only when the user asked for it, a smartcard may ask for a touch.
 
 use super::availability::{Availability, AvailabilityPolicy};
 use super::{decrypt_with_gnupg_binary, gpg_id, parse_recipient_key_ids, run_gpg};
@@ -10,9 +10,14 @@ use crate::storage::{ReadError, ScanError, Stamp, StoredFile, SyncReader, Valida
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// GnuPG fails where it would ask for a passphrase: it can only use a key that gpg-agent holds unlocked.
 const NEVER_ASK: [&str; 3] = ["--batch", "--pinentry-mode", "error"];
+/// Nobody touches the card, or gpg-agent hangs.
+const LIMIT: Duration = Duration::from_secs(60);
+/// For what needs no touch.
+const SHORT_LIMIT: Duration = Duration::from_secs(20);
 /// The recipient of a message that does not tell its recipients.
 const HIDDEN_RECIPIENT: &str = "0000000000000000";
 
@@ -21,6 +26,8 @@ pub struct PassReader {
     credentials: PathBuf,
     policy: AvailabilityPolicy,
     gpg: PathBuf,
+    /// How long GnuPG can take, with a key and without.
+    limits: (Duration, Duration),
 }
 
 impl PassReader {
@@ -30,6 +37,7 @@ impl PassReader {
             store_path,
             policy,
             gpg: PathBuf::from("gpg"),
+            limits: (LIMIT, SHORT_LIMIT),
         }
     }
 
@@ -67,7 +75,7 @@ impl PassReader {
 
     fn gpg(&self, arguments: &[&str], input: &[u8]) -> Result<String, String> {
         let arguments: Vec<_> = NEVER_ASK.iter().chain(arguments).map(OsStr::new).collect();
-        run_gpg(&self.gpg, &arguments, input).map_err(|e| e.to_string())
+        run_gpg(&self.gpg, &arguments, input, Some(self.limits.1)).map_err(|e| e.to_string())
     }
 }
 
@@ -96,17 +104,23 @@ impl SyncReader for PassReader {
         files.map_err(|e| ScanError::Failed(e.to_string()))
     }
 
-    fn read(&self, rp_id: &str, id: &[u8]) -> Result<(soft_fido2::Credential, Stamp), ReadError> {
+    fn read(
+        &self,
+        rp_id: &str,
+        id: &[u8],
+        card: bool,
+    ) -> Result<(soft_fido2::Credential, Stamp), ReadError> {
         self.open_store().map_err(|e| format!("{e:?}"))?;
         let rp_id = rp_id.parse::<ValidatedRpId>().map_err(|e| e.to_string())?;
         let path = get_credential_path(&self.credentials, &rp_id, id, "gpg");
         let stamp = Stamp::of(&path).map_err(|e| e.to_string())?;
         let ciphertext = std::fs::read(&path).map_err(|e| e.to_string())?;
-        if self.needs_card(&ciphertext)? {
+        if self.needs_card(&ciphertext)? && !card {
             return Err(ReadError::OnCard);
         }
-        let decrypted = decrypt_with_gnupg_binary(&self.gpg, &NEVER_ASK, &ciphertext)
-            .map_err(|e| e.to_string())?;
+        let decrypted =
+            decrypt_with_gnupg_binary(&self.gpg, &NEVER_ASK, &ciphertext, Some(self.limits.0))
+                .map_err(|e| e.to_string())?;
         let credential =
             Credential::from_bytes(&decrypted.plaintext).map_err(|e| format!("{e:?}"))?;
         Ok((credential.to_soft_fido2(), stamp))
@@ -148,7 +162,7 @@ mod tests {
         assert!(matches!(reader.scan(), Err(ScanError::Closed(_))));
         fs::write(coffin.join("coffin.tar.gpg"), "x").unwrap();
         assert!(matches!(reader.scan(), Err(ScanError::Closed(_))));
-        assert!(reader.read("example.com", &[1; 4]).is_err());
+        assert!(reader.read("example.com", &[1; 4], false).is_err());
 
         // A tomb that nobody declared leaves an empty directory, or none.
         let (dir, reader) = store(AvailabilityPolicy::Standard);
@@ -197,7 +211,7 @@ mod tests {
                     log.display()
                 ),
             );
-            let error = reader.read("example.com", &[1; 4]).unwrap_err();
+            let error = reader.read("example.com", &[1; 4], false).unwrap_err();
             assert!(matches!(error, ReadError::OnCard), "{error:?}");
         }
         let asked = fs::read_to_string(&log).unwrap();
@@ -208,6 +222,28 @@ mod tests {
                 .lines()
                 .all(|line| line.starts_with("--batch --pinentry-mode error"))
         );
+    }
+
+    #[test]
+    fn a_gnupg_that_hangs_is_ended_at_each_step() {
+        let (dir, mut reader) = store(AvailabilityPolicy::Standard);
+        reader.gpg = dir.path().join("gpg");
+        reader.limits = (Duration::from_millis(300), Duration::from_millis(300));
+        for step in ["--list-packets", "--list-secret-keys", "--decrypt"] {
+            // It has a child that keeps the output open.
+            write_fake_gpg(
+                &reader.gpg,
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in\n\
+                     *{step}*) sleep 30; exit 1;;\n\
+                     *--list-packets*) echo ':pubkey enc packet: version 3, algo 1, keyid AAAAAAAAAAAAAAAA';;\n\
+                     esac\n"
+                ),
+            );
+            let start = std::time::Instant::now();
+            assert!(reader.read("example.com", &[1; 4], false).is_err());
+            assert!(start.elapsed() < Duration::from_secs(10), "{step}");
+        }
     }
 
     /// With the real GnuPG, a key with a passphrase, and a pinentry that records its calls.
@@ -246,6 +282,18 @@ mod tests {
         impl Agent {
             fn stop(&self) {
                 self.run("--kill", &["all"]);
+                // It ends a little later, and until then it still takes requests.
+                for _ in 0..200 {
+                    let answer = Command::new("gpg-connect-agent")
+                        .arg("--homedir")
+                        .arg(&self.0)
+                        .args(["--no-autostart", "GETINFO pid", "/bye"])
+                        .output();
+                    if answer.is_ok_and(|output| output.stdout.is_empty()) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
 
             fn run(&self, command: &str, arguments: &[&str]) {
@@ -275,7 +323,7 @@ mod tests {
         super::super::encrypt_with_gnupg_binary(&reader.gpg, &recipients, &bytes, &file).unwrap();
 
         agent.stop();
-        let error = reader.read("example.com", &original.id).unwrap_err();
+        let error = reader.read("example.com", &original.id, false).unwrap_err();
         assert!(
             matches!(&error, ReadError::Failed(why) if why.contains("decryption failed")),
             "{error:?}"
@@ -287,16 +335,18 @@ mod tests {
             &reader.gpg,
             &[&["--batch"][..], &unlock].concat(),
             &ciphertext,
+            None,
         )
         .unwrap();
-        let (read, stamp) = reader.read("example.com", &original.id).unwrap();
+        let (read, stamp) = reader.read("example.com", &original.id, false).unwrap();
         assert!(read == original);
         assert_eq!(stamp, Stamp::of(&file).unwrap());
         assert!(!asked.exists());
 
         // The pinentry does work: without the options it is asked.
         agent.stop();
-        assert!(decrypt_with_gnupg_binary(&reader.gpg, &["--batch"], &ciphertext).is_err());
-        assert!(asked.exists());
+        let result = decrypt_with_gnupg_binary(&reader.gpg, &["--batch"], &ciphertext, None);
+        let error = result.err().unwrap();
+        assert!(asked.exists(), "{error}");
     }
 }

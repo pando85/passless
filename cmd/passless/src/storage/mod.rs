@@ -278,18 +278,20 @@ impl From<String> for ReadError {
 }
 
 /// Reads the files of a store for the sync of the user's passkeys, on a thread of its own and without
-/// the storage lock. It asks the user nothing and changes nothing.
+/// the storage lock. It changes nothing, and asks the user for a touch of the smartcard at most.
 #[cfg(feature = "sync")]
 pub trait SyncReader: Send {
     /// Every credential file, or an error if any part of the store cannot be read. `None`: the store
     /// has no directory.
     fn scan(&self) -> std::result::Result<Option<Vec<StoredFile>>, ScanError>;
 
-    /// A credential, and the stamp of a file that is not newer than it.
+    /// A credential, and the stamp of a file that is not newer than it. `card`: the smartcard may ask for
+    /// a touch, for a minute.
     fn read(
         &self,
         rp_id: &str,
         id: &[u8],
+        card: bool,
     ) -> std::result::Result<(soft_fido2::Credential, Stamp), ReadError>;
 }
 

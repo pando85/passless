@@ -437,7 +437,7 @@ impl Engine {
                 // Reading can start several processes.
                 self.next_request = now + REQUEST_GAP;
                 let raw = decode_id(id).map_err(|e| ReadError::from(e.to_string()));
-                raw.and_then(|raw| self.reader.read(&item.rp, &raw))
+                raw.and_then(|raw| self.reader.read(&item.rp, &raw, false))
             }
         };
         // A file that was copied to another name is another passkey than it says.

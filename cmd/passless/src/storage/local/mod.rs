@@ -183,6 +183,7 @@ impl SyncReader for LocalReader {
         &self,
         rp_id: &str,
         id: &[u8],
+        _card: bool,
     ) -> std::result::Result<(soft_fido2::Credential, Stamp), ReadError> {
         let rp_id = rp_id.parse::<ValidatedRpId>().map_err(|e| e.to_string())?;
         let path = index::get_credential_path(&self.storage_dir, &rp_id, id, "bin");
