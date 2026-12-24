@@ -30,7 +30,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -157,13 +157,23 @@ pub struct Others {
     /// The users whom all gateways refused, and when.
     refused: StdMutex<HashMap<String, Instant>>,
     shares: Shares,
+    /// Of the ends of sessions. They have places of their own: a user whose calls hang in a session can still
+    /// end it, and the calls with it.
+    ends: Shares,
+    /// Whether this gateway waits for no answer any more.
+    cut_off: watch::Sender<bool>,
     forwards: Arc<Forwards>,
     lookup_failed: Rarely,
     unreachable_told: Rarely,
 }
 
 impl Others {
-    pub fn new(own: IpAddr, peers: &Peers, limits: Limits) -> Self {
+    /// `ends` are a part of the `limits`.
+    pub fn new(own: IpAddr, peers: &Peers, limits: Limits, ends: Limits) -> Self {
+        let others = Limits {
+            all: limits.all.saturating_sub(ends.all),
+            ..limits
+        };
         Self {
             own,
             port: peers.listen.port(),
@@ -172,7 +182,9 @@ impl Others {
             known: Mutex::default(),
             unreachable: StdMutex::default(),
             refused: StdMutex::default(),
-            shares: Shares::new(limits),
+            shares: Shares::new(others),
+            ends: Shares::new(ends),
+            cut_off: watch::Sender::new(false),
             forwards: peers.forwards.clone(),
             lookup_failed: Rarely::default(),
             unreachable_told: Rarely::default(),
@@ -264,6 +276,21 @@ impl Others {
         self.unreachable.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// This gateway stops: end the requests that are on their way, as if the other gateways had broken off.
+    pub fn cut_off(&self) {
+        self.cut_off.send_replace(true);
+    }
+
+    fn until_cut_off(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let mut cut_off = self.cut_off.subscribe();
+        Box::pin(async move {
+            let never = cut_off.wait_for(|cut_off| *cut_off).await.is_err();
+            if never {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+
     /// Have the gateway at `to` answer, unless `given_up` completes first. The request is sent once at most.
     pub async fn forward(
         &self,
@@ -274,18 +301,18 @@ impl Others {
         let result = tokio::select! {
             result = self.send(to, outgoing) => result,
             () = given_up => Err(Failed::GivenUp),
+            () = self.until_cut_off() => Err(Failed::Lost),
         };
         self.forwards.count(&result);
         result
     }
 
     async fn send(&self, to: IpAddr, outgoing: Outgoing<'_>) -> Result<Response<Body>, Failed> {
-        // The end of a session always gets through: it also ends the calls that wait there.
-        let share = match outgoing.method {
-            Method::DELETE => None,
-            _ => Some(self.shares.take(outgoing.user, 1)),
+        let shares = match outgoing.method {
+            Method::DELETE => &self.ends,
+            _ => &self.shares,
         };
-        let share = share.transpose().map_err(|full| match full {
+        let share = shares.take(outgoing.user, 1).map_err(|full| match full {
             Full::User => Failed::Busy,
             Full::All => Failed::Overloaded,
         })?;
@@ -351,9 +378,15 @@ impl Others {
                 return Err(lost(&"this version does not understand what it did"));
             }
             let body = if is_event_stream(&head.headers) {
+                let cut_off = self.until_cut_off();
                 Body::new(Events {
                     body: Some(body),
-                    deadline: Box::pin(tokio::time::sleep_until(deadline)),
+                    end: Box::pin(async move {
+                        tokio::select! {
+                            () = tokio::time::sleep_until(deadline) => {}
+                            () = cut_off => {}
+                        }
+                    }),
                     pending: Vec::new(),
                     last_event: outgoing.last_event,
                     _open: (connection, share),
@@ -487,11 +520,12 @@ impl Drop for AbortOnDrop {
 struct Events {
     /// Until it has ended.
     body: Option<Incoming>,
-    deadline: Pin<Box<tokio::time::Sleep>>,
+    /// Completes when it has taken too long, or this gateway stops.
+    end: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// The beginning of an event.
     pending: Vec<u8>,
     last_event: Bytes,
-    _open: (AbortOnDrop, Option<Share>),
+    _open: (AbortOnDrop, Share),
 }
 
 impl hyper::body::Body for Events {
@@ -506,11 +540,11 @@ impl hyper::body::Body for Events {
         while let Some(body) = &mut this.body {
             let frame = match Pin::new(body).poll_frame(cx) {
                 Poll::Ready(frame) => frame,
-                Poll::Pending if this.deadline.as_mut().poll(cx).is_pending() => {
+                Poll::Pending if this.end.as_mut().poll(cx).is_pending() => {
                     return Poll::Pending;
                 }
                 Poll::Pending => {
-                    log::warn!("peers: a stream of events takes too long");
+                    log::warn!("peers: a stream of events takes too long, or this gateway stops");
                     this.body = None;
                     return Poll::Ready(Some(Ok(Frame::data(this.last_event.clone()))));
                 }
@@ -598,7 +632,8 @@ mod tests {
             reload: super::super::DEFAULT_RELOAD,
             forwards: Arc::default(),
         };
-        Others::new(own, &peers, super::super::limits(1, 1))
+        let limits = super::super::limits(1, 1);
+        Others::new(own, &peers, limits, super::super::ends(limits, 1))
     }
 
     fn fixed(addresses: &[&str]) -> Members {

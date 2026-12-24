@@ -14,7 +14,9 @@ use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Resolved, Settings, allow_tool_flags};
+use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
+use raa_gateway::files::{open_files, raise_limit, restore_limit};
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
 use raa_gateway::navigation::PrivateSite;
@@ -102,6 +104,10 @@ struct ServeArgs {
     /// Live sessions allowed on the gateway, all tokens together [default: 32].
     #[arg(long, env = "RAA_GATEWAY_MAX_SESSIONS")]
     max_sessions: Option<usize>,
+    /// Connections open at once [default: as many as the open files (`ulimit -n`) allow besides the
+    /// sessions, at most 1024].
+    #[arg(long, env = "RAA_GATEWAY_MAX_CONNECTIONS")]
+    max_connections: Option<usize>,
     /// Allowed tool (repeatable); replaces the default allowlist of SERVER (the default server
     /// when not given).
     #[arg(
@@ -227,6 +233,9 @@ fn main() -> ExitCode {
     if let Err(e) = undumpable {
         log::warn!("cannot forbid core dumps and ptrace: {e}");
     }
+    if let Err(e) = raise_limit() {
+        log::warn!("cannot raise the limit on open files: {e}");
+    }
     match run(Cli::parse(), handle_keys) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -300,6 +309,7 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         idle_timeout: args.idle_timeout,
         max_sessions_per_token: args.max_sessions_per_token,
         max_sessions: args.max_sessions,
+        max_connections: args.max_connections,
         with_access_tool: args.with_access_tool,
         audit_log: args.audit_log.clone(),
         audit_max_bytes: args.audit_max_bytes,
@@ -401,6 +411,15 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         let stdout = AuditStdout::start("gateway").map_err(|e| format!("audit_stdout: {e}"))?;
         audit = audit.with_stdout(stdout);
     }
+    let (max, files) = (resolved.max_connections, open_files());
+    if max > resolved.fitting_connections(files) {
+        log::warn!(
+            "{files} open files are few for {max} connections and {} sessions: raise the hard limit (`ulimit -Hn`), \
+             or the gateway may stop answering",
+            resolved.max_sessions
+        );
+    }
+    log::info!("at most {max} connections at once");
     log::info!("default server: {}", resolved.server);
     for server in McpServer::ALL {
         log::info!(
@@ -433,6 +452,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         idle_timeout: resolved.idle_timeout,
         max_sessions_per_token: resolved.max_sessions_per_token,
         max_sessions: resolved.max_sessions,
+        connections: Limits::new(resolved.max_connections),
         allowlists: resolved.allowlists,
         allowed_origins: resolved.allowed_origins,
         trusted_proxies: resolved.trusted_proxies,
@@ -493,13 +513,14 @@ async fn shutdown_signal() {
 
 /// The IDs of the daemon's enabled profiles; `None` when it does not answer.
 fn daemon_profiles(passless: &Path) -> Option<BTreeSet<String>> {
-    let mut child = Process::new(passless)
+    let mut command = Process::new(passless);
+    command
         .args(["agent-admin", "profile", "list"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    restore_limit(&mut command);
+    let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

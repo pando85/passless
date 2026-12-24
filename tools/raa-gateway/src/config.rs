@@ -9,9 +9,11 @@
 
 use crate::allowlist::{Allowlists, McpServer};
 use crate::backoff::{BackoffConfig, IpNet, TrustedProxies};
+use crate::connections::{MAX, MIN, fitting};
+use crate::files::open_files;
 use crate::navigation::{AllowPrivate, PrivateSite};
 use crate::oidc::{IssuerSettings, Oidc};
-use crate::peer::{DEFAULT_PORT, PeerFiles};
+use crate::peer::{self, DEFAULT_PORT, PeerFiles};
 use crate::server::normalize_origin;
 use crate::session::check_pass_env;
 
@@ -50,6 +52,8 @@ pub struct Settings {
     pub max_sessions_per_token: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sessions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_access_tool: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,6 +144,7 @@ pub struct Resolved {
     pub idle_timeout: Duration,
     pub max_sessions_per_token: usize,
     pub max_sessions: usize,
+    pub max_connections: usize,
     pub with_access_tool: bool,
     pub audit_log: Option<PathBuf>,
     /// 0: not rotated.
@@ -155,6 +160,23 @@ pub struct Resolved {
     pub backoff: BackoffConfig,
     pub allowlists: Allowlists,
     pub oidc: Oidc,
+}
+
+impl Resolved {
+    /// The connections for which there is room if the gateway may have so many open files.
+    pub fn fitting_connections(&self, open_files: u64) -> usize {
+        let has_peers = self.peers.is_some();
+        let peers = peer_files(has_peers, self.max_sessions, self.max_sessions_per_token);
+        fitting(open_files, self.max_sessions, peers)
+    }
+}
+
+/// The open files that a gateway needs for the others, if there are any.
+fn peer_files(has_peers: bool, max_sessions: usize, max_sessions_per_token: usize) -> usize {
+    if !has_peers {
+        return 0;
+    }
+    peer::files(peer::limits(max_sessions, max_sessions_per_token))
 }
 
 /// The `peer_*` settings: all of them, or none.
@@ -215,6 +237,7 @@ impl Settings {
             idle_timeout: self.idle_timeout.or(lower.idle_timeout),
             max_sessions_per_token: self.max_sessions_per_token.or(lower.max_sessions_per_token),
             max_sessions: self.max_sessions.or(lower.max_sessions),
+            max_connections: self.max_connections.or(lower.max_connections),
             with_access_tool: self.with_access_tool.or(lower.with_access_tool),
             audit_log: self.audit_log.or(lower.audit_log),
             audit_max_bytes: self.audit_max_bytes.or(lower.audit_max_bytes),
@@ -247,6 +270,13 @@ impl Settings {
     pub fn with_defaults(self) -> Self {
         let defaults = BackoffConfig::default();
         let max_sessions = self.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
+        // Never over `max_sessions`: a token at its own limit replaces its idle session, but on a full
+        // gateway a client that exited without `DELETE` would lock itself out.
+        let max_sessions_per_token = self
+            .max_sessions_per_token
+            .unwrap_or(max_sessions.clamp(1, DEFAULT_MAX_SESSIONS_PER_TOKEN));
+        let has_peers = self.peer_address.is_some();
+        let peer_files = peer_files(has_peers, max_sessions, max_sessions_per_token);
         let mut allowlist = self.allowlist;
         for server in McpServer::ALL {
             allowlist
@@ -264,12 +294,11 @@ impl Settings {
             passless: self.passless.or(Some(PathBuf::from("passless"))),
             server: self.server.or(Some(McpServer::default())),
             idle_timeout: self.idle_timeout.or(Some(DEFAULT_IDLE_TIMEOUT)),
-            // Never over `max_sessions`: a token at its own limit replaces its idle session, but on a full
-            // gateway a client that exited without `DELETE` would lock itself out.
-            max_sessions_per_token: self
-                .max_sessions_per_token
-                .or(Some(max_sessions.clamp(1, DEFAULT_MAX_SESSIONS_PER_TOKEN))),
+            max_sessions_per_token: Some(max_sessions_per_token),
             max_sessions: Some(max_sessions),
+            max_connections: self
+                .max_connections
+                .or_else(|| Some(fitting(open_files(), max_sessions, peer_files).max(MIN))),
             with_access_tool: self.with_access_tool.or(Some(false)),
             audit_max_bytes: self.audit_max_bytes.or(Some(DEFAULT_AUDIT_MAX_BYTES)),
             audit_stdout: self.audit_stdout.or(Some(false)),
@@ -311,6 +340,10 @@ impl Settings {
         let max_sessions = settings.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
         if max_sessions == 0 {
             return Err("max_sessions must be at least 1".to_string());
+        }
+        let max_connections = settings.max_connections.unwrap_or(MIN);
+        if !(MIN..=MAX).contains(&max_connections) {
+            return Err(format!("max_connections must be from {MIN} to {MAX}"));
         }
         let audit_max_bytes = settings.audit_max_bytes.unwrap_or(DEFAULT_AUDIT_MAX_BYTES);
         if (1..MIN_AUDIT_MAX_BYTES).contains(&audit_max_bytes) {
@@ -396,6 +429,7 @@ impl Settings {
             idle_timeout: Duration::from_secs(idle_timeout),
             max_sessions_per_token,
             max_sessions,
+            max_connections,
             with_access_tool: settings.with_access_tool.unwrap_or(false),
             audit_log: settings.audit_log,
             audit_max_bytes,
@@ -515,6 +549,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.idle_timeout, Duration::from_secs(60));
         assert_eq!(resolved.max_sessions_per_token, 2);
         assert_eq!(resolved.max_sessions, 8);
+        assert_eq!(resolved.fitting_connections(1024), 80, "464 without peers");
         assert!(resolved.with_access_tool);
         assert_eq!(resolved.shutdown_grace, Duration::from_secs(3));
         assert_eq!(resolved.allowed_origins, ["https://claude.ai"]);
@@ -586,6 +621,11 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
             ("peer_address = \"0.0.0.0\"", "own address"),
             ("peer_address = \"ff02::1\"", "own address"),
             ("max_sessions = 0", "max_sessions must"),
+            ("max_connections = 8", "max_connections must"),
+            (
+                "max_connections = 2305843009213693952",
+                "max_connections must",
+            ),
             ("audit_max_bytes = 50", "audit_max_bytes must"),
             ("allowed_origins = [\"claude.ai\"]", "invalid origin"),
             ("[allowlist]\nfirefox = []", "unknown server"),

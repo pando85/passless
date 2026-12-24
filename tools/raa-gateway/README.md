@@ -57,6 +57,7 @@ server = "playwright"            # or "chrome-devtools"; a token's own `server` 
 idle_timeout = 900
 max_sessions_per_token = 4       # over it: the longest idle one is replaced
 max_sessions = 32                # all tokens together; over it: 503
+max_connections = 416            # see "Connections"; without it, what the open files allow
 allowed_origins = ["https://claude.ai"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
 allow_private = ["wiki.corp.example"]  # private sites agents may open: addresses, networks, names
@@ -190,7 +191,9 @@ several gateways are meant for `[[oidc]]` users with passkeys in Vault.
 - What a gateway gets from another one it never sends on.
 - **503** means that nothing was started, and that the client may try again: the gateway, or the session's owner, has too
   many requests, or the user has too many or too large ones at once. A user can have 8 times `max_sessions_per_token` requests
-  at other gateways. One whose client is gone counts for 5 seconds more, and `DELETE` always gets through.
+  at other gateways. One whose client is gone counts for 5 seconds more there. `DELETE` does not count there, so that a
+  session that hangs can be ended; 8 at once may be on their way, or `max_sessions_per_token` if that is more, but no
+  more than half of what all users may have.
 
 With `peer_address`, handles also hold that address and a MAC over it and the user: 48 characters, or 64 with
 IPv6. `session_id` in the audit is then only the random part of the handle.
@@ -215,6 +218,43 @@ The key of the MAC is `RAA_GATEWAY_HANDLE_KEY`, the same on all gateways: 32 ran
 with a missing or weak one. To change it without ending sessions, take two steps, each on all gateways before the next: first set
 `RAA_GATEWAY_HANDLE_PREVIOUS_KEY` to the new key, then swap the two. Remove the old one after the last session it
 signed has ended.
+
+## Connections
+
+Idle or slow connections do not keep others from the gateway, nor use up the files it may have open (`ulimit -n`):
+
+- A connection serves one request. Its head must arrive within 10 seconds, its body within 30 more (408). How long
+  the request or its answer take is not limited, unless the client is gone or takes nothing for a minute.
+- The token is checked before anything of the body is read. A request that is refused for it is answered at once; what
+  the client still sends is thrown away, for 30 seconds or 4 MiB at most, so that it sees the answer.
+- The requests in memory have at most 8 MiB per user and 32 MiB in all, until they are answered; over it: 503, and
+  nothing was started. Each counts with its headers, its body and 16 KiB more.
+- A user may have 8 requests open for each session of `max_sessions_per_token`, but at most half of all; over it: 503.
+  Clients that share a token are one user. A call whose client is gone does not count, but still runs to its end
+  and takes its memory until then. `DELETE` does not count either, so that a session that hangs can be ended: a user may
+  send 8 at once, or `max_sessions_per_token` if that is more, but at most a quarter of all.
+- At most `max_connections` are open, from 16 to 1048576. By default that is half of what the open files leave after 64
+  for the gateway and 4 per session of `max_sessions`, and at most 1024: 416 with 1024 open files and 32 sessions. The
+  log says it at start, with a warning if there are too few open files. The gateway raises its limit to the hard one
+  (`ulimit -Hn`); the wrappers get the one that it was started with. A gateway with peers leaves room for theirs too:
+  768 files more, or 256 and 16 for each session of `max_sessions` if that is more.
+- At the limit, a new connection takes the place of the one that has waited longest for its request, if that is a
+  quarter of a second or more; one whose token is accepted and whose body is on its way only when there is no other. A
+  request whose token is being checked, or that is being served, keeps its place. An eighth of the places may be taken
+  by requests that wait for new keys of an identity provider; further ones get 503 at once, and tokens whose key is
+  known never wait. Another eighth of the places, at most 32,
+  are not for requests to `/mcp`: when the others are taken, those get 503 with `Retry-After`, and `/healthz` and
+  `/readyz` still answer.
+- There is no share per client address: behind a proxy or an MCP gateway all clients have the same.
+
+## Stopping
+
+On SIGTERM or Ctrl+C the gateway accepts no more connections, also of its peers, opens no more sessions and gives the
+open requests 10 seconds. Then it ends all sessions at once (the result of a call that still runs is unknown, and its
+answer says so), which takes 14 seconds at most, and locks the passkey stores
+(`unlock_store`), 10 at most. With the daemon's 5 that is about 40 seconds: give the container 45, as the chart and
+`contrib/raa/compose.yaml` do. Docker's default is 10. The 14 seconds are for the default `shutdown_grace` of 5: each
+second more there takes 2 more here, and no longer fits into the 45.
 
 ## Wrapper processes
 
@@ -248,9 +288,8 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   answer. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
   looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
-- A request has at most 4 MB (else 413) and arrives within 30 seconds (else 408). The requests that are being answered, or
-  wait for their session, have at most 8 MB per user and 32 MB in all; over it: 503, and nothing was started. Agents that share a static token
-  are one user here.
+- A request has at most 4 MiB (else 413) and arrives within 30 seconds (else 408). There are more
+  [limits](#connections) on what is open at once.
 - If the MCP server ends during a tool call, or the session does, the answer is a result with `isError` that says that the result is unknown:
   the call may have been carried out. The next request gets 404.
 - Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the

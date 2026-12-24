@@ -18,7 +18,8 @@ pub mod forward;
 use self::forward::Forwards;
 
 use crate::audit::rfc3339_seconds;
-use crate::refusals::WINDOW;
+use crate::connections::all_end;
+use crate::refusals::Rarely;
 use crate::share::Limits;
 
 use std::fmt;
@@ -85,6 +86,8 @@ const BACKLOG: u32 = 1024;
 const MIN_REQUESTS: usize = 256;
 /// Requests at once for each session that there may be.
 const REQUESTS_PER_SESSION: usize = 8;
+/// A user may end so many sessions at once, also if fewer are allowed.
+pub const MIN_ENDS: usize = 8;
 /// A silent connection is probed after the first, then at each second one, and is dead at the third: found
 /// within 20 s in all.
 const KEEPALIVE: [Duration; 3] = [
@@ -132,6 +135,22 @@ pub fn limits(max_sessions: usize, max_sessions_per_token: usize) -> Limits {
             .saturating_mul(REQUESTS_PER_SESSION)
             .min(all / 2),
     }
+}
+
+/// How many of the requests on their way to peers may be ends of sessions: for a user, as many as they have sessions.
+pub fn ends(limits: Limits, max_sessions_per_token: usize) -> Limits {
+    let per_user = max_sessions_per_token.max(MIN_ENDS);
+    let all = per_user.saturating_mul(8).min(limits.all / 4);
+    Limits {
+        all,
+        per_user: per_user.min(all / 2).max(1),
+    }
+}
+
+/// The files that [`serve`] and [`forward`] may have open: a connection for each handshake and for each request, in
+/// both directions.
+pub fn files(limits: Limits) -> usize {
+    MAX_HANDSHAKES.saturating_add(limits.all.saturating_mul(2))
 }
 
 /// PEM files: the certificate (with its chain) and key of the peers, and the CA that signs nothing else.
@@ -388,21 +407,6 @@ fn certificates(path: &Path, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>,
     Ok(all)
 }
 
-/// Lets a message through once a minute: anyone who reaches the port can cause it.
-#[derive(Debug, Default)]
-struct Rarely(Mutex<Option<Instant>>);
-
-impl Rarely {
-    fn now(&self) -> bool {
-        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let due = last.is_none_or(|at| at.elapsed() >= WINDOW);
-        if due {
-            *last = Some(Instant::now());
-        }
-        due
-    }
-}
-
 /// Open the port of the peers.
 pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
     let socket = match address {
@@ -414,33 +418,43 @@ pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(BACKLOG)
 }
 
-/// Serve `app` to peers until `shutdown` completes, and then the requests that are still open.
+/// Serve `app` to peers until `shutdown` completes, and then the requests that are still open, for `last`. The
+/// connections of those that take longer are returned; dropping them closes them.
 pub async fn serve(
     listener: TcpListener,
     tls: PeerTls,
     app: Router,
     limits: Limits,
+    last: Duration,
     shutdown: impl Future<Output = ()>,
-) {
+) -> JoinSet<()> {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let requests = Arc::new(Semaphore::new(limits.all));
     let refused = Arc::new(Rarely::default());
     let mut connections = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
+    let failed = Rarely::default();
     loop {
         let accepted = async {
             let handshake = handshakes.clone().acquire_owned().await;
             (handshake, listener.accept().await)
         };
+        // The end first: accepting may fail again and again.
         let (handshake, stream) = tokio::select! {
+            biased;
             () = &mut shutdown => break,
             (Ok(handshake), accepted) = accepted => match accepted {
                 Ok((stream, _)) => (handshake, stream),
                 Err(e) => {
-                    log::error!("peers: cannot accept a connection: {e}");
+                    if failed.now() {
+                        log::error!("peers: cannot accept connections: {e}");
+                    }
                     // Out of open files, most likely.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => break,
+                        () = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                    }
                 }
             },
         };
@@ -452,7 +466,8 @@ pub async fn serve(
         while connections.try_join_next().is_some() {}
     }
     drop(listener);
-    while connections.join_next().await.is_some() {}
+    all_end(&mut connections, last).await;
+    connections
 }
 
 async fn serve_connection(
@@ -761,6 +776,15 @@ mod tests {
             (usize::MAX, 1, Semaphore::MAX_PERMITS, 8),
         ] {
             assert_eq!(limits(sessions, per_token), Limits { all, per_user });
+        }
+        for (sessions, per_token, all, per_user) in [
+            (32, 4, 64, 8),
+            (32, 20, 64, 20),
+            (100, 20, 160, 20),
+            (32, 100, 64, 32),
+        ] {
+            let ends = ends(limits(sessions, per_token), per_token);
+            assert_eq!(ends, Limits { all, per_user });
         }
     }
 
