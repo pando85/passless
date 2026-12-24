@@ -354,8 +354,9 @@ With [several gateways](../../tools/raa-gateway/README.md#several-gateways) a su
 access until **the last gateway with the old configuration is gone**: a request that reaches it is served. The new ones
 refuse a blocked user, but send one whom they do not know on to it. The user can even open a session on another one of
 the old ones. A rolling update may leave them running for `drain_timeout`, 10 minutes, or longer. To end access at once,
-change the configuration, and then delete all old pods with `kubectl delete pod --now POD...`, which returns when they
-are gone. That ends the sessions of all their users.
+change the configuration, wait until Kubernetes is stopping all old pods, and then end the drain of each with
+`kubectl exec POD -c raa -- sh -c 'kill -INT 1'`. In a pod that is not being stopped yet, this only restarts the
+container. `kubectl delete pod --now` does not shorten a drain that has begun. All users of these pods lose their sessions.
 
 ## Security
 
