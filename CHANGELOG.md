@@ -5,13 +5,6 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [unreleased]
-
-### Added
-
-- Let MCP clients of raa-gateway find the identity provider and sign in by themselves, with `resource` in `[[oidc]]` ([#765](https://github.com/pando85/passless/pull/765))
-- Accept only access tokens that are for this gateway alone, with `sole_audience` in `[[oidc]]` ([#765](https://github.com/pando85/passless/pull/765))
-
 ## [v0.33.0](https://github.com/pando85/passless/tree/v0.33.0) - 2026-12-24
 
 ### Breaking changes
