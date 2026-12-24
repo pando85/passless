@@ -3370,20 +3370,26 @@ async fn bodies_have_a_limit_for_each_user_and_for_all() {
     let too_large = answer_now(announce(&gateway, &gateway.alice, LARGEST + 1).await).await;
     assert!(too_large.starts_with("HTTP/1.1 413 "), "{too_large}");
     // A body that is only announced takes nothing.
-    let mut sent = Vec::new();
+    let mut announced = Vec::new();
     for _ in 0..2 {
-        sent.push(announce(&gateway, &gateway.alice, LARGEST).await);
+        announced.push(announce(&gateway, &gateway.alice, LARGEST).await);
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     gateway.initialize(&gateway.alice).await;
+    let begin = async |(token, sent): &(&str, usize)| {
+        let mut stream = announce(&gateway, token, LARGEST).await;
+        stream.write_all(&vec![b' '; *sent]).await.unwrap();
+        stream
+    };
     // So much that all four of them just have room.
-    let almost = vec![b' '; LARGEST - 2 * BESIDES];
-    for _ in 0..2 {
-        let mut stream = announce(&gateway, &gateway.alice, LARGEST).await;
-        stream.write_all(&almost).await.unwrap();
-        sent.push(stream);
+    let mut bodies = vec![(gateway.alice.as_str(), LARGEST - 2 * BESIDES); 2];
+    let mut sent = Vec::new();
+    for body in &bodies {
+        sent.push(begin(body).await);
     }
-    let refused = busy(&gateway, &gateway.alice, &call_of(200, "browser_click")).await;
+    let small = call_of(200, "browser_click");
+    let ask = || gateway.post(Some(&gateway.alice), None, &small);
+    let refused = busy(ask, &mut sent, async |n| begin(&bodies[n]).await).await;
     assert!(refused.contains("of this user"), "{refused}");
     gateway.initialize(&gateway.bob).await;
     // The others together.
@@ -3391,18 +3397,17 @@ async fn bodies_have_a_limit_for_each_user_and_for_all() {
         idp.token("alice-id", json!({})),
         idp.token("bob-id", json!({})),
     );
-    let almost = vec![b' '; LARGEST - BESIDES];
     for token in [&gateway.bob, &alice, &bob] {
-        for _ in 0..2 {
-            let mut stream = announce(&gateway, token, LARGEST).await;
-            stream.write_all(&almost).await.unwrap();
-            sent.push(stream);
-        }
+        bodies.extend([(token.as_str(), LARGEST - BESIDES); 2]);
     }
-    let full = busy(&gateway, &gateway.carol, &call_of(200, "browser_click")).await;
+    for body in &bodies[2..] {
+        sent.push(begin(body).await);
+    }
+    let ask = || gateway.post(Some(&gateway.carol), None, &small);
+    let full = busy(ask, &mut sent, async |n| begin(&bodies[n]).await).await;
     assert!(full.contains("on this gateway"), "{full}");
     // Whoever goes away frees it.
-    drop(sent);
+    drop((announced, sent));
     tokio::time::sleep(Duration::from_millis(300)).await;
     gateway.initialize(&gateway.alice).await;
     gateway.initialize(&gateway.carol).await;
@@ -3428,15 +3433,26 @@ async fn send(gateway: &Gateway, token: &str, session: &str, body: &Value) -> Tc
     stream
 }
 
-/// The answer once there is no room left for `request`, one without a session.
-async fn busy(gateway: &Gateway, token: &str, request: &Value) -> String {
+/// The answer to `ask`, a request without a session, once the bodies in `sent` leave no room for it. Nothing shows
+/// when they are counted. Until then `ask` can take the room that one of them still needs: that one is refused, and
+/// sent `again`.
+async fn busy(
+    ask: impl AsyncFn() -> Reply,
+    sent: &mut [TcpStream],
+    again: impl AsyncFn(usize) -> TcpStream,
+) -> String {
     for _ in 0..100 {
-        let reply = gateway.post(Some(token), None, request).await;
+        let reply = ask().await;
         if reply.status == 503 {
             assert_eq!(reply.header("retry-after"), Some("5"));
             return reply.text();
         }
         assert_eq!(reply.status, 400, "{}", reply.text());
+        for (n, stream) in sent.iter_mut().enumerate() {
+            if stream.try_read(&mut [0]).is_ok() {
+                *stream = again(n).await;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("there is still room");
@@ -3498,7 +3514,18 @@ async fn calls_that_a_user_queues_up_do_not_keep_others_out() {
     for _ in 0..14 {
         calls.push(send(&gateway, &gateway.alice, &session, &hang).await);
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The user's share is taken when the other half is refused.
+    let mut refused = 0;
+    for _ in 0..200 {
+        refused += calls
+            .extract_if(.., |call| call.try_read(&mut [0]).is_ok())
+            .count();
+        if refused == 7 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(refused, 7);
     let refused = gateway
         .post(Some(&gateway.alice), Some(&session), &tools_list(3))
         .await;

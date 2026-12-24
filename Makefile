@@ -142,8 +142,8 @@ update-version: */Cargo.toml
 	echo updated to version "$$VERSION" cargo files and chart ; \
 
 .PHONY: publish
-publish:	## publish crate
-	cargo publish --workspace
+publish:	## publish the crates that crates.io does not have at this version yet
+	.ci/publish-crates.sh
 
 # Installation targets
 .PHONY: install-binary

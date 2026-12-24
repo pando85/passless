@@ -12,14 +12,16 @@ depends=('gcc-libs')
 provides=("${_pkgname}")
 conflicts=("${_pkgname}")
 
-source=("https://github.com/pando85/passless/releases/download/v${pkgver}/passless-${pkgver}-${CARCH}-unknown-linux-gnu.tar.gz"
-        "passless-${pkgver}.tar.gz::https://github.com/pando85/passless/archive/refs/tags/v${pkgver}.tar.gz"
+source=("passless-${pkgver}.tar.gz::https://github.com/pando85/passless/archive/refs/tags/v${pkgver}.tar.gz"
         "https://github.com/pando85/passless/releases/download/v${pkgver}/passless-completions-${pkgver}.tar.gz"
         "passless.install")
-sha256sums=('{{ checksum }}'
-            'SKIP'
+sha256sums=('SKIP'
             'SKIP'
             'SKIP')
+source_x86_64=("https://github.com/pando85/passless/releases/download/v${pkgver}/passless-${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+sha256sums_x86_64=('{{ checksum_x86_64 }}')
+source_aarch64=("https://github.com/pando85/passless/releases/download/v${pkgver}/passless-${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
+sha256sums_aarch64=('{{ checksum_aarch64 }}')
 
 package() {
 	install -Dm755 passless "${pkgdir}/usr/bin/passless"
