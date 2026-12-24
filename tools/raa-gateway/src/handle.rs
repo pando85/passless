@@ -57,7 +57,7 @@ pub enum Place {
     /// On this gateway, under this [`Handle::id`].
     Here { id: String },
     /// On the peer with this address.
-    Peer(IpAddr),
+    Peer { address: IpAddr, id: String },
 }
 
 /// The keys as [`take_env_keys`] found them: the current and the previous one.
@@ -176,12 +176,11 @@ impl Handles {
         if !bool::from(genuine) {
             return None;
         }
+        let id = URL_SAFE_NO_PAD.encode(random);
         Some(if address == peers.address {
-            Place::Here {
-                id: URL_SAFE_NO_PAD.encode(random),
-            }
+            Place::Here { id }
         } else {
-            Place::Peer(address)
+            Place::Peer { address, id }
         })
     }
 }
@@ -344,7 +343,10 @@ mod tests {
             );
             assert_eq!(
                 there.locate(&user("alice"), &handle.text),
-                Some(Place::Peer(owner.to_canonical()))
+                Some(Place::Peer {
+                    address: owner.to_canonical(),
+                    id: handle.id.clone(),
+                })
             );
             // Another user's, and one without an owner.
             assert_eq!(here.locate(&user("bob"), &handle.text), None);

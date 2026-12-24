@@ -293,6 +293,7 @@ impl Gateway {
         tokio::spawn(metrics::serve(
             metrics_listener,
             audit_log.clone(),
+            None,
             Daemon::new(dir.path().join("admin.sock")),
             options.max_sessions,
         ));
@@ -1105,7 +1106,8 @@ async fn wrapper_exit_ends_the_session() {
             &call(2, "fake_exit", json!({})),
         )
         .await;
-    assert_eq!(exiting.status, 404);
+    assert_eq!(exiting.status, 200);
+    assert!(exiting.text().contains("the result is unknown"));
     assert!(wait_gone(pid, Duration::from_secs(5)).await);
     let after = gateway
         .post(Some(&gateway.alice), Some(&session), &tools_list(3))
@@ -2650,7 +2652,6 @@ async fn a_request_does_not_wait_for_the_end_of_a_revoked_session() {
             gateway
                 .post(Some(&gateway.alice), Some(&session), &hang)
                 .await
-                .status
         })
     };
     // By then the wrapper hangs, and only a signal after the grace of 2 seconds ends it.
@@ -2664,7 +2665,10 @@ async fn a_request_does_not_wait_for_the_end_of_a_revoked_session() {
     assert_eq!(foreign.status, 404);
     assert!(took < Duration::from_secs(1), "{took:?}");
     assert!(wait_gone(pid, Duration::from_secs(10)).await);
-    assert_eq!(hanging.await.unwrap(), 404);
+    // It had begun: its result is unknown, and that is all the client learns.
+    let hanging = hanging.await.unwrap();
+    assert_eq!(hanging.status, 200);
+    assert!(hanging.text().contains("the result is unknown"));
     Arc::into_inner(gateway).unwrap().stop().await;
 }
 

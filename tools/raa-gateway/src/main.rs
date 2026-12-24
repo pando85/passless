@@ -460,6 +460,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
             tokio::spawn(metrics::serve(
                 listener,
                 audit.clone(),
+                config.peers.as_ref().map(|peers| peers.forwards.clone()),
                 Daemon::new(daemon_socket()),
                 config.max_sessions,
             ));
