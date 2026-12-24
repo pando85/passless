@@ -169,8 +169,10 @@ impl TpmPinStorage {
 
         self.setup_encrypted_session(&mut context)?;
 
-        let (parent_key, is_portable_parent) = self.load_parent_key(&mut context)?;
-        let sealing_pub = self.build_sealing_template(is_portable_parent)?;
+        let is_portable_parent = self.mode == TpmPinStorageMode::Portable;
+        let no_da = !is_portable_parent && crate::storage::tpm::seals_with_no_da(&mut context);
+        let parent_key = self.load_parent_key(&mut context, is_portable_parent, no_da)?;
+        let sealing_pub = self.build_sealing_template(is_portable_parent, no_da)?;
 
         let mut aes_key = [0u8; 32];
         OsRng.fill_bytes(&mut aes_key);
@@ -273,10 +275,10 @@ impl TpmPinStorage {
         })?;
 
         let is_portable_parent = sealed_blob.mode.as_deref() == Some("portable");
-        let (parent_key, _) = self.load_parent_key_for_mode(&mut context, is_portable_parent)?;
-
         let private = self.deserialize_private(&sealed_blob.tpm_private)?;
         let public = self.deserialize_public(&sealed_blob.tpm_public, is_portable_parent)?;
+        let no_da = public.object_attributes().no_da();
+        let parent_key = self.load_parent_key(&mut context, is_portable_parent, no_da)?;
 
         let sealed_handle = context.load(parent_key, private, public).map_err(|e| {
             warn!("Failed to load sealed object: {:?}", e);
@@ -361,34 +363,21 @@ impl TpmPinStorage {
     fn load_parent_key(
         &self,
         context: &mut tss_esapi::Context,
-    ) -> Result<(tss_esapi::handles::KeyHandle, bool), StatusCode> {
-        let is_portable = self.mode == TpmPinStorageMode::Portable;
-        let key = if is_portable {
-            self.load_portable_parent(context)?
-        } else {
-            self.create_legacy_primary(context)?
-        };
-        Ok((key, is_portable))
-    }
-
-    #[cfg(feature = "tpm")]
-    fn load_parent_key_for_mode(
-        &self,
-        context: &mut tss_esapi::Context,
         is_portable: bool,
-    ) -> Result<(tss_esapi::handles::KeyHandle, bool), StatusCode> {
-        let key = if is_portable {
-            self.load_portable_parent(context)?
+        no_da: bool,
+    ) -> Result<tss_esapi::handles::KeyHandle, StatusCode> {
+        if is_portable {
+            self.load_portable_parent(context)
         } else {
-            self.create_legacy_primary(context)?
-        };
-        Ok((key, is_portable))
+            self.create_legacy_primary(context, no_da)
+        }
     }
 
     #[cfg(feature = "tpm")]
     fn build_sealing_template(
         &self,
         is_portable: bool,
+        no_da: bool,
     ) -> Result<tss_esapi::structures::Public, StatusCode> {
         use tss_esapi::attributes::ObjectAttributesBuilder;
         use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
@@ -401,6 +390,7 @@ impl TpmPinStorage {
             .with_fixed_tpm(fixed_tpm)
             .with_fixed_parent(fixed_parent)
             .with_user_with_auth(true)
+            .with_no_da(no_da)
             .build()
             .map_err(|e| {
                 warn!("Failed to build sealing object attributes: {:?}", e);
@@ -562,10 +552,9 @@ impl TpmPinStorage {
     fn create_legacy_primary(
         &self,
         context: &mut tss_esapi::Context,
+        no_da: bool,
     ) -> Result<tss_esapi::handles::KeyHandle, StatusCode> {
-        use tss_esapi::interface_types::resource_handles::Hierarchy;
-
-        crate::storage::tpm::create_rsa_primary(context, Hierarchy::Owner).map_err(|e| {
+        crate::storage::tpm::create_sealing_primary(context, no_da).map_err(|e| {
             warn!("Failed to create primary key: {:?}", e);
             StatusCode::Other
         })

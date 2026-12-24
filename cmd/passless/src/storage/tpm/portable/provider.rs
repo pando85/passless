@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 use log::{debug, error};
 use tss_esapi::Context;
 use tss_esapi::attributes::ObjectAttributesBuilder;
+use tss_esapi::constants::tss::TPM2_ALG_ECC;
 use tss_esapi::constants::{AlgorithmIdentifier, CapabilityType, EccCurveIdentifier};
 use tss_esapi::handles::KeyHandle;
 use tss_esapi::interface_types::algorithm::HashingAlgorithm;
@@ -26,8 +27,8 @@ use tss_esapi::interface_types::algorithm::PublicAlgorithm;
 use tss_esapi::interface_types::ecc::EccCurve;
 use tss_esapi::interface_types::resource_handles::Hierarchy;
 use tss_esapi::structures::{
-    EccPoint, EccScheme, HashScheme, KeyDerivationFunctionScheme, Public, PublicBuilder,
-    PublicEccParametersBuilder, SignatureScheme, SymmetricDefinitionObject,
+    CapabilityData, EccPoint, EccScheme, HashScheme, KeyDerivationFunctionScheme, Public,
+    PublicBuilder, PublicEccParametersBuilder, SignatureScheme, SymmetricDefinitionObject,
 };
 use tss_esapi::traits::{Marshall, UnMarshall};
 
@@ -175,7 +176,7 @@ impl TpmCredentialKeyProvider {
             })?;
 
         let alg_list = match alg_data {
-            tss_esapi::structures::CapabilityData::Algorithms(list) => list,
+            CapabilityData::Algorithms(list) => list,
             _ => {
                 error!("Unexpected capability data type for Algorithms query");
                 return Err(CredentialKeyError::TransientFailure(
@@ -204,26 +205,14 @@ impl TpmCredentialKeyProvider {
             }
         }
 
-        let (curve_data, _) = context
-            .get_capability(CapabilityType::EccCurves, 0, 16)
-            .map_err(|e| {
-                error!("TPM2_GetCapability(EccCurves) failed: {}", e);
-                CredentialKeyError::TransientFailure(
-                    "Failed to query TPM ECC curve capabilities".to_string(),
-                )
-            })?;
+        let has_p256 = supports_p256(&mut context).map_err(|e| {
+            error!("TPM2_GetCapability(EccCurves) failed: {}", e);
+            CredentialKeyError::TransientFailure(
+                "Failed to query TPM ECC curve capabilities".to_string(),
+            )
+        })?;
 
-        let curve_list = match curve_data {
-            tss_esapi::structures::CapabilityData::EccCurves(list) => list,
-            _ => {
-                error!("Unexpected capability data type for EccCurves query");
-                return Err(CredentialKeyError::TransientFailure(
-                    "Unexpected TPM capability response".to_string(),
-                ));
-            }
-        };
-
-        if !curve_list.as_ref().contains(&EccCurveIdentifier::NistP256) {
+        if !has_p256 {
             error!("TPM does not support required ECC curve NIST P-256");
             return Err(CredentialKeyError::TransientFailure(
                 "TPM missing required ECC curve: NIST P-256".to_string(),
@@ -620,13 +609,38 @@ pub fn verify_public_key_matches(
     Ok(expected == cose_public_key)
 }
 
+/// Whether the TPM has the curve P-256, which the parent of [`create_device_primary`] needs.
+pub(crate) fn supports_p256(context: &mut Context) -> core::result::Result<bool, tss_esapi::Error> {
+    context.execute_without_session(|ctx| {
+        // A TPM without ECC may answer the query for curves with an error.
+        let (data, _) =
+            ctx.get_capability(CapabilityType::Algorithms, u32::from(TPM2_ALG_ECC), 1)?;
+        let has_ecc = matches!(
+            data,
+            CapabilityData::Algorithms(algorithms)
+                if algorithms.find(AlgorithmIdentifier::Ecc).is_some()
+        );
+        if !has_ecc {
+            return Ok(false);
+        }
+
+        let (data, _) = ctx.get_capability(CapabilityType::EccCurves, 0, 16)?;
+        Ok(matches!(
+            data,
+            CapabilityData::EccCurves(curves)
+                if curves.as_ref().contains(&EccCurveIdentifier::NistP256)
+        ))
+    })
+}
+
 /// Create the device-bound parent: an ECC P-256 storage key that the TPM derives from its owner
 /// seed, so that it is the same each time until the TPM is cleared.
 ///
 /// It must be `fixedTPM` itself: the TPM refuses `fixedTPM` children under any other parent.
 /// `noDA` keeps it usable during a dictionary-attack lockout: its auth value is empty, so there is
-/// nothing to guess. Any change to this template gives another parent, and so loses all keys.
-fn create_device_primary(context: &mut Context) -> Result<KeyHandle> {
+/// nothing to guess. Any change to this template gives another parent, and so loses all keys and all
+/// that is sealed to this TPM.
+pub(crate) fn create_device_primary(context: &mut Context) -> Result<KeyHandle> {
     let build_error = |e: tss_esapi::Error| {
         error!("Failed to build device primary template: {}", e);
         soft_fido2::Error::Other
@@ -663,15 +677,19 @@ fn create_device_primary(context: &mut Context) -> Result<KeyHandle> {
         .build()
         .map_err(build_error)?;
 
-    context
-        .execute_with_nullauth_session(|ctx| {
-            ctx.create_primary(Hierarchy::Owner, public, None, None, None, None)
-        })
-        .map(|primary| primary.key_handle)
-        .map_err(|e| {
-            error!("Failed to create device primary key: {}", e);
-            soft_fido2::Error::Other
-        })
+    let create =
+        |ctx: &mut Context| ctx.create_primary(Hierarchy::Owner, public, None, None, None, None);
+    // Use the session of the context if it has one: the TPM refuses to start another under it
+    // (TPM_RC_ATTRIBUTES), and TPMs without a resource manager have few slots for sessions.
+    let primary = if context.sessions().0.is_some() {
+        create(context)
+    } else {
+        context.execute_with_nullauth_session(create)
+    };
+    primary.map(|primary| primary.key_handle).map_err(|e| {
+        error!("Failed to create device primary key: {}", e);
+        soft_fido2::Error::Other
+    })
 }
 
 fn build_signing_key_public(device_bound: bool) -> Result<Public> {

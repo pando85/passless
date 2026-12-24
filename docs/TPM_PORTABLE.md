@@ -16,7 +16,7 @@ This differs fundamentally from the legacy TPM backend:
 | Signing key lifetime | Generated in software, sealed to device-local TPM primary | Generated inside the TPM, never leaves the TPM in plaintext |
 | Key material in host memory | Present after unseal (cached for credential lifetime) | Never present — signing happens inside the TPM via `TPM2_Sign` |
 | Portability | Bound to the device that created the seal | Portable across any TPM provisioned from the same recovery seed |
-| Storage parent | Transient device-local RSA primary (`fixedTPM=true`) | Persistent ECC P-256 parent at handle `0x81000001` (`fixedTPM=false`) |
+| Storage parent | Transient device-local ECC P-256 primary (`fixedTPM=true`), RSA in older versions | Persistent ECC P-256 parent at handle `0x81000001` (`fixedTPM=false`) |
 | Sync model | None — credentials are device-local | Sync the on-disk credential directory (e.g. via `pass`, git, syncthing) |
 
 The portable backend is selected with `--backend-type tpm --tpm-portable`.
@@ -208,8 +208,34 @@ There is no in-place migration of credential blobs between parents.
 > credentials remain readable and migratable — but the legacy format is no longer recommended.
 
 Credentials created with the legacy (non-portable) TPM backend remain fully readable. The legacy
-backend seals each credential under a device-local RSA primary (`fixedTPM=true`, `fixedParent=true`);
-those sealed files are not silently rewritten or migrated.
+backend seals each credential under a device-local primary (`fixedTPM=true`, `fixedParent=true`);
+those sealed files are not converted to the portable format unless you migrate them.
+
+The legacy backend also opens its files while the TPM is in dictionary-attack lockout, for example
+after too many wrong PINs for disk encryption. In portable mode a lockout stops all passkeys.
+
+#### Files of older versions
+
+Older versions of Passless sealed under an RSA primary, which some hardware TPMs take seconds to
+derive for each file they open or write. Those files still open, but slowly, and not in lockout. Each
+one gets the new, faster ECC primary when it is written again: a discoverable passkey at its next
+sign-in, unless the signature counter is constant, and the PIN state when its counters change. On a
+TPM without the curve P-256, Passless still seals under the RSA primary and logs a warning.
+
+#### Going back to an older version
+
+Copy the storage directory before you upgrade. v0.33.0 and older versions cannot open files written
+since the upgrade:
+
+- New passkeys, and those used to sign in since, fail with `Failed to load sealed object` in the log.
+  After some of these errors the older version may not open its own files either, until you restart it.
+- If the PIN state was written since, set the PIN again right away. The older version does not ask for
+  one until then.
+
+To go back, stop Passless, restore the copy and start the older version. Passkeys registered since the
+copy are not in it, and its signature counters are older: a site that checks them may refuse a
+sign-in. The files that the older version cannot open are not damaged: the newer version still opens
+them.
 
 ### Portable format
 
@@ -270,7 +296,7 @@ state) are sealed under the portable parent (`fixedTPM`/`fixedParent` clear), so
 the seed. PIN state provisioned on one TPM can be unsealed on another TPM provisioned from the
 same seed.
 
-Legacy mode is unchanged — PIN state remains sealed under the device-local hierarchy primary
+In legacy mode, PIN state remains sealed under the device-local hierarchy primary
 (`fixedTPM`/`fixedParent` set) and does not sync across TPMs. Portable and legacy PIN blobs
 coexist on the same TPM.
 
