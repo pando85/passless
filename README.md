@@ -58,7 +58,7 @@ Users should choose the solution that best fits their own security and practical
 - FIDO2/WebAuthn authentication without hardware tokens
 - Passkey support (resident credentials)
 - User verification via desktop notifications or PIN
-- PIN support with configurable enforcement policies
+- Optional [PIN](docs/PIN.md) with limited attempts
 - Storage backends:
   - [pass](https://www.passwordstore.org/) (encrypted, git-synced)
   - TPM 2.0 (Experimental), including a [portable TPM backend](docs/TPM_PORTABLE.md)
@@ -152,7 +152,6 @@ after 8 wrong attempts:
 ```toml
 [pin]
 max_retries = 8
-enforcement = "optional"
 ```
 
 See [docs/PIN.md](docs/PIN.md) for what it protects, and for what to do when it is forgotten, blocked or

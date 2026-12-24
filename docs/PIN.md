@@ -20,16 +20,18 @@ passless client pin change 1234 5678
 
 ## When it is asked for
 
-| `security.always_uv` | Without a PIN | With a PIN |
-|----------------------|---------------|------------|
-| `true` (default) | A click | The PIN, for every sign-in and every new passkey |
-| `false` | A click | The PIN for every new passkey, and for a sign-in when the site asks to verify you or the passkey is [protected](CRED_PROTECT.md). Else a click |
+Without a PIN, a click is always enough. With a PIN:
 
-`passless client` also asks for it, for example to list or delete passkeys.
+| `security.always_uv` | `pin.enforcement` | What you need |
+|----------------------|-------------------|---------------|
+| `true` (default) | any | The PIN, for every sign-in and every new passkey |
+| `false` | `required` | The same |
+| `false` | `optional` (default) or `never` | The PIN when the site asks to verify you, when it asks for a discoverable passkey (most sites that say "passkey" do), and to sign in with a [protected](CRED_PROTECT.md) passkey. Else a click |
 
-`pin.enforcement` does not change this table. It decides one rare case: Git brings in a PIN from another
-computer in the middle of a request. `never` then still accepts a click, `optional` (default) only with
-`always_uv = false`, and `required` refuses. The next request asks for the PIN in any case.
+`passless client` also asks for the PIN, for example to list or delete passkeys.
+
+`optional` and `never` differ in one rare case: Git brings in a PIN from another computer in the middle of
+a request. `never` then still accepts a click for that request, `optional` only with `always_uv = false`.
 
 ## Limited attempts
 
@@ -49,6 +51,8 @@ flowchart TD
     F -->|no| H[Refused: the attempt stays used up]
 ```
 
+If Passless can't save that the PIN was right, you get an error. Try again before you restart Passless.
+
 **After three wrong PINs in a row**, even the right one is refused until you restart Passless. This is a
 rule for all security keys. For a USB key you unplug it, and browsers may tell you to do that. Here:
 
@@ -58,8 +62,12 @@ systemctl --user restart passless
 
 **When no attempts are left**, the PIN is blocked, and you have to [remove it](#forgotten-or-blocked-pin).
 With `pin.auto_lock_timeout` you can wait instead: after that many seconds you have all attempts again. A
-restart does not make the wait shorter. The default, 0, turns this off. A short time also gives somebody
-who guesses more attempts.
+restart does not make the wait shorter. The default, 0, turns this off. If you set a time when the PIN is
+already blocked, the wait starts with the next start of Passless.
+
+> [!NOTE]
+> With this option somebody can go on guessing: `max_retries` PINs, then the wait, then again. With
+> `max_retries` of 3 or less, that needs no restart in between. Use a long time or a long PIN.
 
 ## What you see and what to do
 
@@ -69,6 +77,7 @@ who guesses more attempts.
 | "Passless must be restarted to use the PIN", or the browser asks you to insert the key again | Three wrong PINs in a row | `systemctl --user restart passless` |
 | The PIN is blocked, or the key is locked | No attempts are left | [Remove the PIN](#forgotten-or-blocked-pin) |
 | "Passless can't read its PIN state" | Passless refuses everything, because a PIN may be set | [See below](#the-pin-state-cant-be-read) |
+| Even the right PIN gives an error, and no attempt is used up | Passless can't save its PIN state. In a freshly cloned password store, other users can often read the folder, and then Passless doesn't write to it | Look in the log. For the cloned store: `chmod 700 ~/.password-store/fido2` |
 | User verification (UV) is blocked | You have no PIN, and answered too many notifications with **Deny** | `passless client pin uv-reset` |
 
 ## Forgotten or blocked PIN
@@ -87,7 +96,7 @@ Stop Passless first. While it runs, it refuses everything when the file is missi
 ```bash
 systemctl --user stop passless
 pass rm fido2/pin_state
-rm ~/.password-store/fido2/pin_retries.local.gpg
+rm -f ~/.password-store/fido2/pin_retries.local.gpg ~/.password-store/fido2/pin_retries.gpg
 systemctl --user start passless
 passless client pin set 5678
 ```
@@ -96,8 +105,9 @@ If the store is in Git, `pass rm` also commits. Passless commits and pushes the 
 off `git_sync` or `git_auto_push`.
 
 Other computers with the same store get the new PIN with `pass git pull`. Passless follows it there
-without a restart. If the PIN was blocked there too, stop Passless there, remove
-`pin_retries.local.gpg` and start it again.
+without a restart. If the PIN was blocked there too, stop Passless there, remove both `pin_retries` files
+and start it again. `pin_retries.gpg` is from older versions. Passless removes it, also from Git, once it
+has saved the counters of this computer.
 
 **local**
 
@@ -133,7 +143,8 @@ seconds, and a changed one at once.
 
 If the file is damaged for good:
 
-- `pin_retries.local.gpg` (pass) has only the counters. Stop Passless, remove it and start Passless.
+- `pin_retries.local.gpg` and `pin_retries.gpg` (pass) have only the counters. Stop Passless, remove both
+  and start Passless.
 - The other files have the PIN. Restore the file from a backup. For `pass` in Git, that is an earlier
   commit: `pass git log -- fido2/pin_state.gpg`, then
   `pass git checkout <commit> -- fido2/pin_state.gpg` and `pass git commit`.
@@ -156,10 +167,13 @@ Each computer counts its own attempts, also when they share a store.
 
 ```toml
 [pin]
+min_length = 4            # of a new PIN, in bytes, 4 to 63. A shorter one from before goes on working
 max_retries = 8           # attempts until the PIN is blocked
 auto_lock_timeout = 0     # seconds until a blocked PIN has all attempts again, 0: never
-enforcement = "optional"  # "never", "optional" or "required"
+enforcement = "optional"  # "never", "optional" or "required", see above
 ```
+
+In `min_length`, a letter without an accent and a digit are one byte. Accented letters and emojis are more.
 
 `max_uv_retries` is about notifications, not about the PIN: see
 [Built-in UV stopped working](PERMISSIONS.md#built-in-uv-stopped-working-retry-exhaustion).

@@ -478,8 +478,8 @@ denials until it restarts, after which the stored counter is clamped to `pin.max
 With a PIN set, built-in UV is not offered at all: GetInfo advertises `uv: false`, requests that
 ask for `uv` fail with `CTAP2_ERR_INVALID_OPTION` and `getPinUvAuthTokenUsingUv` with
 `CTAP2_ERR_NOT_ALLOWED`, before any prompt, whatever `pin.enforcement` and `always_uv` say. The
-PIN is then the only way to verify ([PIN](PIN.md)). `pin.enforcement` only matters when a synchronized
-password store brings in the PIN during a request:
+PIN is then the only way to verify ([PIN](PIN.md)). With `pin.enforcement = "required"`, every request needs
+it, as with `always_uv = true`. When a synchronized password store brings in the PIN during a request:
 
 | `pin.enforcement` | `always_uv` | Behavior in that request |
 |-------------------|-------------|------------------------------------------|

@@ -539,6 +539,8 @@ fn pin_state_failure(what: &str, error: &soft_fido2::Error) -> passless_core::Er
          (journalctl --user -u passless)"
     } else if is(StatusCode::PinInvalid) {
         "wrong PIN"
+    } else if is(StatusCode::PinPolicyViolation) {
+        "the PIN is too short or too long. It needs pin.min_length (at least 4) to 63 bytes"
     } else if is(StatusCode::PinAuthBlocked) {
         "three wrong PINs in a row. Even the right PIN is refused until Passless is restarted \
          (systemctl --user restart passless)"
@@ -3355,6 +3357,7 @@ mod tests {
         use soft_fido2::StatusCode;
         for (status, expected) in [
             (StatusCode::PinInvalid, "wrong PIN"),
+            (StatusCode::PinPolicyViolation, "pin.min_length"),
             (
                 StatusCode::PinAuthBlocked,
                 "systemctl --user restart passless",

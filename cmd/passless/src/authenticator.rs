@@ -389,6 +389,8 @@ struct PinStorageWrapper<P: PinStorage> {
     storage: Arc<Mutex<P>>,
     held: Arc<Mutex<HeldPinState>>,
     max_uv_retries: u8,
+    /// `pin.min_length`. soft-fido2 takes it from the state it loads, but it is not stored.
+    min_pin_length: u8,
     last_uv_retries: Mutex<Option<u8>>,
 }
 
@@ -507,6 +509,7 @@ impl<P: PinStorage + 'static> soft_fido2::PinStorageCallbacks for PinStorageWrap
             .last_uv_retries
             .lock()
             .map_err(|_| soft_fido2::StatusCode::Other)? = Some(state.uv_retries);
+        state.min_pin_length = state.min_pin_length.max(self.min_pin_length);
         Ok(state)
     }
 
@@ -515,10 +518,15 @@ impl<P: PinStorage + 'static> soft_fido2::PinStorageCallbacks for PinStorageWrap
         let mut held = lock_held_pin_state(&self.held);
         let mut clamped_state = state.clone();
         self.clamp_uv_retries(&mut clamped_state);
+        if let Some(stored) = &held.state {
+            clamped_state.min_pin_length = stored.min_pin_length;
+        }
         if let Err(e) = Self::save_over_held(&*storage, &mut held, &clamped_state) {
             held.not_saved(&clamped_state);
             return Err(e);
         }
+        // A reset starts from the default length: load the state again to set the configured one.
+        held.stale = state.min_pin_length < self.min_pin_length;
         let old = {
             let mut last = self
                 .last_uv_retries
@@ -1070,7 +1078,7 @@ impl<K: CredentialKeyProvider> CredentialKeyProvider for SharedKeyProvider<K> {
 
 type ServiceAuthenticator<S, P, K> = Authenticator<PasslessCallbacks<S, P>, SharedKeyProvider<K>>;
 type BuildAuthenticator<S, P, K> =
-    Box<dyn Fn() -> Result<ServiceAuthenticator<S, P, K>> + Send + Sync>;
+    Box<dyn Fn(bool) -> Result<ServiceAuthenticator<S, P, K>> + Send + Sync>;
 
 /// Main authenticator service
 ///
@@ -1095,8 +1103,12 @@ pub struct AuthenticatorService<
     pin_restart_shown: bool,
     /// Storage backend (injected dependency)
     pub storage: Arc<Mutex<S>>,
-    /// The configured `security.always_uv` (advertised as the `alwaysUv` option).
+    /// Whether every request needs user verification (advertised as the `alwaysUv` option).
     always_uv: bool,
+    /// The configured `security.always_uv`.
+    configured_always_uv: bool,
+    /// `pin.enforcement = "required"`: a PIN that is set makes `always_uv` true.
+    pin_required: bool,
     /// Runtime feature gate for credential export/import.
     credential_backup_enabled: bool,
     /// False for TPM and other non-exportable key providers.
@@ -1206,6 +1218,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
                     storage: ps,
                     held: held_pin_state,
                     max_uv_retries: pin_config.max_uv_retries,
+                    min_pin_length: pin_config.min_length,
                     last_uv_retries: Mutex::new(None),
                 },
                 key_provider,
@@ -1242,15 +1255,19 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
     ) -> Result<Self> {
         let prompts = desktop_prompts();
         let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
+        let pin_required = pin_config.enforcement == PinEnforcement::Required;
         let build: BuildAuthenticator<S, P, _> = {
             let (storage, pin_storage) = (storage.clone(), pin_storage.clone());
             let (security_config, prompts) = (security_config.clone(), prompts.clone());
             let held_pin_state = held_pin_state.clone();
-            Box::new(move || {
+            Box::new(move |always_uv| {
                 Self::build_authenticator(
                     storage.clone(),
                     pin_storage.clone(),
-                    security_config.clone(),
+                    SecurityConfig {
+                        always_uv,
+                        ..security_config.clone()
+                    },
                     pin_config.clone(),
                     prompts.clone(),
                     held_pin_state.clone(),
@@ -1259,13 +1276,15 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         };
 
         let mut service = Self {
-            authenticator: build()?,
+            authenticator: build(security_config.always_uv)?,
             build,
             held_pin_state,
             pin_problem_shown: false,
             pin_restart_shown: false,
             storage,
             always_uv: security_config.always_uv,
+            configured_always_uv: security_config.always_uv,
+            pin_required,
             credential_backup_enabled: security_config.enable_credential_backup,
             credential_backup_supported: true,
             pending_backups: HashMap::new(),
@@ -1355,6 +1374,7 @@ impl<
                     storage: ps,
                     held: held_pin_state,
                     max_uv_retries: pin_config.max_uv_retries,
+                    min_pin_length: pin_config.min_length,
                     last_uv_retries: Mutex::new(None),
                 },
                 key_provider,
@@ -1396,16 +1416,20 @@ impl<
     ) -> Result<Self> {
         let prompts = desktop_prompts();
         let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
+        let pin_required = pin_config.enforcement == PinEnforcement::Required;
         let build: BuildAuthenticator<S, P, _> = {
             let (storage, pin_storage) = (storage.clone(), pin_storage.clone());
             let (security_config, prompts) = (security_config.clone(), prompts.clone());
             let held_pin_state = held_pin_state.clone();
             let key_provider = Arc::new(key_provider);
-            Box::new(move || {
+            Box::new(move |always_uv| {
                 Self::build_authenticator_with_key_provider(
                     storage.clone(),
                     pin_storage.clone(),
-                    security_config.clone(),
+                    SecurityConfig {
+                        always_uv,
+                        ..security_config.clone()
+                    },
                     pin_config.clone(),
                     SharedKeyProvider(key_provider.clone()),
                     prompts.clone(),
@@ -1415,13 +1439,15 @@ impl<
         };
 
         let mut service = Self {
-            authenticator: build()?,
+            authenticator: build(security_config.always_uv)?,
             build,
             held_pin_state,
             pin_problem_shown: false,
             pin_restart_shown: false,
             storage,
             always_uv: security_config.always_uv,
+            configured_always_uv: security_config.always_uv,
+            pin_required,
             credential_backup_enabled: false,
             credential_backup_supported: false,
             pending_backups: HashMap::new(),
@@ -1447,23 +1473,37 @@ impl<
             PinStateChange::None => {}
             PinStateChange::Refuse => return Ok(false),
             PinStateChange::Rebuild => {
-                let authenticator = (self.build)()?;
-                let held = lock_held_pin_state(&self.held_pin_state);
-                if held.state.is_none() || held.stale {
+                if !self.rebuild(self.always_uv)? {
                     return Ok(false);
                 }
-                self.authenticator = authenticator;
-                self.pin_restart_shown = false;
                 info!("The stored PIN state was read again");
             }
         }
 
         let pin_set = lock_held_pin_state(&self.held_pin_state).is_pin_set();
+        let always_uv = self.configured_always_uv || (self.pin_required && pin_set);
+        if always_uv != self.always_uv && !self.rebuild(always_uv)? {
+            return Ok(false);
+        }
         self.authenticator.set_built_in_uv_state(if pin_set {
             BuiltInUvState::SupportedNotConfigured
         } else {
             BuiltInUvState::Configured
         })?;
+        Ok(true)
+    }
+
+    /// Build soft-fido2 again. False when it did not get the stored PIN state: the old one stays, and
+    /// the next request tries again.
+    fn rebuild(&mut self, always_uv: bool) -> Result<bool> {
+        lock_held_pin_state(&self.held_pin_state).stale = true;
+        let authenticator = (self.build)(always_uv)?;
+        if lock_held_pin_state(&self.held_pin_state).stale {
+            return Ok(false);
+        }
+        self.authenticator = authenticator;
+        self.always_uv = always_uv;
+        self.pin_restart_shown = false;
         Ok(true)
     }
 
@@ -2561,6 +2601,7 @@ mod pin_state_tests {
             storage: Arc::new(Mutex::new(storage.clone())),
             held,
             max_uv_retries: 8,
+            min_pin_length: 4,
             last_uv_retries: Mutex::new(None),
         };
         use soft_fido2::PinStorageCallbacks;
@@ -2578,6 +2619,7 @@ mod pin_state_tests {
             storage: Arc::new(Mutex::new(storage.clone())),
             held: Arc::default(),
             max_uv_retries: 8,
+            min_pin_length: 4,
             last_uv_retries: Mutex::new(None),
         };
         wrapper.load_pin_state().unwrap();
@@ -2620,6 +2662,7 @@ mod pin_state_tests {
             storage: Arc::new(Mutex::new(LocalPinStorage::new(dir.path().to_path_buf()))),
             held: held.clone(),
             max_uv_retries: 8,
+            min_pin_length: 4,
             last_uv_retries: Mutex::new(None),
         };
         use soft_fido2::PinStorageCallbacks;
@@ -2804,6 +2847,7 @@ mod pin_state_tests {
             storage: Arc::new(Mutex::new(storage.clone())),
             held: Arc::default(),
             max_uv_retries: 8,
+            min_pin_length: 4,
             last_uv_retries: Mutex::new(None),
         };
         wrapper.load_pin_state().unwrap();
@@ -2876,8 +2920,16 @@ mod pin_state_tests {
 
     #[cfg(feature = "tpm")]
     impl Swtpm {
-        /// On `port`, and the control channel on the next one.
-        fn start(port: u16) -> Self {
+        /// On a free port, with the control channel on the next one.
+        fn start() -> (Self, u16) {
+            let bind = |port: u16| std::net::TcpListener::bind(("127.0.0.1", port));
+            let port = loop {
+                let free = bind(0).unwrap();
+                let port = free.local_addr().unwrap().port();
+                if port.checked_add(1).is_some_and(|next| bind(next).is_ok()) {
+                    break port;
+                }
+            };
             let state = tempfile::tempdir().unwrap();
             let process = std::process::Command::new("swtpm")
                 .args(["socket", "--tpm2", "--tpmstate"])
@@ -2887,10 +2939,11 @@ mod pin_state_tests {
                 .args(["--flags", "not-need-init,startup-clear"])
                 .spawn()
                 .expect("spawn swtpm");
-            Self {
+            let swtpm = Self {
                 process,
                 _state: state,
-            }
+            };
+            (swtpm, port)
         }
     }
 
@@ -2918,6 +2971,10 @@ mod pin_state_tests {
 
     /// Register a passkey that a sign-in may use without verification.
     fn register() -> Vec<u8> {
+        register_with(vec![("rk", true.into())])
+    }
+
+    fn register_with(options: Vec<(&str, ciborium::Value)>) -> Vec<u8> {
         let algorithm = cbor_map(vec![("alg", (-7).into()), ("type", "public-key".into())]);
         let user = cbor_map(vec![("id", vec![7u8; 16].into()), ("name", "me".into())]);
         cbor_request(
@@ -2928,7 +2985,7 @@ mod pin_state_tests {
                 (3, user),
                 (4, ciborium::Value::Array(vec![algorithm])),
                 (6, cbor_map(vec![("credProtect", 1.into())])),
-                (7, cbor_map(vec![("rk", true.into())])),
+                (7, cbor_map(options)),
             ],
         )
     }
@@ -2981,18 +3038,95 @@ mod pin_state_tests {
                     assert_eq!(response[0], 0x00, "{context}");
                 }
 
-                // With one, only where nobody asks to verify.
+                // With one, only where nobody asks to verify, and never when it is required.
                 assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
-                let response = answer(&mut service, &sign_in(false, None));
-                assert_eq!(response[0] == 0x00, !always_uv, "{context}");
-                let response = answer(&mut service, &sign_in(true, None));
-                assert_ne!(response[0], 0x00, "{context}");
-                let response = answer(&mut service, &register());
-                assert_ne!(response[0], 0x00, "{context}");
+                let click = !always_uv && enforcement != PinEnforcement::Required;
+                for (request, click) in [
+                    (sign_in(false, None), click),
+                    (sign_in(true, None), false),
+                    (register_with(Vec::new()), click),
+                    (register_with(vec![("rk", true.into())]), false),
+                    (register_with(vec![("uv", true.into())]), false),
+                ] {
+                    let response = answer(&mut service, &request);
+                    assert_eq!(response[0] == 0x00, click, "{context}: {request:02x?}");
+                }
+                // Platforms are told: alwaysUv in the options of getInfo.
+                let info = answer(&mut service, GET_INFO);
+                let told = [b"\x68alwaysUv".as_slice(), &[0xf4 + u8::from(!click)]].concat();
+                assert!(
+                    info.windows(told.len()).any(|part| part == told),
+                    "{context}"
+                );
+
                 let token = platform::pin_token(&mut service, "1234", 0x02, Some(RP_ID)).unwrap();
                 let response = answer(&mut service, &sign_in(false, Some(token)));
                 assert_eq!(response[0], 0x00, "{context}");
             }
+        }
+    }
+
+    #[test]
+    fn the_configured_minimum_length_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        with_pin(dir.path(), 8);
+        let stored = || LocalPinStorage::new(dir.path().to_path_buf()).load_pin_state();
+        let mut service = AuthenticatorService::with_pin_storage(
+            LocalStorageAdapter::new(dir.path().to_path_buf()).unwrap(),
+            Some(Arc::new(Mutex::new(LocalPinStorage::new(
+                dir.path().to_path_buf(),
+            )))),
+            SecurityConfig::default(),
+            PinConfig {
+                min_length: 6,
+                ..PinConfig::default()
+            },
+        )
+        .unwrap();
+        service.set_prompts(Accepting::default());
+
+        // A shorter one from before goes on working.
+        assert_eq!(use_pin(&mut service, "9999"), Ok(()));
+        assert_eq!(answer(&mut service, RESET), [0x00]);
+        for (pin, status) in [
+            ("12345", StatusCode::PinPolicyViolation as u8),
+            ("123456", 0),
+        ] {
+            assert_eq!(platform::set_pin(&mut service, pin), status, "{pin}");
+        }
+        assert_eq!(use_pin(&mut service, "123456"), Ok(()));
+        assert_eq!(stored().unwrap().min_pin_length, 4, "not stored");
+    }
+
+    /// Blocked without `pin.auto_lock_timeout`, which is set now. The wait starts with Passless.
+    #[test]
+    fn the_auto_lock_also_ends_an_older_block() {
+        for writable in [true, false] {
+            let storage = Breakable::new(PinState {
+                retries: 0,
+                ..pin_state("9999")
+            });
+            *storage.writable.lock().unwrap() = writable;
+            let dir = tempfile::tempdir().unwrap();
+            let mut service = AuthenticatorService::with_pin_storage(
+                LocalStorageAdapter::new(dir.path().to_path_buf()).unwrap(),
+                Some(Arc::new(Mutex::new(storage.clone()))),
+                SecurityConfig::default(),
+                PinConfig {
+                    auto_lock_timeout: 2,
+                    ..PinConfig::default()
+                },
+            )
+            .unwrap();
+            service.set_prompts(Accepting::default());
+
+            let blocked = Err(StatusCode::PinBlocked as u8);
+            assert_eq!(use_pin(&mut service, "9999"), blocked, "{writable}");
+            let saved = storage.state.lock().unwrap().locked_until;
+            assert_eq!(saved.is_some(), writable);
+            *storage.writable.lock().unwrap() = true;
+            std::thread::sleep(Duration::from_millis(2_100));
+            assert_eq!(use_pin(&mut service, "9999"), Ok(()), "{writable}");
         }
     }
 
@@ -3107,8 +3241,7 @@ mod pin_state_tests {
         use crate::pin_storage::TpmPinStorage;
         use crate::storage::TpmStorageAdapter;
 
-        let port = 25_146;
-        let _swtpm = Swtpm::start(port);
+        let (_swtpm, port) = Swtpm::start();
         let tcti = || Some(format!("swtpm:host=127.0.0.1,port={port}"));
         let dir = tempfile::Builder::new()
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -3132,8 +3265,7 @@ mod pin_state_tests {
     fn the_tpm_state_is_followed_and_reset() {
         use crate::pin_storage::TpmPinStorage;
 
-        let server = 25_144;
-        let _swtpm = Swtpm::start(server);
+        let (_swtpm, server) = Swtpm::start();
         let storage_in = |dir: &Path| {
             TpmPinStorage::new(
                 dir.to_path_buf(),
@@ -4137,6 +4269,7 @@ cat > "$output"
             storage: Arc::new(Mutex::new(pin_storage)),
             held: Arc::default(),
             max_uv_retries: 5,
+            min_pin_length: 4,
             last_uv_retries: Mutex::new(None),
         };
 
@@ -4169,6 +4302,7 @@ cat > "$output"
             storage: Arc::new(Mutex::new(pin_storage)),
             held: Arc::default(),
             max_uv_retries: 8,
+            min_pin_length: 4,
             last_uv_retries: Mutex::new(None),
         };
         wrapper_high.load_pin_state().expect("Load should succeed");
@@ -4183,6 +4317,7 @@ cat > "$output"
             storage: Arc::new(Mutex::new(pin_storage2)),
             held: Arc::default(),
             max_uv_retries: 3,
+            min_pin_length: 4,
             last_uv_retries: Mutex::new(None),
         };
 
@@ -4250,6 +4385,7 @@ cat > "$output"
             storage: Arc::new(Mutex::new(pin_storage)),
             held: Arc::default(),
             max_uv_retries: 8,
+            min_pin_length: 4,
             last_uv_retries: Mutex::new(None),
         };
 
@@ -4314,6 +4450,7 @@ cat > "$output"
             storage: Arc::new(Mutex::new(pin_storage)),
             held: Arc::default(),
             max_uv_retries: 8,
+            min_pin_length: 4,
             last_uv_retries: Mutex::new(None),
         };
 
