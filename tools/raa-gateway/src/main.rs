@@ -21,7 +21,7 @@ use raa_gateway::files::{open_files, raise_limit, restore_limit};
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
 use raa_gateway::navigation::{LOOKUPS, PrivateSite};
-use raa_gateway::peer::{Members, PeerTls, Peers};
+use raa_gateway::peer::{DEFAULT_REACH, Members, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
@@ -382,6 +382,7 @@ fn peers(resolved: &Resolved, handle_keys: &EnvKeys) -> Result<(Handles, Option<
                 members: Members::Name(settings.service.clone()),
                 tls: PeerTls::load(settings.files.clone(), &settings.service)?,
                 reload: DEFAULT_RELOAD,
+                reach: DEFAULT_REACH,
                 forwards: Arc::default(),
             })
         })

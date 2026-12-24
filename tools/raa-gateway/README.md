@@ -205,6 +205,10 @@ several gateways are meant for `[[oidc]]` users with passkeys in Vault.
   a result with `isError`, otherwise a JSON-RPC error. It is never sent again, as a click may have been carried out. A
   gateway that is gone without a word is noticed within 20 seconds. The audit has `result_unknown` for it on the gateway that
   got the request.
+- **A new gateway** is ready ([`/readyz`](#http-behaviour)) only when it has reached all the others once, since a client gives up
+  a session whose owner cannot be reached. In Kubernetes a `NetworkPolicy` may let it through only after some seconds. It
+  waits for 15 seconds at most, then logs which ones are missing and is ready without them. The first gateway also waits
+  that long if the name has no address yet. What becomes of the others later does not count.
 - What a gateway gets from another one it never sends on.
 - **503** means that nothing was started, and that the client may try again: the gateway, or the session's owner, has too
   many requests, or the user has too many or too large ones at once. A user can have 8 times `max_sessions_per_token` requests
@@ -419,9 +423,9 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   header is treated as `2025-03-26`, as the specification says.
 - `GET /healthz` gets 200 while the gateway runs. `GET /readyz` gets 200 when it can serve agents and 503
   otherwise, without saying why: the log does. Ready means that the passless daemon answers and that the keys of
-  one `[[oidc]]` provider were fetched once, and that the gateway is not [stopping](#stopping). The keys of all are
-  fetched at start, and retried until then: the log names the providers that do not answer. While the
-  token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
+  one `[[oidc]]` provider were fetched once, that a new gateway has reached [the others](#several-gateways) or has tried for
+  15 seconds, and that it is not [stopping](#stopping). The keys of all are fetched at start, and retried until then: the
+  log names the providers that do not answer. While the token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
   asked every 5 seconds: `/readyz` changes at once if nobody listens on its socket, and after 90 seconds without an
   answer. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
   looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.

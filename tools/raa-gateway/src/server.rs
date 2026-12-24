@@ -605,7 +605,17 @@ pub async fn serve(
     let oidc = gateway.config.oidc.clone();
     let keys = tokio::spawn(async move { oidc.fetch_first_keys().await });
     let watched = gateway.clone();
-    let watcher = tokio::spawn(async move { watched.readiness.watch(&watched.config).await });
+    let watcher = tokio::spawn(async move {
+        let (config, readiness) = (&watched.config, &watched.readiness);
+        let reach = async {
+            if let (Some(others), Some(peers)) = (&watched.others, &config.peers) {
+                let reached = others.reach(peers.reach);
+                readiness.wait_for_peers(&config.oidc, reached).await;
+            }
+        };
+        // In this order: it is not ready before it knows what to wait for.
+        tokio::join!(biased; reach, readiness.watch(config));
+    });
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(readyz))

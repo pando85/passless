@@ -31,6 +31,7 @@ use raa_gateway::token::{Credential, Principal, TokenFile};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::{Value, json};
+use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, oneshot};
@@ -216,6 +217,8 @@ struct Options {
     signed_by: Option<Ca>,
     drain: Option<Drain>,
     cut: Arc<Notify>,
+    /// Without it, a gateway makes no connections that the test does not cause.
+    reach: Duration,
 }
 
 /// `limit` and `idle` in milliseconds.
@@ -304,6 +307,7 @@ impl Group {
                 members: Members::Fixed(self.members.clone()),
                 tls: PeerTls::load(files.clone(), NAME).unwrap(),
                 reload: Duration::from_millis(50),
+                reach: options.reach,
                 forwards: forwards.clone(),
             }),
             drain: options.drain,
@@ -369,6 +373,7 @@ impl Group {
             members: Members::Fixed(self.members.clone()),
             tls: PeerTls::load(self.ca.write(dir.path()), NAME).unwrap(),
             reload: Duration::from_secs(60),
+            reach: Duration::ZERO,
             forwards: Arc::default(),
         };
         let limits = limits(1, 1);
@@ -2227,6 +2232,61 @@ async fn a_request_without_its_client_is_counted_once() {
     for gateway in [gateway, owner] {
         gateway.stop().await;
     }
+}
+
+/// Whether this gateway is ready, which also needs a daemon ([`answer_as_daemon`]).
+async fn is_ready(gateway: &Gateway) -> bool {
+    let stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let answer = exchange(stream, "GET", "/readyz", &[], None).await.unwrap();
+    assert!([200, 503].contains(&answer.status), "{}", answer.body);
+    answer.status == 200
+}
+
+/// Hang up on whoever connects, which counts as an answer.
+fn answer_as_daemon(gateway: &Gateway) {
+    let socket = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+    let path = gateway.dir.path().join("admin.sock");
+    socket.bind(&SockAddr::unix(path).unwrap()).unwrap();
+    socket.listen(4).unwrap();
+    std::thread::spawn(move || while socket.accept().is_ok() {});
+}
+
+/// Clients would lose the sessions of a gateway that this one cannot reach yet. Later it does not matter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_gateway_is_ready_when_it_has_reached_the_others() {
+    let group = Group::new(2).await;
+    let options = |reach| Options {
+        reach: Duration::from_secs(reach),
+        ..Options::default()
+    };
+    let new = group.start_with(0, options(600)).await;
+    answer_as_daemon(&new);
+    // Longer than it takes to see the daemon.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(!is_ready(&new).await);
+    // It serves all the same.
+    new.open().await;
+    let other = group.start(1).await;
+    let becomes_ready = async |gateway: &Gateway| {
+        let started = std::time::Instant::now();
+        while !is_ready(gateway).await {
+            assert!(started.elapsed() < Duration::from_secs(20), "never ready");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        started.elapsed()
+    };
+    becomes_ready(&new).await;
+    other.stop().await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(is_ready(&new).await);
+    new.stop().await;
+
+    // One that is gone does not hold it up for ever.
+    let alone = group.start_with(1, options(8)).await;
+    answer_as_daemon(&alone);
+    let took = becomes_ready(&alone).await;
+    assert!(took > Duration::from_secs(6), "{took:?}");
+    alone.stop().await;
 }
 
 /// A gateway that drains keeps its sessions while they are used, and new ones start elsewhere.

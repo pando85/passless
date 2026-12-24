@@ -89,6 +89,8 @@ const KEEPALIVE: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
+/// For [`Peers::reach`].
+pub const DEFAULT_REACH: Duration = Duration::from_secs(15);
 /// No certificate is followed further than this: 100 years.
 const MAX_VALIDITY: u64 = 100 * 365 * 24 * 60 * 60;
 
@@ -101,6 +103,9 @@ pub struct Peers {
     pub tls: PeerTls,
     /// How often the certificate files are looked at.
     pub reload: Duration,
+    /// How long the gateway may take at its start to reach the others, before it is ready without them;
+    /// 0: it does not try.
+    pub reach: Duration,
     pub forwards: Arc<Forwards>,
 }
 
