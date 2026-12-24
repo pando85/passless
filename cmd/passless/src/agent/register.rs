@@ -927,6 +927,12 @@ impl RegisterHandler {
                 )
             })?;
 
+        // Sites compare the flag for backup eligibility in every sign-in with the one they see here,
+        // so both come from the stored state.
+        let backup_state = new_credential_backup_state(
+            self.security_config.enable_credential_backup,
+            &self.key_provider.provider_id(),
+        );
         let authenticator_data = build_authenticator_data_for_registration(
             normalized_rp,
             &credential_id,
@@ -935,6 +941,7 @@ impl RegisterHandler {
             // (ADR 0014 section 7).
             true,
             true,
+            backup_state.flags(),
         );
 
         let client_data_json = build_client_data_json_for_registration(
@@ -974,10 +981,7 @@ impl RegisterHandler {
             key: generated.key,
             created: now_ms,
             discoverable: true,
-            backup_state: new_credential_backup_state(
-                self.security_config.enable_credential_backup,
-                &self.key_provider.provider_id(),
-            ),
+            backup_state,
             extensions: soft_fido2::Extensions::default(),
         };
 
@@ -1071,13 +1075,14 @@ fn build_authenticator_data_for_registration(
     cose_public_key: &[u8],
     up: bool,
     uv: bool,
+    backup_flags: u8,
 ) -> Vec<u8> {
     let mut auth_data = Vec::with_capacity(37 + credential_id.len() + cose_public_key.len());
 
     let rp_id_hash = Sha256::digest(rp_id.as_bytes());
     auth_data.extend_from_slice(&rp_id_hash);
 
-    let mut flags = 0x40;
+    let mut flags = 0x40 | backup_flags;
     if up {
         flags |= 0x01;
     }
@@ -1162,7 +1167,7 @@ fn build_attestation_object(auth_data: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use passless_core::metrics::{self, OperationResult, StorageResult};
@@ -1512,7 +1517,7 @@ mod tests {
         let cose_key = vec![0xBB; 20];
 
         let auth_data =
-            build_authenticator_data_for_registration(rp_id, &cred_id, &cose_key, true, false);
+            build_authenticator_data_for_registration(rp_id, &cred_id, &cose_key, true, false, 0);
 
         assert_eq!(auth_data[32], 0x41);
         assert_eq!(&auth_data[33..37], &0u32.to_be_bytes());
@@ -1527,7 +1532,7 @@ mod tests {
     fn test_build_authenticator_data_rp_id_hash() {
         let rp_id = "example.com";
         let auth_data =
-            build_authenticator_data_for_registration(rp_id, &[0; 10], &[0; 10], true, false);
+            build_authenticator_data_for_registration(rp_id, &[0; 10], &[0; 10], true, false, 0);
 
         let mut hasher = Sha256::new();
         hasher.update(rp_id.as_bytes());
@@ -2513,6 +2518,20 @@ mod tests {
         }
     }
 
+    /// The flags that the site gets when an agent registers a passkey, and the store with it.
+    pub(crate) fn register_with_backup(
+        key_provider: Arc<dyn CredentialKeyProvider + Send + Sync>,
+        enable_credential_backup: bool,
+    ) -> (u8, Arc<Mutex<Box<dyn CredentialStorage>>>) {
+        let f = RegisterTestFixture::new();
+        let mut handler = f.make_handler();
+        handler.key_provider = key_provider;
+        handler.security_config.enable_credential_backup = enable_credential_backup;
+        let response = handler.register(&f.make_ctx(), &f.make_req()).unwrap();
+        let authenticator_data = b64u_decode(&response.authenticator_data_b64u).unwrap();
+        (authenticator_data[32], f.storage.clone())
+    }
+
     #[cfg(feature = "tpm")]
     #[test]
     fn device_bound_passkeys_are_not_backup_eligible() {
@@ -2527,13 +2546,9 @@ mod tests {
             ),
         ];
         for (key_provider, expected) in providers {
-            let f = RegisterTestFixture::new();
-            let mut handler = f.make_handler();
-            handler.key_provider = key_provider;
-            handler.security_config.enable_credential_backup = true;
-            handler.register(&f.make_ctx(), &f.make_req()).unwrap();
-            let stored = f
-                .storage
+            let (flags, storage) = register_with_backup(key_provider, true);
+            assert_eq!(flags & 0x18, expected.flags());
+            let stored = storage
                 .lock()
                 .unwrap()
                 .read_first(crate::storage::CredentialFilter::None)
