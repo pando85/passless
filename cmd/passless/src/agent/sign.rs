@@ -13,7 +13,7 @@ use passless_core::agent::protocol::{
     SignAssertionRequest, SignAssertionResponse,
 };
 use passless_core::agent::{CredentialRef, ProfileId, RuleAction, RuleIdentity};
-use passless_core::config::SecurityConfig;
+use passless_core::config::{SecurityConfig, SignatureCounter};
 use passless_core::metrics::StorageOperation;
 
 use super::account_selection::AccountSelections;
@@ -33,7 +33,7 @@ use super::session::{
     ClaimGuard, ClaimRejection, JoinResult, ReplayKey, SessionInvalid, ceremony_deadline,
 };
 
-use crate::storage::CredentialStorage;
+use crate::storage::{CredentialStorage, lowest_counter};
 
 use soft_fido2::CredentialKeyProvider;
 
@@ -2242,12 +2242,13 @@ impl SignHandler {
         // 10. Key use: persist the counter, release storage, then sign. The browser lease is
         //     activated by the caller after the operation lock is released (review H1).
         //     The store chooses the counter: another writer may have counted since `cred` was read.
-        let new_sign_count = if self.security_config.constant_signature_counter
-            || !cred.discoverable
-        {
+        let mode = self.security_config.signature_counter_mode();
+        let new_sign_count = if mode == SignatureCounter::Constant || !cred.discoverable {
             0
         } else {
-            let counted = metrics.storage(StorageOperation::Count, || storage.next_counter(&cred));
+            let counted = metrics.storage(StorageOperation::Count, || {
+                storage.next_counter(&cred, lowest_counter(mode))
+            });
             counted.map_err(|_| {
                 self.record_policy_deny(target, PolicyDenyReason::CounterPersistenceFailure);
                 ProtocolError::new(
@@ -3192,7 +3193,7 @@ pub(crate) mod tests {
             AgentConfig, AgentMode, AgentProfileConfig, AgentRpRule, BrowserScope,
             CredentialSelection, GrantSource,
         };
-        use passless_core::config::SecurityConfig;
+        use passless_core::config::{SecurityConfig, SignatureCounter};
         use soft_fido2::{
             CredentialBackupState, CredentialKey, CredentialKeyError, CredentialKeyProviderId,
             GeneratedCredentialKey, RelyingParty, SoftwareCredentialKeyProvider, User,
@@ -3391,9 +3392,11 @@ pub(crate) mod tests {
             fn next_counter(
                 &mut self,
                 credential: &soft_fido2::Credential,
+                at_least: u32,
             ) -> soft_fido2::Result<u32> {
                 let mut updated = credential.clone();
                 updated.sign_count += self.taken.load(Ordering::Acquire) + 1;
+                updated.sign_count = updated.sign_count.max(at_least);
                 self.write(crate::storage::credential_ref(&updated))?;
                 Ok(updated.sign_count)
             }
@@ -3593,6 +3596,7 @@ pub(crate) mod tests {
                     encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
+                    signature_counter: SignatureCounter::Increment,
                     constant_signature_counter: constant_counter,
                     enable_p384: false,
                     enable_ml_dsa: false,
@@ -4021,7 +4025,7 @@ pub(crate) mod tests {
         use passless_core::agent::{
             AgentProfileConfig, AgentRpRule, CredentialSelection, GrantSource,
         };
-        use passless_core::config::SecurityConfig;
+        use passless_core::config::{SecurityConfig, SignatureCounter};
         use passless_core::metrics::{CeremonyAction, OperationResult, StorageResult};
 
         use soft_fido2::{
@@ -4270,6 +4274,7 @@ pub(crate) mod tests {
                     encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
+                    signature_counter: SignatureCounter::Increment,
                     constant_signature_counter: true,
                     enable_p384: false,
                     enable_ml_dsa: false,
@@ -7010,6 +7015,47 @@ pub(crate) mod tests {
             assert!(
                 records_of_kind(&events, "policy.deny").is_empty(),
                 "a success writes no refusal"
+            );
+        }
+
+        #[test]
+        fn an_agent_signs_the_clock_unless_the_counter_is_constant() {
+            let clock = crate::storage::test_clock::Clock::at(5_000);
+            let mut f = AuditTestFixture::default_allow();
+            f.security_config.signature_counter = SignatureCounter::Clock;
+            for (now, constant, expected) in [
+                (5_000, false, 5_000u32),
+                (5_000, false, 5_001),
+                (100, false, 5_002),
+                (6_000, false, 6_000),
+                (7_000, true, 0),
+            ] {
+                clock.set(now);
+                f.security_config.constant_signature_counter = constant;
+                let writes = get_write_counting_storage(&f.storage).writes();
+                let response = f.make_handler().sign(&f.make_ctx(), &f.make_req()).unwrap();
+                let PrincipalResponse::SignAssertionResult(response) = response else {
+                    panic!("expected SignAssertionResult");
+                };
+                let auth_data = super::b64u_decode(&response.authenticator_data_b64u).unwrap();
+                assert_eq!(auth_data[33..37], expected.to_be_bytes());
+                let written = get_write_counting_storage(&f.storage).writes() - writes;
+                assert_eq!(written, u64::from(!constant));
+            }
+            let events = read_audit_events(&f.audit_dir);
+            let counters: Vec<_> = records_of_kind(&events, "operation.terminal")
+                .iter()
+                .map(|r| [&r["counter_before"], &r["counter_after"]].map(|c| c.as_u64().unwrap()))
+                .collect();
+            assert_eq!(
+                counters,
+                [
+                    [0, 5_000],
+                    [5_000, 5_001],
+                    [5_001, 5_002],
+                    [5_002, 6_000],
+                    [6_000, 0]
+                ]
             );
         }
 

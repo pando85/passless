@@ -229,10 +229,11 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
   restore from, and review unexpected commits (the container's author is `RAA_PASS_GIT_USER_NAME`).
 - **Using the store from your machine at the same time.** Every sign-in rewrites the passkey's file
   with the next signature counter, as one commit and push; passless pulls before writes and at most
-  every 2 seconds before reads, so each side signs with the other's latest counter.
-  - Run a passless with that pull-before-read behaviour on your machine too (the same version or
-    later). Otherwise its next sign-in after one by the container reuses a counter, and the site
-    refuses it.
+  every 2 seconds before reads. Counters follow the clock, so a sign-in also works before the other
+  side's last one has arrived.
+  - Your machine needs the same: a passless with [counters from the clock](../SIGNATURE_COUNTER.md)
+    and the right time. Otherwise its next sign-in after one by the container can have a lower
+    counter, and a site that checks it refuses the sign-in.
   - Writes on both sides in the same second race: one push is refused, and that side's next pull
     merges. The container merges with `-X theirs` (the remote's file wins a conflict). Set the same
     on your clone, or git stops at "divergent branches" until you merge by hand:
@@ -240,9 +241,10 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
     `git -C ~/.password-store config branch.main.mergeOptions "-X theirs"` (with your branch).
   - A passkey deleted on one side while the other signs with it comes back: the merge keeps the
     modified file. Delete it again once the container is idle.
-  - Nothing is lost or corrupted (each passkey is its own file, written atomically), but a racing
-    sign-in can still reuse a counter; signing in again fixes it. A failed pull or push is logged
-    and retried with the next write; an unreachable remote adds up to 10 seconds to a sign-in.
+  - Nothing is lost or corrupted (each passkey is its own file, written atomically), but two
+    sign-ins in the same second can still use the same counter; signing in again fixes it. A failed
+    pull or push is logged and retried with the next write; an unreachable remote adds up to 10
+    seconds to a sign-in.
 
 ## Known limitations
 

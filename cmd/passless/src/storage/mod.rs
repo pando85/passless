@@ -23,10 +23,13 @@ pub use rp_id::ValidatedRpId;
 #[cfg(feature = "tpm")]
 pub use tpm::TpmStorageAdapter;
 
+use passless_core::config::SignatureCounter;
+
 use soft_fido2::Result;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::warn;
 
@@ -122,9 +125,70 @@ pub(crate) fn credential_ref(credential: &soft_fido2::Credential) -> soft_fido2:
     }
 }
 
-/// The signature counter that follows `counter`: the one rule for every backend.
-fn following_counter(counter: u32) -> u32 {
-    counter.saturating_add(1)
+/// The signature counter that follows `counter`: the one rule for every backend. `at_least` comes
+/// from [`lowest_counter`].
+fn following_counter(counter: u32, at_least: u32) -> u32 {
+    counter.saturating_add(1).max(at_least)
+}
+
+/// The lowest signature counter that a sign-in may use now. With the clock, two copies of a passkey
+/// that do not know of each other both count upwards.
+pub fn lowest_counter(mode: SignatureCounter) -> u32 {
+    match mode {
+        SignatureCounter::Clock => u32::try_from(unix_seconds()).unwrap_or(u32::MAX),
+        SignatureCounter::Increment | SignatureCounter::Constant => 0,
+    }
+}
+
+/// `counter` for soft-fido2, which signs and stores one more than it reads: that is then
+/// [`following_counter`].
+pub fn counter_to_increment(counter: u32, at_least: u32) -> u32 {
+    counter.max(at_least.saturating_sub(1))
+}
+
+fn unix_seconds() -> u64 {
+    #[cfg(test)]
+    if let Some(seconds) = test_clock::now() {
+        return seconds;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// A clock for the signature counters of the current test thread.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// Replaces the clock on this thread while alive.
+    pub(crate) struct Clock(());
+
+    impl Clock {
+        pub(crate) fn at(seconds: u64) -> Self {
+            let clock = Self(());
+            clock.set(seconds);
+            clock
+        }
+
+        pub(crate) fn set(&self, seconds: u64) {
+            NOW.set(Some(seconds));
+        }
+    }
+
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            NOW.set(None);
+        }
+    }
+
+    pub(super) fn now() -> Option<u64> {
+        NOW.get()
+    }
 }
 
 /// Why the file of a credential did not open. Only a file that is gone is a credential that does not
@@ -153,16 +217,16 @@ pub trait CredentialStorage: Send + Sync {
     fn write(&mut self, cred: soft_fido2::CredentialRef) -> Result<()>;
 
     /// Store the next signature counter of `credential`, which was read from this store, and return
-    /// it: the counter to sign with.
+    /// it: the counter to sign with. It is not below `at_least`, see [`lowest_counter`].
     ///
     /// A backend that others write to at the same time overrides this. The counter it returns can be
     /// more than one above the counter of `credential`. It must fail if anything else of the
     /// credential changed since, or if it cannot tell whether the counter was stored.
     // Agent sign-ins only: soft-fido2 counts for the human path and calls `write`.
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
-    fn next_counter(&mut self, credential: &soft_fido2::Credential) -> Result<u32> {
+    fn next_counter(&mut self, credential: &soft_fido2::Credential, at_least: u32) -> Result<u32> {
         let mut updated = credential.clone();
-        updated.sign_count = following_counter(credential.sign_count);
+        updated.sign_count = following_counter(credential.sign_count, at_least);
         self.write(credential_ref(&updated))?;
         Ok(updated.sign_count)
     }
@@ -307,8 +371,8 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
         (**self).write(cred)
     }
 
-    fn next_counter(&mut self, credential: &soft_fido2::Credential) -> Result<u32> {
-        (**self).next_counter(credential)
+    fn next_counter(&mut self, credential: &soft_fido2::Credential, at_least: u32) -> Result<u32> {
+        (**self).next_counter(credential, at_least)
     }
 
     fn delete(&mut self, id: &[u8]) -> Result<()> {
@@ -375,13 +439,54 @@ mod tests {
         for expected in [7, 8] {
             let read = store.read(&original.id).unwrap();
             assert_eq!(
-                CredentialStorage::next_counter(&mut store, &read).unwrap(),
+                CredentialStorage::next_counter(&mut store, &read, 0).unwrap(),
                 expected
             );
         }
         let stored = store.read(&original.id).unwrap();
         original.sign_count = 8;
         assert!(Credential::from_soft_fido2(&stored) == Credential::from_soft_fido2(&original));
-        assert_eq!(following_counter(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn a_counter_follows_the_clock_and_never_goes_down() {
+        let clock = test_clock::Clock::at(1_000);
+        assert_eq!(lowest_counter(SignatureCounter::Clock), 1_000);
+        assert_eq!(lowest_counter(SignatureCounter::Increment), 0);
+        for seconds in [u64::from(u32::MAX), 1 << 32, (1 << 32) + 5, u64::MAX] {
+            clock.set(seconds);
+            assert_eq!(lowest_counter(SignatureCounter::Clock), u32::MAX);
+        }
+        drop(clock);
+        assert!(lowest_counter(SignatureCounter::Clock) > 1_700_000_000);
+
+        let edges = [0, 1, 999, 1_000, 1_001, u32::MAX - 1, u32::MAX];
+        for counter in edges {
+            for at_least in edges {
+                let next = following_counter(counter, at_least);
+                assert!(next > counter || next == u32::MAX, "{counter}, {at_least}");
+                assert!(next >= at_least);
+                // soft-fido2 adds one to what it reads: the same rule.
+                let read = counter_to_increment(counter, at_least);
+                assert_eq!(read.saturating_add(1), next.max(1), "{counter}, {at_least}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_boxed_store_counts_from_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStorageAdapter::new(dir.path().to_path_buf()).unwrap();
+        let mut store: Box<dyn CredentialStorage> = Box::new(store);
+        let original = local::tests::credential(1);
+        store.write(credential_ref(&original)).unwrap();
+        for (now, expected) in [(1_000, 1_000), (1_000, 1_001), (400, 1_002), (2_000, 2_000)] {
+            let read = store.read(&original.id).unwrap();
+            assert_eq!(
+                CredentialStorage::next_counter(&mut store, &read, now).unwrap(),
+                expected
+            );
+            assert_eq!(store.read(&original.id).unwrap().sign_count, expected);
+        }
     }
 }

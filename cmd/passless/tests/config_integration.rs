@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use tempfile::tempdir;
 
+use passless_core::config::SignatureCounter;
 use passless_core::{AppConfig, Args, BackendConfig};
 
 fn write_config(dir: &std::path::Path, content: &str) -> PathBuf {
@@ -33,6 +34,46 @@ fn valid_minimal_toml_loads_with_defaults() {
     assert_eq!(config.pass.availability, "standard");
     assert!(config.security.always_uv);
     assert_eq!(config.pin.min_length, 4);
+}
+
+#[test]
+fn the_signature_counter_follows_the_clock_unless_configured() {
+    let dir = tempdir().unwrap();
+    for (security, expected) in [
+        ("", SignatureCounter::Clock),
+        ("signature_counter = \"clock\"", SignatureCounter::Clock),
+        (
+            "signature_counter = \"increment\"",
+            SignatureCounter::Increment,
+        ),
+        (
+            "signature_counter = \"constant\"",
+            SignatureCounter::Constant,
+        ),
+        (
+            "constant_signature_counter = false",
+            SignatureCounter::Clock,
+        ),
+        // Configurations from before `signature_counter`, and one that has both.
+        (
+            "constant_signature_counter = true",
+            SignatureCounter::Constant,
+        ),
+        (
+            "constant_signature_counter = true\nsignature_counter = \"clock\"",
+            SignatureCounter::Constant,
+        ),
+    ] {
+        let path = write_config(dir.path(), &format!("[security]\n{security}\n"));
+        let config = load_from_file(&path).unwrap();
+        assert_eq!(
+            config.security.signature_counter_mode(),
+            expected,
+            "{security}"
+        );
+    }
+    let path = write_config(dir.path(), "[security]\nsignature_counter = \"random\"\n");
+    assert!(load_from_file(&path).is_err());
 }
 
 #[test]

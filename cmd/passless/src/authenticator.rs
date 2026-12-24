@@ -11,10 +11,13 @@ use crate::credential_protection::{
 use crate::human_prompts::{PromptHandle, desktop_prompts, lock_prompts};
 use crate::notification::NotificationResult;
 use crate::pin_storage::{PinStorage, lock_pin_storage};
-use crate::storage::{CredentialFilter, CredentialStorage, credential_ref, lock_shared_storage};
+use crate::storage::{
+    CredentialFilter, CredentialStorage, counter_to_increment, credential_ref, lock_shared_storage,
+    lowest_counter,
+};
 use crate::util::shell_quote;
 
-use passless_core::config::{PinConfig, PinEnforcement, SecurityConfig};
+use passless_core::config::{PinConfig, PinEnforcement, SecurityConfig, SignatureCounter};
 
 use soft_fido2::{
     Authenticator, AuthenticatorCallbacks, AuthenticatorConfig, AuthenticatorOptions,
@@ -414,6 +417,12 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
             prompts,
         }
     }
+
+    /// soft-fido2 signs and stores one more than the counter it reads.
+    fn raise_counter(&self, credential: &mut Credential) {
+        let at_least = lowest_counter(self.security_config.signature_counter_mode());
+        credential.sign_count = counter_to_increment(credential.sign_count, at_least);
+    }
 }
 
 /// Thread-local stand-in for the desktop prompts, so unit tests can drive full CTAP ceremonies
@@ -696,8 +705,9 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
         let mut storage = lock_shared_storage(&self.storage);
 
         match storage.read(cred_id) {
-            Ok(cred) => {
+            Ok(mut cred) => {
                 debug!("Credential found");
+                self.raise_counter(&mut cred);
                 Ok(Some(cred))
             }
             Err(soft_fido2::Error::DoesNotExist) => {
@@ -748,6 +758,10 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             Err(_) => {
                 debug!("No credentials returned for requested RP");
             }
+        }
+
+        for cred in &mut credentials {
+            self.raise_counter(cred);
         }
 
         info!("Total credentials found: {}", credentials.len());
@@ -893,7 +907,9 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             .max_credentials(100)
             .extensions(vec!["credProtect".to_string()])
             .firmware_version(*VERSION)
-            .constant_sign_count(security_config.constant_signature_counter)
+            .constant_sign_count(
+                security_config.signature_counter_mode() == SignatureCounter::Constant,
+            )
             .default_credential_backup_state(if security_config.enable_credential_backup {
                 CredentialBackupState::Eligible
             } else {
@@ -1033,7 +1049,9 @@ impl<
             .max_credentials(100)
             .extensions(vec!["credProtect".to_string()])
             .firmware_version(*VERSION)
-            .constant_sign_count(security_config.constant_signature_counter)
+            .constant_sign_count(
+                security_config.signature_counter_mode() == SignatureCounter::Constant,
+            )
             .default_credential_backup_state(if security_config.enable_credential_backup {
                 CredentialBackupState::Eligible
             } else {
@@ -2124,6 +2142,7 @@ mod tests {
             encryption_previous_key_file: String::new(),
             check_mlock: false,
             disable_core_dumps: false,
+            signature_counter: SignatureCounter::Clock,
             constant_signature_counter: false,
             enable_p384: false,
             enable_ml_dsa: false,
@@ -3177,6 +3196,62 @@ mod tests {
         assert_eq!(stored_level(&service, &ssh_b.id), Some(1));
     }
 
+    /// soft-fido2 writes back what it read, so a rename stores a counter just below the clock. The next
+    /// sign-in is above it, even in the same second.
+    #[test]
+    fn a_rename_never_lowers_the_signature_counter() {
+        use crate::credential_protection::test_support::test_credential;
+        use crate::storage::test_clock::Clock;
+
+        use soft_fido2_ctap::cbor::{MapBuilder, Value, encode};
+
+        let _clock = Clock::at(1_000);
+        for (before, after) in [(41, 999), (5_000, 5_000)] {
+            let mut credential = test_credential(1, "example.com", Some(1));
+            credential.sign_count = before;
+            let (mut service, _dir) = cred_protect_service(std::slice::from_ref(&credential), true);
+            let token = platform::pin_token(&mut service, platform::PIN, CM_PERMISSION, None)
+                .expect("PIN token");
+            let text = |text: &str| Value::Text(text.to_string());
+            let params = Value::Map(vec![
+                (
+                    Value::Integer(2),
+                    Value::Map(vec![
+                        (text("id"), Value::Bytes(credential.id.clone())),
+                        (text("type"), text("public-key")),
+                    ]),
+                ),
+                (
+                    Value::Integer(3),
+                    Value::Map(vec![
+                        (text("id"), Value::Bytes(credential.user.id.clone())),
+                        (text("name"), text("renamed")),
+                    ]),
+                ),
+            ]);
+            let mut signed = vec![0x07];
+            signed.extend(encode(&params).expect("parameters"));
+            let mut request = vec![0x0a];
+            request.extend(
+                MapBuilder::new()
+                    .insert(1, 0x07u8)
+                    .and_then(|b| b.insert(2, &params))
+                    .and_then(|b| b.insert(3, 2u8))
+                    .and_then(|b| b.insert_bytes(4, &platform::authenticate(&token, &signed)))
+                    .and_then(|b| b.build())
+                    .expect("updateUserInformation"),
+            );
+            let mut response = Vec::new();
+            service.handle(&request, &mut response).expect("handle");
+            assert_eq!(response.first(), Some(&0x00), "status {response:02x?}");
+            let mut storage = lock_shared_storage(&service.storage);
+            let stored = storage.read(&credential.id).expect("read");
+            assert_eq!(stored.user.name.as_deref(), Some("renamed"));
+            assert_eq!(stored.sign_count, after);
+            assert!(storage.next_counter(&stored, 1_000).expect("sign-in") >= 1_000);
+        }
+    }
+
     #[test]
     fn test_set_cred_protect_rejects_requests_without_valid_authorization() {
         use crate::credential_protection::test_support::test_credential;
@@ -4165,6 +4240,229 @@ mod tests {
 /// without the client asking for it (soft-fido2 before 0.18 defaulted to level 3 after UV). An OpenSSH GetAssertion (`up` only, no `uv`, allowList with
 /// the key handle) must still sign with them after `always_uv = false`, without changing any other
 /// answer and without revealing which RPs hold protected credentials.
+/// Sign-ins of the human authenticator through soft-fido2, which signs and stores the counter itself.
+#[cfg(test)]
+mod signature_counter_tests {
+    use super::*;
+
+    use crate::credential_protection::test_support::test_credential;
+    use crate::storage::LocalStorageAdapter;
+    use crate::storage::test_clock::Clock;
+
+    use ciborium::Value;
+    use ciborium::cbor;
+
+    const RP_ID: &str = "example.com";
+    const NEXT_ASSERTION: [u8; 1] = [0x08];
+
+    type Store = Box<dyn CredentialStorage>;
+    type Service = AuthenticatorService<Store, ()>;
+
+    /// One copy of the passkeys `credentials`, with the human authenticator of its machine.
+    struct Copy {
+        service: Service,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Copy {
+        fn new(credentials: &[Credential], security: SecurityConfig) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalStorageAdapter::new(dir.path().to_path_buf()).unwrap();
+            let mut store: Store = Box::new(store);
+            for credential in credentials {
+                store.write(credential_ref(credential)).unwrap();
+            }
+            let service = Service::with_shared_storage(
+                Arc::new(Mutex::new(store)),
+                None,
+                security,
+                PinConfig::default(),
+            )
+            .unwrap();
+            Self { service, _dir: dir }
+        }
+
+        fn stored(&self, credential: &Credential) -> u32 {
+            let mut store = lock_shared_storage(&self.service.storage);
+            store.read(&credential.id).unwrap().sign_count
+        }
+
+        /// Send `request`; returns the ID of the passkey and the counter it signed, which must be the stored one.
+        fn sign(&mut self, request: &[u8]) -> (Vec<u8>, u32) {
+            let _prompts = test_prompts::AutoAccept::install();
+            let mut response = Vec::new();
+            self.service.handle(request, &mut response).unwrap();
+            assert_eq!(response[0], 0x00, "CTAP status");
+            let reply: Value = ciborium::from_reader(&response[1..]).unwrap();
+            let entry = |key: i64| {
+                let mut entries = reply.as_map().unwrap().iter();
+                &entries.find(|(k, _)| *k == Value::from(key)).unwrap().1
+            };
+            let id = entry(1).as_map().unwrap()[0].1.as_bytes().unwrap().clone();
+            let signed = &entry(2).as_bytes().unwrap()[33..37];
+            (id, u32::from_be_bytes(signed.try_into().unwrap()))
+        }
+
+        fn sign_in(&mut self, credential: &Credential) -> u32 {
+            let (id, counter) = self.sign(&assertion(Some(credential), true, false));
+            assert_eq!(id, credential.id);
+            assert_eq!(self.stored(credential), counter, "stored as signed");
+            counter
+        }
+    }
+
+    fn security(signature_counter: SignatureCounter) -> SecurityConfig {
+        SecurityConfig {
+            always_uv: false,
+            signature_counter,
+            ..Default::default()
+        }
+    }
+
+    fn passkey(id: u8, sign_count: u32) -> Credential {
+        Credential {
+            sign_count,
+            ..test_credential(id, RP_ID, Some(1))
+        }
+    }
+
+    fn assertion(allowed: Option<&Credential>, up: bool, uv: bool) -> Vec<u8> {
+        let mut params = vec![
+            (Value::from(1), Value::from(RP_ID)),
+            (Value::from(2), Value::Bytes(vec![0x5a; 32])),
+        ];
+        if let Some(credential) = allowed {
+            let id = Value::Bytes(credential.id.clone());
+            let list = cbor!([{ "id" => id, "type" => "public-key" }]).unwrap();
+            params.push((Value::from(3), list));
+        }
+        let options = cbor!({ "up" => up, "uv" => uv }).unwrap();
+        params.push((Value::from(5), options));
+        let mut request = vec![0x02];
+        ciborium::into_writer(&Value::Map(params), &mut request).unwrap();
+        request
+    }
+
+    #[test]
+    fn a_sign_in_takes_the_clock_or_one_more_than_the_stored_counter() {
+        let clock = Clock::at(0);
+        for (stored, now, expected) in [
+            (0, 1_000, 1_000),
+            (998, 1_000, 1_000),
+            (999, 1_000, 1_000),
+            (1_000, 1_000, 1_001),
+            (5_000, 1_000, 5_001),
+            // A clock that starts at 1970, and one beyond the range of the counter.
+            (7, 0, 8),
+            (7, u64::from(u32::MAX) + 1, u32::MAX),
+            // The counter ends: it neither wraps nor goes down.
+            (u32::MAX - 1, 1_000, u32::MAX),
+            (u32::MAX, 1_000, u32::MAX),
+        ] {
+            let passkey = passkey(1, stored);
+            let mut copy = Copy::new(
+                std::slice::from_ref(&passkey),
+                security(SignatureCounter::Clock),
+            );
+            clock.set(now);
+            assert_eq!(copy.sign_in(&passkey), expected, "{stored} at {now}");
+        }
+
+        let passkey = passkey(1, 0);
+        let mut copy = Copy::new(
+            std::slice::from_ref(&passkey),
+            security(SignatureCounter::Clock),
+        );
+        // Twice in one second, then with the clock set back, then with the clock right again.
+        let signed = [1_000, 1_000, 400, 401, 1_003, 2_000].map(|now| {
+            clock.set(now);
+            copy.sign_in(&passkey)
+        });
+        assert_eq!(signed, [1_000, 1_001, 1_002, 1_003, 1_004, 2_000]);
+    }
+
+    #[test]
+    fn every_kind_of_assertion_follows_the_clock() {
+        let clock = Clock::at(1_000);
+        let passkeys = [passkey(1, 3), passkey(2, 1_500)];
+        let mut copy = Copy::new(&passkeys, security(SignatureCounter::Clock));
+        let first = Some(&passkeys[0]);
+        assert_eq!(copy.sign(&assertion(first, true, false)).1, 1_000);
+        assert_eq!(copy.sign(&assertion(first, false, false)).1, 1_001);
+        assert_eq!(copy.sign(&assertion(first, true, true)).1, 1_002);
+
+        // Without an allow list: the first passkey that soft-fido2 takes, then the other one.
+        clock.set(2_000);
+        let mut signed = [
+            copy.sign(&assertion(None, true, false)),
+            copy.sign(&NEXT_ASSERTION),
+        ];
+        signed.sort();
+        assert_eq!(
+            signed,
+            [
+                (passkeys[0].id.clone(), 2_000),
+                (passkeys[1].id.clone(), 2_000)
+            ]
+        );
+        assert_eq!(passkeys.each_ref().map(|p| copy.stored(p)), [2_000; 2]);
+    }
+
+    /// Two machines hold the same passkey and never see each other's sign-ins. On one of them an agent
+    /// signs in too, through the store.
+    #[test]
+    fn two_copies_of_a_passkey_sign_in_by_turns() {
+        let passkey = passkey(1, 0);
+        let mut seen = 0;
+        let clock = Clock::at(0);
+        let copies = [&passkey; 2].map(|passkey| {
+            Copy::new(
+                std::slice::from_ref(passkey),
+                security(SignatureCounter::Clock),
+            )
+        });
+        let [mut desktop, mut server] = copies;
+        for (turn, on_server) in [true, true, true, false, true, false, false]
+            .into_iter()
+            .enumerate()
+        {
+            clock.set(1_000 + turn as u64);
+            let counter = match (on_server, turn % 2) {
+                (false, _) => desktop.sign_in(&passkey),
+                (true, 0) => server.sign_in(&passkey),
+                (true, _) => {
+                    let mut store = lock_shared_storage(&server.service.storage);
+                    let read = store.read(&passkey.id).unwrap();
+                    let lowest = lowest_counter(SignatureCounter::Clock);
+                    CredentialStorage::next_counter(&mut *store, &read, lowest).unwrap()
+                }
+            };
+            assert!(counter > seen, "turn {turn}: {seen}, then {counter}");
+            seen = counter;
+        }
+    }
+
+    #[test]
+    fn the_other_modes_do_not_look_at_the_clock_and_the_old_option_wins() {
+        let _clock = Clock::at(1_000);
+        let passkey = passkey(1, 7);
+        let old_option = SecurityConfig {
+            constant_signature_counter: true,
+            ..security(SignatureCounter::Clock)
+        };
+        for (security, signed, stored) in [
+            (security(SignatureCounter::Increment), [8, 9], 9),
+            (security(SignatureCounter::Constant), [0, 0], 7),
+            (old_option, [0, 0], 7),
+        ] {
+            let mut copy = Copy::new(std::slice::from_ref(&passkey), security);
+            let request = assertion(Some(&passkey), true, false);
+            assert_eq!([(); 2].map(|()| copy.sign(&request).1), signed);
+            assert_eq!(copy.stored(&passkey), stored);
+        }
+    }
+}
+
 #[cfg(test)]
 mod protected_credential_tests {
     use super::test_prompts::{Answer, AutoAccept, Prompts};

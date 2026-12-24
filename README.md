@@ -68,6 +68,7 @@ Users should choose the solution that best fits their own security and practical
 - Security hardening (memory locking, core dump prevention)
 - Credential management via CTAP commands
 - Encrypted credential [backup and restore](docs/CREDENTIAL_BACKUP.md) (software credentials)
+- [Signature counters](docs/SIGNATURE_COUNTER.md) that follow the clock, so that several copies of a passkey can sign in
 - Change a credential's [credProtect level](docs/CRED_PROTECT.md), for example for SSH keys after `always_uv = false`
 
 ## Agent authentication (experimental)

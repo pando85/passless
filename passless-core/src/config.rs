@@ -193,7 +193,23 @@ pub struct SecurityConfig {
     #[default(true)]
     pub disable_core_dumps: bool,
 
-    /// Enable constant signature counter to help RPs detect cloned authenticators
+    /// How the signature counter of a passkey goes up at each sign-in:
+    /// - "clock": to the unix time in seconds, or by one if that is higher. Copies of a passkey on
+    ///   machines with a correct clock can then all sign in
+    /// - "increment": by one. For passkeys that exist only once
+    /// - "constant": always 0. Sites that have seen a higher value may refuse the sign-in
+    ///
+    /// See docs/SIGNATURE_COUNTER.md before changing it.
+    #[arg(
+        long = "signature-counter",
+        env = "PASSLESS_SIGNATURE_COUNTER",
+        value_name = "MODE"
+    )]
+    #[serde(default)]
+    #[default(SignatureCounter::Clock)]
+    pub signature_counter: SignatureCounter,
+
+    /// Same as signature_counter = "constant", and wins over signature_counter
     #[arg(
         long = "constant-signature-counter",
         env = "PASSLESS_CONSTANT_SIGNATURE_COUNTER",
@@ -323,6 +339,35 @@ pub struct SecurityConfig {
     pub notification_timeout: u32,
 }
 
+/// How the signature counter of a passkey goes up at each sign-in
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SignatureCounter {
+    /// To the unix time in seconds, or by one if that is higher
+    #[default]
+    Clock,
+    /// By one
+    Increment,
+    /// Not at all: always 0
+    Constant,
+}
+
+impl std::str::FromStr for SignatureCounter {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "clock" => Ok(SignatureCounter::Clock),
+            "increment" => Ok(SignatureCounter::Increment),
+            "constant" => Ok(SignatureCounter::Constant),
+            _ => Err(format!(
+                "Invalid signature counter '{}'. Must be: clock, increment, or constant",
+                s
+            )),
+        }
+    }
+}
+
 /// PIN enforcement policy
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -449,6 +494,15 @@ impl PinConfig {
 }
 
 impl SecurityConfig {
+    /// The signature counter in force: `constant_signature_counter` wins over `signature_counter`.
+    pub fn signature_counter_mode(&self) -> SignatureCounter {
+        if self.constant_signature_counter {
+            SignatureCounter::Constant
+        } else {
+            self.signature_counter
+        }
+    }
+
     /// Apply security hardening measures
     pub fn apply_hardening(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.disable_core_dumps {
