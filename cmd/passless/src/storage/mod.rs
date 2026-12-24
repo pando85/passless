@@ -132,10 +132,11 @@ fn following_counter(counter: u32, at_least: u32) -> u32 {
 }
 
 /// The lowest signature counter that a sign-in may use now. With the clock, two copies of a passkey
-/// that do not know of each other both count upwards.
+/// that do not know of each other both count upwards. A clock beyond the range of the counter is not
+/// used: a passkey that has signed `u32::MAX` can never count again.
 pub fn lowest_counter(mode: SignatureCounter) -> u32 {
     match mode {
-        SignatureCounter::Clock => u32::try_from(unix_seconds()).unwrap_or(u32::MAX),
+        SignatureCounter::Clock => u32::try_from(unix_seconds()).unwrap_or(0),
         SignatureCounter::Increment | SignatureCounter::Constant => 0,
     }
 }
@@ -170,14 +171,17 @@ pub(crate) mod test_clock {
 
     impl Clock {
         pub(crate) fn at(seconds: u64) -> Self {
-            let clock = Self(());
-            clock.set(seconds);
-            clock
+            set(seconds);
+            Self(())
         }
 
         pub(crate) fn set(&self, seconds: u64) {
-            NOW.set(Some(seconds));
+            set(seconds);
         }
+    }
+
+    pub(crate) fn set(seconds: u64) {
+        NOW.set(Some(seconds));
     }
 
     impl Drop for Clock {
@@ -453,9 +457,9 @@ mod tests {
         let clock = test_clock::Clock::at(1_000);
         assert_eq!(lowest_counter(SignatureCounter::Clock), 1_000);
         assert_eq!(lowest_counter(SignatureCounter::Increment), 0);
-        for seconds in [u64::from(u32::MAX), 1 << 32, (1 << 32) + 5, u64::MAX] {
+        for seconds in [0, 1 << 32, (1 << 32) + 5, u64::MAX] {
             clock.set(seconds);
-            assert_eq!(lowest_counter(SignatureCounter::Clock), u32::MAX);
+            assert_eq!(lowest_counter(SignatureCounter::Clock), 0);
         }
         drop(clock);
         assert!(lowest_counter(SignatureCounter::Clock) > 1_700_000_000);

@@ -418,8 +418,12 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
         }
     }
 
-    /// soft-fido2 signs and stores one more than the counter it reads.
+    /// soft-fido2 signs and stores one more than the counter it reads, or 0 for a passkey that is not
+    /// discoverable.
     fn raise_counter(&self, credential: &mut Credential) {
+        if !credential.discoverable {
+            return;
+        }
         let at_least = lowest_counter(self.security_config.signature_counter_mode());
         credential.sign_count = counter_to_increment(credential.sign_count, at_least);
     }
@@ -2142,7 +2146,7 @@ mod tests {
             encryption_previous_key_file: String::new(),
             check_mlock: false,
             disable_core_dumps: false,
-            signature_counter: SignatureCounter::Clock,
+            signature_counter: None,
             constant_signature_counter: false,
             enable_p384: false,
             enable_ml_dsa: false,
@@ -4235,11 +4239,6 @@ mod tests {
     }
 }
 
-/// Issue #588: credentials minted while `alwaysUv` was in effect (the default, and forced in
-/// v0.16.0 to v0.21.0 release builds regardless of `security.always_uv`) carry credProtect level 3
-/// without the client asking for it (soft-fido2 before 0.18 defaulted to level 3 after UV). An OpenSSH GetAssertion (`up` only, no `uv`, allowList with
-/// the key handle) must still sign with them after `always_uv = false`, without changing any other
-/// answer and without revealing which RPs hold protected credentials.
 /// Sign-ins of the human authenticator through soft-fido2, which signs and stores the counter itself.
 #[cfg(test)]
 mod signature_counter_tests {
@@ -4247,7 +4246,7 @@ mod signature_counter_tests {
 
     use crate::credential_protection::test_support::test_credential;
     use crate::storage::LocalStorageAdapter;
-    use crate::storage::test_clock::Clock;
+    use crate::storage::test_clock::{self, Clock};
 
     use ciborium::Value;
     use ciborium::cbor;
@@ -4287,9 +4286,13 @@ mod signature_counter_tests {
             store.read(&credential.id).unwrap().sign_count
         }
 
-        /// Send `request`; returns the ID of the passkey and the counter it signed, which must be the stored one.
+        /// Send `request` and accept every prompt; returns the ID of the passkey and the counter it signed.
         fn sign(&mut self, request: &[u8]) -> (Vec<u8>, u32) {
             let _prompts = test_prompts::AutoAccept::install();
+            self.send(request)
+        }
+
+        fn send(&mut self, request: &[u8]) -> (Vec<u8>, u32) {
             let mut response = Vec::new();
             self.service.handle(request, &mut response).unwrap();
             assert_eq!(response[0], 0x00, "CTAP status");
@@ -4314,7 +4317,7 @@ mod signature_counter_tests {
     fn security(signature_counter: SignatureCounter) -> SecurityConfig {
         SecurityConfig {
             always_uv: false,
-            signature_counter,
+            signature_counter: Some(signature_counter),
             ..Default::default()
         }
     }
@@ -4354,7 +4357,7 @@ mod signature_counter_tests {
             (5_000, 1_000, 5_001),
             // A clock that starts at 1970, and one beyond the range of the counter.
             (7, 0, 8),
-            (7, u64::from(u32::MAX) + 1, u32::MAX),
+            (7, u64::from(u32::MAX) + 1, 8),
             // The counter ends: it neither wraps nor goes down.
             (u32::MAX - 1, 1_000, u32::MAX),
             (u32::MAX, 1_000, u32::MAX),
@@ -4442,6 +4445,79 @@ mod signature_counter_tests {
         }
     }
 
+    /// Accepts, and sets the clock to when the user answered.
+    struct AnswersAt(u64);
+
+    impl crate::human_prompts::HumanPrompts for AnswersAt {
+        fn user_presence(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: u32,
+        ) -> core::result::Result<NotificationResult, String> {
+            test_clock::set(self.0);
+            Ok(NotificationResult::Accepted)
+        }
+
+        fn user_verification(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: u32,
+        ) -> core::result::Result<NotificationResult, String> {
+            unreachable!("presence only")
+        }
+
+        fn confirm_credential_protection_lowering(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: u32,
+        ) -> core::result::Result<NotificationResult, String> {
+            unreachable!("presence only")
+        }
+
+        fn interaction_is_automatic(&self) -> core::result::Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    /// soft-fido2 reads the passkey before it asks: another copy that signs in while the prompt is open
+    /// has the higher counter. Trying again works.
+    #[test]
+    fn a_sign_in_has_the_time_before_its_prompt() {
+        let _clock = Clock::at(1_000);
+        let passkey = passkey(1, 0);
+        let [mut desktop, mut server] = [&passkey; 2].map(|passkey| {
+            Copy::new(
+                std::slice::from_ref(passkey),
+                security(SignatureCounter::Clock),
+            )
+        });
+        desktop.service.set_prompts(AnswersAt(1_010));
+        let request = assertion(Some(&passkey), true, false);
+        assert_eq!(desktop.send(&request).1, 1_000);
+        assert_eq!(server.sign_in(&passkey), 1_010);
+        assert_eq!(desktop.send(&request).1, 1_010);
+        assert_eq!(desktop.send(&request).1, 1_011);
+    }
+
+    #[test]
+    fn a_passkey_that_is_not_discoverable_signs_zero() {
+        let _clock = Clock::at(1_000);
+        let passkey = Credential {
+            discoverable: false,
+            ..passkey(1, 0)
+        };
+        let mut copy = Copy::new(
+            std::slice::from_ref(&passkey),
+            security(SignatureCounter::Clock),
+        );
+        assert_eq!([(); 2].map(|()| copy.sign_in(&passkey)), [0, 0]);
+    }
+
     #[test]
     fn the_other_modes_do_not_look_at_the_clock_and_the_old_option_wins() {
         let _clock = Clock::at(1_000);
@@ -4463,6 +4539,11 @@ mod signature_counter_tests {
     }
 }
 
+/// Issue #588: credentials minted while `alwaysUv` was in effect (the default, and forced in
+/// v0.16.0 to v0.21.0 release builds regardless of `security.always_uv`) carry credProtect level 3
+/// without the client asking for it (soft-fido2 before 0.18 defaulted to level 3 after UV). An OpenSSH GetAssertion (`up` only, no `uv`, allowList with
+/// the key handle) must still sign with them after `always_uv = false`, without changing any other
+/// answer and without revealing which RPs hold protected credentials.
 #[cfg(test)]
 mod protected_credential_tests {
     use super::test_prompts::{Answer, AutoAccept, Prompts};

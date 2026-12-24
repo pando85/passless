@@ -1177,7 +1177,7 @@ mod tests {
     use passless_core::agent::{
         AgentConfig, AgentMode, AgentProfileConfig, AgentRpRule, BrowserScope, CredentialSelection,
     };
-    use passless_core::config::{SecurityConfig, SignatureCounter};
+    use passless_core::config::SecurityConfig;
     use soft_fido2::{CredentialBackupState, RelyingParty, SoftwareCredentialKeyProvider, User};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1281,7 +1281,7 @@ mod tests {
             encryption_previous_key_file: String::new(),
             check_mlock: false,
             disable_core_dumps: false,
-            signature_counter: SignatureCounter::Clock,
+            signature_counter: None,
             constant_signature_counter: false,
             enable_p384: false,
             enable_ml_dsa: false,

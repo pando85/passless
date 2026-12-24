@@ -77,6 +77,47 @@ fn the_signature_counter_follows_the_clock_unless_configured() {
 }
 
 #[test]
+fn the_signature_counter_option_wins_over_the_file_except_the_constant_one() {
+    let dir = tempdir().unwrap();
+    for (security, option, expected, warnings) in [
+        (
+            "signature_counter = \"constant\"",
+            "--signature-counter=increment",
+            SignatureCounter::Increment,
+            0,
+        ),
+        (
+            "constant_signature_counter = true",
+            "--signature-counter=clock",
+            SignatureCounter::Constant,
+            1,
+        ),
+        (
+            "constant_signature_counter = true",
+            "--signature-counter=constant",
+            SignatureCounter::Constant,
+            0,
+        ),
+        (
+            "constant_signature_counter = true",
+            "--constant-signature-counter=false",
+            SignatureCounter::Clock,
+            0,
+        ),
+    ] {
+        let path = write_config(dir.path(), &format!("[security]\n{security}\n"));
+        let path = path.display().to_string();
+        let mut args = Args::try_parse_from(["passless", "--config-path", &path, option]).unwrap();
+        let config = AppConfig::load(&mut args).unwrap();
+        assert_eq!(config.security.signature_counter_mode(), expected);
+        assert_eq!(config.security.warnings().len(), warnings, "{option}");
+    }
+    for wrong in ["--signature-counter=random", "--signature-counter"] {
+        assert!(Args::try_parse_from(["passless", wrong]).is_err());
+    }
+}
+
+#[test]
 fn managed_pass_availability_is_opt_in() {
     let dir = tempdir().unwrap();
     for policy in ["tomb", "coffin", "mounted"] {

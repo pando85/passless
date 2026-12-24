@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use passless_core::agent::protocol::ErrorCode;
 use passless_core::agent::{AgentRequestLimits, CredentialSelection, ProfileId, RuleAction};
-use passless_core::config::{SecurityConfig, SignatureCounter};
+use passless_core::config::SecurityConfig;
 
 use super::frame::{FrameError, MAX_FRAME_LEN, read_frame, write_frame};
 use super::webauthn::{self, Op, ParsedCeremony};
@@ -149,7 +149,7 @@ impl Fixture {
             encryption_previous_key_file: String::new(),
             check_mlock: false,
             disable_core_dumps: false,
-            signature_counter: SignatureCounter::Clock,
+            signature_counter: None,
             constant_signature_counter: true,
             enable_p384: false,
             enable_ml_dsa: false,

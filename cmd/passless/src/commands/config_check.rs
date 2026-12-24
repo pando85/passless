@@ -18,9 +18,12 @@ pub struct Checked {
 
 /// Run the daemon's configuration checks on a loaded configuration.
 pub fn check(config: &AppConfig) -> Result<Checked> {
-    #[allow(unused_mut)]
-    let mut checked = Checked::default();
     config.check_startup()?;
+    #[cfg_attr(not(feature = "agent"), allow(unused_mut))]
+    let mut checked = Checked {
+        warnings: config.security.warnings(),
+        ..Checked::default()
+    };
     #[cfg(feature = "agent")]
     {
         if config.agents.enabled {

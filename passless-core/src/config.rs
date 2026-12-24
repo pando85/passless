@@ -194,7 +194,7 @@ pub struct SecurityConfig {
     pub disable_core_dumps: bool,
 
     /// How the signature counter of a passkey goes up at each sign-in:
-    /// - "clock": to the unix time in seconds, or by one if that is higher. Copies of a passkey on
+    /// - "clock" (default): to the unix time in seconds, or by one if that is higher. Copies of a passkey on
     ///   machines with a correct clock can then all sign in
     /// - "increment": by one. For passkeys that exist only once
     /// - "constant": always 0. Sites that have seen a higher value may refuse the sign-in
@@ -203,11 +203,11 @@ pub struct SecurityConfig {
     #[arg(
         long = "signature-counter",
         env = "PASSLESS_SIGNATURE_COUNTER",
-        value_name = "MODE"
+        value_name = "MODE",
+        num_args = 1
     )]
     #[serde(default)]
-    #[default(SignatureCounter::Clock)]
-    pub signature_counter: SignatureCounter,
+    pub signature_counter: Option<SignatureCounter>,
 
     /// Same as signature_counter = "constant", and wins over signature_counter
     #[arg(
@@ -499,8 +499,24 @@ impl SecurityConfig {
         if self.constant_signature_counter {
             SignatureCounter::Constant
         } else {
-            self.signature_counter
+            self.signature_counter.unwrap_or_default()
         }
+    }
+
+    /// What a valid configuration still tells the operator. The daemon logs it at startup.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.constant_signature_counter
+            && self
+                .signature_counter
+                .is_some_and(|mode| mode != SignatureCounter::Constant)
+        {
+            warnings.push(
+                "security.signature_counter is not used: constant_signature_counter = true wins, also over the command line"
+                    .to_string(),
+            );
+        }
+        warnings
     }
 
     /// Apply security hardening measures

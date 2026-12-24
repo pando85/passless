@@ -3596,7 +3596,7 @@ pub(crate) mod tests {
                     encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
-                    signature_counter: SignatureCounter::Increment,
+                    signature_counter: Some(SignatureCounter::Increment),
                     constant_signature_counter: constant_counter,
                     enable_p384: false,
                     enable_ml_dsa: false,
@@ -4274,7 +4274,7 @@ pub(crate) mod tests {
                     encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
-                    signature_counter: SignatureCounter::Increment,
+                    signature_counter: Some(SignatureCounter::Increment),
                     constant_signature_counter: true,
                     enable_p384: false,
                     enable_ml_dsa: false,
@@ -7022,7 +7022,7 @@ pub(crate) mod tests {
         fn an_agent_signs_the_clock_unless_the_counter_is_constant() {
             let clock = crate::storage::test_clock::Clock::at(5_000);
             let mut f = AuditTestFixture::default_allow();
-            f.security_config.signature_counter = SignatureCounter::Clock;
+            f.security_config.signature_counter = None;
             for (now, constant, expected) in [
                 (5_000, false, 5_000u32),
                 (5_000, false, 5_001),

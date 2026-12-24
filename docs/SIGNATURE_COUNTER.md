@@ -17,7 +17,8 @@ Also `--signature-counter` and `PASSLESS_SIGNATURE_COUNTER`.
 | `increment` | The stored counter plus one |
 | `constant` | Always 0 |
 
-`constant_signature_counter = true` means `constant` and wins over `signature_counter`.
+`constant_signature_counter = true` means `constant` and wins over `signature_counter`, also over the command
+line. Passless warns at startup and in `passless config check` if you set both.
 
 ## What the clock changes
 
@@ -30,11 +31,18 @@ passkey that exists only once, nothing changes for the site: its counter still g
 - **Every copy must use `clock`.** A copy with an older passless or with `increment` falls behind, and strict
   sites refuse it.
 - **Every machine needs the right time** (NTP). A copy whose clock is behind is refused at strict sites
-  until its clock is right. After a sign-in with a clock that was ahead, the other copies are refused until
-  their clocks reach that time.
+  until its clock is right.
+- **A sign-in with a clock that was ahead** locks the other copies out at strict sites until their clocks reach
+  that time. The copy that signed in goes on. If the clock was years ahead, register a new passkey at the site
+  and remove the old one there.
 - **Two copies in the same second:** the site can refuse the second one. The same can happen if a copy signs
   in while a prompt is open on another one. Try again.
-- A counter never goes down and never wraps. It has 32 bits, enough until the year 2106.
+- **Your sign-in and a same-user agent's:** a program can ask for the passkeys of a site one after another
+  (`authenticatorGetNextAssertion`). If the agent signs in with the same passkey in between, at most 30
+  seconds, your sign-in signs and stores the lower counter. The next one is above both.
+- **From January 2038** the time does not fit into a signed 32-bit number. Sites that store the counter as one can
+  fail then, and today if a clock is that far ahead. The counter itself has 32 bits without a sign, enough until
+  2106. With a clock beyond that it goes up by one.
 
 ## Changing the value later
 
