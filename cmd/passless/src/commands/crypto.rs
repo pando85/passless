@@ -321,7 +321,7 @@ fn scan(report: &mut Report, root: &Path, encrypted: bool) -> Result<()> {
         }
         if rp != rp.trim()
             || rp.chars().any(char::is_control)
-            || crate::storage::rp_id::ValidatedRpId::try_from(rp).is_err()
+            || rp.parse::<crate::storage::rp_id::ValidatedRpId>().is_err()
         {
             report.skipped_entries += 1;
             continue;

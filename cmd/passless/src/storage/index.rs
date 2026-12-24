@@ -35,7 +35,7 @@ impl CredentialPathInfo {
         let parent = path.parent()?;
         let rp_id_str = parent.file_name()?.to_str()?;
 
-        let rp_id = match ValidatedRpId::try_from(rp_id_str) {
+        let rp_id = match rp_id_str.parse::<ValidatedRpId>() {
             Ok(id) => id,
             Err(e) => {
                 warn!(
@@ -520,7 +520,7 @@ mod tests {
     fn count_for_rp_follows_index_writes_and_deletes() {
         let dir = unreadable_store("bin");
         let mut indexes = load_credential_paths(dir.path(), "bin").unwrap();
-        let rp = ValidatedRpId::try_from("example.org").unwrap();
+        let rp = "example.org".parse::<ValidatedRpId>().unwrap();
         let path = get_credential_path(dir.path(), &rp, &[0x01, 0x02], "bin");
         update_indexes_on_write(
             &mut indexes,

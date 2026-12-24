@@ -1,13 +1,14 @@
 use std::fmt;
 use std::ops::Deref;
 use std::path::{Component, Path};
+use std::str::FromStr;
 
 use log::error;
 
 const MAX_RP_ID_LENGTH: usize = 255;
 
 pub fn validate_rp_id_for_storage(raw: &str) -> Result<ValidatedRpId, RpIdValidationError> {
-    match ValidatedRpId::try_from(raw) {
+    match ValidatedRpId::from_str(raw) {
         Ok(id) => Ok(id),
         Err(e) => {
             error!("Rejected credential with invalid RP ID '{}': {}", raw, e);
@@ -62,10 +63,10 @@ impl fmt::Display for RpIdValidationError {
     }
 }
 
-impl TryFrom<&str> for ValidatedRpId {
-    type Error = RpIdValidationError;
+impl FromStr for ValidatedRpId {
+    type Err = RpIdValidationError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let trimmed = value.trim();
 
         if trimmed.is_empty() {
@@ -150,83 +151,83 @@ mod tests {
 
     #[test]
     fn test_valid_rp_ids() {
-        assert!(ValidatedRpId::try_from("example.com").is_ok());
-        assert!(ValidatedRpId::try_from("webauthn.example.org").is_ok());
-        assert!(ValidatedRpId::try_from("localhost").is_ok());
-        assert!(ValidatedRpId::try_from("a-b-c").is_ok());
-        assert!(ValidatedRpId::try_from("my-app.example.com").is_ok());
-        assert!(ValidatedRpId::try_from("xn--n1e.ru").is_ok());
+        assert!(ValidatedRpId::from_str("example.com").is_ok());
+        assert!(ValidatedRpId::from_str("webauthn.example.org").is_ok());
+        assert!(ValidatedRpId::from_str("localhost").is_ok());
+        assert!(ValidatedRpId::from_str("a-b-c").is_ok());
+        assert!(ValidatedRpId::from_str("my-app.example.com").is_ok());
+        assert!(ValidatedRpId::from_str("xn--n1e.ru").is_ok());
     }
 
     #[test]
     fn test_rejects_empty() {
-        let err = ValidatedRpId::try_from("").unwrap_err();
+        let err = ValidatedRpId::from_str("").unwrap_err();
         assert!(matches!(err, RpIdValidationError::Empty));
-        let err = ValidatedRpId::try_from("  ").unwrap_err();
+        let err = ValidatedRpId::from_str("  ").unwrap_err();
         assert!(matches!(err, RpIdValidationError::Empty));
     }
 
     #[test]
     fn test_rejects_path_traversal() {
-        let err = ValidatedRpId::try_from("../outside").unwrap_err();
+        let err = ValidatedRpId::from_str("../outside").unwrap_err();
         assert!(matches!(err, RpIdValidationError::ParentDirectoryComponent));
-        let err = ValidatedRpId::try_from("a/../../outside").unwrap_err();
+        let err = ValidatedRpId::from_str("a/../../outside").unwrap_err();
         assert!(matches!(err, RpIdValidationError::MultiplePathComponents));
     }
 
     #[test]
     fn test_rejects_absolute_paths() {
-        let err = ValidatedRpId::try_from("/tmp/absolute").unwrap_err();
+        let err = ValidatedRpId::from_str("/tmp/absolute").unwrap_err();
         assert!(matches!(err, RpIdValidationError::AbsolutePath));
     }
 
     #[test]
     fn test_rejects_current_dir() {
-        let err = ValidatedRpId::try_from(".").unwrap_err();
+        let err = ValidatedRpId::from_str(".").unwrap_err();
         assert!(matches!(
             err,
             RpIdValidationError::CurrentDirectoryComponent
         ));
-        let err = ValidatedRpId::try_from("..").unwrap_err();
+        let err = ValidatedRpId::from_str("..").unwrap_err();
         assert!(matches!(err, RpIdValidationError::ParentDirectoryComponent));
     }
 
     #[test]
     fn test_rejects_separators() {
-        let err = ValidatedRpId::try_from("foo/bar").unwrap_err();
+        let err = ValidatedRpId::from_str("foo/bar").unwrap_err();
         assert!(matches!(err, RpIdValidationError::MultiplePathComponents));
-        let err = ValidatedRpId::try_from("foo\\bar").unwrap_err();
+        let err = ValidatedRpId::from_str("foo\\bar").unwrap_err();
         assert!(matches!(err, RpIdValidationError::ContainsBackslash));
     }
 
     #[test]
     fn test_rejects_hidden_files() {
-        let err = ValidatedRpId::try_from(".hidden").unwrap_err();
+        let err = ValidatedRpId::from_str(".hidden").unwrap_err();
         assert!(matches!(err, RpIdValidationError::HiddenFile));
     }
 
     #[test]
     fn test_rejects_null() {
-        let err = ValidatedRpId::try_from("bad\0.com").unwrap_err();
+        let err = ValidatedRpId::from_str("bad\0.com").unwrap_err();
         assert!(matches!(err, RpIdValidationError::ContainsNull));
     }
 
     #[test]
     fn test_rejects_overlong() {
         let long = "a".repeat(MAX_RP_ID_LENGTH + 1);
-        let err = ValidatedRpId::try_from(long.as_str()).unwrap_err();
+        let err = ValidatedRpId::from_str(long.as_str()).unwrap_err();
         assert!(matches!(err, RpIdValidationError::TooLong(_)));
     }
 
     #[test]
     fn test_accepts_max_length() {
         let long = "a".repeat(MAX_RP_ID_LENGTH);
-        assert!(ValidatedRpId::try_from(long.as_str()).is_ok());
+        assert!(ValidatedRpId::from_str(long.as_str()).is_ok());
     }
 
     #[test]
     fn test_display_and_deref() {
-        let rp = ValidatedRpId::try_from("example.com").unwrap();
+        let rp = ValidatedRpId::from_str("example.com").unwrap();
         assert_eq!(rp.as_str(), "example.com");
         assert_eq!(rp.to_string(), "example.com");
         assert_eq!(*rp, "example.com".to_string());
@@ -234,53 +235,53 @@ mod tests {
 
     #[test]
     fn test_equality_and_hashing() {
-        let a = ValidatedRpId::try_from("example.com").unwrap();
-        let b = ValidatedRpId::try_from("example.com").unwrap();
-        let c = ValidatedRpId::try_from("other.com").unwrap();
+        let a = ValidatedRpId::from_str("example.com").unwrap();
+        let b = ValidatedRpId::from_str("example.com").unwrap();
+        let c = ValidatedRpId::from_str("other.com").unwrap();
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
 
     #[test]
     fn test_security_rejects_backslash_on_unix() {
-        let err = ValidatedRpId::try_from("foo\\bar").unwrap_err();
+        let err = ValidatedRpId::from_str("foo\\bar").unwrap_err();
         assert!(matches!(err, RpIdValidationError::ContainsBackslash));
     }
 
     #[test]
     fn test_security_rejects_windows_paths() {
-        let err = ValidatedRpId::try_from("C:\\outside").unwrap_err();
+        let err = ValidatedRpId::from_str("C:\\outside").unwrap_err();
         assert!(matches!(err, RpIdValidationError::ContainsBackslash));
     }
 
     #[test]
     fn test_security_rejects_unc_paths() {
-        let err = ValidatedRpId::try_from("\\\\server\\share").unwrap_err();
+        let err = ValidatedRpId::from_str("\\\\server\\share").unwrap_err();
         assert!(matches!(err, RpIdValidationError::ContainsBackslash));
     }
 
     #[test]
     fn test_security_rejects_null_bytes() {
-        let err = ValidatedRpId::try_from("evil\0.com").unwrap_err();
+        let err = ValidatedRpId::from_str("evil\0.com").unwrap_err();
         assert!(matches!(err, RpIdValidationError::ContainsNull));
     }
 
     #[test]
     fn test_security_rejects_empty_after_trim() {
-        let err = ValidatedRpId::try_from("   ").unwrap_err();
+        let err = ValidatedRpId::from_str("   ").unwrap_err();
         assert!(matches!(err, RpIdValidationError::Empty));
     }
 
     #[test]
     fn test_security_rejects_overlong_rp_id() {
         let long = "a".repeat(256);
-        let err = ValidatedRpId::try_from(long.as_str()).unwrap_err();
+        let err = ValidatedRpId::from_str(long.as_str()).unwrap_err();
         assert!(matches!(err, RpIdValidationError::TooLong(256)));
     }
 
     #[test]
     fn test_security_accepts_unicode_idna() {
-        assert!(ValidatedRpId::try_from("xn--n1e.ru").is_ok());
-        assert!(ValidatedRpId::try_from("münchen.de").is_ok());
+        assert!(ValidatedRpId::from_str("xn--n1e.ru").is_ok());
+        assert!(ValidatedRpId::from_str("münchen.de").is_ok());
     }
 }
