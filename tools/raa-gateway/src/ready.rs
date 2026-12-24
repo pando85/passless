@@ -282,8 +282,16 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         // Killed: its socket file is still there.
         drop(listen(&path, 8));
-        let error = ask_daemon(&path).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        // A process that another test starts just now may still hold the socket, until its exec.
+        let mut asked = ask_daemon(&path).await;
+        for _ in 0..100 {
+            if asked.is_err() {
+                break;
+            }
+            tokio::time::sleep(TICK).await;
+            asked = ask_daemon(&path).await;
+        }
+        assert_eq!(asked.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[tokio::test]
