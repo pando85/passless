@@ -294,10 +294,8 @@ pub struct SecurityConfig {
     pub encryption_previous_key_file: String,
 
     /// Always require user verification for all operations
-    /// - When PIN is set + pin.enforcement="required": requires PIN
-    /// - When PIN is set + pin.enforcement="optional": depends on context
-    /// - When PIN is set + pin.enforcement="never": uses notification fallback
-    /// - When PIN not set: uses notification
+    /// - With a PIN: requires the PIN. pin.enforcement="required" does so also when this is false
+    /// - Without a PIN: requires a click on the notification
     #[arg(
         long = "always-uv",
         env = "PASSLESS_ALWAYS_UV",
@@ -373,12 +371,12 @@ impl std::str::FromStr for SignatureCounter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PinEnforcement {
-    /// Never require PIN, always use notification fallback (backward compatible)
+    /// As `Optional`, but a PIN that Git brings in during a request still allows a click for it
     Never,
-    /// Use PIN only when always_uv=true or client requests UV
+    /// Ask for a PIN that is set when always_uv=true or the client requests verification
     #[default]
     Optional,
-    /// Always require PIN when set (most secure)
+    /// Always ask for a PIN that is set
     Required,
 }
 
@@ -412,10 +410,11 @@ impl std::fmt::Display for PinEnforcement {
 #[derive(ClapSerde, Debug, Clone, Serialize, Deserialize, ConfigDoc)]
 #[group(id = "pin")]
 pub struct PinConfig {
-    /// PIN enforcement policy when PIN is set:
-    /// - "never": Always use notification fallback (backward compatible, convenience)
-    /// - "optional": Use PIN only when always_uv=true or client requests UV
-    /// - "required": Always require PIN when set (most secure)
+    /// When a PIN that is set is asked for (docs/PIN.md):
+    /// - "optional": as security.always_uv says
+    /// - "required": always, also with always_uv=false
+    /// - "never": as "optional". The difference is only a PIN that Git brings in during a request:
+    ///   that request still accepts a click
     #[arg(
         long = "pin-enforcement",
         env = "PASSLESS_PIN_ENFORCEMENT",
@@ -425,7 +424,8 @@ pub struct PinConfig {
     #[default(PinEnforcement::Optional)]
     pub enforcement: PinEnforcement,
 
-    /// Minimum PIN length in characters (CTAP spec: 4-63)
+    /// Minimum length of a new PIN in bytes (4-63): a letter without an accent and a digit are one.
+    /// A shorter PIN from before goes on working
     #[arg(
         long = "pin-min-length",
         env = "PASSLESS_PIN_MIN_LENGTH",
@@ -459,8 +459,10 @@ pub struct PinConfig {
     #[default(8)]
     pub max_uv_retries: u8,
 
-    /// Auto-lock timeout in seconds after max failed attempts (0 = disabled)
-    /// After lockout, authenticator must be reset to use PIN again
+    /// Seconds until a blocked PIN has all its attempts again. 0: never, the PIN stays blocked until
+    /// it is removed (docs/PIN.md).
+    /// With a timeout, somebody can try max_retries PINs per timeout, without end. With max_retries
+    /// of 3 or less that needs no restart in between: use a long timeout or a long PIN
     #[arg(
         long = "pin-auto-lock-timeout",
         env = "PASSLESS_PIN_AUTO_LOCK_TIMEOUT",
@@ -1557,7 +1559,8 @@ pub enum ClientAction {
     Devices,
     /// Get authenticator information (capabilities, AAGUID, versions, etc.)
     Info,
-    /// Reset the authenticator (WARNING: deletes ALL credentials)
+    /// Reset the authenticator (WARNING: deletes ALL credentials). Not needed for a forgotten PIN: see
+    /// docs/PIN.md
     Reset {
         /// Confirmation flag that must be provided twice for safety
         #[arg(long = "yes-i-really-want-to-reset-my-device", action = ArgAction::Count)]
@@ -1651,7 +1654,7 @@ pub enum ClientAction {
         #[arg(long = "yes-i-understand-this-restores-a-passkey")]
         confirm: bool,
     },
-    /// PIN management commands
+    /// PIN management commands (docs/PIN.md has the steps for a forgotten or blocked PIN)
     Pin {
         #[command(subcommand)]
         action: PinAction,

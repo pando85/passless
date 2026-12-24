@@ -9,11 +9,10 @@ use crate::storage::credential::Credential;
 use crate::storage::index::{
     CredentialCache, CredentialIndexes, CredentialPathInfo, get_credential_path,
     load_credential_paths, update_indexes_on_delete, update_indexes_on_write,
-    warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
 use crate::storage::{CredentialFilter, CredentialStorage, RelyingPartyMetadata};
-use crate::util::create_secure_dir_all;
+use crate::util::{create_dir_all_for_encrypted, dirs_others_can_write, is_sticky, shell_quote};
 use passless_core::error::{Error, Result};
 
 use std::collections::HashMap;
@@ -181,7 +180,9 @@ impl PassStorageAdapter {
         // Load indexes by scanning directory structure (no decryption!)
         adapter.indexes = load_credential_paths(&adapter.get_fido2_path(), "gpg")
             .map_err(|e| Error::Storage(format!("Failed to load credential paths: {}", e)))?;
-        warn_insecure_rp_dirs(&adapter.get_fido2_path());
+        if let Some(blocked) = adapter.write_blocked(None) {
+            warn!("Passless can't save to the password store. {blocked}");
+        }
 
         Ok(adapter)
     }
@@ -411,7 +412,7 @@ impl PassStorageAdapter {
 
         // Ensure parent directory exists with secure permissions
         if let Some(parent) = path.parent() {
-            create_secure_dir_all(parent).map_err(|e| {
+            create_dir_all_for_encrypted(parent).map_err(|e| {
                 error!("Failed to create credential directory: {}", e);
                 Error::Storage(format!("Failed to create directory: {}", e))
             })?;
@@ -612,6 +613,73 @@ impl PassStorageAdapter {
     }
 }
 
+/// What is written to a password store.
+pub(crate) enum Entries<'a> {
+    Pin,
+    PasskeysOf(&'a str),
+    All,
+}
+
+/// Why Passless does not write `entries` to `store_path/path`, with the fix, when that is a
+/// directory other users can write to.
+///
+/// The entries are encrypted, so others may read the directories, as in a store that Git just cloned.
+pub(crate) fn write_blocked(store_path: &Path, path: &Path, entries: Entries) -> Option<String> {
+    let scope = store_path.join(path);
+    let mut dirs = dirs_others_can_write(&match &entries {
+        Entries::PasskeysOf(rp_id) => scope.join(validate_rp_id_for_storage(rp_id).ok()?.as_str()),
+        Entries::Pin | Entries::All => scope.clone(),
+    });
+    if matches!(entries, Entries::All) {
+        let sites = std::fs::read_dir(&scope).into_iter().flatten().flatten();
+        dirs.extend(
+            sites
+                .filter(|site| !site.file_name().to_string_lossy().starts_with('.'))
+                .flat_map(|site| dirs_others_can_write(&site.path())),
+        );
+        dirs.sort();
+        dirs.dedup();
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    let quoted = |dirs: &[PathBuf]| {
+        let dirs: Vec<_> = dirs
+            .iter()
+            .map(|dir| shell_quote(&dir.to_string_lossy()))
+            .collect();
+        dirs.join(" ")
+    };
+    // One command for the whole store, which also covers files that a later pull makes writable. A
+    // directory above it is only changed itself, and never one like /tmp.
+    let (inside, above): (Vec<_>, Vec<_>) = dirs
+        .iter()
+        .cloned()
+        .partition(|dir| dir.starts_with(store_path));
+    let fix = if above.iter().any(|dir| is_sticky(dir)) {
+        "Move the store to a folder that only you can write to.".to_string()
+    } else {
+        let mut commands = Vec::new();
+        if !above.is_empty() {
+            commands.push(format!("chmod go-w {}", quoted(&above)));
+        }
+        if !inside.is_empty() {
+            let store = quoted(&[store_path.to_path_buf()]);
+            commands.push(format!("chmod -R go-rwx {store}"));
+        }
+        format!("Fix it with:\n{}", commands.join("\n"))
+    };
+    Some(format!(
+        "Other users can write to {}{}, so Passless doesn't save there.\n{fix}",
+        dirs[0].display(),
+        match dirs.len() - 1 {
+            0 => String::new(),
+            1 => " and 1 more folder".to_string(),
+            more => format!(" and {more} more folders"),
+        }
+    ))
+}
+
 /// Encrypt `plaintext` to `output_path` atomically.
 ///
 /// GnuPG's `--output <target>` truncates the target in place, so a crash, a kill or a panic in
@@ -627,6 +695,28 @@ fn encrypt_with_gnupg_binary(
     plaintext: &[u8],
     output_path: &Path,
 ) -> Result<()> {
+    encrypt_with_gnupg_options(binary, &[], recipients, plaintext, output_path)
+}
+
+/// [`encrypt_with_gnupg_binary`] for the PIN state, which is also written for recipients whose keys
+/// have no ownertrust, as it always was.
+pub(crate) fn encrypt_pin_state(
+    binary: &Path,
+    recipients: &[String],
+    plaintext: &[u8],
+    output_path: &Path,
+) -> Result<()> {
+    let options = ["--trust-model", "always"];
+    encrypt_with_gnupg_options(binary, &options, recipients, plaintext, output_path)
+}
+
+fn encrypt_with_gnupg_options(
+    binary: &Path,
+    options: &[&str],
+    recipients: &[String],
+    plaintext: &[u8],
+    output_path: &Path,
+) -> Result<()> {
     let parent = output_path.parent().ok_or_else(|| {
         Error::Storage(format!("No parent directory for {}", output_path.display()))
     })?;
@@ -636,7 +726,7 @@ fn encrypt_with_gnupg_binary(
         .ok_or_else(|| Error::Storage(format!("Invalid path {}", output_path.display())))?;
     let tmp_path = parent.join(temp_file_name(std::process::id(), file_name));
 
-    let result = run_gnupg_encrypt(binary, recipients, plaintext, &tmp_path)
+    let result = run_gnupg_encrypt(binary, options, recipients, plaintext, &tmp_path)
         .and_then(|()| publish_encrypted_file(&tmp_path, output_path, parent));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -652,6 +742,9 @@ pub(crate) const TEMP_FILE_EXCLUDE_PATTERN: &str = ".tmp.*.gpg.new";
 /// Temporary files younger than this are kept by the stale-file cleanup: another process may be
 /// in the middle of a write.
 const STALE_TEMP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The files of the PIN state, next to the RP directories.
+const PIN_ENTRY_FILES: [&str; 2] = ["pin_state.gpg", "pin_retries.local.gpg"];
 
 fn temp_file_name(pid: u32, file_name: &str) -> String {
     format!(".tmp.{pid}.{file_name}.new")
@@ -673,41 +766,52 @@ fn is_temp_file_name(name: &str) -> bool {
 }
 
 /// Remove temporary files a crash left in the credential subtree: regular files named exactly as
-/// [`temp_file_name`] makes them, directly inside an RP directory of `fido2_path`, at least
-/// [`STALE_TEMP_MIN_AGE`] old. Nothing else is touched. Returns how many were removed.
+/// [`temp_file_name`] makes them, directly inside an RP directory of `fido2_path`, or in
+/// `fido2_path` itself for the PIN state, at least [`STALE_TEMP_MIN_AGE`] old. Nothing else is
+/// touched. Returns how many were removed.
 fn remove_stale_temp_files(fido2_path: &Path) -> usize {
-    let mut removed = 0;
     let Ok(rp_dirs) = std::fs::read_dir(fido2_path) else {
         return 0;
     };
-    for rp_dir in rp_dirs.flatten() {
-        if !rp_dir.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(rp_dir.path()) else {
+    let removed: usize = rp_dirs
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|rp_dir| remove_stale_temp_files_in(&rp_dir.path(), is_temp_file_name))
+        .sum();
+    let is_pin_state = |name: &str| {
+        is_temp_file_name(name)
+            && PIN_ENTRY_FILES
+                .iter()
+                .any(|file| name.ends_with(&format!(".{file}.new")))
+    };
+    removed + remove_stale_temp_files_in(fido2_path, is_pin_state)
+}
+
+fn remove_stale_temp_files_in(dir: &Path, is_ours: impl Fn(&str) -> bool) -> usize {
+    let mut removed = 0;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
             continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !is_temp_file_name(name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
-            }
-            let old_enough = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= STALE_TEMP_MIN_AGE);
-            if old_enough && std::fs::remove_file(entry.path()).is_ok() {
-                warn!(
-                    "Removed a stale temporary credential file: {}",
-                    entry.path().display()
-                );
-                removed += 1;
-            }
+        if !is_ours(name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let old_enough = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_TEMP_MIN_AGE);
+        if old_enough && std::fs::remove_file(entry.path()).is_ok() {
+            warn!(
+                "Removed a stale temporary credential file: {}",
+                entry.path().display()
+            );
+            removed += 1;
         }
     }
     removed
@@ -746,6 +850,7 @@ fn publish_encrypted_file(tmp_path: &Path, target: &Path, parent: &Path) -> Resu
 
 fn run_gnupg_encrypt(
     binary: &Path,
+    options: &[&str],
     recipients: &[String],
     plaintext: &[u8],
     output_path: &Path,
@@ -762,7 +867,8 @@ fn run_gnupg_encrypt(
         .arg("--yes")
         .arg("--batch")
         .arg("--compress-algo=none")
-        .arg("--no-encrypt-to");
+        .arg("--no-encrypt-to")
+        .args(options);
 
     for recipient in recipients {
         command.arg("--recipient").arg(recipient);
@@ -1028,8 +1134,12 @@ impl CredentialStorage for PassStorageAdapter {
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
-    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
-        crate::storage::index::insecure_rp_dirs(&self.get_fido2_path())
+    fn write_blocked(&self, rp_id: Option<&str>) -> Option<String> {
+        write_blocked(
+            &self.store_path,
+            &self.path,
+            rp_id.map_or(Entries::All, Entries::PasskeysOf),
+        )
     }
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
@@ -1047,7 +1157,7 @@ impl CredentialStorage for PassStorageAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::fs;
@@ -1066,7 +1176,7 @@ mod tests {
     /// probe run has been spawned successfully, so the code under test never
     /// races the fork window.
     #[cfg(unix)]
-    fn write_fake_gpg(path: &Path, body: &str) {
+    pub(crate) fn write_fake_gpg(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
 
         const PROBE_ARG: &str = "--passless-test-probe";
@@ -1392,13 +1502,13 @@ printf plaintext
         assert_eq!(calls, vec!["normal".to_string(), "normal".to_string()]);
     }
 
-    // ── parse_gpg_id_content ─────────────────────────────────────────────
+    // ── parse_gpg_id_selectors ───────────────────────────────────────────
 
     #[test]
     fn test_parse_single_key_id() {
         let dir = Path::new("/tmp/test");
         let content = "ABCDEF0123456789ABCDEF0123456789ABCDEF01\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok());
     }
 
@@ -1406,7 +1516,7 @@ printf plaintext
     fn test_parse_skips_comments_and_blanks() {
         let dir = Path::new("/tmp/test");
         let content = "# comment\n\nABCDEF0123456789ABCDEF0123456789ABCDEF01\n  \n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok());
     }
 
@@ -1414,7 +1524,7 @@ printf plaintext
     fn test_parse_accepts_short_key_id_like_pass() {
         let dir = Path::new("/tmp/test");
         let content = "DEADBEEF\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok(), "pass delegates short key IDs to GnuPG");
     }
 
@@ -1422,7 +1532,7 @@ printf plaintext
     fn test_parse_strips_subkey_marker() {
         let dir = Path::new("/tmp/test");
         let content = "ABCDEF0123456789ABCDEF0123456789ABCDEF01!\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(
             result.is_ok(),
             "key ID with ! subkey marker should be accepted"
@@ -1434,21 +1544,21 @@ printf plaintext
         let dir = Path::new("/tmp/test");
         let content =
             "ABCDEF0123456789ABCDEF0123456789ABCDEF01\n1234567890ABCDEF1234567890ABCDEF12345678\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_parse_empty_content_fails() {
         let dir = Path::new("/tmp/test");
-        let result = gpg_id::parse_gpg_id_content("", &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors("", &dir.join(".gpg-id"));
         assert!(result.is_err());
     }
 
     #[test]
     fn test_parse_only_comments_fails() {
         let dir = Path::new("/tmp/test");
-        let result = gpg_id::parse_gpg_id_content("# only a comment\n", &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors("# only a comment\n", &dir.join(".gpg-id"));
         assert!(result.is_err());
     }
 
@@ -1456,7 +1566,7 @@ printf plaintext
     fn test_parse_accepts_user_id_like_pass() {
         let dir = Path::new("/tmp/test");
         let content = "Jason@zx2c4.com\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok(), "pass accepts GnuPG user ID selectors");
     }
 
@@ -1474,7 +1584,7 @@ printf plaintext
     fn test_parse_0x_prefix_stripped() {
         let dir = Path::new("/tmp/test");
         let content = "0xABCDEF0123456789ABCDEF0123456789ABCDEF01\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok(), "0x-prefixed key ID should be accepted");
     }
 
@@ -1642,7 +1752,59 @@ printf plaintext
 
     /// Shell lines of a fake `gpg` that writes its stdin to the `--output` file.
     #[cfg(unix)]
-    const FAKE_GPG_WRITES_OUTPUT: &str = "out=\nprev=\nfor a in \"$@\"; do [ \"$prev\" = --output ] && out=\"$a\"; prev=\"$a\"; done\ncat > \"$out\"\n";
+    pub(crate) const FAKE_GPG_WRITES_OUTPUT: &str = "out=\nprev=\nfor a in \"$@\"; do [ \"$prev\" = --output ] && out=\"$a\"; prev=\"$a\"; done\ncat > \"$out\"\n";
+
+    #[test]
+    fn the_fix_for_a_shared_folder_fits_the_folder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let above = dir.path().join("it's above");
+        let store = above.join("store");
+        fs::create_dir_all(store.join("fido2/example.org")).unwrap();
+        let above_fix = format!("chmod go-w {}", shell_quote(&above.to_string_lossy()));
+        let store_fix = format!("chmod -R go-rwx {}", shell_quote(&store.to_string_lossy()));
+        let move_it = "Move the store to a folder that only you can write to.".to_string();
+        let modes = [&above, &store, &store.join("fido2/example.org")];
+        for (above_mode, store_mode, site_mode, fix) in [
+            (0o755, 0o755, 0o755, None),
+            (0o755, 0o775, 0o755, Some(store_fix.clone())),
+            (0o775, 0o755, 0o755, Some(above_fix.clone())),
+            (
+                0o775,
+                0o775,
+                0o755,
+                Some(format!("{above_fix}\n{store_fix}")),
+            ),
+            (0o1777, 0o775, 0o755, Some(move_it)),
+            (0o755, 0o755, 0o775, Some(store_fix)),
+        ] {
+            for (folder, mode) in modes.iter().zip([above_mode, store_mode, site_mode]) {
+                fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let blocked = |entries| write_blocked(&store, Path::new("fido2"), entries);
+            for (entries, applies) in [
+                (Entries::All, true),
+                (Entries::PasskeysOf("example.org"), true),
+                (Entries::PasskeysOf("example.com"), site_mode == 0o755),
+                (Entries::Pin, site_mode == 0o755),
+            ] {
+                match (blocked(entries), fix.as_ref().filter(|_| applies)) {
+                    (None, None) => {}
+                    (Some(text), Some(fix)) => {
+                        assert_eq!(
+                            text.split_once('\n')
+                                .unwrap()
+                                .1
+                                .trim_start_matches("Fix it with:\n"),
+                            fix
+                        );
+                    }
+                    other => panic!("{above_mode:o} {store_mode:o} {site_mode:o}: {other:?}"),
+                }
+            }
+        }
+    }
 
     fn leftover_temporaries(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)
@@ -1698,6 +1860,7 @@ printf plaintext
         let reencrypt_name = rp.join(".tmp.4242.ee.gpg");
         let outside = store.join("other/.tmp.4242.ff.gpg.new");
         let at_root = fido2.join(".tmp.4242.gg.gpg.new");
+        let pin = fido2.join(".tmp.4242.pin_retries.local.gpg.new");
         for path in [
             &stale,
             &fresh,
@@ -1706,19 +1869,27 @@ printf plaintext
             &reencrypt_name,
             &outside,
             &at_root,
+            &pin,
         ] {
             fs::write(path, b"x").unwrap();
         }
         let old = std::time::Duration::from_secs(3600);
-        for path in [&stale, &lookalike, &reencrypt_name, &outside, &at_root] {
+        for path in [
+            &stale,
+            &lookalike,
+            &reencrypt_name,
+            &outside,
+            &at_root,
+            &pin,
+        ] {
             age_file(path, old);
         }
         let link = rp.join(".tmp.4244.hh.gpg.new");
         std::os::unix::fs::symlink(&credential, &link).unwrap();
 
-        assert_eq!(remove_stale_temp_files(&fido2), 1);
+        assert_eq!(remove_stale_temp_files(&fido2), 2);
 
-        assert!(!stale.exists());
+        assert!(!stale.exists() && !pin.exists());
         for kept in [
             &fresh,
             &credential,

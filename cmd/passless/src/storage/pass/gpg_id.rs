@@ -116,12 +116,9 @@ pub fn find_nearest_gpg_id_for_dir(
 /// nearest `.gpg-id` file found. This enforces pass-compatible recipient
 /// resolution semantics: a closer `.gpg-id` (e.g. `fido2/.gpg-id`) overrides
 /// the root `.gpg-id`.
-pub fn resolve_recipients_for_target(
-    store_root: &Path,
-    target: &Path,
-) -> Result<prs_lib::Recipients> {
+pub fn resolve_recipients_for_target(store_root: &Path, target: &Path) -> Result<Vec<String>> {
     let (gpg_id_path, content) = find_nearest_gpg_id(store_root, target)?;
-    parse_gpg_id_content(&content, &gpg_id_path)
+    parse_gpg_id_selectors(&content, &gpg_id_path)
 }
 
 /// Parse GPG recipient selectors from .gpg-id file content.
@@ -176,26 +173,6 @@ pub fn parse_gpg_id_selectors(content: &str, gpg_id_path: &Path) -> Result<Vec<S
         gpg_id_path
     );
     Ok(recipients)
-}
-
-/// Resolve GPG recipients for prs-lib.
-///
-/// prs-lib models GPG keys using a field named `fingerprint`, but its GnuPG
-/// backend ultimately forwards that value to `gpg --recipient`. Preserve the
-/// selector verbatim so GnuPG, rather than Passless, applies recipient matching
-/// semantics just like pass does.
-pub fn parse_gpg_id_content(content: &str, gpg_id_path: &Path) -> Result<prs_lib::Recipients> {
-    let keys = parse_gpg_id_selectors(content, gpg_id_path)?
-        .into_iter()
-        .map(|selector| {
-            prs_lib::Key::Gpg(prs_lib::crypto::proto::gpg::Key {
-                fingerprint: selector,
-                user_ids: vec![],
-            })
-        })
-        .collect::<Vec<_>>();
-
-    Ok(prs_lib::Recipients::from(keys))
 }
 
 /// Parse GPG key ID strings from `.gpg-id` file content.

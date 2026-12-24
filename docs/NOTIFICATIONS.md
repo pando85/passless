@@ -82,17 +82,25 @@ Action: sign in with a passkey as bob
 
 ## Credential folders that cannot be written
 
-Passless refuses to save a credential into a per-site folder (for example
-`~/.password-store/fido2/example.com`) that group or other users can access. Folders created by
-older releases may be `755`. On the human (USB HID) authenticator, Passless shows an error
-notification:
+Passless doesn't save into a folder that is not safe from other users:
 
-- at startup, listing every such folder;
-- when a registration, or the sign-in counter update of an existing passkey, fails because of
-  one, naming the site.
+- **local and TPM:** the folder of a site, when others can read or write it. Folders created by older
+  releases may be `755`.
+- **pass:** a folder of the store, or one above it, when others can **write** to it. Git makes such
+  folders (`775`) when you clone a store with umask 002. When others can only read it, Passless saves
+  there. The entries are encrypted, but others can see the names of the sites. To hide them too:
+  `chmod -R go-rwx ~/.password-store`.
 
-Both include the fix, `chmod 700 '<folder>'`, with the path shell-quoted. The startup check is also logged as a warning for
-every backend, agent backends included; agent-only daemons show no notification.
+On the human (USB HID) authenticator, Passless shows an error notification:
+
+- at startup, with the folders;
+- when a registration, or the sign-in counter update of an existing passkey, fails because of one,
+  naming the site;
+- for pass, when a [PIN](PIN.md) can't be used because of one.
+
+All include the fix, for example `chmod 700 '<folder>'` or, for pass, `chmod -R go-rwx '<store>'`. The
+startup check is also logged as a warning for every backend, agent backends included; agent-only daemons
+show no notification.
 
 ## Supported notification servers
 

@@ -45,8 +45,8 @@ pub trait HumanPrompts: Send {
     /// (`PASSLESS_INTERACTION_MODE=automatic`). `Err` when the setting cannot be read.
     fn interaction_is_automatic(&self) -> Result<bool, String>;
 
-    /// Tell the user about a storage problem they must fix themselves. Nothing to answer.
-    /// The default does nothing, so scripted test prompts stay silent.
+    /// Tell the user about a problem, mostly of the storage, that they must fix themselves. Nothing
+    /// to answer. The default does nothing, so scripted test prompts stay silent.
     fn storage_problem(&mut self, _title: &str, _body: &str) {}
 }
 
