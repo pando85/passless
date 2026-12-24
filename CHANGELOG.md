@@ -15,6 +15,7 @@ Read these before you upgrade. Who uses none of them needs no change.
 - **`raa-gateway` with claim rules** (`[[oidc.rules]]`, `oidc.rules` in the Helm chart) does not start in two cases ([#769](https://github.com/pando85/passless/pull/769)):
   - `audiences` has the issuer itself or the Kubernetes API (`https://kubernetes.default.svc`). Put a name of this server there, such as `https://raa.example.org/mcp`, and let the clients ask for tokens with that audience.
   - The issuer is GitHub Actions, and a rule has none of the claims `repository_id`, `repository_owner_id`, `repository`, `repository_owner` and `sub`. Add one to each rule, best `repository_id`.
+- **Helm chart:** upgrade with your values file (`--values`) or with `--reset-then-reuse-values` (Helm 3.14 or later). `--reuse-values` fails, since the old values lack the new ones ([#769](https://github.com/pando85/passless/pull/769)).
 
 ### Changed
 
