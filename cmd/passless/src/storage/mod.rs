@@ -125,6 +125,12 @@ pub(crate) fn credential_ref(credential: &soft_fido2::Credential) -> soft_fido2:
     }
 }
 
+/// Whether two copies are the same passkey: the key, the site and the user. The rest can change.
+#[cfg(feature = "agent")]
+pub fn is_same_passkey(a: &soft_fido2::Credential, b: &soft_fido2::Credential) -> bool {
+    a.id == b.id && a.alg == b.alg && a.key == b.key && a.rp.id == b.rp.id && a.user.id == b.user.id
+}
+
 /// The signature counter that follows `counter`: the one rule for every backend. `at_least` comes
 /// from [`lowest_counter`].
 fn following_counter(counter: u32, at_least: u32) -> u32 {
@@ -147,7 +153,7 @@ pub fn counter_to_increment(counter: u32, at_least: u32) -> u32 {
     counter.max(at_least.saturating_sub(1))
 }
 
-fn unix_seconds() -> u64 {
+pub(crate) fn unix_seconds() -> u64 {
     #[cfg(test)]
     if let Some(seconds) = test_clock::now() {
         return seconds;
@@ -195,6 +201,9 @@ pub(crate) mod test_clock {
     }
 }
 
+/// The stored credential is damaged, or encrypted with another key: reading it again does not help.
+pub const CANNOT_OPEN: soft_fido2::Error = soft_fido2::Error::InvalidCallbackResult;
+
 /// Why the file of a credential did not open. Only a file that is gone is a credential that does not
 /// exist: one that this process may not read, for example, is a store that does not work.
 fn open_error(error: &std::io::Error) -> soft_fido2::Error {
@@ -224,8 +233,10 @@ pub trait CredentialStorage: Send + Sync {
     /// it: the counter to sign with. It is not below `at_least`, see [`lowest_counter`].
     ///
     /// A backend that others write to at the same time overrides this. The counter it returns can be
-    /// more than one above the counter of `credential`. It must fail if anything else of the
-    /// credential changed since, or if it cannot tell whether the counter was stored.
+    /// more than one above the counter of `credential`. It must fail if the key, the site or the
+    /// user changed since, or if it cannot tell whether the counter was stored. The names, the
+    /// credential protection and the backup flags may have changed: the new ones stay stored, and
+    /// this one sign-in still uses those of `credential`.
     // Agent sign-ins only: soft-fido2 counts for the human path and calls `write`.
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     fn next_counter(&mut self, credential: &soft_fido2::Credential, at_least: u32) -> Result<u32> {
@@ -362,6 +373,25 @@ pub trait CredentialStorage: Send + Sync {
     /// End what [`Self::unlock`] started and forget everything read since.
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     fn lock(&mut self) {}
+
+    /// The flag for whoever writes to the same store in another way, if this one caches.
+    #[cfg(feature = "agent")]
+    fn outdated(&self) -> Option<vault::Outdated> {
+        None
+    }
+
+    /// Store a credential that the user's own passless sent, and mark it as such. [`Self::write`] and
+    /// [`Self::next_counter`] keep the mark.
+    #[cfg(feature = "agent")]
+    fn write_synced(&mut self, _credential: soft_fido2::CredentialRef) -> Result<()> {
+        Err(soft_fido2::Error::Other)
+    }
+
+    /// Whether the credential `id` has the mark of [`Self::write_synced`].
+    #[cfg(feature = "agent")]
+    fn is_synced(&mut self, _id: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 impl CredentialStorage for Box<dyn CredentialStorage> {
@@ -435,6 +465,21 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 
     fn lock(&mut self) {
         (**self).lock()
+    }
+
+    #[cfg(feature = "agent")]
+    fn outdated(&self) -> Option<vault::Outdated> {
+        (**self).outdated()
+    }
+
+    #[cfg(feature = "agent")]
+    fn write_synced(&mut self, credential: soft_fido2::CredentialRef) -> Result<()> {
+        (**self).write_synced(credential)
+    }
+
+    #[cfg(feature = "agent")]
+    fn is_synced(&mut self, id: &[u8]) -> Result<bool> {
+        (**self).is_synced(id)
     }
 }
 

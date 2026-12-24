@@ -43,6 +43,9 @@ pub const MASTER_KEY_LEN: usize = 32;
 
 const RECORD_INFO: &[u8] = b"passless/envelope/v1/record";
 const KEY_ID_INFO: &[u8] = b"passless/envelope/v1/key-id";
+/// Not for envelopes: see [`KeyRing::sync_secret`].
+#[cfg(feature = "agent")]
+const SYNC_KEM_INFO: &[u8] = b"passless/sync/v1/kem";
 
 /// The master key as 64 hexadecimal digits or base64, for containers. It wins over
 /// `encryption_key_file`.
@@ -221,6 +224,17 @@ impl KeyRing {
                 "a previous encryption key is set without a current one".to_string(),
             )),
         }
+    }
+
+    /// The secret of the key that passkeys are sealed to when they are synced to this daemon. The same
+    /// in every daemon with the same current key.
+    #[cfg(feature = "agent")]
+    pub fn sync_secret(&self) -> Zeroizing<[u8; 32]> {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, self.current.bytes.as_slice())
+            .expand(SYNC_KEM_INFO, secret.as_mut_slice())
+            .expect("32 bytes is a valid HKDF length");
+        secret
     }
 }
 
