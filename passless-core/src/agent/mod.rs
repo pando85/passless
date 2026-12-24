@@ -27,8 +27,8 @@ pub use protocol::{
     PrincipalResponseFrame, ProfileDiagnosticReport, ProfileGrantedRules, ProfileInfo, ProfileList,
     ProfileStatusResponse, ProfileSummary, ProtocolError, ProtocolVersion, RecommendedAction,
     RegisterCredentialRequest, RegisterCredentialResponse, RequestFrame, ResponseFrame, Role,
-    SeqpacketCodec, SessionEndReason, SessionEndResponse, SessionInfo, SessionList, Validate,
-    ValidationErrors,
+    SeqpacketCodec, SessionEndReason, SessionEndResponse, SessionInfo, SessionList, SyncAction,
+    SyncAnswer, Validate, ValidationErrors,
 };
 pub use resolve::{
     GrantSource, MatchedRule, NoGrantedRules, RuleIdentity, resolve_rules, rule_for_host,

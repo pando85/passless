@@ -1255,6 +1255,15 @@ pub enum AgentAdminAction {
         #[command(subcommand)]
         action: AdminAuditAction,
     },
+    /// Copy a user's own passkeys into the store of a profile
+    ///
+    /// For a gateway that receives them from the user's passless. Standard input holds the user's
+    /// token on the first line (it can be empty for `storage.local`), then the request as JSON. A
+    /// passkey is never returned.
+    Sync {
+        #[command(subcommand)]
+        action: AdminSyncAction,
+    },
     /// Shut down the running daemon
     #[command(hide = true)]
     Shutdown {
@@ -1308,6 +1317,33 @@ pub enum AdminProfileAction {
         #[arg(value_name = "PROFILE")]
         profile: String,
     },
+}
+
+/// Admin sync actions
+#[cfg(feature = "agent")]
+#[derive(Subcommand, Debug, Clone)]
+pub enum AdminSyncAction {
+    /// Show the key that passkeys are sealed to, to compare its ID with the one a client shows
+    Key,
+    /// Tell the store, the key and the kind of signature counter
+    Info(AdminSyncTarget),
+    /// List the IDs and sites of the passkeys in the store: `{"after": <next of the page before>}`
+    List(AdminSyncTarget),
+    /// Store a sealed passkey: `{"id": .., "body": {"v": 1, "rp": .., "key": .., "sealed": ..}}`
+    Put(AdminSyncTarget),
+    /// Delete a passkey: `{"id": .., "body": {"v": 1, "rp": ..}}`
+    Delete(AdminSyncTarget),
+}
+
+#[cfg(feature = "agent")]
+#[derive(clap::Args, Debug, Clone)]
+pub struct AdminSyncTarget {
+    /// Profile identifier
+    #[arg(value_name = "PROFILE")]
+    pub profile: String,
+    /// Whom the request is from, for the audit, such as `oidc:<issuer name>:<subject>`
+    #[arg(long, value_name = "SCHEME:VALUE")]
+    pub external_principal: Option<crate::agent::ExternalPrincipal>,
 }
 
 /// Admin policy actions

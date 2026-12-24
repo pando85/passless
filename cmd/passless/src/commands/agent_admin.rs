@@ -1,26 +1,33 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use passless_core::{
     AdminAuditAction, AdminAuditExportFormat, AdminBrowserAction, AdminCredentialAction,
     AdminGrantAction, AdminGrantsAction, AdminPolicyAction, AdminPrincipalsAction,
-    AdminProfileAction, AdminSessionsAction, AgentAdminAction, AgentSkillScope, AgentSkillTarget,
-    CredentialRef, Error, GrantId, OutputFormat, ProfileId, Result,
+    AdminProfileAction, AdminSessionsAction, AdminSyncAction, AdminSyncTarget, AgentAdminAction,
+    AgentSkillScope, AgentSkillTarget, CredentialRef, Error, GrantId, OutputFormat, ProfileId,
+    Result,
 };
 
 use passless_core::agent::PrincipalSessionId;
-use passless_core::agent::protocol::{AdminRequest, AuditExportFormat, GrantedRuleList};
+use passless_core::agent::protocol::{
+    AdminRequest, AdminResponse, AuditExportFormat, ErrorCode, GrantedRuleList, MAX_USER_TOKEN_LEN,
+    SyncAction, SyncAnswer, UserToken,
+};
+use passless_core::sync::{MAX_BODY_LEN, SyncError, VERSION};
 
 use serde::Serialize;
 
 use crate::agent::audit_lines::CollectedLines;
-use crate::agent::client::{AdminClient, resolve_runtime_base};
+use crate::agent::client::{AdminClient, ClientError, resolve_runtime_base};
 
 const ENVELOPE_VERSION: &str = "1";
+/// The longest input of a sync request: the token, the body, the ID and the JSON around them.
+const MAX_SYNC_INPUT: usize = MAX_USER_TOKEN_LEN + MAX_BODY_LEN + 256;
 
 pub(super) const SKILL_NAME: &str = "passless-agent";
 pub(super) const SKILL_CONTENT: &str = include_str!("../../assets/skills/passless-agent/SKILL.md");
@@ -175,6 +182,7 @@ pub fn dispatch_admin(output: OutputFormat, action: &AgentAdminAction) -> Result
         AgentAdminAction::Principals { action } => dispatch_admin_principals(output, action),
         AgentAdminAction::Browser { action } => dispatch_browser(output, action),
         AgentAdminAction::Audit { action } => dispatch_audit(output, action),
+        AgentAdminAction::Sync { action } => dispatch_sync(output, action),
         AgentAdminAction::Shutdown { confirm } => dispatch_shutdown(output, *confirm),
     }
 }
@@ -256,7 +264,6 @@ fn dispatch_profile(output: OutputFormat, action: &AdminProfileAction) -> Result
             }
         }
         AdminProfileAction::Unlock { profile } => {
-            use std::io::Read;
             let mut token = zeroize::Zeroizing::new(String::new());
             std::io::stdin()
                 .take(passless_core::agent::protocol::MAX_USER_TOKEN_LEN as u64 + 2)
@@ -1142,6 +1149,127 @@ fn dispatch_audit(output: OutputFormat, action: &AdminAuditAction) -> Result<()>
             }
         }
     }
+}
+
+/// One request of a gateway: the token and the request on stdin, one line of JSON on stdout. Whatever
+/// goes wrong, that is `{"error": ..}`, and the command fails.
+fn dispatch_sync(output: OutputFormat, action: &AdminSyncAction) -> Result<()> {
+    let answer = match action {
+        AdminSyncAction::Key => ask_daemon(AdminRequest::SyncKey),
+        action => sync_answer(action),
+    };
+    let json = match answer {
+        Ok(AdminResponse::SyncKey(key)) if matches!(output, OutputFormat::Plain) => {
+            println!("{}", key.id);
+            return Ok(());
+        }
+        Ok(AdminResponse::SyncKey(key)) => return admin_output_json(&key),
+        Ok(AdminResponse::Sync(SyncAnswer::Info(info))) => serde_json::to_value(info),
+        Ok(AdminResponse::Sync(SyncAnswer::List(list))) => serde_json::to_value(list),
+        Ok(AdminResponse::Sync(SyncAnswer::Put(result))) => {
+            Ok(serde_json::json!({ "result": result }))
+        }
+        Ok(AdminResponse::Sync(SyncAnswer::Deleted)) => {
+            Ok(serde_json::json!({ "result": "deleted" }))
+        }
+        Ok(AdminResponse::Sync(SyncAnswer::Refused(error))) => {
+            return sync_failed(error, "the daemon refused the request");
+        }
+        Ok(_) => return sync_failed(SyncError::Unavailable, "unexpected response"),
+        Err((error, reason)) => return sync_failed(error, &reason),
+    };
+    println!("{}", json.map_err(|e| Error::Other(e.to_string()))?);
+    Ok(())
+}
+
+fn sync_failed(error: SyncError, reason: &str) -> Result<()> {
+    let mut json = serde_json::json!({ "error": error });
+    if error == SyncError::Clock {
+        // The clock of this machine, which is the daemon's.
+        let now = std::time::UNIX_EPOCH.elapsed();
+        json["time"] = now.map_or(0, |now| now.as_secs()).into();
+    }
+    println!("{json}");
+    Err(Error::Other(format!("{error}: {reason}")))
+}
+
+/// Why a request of a gateway failed: for the gateway, and for its log.
+type SyncFailure = (SyncError, String);
+
+fn ask_daemon(request: AdminRequest) -> std::result::Result<AdminResponse, SyncFailure> {
+    let answer = resolve_runtime_base()
+        .and_then(|base| AdminClient::connect(&base))
+        .and_then(|mut client| client.request(request));
+    answer.map_err(|e| (sync_error(&e), e.to_string()))
+}
+
+fn sync_error(error: &ClientError) -> SyncError {
+    match error {
+        ClientError::Protocol(error) => match error.code {
+            ErrorCode::Busy => SyncError::Busy,
+            ErrorCode::NotFound => SyncError::NoOwnStore,
+            ErrorCode::BadRequest | ErrorCode::MalformedMessage => SyncError::Malformed,
+            ErrorCode::MessageTooLarge => SyncError::TooLarge,
+            _ => SyncError::Unavailable,
+        },
+        _ => SyncError::Unavailable,
+    }
+}
+
+fn sync_answer(action: &AdminSyncAction) -> std::result::Result<AdminResponse, SyncFailure> {
+    let mut input = zeroize::Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .take(MAX_SYNC_INPUT as u64 + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| (SyncError::Unavailable, format!("cannot read stdin: {e}")))?;
+    let (target, token, action) = match sync_request(action, &input) {
+        Ok(request) => request,
+        Err(error) => return Err((error, "the request is not valid".to_string())),
+    };
+    let profile_id =
+        ProfileId::new(&target.profile).map_err(|e| (SyncError::NoOwnStore, e.to_string()))?;
+    ask_daemon(AdminRequest::Sync {
+        profile_id,
+        user_token: UserToken::new(token),
+        external_principal: target.external_principal.clone(),
+        action,
+    })
+}
+
+/// The token of the first line of `input` and the request in the rest.
+fn sync_request<'a>(
+    action: &'a AdminSyncAction,
+    input: &[u8],
+) -> std::result::Result<(&'a AdminSyncTarget, String, SyncAction), SyncError> {
+    if input.len() > MAX_SYNC_INPUT {
+        return Err(SyncError::TooLarge);
+    }
+    let line = input.iter().position(|b| *b == b'\n');
+    let (token, body) = input.split_at(line.unwrap_or(input.len()));
+    let token = std::str::from_utf8(token).map_err(|_| SyncError::Malformed)?;
+    let token = token.trim().to_string();
+    if token.len() > MAX_USER_TOKEN_LEN {
+        return Err(SyncError::TooLarge);
+    }
+    let (target, name) = match action {
+        AdminSyncAction::Key => return Err(SyncError::Malformed),
+        AdminSyncAction::Info(target) => return Ok((target, token, SyncAction::Info)),
+        AdminSyncAction::List(target) => (target, "list"),
+        AdminSyncAction::Put(target) => (target, "put"),
+        AdminSyncAction::Delete(target) => (target, "delete"),
+    };
+    let request: serde_json::Value = match body.trim_ascii() {
+        b"" => serde_json::json!({}),
+        body => serde_json::from_slice(body).map_err(|_| SyncError::Malformed)?,
+    };
+    // Another version may have other fields.
+    let version = request["body"]["v"].as_u64();
+    if version.is_some_and(|version| version != u64::from(VERSION)) {
+        return Err(SyncError::Version);
+    }
+    let action = serde_json::json!({ name: request });
+    let action = serde_json::from_value(action).map_err(|_| SyncError::Malformed)?;
+    Ok((target, token, action))
 }
 
 fn dispatch_shutdown(output: OutputFormat, confirm: bool) -> Result<()> {

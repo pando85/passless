@@ -7085,6 +7085,35 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn an_agent_signs_in_with_a_passkey_from_sync() {
+            let _clock = crate::storage::test_clock::Clock::at(5_000);
+            let mut f = AuditTestFixture::default_allow();
+            f.security_config.signature_counter = None;
+            f.security_config.constant_signature_counter = false;
+            let (private, public) = soft_fido2_crypto::ecdsa::generate_keypair();
+            let mut passkey = f.storage.lock().unwrap().read(&[1; 32]).unwrap();
+            passkey.key = soft_fido2::CredentialKey::software(soft_fido2_ctap::SecBytes::new(
+                private.to_vec(),
+            ));
+            passkey.sign_count = 4_000;
+            let (_dir, storage) = crate::agent::sync::tests::synced(&passkey);
+            f.storage = Arc::new(Mutex::new(storage));
+
+            let response = f.make_handler().sign(&f.make_ctx(), &f.make_req()).unwrap();
+            let PrincipalResponse::SignAssertionResult(response) = response else {
+                panic!("expected SignAssertionResult");
+            };
+            let part = |text: &str| super::b64u_decode(text).unwrap();
+            assert_eq!(part(&response.credential_id_b64u), passkey.id);
+            assert_eq!(part(&response.user_handle_b64u), passkey.user.id);
+            let mut signed = part(&response.authenticator_data_b64u);
+            assert_eq!(signed[33..37], 5_000u32.to_be_bytes());
+            signed.extend(Sha256::digest(part(&response.client_data_json_b64u)));
+            soft_fido2_crypto::ecdsa::verify(&public, &signed, &part(&response.signature_b64u))
+                .unwrap();
+        }
+
+        #[test]
         fn the_counter_the_store_chose_is_signed_and_audited() {
             let mut f = AuditTestFixture::default_allow();
             f.security_config.constant_signature_counter = false;
