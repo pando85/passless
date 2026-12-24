@@ -1,11 +1,12 @@
-//! The client and the login against a provider and a server on this machine.
+//! The client, the login and the login page against a provider and a server on this machine.
 
 use super::client::{Client, Http, HttpAnswer, HttpRequest, failure};
-use super::files::{Files, Pins, Secret, Token};
+use super::files::{Files, LostLogin, Pins, Secret, Token};
 use super::login::{
     Attempt, Code, LOGIN_TIMEOUT, TokenError, account_in, discover, owner_in, refresh,
 };
-use super::remote::{Failure, Remote, Stop};
+use super::page::{Desk, Desktop, browser_command, is_due};
+use super::remote::{Failure, Notice, Remote, Stop};
 use super::tests::{LISTED, passkey, settings, wait_for};
 use super::*;
 
@@ -18,7 +19,7 @@ use passless_core::sync::{SyncError, encode_id};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use fake::{Fake, STORE, get};
@@ -91,6 +92,19 @@ impl Machine {
     fn login(&self) -> String {
         self.files.token().unwrap().unwrap().login
     }
+
+    /// The provider ends the login, and the client sees it.
+    fn lose_login(&self) {
+        self.fake.state().refresh_tokens.clear();
+        let lost = Failure::Stopped(Stop::LoginLost);
+        assert_eq!(self.client().list(None).unwrap_err(), lost);
+    }
+
+    fn desk(&self, desktop: &TestDesktop) -> Arc<Desk> {
+        let (config, files) = (self.config.clone(), self.files.clone());
+        let desk = Desk::new(Box::new(desktop.clone()), config, files);
+        Arc::new(desk.looking_each(Duration::from_millis(50)))
+    }
 }
 
 fn record(id: u8) -> SyncRecordV1 {
@@ -99,6 +113,90 @@ fn record(id: u8) -> SyncRecordV1 {
 
 fn key(id: u8) -> String {
     encode_id(&[id; 4])
+}
+
+/// Notes what it is asked to show, and does what the user does.
+#[derive(Clone, Default)]
+struct TestDesktop {
+    visible: Arc<AtomicBool>,
+    pages: Arc<Mutex<Vec<String>>>,
+    texts: Arc<Mutex<Vec<String>>>,
+    /// How often the user still chooses "Log in".
+    clicks: Arc<AtomicUsize>,
+    /// So long the user looks at a notification with an action.
+    looks: Arc<Mutex<Duration>>,
+    /// The user logs in on each page, at [`Fake`].
+    logs_in: Arc<AtomicBool>,
+}
+
+impl TestDesktop {
+    fn visible() -> Self {
+        let desktop = Self::default();
+        desktop.visible.store(true, Ordering::SeqCst);
+        desktop
+    }
+
+    fn pages(&self) -> usize {
+        self.pages.lock().unwrap().len()
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.texts.lock().unwrap().clone()
+    }
+}
+
+impl Desktop for TestDesktop {
+    fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::SeqCst)
+    }
+
+    fn open(&self, url: &str) -> Result<(), String> {
+        self.pages.lock().unwrap().push(url.to_string());
+        if self.logs_in.load(Ordering::SeqCst) {
+            let url = url.to_string();
+            std::thread::spawn(move || get(&location(&get(&url, None)), None));
+        }
+        Ok(())
+    }
+
+    fn show(&self, text: &str, is_lost: Option<&dyn Fn() -> bool>) -> Result<bool, String> {
+        let button = if is_lost.is_some() { " [Log in]" } else { "" };
+        self.texts.lock().unwrap().push(format!("{text}{button}"));
+        if let Some(is_lost) = is_lost {
+            // As the real one, it does not see at once that the login is back.
+            let mut left = *self.looks.lock().unwrap();
+            while !left.is_zero() {
+                let step = left.min(Duration::from_secs(1));
+                std::thread::sleep(step);
+                left -= step;
+                if !left.is_zero() && !is_lost() {
+                    return Ok(false);
+                }
+            }
+        }
+        let one_less = |clicks: usize| clicks.checked_sub(1);
+        let click = Ordering::SeqCst;
+        Ok(is_lost.is_some() && self.clicks.try_update(click, click, one_less).is_ok())
+    }
+}
+
+fn location(answer: &str) -> String {
+    let line = answer
+        .lines()
+        .find_map(|line| line.strip_prefix("Location: "));
+    line.unwrap_or_else(|| panic!("{answer}")).to_string()
+}
+
+fn lost() -> Notice {
+    Notice::Stopped {
+        why: Stop::LoginLost,
+        deletions: 0,
+    }
+}
+
+/// Long enough for a page that must not open.
+fn a_while() {
+    std::thread::sleep(Duration::from_millis(700));
 }
 
 // The login
@@ -745,4 +843,291 @@ fn a_logout_ends_the_login_at_the_provider() {
     let not_ended = client.log_out().unwrap().unwrap();
     assert!(not_ended.contains("503"), "{not_ended}");
     assert!(machine.files.token().unwrap().is_none());
+}
+
+// The login page
+
+#[test]
+fn a_lost_login_opens_one_page_and_the_login_goes_on() {
+    let machine = Machine::new();
+    machine.lose_login();
+    let desktop = TestDesktop::visible();
+    desktop.logs_in.store(true, Ordering::SeqCst);
+    machine.desk(&desktop).tell(lost());
+    wait_for("login", || machine.login() != "first");
+    assert_eq!(desktop.pages(), 1);
+    assert_eq!(desktop.texts().len(), 1, "one notification");
+    machine.client().list(None).unwrap();
+}
+
+#[test]
+fn a_page_opens_once_for_a_lost_login_across_restarts() {
+    let machine = Machine::new();
+    machine.lose_login();
+    let desktop = TestDesktop::visible();
+    // The user does not log in.
+    let desk = machine.desk(&desktop);
+    desk.tell(lost());
+    wait_for("page", || desktop.pages() == 1);
+    let mut opened = machine.files.lost_login().unwrap().unwrap();
+    assert!(opened.page_opened);
+    desk.tell(lost());
+    // A restart a day later: the client asks the provider again, with the same answer.
+    opened.last_page = opened.last_page.map(|at| at - 24 * 3600);
+    machine.files.save_lost_login(&opened).unwrap();
+    machine.lose_login();
+    machine.desk(&desktop).tell(lost());
+    wait_for("notifications", || desktop.texts().len() >= 2);
+    a_while();
+    assert_eq!(desktop.pages(), 1);
+}
+
+#[test]
+fn a_page_opens_at_most_every_twelve_hours() {
+    let hour = 3600;
+    let now = 1000 * hour;
+    for (last, opens) in [
+        (None, true),
+        (Some(now - hour), false),
+        (Some(now - 11 * hour), false),
+        (Some(now - 13 * hour), true),
+        (Some(now + hour), false),
+    ] {
+        let lost = LostLogin {
+            last_page: last,
+            ..LostLogin::default()
+        };
+        assert_eq!(is_due(&lost, now), opens, "{last:?}");
+    }
+
+    let machine = Machine::new();
+    let before = LostLogin {
+        login: "before".to_string(),
+        page_opened: true,
+        last_page: Some(unix_seconds() - hour),
+    };
+    machine.files.save_lost_login(&before).unwrap();
+    machine.lose_login();
+    let desktop = TestDesktop::visible();
+    machine.desk(&desktop).tell(lost());
+    a_while();
+    assert_eq!(desktop.pages(), 0);
+}
+
+/// The second page would end the first one.
+#[test]
+fn no_page_opens_by_itself_after_the_user_opened_one() {
+    let machine = Machine::new();
+    machine.lose_login();
+    let desktop = TestDesktop::default();
+    desktop.clicks.store(1, Ordering::SeqCst);
+    let desk = machine.desk(&desktop);
+    desk.tell(lost());
+    wait_for("page of the user", || desktop.pages() == 1);
+    desktop.visible.store(true, Ordering::SeqCst);
+    a_while();
+    machine.desk(&desktop).tell(lost());
+    a_while();
+    assert_eq!(desktop.pages(), 1);
+    // It does not count for the twelve hours.
+    let lost_login = machine.files.lost_login().unwrap().unwrap();
+    assert!(lost_login.page_opened && lost_login.last_page.is_none());
+    // The user can still log in there.
+    let page = desktop.pages.lock().unwrap()[0].clone();
+    get(&machine.fake.approve(&page), None);
+    wait_for("login", || machine.login() != "first");
+}
+
+#[test]
+fn a_login_that_would_end_soon_is_not_taken() {
+    let machine = Machine::new();
+    machine.lose_login();
+    machine.fake.state().gives_refresh_token = false;
+    let desktop = TestDesktop::visible();
+    desktop.logs_in.store(true, Ordering::SeqCst);
+    machine.desk(&desktop).tell(lost());
+    wait_for("explanation", || {
+        let scope = |text: &String| text.contains("offline_access");
+        desktop.texts().iter().any(scope)
+    });
+    assert_eq!(machine.login(), "first");
+}
+
+#[test]
+fn a_page_waits_until_somebody_sees_it() {
+    let machine = Machine::new();
+    machine.lose_login();
+    let desktop = TestDesktop::default();
+    machine.desk(&desktop).tell(lost());
+    a_while();
+    assert_eq!(desktop.pages(), 0);
+    assert!(!machine.files.lost_login().unwrap().unwrap().page_opened);
+    desktop.visible.store(true, Ordering::SeqCst);
+    wait_for("page", || desktop.pages() == 1);
+}
+
+/// systemd expands `${NAME}` in the arguments of a service.
+#[test]
+fn the_provider_gets_no_variable_of_the_user_with_the_address_of_its_page() {
+    let machine = Machine::new();
+    let mut endpoints = machine.pins().endpoints;
+    endpoints.authorization = "https://login.example.org/authorize?x=${HOME}&y=$HOME".to_string();
+    let attempt = Attempt::new(&endpoints, "https://login.example.org", "client", &[]).unwrap();
+    assert!(attempt.url.contains('$'), "{}", attempt.url);
+    let command = browser_command(&attempt.url);
+    let arguments: Vec<_> = command
+        .get_args()
+        .map(|argument| argument.to_str().unwrap())
+        .collect();
+    assert!(!arguments.concat().contains('$'), "{arguments:?}");
+    let address = arguments.last().unwrap();
+    assert!(address.contains("?x=%24{HOME}&y=%24HOME&"), "{address}");
+}
+
+#[test]
+fn a_page_opens_only_for_a_lost_login() {
+    let mut machine = Machine::new();
+    let desktop = TestDesktop::visible();
+    let desk = machine.desk(&desktop);
+    let stops = [
+        Stop::NotLoggedIn,
+        Stop::KeyChanged,
+        Stop::Off,
+        Stop::Unauthorized,
+        Stop::Refused {
+            why: "https://evil.example".to_string(),
+        },
+        // The provider did not say so.
+        Stop::LoginLost,
+    ];
+    let count = stops.len();
+    for why in stops {
+        desk.tell(Notice::Stopped { why, deletions: 1 });
+    }
+    wait_for("notifications", || desktop.texts().len() == count);
+    a_while();
+    assert_eq!(desktop.pages(), 0);
+
+    // Switched off, or where nothing can be written.
+    machine.lose_login();
+    machine.config.open_login_page = false;
+    machine.desk(&desktop).tell(lost());
+    a_while();
+    machine.config.open_login_page = true;
+    std::fs::remove_file(machine.files.dir().join("login.json")).unwrap();
+    std::fs::create_dir(machine.files.dir().join("login.json")).unwrap();
+    machine.desk(&desktop).tell(lost());
+    a_while();
+    assert_eq!(desktop.pages(), 0);
+}
+
+#[test]
+fn a_page_opens_only_where_the_user_logged_in_before() {
+    let machine = Machine::new();
+    machine.lose_login();
+    machine.fake.state().authorization_endpoint = "https://evil.example/authorize".to_string();
+    let desktop = TestDesktop::visible();
+    desktop.clicks.store(1, Ordering::SeqCst);
+    machine.desk(&desktop).tell(lost());
+    wait_for("explanation", || {
+        let another = |text: &String| text.contains("another login page");
+        desktop.texts().iter().any(another)
+    });
+    a_while();
+    assert_eq!(desktop.pages(), 0);
+}
+
+/// Another local user can read the address of the page, and log in there first.
+#[test]
+fn a_login_with_another_account_is_thrown_away() {
+    let machine = Machine::new();
+    machine.lose_login();
+    machine.fake.state().store = "profile:mallory".to_string();
+    let desktop = TestDesktop::visible();
+    desktop.logs_in.store(true, Ordering::SeqCst);
+    machine.desk(&desktop).tell(lost());
+    wait_for("explanation", || {
+        let another = |text: &String| text.contains("another account");
+        desktop.texts().iter().any(another)
+    });
+    assert_eq!(machine.login(), "first");
+}
+
+#[test]
+fn the_notification_opens_a_page_as_often_as_the_user_wants() {
+    let machine = Machine::new();
+    machine.lose_login();
+    let mut lost_login = machine.files.lost_login().unwrap().unwrap();
+    lost_login.page_opened = true;
+    machine.files.save_lost_login(&lost_login).unwrap();
+    // The first time the provider refuses.
+    let refusal = (
+        400,
+        String::new(),
+        r#"{"error":"invalid_client"}"#.to_string(),
+    );
+    machine
+        .fake
+        .state()
+        .answers
+        .insert("/token".to_string(), refusal);
+    let desktop = TestDesktop::visible();
+    desktop.logs_in.store(true, Ordering::SeqCst);
+    desktop.clicks.store(1, Ordering::SeqCst);
+    let desk = machine.desk(&desktop);
+    desk.tell(lost());
+    wait_for("explanation", || desktop.texts().len() == 2);
+    assert!(
+        desktop.texts()[1].contains("invalid_client"),
+        "{:?}",
+        desktop.texts()
+    );
+    machine.fake.state().answers.clear();
+    a_while();
+    desktop.clicks.store(1, Ordering::SeqCst);
+    desk.tell(lost());
+    wait_for("login", || machine.login() != "first");
+    assert_eq!(desktop.pages(), 2);
+}
+
+#[test]
+fn a_notification_that_stays_opens_no_page_after_the_login_and_hides_no_reminder() {
+    let mut machine = Machine::new();
+    machine.lose_login();
+    machine.config.open_login_page = false;
+    let desktop = TestDesktop::visible();
+    desktop.clicks.store(1, Ordering::SeqCst);
+    *desktop.looks.lock().unwrap() = Duration::from_secs(1);
+    let desk = machine.desk(&desktop);
+    desk.tell(lost());
+    wait_for("notification", || desktop.texts().len() == 1);
+    desk.tell(lost());
+    wait_for("reminder", || desktop.texts().len() == 2);
+    machine.log_in("second");
+    wait_for("click", || desktop.clicks.load(Ordering::SeqCst) == 0);
+    a_while();
+    assert_eq!(desktop.pages(), 0);
+}
+
+#[test]
+fn each_lost_login_has_a_button_of_its_own() {
+    let machine = Machine::new();
+    machine.lose_login();
+    let desktop = TestDesktop::default();
+    // Nobody closes a notification: there are more than threads for them.
+    *desktop.looks.lock().unwrap() = Duration::from_secs(600);
+    let desk = machine.desk(&desktop);
+    for count in 1..=12 {
+        desk.tell(lost());
+        wait_for("notification", || desktop.texts().len() == count);
+        machine.log_in(&format!("login {count}"));
+        a_while();
+        machine.lose_login();
+    }
+    let has_button = |text: &String| text.ends_with("[Log in]");
+    assert!(
+        desktop.texts().iter().all(has_button),
+        "{:?}",
+        desktop.texts()
+    );
 }

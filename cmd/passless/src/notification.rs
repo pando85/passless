@@ -3,7 +3,11 @@
 //! This module provides desktop notification support with compatibility for
 //! different notification servers (notify-osd, mako, Dunst, etc.).
 
+#[cfg(feature = "sync")]
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "sync")]
+use std::time::Duration;
 
 use log::{debug, info, warn};
 use notify_rust::{Notification, Timeout, Urgency};
@@ -467,6 +471,79 @@ pub fn show_yes_no_notification(title: &str, question: &str) -> Result<YesNoResu
         info!("User answered no or closed notification");
         Ok(YesNoResult::Denied)
     }
+}
+
+/// The label of an action, and whether it still makes sense.
+#[cfg(feature = "sync")]
+pub type SyncAction<'a> = (&'a str, &'a dyn Fn() -> bool);
+
+/// Tell the user about the sync of passkeys. With an action, wait until the notification is closed, and
+/// return whether the user chose the action. It is closed when the action makes no sense any more.
+#[cfg(feature = "sync")]
+pub fn show_sync_notification(text: &str, action: Option<SyncAction<'_>>) -> Result<bool, String> {
+    const ACTION: &str = "passless-sync-login";
+    const LOOK_AGAIN: Duration = Duration::from_secs(5);
+    let mut notification = new_notification("Passkey sync", text);
+    notification
+        .icon("dialog-information")
+        .timeout(Timeout::Never);
+    let waits = action.map(|(label, makes_sense)| {
+        let mode = notification_action_mode(PromptKind::UserPresence);
+        let key = if mode.uses_default_action() {
+            "default"
+        } else {
+            ACTION
+        };
+        notification.action(key, label);
+        (mode, makes_sense)
+    });
+    let handle = notification
+        .show()
+        .map_err(|e| format!("Failed to show notification: {e}"))?;
+    let Some((mode, makes_sense)) = waits else {
+        return Ok(false);
+    };
+    let id = handle.id();
+    let (sender, answer) = channel();
+    // A thread of its own: a notification server that restarts never says that it is closed.
+    std::thread::Builder::new()
+        .name("sync-notice".to_string())
+        .spawn(move || {
+            handle.wait_for_action(|action| {
+                let _ = sender.send(action_is_accepted(action, ACTION, mode));
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    loop {
+        match answer.recv_timeout(LOOK_AGAIN) {
+            Ok(accepted) => return Ok(accepted),
+            Err(RecvTimeoutError::Timeout) if makes_sense() => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if let Err(e) = zbus::block_on(close_notification(id)) {
+                    debug!("Failed to close a notification: {e}");
+                }
+                return Ok(false);
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(false),
+        }
+    }
+}
+
+#[cfg(feature = "sync")]
+async fn close_notification(id: u32) -> zbus::Result<()> {
+    zbus::connection::Builder::session()
+        .method_timeout(Duration::from_secs(5))
+        .build()
+        .await?
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "CloseNotification",
+            &id,
+        )
+        .await
+        .map(drop)
 }
 
 /// Show an informational notification (no user response needed)

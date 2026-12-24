@@ -23,6 +23,9 @@ mod login;
 mod observe;
 // Until the thread and the commands use it.
 #[allow(dead_code)]
+mod page;
+// Until the thread and the commands use it.
+#[allow(dead_code)]
 mod remote;
 // Until the thread and the commands use it.
 #[allow(dead_code)]
