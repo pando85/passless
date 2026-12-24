@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 
 /// Quote `text` as a single POSIX shell word, so a command Passless suggests stays safe to paste
@@ -50,7 +50,8 @@ pub fn create_secure_file<P: AsRef<Path>>(path: P) -> io::Result<File> {
     let path = path.as_ref();
     let c_path = path_to_cstring(path)?;
 
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_TRUNC;
+    // Without O_TRUNC: a file that is refused below must keep its contents.
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = unsafe { libc::open(c_path.as_ptr(), flags, 0o600u32 as libc::mode_t) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -61,7 +62,9 @@ pub fn create_secure_file<P: AsRef<Path>>(path: P) -> io::Result<File> {
         return Err(e);
     }
 
-    Ok(unsafe { File::from_raw_fd(fd) })
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.set_len(0)?;
+    Ok(file)
 }
 
 #[allow(dead_code)]
@@ -126,10 +129,36 @@ pub fn open_dir_fd<P: AsRef<Path>>(path: P) -> io::Result<i32> {
 
 const TEMP_PREFIX: &str = ".tmp.";
 
+/// Replace `filename` in the private directory `dir` as a whole: a full disk, a crash or a power
+/// loss leaves the old file or the new one, never a part. The new file has mode 0600.
+///
+/// An error means that the old file is still there.
 pub fn atomic_write_in_dir<P: AsRef<Path>>(dir: P, filename: &str, data: &[u8]) -> io::Result<()> {
-    let dir = dir.as_ref();
-    let dir_fd = open_dir_fd(dir)?;
+    // SAFETY: `open_dir_fd` returns a descriptor that nothing else owns.
+    let dir = unsafe { File::from_raw_fd(open_dir_fd(dir)?) };
+    replace_in_dir(&dir, filename, data, File::sync_all)
+}
 
+/// [`atomic_write_in_dir`] for a file in a directory that may be readable by others, as the root of
+/// an older store is.
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid path");
+    let dir = path.parent().ok_or_else(invalid)?;
+    let filename = path.file_name().and_then(|name| name.to_str());
+    replace_in_dir(
+        &File::open(dir)?,
+        filename.ok_or_else(invalid)?,
+        data,
+        File::sync_all,
+    )
+}
+
+fn replace_in_dir(
+    dir: &File,
+    filename: &str,
+    data: &[u8],
+    sync_dir: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
     // Random: in a container the process ID is the same on every start, and a leftover of an
     // interrupted write must not block the next one.
     let tmp_name = format!(
@@ -143,59 +172,59 @@ pub fn atomic_write_in_dir<P: AsRef<Path>>(dir: P, filename: &str, data: &[u8]) 
     let c_final = CString::new(filename.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid filename"))?;
 
+    let dir_fd = dir.as_raw_fd();
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let tmp_fd = unsafe { libc::openat(dir_fd, c_tmp.as_ptr(), flags, 0o600u32 as libc::mode_t) };
     if tmp_fd < 0 {
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(dir_fd) };
-        return Err(err);
+        return Err(io::Error::last_os_error());
     }
 
     let result = (|| -> io::Result<()> {
         let mut file = unsafe { File::from_raw_fd(tmp_fd) };
         file.write_all(data)?;
         file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = result {
-        unsafe {
-            libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
-            libc::close(dir_fd);
+        drop(file);
+        match unsafe { libc::renameat(dir_fd, c_tmp.as_ptr(), dir_fd, c_final.as_ptr()) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
         }
+    })();
+    if let Err(e) = result {
+        unsafe { libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0) };
         return Err(e);
     }
 
-    let rename_ret = unsafe { libc::renameat(dir_fd, c_tmp.as_ptr(), dir_fd, c_final.as_ptr()) };
-    if rename_ret != 0 {
-        let err = io::Error::last_os_error();
-        unsafe {
-            libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
-            libc::close(dir_fd);
-        }
-        return Err(err);
+    // The rename itself must survive a power loss too. The new file is in place whatever happens
+    // here, so a failure is no error: the caller would go on with the old contents. Some file
+    // systems cannot sync a directory.
+    if let Err(e) = sync_dir(dir)
+        && !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP))
+    {
+        log::warn!("{filename} was written, but its directory could not be synced: {e}");
     }
-
-    // The rename itself must survive a power loss too. Some file systems cannot sync a directory.
-    let synced = match unsafe { libc::fsync(dir_fd) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    };
-    unsafe { libc::close(dir_fd) };
-    match synced {
-        Err(e) if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Err(e),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// Delete what interrupted [`atomic_write_in_dir`] calls left in `dir`. Nothing may be writing there.
 pub fn remove_interrupted_writes(dir: &Path) -> io::Result<usize> {
+    remove_temp_files(dir, "")
+}
+
+/// Delete what interrupted [`atomic_write`] calls left of the file `path`. Nothing may be writing it.
+pub fn remove_interrupted_writes_of(path: &Path) {
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        // No directory yet: nothing to delete.
+        let _ = remove_temp_files(dir, &format!(".{}", name.to_string_lossy()));
+    }
+}
+
+fn remove_temp_files(dir: &Path, suffix: &str) -> io::Result<usize> {
     let mut removed = 0;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_type()?.is_file()
-            && entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX)
-        {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type()?.is_file() && name.starts_with(TEMP_PREFIX) && name.ends_with(suffix) {
             std::fs::remove_file(entry.path())?;
             removed += 1;
         }
@@ -352,6 +381,21 @@ mod tests {
 
         let contents = fs::read(&file_path).expect("Failed to read file");
         assert_eq!(contents, b"test data");
+    }
+
+    #[test]
+    fn a_file_that_create_secure_file_refuses_keeps_its_contents() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test_file");
+        fs::write(&path, b"previous").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_secure_file(&path, b"new").unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_secure_file(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 
     #[test]
@@ -520,5 +564,47 @@ mod tests {
         let result = open_dir_fd(&insecure);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("insecure"));
+    }
+
+    #[test]
+    fn a_failed_directory_sync_does_not_fail_a_completed_replacement() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.bin");
+        atomic_write(&path, b"first").unwrap();
+
+        replace_in_dir(
+            &File::open(dir.path()).unwrap(),
+            "test.bin",
+            b"second",
+            |_| Err(io::Error::from_raw_os_error(libc::EIO)),
+        )
+        .expect("the new file is in place");
+
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_write_accepts_a_readable_directory_and_cleans_up() {
+        let dir = tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("test.bin");
+
+        atomic_write(&path, b"data").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // A directory in the way makes the rename fail.
+        let blocked = dir.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        atomic_write(&blocked, b"data").unwrap_err();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        let leftover = dir.path().join(".tmp.1.00000000.test.bin");
+        let other = dir.path().join(".tmp.1.00000000.other.bin");
+        fs::write(&leftover, b"").unwrap();
+        fs::write(&other, b"").unwrap();
+        remove_interrupted_writes_of(&path);
+        assert!(!leftover.exists() && other.exists() && path.exists());
     }
 }

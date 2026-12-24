@@ -1,11 +1,10 @@
 //! TPM 2.0 PIN storage
 
-use crate::pin_storage::{PinStorage, SerializablePinState};
-use crate::util::{create_secure_dir_all, create_secure_file};
+use crate::pin_storage::{PinStorage, SerializablePinState, read_stored};
+use crate::util::{atomic_write, create_secure_dir_all, remove_interrupted_writes_of};
 
 use soft_fido2::{PinState, StatusCode};
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use log::{debug, info, warn};
@@ -35,6 +34,7 @@ impl TpmPinStorage {
         let path = storage_dir.join(PIN_STATE_FILENAME);
         let tcti = tcti.unwrap_or_else(|| "device:/dev/tpmrm0".to_string());
         debug!("TPM PIN storage path: {}, TCTI: {}", path.display(), tcti);
+        remove_interrupted_writes_of(&path);
         Self {
             path,
             storage_dir: storage_dir.clone(),
@@ -55,6 +55,7 @@ impl TpmPinStorage {
             path.display(),
             tcti
         );
+        remove_interrupted_writes_of(&path);
         Self {
             path,
             storage_dir,
@@ -66,22 +67,17 @@ impl TpmPinStorage {
 
 impl PinStorage for TpmPinStorage {
     fn load_pin_state(&self) -> Result<PinState, StatusCode> {
-        if !self.path.exists() {
+        let Some(sealed_data) = read_stored(&self.path)? else {
             debug!(
                 "PIN state file does not exist, returning default state (no TPM operation needed)"
             );
             return Ok(PinState::new());
-        }
+        };
 
         debug!(
             "Loading PIN state from TPM storage: {}",
             self.path.display()
         );
-
-        let sealed_data = std::fs::read(&self.path).map_err(|e| {
-            warn!("Failed to read sealed PIN state: {}", e);
-            StatusCode::Other
-        })?;
 
         let json_bytes = self.unseal(&sealed_data)?;
 
@@ -118,12 +114,7 @@ impl PinStorage for TpmPinStorage {
             })?;
         }
 
-        let mut file = create_secure_file(&self.path).map_err(|e| {
-            warn!("Failed to create sealed PIN state file: {}", e);
-            StatusCode::Other
-        })?;
-
-        file.write_all(&sealed_data).map_err(|e| {
+        atomic_write(&self.path, &sealed_data).map_err(|e| {
             warn!("Failed to write sealed PIN state: {}", e);
             StatusCode::Other
         })?;

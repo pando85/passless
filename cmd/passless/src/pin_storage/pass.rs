@@ -1,22 +1,21 @@
 //! Pass (password-store) PIN storage
 
 use crate::pin_storage::{
-    PinStorage, SerializablePinConfig, SerializablePinRetries, SerializablePinState,
+    PinStorage, SerializablePinConfig, SerializablePinRetries, SerializablePinState, read_stored,
 };
-use crate::storage::pass::GpgBackend;
-use crate::storage::pass::gpg_id;
 use crate::storage::pass::sync::PassGitSync;
+use crate::storage::pass::{GpgBackend, encrypt_with_gnupg_binary, gpg_id};
 use crate::util::create_secure_dir_all;
 
 use passless_core::error::{Error, Result};
 
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use zeroize::Zeroize;
 
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
+use prs_lib::Ciphertext;
 use prs_lib::crypto::IsContext;
-use prs_lib::{Ciphertext, Plaintext};
+use zeroize::{Zeroize, Zeroizing};
 
 const PIN_CONFIG_ENTRY: &str = "pin_state";
 const PIN_RETRIES_ENTRY: &str = "pin_retries.local";
@@ -40,6 +39,8 @@ pub struct PassPinStorage {
     store_path: PathBuf,
     fido2_path: PathBuf,
     gpg_backend: GpgBackend,
+    /// Encrypts, like the one of the passkeys. Another program only in tests.
+    gpg_binary: PathBuf,
     sync: PassGitSync,
     /// Last known config state for change detection (for git sync optimization)
     last_config: RwLock<Option<SerializablePinConfig>>,
@@ -65,6 +66,7 @@ impl PassPinStorage {
             store_path,
             fido2_path,
             gpg_backend,
+            gpg_binary: PathBuf::from("gpg"),
             sync,
             last_config: RwLock::new(None),
             last_synced: RwLock::new(None),
@@ -148,39 +150,30 @@ impl PassPinStorage {
         })
     }
 
-    fn resolve_recipients_for_target(&self, target: &Path) -> Result<prs_lib::Recipients> {
-        gpg_id::resolve_recipients_for_target(&self.store_path, target)
-    }
-
     fn load_config(&self) -> std::result::Result<SerializablePinConfig, soft_fido2::StatusCode> {
         self.check_availability()?;
         debug!("Loading PIN config from pass store");
 
         let path = self.get_config_path();
 
-        if !path.exists() {
+        let Some(encrypted_data) = read_stored(&path)? else {
             debug!("PIN config entry does not exist, returning default state");
             return Ok(SerializablePinConfig::default());
-        }
-
-        let encrypted_data = std::fs::read(&path).map_err(|e| {
-            warn!("Failed to read PIN config entry: {}", e);
-            soft_fido2::StatusCode::Other
-        })?;
+        };
 
         let mut context = self.create_crypto_context().map_err(|e| {
             warn!("Failed to create crypto context: {:?}", e);
             soft_fido2::StatusCode::Other
         })?;
 
-        let ciphertext = Ciphertext::from(encrypted_data);
+        let ciphertext = Ciphertext::from(encrypted_data.to_vec());
         let plaintext = context.decrypt(ciphertext).map_err(|e| {
-            warn!("Failed to decrypt PIN config: {:?}", e);
+            error!("Failed to decrypt PIN config: {:?}", e);
             soft_fido2::StatusCode::Other
         })?;
 
         SerializablePinConfig::from_json_bytes(plaintext.unsecure_ref()).map_err(|e| {
-            warn!("Failed to parse PIN config: {:?}", e);
+            error!("Failed to parse PIN config: {:?}", e);
             soft_fido2::StatusCode::InvalidParameter
         })
     }
@@ -189,37 +182,56 @@ impl PassPinStorage {
         self.check_availability()?;
         debug!("Loading PIN retries from pass store");
 
-        let local_path = self.get_retries_path();
-        let legacy_path = self.get_legacy_retries_path();
-        let path = if local_path.exists() {
-            local_path
-        } else if legacy_path.exists() {
+        let encrypted_data = if let Some(data) = read_stored(&self.get_retries_path())? {
+            data
+        } else if let Some(data) = read_stored(&self.get_legacy_retries_path())? {
             debug!("Loading legacy PIN retries; next save will migrate them to local-only storage");
-            legacy_path
+            data
         } else {
             debug!("PIN retries entry does not exist, returning default state");
             return Ok(SerializablePinRetries::default());
         };
-
-        let encrypted_data = std::fs::read(&path).map_err(|e| {
-            warn!("Failed to read PIN retries entry: {}", e);
-            soft_fido2::StatusCode::Other
-        })?;
 
         let mut context = self.create_crypto_context().map_err(|e| {
             warn!("Failed to create crypto context: {:?}", e);
             soft_fido2::StatusCode::Other
         })?;
 
-        let ciphertext = Ciphertext::from(encrypted_data);
+        let ciphertext = Ciphertext::from(encrypted_data.to_vec());
         let plaintext = context.decrypt(ciphertext).map_err(|e| {
-            warn!("Failed to decrypt PIN retries: {:?}", e);
+            error!("Failed to decrypt PIN retries: {:?}", e);
             soft_fido2::StatusCode::Other
         })?;
 
         SerializablePinRetries::from_json_bytes(plaintext.unsecure_ref()).map_err(|e| {
-            warn!("Failed to parse PIN retries: {:?}", e);
+            error!("Failed to parse PIN retries: {:?}", e);
             soft_fido2::StatusCode::InvalidParameter
+        })
+    }
+
+    /// Encrypt an entry and replace its file as a whole, as passkeys are.
+    fn write_entry(
+        &self,
+        path: &Path,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<(), soft_fido2::StatusCode> {
+        let bytes = Zeroizing::new(bytes);
+        let recipients =
+            gpg_id::resolve_recipients_for_target(&self.store_path, path).map_err(|e| {
+                warn!("Failed to load GPG recipients: {:?}", e);
+                soft_fido2::StatusCode::Other
+            })?;
+
+        if let Some(parent) = path.parent() {
+            create_secure_dir_all(parent).map_err(|e| {
+                warn!("Failed to create directory: {}", e);
+                soft_fido2::StatusCode::Other
+            })?;
+        }
+
+        encrypt_with_gnupg_binary(&self.gpg_binary, &recipients, &bytes, path).map_err(|e| {
+            warn!("Failed to write {}: {e}", path.display());
+            soft_fido2::StatusCode::Other
         })
     }
 
@@ -232,33 +244,7 @@ impl PassPinStorage {
         self.sync.prepare_if_needed();
         self.check_availability()?;
 
-        let bytes = config.to_json_bytes()?;
-
-        let path = self.get_config_path();
-        let recipients = self.resolve_recipients_for_target(&path).map_err(|e| {
-            warn!("Failed to load GPG recipients: {:?}", e);
-            soft_fido2::StatusCode::Other
-        })?;
-
-        let mut context = self.create_crypto_context().map_err(|e| {
-            warn!("Failed to create crypto context: {:?}", e);
-            soft_fido2::StatusCode::Other
-        })?;
-
-        if let Some(parent) = path.parent() {
-            create_secure_dir_all(parent).map_err(|e| {
-                warn!("Failed to create directory: {}", e);
-                soft_fido2::StatusCode::Other
-            })?;
-        }
-
-        let plaintext = Plaintext::from(bytes);
-        context
-            .encrypt_file(&recipients, plaintext, &path)
-            .map_err(|e| {
-                warn!("Failed to encrypt PIN config: {:?}", e);
-                soft_fido2::StatusCode::Other
-            })?;
+        self.write_entry(&self.get_config_path(), config.to_json_bytes()?)?;
 
         self.sync.mark_dirty("Update Passless PIN configuration.");
 
@@ -277,33 +263,7 @@ impl PassPinStorage {
         self.check_availability()?;
         debug!("Saving PIN retries to pass store (local only, no sync)");
 
-        let bytes = retries.to_json_bytes()?;
-
-        let path = self.get_retries_path();
-        let recipients = self.resolve_recipients_for_target(&path).map_err(|e| {
-            warn!("Failed to load GPG recipients: {:?}", e);
-            soft_fido2::StatusCode::Other
-        })?;
-
-        let mut context = self.create_crypto_context().map_err(|e| {
-            warn!("Failed to create crypto context: {:?}", e);
-            soft_fido2::StatusCode::Other
-        })?;
-
-        if let Some(parent) = path.parent() {
-            create_secure_dir_all(parent).map_err(|e| {
-                warn!("Failed to create directory: {}", e);
-                soft_fido2::StatusCode::Other
-            })?;
-        }
-
-        let plaintext = Plaintext::from(bytes);
-        context
-            .encrypt_file(&recipients, plaintext, &path)
-            .map_err(|e| {
-                warn!("Failed to encrypt PIN retries: {:?}", e);
-                soft_fido2::StatusCode::Other
-            })?;
+        self.write_entry(&self.get_retries_path(), retries.to_json_bytes()?)?;
 
         debug!("PIN retries saved successfully (no git sync)");
         Ok(())
@@ -637,5 +597,104 @@ mod tests {
 
         retry_only.force_pin_change = true;
         assert!(storage.config_changed(&retry_only));
+    }
+
+    /// A store with `gpg` in place of GnuPG for writing, and an old file for each entry.
+    #[cfg(unix)]
+    fn storage_with_gpg(root: &Path, script: &str) -> PassPinStorage {
+        use crate::storage::pass::tests::{FAKE_GPG_WRITES_OUTPUT, write_fake_gpg};
+
+        std::fs::write(root.join(".gpg-id"), "recipient").unwrap();
+        create_secure_dir_all(root.join("fido2")).unwrap();
+        let mut storage = PassPinStorage::new_with_sync(
+            root.to_path_buf(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            PassGitSync::new(root.to_path_buf(), false, false),
+        );
+        storage.gpg_binary = root.join("gpg");
+        write_fake_gpg(
+            &storage.gpg_binary,
+            &format!("#!/bin/sh\n{FAKE_GPG_WRITES_OUTPUT}{script}\n"),
+        );
+        for (path, link) in [
+            (storage.get_config_path(), "old-config"),
+            (storage.get_retries_path(), "old-retries"),
+        ] {
+            std::fs::write(&path, b"previous").unwrap();
+            std::fs::hard_link(&path, root.join(link)).unwrap();
+        }
+        storage
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_replaces_the_entries_as_a_whole() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let storage = storage_with_gpg(temp.path(), "exit 0");
+
+        storage
+            .save_pin_state(&soft_fido2::PinState::new())
+            .unwrap();
+
+        for (path, link) in [
+            (storage.get_config_path(), "old-config"),
+            (storage.get_retries_path(), "old-retries"),
+        ] {
+            assert_eq!(std::fs::read(temp.path().join(link)).unwrap(), b"previous");
+            assert_ne!(std::fs::read(&path).unwrap(), b"previous");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let entries = std::fs::read_dir(temp.path().join("fido2")).unwrap();
+        assert_eq!(entries.count(), 2, "no temporary file stays");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_keeps_the_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = storage_with_gpg(temp.path(), "exit 2");
+
+        assert!(
+            storage
+                .save_pin_state(&soft_fido2::PinState::new())
+                .is_err()
+        );
+
+        assert_eq!(
+            std::fs::read(storage.get_config_path()).unwrap(),
+            b"previous"
+        );
+        let entries = std::fs::read_dir(temp.path().join("fido2")).unwrap();
+        assert_eq!(entries.count(), 2, "no temporary file stays");
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_is_not_a_missing_one() {
+        for entry in [
+            PIN_CONFIG_ENTRY,
+            PIN_RETRIES_ENTRY,
+            LEGACY_PIN_RETRIES_ENTRY,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = PassPinStorage::new_with_sync(
+                temp.path().to_path_buf(),
+                PathBuf::from("fido2"),
+                GpgBackend::GnupgBin,
+                PassGitSync::new(temp.path().to_path_buf(), false, false),
+            );
+            assert!(
+                !storage.load_pin_state().unwrap().is_pin_set(),
+                "first start"
+            );
+
+            create_secure_dir_all(temp.path().join("fido2")).unwrap();
+            let path = temp.path().join(format!("fido2/{entry}.gpg"));
+            std::os::unix::fs::symlink(temp.path().join("not-mounted"), &path).unwrap();
+            assert!(storage.load_pin_state().is_err(), "{entry}");
+        }
     }
 }

@@ -621,7 +621,7 @@ impl PassStorageAdapter {
 /// previous file or the complete new one. The temporary file ends in `.new`, so neither the
 /// credential index nor the repository stamp (both look for `.gpg`) ever picks it up, and a
 /// failure removes it.
-fn encrypt_with_gnupg_binary(
+pub(crate) fn encrypt_with_gnupg_binary(
     binary: &Path,
     recipients: &[String],
     plaintext: &[u8],
@@ -653,6 +653,9 @@ pub(crate) const TEMP_FILE_EXCLUDE_PATTERN: &str = ".tmp.*.gpg.new";
 /// in the middle of a write.
 const STALE_TEMP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The files of the PIN state, next to the RP directories.
+const PIN_ENTRY_FILES: [&str; 2] = ["pin_state.gpg", "pin_retries.local.gpg"];
+
 fn temp_file_name(pid: u32, file_name: &str) -> String {
     format!(".tmp.{pid}.{file_name}.new")
 }
@@ -673,41 +676,52 @@ fn is_temp_file_name(name: &str) -> bool {
 }
 
 /// Remove temporary files a crash left in the credential subtree: regular files named exactly as
-/// [`temp_file_name`] makes them, directly inside an RP directory of `fido2_path`, at least
-/// [`STALE_TEMP_MIN_AGE`] old. Nothing else is touched. Returns how many were removed.
+/// [`temp_file_name`] makes them, directly inside an RP directory of `fido2_path`, or in
+/// `fido2_path` itself for the PIN state, at least [`STALE_TEMP_MIN_AGE`] old. Nothing else is
+/// touched. Returns how many were removed.
 fn remove_stale_temp_files(fido2_path: &Path) -> usize {
-    let mut removed = 0;
     let Ok(rp_dirs) = std::fs::read_dir(fido2_path) else {
         return 0;
     };
-    for rp_dir in rp_dirs.flatten() {
-        if !rp_dir.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(rp_dir.path()) else {
+    let removed: usize = rp_dirs
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|rp_dir| remove_stale_temp_files_in(&rp_dir.path(), is_temp_file_name))
+        .sum();
+    let is_pin_state = |name: &str| {
+        is_temp_file_name(name)
+            && PIN_ENTRY_FILES
+                .iter()
+                .any(|file| name.ends_with(&format!(".{file}.new")))
+    };
+    removed + remove_stale_temp_files_in(fido2_path, is_pin_state)
+}
+
+fn remove_stale_temp_files_in(dir: &Path, is_ours: impl Fn(&str) -> bool) -> usize {
+    let mut removed = 0;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
             continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !is_temp_file_name(name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
-            }
-            let old_enough = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= STALE_TEMP_MIN_AGE);
-            if old_enough && std::fs::remove_file(entry.path()).is_ok() {
-                warn!(
-                    "Removed a stale temporary credential file: {}",
-                    entry.path().display()
-                );
-                removed += 1;
-            }
+        if !is_ours(name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let old_enough = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_TEMP_MIN_AGE);
+        if old_enough && std::fs::remove_file(entry.path()).is_ok() {
+            warn!(
+                "Removed a stale temporary credential file: {}",
+                entry.path().display()
+            );
+            removed += 1;
         }
     }
     removed
@@ -1047,7 +1061,7 @@ impl CredentialStorage for PassStorageAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::fs;
@@ -1066,7 +1080,7 @@ mod tests {
     /// probe run has been spawned successfully, so the code under test never
     /// races the fork window.
     #[cfg(unix)]
-    fn write_fake_gpg(path: &Path, body: &str) {
+    pub(crate) fn write_fake_gpg(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
 
         const PROBE_ARG: &str = "--passless-test-probe";
@@ -1392,13 +1406,13 @@ printf plaintext
         assert_eq!(calls, vec!["normal".to_string(), "normal".to_string()]);
     }
 
-    // ── parse_gpg_id_content ─────────────────────────────────────────────
+    // ── parse_gpg_id_selectors ───────────────────────────────────────────
 
     #[test]
     fn test_parse_single_key_id() {
         let dir = Path::new("/tmp/test");
         let content = "ABCDEF0123456789ABCDEF0123456789ABCDEF01\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok());
     }
 
@@ -1406,7 +1420,7 @@ printf plaintext
     fn test_parse_skips_comments_and_blanks() {
         let dir = Path::new("/tmp/test");
         let content = "# comment\n\nABCDEF0123456789ABCDEF0123456789ABCDEF01\n  \n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok());
     }
 
@@ -1414,7 +1428,7 @@ printf plaintext
     fn test_parse_accepts_short_key_id_like_pass() {
         let dir = Path::new("/tmp/test");
         let content = "DEADBEEF\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok(), "pass delegates short key IDs to GnuPG");
     }
 
@@ -1422,7 +1436,7 @@ printf plaintext
     fn test_parse_strips_subkey_marker() {
         let dir = Path::new("/tmp/test");
         let content = "ABCDEF0123456789ABCDEF0123456789ABCDEF01!\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(
             result.is_ok(),
             "key ID with ! subkey marker should be accepted"
@@ -1434,21 +1448,21 @@ printf plaintext
         let dir = Path::new("/tmp/test");
         let content =
             "ABCDEF0123456789ABCDEF0123456789ABCDEF01\n1234567890ABCDEF1234567890ABCDEF12345678\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_parse_empty_content_fails() {
         let dir = Path::new("/tmp/test");
-        let result = gpg_id::parse_gpg_id_content("", &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors("", &dir.join(".gpg-id"));
         assert!(result.is_err());
     }
 
     #[test]
     fn test_parse_only_comments_fails() {
         let dir = Path::new("/tmp/test");
-        let result = gpg_id::parse_gpg_id_content("# only a comment\n", &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors("# only a comment\n", &dir.join(".gpg-id"));
         assert!(result.is_err());
     }
 
@@ -1456,7 +1470,7 @@ printf plaintext
     fn test_parse_accepts_user_id_like_pass() {
         let dir = Path::new("/tmp/test");
         let content = "Jason@zx2c4.com\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok(), "pass accepts GnuPG user ID selectors");
     }
 
@@ -1474,7 +1488,7 @@ printf plaintext
     fn test_parse_0x_prefix_stripped() {
         let dir = Path::new("/tmp/test");
         let content = "0xABCDEF0123456789ABCDEF0123456789ABCDEF01\n";
-        let result = gpg_id::parse_gpg_id_content(content, &dir.join(".gpg-id"));
+        let result = gpg_id::parse_gpg_id_selectors(content, &dir.join(".gpg-id"));
         assert!(result.is_ok(), "0x-prefixed key ID should be accepted");
     }
 
@@ -1642,7 +1656,7 @@ printf plaintext
 
     /// Shell lines of a fake `gpg` that writes its stdin to the `--output` file.
     #[cfg(unix)]
-    const FAKE_GPG_WRITES_OUTPUT: &str = "out=\nprev=\nfor a in \"$@\"; do [ \"$prev\" = --output ] && out=\"$a\"; prev=\"$a\"; done\ncat > \"$out\"\n";
+    pub(crate) const FAKE_GPG_WRITES_OUTPUT: &str = "out=\nprev=\nfor a in \"$@\"; do [ \"$prev\" = --output ] && out=\"$a\"; prev=\"$a\"; done\ncat > \"$out\"\n";
 
     fn leftover_temporaries(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)
@@ -1698,6 +1712,7 @@ printf plaintext
         let reencrypt_name = rp.join(".tmp.4242.ee.gpg");
         let outside = store.join("other/.tmp.4242.ff.gpg.new");
         let at_root = fido2.join(".tmp.4242.gg.gpg.new");
+        let pin = fido2.join(".tmp.4242.pin_retries.local.gpg.new");
         for path in [
             &stale,
             &fresh,
@@ -1706,19 +1721,27 @@ printf plaintext
             &reencrypt_name,
             &outside,
             &at_root,
+            &pin,
         ] {
             fs::write(path, b"x").unwrap();
         }
         let old = std::time::Duration::from_secs(3600);
-        for path in [&stale, &lookalike, &reencrypt_name, &outside, &at_root] {
+        for path in [
+            &stale,
+            &lookalike,
+            &reencrypt_name,
+            &outside,
+            &at_root,
+            &pin,
+        ] {
             age_file(path, old);
         }
         let link = rp.join(".tmp.4244.hh.gpg.new");
         std::os::unix::fs::symlink(&credential, &link).unwrap();
 
-        assert_eq!(remove_stale_temp_files(&fido2), 1);
+        assert_eq!(remove_stale_temp_files(&fido2), 2);
 
-        assert!(!stale.exists());
+        assert!(!stale.exists() && !pin.exists());
         for kept in [
             &fresh,
             &credential,

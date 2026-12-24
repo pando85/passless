@@ -195,6 +195,13 @@ max_retries = 8
 max_uv_retries = 8
 ```
 
+### When the PIN state can't be read
+
+If the stored PIN state exists but can't be read (the GPG key or the TPM is not available, wrong
+permissions, a damaged file), Passless refuses every request and shows a notification. It works again
+as soon as the state can be read, without a restart. If the file named in the log is damaged for good,
+restore it from a backup. A store without that file has no PIN.
+
 Note: For enhanced security with hardware-backed protection, consider using the TPM backend
 which seals credentials to the TPM hardware. The experimental
 [portable TPM backend](docs/TPM_PORTABLE.md) goes further: signing keys are generated inside

@@ -14,9 +14,14 @@ pub use tpm::TpmPinStorage;
 
 use soft_fido2::{PinState, StatusCode};
 
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+use log::error;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Serializable PIN config for storage (synced across machines)
 ///
@@ -279,6 +284,23 @@ pub fn lock_pin_storage<P: ?Sized>(storage: &Mutex<P>) -> MutexGuard<'_, P> {
     })
 }
 
+/// The stored PIN state at `path`, or `None` when there is none: a store without a PIN.
+///
+/// Whatever else keeps it from being read (rights, a broken disk, a link to somewhere that is not
+/// mounted) is an error, because a PIN may be set.
+fn read_stored(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, StatusCode> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+        Err(e) if e.kind() == ErrorKind::NotFound && fs::symlink_metadata(path).is_err() => {
+            Ok(None)
+        }
+        Err(e) => {
+            error!("Cannot read the PIN state {}: {e}", path.display());
+            Err(StatusCode::Other)
+        }
+    }
+}
+
 /// Trait for PIN storage backends
 ///
 /// This trait is implemented by storage backends that can persist PIN state.
@@ -286,7 +308,8 @@ pub fn lock_pin_storage<P: ?Sized>(storage: &Mutex<P>) -> MutexGuard<'_, P> {
 pub trait PinStorage: Send + Sync {
     /// Load PIN state from storage
     ///
-    /// Returns default state if no state is stored.
+    /// Returns default state if no state is stored. A state that is stored but cannot be read is an
+    /// error, never the default state.
     fn load_pin_state(&self) -> Result<PinState, StatusCode>;
 
     /// Save PIN state to storage
