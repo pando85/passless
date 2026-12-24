@@ -251,7 +251,7 @@ expect_in_log "$lost" "the time to drain is over: ending 2 sessions"
 expect_in_log "$lost" '"outcome":"gateway_shutdown"'
 [ "$took" -ge "$drain_timeout" ]
 # The pod was not killed: the daemon had the time to write the end of its audit.
-expect_in_log "$lost" "daemon.stop"
+wait_for_line "$work/$lost.log" "daemon.stop" | cut -c1-200
 [ "$took" -lt $((drain_timeout + 45)) ]
 
 say "the daemon dies while its pod drains"
@@ -276,10 +276,11 @@ upgrade --set replicaCount=1 --set peers.enabled=false --set persistence.enabled
 sleep 3
 # As in docs/raa/high-availability.md: the new pod waits for the old ones, one of which drains now.
 stopped_at=$SECONDS
-draining_pods | xargs -r -I{} kubectl -n "$ns" exec {} -c raa -- sh -c 'kill -INT 1'
+# The other pod may be gone by itself in between.
+draining_pods | xargs -r -I{} kubectl -n "$ns" exec {} -c raa -- sh -c 'kill -INT 1' || true
 draining_pods | xargs -r kubectl -n "$ns" wait --for=delete --timeout=60s
 echo "gone after $((SECONDS - stopped_at)) s"
-expect_in_log "$left" "not draining any longer: ending 1 sessions"
+wait_for_line "$work/$left.log" "not draining any longer: ending 1 sessions"
 [ $((SECONDS - stopped_at)) -lt $((drain_idle - 5)) ]
 k rollout status deploy/passless-raa --timeout=2m >/dev/null
 [ "$(k get pods -l "$selector" -o name | wc -l)" = 1 ]
