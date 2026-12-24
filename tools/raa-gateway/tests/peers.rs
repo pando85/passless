@@ -30,7 +30,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsConnector;
 
@@ -189,6 +189,8 @@ struct Group {
     ca: Ca,
     /// Of the peers, on each gateway's own address.
     port: u16,
+    /// Keep the port for this group while nobody listens on it.
+    _reserved: Vec<TcpSocket>,
     members: Vec<IpAddr>,
     tokens: TokenFile,
     alice: String,
@@ -220,19 +222,26 @@ impl Group {
         // A port that is free on all addresses, and that no connection of another test takes: those have
         // higher ones.
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let port = 'port: loop {
+        let (port, reserved) = 'port: loop {
             let n = std::process::id() * 64 + NEXT.fetch_add(1, Ordering::Relaxed);
             let port = 10_000 + (n % 20_000) as u16;
+            let mut reserved = Vec::new();
             for member in &members {
-                if TcpListener::bind((*member, port)).await.is_err() {
+                let socket = TcpSocket::new_v4().unwrap();
+                if socket.bind(SocketAddr::new(*member, port)).is_err() {
                     continue 'port;
                 }
+                // Only from now on: others can listen there, but not reserve it. This one never listens: then a
+                // process that another test starts just now would keep them out until its exec.
+                socket.set_reuseaddr(true).unwrap();
+                reserved.push(socket);
             }
-            break port;
+            break (port, reserved);
         };
         Self {
             ca: Ca::new(),
             port,
+            _reserved: reserved,
             members,
             tokens,
             alice,
@@ -801,7 +810,15 @@ impl Stub {
                 .unwrap();
             tokio_rustls::TlsAcceptor::from(Arc::new(config))
         });
-        let listener = TcpListener::bind(at).await.unwrap();
+        // A process that another test starts just now may hold the listener of the stub before, until its exec.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let listener = loop {
+            match TcpListener::bind(at).await {
+                Ok(listener) => break listener,
+                Err(e) => assert!(tokio::time::Instant::now() < deadline, "{at}: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         let got = Arc::<Mutex<Vec<String>>>::default();
         let log = got.clone();
         let task = tokio::spawn(async move {
