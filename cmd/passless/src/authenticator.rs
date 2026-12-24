@@ -59,6 +59,28 @@ fn backup_state_for_export(
     Ok(CredentialBackupState::BackedUp)
 }
 
+/// Store a credential from a backup. One that exists is not deleted first: every store replaces it
+/// in one step, so the old one stays if that fails.
+fn store_restored<S: CredentialStorage + ?Sized>(
+    storage: &mut S,
+    credential: &Credential,
+    replace: bool,
+) -> core::result::Result<(), StatusCode> {
+    match storage.read(&credential.id) {
+        Ok(_) if !replace => return Err(StatusCode::CredentialExcluded),
+        // Another passkey: its file has another path, so nothing would replace it.
+        Ok(existing) if existing.rp.id != credential.rp.id => {
+            error!("The backup is for another site than the stored credential with its ID");
+            return Err(StatusCode::InvalidCredential);
+        }
+        Ok(_) | Err(SoftFido2Error::DoesNotExist) => {}
+        Err(_) => return Err(StatusCode::Other),
+    }
+    storage
+        .write(credential_ref(credential))
+        .map_err(|_| StatusCode::Other)
+}
+
 const CTAP_GET_ASSERTION: u8 = 0x02;
 const CRED_PROTECT_UV_REQUIRED: u8 = 0x03;
 
@@ -1412,29 +1434,11 @@ impl<
         credential.backup_state = CredentialBackupState::BackedUp;
         let credential_id = credential.id.clone();
 
-        let result = (|| -> core::result::Result<(), StatusCode> {
-            let mut storage = lock_shared_storage(&self.storage);
-            let existing = match storage.read(&credential_id) {
-                Ok(existing) => Some(existing),
-                Err(soft_fido2::Error::DoesNotExist) => None,
-                Err(_) => return Err(StatusCode::Other),
-            };
-            if existing.is_some() && !replace {
-                return Err(StatusCode::CredentialExcluded);
-            }
-            if existing.is_some() {
-                storage
-                    .delete(&credential_id)
-                    .map_err(|_| StatusCode::Other)?;
-            }
-            if storage.write(credential_ref(&credential)).is_err() {
-                if let Some(previous) = existing {
-                    let _ = storage.write(credential_ref(&previous));
-                }
-                return Err(StatusCode::Other);
-            }
-            Ok(())
-        })();
+        let result = store_restored(
+            &mut *lock_shared_storage(&self.storage),
+            &credential,
+            replace,
+        );
 
         match result {
             Ok(()) => match soft_fido2_ctap::cbor::MapBuilder::new()
@@ -1953,6 +1957,83 @@ mod tests {
             None => None,
             other => panic!("expected boolean uv option, got {other:?}"),
         }
+    }
+
+    /// With an expired recipient, GnuPG still decrypts.
+    #[test]
+    fn a_restore_that_cannot_be_written_keeps_the_credential() {
+        use crate::storage::PassStorageAdapter;
+        use crate::storage::pass::GpgBackend;
+        use crate::storage::pass::sync::test_support::in_isolated_git_process;
+
+        use std::os::unix::fs::PermissionsExt;
+
+        if !in_isolated_git_process(
+            "authenticator::tests::a_restore_that_cannot_be_written_keeps_the_credential",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let gpg = dir.path().join("gpg");
+        std::fs::write(
+            &gpg,
+            r#"#!/bin/sh
+output=
+for argument; do
+    [ "$previous" != --output ] || output=$argument
+    previous=$argument
+done
+if [ -z "$output" ]; then exec cat; fi
+[ ! -e "$0.expired" ] || exit 2
+cat > "$output"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        // SAFETY: this process runs only this test.
+        unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.path().display())) };
+        let store = dir.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(store.join(".gpg-id"), "test@example.invalid\n").unwrap();
+        let mut storage = PassStorageAdapter::new_with_availability(
+            store,
+            "fido2".into(),
+            GpgBackend::GnupgBin,
+            true,
+            false,
+            false,
+            "standard".parse().unwrap(),
+        )
+        .unwrap();
+
+        let name = |storage: &mut PassStorageAdapter| storage.read(&[1; 4]).unwrap().user.name;
+        let mut credential = crate::storage::local::tests::credential(1);
+        store_restored(&mut storage, &credential, false).unwrap();
+        credential.user.name = Some("bob".to_string());
+        assert_eq!(
+            store_restored(&mut storage, &credential, false),
+            Err(StatusCode::CredentialExcluded)
+        );
+
+        let expired = dir.path().join("gpg.expired");
+        std::fs::write(&expired, "").unwrap();
+        assert_eq!(
+            store_restored(&mut storage, &credential, true),
+            Err(StatusCode::Other)
+        );
+        assert_eq!(name(&mut storage).as_deref(), Some("alice"));
+
+        std::fs::remove_file(&expired).unwrap();
+        store_restored(&mut storage, &credential, true).unwrap();
+        assert_eq!(name(&mut storage).as_deref(), Some("bob"));
+
+        credential.rp.id = "example.net".to_string();
+        assert_eq!(
+            store_restored(&mut storage, &credential, true),
+            Err(StatusCode::InvalidCredential)
+        );
+        assert_eq!(storage.count_credentials(), 1);
     }
 
     #[test]
