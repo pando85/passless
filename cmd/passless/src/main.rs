@@ -666,6 +666,9 @@ fn run() -> Result<()> {
         error!("{}", e.format_cli());
         return Err(e);
     }
+    for warning in config.security.warnings() {
+        warn!("{warning}");
+    }
 
     if config.verbose && log_level != log::LevelFilter::Debug {
         info!("Enabling verbose logging...");

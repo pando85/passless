@@ -91,7 +91,9 @@ A symbolic link or a device is not rotated. Set 0 if
 something else rotates the log. Lines on standard output do not depend on any of this.
 
 `[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md), also `[[oidc.rules]]`, which gives
-[one profile to a group](../../docs/raa/oidc.md#one-profile-for-a-group). In the audit
+[one profile to a group](../../docs/raa/oidc.md#one-profile-for-a-group), `resource`, which lets
+[clients sign in by themselves](../../docs/raa/oidc.md#clients-that-sign-in-by-themselves), and `sole_audience`, which
+refuses [tokens that are also for others](../../docs/raa/oidc.md#which-audiences-are-accepted). In the audit
 log its users appear in `token_id` as `oidc:<name>:<subject>`; "token" below means them too.
 
 `--allow-tool [SERVER:]NAME` (`RAA_GATEWAY_ALLOW_TOOLS`, comma-separated) does the same from the
@@ -243,8 +245,8 @@ Idle or slow connections do not keep others from the gateway, nor use up the fil
   request whose token is being checked, or that is being served, keeps its place. An eighth of the places may be taken
   by requests that wait for new keys of an identity provider; further ones get 503 at once, and tokens whose key is
   known never wait. Another eighth of the places, at most 32,
-  are not for requests to `/mcp`: when the others are taken, those get 503 with `Retry-After`, and `/healthz` and
-  `/readyz` still answer.
+  are not for requests to `/mcp`: when the others are taken, those get 503 with `Retry-After`, and `/healthz`,
+  `/readyz` and the OAuth metadata still answer.
 - There is no share per client address: behind a proxy or an MCP gateway all clients have the same.
 
 ## Stopping
@@ -287,6 +289,9 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   asked every 5 seconds: `/readyz` changes at once if nobody listens on its socket, and after 90 seconds without an
   answer. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
   looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.
+- `GET /.well-known/oauth-protected-resource/...` gets the OAuth metadata of this server (RFC 9728) if an `[[oidc]]` table
+  has `resource`, else 404. It needs no token. `WWW-Authenticate` then names its URL and the required scopes in every 401,
+  and in the 403 for a missing scope.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
 - A request has at most 4 MiB (else 413) and arrives within 30 seconds (else 408). There are more
   [limits](#connections) on what is open at once.

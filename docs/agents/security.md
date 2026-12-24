@@ -37,7 +37,7 @@ web page (genuine navigator.credentials)
   -> managed Chromium, chrome.webAuthenticationProxy (extension service worker)
   -> native-messaging relay (sign-proxy) -> daemon Unix socket, per-session bearer
   -> policy, RP and origin checks, credential scope, session, budget, audit reservation
-  -> key provider (software, pass or TPM)
+  -> key provider (software, pass, Vault or TPM)
 ```
 
 The extension never holds a private key, PIN or storage handle. The browser, not the extension,

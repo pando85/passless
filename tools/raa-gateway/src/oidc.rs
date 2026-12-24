@@ -11,6 +11,7 @@
 //! key can never serve as an HMAC secret.
 
 use crate::allowlist::McpServer;
+use crate::resource::Resource;
 use crate::rules::{self, Claims, RuleSettings};
 use crate::token::{Credential, Principal};
 
@@ -73,12 +74,22 @@ pub struct IssuerSettings {
     pub issuer: String,
     /// Accepted `aud` values; a token needs one of them.
     pub audiences: Vec<String>,
+    /// Refuse a token that also names another audience: whoever that is could send it here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sole_audience: bool,
     /// Scopes a token needs, all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_scopes: Vec<String>,
     /// Where its keys are; found through OIDC discovery when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_url: Option<String>,
+    /// The URL at which clients reach this server. Those without a token are then told to get one from this
+    /// provider ([`crate::resource`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// What those clients ask the provider for, if its tokens name the `required_scopes` differently.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advertised_scopes: Vec<String>,
     /// Pass the user's access token to the daemon to open their passkey store: needed when their
     /// profiles have `storage.vault`, and wrong otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -173,6 +184,8 @@ impl fmt::Display for Refused {
 #[derive(Debug, Clone)]
 pub struct Oidc {
     issuers: Arc<Vec<Issuer>>,
+    /// Advertised to clients without a token.
+    resource: Option<Resource>,
     /// Places for requests that wait for a provider: anyone can name a key that is not in hand.
     waiting: Arc<Semaphore>,
 }
@@ -181,6 +194,7 @@ impl Default for Oidc {
     fn default() -> Self {
         Self {
             issuers: Arc::default(),
+            resource: None,
             waiting: Arc::new(Semaphore::new(1)),
         }
     }
@@ -279,16 +293,30 @@ impl Oidc {
                 }
             }
         }
+        let mut resource = None;
         for issuer in &issuers {
-            if issuer.required_scopes.is_empty() {
-                log::warn!(
-                    "oidc '{}': no required_scopes; a token issued for another service with the \
-                     same audience is accepted",
-                    issuer.name
+            let Some(url) = &issuer.resource else {
+                continue;
+            };
+            if resource.is_some() {
+                return Err(
+                    "oidc: only one issuer can have a resource: clients would not know which one \
+                            to ask for its scopes"
+                        .into(),
                 );
             }
-            if issuer.rules.is_empty() && issuer.users.iter().all(|user| user.blocked) {
-                log::warn!("oidc '{}': no users; every token is refused", issuer.name);
+            let scopes = match issuer.advertised_scopes.as_slice() {
+                [] => &issuer.required_scopes,
+                _ => &issuer.advertised_scopes,
+            };
+            let checked = check_url(url)
+                .and_then(|()| Resource::new(url, &issuer.issuer, scopes))
+                .map_err(|e| format!("oidc '{}': resource: {e}", issuer.name))?;
+            resource = Some(checked);
+        }
+        for issuer in &issuers {
+            for warning in issuer.warnings() {
+                log::warn!("oidc '{}': {warning}", issuer.name);
             }
         }
         Ok(Self {
@@ -301,8 +329,14 @@ impl Oidc {
                     })
                     .collect(),
             ),
+            resource,
             ..Self::default()
         })
+    }
+
+    /// What clients without a token are told, if anything.
+    pub fn resource(&self) -> Option<&Resource> {
+        self.resource.as_ref()
     }
 
     /// Let so many requests wait for a provider at once. Otherwise it is one.
@@ -402,12 +436,34 @@ impl IssuerSettings {
         if self.audiences.is_empty() || self.audiences.iter().any(|a| a.trim().is_empty()) {
             return Err(format!("oidc '{name}': audiences must name at least one"));
         }
-        if self
-            .required_scopes
-            .iter()
-            .any(|scope| scope.is_empty() || scope.contains(char::is_whitespace))
-        {
-            return Err(format!("oidc '{name}': required_scopes: one scope each"));
+        if self.sole_audience {
+            let [audience] = self.audiences.as_slice() else {
+                return Err(format!(
+                    "oidc '{name}': sole_audience needs exactly one of audiences, the name of this server"
+                ));
+            };
+            // Such as the tokens with which pods call the Kubernetes API.
+            if *audience == self.issuer {
+                return Err(format!(
+                    "oidc '{name}': the audience {audience} is the issuer itself, not this server"
+                ));
+            }
+        }
+        for (key, scopes) in [
+            ("required_scopes", &self.required_scopes),
+            ("advertised_scopes", &self.advertised_scopes),
+        ] {
+            if scopes
+                .iter()
+                .any(|scope| scope.is_empty() || scope.contains(char::is_whitespace))
+            {
+                return Err(format!("oidc '{name}': {key}: one scope each"));
+            }
+        }
+        if !self.advertised_scopes.is_empty() && self.resource.is_none() {
+            return Err(format!(
+                "oidc '{name}': advertised_scopes needs resource: nothing is advertised without it"
+            ));
         }
         let mut subjects = BTreeSet::new();
         for user in &self.users {
@@ -434,6 +490,43 @@ impl IssuerSettings {
                 rule.profile.as_str(),
             )
         })
+    }
+
+    /// What is allowed, but may not be meant.
+    fn warnings(&self) -> Vec<&'static str> {
+        let has_users = self.users.iter().any(|user| !user.blocked);
+        let mut warnings = Vec::new();
+        if self.required_scopes.is_empty() {
+            if !self.sole_audience {
+                warnings.push(
+                    "no required_scopes; a token issued for another service with the same audience \
+                     is accepted",
+                );
+            } else if has_users {
+                // Workloads have no scopes, and are matched by rules.
+                warnings.push(
+                    "no required_scopes; every client that gets a token for this server is accepted \
+                     for the listed users",
+                );
+            }
+        }
+        if self.rules.is_empty() && !has_users {
+            warnings.push("no users; every token is refused");
+        }
+        warnings
+    }
+
+    /// Whether the token is for this server and for nobody else.
+    fn is_sole_audience(&self, claims: &Claims) -> bool {
+        let ours = |audience: &Value| {
+            let audience = audience.as_str();
+            audience.is_some_and(|audience| self.audiences.iter().any(|a| a == audience))
+        };
+        match claims.get("aud") {
+            Some(Value::Array(all)) => !all.is_empty() && all.iter().all(ours),
+            Some(one) => ours(one),
+            None => false,
+        }
     }
 
     /// Whether `subject` can be a principal as it is, so that two users never become one.
@@ -465,6 +558,9 @@ impl Issuer {
         let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)
             .map_err(|e| Refused::Invalid(reason(e.kind())))?
             .claims;
+        if self.settings.sole_audience && !self.settings.is_sole_audience(&claims) {
+            return Err(Refused::Invalid("other_audience"));
+        }
         self.assign(&claims)
     }
 
@@ -878,6 +974,39 @@ mod tests {
         refused(|s| s.users[0].subject = "x".repeat(200), "invalid subject");
         refused(|s| s.users[0].subject = "a b".into(), "invalid subject");
         refused(|s| s.users[0].profile.clear(), "no profile");
+        refused(
+            |s| s.resource = Some("http://raa.example/mcp".into()),
+            "https",
+        );
+        refused(
+            |s| s.resource = Some("https://raa.example/mcp?x".into()),
+            "'idp': resource: ",
+        );
+        refused(
+            |s| s.advertised_scopes = vec!["api://mcp/x".into()],
+            "needs resource",
+        );
+        refused(
+            |s| {
+                s.resource = Some("https://raa.example/mcp".into());
+                s.advertised_scopes = vec!["a b".into()];
+            },
+            "advertised_scopes: one scope each",
+        );
+        refused(
+            |s| {
+                s.sole_audience = true;
+                s.audiences.push("other".into());
+            },
+            "exactly one",
+        );
+        refused(
+            |s| {
+                s.sole_audience = true;
+                s.audiences = vec![s.issuer.clone()];
+            },
+            "the issuer itself",
+        );
         assert!(
             Oidc::new(vec![settings(), settings()])
                 .unwrap_err()
@@ -885,6 +1014,66 @@ mod tests {
         );
         assert!(check_url("http://127.0.0.1:1/x").is_ok());
         assert!(check_url("http://localhost.example/x").is_err());
+    }
+
+    #[test]
+    fn warns_of_what_may_not_be_meant() {
+        let warned = |change: fn(&mut IssuerSettings), expected: &[&str]| {
+            let mut settings = settings();
+            change(&mut settings);
+            let warnings = settings.warnings();
+            assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+            for (warning, expected) in warnings.iter().zip(expected) {
+                assert!(warning.contains(expected), "{warning}");
+            }
+        };
+        warned(|_| {}, &[]);
+        warned(|s| s.sole_audience = true, &[]);
+        warned(|s| s.required_scopes.clear(), &["another service"]);
+        warned(
+            |s| {
+                s.required_scopes.clear();
+                s.sole_audience = true;
+            },
+            &["every client"],
+        );
+        warned(
+            |s| {
+                *s = settings_with_rules();
+                s.required_scopes.clear();
+                s.sole_audience = true;
+                s.users.retain(|user| user.blocked);
+            },
+            &[],
+        );
+        warned(|s| s.users.clear(), &["no users"]);
+    }
+
+    #[test]
+    fn one_issuer_is_advertised() {
+        let mut idp = settings();
+        assert_eq!(Oidc::new(vec![idp.clone()]).unwrap().resource(), None);
+        idp.resource = Some("https://raa.example/mcp".into());
+        let mut ci = settings();
+        ci.name = "ci".into();
+        ci.issuer = "https://ci.example".into();
+        ci.users.clear();
+        let oidc = Oidc::new(vec![ci.clone(), idp.clone()]).unwrap();
+        let expected = Resource::new("https://raa.example/mcp", &idp.issuer, &idp.required_scopes);
+        assert_eq!(oidc.resource(), Some(&expected.unwrap()));
+        // As with Entra ID, whose tokens hold the last part only.
+        let mut entra = idp.clone();
+        entra.advertised_scopes = vec!["api://mcp/mcp_passless".into()];
+        let oidc = Oidc::new(vec![entra.clone()]).unwrap();
+        let expected = Resource::new(
+            "https://raa.example/mcp",
+            &idp.issuer,
+            &entra.advertised_scopes,
+        );
+        assert_eq!(oidc.resource(), Some(&expected.unwrap()));
+        ci.resource = idp.resource.clone();
+        let error = Oidc::new(vec![ci, idp]).unwrap_err();
+        assert!(error.contains("only one issuer"), "{error}");
     }
 
     /// `settings()` with rules for a group and a scope, and a user who is blocked.

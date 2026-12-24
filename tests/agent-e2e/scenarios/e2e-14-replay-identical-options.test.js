@@ -10,6 +10,8 @@ scenario({ id: 'E2E-14', exposeModes: ['port', 'pipe'], title: 'Replay: page res
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' } },
     profiles: { agent: { mode: 'same-user', rules: [{ rp: 'rp-a.test', authenticate: 'allow', register: 'deny' }] } },
+    // The counter then says how often the key was used.
+    daemonEnv: { PASSLESS_SIGNATURE_COUNTER: 'increment' },
   });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');

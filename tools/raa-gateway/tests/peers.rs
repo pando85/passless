@@ -1149,23 +1149,29 @@ impl Idp {
     }
 
     fn oidc_blocking(&self, users: &[&str], blocked: &[&str]) -> Oidc {
+        Oidc::new(vec![self.settings(users, blocked)]).unwrap()
+    }
+
+    fn settings(&self, users: &[&str], blocked: &[&str]) -> IssuerSettings {
         let user = |name: &&str| UserSettings {
             subject: name.to_string(),
             profile: name.to_string(),
             server: None,
             blocked: blocked.contains(name),
         };
-        Oidc::new(vec![IssuerSettings {
+        IssuerSettings {
             name: "idp".into(),
             issuer: self.issuer.clone(),
             audiences: vec!["mcp".into()],
+            sole_audience: false,
             required_scopes: Vec::new(),
             jwks_url: Some(format!("{}/keys", self.issuer)),
             unlock_store: false,
+            resource: None,
+            advertised_scopes: Vec::new(),
             users: users.iter().map(user).collect(),
             rules: Vec::new(),
-        }])
-        .unwrap()
+        }
     }
 
     fn token(&self, subject: &str) -> String {
@@ -1273,6 +1279,77 @@ async fn a_blocked_user_is_not_sent_on() {
     let written = new.refused();
     assert!(!written.is_empty() && written.iter().all(|line| *line == expected));
     for gateway in [old, new] {
+        gateway.stop().await;
+    }
+}
+
+/// Whoever refuses a token, the client learns the same: where to get one, unless a new one would not help.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_client_learns_from_any_gateway_where_to_sign_in() {
+    let (group, idp) = (Group::new(2).await, Idp::start().await);
+    let start = async |n, change: fn(&mut IssuerSettings)| {
+        let mut settings = idp.settings(&USERS, &[]);
+        settings.resource = Some("https://raa.example/mcp".into());
+        settings.advertised_scopes = vec!["raa".into()];
+        change(&mut settings);
+        let options = Options {
+            oidc: Oidc::new(vec![settings]).unwrap(),
+            ..Options::default()
+        };
+        group.start_with(n, options).await
+    };
+    let gateway = start(0, |_| {}).await;
+    let user = group.user_of(1, &USERS).await;
+    let place = "resource_metadata=\"https://raa.example/.well-known/oauth-protected-resource/mcp\", \
+                 scope=\"raa\"";
+    let open = initialize();
+
+    // While the settings change, a peer may refuse what this gateway accepts, or a user whom it does not know.
+    let scope: fn(&mut IssuerSettings) = |settings| settings.required_scopes = vec!["raa".into()];
+    let audience: fn(&mut IssuerSettings) = |settings| settings.audiences = vec!["new".into()];
+    for (change, status, error) in [
+        (scope, 403, "insufficient_scope"),
+        (audience, 401, "invalid_token"),
+    ] {
+        let peer = start(1, change).await;
+        for name in [user, "eve"] {
+            let holder = Principal {
+                credential: Credential::Oidc {
+                    unlock_store: false,
+                },
+                ..principal(&format!("oidc:idp:{name}"))
+            };
+            let handle = handles(address(1)).issue(&holder).text;
+            for session in [None, Some(handle.as_str())] {
+                let answered = gateway.forwarded("answered");
+                let token = idp.token(name);
+                let refused = gateway.ask("POST", &token, session, Some(&open)).await;
+                assert_eq!(refused.status, status, "{name}: {}", refused.body);
+                let expected = format!("Bearer error=\"{error}\", {place}");
+                assert_eq!(refused.header("www-authenticate"), Some(&*expected));
+                assert_eq!(gateway.forwarded("answered"), answered + 1, "{name}");
+            }
+        }
+        assert_eq!(gateway.refused(), [], "refused by the peer");
+        peer.stop().await;
+    }
+
+    // Whom no gateway knows would come back with the same token, so there is no challenge.
+    let peer = start(1, |_| {}).await;
+    let refused = gateway
+        .ask("POST", &idp.token("eve"), None, Some(&open))
+        .await;
+    assert_eq!(refused.status, 403);
+    assert!(refused.body.contains("subject 'eve'"), "{}", refused.body);
+    assert_eq!(refused.header("www-authenticate"), None);
+    assert_eq!(gateway.forwarded("refused"), 1);
+    // Without a token no other gateway is asked.
+    let refused = gateway.ask_as_client("DELETE", "/mcp", &[]).await;
+    assert_eq!(refused.status, 401);
+    let expected = format!("Bearer {place}");
+    assert_eq!(refused.header("www-authenticate"), Some(&*expected));
+    for gateway in [gateway, peer] {
+        assert_eq!(gateway.started(), 0);
         gateway.stop().await;
     }
 }

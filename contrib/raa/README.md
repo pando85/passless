@@ -129,7 +129,7 @@ inputs.
 the token labels in the daemon audit.
 `smoke-oidc.sh` logs two users in to Kanidm, checks that neither can use the other's passkeys or session
 and that a user who is not listed and one without the scope are refused, then replaces the container and
-its volume and signs both in again. `SMOKE_SKIP_BUILD=1` reuses existing images.
+its volume and signs both in again. It also logs in as a client that knows only the URL of `raa-gateway`. `SMOKE_SKIP_BUILD=1` reuses existing images.
 
 `make chart-e2e` tests the [Helm chart](../../charts/passless-raa/README.md) with these images in kind
 clusters: with one user, and with the same two users and their agents in the cluster.

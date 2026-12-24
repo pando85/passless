@@ -137,7 +137,7 @@ passless client restore example.com-passkey.pbackup \
   --yes-i-understand-this-restores-a-passkey
 ```
 
-A restored credential remains backup eligible and is marked backed up (`BE=1, BS=1`). Restore preserves the credential ID, RP and user data, signing key, algorithm, sign counter, discoverability, `credProtect`, `credRandom`, creation timestamp and backup eligibility.
+A restored credential remains backup eligible and is marked backed up (`BE=1, BS=1`). Restore preserves the credential ID, RP and user data, signing key, algorithm, sign counter, discoverability, `credProtect`, `credRandom`, creation timestamp and backup eligibility. A restored counter can be lower than the last one a site saw; with the default [signature counter](SIGNATURE_COUNTER.md), which follows the clock, the next sign-in is above it.
 
 Tampered bundles, malformed metadata, unsupported versions and the wrong wrapping key fail before credential installation.
 

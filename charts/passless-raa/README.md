@@ -3,6 +3,7 @@
 A Helm chart for [Passless RAA](https://github.com/pando85/passless/blob/master/docs/raa/README.md):
 remote AI agents sign in to websites with passkeys, through an authenticated MCP gateway, without ever
 seeing a credential. One release serves several users, each with their own browser and passkeys.
+How it works, with diagrams: [architecture](https://github.com/pando85/passless/blob/master/docs/raa/architecture.md).
 
 Source code can be found here:
 
@@ -68,6 +69,13 @@ rules:
   - rpId: example.com
     authenticate: allow
 ```
+
+Without an MCP gateway in front, set `oidc.resource` to the public URL of the endpoint, for example
+`https://raa.example.com/mcp`: clients then find the identity provider and
+[sign in by themselves](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#clients-that-sign-in-by-themselves).
+With one that exchanges its callers' tokens, set `oidc.soleAudience`, and
+[only tokens for this server](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#which-audiences-are-accepted) are
+accepted.
 
 To give one profile, with the same passkeys, to a whole group, use
 [`oidc.rules`](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#one-profile-for-a-group). Not together with

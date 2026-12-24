@@ -2,7 +2,8 @@
 
 Read the [agent security model](../agents/security.md) first: RAA is agent mode with a network
 front end, and the same limit applies. Passless controls which sites the agent may sign in to with
-which passkey; after a sign-in, the agent can do whatever that browser session can.
+which passkey; after a sign-in, the agent can do whatever that browser session can. The parts, and
+[where the data is](architecture.md#where-the-data-is), are in the [architecture](architecture.md).
 
 ## The trust boundary is the container
 
@@ -13,8 +14,9 @@ Inside the container:
 - **Anyone with a token** can use every passkey its profile's rules allow, within the profile's
   `max_session_ttl` and `max_operations`.
 - **Anyone with the `raa-data` volume** has the encrypted passkeys (`local` backend), the clone of your
-  store (`pass`), the token hashes and the audit logs. The passkeys need `PASSLESS_ENCRYPTION_KEY` too.
-  Whoever controls the Docker daemon on the host has both.
+  store (`pass`), the token hashes and the audit logs. With `local` the passkeys need `PASSLESS_ENCRYPTION_KEY`
+  too. With `pass` the container's GPG key and deploy key are in the volume as well: only a passphrase on the GPG key
+  protects the passkeys there. Whoever controls the Docker daemon on the host has everything.
 - **The key stays with the daemon.** The gateway, the browser and the MCP servers do not inherit it.
   The container's first process (`tini`) and its entrypoint keep every secret variable of the
   container, `RAA_GATEWAY_HANDLE_KEY` too, in `/proc/<pid>/environ`, which code running as the
@@ -209,7 +211,8 @@ The check holds the lines in memory. For large logs run it elsewhere, not in the
 The container runs the daemon with `--agents-only`: there is no human to ask. A ceremony or pre-request
 that a `request` rule would put to a desktop prompt is refused instead, and audited as
 `policy.deny` with reason `headless`. A site without a rule is denied. So the agent can use exactly
-the sites with an `allow` rule, and the shipped `config.toml`, with none, allows nothing. Prefer
+the sites with an `allow` rule, and the shipped `config.toml`, with none, allows nothing. The Helm chart differs: for a
+user without any rule it writes one that allows sign-in at every site. Prefer
 exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
 [`isolated`](../agents/isolated.md) identities where the site allows a separate account.
 
@@ -229,10 +232,11 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
   restore from, and review unexpected commits (the container's author is `RAA_PASS_GIT_USER_NAME`).
 - **Using the store from your machine at the same time.** Every sign-in rewrites the passkey's file
   with the next signature counter, as one commit and push; passless pulls before writes and at most
-  every 2 seconds before reads, so each side signs with the other's latest counter.
-  - Run a passless with that pull-before-read behaviour on your machine too (the same version or
-    later). Otherwise its next sign-in after one by the container reuses a counter, and the site
-    refuses it.
+  every 2 seconds before reads. Counters follow the clock, so a sign-in also works before the other
+  side's last one has arrived.
+  - Your machine needs the same: a passless with [counters from the clock](../SIGNATURE_COUNTER.md)
+    and the right time. Otherwise its next sign-in after one by the container can have a lower
+    counter, and a site that checks it refuses the sign-in.
   - Writes on both sides in the same second race: one push is refused, and that side's next pull
     merges. The container merges with `-X theirs` (the remote's file wins a conflict). Set the same
     on your clone, or git stops at "divergent branches" until you merge by hand:
@@ -240,9 +244,10 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
     `git -C ~/.password-store config branch.main.mergeOptions "-X theirs"` (with your branch).
   - A passkey deleted on one side while the other signs with it comes back: the merge keeps the
     modified file. Delete it again once the container is idle.
-  - Nothing is lost or corrupted (each passkey is its own file, written atomically), but a racing
-    sign-in can still reuse a counter; signing in again fixes it. A failed pull or push is logged
-    and retried with the next write; an unreachable remote adds up to 10 seconds to a sign-in.
+  - Nothing is lost or corrupted (each passkey is its own file, written atomically), but two
+    sign-ins in the same second can still use the same counter; signing in again fixes it. A failed
+    pull or push is logged and retried with the next write; an unreachable remote adds up to 10
+    seconds to a sign-in.
 
 ## Known limitations
 
