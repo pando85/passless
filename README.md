@@ -198,9 +198,20 @@ max_uv_retries = 8
 ### When the PIN state can't be read
 
 If the stored PIN state exists but can't be read (the GPG key or the TPM is not available, wrong
-permissions, a damaged file), Passless refuses every request and shows a notification. It works again
-as soon as the state can be read, without a restart. If the file named in the log is damaged for good,
-restore it from a backup. A store without that file has no PIN.
+permissions, a damaged file), or if it disappears while Passless runs, Passless refuses every request
+and shows a notification. The log names the file:
+
+- `pin_state.json` (local), `pin_state.json.tpm` or `pin_state.json.tpm.portable` (TPM) and
+  `pin_state.gpg` (pass): the PIN. If it is damaged for good, restore it from a backup. For pass, that
+  is an earlier commit of the store, if it is in Git. Without a backup, stop Passless, remove the
+  file, start Passless and set a new PIN at once: until then no PIN protects the passkeys. Then
+  restart Passless on other machines that share the store.
+- `pin_retries.local.gpg` (pass): only the counters of this machine. It is not in Git. Passless needs
+  it only when a PIN is set. If it is damaged, or keeps a new PIN blocked after a failed save, stop
+  Passless and remove it.
+
+Passless works again when it can read the state, without a restart. It tries the same file again
+after ten seconds, and a changed one at once.
 
 Note: For enhanced security with hardware-backed protection, consider using the TPM backend
 which seals credentials to the TPM hardware. The experimental

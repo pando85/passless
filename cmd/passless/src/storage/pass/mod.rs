@@ -621,8 +621,30 @@ impl PassStorageAdapter {
 /// previous file or the complete new one. The temporary file ends in `.new`, so neither the
 /// credential index nor the repository stamp (both look for `.gpg`) ever picks it up, and a
 /// failure removes it.
-pub(crate) fn encrypt_with_gnupg_binary(
+fn encrypt_with_gnupg_binary(
     binary: &Path,
+    recipients: &[String],
+    plaintext: &[u8],
+    output_path: &Path,
+) -> Result<()> {
+    encrypt_with_gnupg_options(binary, &[], recipients, plaintext, output_path)
+}
+
+/// [`encrypt_with_gnupg_binary`] for the PIN state, which is also written for recipients whose keys
+/// have no ownertrust, as it always was.
+pub(crate) fn encrypt_pin_state(
+    binary: &Path,
+    recipients: &[String],
+    plaintext: &[u8],
+    output_path: &Path,
+) -> Result<()> {
+    let options = ["--trust-model", "always"];
+    encrypt_with_gnupg_options(binary, &options, recipients, plaintext, output_path)
+}
+
+fn encrypt_with_gnupg_options(
+    binary: &Path,
+    options: &[&str],
     recipients: &[String],
     plaintext: &[u8],
     output_path: &Path,
@@ -636,7 +658,7 @@ pub(crate) fn encrypt_with_gnupg_binary(
         .ok_or_else(|| Error::Storage(format!("Invalid path {}", output_path.display())))?;
     let tmp_path = parent.join(temp_file_name(std::process::id(), file_name));
 
-    let result = run_gnupg_encrypt(binary, recipients, plaintext, &tmp_path)
+    let result = run_gnupg_encrypt(binary, options, recipients, plaintext, &tmp_path)
         .and_then(|()| publish_encrypted_file(&tmp_path, output_path, parent));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -760,6 +782,7 @@ fn publish_encrypted_file(tmp_path: &Path, target: &Path, parent: &Path) -> Resu
 
 fn run_gnupg_encrypt(
     binary: &Path,
+    options: &[&str],
     recipients: &[String],
     plaintext: &[u8],
     output_path: &Path,
@@ -776,7 +799,8 @@ fn run_gnupg_encrypt(
         .arg("--yes")
         .arg("--batch")
         .arg("--compress-algo=none")
-        .arg("--no-encrypt-to");
+        .arg("--no-encrypt-to")
+        .args(options);
 
     for recipient in recipients {
         command.arg("--recipient").arg(recipient);

@@ -1,6 +1,6 @@
 //! Local file system PIN storage
 
-use crate::pin_storage::{PinStorage, SerializablePinState, read_stored};
+use crate::pin_storage::{PinStamp, PinStorage, SerializablePinState, read_stored};
 use crate::storage::envelope::{Record, StoreCipher, check_files, open_record, seal_record};
 use crate::util::{atomic_write, remove_interrupted_writes_of};
 
@@ -80,7 +80,13 @@ impl LocalPinStorage {
 
 impl PinStorage for LocalPinStorage {
     fn load_pin_state(&self) -> Result<PinState, StatusCode> {
-        self.load_state().map(|s| s.into())
+        self.load_state()?.try_into().inspect_err(|_| {
+            error!("The PIN state {} is damaged", self.path.display());
+        })
+    }
+
+    fn stamp(&self) -> Result<PinStamp, StatusCode> {
+        PinStamp::of(&self.path)
     }
 
     fn save_pin_state(&self, state: &PinState) -> Result<(), StatusCode> {

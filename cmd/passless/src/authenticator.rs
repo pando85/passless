@@ -10,7 +10,7 @@ use crate::credential_protection::{
 };
 use crate::human_prompts::{PromptHandle, desktop_prompts, lock_prompts};
 use crate::notification::NotificationResult;
-use crate::pin_storage::{PinStorage, lock_pin_storage};
+use crate::pin_storage::{PinStamp, PinStorage, lock_pin_storage};
 use crate::storage::{
     CredentialFilter, CredentialStorage, counter_to_increment, credential_ref, lock_shared_storage,
     lowest_counter,
@@ -29,9 +29,8 @@ use soft_fido2::{
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::{debug, error, info, warn};
 
@@ -235,6 +234,142 @@ fn is_uv_blocked_response(response: &[u8]) -> bool {
     response == [StatusCode::UvBlocked as u8]
 }
 
+/// How long the same stored PIN state is not tried again after it could not be read, so that a
+/// passphrase prompt the user cancelled does not come back with every request of a browser.
+const PIN_STATE_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// The PIN state soft-fido2 has, and what it was stored as.
+///
+/// soft-fido2 loads the state only when it is built. This tells when the stored one is another by
+/// now: soft-fido2 is then built again, and nothing it saves replaces what it does not know.
+#[derive(Default)]
+struct HeldPinState {
+    /// As last loaded or saved. `None` until soft-fido2 has got the stored state.
+    state: Option<PinState>,
+    /// The file `state` is from.
+    stamp: Option<PinStamp>,
+    /// The lowest counters since `state`, with the lock that belongs to them. A save that failed
+    /// or a file that comes back from elsewhere does not give attempts back.
+    floor: Option<(u8, Option<u64>, u8)>,
+    /// What soft-fido2 has is not what is stored: build it again.
+    stale: bool,
+    /// The file that could not be read, and when.
+    failed: Option<(PinStamp, Instant)>,
+}
+
+/// What a request has to do about the stored PIN state.
+#[derive(Debug, PartialEq, Eq)]
+enum PinStateChange {
+    None,
+    Rebuild,
+    Refuse,
+}
+
+impl HeldPinState {
+    fn is_pin_set(&self) -> bool {
+        self.state.as_ref().is_some_and(PinState::is_pin_set)
+    }
+
+    /// Whether nothing but the counters differs.
+    fn same_pin(a: &PinState, b: &PinState) -> bool {
+        let hash = |state: &PinState| state.pin_hash.as_ref().map(|hash| hash.as_array());
+        hash(a) == hash(b)
+            && a.min_pin_length == b.min_pin_length
+            && a.force_pin_change == b.force_pin_change
+            && a.credential_wrapping_generation == b.credential_wrapping_generation
+    }
+
+    fn same_counters(a: &PinState, b: &PinState) -> bool {
+        (a.retries, a.uv_retries, a.locked_until) == (b.retries, b.uv_retries, b.locked_until)
+    }
+
+    /// Lower the counters of `state` to the lowest ones known. Whether that changed any.
+    fn apply_floor(&self, state: &mut PinState) -> bool {
+        let Some((retries, locked_until, uv_retries)) = self.floor else {
+            return false;
+        };
+        let before = (state.retries, state.uv_retries, state.locked_until);
+        if retries < state.retries {
+            state.retries = retries;
+            state.locked_until = locked_until;
+        } else if retries == state.retries {
+            state.locked_until = state.locked_until.max(locked_until);
+        }
+        state.uv_retries = state.uv_retries.min(uv_retries);
+        before != (state.retries, state.uv_retries, state.locked_until)
+    }
+
+    /// soft-fido2 and the store have the same.
+    fn set(&mut self, state: &PinState, stamp: PinStamp) {
+        *self = Self {
+            state: Some(state.clone()),
+            stamp: Some(stamp),
+            floor: Some((state.retries, state.locked_until, state.uv_retries)),
+            stale: false,
+            failed: None,
+        };
+    }
+
+    /// soft-fido2 has `state`, which may not be saved. Attempts it used up stay used up.
+    fn not_saved(&mut self, state: &PinState) {
+        let mut lowest = state.clone();
+        self.apply_floor(&mut lowest);
+        self.floor = Some((lowest.retries, lowest.locked_until, lowest.uv_retries));
+        self.stale |= self
+            .state
+            .as_ref()
+            .is_none_or(|stored| !Self::same_pin(stored, state));
+    }
+
+    fn check<P: PinStorage>(&mut self, storage: &P) -> PinStateChange {
+        let Ok(stamp) = storage.stamp() else {
+            return PinStateChange::Refuse;
+        };
+        let missing = stamp == PinStamp::Missing;
+        if missing && self.is_pin_set() {
+            error!("The PIN state was deleted or its store is not mounted. A PIN is still set");
+            return PinStateChange::Refuse;
+        }
+        let unchanged = self.stamp.is_some_and(|held| held.is_same(&stamp));
+        if unchanged && !self.stale {
+            return PinStateChange::None;
+        }
+        if self
+            .failed
+            .is_some_and(|(of, at)| of.is_same(&stamp) && at.elapsed() < PIN_STATE_RETRY_AFTER)
+        {
+            debug!("The PIN state could not be read a moment ago");
+            return PinStateChange::Refuse;
+        }
+        let Some(held) = self.state.as_ref().filter(|_| !self.stale) else {
+            return PinStateChange::Rebuild;
+        };
+        match storage.load_pin_state() {
+            // Written again with the same contents. The counters in memory may be lower: they stay.
+            Ok(stored) if Self::same_pin(held, &stored) && Self::same_counters(held, &stored) => {
+                self.stamp = Some(stamp);
+                self.failed = None;
+                PinStateChange::None
+            }
+            Ok(_) => {
+                info!("The PIN state was changed by something else; following it");
+                // Until the new one is loaded.
+                self.stale = true;
+                PinStateChange::Rebuild
+            }
+            Err(_) => {
+                self.failed = Some((stamp, Instant::now()));
+                PinStateChange::Refuse
+            }
+        }
+    }
+}
+
+fn lock_held_pin_state(held: &Mutex<HeldPinState>) -> MutexGuard<'_, HeldPinState> {
+    // Every change of it is a plain assignment, so a panic leaves nothing half-done.
+    held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Wrapper to adapt passless PinStorage to soft-fido2 PinStorageCallbacks
 ///
 /// This wrapper intercepts PIN state load/save operations to enforce the configured
@@ -245,8 +380,7 @@ fn is_uv_blocked_response(response: &[u8]) -> bool {
 /// approach or reach exhaustion, independent of the storage backend.
 struct PinStorageWrapper<P: PinStorage> {
     storage: Arc<Mutex<P>>,
-    /// Set when soft-fido2 has got the stored state. Until then nothing may replace what is stored.
-    loaded: Arc<AtomicBool>,
+    held: Arc<Mutex<HeldPinState>>,
     max_uv_retries: u8,
     last_uv_retries: Mutex<Option<u8>>,
 }
@@ -267,6 +401,39 @@ impl<P: PinStorage> PinStorageWrapper<P> {
             Some(prev) if new > prev && prev == 0 => UvRetryTransition::Recovered,
             Some(_) => UvRetryTransition::NormalChange,
         }
+    }
+
+    /// Save `state`, unless something else was stored since `held` was.
+    fn save_over_held(
+        storage: &P,
+        held: &mut HeldPinState,
+        state: &PinState,
+    ) -> std::result::Result<(), StatusCode> {
+        let (Some(stored), Some(base)) = (&held.state, held.stamp) else {
+            error!("The stored PIN state could not be read, so it is not replaced");
+            return Err(StatusCode::Other);
+        };
+        if held.stale {
+            error!("The stored PIN state has to be read again, so it is not replaced");
+            return Err(StatusCode::Other);
+        }
+        storage.before_save(state)?;
+        let stamp = storage.stamp()?;
+        if stamp != base {
+            error!("The stored PIN state was changed by something else, so it is not replaced");
+            held.stale = true;
+            return Err(StatusCode::Other);
+        }
+        // Nothing new, as after most confirmed prompts. A store without a PIN stays without a file.
+        if !(stamp.is_same(&base)
+            && HeldPinState::same_pin(stored, state)
+            && HeldPinState::same_counters(stored, state))
+        {
+            storage.save_pin_state(state)?;
+        }
+        // Saved, even when this cannot tell as what: then it is read again.
+        held.set(state, storage.stamp().unwrap_or(PinStamp::Unknown));
+        Ok(())
     }
 
     fn log_uv_retry_transition(&self, old: Option<u8>, new: u8) {
@@ -304,26 +471,47 @@ impl<P: PinStorage> PinStorageWrapper<P> {
 impl<P: PinStorage + 'static> soft_fido2::PinStorageCallbacks for PinStorageWrapper<P> {
     fn load_pin_state(&self) -> std::result::Result<PinState, soft_fido2::StatusCode> {
         let storage = lock_pin_storage(&self.storage);
-        let mut state = storage.load_pin_state()?;
+        let mut held = lock_held_pin_state(&self.held);
+        let before = storage.stamp()?;
+        let mut load = |stamp| {
+            storage
+                .load_pin_state()
+                .inspect_err(|_| held.failed = Some((stamp, Instant::now())))
+        };
+        let mut state = load(before)?;
+        // Loading may have pulled another file in, and read that one.
+        let mut stamp = storage.stamp()?;
+        if stamp != before {
+            state = load(stamp)?;
+        }
         self.clamp_uv_retries(&mut state);
-        let mut last = self
+        let mut stored = state.clone();
+        if held.apply_floor(&mut state) {
+            // Used up while the stored state was another one.
+            match storage.save_pin_state(&state) {
+                Ok(()) => stored = state.clone(),
+                Err(e) => warn!("Failed to save the PIN counters: {e:?}"),
+            }
+            stamp = storage.stamp()?;
+        }
+        held.set(&stored, stamp);
+        held.not_saved(&state);
+        *self
             .last_uv_retries
             .lock()
-            .map_err(|_| soft_fido2::StatusCode::Other)?;
-        *last = Some(state.uv_retries);
-        self.loaded.store(true, Ordering::Relaxed);
+            .map_err(|_| soft_fido2::StatusCode::Other)? = Some(state.uv_retries);
         Ok(state)
     }
 
     fn save_pin_state(&self, state: &PinState) -> std::result::Result<(), soft_fido2::StatusCode> {
-        if !self.loaded.load(Ordering::Relaxed) {
-            error!("The stored PIN state could not be read, so it is not replaced");
-            return Err(soft_fido2::StatusCode::Other);
-        }
         let storage = lock_pin_storage(&self.storage);
+        let mut held = lock_held_pin_state(&self.held);
         let mut clamped_state = state.clone();
         self.clamp_uv_retries(&mut clamped_state);
-        storage.save_pin_state(&clamped_state)?;
+        if let Err(e) = Self::save_over_held(&*storage, &mut held, &clamped_state) {
+            held.not_saved(&clamped_state);
+            return Err(e);
+        }
         let old = {
             let mut last = self
                 .last_uv_retries
@@ -411,6 +599,7 @@ pub struct PasslessCallbacks<S: CredentialStorage, P: PinStorage> {
     security_config: SecurityConfig,
     pin_config: PinConfig,
     prompts: PromptHandle,
+    held_pin_state: Arc<Mutex<HeldPinState>>,
 }
 
 impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
@@ -429,16 +618,18 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
             security_config,
             pin_config,
             desktop_prompts(),
+            Arc::default(),
         )
     }
 
     /// Like [`Self::new`], asking the user through `prompts`.
-    pub fn with_prompts(
+    fn with_prompts(
         storage: Arc<Mutex<S>>,
         pin_storage: Option<Arc<Mutex<P>>>,
         security_config: SecurityConfig,
         pin_config: PinConfig,
         prompts: PromptHandle,
+        held_pin_state: Arc<Mutex<HeldPinState>>,
     ) -> Self {
         Self {
             storage,
@@ -446,6 +637,7 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
             security_config,
             pin_config,
             prompts,
+            held_pin_state,
         }
     }
 
@@ -623,7 +815,8 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             let storage = lock_pin_storage(pin_storage);
             match storage.load_pin_state() {
                 Ok(state) => {
-                    pin_set = state.is_pin_set();
+                    pin_set = state.is_pin_set()
+                        || lock_held_pin_state(&self.held_pin_state).is_pin_set();
                     uv_retries = Some(state.uv_retries);
                 }
                 // A PIN may be set, which would have to be used instead.
@@ -835,28 +1028,6 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 }
 
-impl<S: CredentialStorage, P: PinStorage> soft_fido2::PinStorageCallbacks
-    for PasslessCallbacks<S, P>
-{
-    fn load_pin_state(&self) -> std::result::Result<PinState, soft_fido2::StatusCode> {
-        if let Some(pin_storage) = &self.pin_storage {
-            let storage = lock_pin_storage(pin_storage);
-            storage.load_pin_state()
-        } else {
-            Ok(PinState::new())
-        }
-    }
-
-    fn save_pin_state(&self, state: &PinState) -> std::result::Result<(), soft_fido2::StatusCode> {
-        if let Some(pin_storage) = &self.pin_storage {
-            let storage = lock_pin_storage(pin_storage);
-            storage.save_pin_state(state)
-        } else {
-            Ok(())
-        }
-    }
-}
-
 /// A key provider that a rebuilt authenticator can use again.
 pub struct SharedKeyProvider<K>(Arc<K>);
 
@@ -909,8 +1080,8 @@ pub struct AuthenticatorService<
     /// Builds `authenticator` again. soft-fido2 loads the PIN state only then. Handlers of
     /// `register_custom_command` are not kept, but soft-fido2 does not dispatch to them either.
     build: BuildAuthenticator<S, P, K>,
-    /// Whether `authenticator` has got the stored PIN state.
-    pin_state_loaded: Arc<AtomicBool>,
+    /// What `authenticator` has of the stored PIN state.
+    held_pin_state: Arc<Mutex<HeldPinState>>,
     /// The user was told that the PIN state cannot be read, and it has not been readable since.
     pin_problem_shown: bool,
     /// Storage backend (injected dependency)
@@ -953,7 +1124,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         security_config: SecurityConfig,
         pin_config: PinConfig,
         prompts: PromptHandle,
-        pin_state_loaded: Arc<AtomicBool>,
+        held_pin_state: Arc<Mutex<HeldPinState>>,
     ) -> Result<ServiceAuthenticator<S, P, SoftwareCredentialKeyProvider>> {
         let options = AuthenticatorOptions {
             rk: true,
@@ -1014,6 +1185,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             security_config,
             pin_config.clone(),
             prompts,
+            held_pin_state.clone(),
         );
 
         let key_provider = SharedKeyProvider(Arc::new(SoftwareCredentialKeyProvider));
@@ -1023,7 +1195,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
                 config,
                 PinStorageWrapper {
                     storage: ps,
-                    loaded: pin_state_loaded,
+                    held: held_pin_state,
                     max_uv_retries: pin_config.max_uv_retries,
                     last_uv_retries: Mutex::new(None),
                 },
@@ -1060,11 +1232,11 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         pin_config: PinConfig,
     ) -> Result<Self> {
         let prompts = desktop_prompts();
-        let pin_state_loaded = Arc::new(AtomicBool::new(false));
+        let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
         let build: BuildAuthenticator<S, P, _> = {
             let (storage, pin_storage) = (storage.clone(), pin_storage.clone());
             let (security_config, prompts) = (security_config.clone(), prompts.clone());
-            let pin_state_loaded = pin_state_loaded.clone();
+            let held_pin_state = held_pin_state.clone();
             Box::new(move || {
                 Self::build_authenticator(
                     storage.clone(),
@@ -1072,7 +1244,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
                     security_config.clone(),
                     pin_config.clone(),
                     prompts.clone(),
-                    pin_state_loaded.clone(),
+                    held_pin_state.clone(),
                 )
             })
         };
@@ -1080,7 +1252,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         let mut service = Self {
             authenticator: build()?,
             build,
-            pin_state_loaded,
+            held_pin_state,
             pin_problem_shown: false,
             storage,
             always_uv: security_config.always_uv,
@@ -1110,7 +1282,7 @@ impl<
         pin_config: PinConfig,
         key_provider: SharedKeyProvider<K>,
         prompts: PromptHandle,
-        pin_state_loaded: Arc<AtomicBool>,
+        held_pin_state: Arc<Mutex<HeldPinState>>,
     ) -> Result<ServiceAuthenticator<S, P, K>> {
         let options = AuthenticatorOptions {
             rk: true,
@@ -1162,6 +1334,7 @@ impl<
             security_config,
             pin_config.clone(),
             prompts,
+            held_pin_state.clone(),
         );
 
         let authenticator = if let Some(ps) = pin_storage {
@@ -1170,7 +1343,7 @@ impl<
                 config,
                 PinStorageWrapper {
                     storage: ps,
-                    loaded: pin_state_loaded,
+                    held: held_pin_state,
                     max_uv_retries: pin_config.max_uv_retries,
                     last_uv_retries: Mutex::new(None),
                 },
@@ -1212,11 +1385,11 @@ impl<
         pin_config: PinConfig,
     ) -> Result<Self> {
         let prompts = desktop_prompts();
-        let pin_state_loaded = Arc::new(AtomicBool::new(false));
+        let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
         let build: BuildAuthenticator<S, P, _> = {
             let (storage, pin_storage) = (storage.clone(), pin_storage.clone());
             let (security_config, prompts) = (security_config.clone(), prompts.clone());
-            let pin_state_loaded = pin_state_loaded.clone();
+            let held_pin_state = held_pin_state.clone();
             let key_provider = Arc::new(key_provider);
             Box::new(move || {
                 Self::build_authenticator_with_key_provider(
@@ -1226,7 +1399,7 @@ impl<
                     pin_config.clone(),
                     SharedKeyProvider(key_provider.clone()),
                     prompts.clone(),
-                    pin_state_loaded.clone(),
+                    held_pin_state.clone(),
                 )
             })
         };
@@ -1234,7 +1407,7 @@ impl<
         let mut service = Self {
             authenticator: build()?,
             build,
-            pin_state_loaded,
+            held_pin_state,
             pin_problem_shown: false,
             storage,
             always_uv: security_config.always_uv,
@@ -1249,43 +1422,44 @@ impl<
         Ok(service)
     }
 
-    /// Follow the stored PIN state. False when it cannot be read: a PIN may be set, so no request may
-    /// be answered as if there were none.
+    /// Follow the stored PIN state. False when it cannot be: then every request is refused,
+    /// because a PIN may be set.
     fn refresh_pin_state(&mut self) -> Result<bool> {
-        let mut pin_configured = match &self.pin_storage {
-            Some(storage) => lock_pin_storage(storage).is_pin_configured().ok(),
-            None => Some(false),
+        let change = match &self.pin_storage {
+            Some(storage) => {
+                let storage = lock_pin_storage(storage);
+                lock_held_pin_state(&self.held_pin_state).check(&*storage)
+            }
+            None => PinStateChange::None,
         };
-
-        // The authenticator was built while the PIN state could not be read. It has answered nothing
-        // since, so there is nothing to lose. Once it has the state it keeps it through later
-        // problems: its counters may be ahead of the stored ones.
-        if self.pin_storage.is_some()
-            && pin_configured.is_some()
-            && !self.pin_state_loaded.load(Ordering::Relaxed)
-        {
-            self.authenticator = (self.build)()?;
-            if self.pin_state_loaded.load(Ordering::Relaxed) {
-                info!("The PIN state can be read again");
-            } else {
-                pin_configured = None;
+        match change {
+            PinStateChange::None => {}
+            PinStateChange::Refuse => return Ok(false),
+            PinStateChange::Rebuild => {
+                let authenticator = (self.build)()?;
+                let held = lock_held_pin_state(&self.held_pin_state);
+                if held.state.is_none() || held.stale {
+                    return Ok(false);
+                }
+                self.authenticator = authenticator;
+                info!("The stored PIN state was read again");
             }
         }
 
-        self.authenticator
-            .set_built_in_uv_state(if pin_configured == Some(false) {
-                BuiltInUvState::Configured
-            } else {
-                BuiltInUvState::SupportedNotConfigured
-            })?;
-        Ok(pin_configured.is_some())
+        let pin_set = lock_held_pin_state(&self.held_pin_state).is_pin_set();
+        self.authenticator.set_built_in_uv_state(if pin_set {
+            BuiltInUvState::SupportedNotConfigured
+        } else {
+            BuiltInUvState::Configured
+        })?;
+        Ok(true)
     }
 
     /// Say why requests are refused: always in the log, and once per problem on the desktop.
     fn report_unreadable_pin_state(&mut self) {
         error!(
-            "Refused a request: the PIN state is stored but cannot be read (see above). Passless \
-             works again as soon as it can be read, without a restart"
+            "Refused a request: the stored PIN state cannot be read (see above). Passless works \
+             again when it can be read, without a restart"
         );
         if !std::mem::replace(&mut self.pin_problem_shown, true) {
             lock_prompts(&self.prompts).storage_problem(
@@ -1312,10 +1486,10 @@ impl<
     /// reports "not configured". Backend failures must fail closed.
     fn pin_configured_for_uv_reset(&self) -> core::result::Result<bool, StatusCode> {
         match &self.pin_storage {
-            Some(storage) => Ok(lock_pin_storage(storage)
-                .load_pin_state()?
-                .pin_hash
-                .is_some()),
+            Some(storage) => {
+                let stored = lock_pin_storage(storage).load_pin_state()?;
+                Ok(stored.is_pin_set() || lock_held_pin_state(&self.held_pin_state).is_pin_set())
+            }
             None => Ok(false),
         }
     }
@@ -1998,6 +2172,10 @@ mod pin_state_tests {
 
     use soft_fido2_ctap::SecPinHash;
 
+    use sha2::{Digest, Sha256};
+
+    use super::tests::platform;
+
     use std::fs;
     use std::path::Path;
 
@@ -2007,9 +2185,10 @@ mod pin_state_tests {
     const GET_PIN_RETRIES: &[u8] = &[0x06, 0xa1, 0x02, 0x01];
     const GET_KEY_AGREEMENT: &[u8] = &[0x06, 0xa2, 0x01, 0x02, 0x02, 0x02];
     const RESET_UV_RETRIES: &[u8] = &[CMD_PASSLESS_RESET_UV_RETRIES, 0xa1, 0x01, 0x01];
+    const RESET: &[u8] = &[0x07];
     const REFUSED: &[u8] = &[StatusCode::Other as u8];
 
-    type Service = AuthenticatorService<LocalStorageAdapter, LocalPinStorage>;
+    type Service<P = LocalPinStorage> = AuthenticatorService<LocalStorageAdapter, P>;
 
     /// Accepts everything, and counts what it was asked and told.
     #[derive(Clone, Default)]
@@ -2061,11 +2240,16 @@ mod pin_state_tests {
     }
 
     fn service(dir: &Path) -> (Service, Accepting) {
+        service_with(dir, LocalPinStorage::new(dir.to_path_buf()))
+    }
+
+    fn service_with<P: PinStorage + 'static>(
+        dir: &Path,
+        pin_storage: P,
+    ) -> (Service<P>, Accepting) {
         let service = AuthenticatorService::with_pin_storage(
             LocalStorageAdapter::new(dir.to_path_buf()).unwrap(),
-            Some(Arc::new(Mutex::new(LocalPinStorage::new(
-                dir.to_path_buf(),
-            )))),
+            Some(Arc::new(Mutex::new(pin_storage))),
             SecurityConfig::default(),
             PinConfig::default(),
         )
@@ -2075,14 +2259,14 @@ mod pin_state_tests {
         (service, prompts)
     }
 
-    fn answer(service: &mut Service, request: &[u8]) -> Vec<u8> {
+    fn answer<P: PinStorage + 'static>(service: &mut Service<P>, request: &[u8]) -> Vec<u8> {
         let mut response = Vec::new();
         service.handle(request, &mut response).unwrap();
         response
     }
 
     /// `clientPin` (a PIN is set) and `uv` (one click is enough) of authenticatorGetInfo.
-    fn options(service: &mut Service) -> (bool, bool) {
+    fn options<P: PinStorage + 'static>(service: &mut Service<P>) -> (bool, bool) {
         let response = answer(service, GET_INFO);
         assert_eq!(response[0], 0x00);
         let info: std::collections::BTreeMap<u8, serde_cbor::Value> =
@@ -2092,14 +2276,35 @@ mod pin_state_tests {
         (options["clientPin"], options["uv"])
     }
 
-    fn with_pin(dir: &Path, retries: u8) -> std::path::PathBuf {
-        let state = PinState {
-            pin_hash: Some(SecPinHash::new([0x42; 32])),
-            retries,
+    fn pin_state(pin: &str) -> PinState {
+        PinState {
+            pin_hash: Some(SecPinHash::new(Sha256::digest(pin.as_bytes()).into())),
             ..PinState::new()
-        };
+        }
+    }
+
+    /// A PIN token of protocol 2, or the status.
+    fn use_pin<P: PinStorage + 'static>(
+        service: &mut Service<P>,
+        pin: &str,
+    ) -> core::result::Result<(), u8> {
+        platform::pin_token(service, pin, 0x04, None).map(|_| ())
+    }
+
+    fn pin_retries<P: PinStorage + 'static>(service: &mut Service<P>) -> u8 {
+        let response = answer(service, GET_PIN_RETRIES);
+        assert_eq!(response[..4], [0x00, 0xa2, 0x03, response[3]]);
+        response[3]
+    }
+
+    fn with_pin(dir: &Path, retries: u8) -> std::path::PathBuf {
         let storage = LocalPinStorage::new(dir.to_path_buf());
-        storage.save_pin_state(&state).unwrap();
+        storage
+            .save_pin_state(&PinState {
+                retries,
+                ..pin_state("9999")
+            })
+            .unwrap();
         dir.join("pin_state.json")
     }
 
@@ -2170,7 +2375,10 @@ mod pin_state_tests {
         assert_eq!(answer(&mut service, GET_KEY_AGREEMENT)[0], 0x00);
         assert_eq!(answer(&mut service, RESET_UV_RETRIES)[0], 0x00);
         assert_eq!(*prompts.told.lock().unwrap(), 0);
-        assert!(dir.path().join("pin_state.json").exists(), "it was saved");
+        assert!(
+            !dir.path().join("pin_state.json").exists(),
+            "nothing to save yet"
+        );
     }
 
     #[test]
@@ -2222,10 +2430,540 @@ mod pin_state_tests {
             SecurityConfig::default(),
             PinConfig::default(),
             Arc::new(Mutex::new(Box::new(prompts.clone()))),
+            Arc::default(),
         );
 
         assert!(callbacks.request_uv("Verify", None, "example.com").is_err());
         assert_eq!(*prompts.asked.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_state_that_appears_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut service, _) = service(dir.path());
+        assert_eq!(options(&mut service), (false, true));
+
+        let stored = fs::read(with_pin(dir.path(), 3)).unwrap();
+        assert_eq!(options(&mut service), (true, false));
+        assert_eq!(pin_retries(&mut service), 3);
+        assert_ne!(platform::set_pin(&mut service, "1234"), 0x00);
+        assert_eq!(fs::read(dir.path().join("pin_state.json")).unwrap(), stored);
+        assert_eq!(use_pin(&mut service, "9999"), Ok(()));
+    }
+
+    #[test]
+    fn a_state_that_changes_is_followed_and_gives_no_attempts_back() {
+        let dir = tempfile::tempdir().unwrap();
+        with_pin(dir.path(), 8);
+        let (mut service, _) = service(dir.path());
+        assert_eq!(
+            use_pin(&mut service, "0000"),
+            Err(StatusCode::PinInvalid as u8)
+        );
+        assert_eq!(pin_retries(&mut service), 7);
+
+        let storage = LocalPinStorage::new(dir.path().to_path_buf());
+        storage.save_pin_state(&pin_state("5555")).unwrap();
+        assert_eq!(pin_retries(&mut service), 7);
+        assert_eq!(storage.load_pin_state().unwrap().retries, 7, "also stored");
+        assert_eq!(
+            use_pin(&mut service, "9999"),
+            Err(StatusCode::PinInvalid as u8)
+        );
+        assert_eq!(use_pin(&mut service, "5555"), Ok(()));
+        assert_eq!(pin_retries(&mut service), 8);
+
+        // The PIN was removed.
+        storage.save_pin_state(&PinState::new()).unwrap();
+        assert_eq!(options(&mut service), (false, true));
+    }
+
+    #[test]
+    fn the_lower_counters_of_memory_and_store_count() {
+        let dir = tempfile::tempdir().unwrap();
+        with_pin(dir.path(), 8);
+        let (mut service, _) = service(dir.path());
+        assert!(use_pin(&mut service, "0000").is_err());
+        with_pin(dir.path(), 4);
+        assert_eq!(pin_retries(&mut service), 4);
+        with_pin(dir.path(), 8);
+        assert_eq!(pin_retries(&mut service), 4);
+        let storage = LocalPinStorage::new(dir.path().to_path_buf());
+        assert_eq!(storage.load_pin_state().unwrap().retries, 4, "also stored");
+        assert_eq!(use_pin(&mut service, "9999"), Ok(()));
+        assert_eq!(pin_retries(&mut service), 8);
+    }
+
+    #[test]
+    fn lowered_counters_that_could_not_be_saved_are_saved_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Breakable::new(pin_state("9999"));
+        let (mut service, _) = service_with(dir.path(), storage.clone());
+        *storage.writable.lock().unwrap() = false;
+        assert!(use_pin(&mut service, "0000").is_err());
+
+        // Another PIN is stored, and the counters can't be lowered for it yet.
+        *storage.state.lock().unwrap() = pin_state("5555");
+        *storage.version.lock().unwrap() += 1;
+        assert_eq!(pin_retries(&mut service), 7);
+        assert_eq!(storage.state.lock().unwrap().retries, 8);
+
+        *storage.writable.lock().unwrap() = true;
+        let held = service.held_pin_state.clone();
+        let wrapper = PinStorageWrapper {
+            storage: Arc::new(Mutex::new(storage.clone())),
+            held,
+            max_uv_retries: 8,
+            last_uv_retries: Mutex::new(None),
+        };
+        use soft_fido2::PinStorageCallbacks;
+        let mut same = pin_state("5555");
+        same.retries = 7;
+        wrapper.save_pin_state(&same).unwrap();
+        assert_eq!(storage.state.lock().unwrap().retries, 7);
+    }
+
+    #[test]
+    fn nothing_is_saved_after_a_pin_that_was_not() {
+        use soft_fido2::PinStorageCallbacks;
+        let storage = Breakable::new(PinState::new());
+        let wrapper = PinStorageWrapper {
+            storage: Arc::new(Mutex::new(storage.clone())),
+            held: Arc::default(),
+            max_uv_retries: 8,
+            last_uv_retries: Mutex::new(None),
+        };
+        wrapper.load_pin_state().unwrap();
+        *storage.writable.lock().unwrap() = false;
+        assert!(wrapper.save_pin_state(&pin_state("1234")).is_err());
+        *storage.writable.lock().unwrap() = true;
+        assert!(wrapper.save_pin_state(&pin_state("1234")).is_err());
+        assert!(!storage.state.lock().unwrap().is_pin_set());
+        wrapper.load_pin_state().unwrap();
+        wrapper.save_pin_state(&pin_state("1234")).unwrap();
+        assert!(storage.state.lock().unwrap().is_pin_set());
+    }
+
+    #[test]
+    fn a_state_that_vanishes_is_refused_until_it_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = with_pin(dir.path(), 8);
+        let (mut service, prompts) = service(dir.path());
+        assert!(use_pin(&mut service, "0000").is_err());
+
+        let away = dir.path().join("away");
+        fs::rename(&path, &away).unwrap();
+        for request in [GET_INFO, GET_KEY_AGREEMENT, RESET_UV_RETRIES] {
+            assert_eq!(answer(&mut service, request), REFUSED);
+        }
+        assert!(!path.exists());
+        assert_eq!(*prompts.asked.lock().unwrap(), 0);
+
+        fs::rename(&away, &path).unwrap();
+        assert_eq!(pin_retries(&mut service), 7);
+        assert_eq!(use_pin(&mut service, "9999"), Ok(()));
+    }
+
+    /// The stored state changes during a request: after the check at its start, before the save.
+    #[test]
+    fn a_save_does_not_replace_a_state_it_does_not_know() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Arc::<Mutex<HeldPinState>>::default();
+        let wrapper = PinStorageWrapper {
+            storage: Arc::new(Mutex::new(LocalPinStorage::new(dir.path().to_path_buf()))),
+            held: held.clone(),
+            max_uv_retries: 8,
+            last_uv_retries: Mutex::new(None),
+        };
+        use soft_fido2::PinStorageCallbacks;
+        wrapper.load_pin_state().unwrap();
+
+        let path = with_pin(dir.path(), 6);
+        let stored = fs::read(&path).unwrap();
+        for attempt in [pin_state("1234"), PinState::new()] {
+            assert!(wrapper.save_pin_state(&attempt).is_err());
+            assert_eq!(fs::read(&path).unwrap(), stored);
+        }
+        assert_eq!(
+            lock_held_pin_state(&held).check(&*wrapper.storage.lock().unwrap()),
+            PinStateChange::Rebuild
+        );
+        assert_eq!(wrapper.load_pin_state().unwrap().retries, 6);
+        let mut used = pin_state("9999");
+        used.retries = 5;
+        wrapper.save_pin_state(&used).unwrap();
+        assert_ne!(fs::read(&path).unwrap(), stored);
+    }
+
+    /// Storage that a test breaks, and that counts how often it is read.
+    #[derive(Clone)]
+    struct Breakable {
+        state: Arc<Mutex<PinState>>,
+        version: Arc<Mutex<u64>>,
+        /// How many more loads succeed. `None`: all.
+        readable_loads: Arc<Mutex<Option<usize>>>,
+        writable: Arc<Mutex<bool>>,
+        loads: Arc<Mutex<usize>>,
+    }
+
+    impl Breakable {
+        fn new(state: PinState) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(state)),
+                version: Arc::new(Mutex::new(1)),
+                readable_loads: Arc::default(),
+                writable: Arc::new(Mutex::new(true)),
+                loads: Arc::default(),
+            }
+        }
+    }
+
+    impl PinStorage for Breakable {
+        fn load_pin_state(&self) -> core::result::Result<PinState, StatusCode> {
+            *self.loads.lock().unwrap() += 1;
+            if let Some(left) = self.readable_loads.lock().unwrap().as_mut() {
+                *left = left.checked_sub(1).ok_or(StatusCode::Other)?;
+            }
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        fn save_pin_state(&self, state: &PinState) -> core::result::Result<(), StatusCode> {
+            if !*self.writable.lock().unwrap() {
+                return Err(StatusCode::Other);
+            }
+            *self.state.lock().unwrap() = state.clone();
+            *self.version.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn stamp(&self) -> core::result::Result<PinStamp, StatusCode> {
+            Ok(PinStamp::File {
+                dev: 1,
+                ino: *self.version.lock().unwrap(),
+                size: 1,
+                modified: (1, 1),
+                changed: (1, 1),
+            })
+        }
+    }
+
+    #[test]
+    fn an_unchanged_state_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Breakable::new(pin_state("9999"));
+        let (mut service, _) = service_with(dir.path(), storage.clone());
+        for _ in 0..5 {
+            assert_eq!(options(&mut service), (true, false));
+        }
+        assert_eq!(*storage.loads.lock().unwrap(), 1);
+    }
+
+    /// Reading may ask for a passphrase, which a cancelled prompt must not repeat at once.
+    #[test]
+    fn a_state_that_could_not_be_read_is_not_tried_again_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Breakable::new(pin_state("9999"));
+        *storage.readable_loads.lock().unwrap() = Some(0);
+        let (mut service, _) = service_with(dir.path(), storage.clone());
+        for _ in 0..5 {
+            assert_eq!(answer(&mut service, GET_INFO), REFUSED);
+        }
+        assert_eq!(*storage.loads.lock().unwrap(), 1);
+
+        // Another file is tried at once, and the same one after a while.
+        *storage.version.lock().unwrap() += 1;
+        assert_eq!(answer(&mut service, GET_INFO), REFUSED);
+        assert_eq!(*storage.loads.lock().unwrap(), 2);
+        *storage.readable_loads.lock().unwrap() = None;
+        assert_eq!(answer(&mut service, GET_INFO), REFUSED);
+        let long_ago = Instant::now().checked_sub(PIN_STATE_RETRY_AFTER).unwrap();
+        lock_held_pin_state(&service.held_pin_state)
+            .failed
+            .as_mut()
+            .unwrap()
+            .1 = long_ago;
+        assert_eq!(options(&mut service), (true, false));
+        assert_eq!(*storage.loads.lock().unwrap(), 3);
+    }
+
+    /// The state is another one, and cannot be read when soft-fido2 loads it.
+    #[test]
+    fn a_state_that_changes_and_then_fails_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Breakable::new(pin_state("9999"));
+        let (mut service, _) = service_with(dir.path(), storage.clone());
+        *storage.state.lock().unwrap() = pin_state("5555");
+        *storage.version.lock().unwrap() += 1;
+        *storage.readable_loads.lock().unwrap() = Some(1);
+        assert_eq!(answer(&mut service, GET_INFO), REFUSED);
+        assert_eq!(answer(&mut service, GET_KEY_AGREEMENT), REFUSED);
+        *storage.readable_loads.lock().unwrap() = None;
+        *storage.version.lock().unwrap() += 1;
+        assert_eq!(options(&mut service), (true, false));
+        assert_eq!(use_pin(&mut service, "5555"), Ok(()));
+    }
+
+    #[test]
+    fn a_pin_that_could_not_be_saved_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Breakable::new(PinState::new());
+        let (mut service, _) = service_with(dir.path(), storage.clone());
+        *storage.writable.lock().unwrap() = false;
+        assert_ne!(platform::set_pin(&mut service, "1234"), 0x00);
+        assert_eq!(options(&mut service), (false, true));
+
+        *storage.writable.lock().unwrap() = true;
+        assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
+        *storage.writable.lock().unwrap() = false;
+        for _ in 0..2 {
+            assert!(use_pin(&mut service, "0000").is_err());
+        }
+        assert_eq!(pin_retries(&mut service), 6, "attempts count all the same");
+        *storage.writable.lock().unwrap() = true;
+        *storage.version.lock().unwrap() += 1;
+        *storage.state.lock().unwrap() = pin_state("5555");
+        assert_eq!(pin_retries(&mut service), 6);
+    }
+
+    #[test]
+    fn a_reset_removes_the_pin_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        with_pin(dir.path(), 8);
+        reset_removes_the_pin(dir.path(), || {
+            LocalPinStorage::new(dir.path().to_path_buf())
+        });
+    }
+
+    fn reset_removes_the_pin<P: PinStorage + 'static>(dir: &Path, storage: impl Fn() -> P) {
+        let (mut service, _) = service_with(dir, storage());
+        assert_eq!(options(&mut service), (true, false));
+        assert_eq!(answer(&mut service, RESET), [0x00]);
+        assert_eq!(options(&mut service), (false, true));
+        drop(service);
+        let (mut restarted, _) = service_with(dir, storage());
+        assert_eq!(options(&mut restarted), (false, true));
+    }
+
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn the_tpm_state_is_followed_and_reset() {
+        use crate::pin_storage::TpmPinStorage;
+
+        struct Swtpm(std::process::Child);
+
+        impl Drop for Swtpm {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let tpm_dir = tempfile::tempdir().unwrap();
+        let (server, control) = (25_144, 25_145);
+        let _swtpm = Swtpm(
+            std::process::Command::new("swtpm")
+                .args(["socket", "--tpm2", "--tpmstate"])
+                .arg(format!("dir={}", tpm_dir.path().display()))
+                .args(["--server", &format!("type=tcp,port={server}")])
+                .args(["--ctrl", &format!("type=tcp,port={control}")])
+                .args(["--flags", "not-need-init,startup-clear"])
+                .spawn()
+                .expect("spawn swtpm"),
+        );
+        let storage_in = |dir: &Path| {
+            TpmPinStorage::new(
+                dir.to_path_buf(),
+                Some(format!("swtpm:host=127.0.0.1,port={server}")),
+            )
+        };
+        let private_dir = || {
+            tempfile::Builder::new()
+                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .tempdir()
+                .unwrap()
+        };
+        let probe = private_dir();
+        let started = Instant::now();
+        while storage_in(probe.path())
+            .save_pin_state(&PinState::new())
+            .is_err()
+        {
+            assert!(started.elapsed() < Duration::from_secs(10), "swtpm");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let dir = private_dir();
+        let path = dir.path().join("pin_state.json.tpm");
+        let storage = || storage_in(dir.path());
+
+        let (mut service, _) = service_with(dir.path(), storage());
+        assert_eq!(options(&mut service), (false, true));
+        assert_eq!(answer(&mut service, RESET_UV_RETRIES)[0], 0x00);
+        assert!(!path.exists(), "nothing to save yet");
+
+        // It appears, and changes.
+        storage().save_pin_state(&pin_state("9999")).unwrap();
+        assert_eq!(options(&mut service), (true, false));
+        assert!(use_pin(&mut service, "0000").is_err());
+        storage().save_pin_state(&pin_state("5555")).unwrap();
+        assert_eq!(pin_retries(&mut service), 7);
+        assert_eq!(use_pin(&mut service, "5555"), Ok(()));
+
+        // It vanishes.
+        let away = dir.path().join("away");
+        fs::rename(&path, &away).unwrap();
+        assert_eq!(answer(&mut service, GET_INFO), REFUSED);
+        fs::rename(&away, &path).unwrap();
+        assert_eq!(options(&mut service), (true, false));
+        drop(service);
+
+        reset_removes_the_pin(dir.path(), storage);
+    }
+
+    mod pass {
+        use super::*;
+
+        use crate::pin_storage::PassPinStorage;
+        use crate::pin_storage::SerializablePinConfig;
+        use crate::pin_storage::pass::tests::{gpg_that_copies, passphrase_prompts};
+        use crate::storage::pass::sync::{PassGitSync, test_support};
+
+        fn entry(state: &PinState) -> Vec<u8> {
+            SerializablePinConfig::from(state).to_json_bytes().unwrap()
+        }
+
+        /// A store whose `gpg` copies, so that an entry is plain JSON.
+        fn store(root: &Path) -> std::path::PathBuf {
+            let store = root.join("store");
+            crate::util::create_secure_dir_all(store.join("fido2")).unwrap();
+            fs::write(store.join(".gpg-id"), "test@example.invalid").unwrap();
+            store
+        }
+
+        fn local_only(store: &Path) -> PassPinStorage {
+            gpg_that_copies(store, PassGitSync::new(store.to_path_buf(), false, false))
+        }
+
+        #[test]
+        fn a_state_that_appears_changes_or_vanishes_is_followed() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let path = store.join("fido2/pin_state.gpg");
+            let (mut service, _) = service_with(dir.path(), local_only(&store));
+            assert_eq!(options(&mut service), (false, true));
+
+            fs::write(&path, entry(&pin_state("9999"))).unwrap();
+            assert_eq!(options(&mut service), (true, false));
+            assert!(use_pin(&mut service, "0000").is_err());
+
+            fs::write(&path, entry(&pin_state("5555"))).unwrap();
+            assert_eq!(pin_retries(&mut service), 7);
+            assert_eq!(use_pin(&mut service, "5555"), Ok(()));
+
+            fs::remove_file(&path).unwrap();
+            assert_eq!(answer(&mut service, GET_INFO), REFUSED);
+            fs::write(&path, entry(&pin_state("5555"))).unwrap();
+            assert_eq!(options(&mut service), (true, false));
+
+            drop(service);
+            reset_removes_the_pin(dir.path(), || local_only(&store));
+        }
+
+        #[test]
+        fn a_cancelled_passphrase_is_asked_for_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let path = store.join("fido2/pin_state.gpg");
+            local_only(&store)
+                .save_pin_state(&pin_state("9999"))
+                .unwrap();
+            fs::write(store.join("locked"), "").unwrap();
+
+            let (mut service, _) = service_with(dir.path(), local_only(&store));
+            for _ in 0..3 {
+                assert_eq!(answer(&mut service, GET_INFO), REFUSED);
+            }
+            assert_eq!(passphrase_prompts(&store), 1);
+
+            // Unlocked: one for the PIN and one for its counters.
+            fs::remove_file(store.join("locked")).unwrap();
+            fs::write(&path, fs::read(&path).unwrap()).unwrap();
+            for _ in 0..3 {
+                assert_eq!(options(&mut service), (true, false));
+            }
+            assert_eq!(passphrase_prompts(&store), 3);
+        }
+
+        #[test]
+        fn unreadable_counters_keep_only_those_with_a_pin_out() {
+            for contents in ["", "{"] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = store(dir.path());
+                fs::write(store.join("fido2/pin_retries.local.gpg"), contents).unwrap();
+                let (mut service, _) = service_with(dir.path(), local_only(&store));
+                assert_eq!(options(&mut service), (false, true));
+
+                fs::write(store.join("fido2/pin_state.gpg"), entry(&pin_state("9999"))).unwrap();
+                // Known here before, and also after a restart.
+                assert_eq!(answer(&mut service, GET_INFO), REFUSED);
+                let (mut service, _) = service_with(dir.path(), local_only(&store));
+                assert_eq!(answer(&mut service, GET_INFO), REFUSED);
+
+                fs::remove_file(store.join("fido2/pin_retries.local.gpg")).unwrap();
+                let (mut service, _) = service_with(dir.path(), local_only(&store));
+                assert_eq!(options(&mut service), (true, false));
+            }
+        }
+
+        #[test]
+        fn a_pin_set_on_another_machine_is_not_overwritten() {
+            if !test_support::in_isolated_git_process(
+                "authenticator::pin_state_tests::pass::a_pin_set_on_another_machine_is_not_overwritten",
+            ) {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (store, remote) = test_support::store_with_remote(dir.path());
+            let other = test_support::clone_of(&remote, &dir.path().join("other"));
+            crate::util::create_secure_dir_all(store.join("fido2")).unwrap();
+            let credentials = dir.path().join("credentials");
+            crate::util::create_secure_dir_all(&credentials).unwrap();
+            let sync = PassGitSync::new(store.clone(), true, true);
+            let (mut service, _) =
+                service_with(&credentials, gpg_that_copies(&store, sync.clone()));
+            assert_eq!(options(&mut service), (false, true));
+            let file = "fido2/pin_state.gpg";
+            let in_remote = |name: &str| {
+                let clone = test_support::clone_of(&remote, &dir.path().join(name));
+                fs::read(clone.workdir().unwrap().join(file)).unwrap()
+            };
+
+            // Set there, and then here before anything was pulled.
+            let theirs = entry(&pin_state("9999"));
+            test_support::push_file(&other, file, &theirs);
+            sync.begin_operation();
+            assert_ne!(platform::set_pin(&mut service, "1234"), 0x00);
+            sync.end_operation();
+            assert_eq!(fs::read(store.join(file)).unwrap(), theirs);
+            assert_eq!(in_remote("first"), theirs);
+            assert_eq!(options(&mut service), (true, false));
+            assert_eq!(use_pin(&mut service, "9999"), Ok(()));
+
+            // Changed there, and then reset here.
+            let theirs = entry(&pin_state("5555"));
+            test_support::push_file(&other, file, &theirs);
+            sync.begin_operation();
+            assert_ne!(answer(&mut service, RESET), [0x00]);
+            sync.end_operation();
+            assert_eq!(in_remote("second"), theirs);
+            assert_eq!(use_pin(&mut service, "5555"), Ok(()));
+
+            // Now it is known here, so it can be replaced.
+            sync.begin_operation();
+            assert_eq!(answer(&mut service, RESET), [0x00]);
+            sync.end_operation();
+            assert_ne!(in_remote("third"), theirs);
+        }
     }
 }
 
@@ -2285,21 +3023,15 @@ mod tests {
         fn save_pin_state(&self, _state: &PinState) -> core::result::Result<(), StatusCode> {
             Ok(())
         }
-
-        fn is_pin_configured(&self) -> core::result::Result<bool, StatusCode> {
-            Ok(true)
-        }
     }
 
-    /// Simulates a synchronized pass backend with an out-of-date PIN hint.
-    ///
-    /// The hint is suitable for GetInfo but must not authorize a UV reset.
-    struct StalePinConfigStorage {
+    /// Simulates a synchronized pass backend that pulls another state during a request, so that the
+    /// check at its start does not see it.
+    struct PulledPinStorage {
         state: Mutex<PinState>,
-        cached_pin_configured: bool,
     }
 
-    impl PinStorage for StalePinConfigStorage {
+    impl PinStorage for PulledPinStorage {
         fn load_pin_state(&self) -> core::result::Result<PinState, StatusCode> {
             self.state
                 .lock()
@@ -2312,8 +3044,14 @@ mod tests {
             Ok(())
         }
 
-        fn is_pin_configured(&self) -> core::result::Result<bool, StatusCode> {
-            Ok(self.cached_pin_configured)
+        fn stamp(&self) -> core::result::Result<PinStamp, StatusCode> {
+            Ok(PinStamp::File {
+                dev: 1,
+                ino: 1,
+                size: 1,
+                modified: (1, 1),
+                changed: (1, 1),
+            })
         }
     }
 
@@ -2491,7 +3229,10 @@ cat > "$output"
         pin_storage
             .lock()
             .expect("test PIN storage")
-            .set_state(PinState::new());
+            .set_state(PinState {
+                uv_retries: 5,
+                ..PinState::new()
+            });
         service
             .handle(&[0x04], &mut response)
             .expect("handle GetInfo without PIN");
@@ -2758,27 +3499,24 @@ cat > "$output"
     }
 
     #[test]
-    fn test_reset_uv_retries_uses_authoritative_pin_state_not_cached_hint() {
+    fn test_reset_uv_retries_follows_a_pin_state_changed_by_something_else() {
         use soft_fido2_ctap::cbor::MapBuilder;
 
         // Both directions matter: a newly configured PIN must be enforced,
         // while a removed PIN must not permanently block the recovery path.
-        for (cached_pin_configured, actual_pin_configured) in [(false, true), (true, false)] {
+        for actual_pin_configured in [true, false] {
             let temp_dir = tempfile::tempdir().expect("create temp directory");
             let cred_dir = temp_dir.path().join("credentials");
             std::fs::create_dir_all(&cred_dir).expect("create credential directory");
             let storage = LocalStorageAdapter::new(cred_dir).expect("create credential storage");
 
-            let mut state = if actual_pin_configured {
-                pin_state_with_pin()
-            } else {
-                PinState::new()
-            };
-            state.uv_retries = 0;
-            let pin_storage = Arc::new(Mutex::new(StalePinConfigStorage {
-                state: Mutex::new(state),
-                cached_pin_configured,
-            }));
+            let (mut before, mut after) = (PinState::new(), pin_state_with_pin());
+            if !actual_pin_configured {
+                std::mem::swap(&mut before, &mut after);
+            }
+            before.uv_retries = 0;
+            after.uv_retries = 0;
+            let pin_storage = Arc::new(Mutex::new(TestPinStorage::new(before)));
             let mut service = AuthenticatorService::with_pin_storage(
                 storage,
                 Some(pin_storage.clone()),
@@ -2786,6 +3524,11 @@ cat > "$output"
                 PinConfig::default(),
             )
             .expect("create authenticator service");
+
+            pin_storage
+                .lock()
+                .expect("PIN storage lock")
+                .set_state(after);
 
             let payload = MapBuilder::new()
                 .insert(1, RESET_UV_RETRIES_SUBCOMMAND)
@@ -3012,11 +3755,12 @@ cat > "$output"
         let pin_storage = LocalPinStorage::new(temp_dir.clone());
         let wrapper = PinStorageWrapper {
             storage: Arc::new(Mutex::new(pin_storage)),
-            loaded: Arc::new(AtomicBool::new(true)),
+            held: Arc::default(),
             max_uv_retries: 5,
             last_uv_retries: Mutex::new(None),
         };
 
+        wrapper.load_pin_state().expect("Load should succeed");
         let mut state = PinState::new();
         state.uv_retries = 10;
 
@@ -3043,12 +3787,13 @@ cat > "$output"
 
         let wrapper_high = PinStorageWrapper {
             storage: Arc::new(Mutex::new(pin_storage)),
-            loaded: Arc::new(AtomicBool::new(true)),
+            held: Arc::default(),
             max_uv_retries: 8,
             last_uv_retries: Mutex::new(None),
         };
+        wrapper_high.load_pin_state().expect("Load should succeed");
         let mut state = PinState::new();
-        state.uv_retries = 8;
+        state.uv_retries = 7;
         wrapper_high
             .save_pin_state(&state)
             .expect("Save should succeed");
@@ -3056,7 +3801,7 @@ cat > "$output"
         let pin_storage2 = LocalPinStorage::new(temp_dir.clone());
         let wrapper_low = PinStorageWrapper {
             storage: Arc::new(Mutex::new(pin_storage2)),
-            loaded: Arc::new(AtomicBool::new(true)),
+            held: Arc::default(),
             max_uv_retries: 3,
             last_uv_retries: Mutex::new(None),
         };
@@ -3123,11 +3868,12 @@ cat > "$output"
         let pin_storage = LocalPinStorage::new(temp_dir.clone());
         let wrapper = PinStorageWrapper {
             storage: Arc::new(Mutex::new(pin_storage)),
-            loaded: Arc::new(AtomicBool::new(true)),
+            held: Arc::default(),
             max_uv_retries: 8,
             last_uv_retries: Mutex::new(None),
         };
 
+        wrapper.load_pin_state().expect("Load should succeed");
         let mut state = PinState::new();
         state.uv_retries = 3;
         wrapper.save_pin_state(&state).expect("Save should succeed");
@@ -3186,7 +3932,7 @@ cat > "$output"
         let pin_storage = LocalPinStorage::new(temp_dir.clone());
         let wrapper = PinStorageWrapper {
             storage: Arc::new(Mutex::new(pin_storage)),
-            loaded: Arc::new(AtomicBool::new(true)),
+            held: Arc::default(),
             max_uv_retries: 8,
             last_uv_retries: Mutex::new(None),
         };
@@ -3272,7 +4018,7 @@ cat > "$output"
     }
 
     /// Platform side of the PIN/UV protocol, enough to obtain a pinUvAuthToken in process.
-    mod platform {
+    pub(super) mod platform {
         use super::*;
 
         use soft_fido2_crypto::{
@@ -3317,16 +4063,11 @@ cat > "$output"
             BuiltInUv,
         }
 
-        /// Run getKeyAgreement and the token request for `protocol` (1 or 2) against `service`.
-        ///
-        /// Returns the pinUvAuthToken, or the status the authenticator answered.
-        pub fn token<S: CredentialStorage + 'static, P: PinStorage + 'static>(
+        /// getKeyAgreement: the platform's COSE key and the shared secret.
+        fn agree<S: CredentialStorage + 'static, P: PinStorage + 'static>(
             service: &mut AuthenticatorService<S, P>,
             protocol: u8,
-            way: Way<'_>,
-            permissions: u8,
-            rp_id: Option<&str>,
-        ) -> core::result::Result<[u8; 32], u8> {
+        ) -> (Value, Zeroizing<[u8; 32]>) {
             let platform = KeyPair::generate().expect("platform key pair");
 
             let mut request = vec![0x06];
@@ -3346,11 +4087,6 @@ cat > "$output"
             peer.extend(bytes(map_entry(&cose, -2)));
             peer.extend(bytes(map_entry(&cose, -3)));
             let shared = platform.shared_secret(&peer).expect("ECDH");
-            let enc_key: Zeroizing<[u8; 32]> = if protocol == 1 {
-                v1::derive_keys(&shared).0
-            } else {
-                v2::derive_encryption_key(&shared)
-            };
 
             let (x, y) = platform.public_key_cose();
             let platform_cose = Value::Map(vec![
@@ -3360,6 +4096,53 @@ cat > "$output"
                 (Value::Integer(-2), Value::Bytes(x.to_vec())),
                 (Value::Integer(-3), Value::Bytes(y.to_vec())),
             ]);
+            (platform_cose, shared)
+        }
+
+        /// setPIN, protocol 2. Returns the status.
+        pub fn set_pin<S: CredentialStorage + 'static, P: PinStorage + 'static>(
+            service: &mut AuthenticatorService<S, P>,
+            pin: &str,
+        ) -> u8 {
+            let (platform_cose, shared) = agree(service, 2);
+            let mut padded = [0u8; 64];
+            padded[..pin.len()].copy_from_slice(pin.as_bytes());
+            let new_pin_enc =
+                v2::encrypt(&v2::derive_encryption_key(&shared), &padded).expect("encrypt PIN");
+            let param = v2::authenticate(&v2::derive_hmac_key(&shared), &new_pin_enc);
+            let mut request = vec![0x06];
+            request.extend(
+                MapBuilder::new()
+                    .insert(1, 2u8)
+                    .and_then(|b| b.insert(2, 0x03u8))
+                    .and_then(|b| b.insert(3, &platform_cose))
+                    .and_then(|b| b.insert_bytes(4, &param))
+                    .and_then(|b| b.insert_bytes(5, &new_pin_enc))
+                    .and_then(|b| b.build())
+                    .expect("setPIN"),
+            );
+            let mut response = Vec::new();
+            service.handle(&request, &mut response).expect("handle");
+            response[0]
+        }
+
+        /// Run getKeyAgreement and the token request for `protocol` (1 or 2) against `service`.
+        ///
+        /// Returns the pinUvAuthToken, or the status the authenticator answered.
+        pub fn token<S: CredentialStorage + 'static, P: PinStorage + 'static>(
+            service: &mut AuthenticatorService<S, P>,
+            protocol: u8,
+            way: Way<'_>,
+            permissions: u8,
+            rp_id: Option<&str>,
+        ) -> core::result::Result<[u8; 32], u8> {
+            let (platform_cose, shared) = agree(service, protocol);
+            let enc_key: Zeroizing<[u8; 32]> = if protocol == 1 {
+                v1::derive_keys(&shared).0
+            } else {
+                v2::derive_encryption_key(&shared)
+            };
+
             let mut builder = MapBuilder::new()
                 .insert(1, protocol)
                 .and_then(|b| b.insert(3, &platform_cose))
@@ -4554,15 +5337,14 @@ cat > "$output"
             }
         }
 
-        /// A PIN that the cached hint does not know about yet (a synchronized password store)
-        /// leaves built-in UV configured, so `request_uv` is reached and refuses by policy.
+        /// A PIN that is pulled during the request (a synchronized password store) leaves built-in
+        /// UV configured, so `request_uv` is reached and refuses by policy.
         /// That refusal answers `UvResult::Unavailable` (soft-fido2 0.19, pando85/soft-fido2#179),
-        /// which fails the request like a denial but spends no retry: every request keeps
-        /// answering the PUAT_REQUIRED the platform needs for its PIN fallback, the counter stays
-        /// where it was and UV never becomes blocked. getPinUvAuthTokenUsingUv answers
-        /// OperationDenied, again without a decrement.
+        /// which fails the request like a denial but spends no retry: the counter stays where it was
+        /// and UV never becomes blocked. The next request then knows the PIN, because the stored
+        /// state is another one; here it never looks like that, to repeat the first one.
         #[test]
-        fn policy_denials_consume_no_retries_when_the_pin_hint_is_stale() {
+        fn policy_denials_consume_no_retries_when_the_pin_is_pulled_meanwhile() {
             for (always_uv, enforcement) in [
                 (false, PinEnforcement::Required),
                 (true, PinEnforcement::Optional),
@@ -4571,16 +5353,12 @@ cat > "$output"
                 let cred_dir = dir.path().join("credentials");
                 std::fs::create_dir_all(&cred_dir).expect("create credential directory");
                 let storage = LocalStorageAdapter::new(cred_dir).expect("create storage");
-                let pin_storage = Arc::new(Mutex::new(StalePinConfigStorage {
-                    state: Mutex::new(PinState {
-                        uv_retries: MAX_RETRIES,
-                        ..pin_state_with_pin()
-                    }),
-                    cached_pin_configured: false,
+                let pin_storage = Arc::new(Mutex::new(PulledPinStorage {
+                    state: Mutex::new(PinState::new()),
                 }));
                 let mut service = AuthenticatorService::with_pin_storage(
                     storage,
-                    Some(pin_storage),
+                    Some(pin_storage.clone()),
                     SecurityConfig {
                         always_uv,
                         ..Default::default()
@@ -4593,6 +5371,10 @@ cat > "$output"
                     },
                 )
                 .expect("create authenticator service");
+                *pin_storage.lock().unwrap().state.lock().unwrap() = PinState {
+                    uv_retries: MAX_RETRIES,
+                    ..pin_state_with_pin()
+                };
                 let verifications = Arc::new(Mutex::new(0));
                 service.set_prompts(Answering {
                     answer: NotificationResult::Accepted,
@@ -4600,7 +5382,7 @@ cat > "$output"
                 });
                 let context = format!("always_uv={always_uv}, {enforcement:?}");
 
-                // Well past the retry budget: every answer is PUAT_REQUIRED, never UV_BLOCKED.
+                // Well past the retry budget: never UV_BLOCKED.
                 let mut answers = Vec::new();
                 for _ in 0..MAX_RETRIES * 2 {
                     let mut response = Vec::new();
@@ -4611,7 +5393,7 @@ cat > "$output"
                 }
                 assert_eq!(
                     answers,
-                    vec![vec![StatusCode::PuatRequired as u8]; MAX_RETRIES as usize * 2],
+                    vec![vec![StatusCode::OperationDenied as u8]; MAX_RETRIES as usize * 2],
                     "{context}"
                 );
                 assert_eq!(
@@ -5020,10 +5802,6 @@ mod protected_credential_tests {
 
         fn save_pin_state(&self, _state: &PinState) -> core::result::Result<(), StatusCode> {
             Ok(())
-        }
-
-        fn is_pin_configured(&self) -> core::result::Result<bool, StatusCode> {
-            Ok(self.0.pin_hash.is_some())
         }
     }
 

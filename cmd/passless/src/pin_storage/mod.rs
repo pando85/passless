@@ -16,6 +16,7 @@ use soft_fido2::{PinState, StatusCode};
 
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -27,7 +28,7 @@ use zeroize::Zeroizing;
 ///
 /// Contains PIN configuration that should be synchronized across all machines
 /// using the same password-store. Changes to this file are committed to git.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SerializablePinConfig {
     /// PIN hash as raw bytes (None if no PIN set)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +53,19 @@ pub struct SerializablePinConfig {
 
 fn default_min_pin_length() -> u8 {
     4
+}
+
+impl Default for SerializablePinConfig {
+    fn default() -> Self {
+        Self {
+            pin_hash: None,
+            min_pin_length: default_min_pin_length(),
+            version: 0,
+            force_pin_change: false,
+            credential_wrapping_generation: 0,
+            modified_at: None,
+        }
+    }
 }
 
 impl SerializablePinConfig {
@@ -223,22 +237,32 @@ impl From<&PinState> for SerializablePinState {
     }
 }
 
-impl From<SerializablePinState> for PinState {
-    fn from(state: SerializablePinState) -> Self {
+impl TryFrom<SerializablePinState> for PinState {
+    type Error = StatusCode;
+
+    fn try_from(state: SerializablePinState) -> Result<Self, StatusCode> {
         use soft_fido2_ctap::SecPinHash;
-        Self {
-            pin_hash: state.pin_hash.map(|h| {
-                let arr: [u8; 32] = h.as_slice().try_into().unwrap_or([0u8; 32]);
-                SecPinHash::new(arr)
-            }),
+
+        let pin_hash = match state.pin_hash.map(Zeroizing::new) {
+            Some(hash) => {
+                let hash: [u8; 32] = hash.as_slice().try_into().map_err(|_| {
+                    error!("The stored PIN hash has {} bytes instead of 32", hash.len());
+                    StatusCode::InvalidParameter
+                })?;
+                Some(SecPinHash::new(hash))
+            }
+            None => None,
+        };
+        Ok(Self {
+            pin_hash,
             retries: state.retries,
             uv_retries: state.uv_retries,
-            min_pin_length: state.min_pin_length,
+            min_pin_length: state.min_pin_length.clamp(4, 63),
             version: state.version,
             force_pin_change: state.force_pin_change,
             locked_until: state.locked_until,
             credential_wrapping_generation: state.credential_wrapping_generation,
-        }
+        })
     }
 }
 
@@ -301,6 +325,50 @@ fn read_stored(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, StatusCode> {
     }
 }
 
+/// Which version of the file with the PIN is stored, without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinStamp {
+    /// The backend cannot tell: read the state to know.
+    Unknown,
+    /// Nothing is stored.
+    Missing,
+    /// A file, which another one or a change in place gives another value.
+    File {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        modified: (i64, i64),
+        changed: (i64, i64),
+    },
+}
+
+impl PinStamp {
+    /// Of the file at `path`. An error when it is out of reach, as in [`read_stored`].
+    fn of(path: &Path) -> Result<Self, StatusCode> {
+        match fs::metadata(path) {
+            Ok(meta) => Ok(Self::File {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size: meta.size(),
+                modified: (meta.mtime(), meta.mtime_nsec()),
+                changed: (meta.ctime(), meta.ctime_nsec()),
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound && fs::symlink_metadata(path).is_err() => {
+                Ok(Self::Missing)
+            }
+            Err(e) => {
+                error!("Cannot read the PIN state {}: {e}", path.display());
+                Err(StatusCode::Other)
+            }
+        }
+    }
+
+    /// Whether both are surely the same version.
+    pub fn is_same(&self, other: &Self) -> bool {
+        *self != Self::Unknown && self == other
+    }
+}
+
 /// Trait for PIN storage backends
 ///
 /// This trait is implemented by storage backends that can persist PIN state.
@@ -312,15 +380,18 @@ pub trait PinStorage: Send + Sync {
     /// error, never the default state.
     fn load_pin_state(&self) -> Result<PinState, StatusCode>;
 
-    /// Save PIN state to storage
+    /// Save PIN state to storage, whatever is stored. Whoever holds a state for long compares
+    /// [`Self::stamp`] after [`Self::before_save`] first.
     fn save_pin_state(&self, state: &PinState) -> Result<(), StatusCode>;
 
-    /// Check if PIN is configured without triggering storage sync
-    ///
-    /// Default implementation loads the full state. Backends with expensive sync
-    /// operations should override this to check cached state first.
-    fn is_pin_configured(&self) -> Result<bool, StatusCode> {
-        Ok(self.load_pin_state()?.pin_hash.is_some())
+    /// Which version is stored now. Cheap: it is asked on every request.
+    fn stamp(&self) -> Result<PinStamp, StatusCode> {
+        Ok(PinStamp::Unknown)
+    }
+
+    /// Bring in what others stored, as far as saving `state` would replace it.
+    fn before_save(&self, _state: &PinState) -> Result<(), StatusCode> {
+        Ok(())
     }
 
     /// Discard cached state when externally managed storage is unavailable.
@@ -347,8 +418,12 @@ impl PinStorage for Box<dyn PinStorage> {
         (**self).save_pin_state(state)
     }
 
-    fn is_pin_configured(&self) -> Result<bool, StatusCode> {
-        (**self).is_pin_configured()
+    fn stamp(&self) -> Result<PinStamp, StatusCode> {
+        (**self).stamp()
+    }
+
+    fn before_save(&self, state: &PinState) -> Result<(), StatusCode> {
+        (**self).before_save(state)
     }
 
     fn cleanup_cache(&self) {
@@ -362,10 +437,41 @@ pub struct NoPinStorage;
 #[cfg(feature = "agent")]
 impl PinStorage for NoPinStorage {
     fn load_pin_state(&self) -> Result<PinState, StatusCode> {
-        Ok(SerializablePinState::default().into())
+        SerializablePinState::default().try_into()
     }
 
     fn save_pin_state(&self, _state: &PinState) -> Result<(), StatusCode> {
         Err(StatusCode::NotAllowed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_hash_of_the_wrong_length_is_an_error() {
+        for length in [0, 16, 31, 33] {
+            let state = SerializablePinState {
+                pin_hash: Some(vec![0; length]),
+                ..Default::default()
+            };
+            assert!(PinState::try_from(state).is_err(), "{length}");
+        }
+    }
+
+    #[test]
+    fn the_minimum_pin_length_is_never_below_four() {
+        let fresh = SerializablePinState::from_parts(
+            &SerializablePinConfig::default(),
+            &SerializablePinRetries::default(),
+        );
+        let stored = SerializablePinState {
+            min_pin_length: 0,
+            ..Default::default()
+        };
+        for state in [fresh, stored] {
+            assert_eq!(PinState::try_from(state).unwrap().min_pin_length, 4);
+        }
     }
 }

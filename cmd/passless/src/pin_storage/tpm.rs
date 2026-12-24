@@ -1,13 +1,13 @@
 //! TPM 2.0 PIN storage
 
-use crate::pin_storage::{PinStorage, SerializablePinState, read_stored};
+use crate::pin_storage::{PinStamp, PinStorage, SerializablePinState, read_stored};
 use crate::util::{atomic_write, create_secure_dir_all, remove_interrupted_writes_of};
 
 use soft_fido2::{PinState, StatusCode};
 
 use std::path::PathBuf;
 
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 
 const PIN_STATE_FILENAME: &str = "pin_state.json.tpm";
 const PORTABLE_PIN_STATE_FILENAME: &str = "pin_state.json.tpm.portable";
@@ -71,7 +71,7 @@ impl PinStorage for TpmPinStorage {
             debug!(
                 "PIN state file does not exist, returning default state (no TPM operation needed)"
             );
-            return Ok(PinState::new());
+            return SerializablePinState::default().try_into();
         };
 
         debug!(
@@ -79,14 +79,17 @@ impl PinStorage for TpmPinStorage {
             self.path.display()
         );
 
-        let json_bytes = self.unseal(&sealed_data)?;
+        let state = self.unseal(&sealed_data).and_then(|json_bytes| {
+            let json_bytes = zeroize::Zeroizing::new(json_bytes);
+            SerializablePinState::from_json_bytes(&json_bytes)?.try_into()
+        });
+        state.inspect_err(|e| {
+            error!("Cannot open the PIN state {}: {e:?}", self.path.display());
+        })
+    }
 
-        let state: SerializablePinState = serde_json::from_slice(&json_bytes).map_err(|e| {
-            warn!("Failed to parse PIN state: {}", e);
-            StatusCode::InvalidParameter
-        })?;
-
-        Ok(state.into())
+    fn stamp(&self) -> Result<PinStamp, StatusCode> {
+        PinStamp::of(&self.path)
     }
 
     fn save_pin_state(&self, state: &PinState) -> Result<(), StatusCode> {
@@ -96,8 +99,7 @@ impl PinStorage for TpmPinStorage {
                 state.retries
             );
         } else {
-            info!("Skipping PIN state save (no PIN set, no changes needed)");
-            return Ok(());
+            info!("Saving PIN state (no PIN set)");
         }
 
         debug!("Saving PIN state to TPM storage: {}", self.path.display());
