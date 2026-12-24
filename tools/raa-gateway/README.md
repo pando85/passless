@@ -213,8 +213,8 @@ request follows the new ones if its `MCP-Protocol-Version` is 2026-07-28 or late
 ### Several gateways
 
 Several gateways can serve one address, behind any proxy. A session lives on one of them, and each sends the requests that
-it gets for another one's sessions on to it. One that stops lets its sessions [finish](#with-other-gateways). In progress:
-the chart does not set this up yet.
+it gets for another one's sessions on to it. One that stops lets its sessions [finish](#with-other-gateways). The Helm
+chart sets this up: [high availability](../../docs/raa/high-availability.md).
 
 ```toml
 peer_address = "10.0.0.7"       # this gateway's own IP address, as the others reach it; not loopback
@@ -248,7 +248,7 @@ several gateways are meant for `[[oidc]]` users with passkeys in Vault.
   a result with `isError`, otherwise a JSON-RPC error. It is never sent again, as a click may have been carried out. A
   gateway that is gone without a word is noticed within 20 seconds. The audit has `result_unknown` for it on the gateway that
   got the request.
-- **A new gateway** is ready ([`/readyz`](#http-behaviour)) only when it has reached all the others once, since a client gives up
+- **A new gateway** is ready ([`/readyz`](#http-behaviour)) only when all the others that the name lists have answered it once, since a client gives up
   a session whose owner cannot be reached. In Kubernetes a `NetworkPolicy` may let it through only after some seconds. It
   waits for 15 seconds at most, then logs which ones are missing and is ready without them. The first gateway also waits
   that long if the name has no address yet. What becomes of the others later does not count.

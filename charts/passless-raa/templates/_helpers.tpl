@@ -113,6 +113,53 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- $profiles | toJson -}}
 {{- end }}
 
+{{/* Not empty if the pods work together. Older releases have no such values. */}}
+{{- define "passless-raa.peers" -}}
+{{- if (.Values.peers).enabled -}}true{{- end -}}
+{{- end }}
+
+{{- define "passless-raa.replicas" -}}
+{{- .Values.replicaCount | default 1 | int -}}
+{{- end }}
+
+{{/* The headless Service of the pods. */}}
+{{- define "passless-raa.peersName" -}}
+{{- printf "%s-peers" (include "passless-raa.fullname" . | trunc 57 | trimSuffix "-") -}}
+{{- end }}
+
+{{/* What the pods look each other up by, and the name in their certificate. Without the cluster's domain, which differs. */}}
+{{- define "passless-raa.peersHost" -}}
+{{- printf "%s.%s.svc" (include "passless-raa.peersName" .) .Release.Namespace -}}
+{{- end }}
+
+{{/* The defaults also for a release that is upgraded with --reuse-values from a chart without them. */}}
+{{- define "passless-raa.drainTimeout" -}}
+{{- $seconds := .Values.peers.drainTimeout -}}
+{{- if kindIs "invalid" $seconds }}600{{ else }}{{ int $seconds }}{{ end -}}
+{{- end }}
+
+{{- define "passless-raa.handleKey" -}}
+{{- (.Values.peers.handleKey).key | default "handle-key" -}}
+{{- end }}
+
+{{/*
+Seconds until the pod is killed. With peers: the time to drain, and then at least what the gateway takes to stop, which is
+45, and 2 more for each second of its shutdown_grace above 5 (tools/raa-gateway/README.md, "Stopping").
+*/}}
+{{- define "passless-raa.gracePeriod" -}}
+{{- $seconds := int .Values.terminationGracePeriodSeconds -}}
+{{- if include "passless-raa.peers" . -}}
+{{- $needed := 45 -}}
+{{- range .Values.env -}}
+{{- if and (eq .name "RAA_GATEWAY_SHUTDOWN_GRACE") .value -}}
+{{- $needed = add 45 (mul 2 (max 0 (sub (int .value) 5))) -}}
+{{- end -}}
+{{- end -}}
+{{- $seconds = add (max $seconds $needed) (include "passless-raa.drainTimeout" . | int) -}}
+{{- end -}}
+{{- $seconds -}}
+{{- end }}
+
 {{/* Combinations that cannot work, or would not do what they seem to. */}}
 {{- define "passless-raa.validate" -}}
 {{- $v := .Values -}}
@@ -124,6 +171,40 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- end -}}
 {{- if and $v.pass.enabled $v.vault.enabled -}}
 {{- fail "pass.enabled and vault.enabled exclude each other" -}}
+{{- end -}}
+{{- if and (gt (include "passless-raa.replicas" . | int) 1) (not (include "passless-raa.peers" .)) -}}
+{{- fail "replicaCount: more than one replica needs peers.enabled, or a request for a session would often reach a pod that does not have it" -}}
+{{- end -}}
+{{- if include "passless-raa.peers" . -}}
+{{- if $v.existingConfigMap -}}
+{{- fail "peers.enabled cannot be used with existingConfigMap: the chart cannot see there whether all passkeys are in Vault" -}}
+{{- end -}}
+{{- if not $v.vault.enabled -}}
+{{- fail "peers.enabled needs vault.enabled: only passkeys in Vault are the same in every pod. With passkeys on a volume or in a password store (pass.enabled), run one pod without peers" -}}
+{{- end -}}
+{{- if $v.persistence.enabled -}}
+{{- fail "peers.enabled needs persistence.enabled=false: every pod has its own /data. What is left there with Vault is the audit, which goes with the pod: collect it with audit.stdout" -}}
+{{- end -}}
+{{- if not ($v.peers.tls).existingSecret -}}
+{{- fail (printf "peers.tls.existingSecret is required: a Secret with tls.crt, tls.key and ca.crt. The certificate needs the DNS name %s, from a CA that signs nothing else" (include "passless-raa.peersHost" .)) -}}
+{{- end -}}
+{{- if eq $v.peers.tls.existingSecret ($v.gateway.tls).existingSecret -}}
+{{- fail "peers.tls.existingSecret is gateway.tls.existingSecret: the pods need a certificate from a CA of their own, since whoever has one of the same CA is taken for a pod" -}}
+{{- end -}}
+{{- if not ($v.peers.handleKey).existingSecret -}}
+{{- fail "peers.handleKey.existingSecret is required: a Secret with the key that signs the session IDs. Create one with: kubectl create secret generic raa-handles --from-literal=handle-key=\"$(openssl rand -base64 32)\"" -}}
+{{- end -}}
+{{- if eq (include "passless-raa.handleKey" .) ($v.peers.handleKey.previousKey | default "") -}}
+{{- fail "peers.handleKey.previousKey is peers.handleKey.key: it names the other key while you change it" -}}
+{{- end -}}
+{{- range $v.env -}}
+{{- if regexMatch "^RAA_GATEWAY_(PEER|DRAIN|HANDLE)_" .name -}}
+{{- fail (printf "env: with peers.enabled the chart sets %s itself, from the values of peers" .name) -}}
+{{- end -}}
+{{- if and (eq .name "RAA_GATEWAY_SHUTDOWN_GRACE") (not .value) -}}
+{{- fail "env: with peers.enabled, RAA_GATEWAY_SHUTDOWN_GRACE needs a value here and not valueFrom: the grace period of the pod follows it" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if and $v.metrics.serviceMonitor.enabled (not $v.metrics.enabled) -}}
 {{- fail "metrics.serviceMonitor.enabled needs metrics.enabled" -}}

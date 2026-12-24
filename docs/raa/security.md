@@ -40,6 +40,8 @@ server has no sandbox. Code that gets out of either runs as the daemon's own use
   passkeys**, not only those of the session it came from. With Vault, it can use the stores that are open;
 - read the key of the gateway's certificate, if it [has one](architecture.md#tls-inside-the-cluster), and pose as the gateway
   elsewhere until that ends;
+- with [several pods](high-availability.md#security), read the certificate and the key for session IDs that they share, and pose as
+  one of them to the others. They still check every token;
 - use the daemon's administrative socket: start sessions for any profile, under any name in the audit log;
 - control the other users' browsers, with the sites they are signed in to;
 - add a token to `tokens.toml`, unless it is mounted read-only, and come back with it later;

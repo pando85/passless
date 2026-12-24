@@ -260,7 +260,8 @@ desktop dependencies.
 The target platform is Kubernetes, through a Helm chart: one pod, for a single
 user or for several. A pod per user is not planned: isolation between users is
 the instance's job. It has one replica
-(gateway sessions are in memory and the `pass` store is pushed from one place),
+(gateway sessions are in memory and the `pass` store is pushed from one place), or several with Vault, which
+[work together](../raa/high-availability.md),
 tokens and `pass` inputs from Secrets, policy from a ConfigMap. The
 deployment is the isolation: its passkeys are not meant to be used from a host
 at the same time, so remote profiles stay `same-user`. In V1 every process of
@@ -301,7 +302,7 @@ Phase numbers name the work; the order is the one of this table.
 | Next | One-way sync (V1-O) | The user's client pushes chosen passkeys to the gateway. | A passkey made on a desktop signs in remotely; an agent's token can neither push nor read one. |
 | Done | Kubernetes chart (V1-H) | One pod: single-user, or multi-user listing its users. | Both modes install on kind and pass the smoke checks; the multi-user one passes the cross-user tests. |
 | Partly | 9a. Metrics (V2-E) | Done: Prometheus metrics of the gateway and the daemon on their own port; `ServiceMonitor` in the chart. Next: alerts and a dashboard. | A scrape on kind shows a sign-in, a refusal and a failed login; no metric names a user, a site or a session. |
-| Partly | 9b. High availability (V2-F) | Several replicas in Vault mode. Done: signature counters with a shared Vault; requests are forwarded to the gateway that holds their session. Next: rolling upgrades drain a pod first; several replicas in the chart. | On kind with two replicas, killing one pod leaves the other's sessions alone and its users can sign in again at once; an upgrade ends no active session before the drain limit. |
+| Partly | 9b. High availability (V2-F) | Several replicas in Vault mode. Done: signature counters with a shared Vault; requests are forwarded to the gateway that holds their session; a pod that stops drains first; several replicas in the chart. Next: the release gate on several nodes. | On kind with two replicas, killing one pod leaves the other's sessions alone and its users can sign in again at once; an upgrade ends no active session before the drain limit. |
 | Next | Process separation (V2-B, V2-C) | Pipe-mode CDP behind a filtering relay; a UID per user's browser; own network namespace. | From a browser's UID, every store, the administrative socket and other browsers are unreachable. |
 | Done | 4b. Identity without listed subjects | Done: claim and group rules for a shared profile; RFC 9728 metadata; exchanged tokens; workload identity. | A pod and a client without an MCP gateway authenticate; with an exchanged audience, a token of another backend is refused whatever its scopes. |
 | Next | 8b. Quotas and audit per user | Limits on sessions, operations and memory; audit by principal. | One user at the limit does not affect another; one user's records can be exported alone. |

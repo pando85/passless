@@ -138,7 +138,7 @@ the list, a server and a Vault that are away, and a login that ends. The compute
 `SMOKE_SKIP_BUILD=1` reuses existing images.
 
 `make chart-e2e` tests the [Helm chart](../../charts/passless-raa/README.md) with these images in kind
-clusters: with one user, with the same two users and their agents in the cluster, and with pods that connect
-with their service account's token.
+clusters: with one user, with the same two users and their agents in the cluster, with pods that connect
+with their service account's token, and with several pods that are replaced while an agent works.
 
 More: [agent docs](../../docs/agents/README.md), [raa-gateway](../../tools/raa-gateway/README.md).

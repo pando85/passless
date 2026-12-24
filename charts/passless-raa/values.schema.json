@@ -53,6 +53,61 @@
         "type": "object"
       }
     },
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Pods. More than one needs peers."
+    },
+    "peers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Let the pods pass requests to each other, and finish their sessions when they stop."
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Secret with tls.crt, tls.key and ca.crt, from a CA for this release alone."
+            }
+          }
+        },
+        "handleKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Secret with the key that signs the session IDs."
+            },
+            "key": {
+              "type": "string",
+              "description": "Key in the Secret.",
+              "minLength": 1
+            },
+            "previousKey": {
+              "type": "string",
+              "description": "Key in the Secret of the other key, while changing it."
+            }
+          }
+        },
+        "drainTimeout": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400,
+          "description": "Seconds that sessions may go on when a pod stops."
+        },
+        "drainIdle": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Seconds without a request after which a session counts as finished then."
+        }
+      }
+    },
     "encryption": {
       "type": "object",
       "description": "Encryption of the passkeys.",
@@ -1156,6 +1211,21 @@
       "minimum": 0,
       "description": "Seconds for the sessions to end."
     },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxUnavailable": {
+          "type": [
+            "integer",
+            "string"
+          ],
+          "minimum": 1,
+          "pattern": "^[1-9][0-9]?%$|^100%$",
+          "description": "Pods that a node drain may stop at the same time."
+        }
+      }
+    },
     "priorityClassName": {
       "type": "string"
     },
@@ -1215,6 +1285,13 @@
           }
         }
       }
+    },
+    "topologySpreadConstraints": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "description": "How the pods are spread; empty: over the nodes."
     },
     "startupProbe": {
       "type": "object",
