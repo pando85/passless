@@ -34,7 +34,7 @@ tpm = ["passless-core/tpm", "tss-esapi", "p256", "aes", "cipher"]
 agent = ["passless-core/agent", "dep:tungstenite", "dep:ureq"]
 experimental-ml-dsa = ["soft-fido2/experimental-ml-dsa", "soft-fido2-ctap/experimental-ml-dsa", "soft-fido2-crypto/experimental-ml-dsa"]
 agent-validation = ["agent"]
-sync = ["passless-core/sync"]
+sync = ["passless-core/sync", "dep:httpdate", "dep:ureq"]
 
 [dependencies]
 passless-core.workspace = true
@@ -74,6 +74,7 @@ base64 = "0.23"
 tss-esapi = { version = "7.6.0", optional = true }
 p256 = { version = "0.14", features = ["ecdh", "arithmetic"], optional = true }
 hkdf = "0.13"
+httpdate = { version = "1", optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
 aes = { version = "0.9", optional = true }
 cipher = { version = "0.5", optional = true }

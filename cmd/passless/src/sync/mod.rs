@@ -9,9 +9,23 @@
 //! never wait for the thread, and it holds the storage lock only to take a passkey that was just
 //! written out of memory.
 
+// Until the thread and the commands use it.
+#[allow(dead_code)]
+mod client;
 mod compare;
 mod engine;
+// Until the thread and the commands use it.
+#[allow(dead_code)]
+mod files;
+// Until the thread and the commands use it.
+#[allow(dead_code)]
+mod login;
 mod observe;
+// Until the thread and the commands use it.
+#[allow(dead_code)]
+mod remote;
+// Until the thread and the commands use it.
+#[allow(dead_code)]
 mod state;
 
 use crate::storage::{CredentialStorage, lock_shared_storage};
@@ -165,5 +179,7 @@ impl Remote for NoLogin {
     }
 }
 
+#[cfg(test)]
+mod http_tests;
 #[cfg(test)]
 mod tests;

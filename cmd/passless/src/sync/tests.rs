@@ -152,7 +152,7 @@ fn key(id: u8) -> String {
     encode_id(&[id; 4])
 }
 
-fn passkey(id: u8, rp_id: &str) -> soft_fido2::Credential {
+pub(super) fn passkey(id: u8, rp_id: &str) -> soft_fido2::Credential {
     let mut passkey = credential(id);
     passkey.rp.id = rp_id.to_string();
     passkey
@@ -1240,7 +1240,7 @@ fn nothing_is_requested_that_is_not_on_disk() {
 
 // The user never waits, and the store works as before
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(start.elapsed() < Duration::from_secs(20), "no {what}");
