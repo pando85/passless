@@ -27,7 +27,7 @@ use raa_gateway::session::Wrapper;
 use raa_gateway::token::TokenFile;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 
 const FAKE_TOOLS: &[&str] = &["browser_navigate", "browser_evaluate", "browser_click"];
@@ -2083,10 +2083,7 @@ async fn a_token_that_others_could_send_too_is_refused() {
 async fn one_provider_cannot_speak_for_another() {
     let (first, second) = (Idp::start().await, Idp::start().await);
     // Nobody answers at the address of the third.
-    let gone = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    let (_closed, gone) = closed();
     let settings = |name: &str, issuer: &str, profile: &str| {
         let settings = format!(
             "name = \"{name}\"\nissuer = \"{issuer}\"\naudiences = [\"mcp-gateway\"]\n\
@@ -2570,13 +2567,19 @@ async fn counts_are_written_before_the_sessions_end_at_shutdown() {
     assert!(counted.unwrap() < ended.unwrap(), "{audit:?}");
 }
 
+/// The URL of a port where nobody listens. No other test gets it while the socket is there.
+fn closed() -> (TcpSocket, String) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    (socket, url)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_identity_provider_fails_closed() {
     let idp = Idp::start().await;
     let token = idp.token("alice-id", json!({}));
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let (_closed, nobody) = closed();
     let gateway = Gateway::start(Options {
         oidc: Oidc::new(vec![IssuerSettings {
             name: "idp".into(),
@@ -2584,7 +2587,7 @@ async fn an_unreachable_identity_provider_fails_closed() {
             audiences: vec!["mcp-gateway".into()],
             sole_audience: false,
             required_scopes: Vec::new(),
-            jwks_url: Some(format!("http://127.0.0.1:{port}/keys")),
+            jwks_url: Some(format!("{nobody}/keys")),
             resource: None,
             advertised_scopes: Vec::new(),
             unlock_store: false,
