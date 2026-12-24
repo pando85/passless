@@ -150,7 +150,7 @@ fn readable(storage: &TpmStorageAdapter, pin_storage: &TpmPinStorage, dir: &Path
     (credential_read, pin_read)
 }
 
-/// A TPM and a store that v0.33.0 wrote.
+/// A TPM and a store that v0.33.0 wrote, except for the passkey `ccdd` of v0.13.0.
 ///
 /// See `fixtures/tpm-v0.33.0/README.md`.
 fn store_of_v0_33_0(port: u16) -> (Swtpm, tempfile::TempDir) {
@@ -165,7 +165,11 @@ fn store_of_v0_33_0(port: u16) -> (Swtpm, tempfile::TempDir) {
     .expect("write TPM state");
     let store = store_dir();
     create_secure_dir_all(store.path().join("example.com")).expect("create directory");
-    for name in ["pin_state.json.tpm", "example.com/aabb.tpm"] {
+    for name in [
+        "pin_state.json.tpm",
+        "example.com/aabb.tpm",
+        "example.com/ccdd.tpm",
+    ] {
         write_secure_file(store.path().join(name), &read(name)).expect("write old file");
     }
     (Swtpm::start(port, state, &[]), store)
@@ -233,6 +237,31 @@ fn stores_of_older_versions_stay_readable_and_are_sealed_again_when_written() {
         (true, true),
         "(passkey, PIN state) in lockout, written again"
     );
+}
+
+#[test]
+fn passkeys_sealed_without_aad_open_unless_they_were_changed() {
+    let (swtpm, dir) = store_of_v0_33_0(26141);
+    let storage = swtpm.storage(dir.path());
+    let old = dir.path().join("example.com/ccdd.tpm");
+    let read = storage
+        .read_credential_from_path_no_cache(&old)
+        .expect("read passkey of v0.13.0");
+    assert_eq!(read.key.material.as_slice(), &[0x9d; 32]);
+
+    for path in [old, credential_path(dir.path())] {
+        let mut blob: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read file")).expect("parse file");
+        let byte = &mut blob["encrypted_data"][0];
+        *byte = (byte.as_u64().expect("byte") ^ 1).into();
+        write_secure_file(&path, &serde_json::to_vec(&blob).expect("serialize"))
+            .expect("write changed file");
+        assert!(
+            storage.read_credential_from_path_no_cache(&path).is_err(),
+            "{} opens after a change",
+            path.display()
+        );
+    }
 }
 
 /// swtpm has three slots for sessions, like a TPM without a resource manager. Each open store holds

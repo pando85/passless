@@ -132,10 +132,7 @@ fn aes_gcm_decrypt_with_aad(
                 aad,
             },
         )
-        .map_err(|e| {
-            log::error!("Failed to decrypt data with AES-GCM: {}", e);
-            soft_fido2::Error::Other
-        })
+        .map_err(|_| soft_fido2::Error::Other)
 }
 
 fn build_metadata_aad(credential_id: &[u8], rp_id: &str) -> Vec<u8> {
@@ -655,12 +652,21 @@ impl TpmStorageAdapter {
         full_aad.extend_from_slice(aad);
         full_aad.extend_from_slice(&sealed_blob.tpm_public);
 
-        let decrypted_data = aes_gcm_decrypt_with_aad(
-            aes_key,
-            &sealed_blob.nonce,
-            &sealed_blob.encrypted_data,
-            &full_aad,
-        )?;
+        let decrypt = |aad: &[u8]| {
+            aes_gcm_decrypt_with_aad(
+                aes_key,
+                &sealed_blob.nonce,
+                &sealed_blob.encrypted_data,
+                aad,
+            )
+        };
+        let decrypted_data = match decrypt(&full_aad) {
+            // Up to v0.13.0 there was no AAD. Accepting that weakens no newer file: each file has an
+            // AES key of its own, and what was encrypted with AAD does not decrypt without it.
+            Err(_) if !self.portable => decrypt(&[]),
+            result => result,
+        }
+        .inspect_err(|_| log::error!("Failed to decrypt data with AES-GCM"))?;
 
         debug!("Successfully decrypted {} bytes", decrypted_data.len());
 
