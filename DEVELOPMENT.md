@@ -97,8 +97,10 @@ The `--tpm-tcti` flag accepts various TCTI (TPM Command Transmission Interface) 
 - `device:/dev/tpm0` - Hardware TPM character device
 - `device:/dev/tpmrm0` - TPM resource manager
 - `swtpm:host=localhost,port=2321` - Software TPM over TCP
-- `swtpm:path=/path/to/socket` - Software TPM over Unix socket
 - `tabrmd:` - TPM2 Access Broker & Resource Manager
 
-For more details, see [docs/TPM_SETUP.md](docs/TPM_SETUP.md) and
-[docs/SWTPM_QUICK_START.md](docs/SWTPM_QUICK_START.md).
+Reach swtpm over TCP. A Unix socket (`swtpm:path=...`) does not work: the TPM library of Passless ignores the path and
+connects to `localhost:2321`.
+
+For more details, see [docs/TPM_PORTABLE.md](docs/TPM_PORTABLE.md) and
+[docs/TPM_DEVICE_BOUND.md](docs/TPM_DEVICE_BOUND.md).
