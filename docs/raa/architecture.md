@@ -461,7 +461,7 @@ sequenceDiagram
     participant O as Old pod (has the session)
 
     N->>O: at its start: can I reach you?
-    Note over N: ready, after 15 seconds at the latest
+    Note over N: waits for the answer, 15 seconds at most
     Note over O: SIGTERM: not ready any more, starts to drain
     A->>P: tool call, session ID of the old pod
     P->>N: only pods that are ready

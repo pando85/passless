@@ -30,6 +30,7 @@ use hyper::body::{Frame, Incoming};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -250,12 +251,12 @@ impl Others {
                     .collect();
                 let mut attempts = JoinSet::new();
                 for to in missing.keys().copied() {
-                    let connect = connect(self.tls.clone(), SocketAddr::new(to, self.port));
-                    attempts.spawn(async move { (to, connect.await) });
+                    let greet = greet(self.tls.clone(), SocketAddr::new(to, self.port));
+                    attempts.spawn(async move { (to, greet.await) });
                 }
-                while let Some(Ok((to, connected))) = attempts.join_next().await {
-                    match connected {
-                        Ok(_) => {
+                while let Some(Ok((to, answered))) = attempts.join_next().await {
+                    match answered {
+                        Ok(()) => {
                             missing.remove(&to);
                             reached.insert(to);
                         }
@@ -487,6 +488,24 @@ async fn connect(tls: PeerTls, to: SocketAddr) -> std::io::Result<TlsStream<TcpS
             .await
     };
     tokio::time::timeout(CONNECT_LIMIT, connect)
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("no answer in time")))
+}
+
+/// Get any answer from the peer at `to`. The handshake alone does not show that it takes this gateway's
+/// certificate: in TLS 1.3 this end is through before the other one has checked it.
+async fn greet(tls: PeerTls, to: SocketAddr) -> std::io::Result<()> {
+    let mut stream = connect(tls, to).await?;
+    let ask = async {
+        let request = b"GET / HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n";
+        stream.write_all(request).await?;
+        // Nothing is served there, and 404 is an answer.
+        match stream.read(&mut [0; 512]).await? {
+            0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            _ => Ok(()),
+        }
+    };
+    tokio::time::timeout(CONNECT_LIMIT, ask)
         .await
         .unwrap_or_else(|_| Err(std::io::Error::other("no answer in time")))
 }

@@ -2286,6 +2286,17 @@ async fn a_new_gateway_is_ready_when_it_has_reached_the_others() {
     answer_as_daemon(&alone);
     let took = becomes_ready(&alone).await;
     assert!(took > Duration::from_secs(6), "{took:?}");
+
+    // One that refuses its certificate is not reached.
+    let refused = Options {
+        signed_by: Some(Ca::new()),
+        ..options(8)
+    };
+    let refused = group.start_with(0, refused).await;
+    answer_as_daemon(&refused);
+    let took = becomes_ready(&refused).await;
+    assert!(took > Duration::from_secs(6), "{took:?}");
+    refused.stop().await;
     alone.stop().await;
 }
 
