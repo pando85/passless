@@ -39,7 +39,8 @@ const NAME: &str = "raa-peers.test";
 /// Of the client whose requests a peer passes on.
 const CLIENT: &str = "203.0.113.7";
 
-/// Answers every request; `fake_wait` after so many milliseconds. Logs each tool call beside the script.
+/// Answers every request; `fake_wait` after so many milliseconds, or once a file is there. Logs each tool call beside
+/// the script.
 #[test]
 fn fake_mcp_child() {
     if std::env::var("RAA_FAKE_MCP").as_deref() != Ok("1") {
@@ -68,7 +69,13 @@ fn fake_mcp_child() {
                 writeln!(log, "{tool}").unwrap();
                 if tool == "fake_wait" {
                     let wait = message["params"]["arguments"]["ms"].as_u64().unwrap();
-                    std::thread::sleep(Duration::from_millis(wait));
+                    let until = message["params"]["arguments"]["until"].as_str();
+                    let end = std::time::Instant::now() + Duration::from_millis(wait);
+                    while std::time::Instant::now() < end
+                        && !until.is_some_and(|file| Path::new(file).exists())
+                    {
+                        std::thread::sleep(Duration::from_millis(wait.min(10)));
+                    }
                 }
                 json!({ "content": [{ "type": "text", "text": format!("did {tool}") }] })
             }
@@ -1801,10 +1808,21 @@ async fn large_requests_do_not_use_up_the_memory() {
         .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
         .await;
     let session = direct.session().to_string();
+    // Answered when the test has seen who is refused.
+    let seen = owner.dir.path().join("seen");
     let large = call(
         "fake_wait",
-        json!({ "ms": 700, "text": "x".repeat(3_000_000) }),
+        json!({ "ms": 30_000, "until": seen, "text": "x".repeat(3_000_000) }),
     );
+    let refused = AtomicU32::new(0);
+    let refusals = async |expected: u32| {
+        for _ in 0..400 {
+            if refused.load(Ordering::SeqCst) == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
     let small = call("fake_wait", json!({ "ms": 1 }));
     let bob = owner
         .ask_as_peer("POST", &group.bob, None, Some(&initialize()))
@@ -1813,7 +1831,9 @@ async fn large_requests_do_not_use_up_the_memory() {
     for asked in [&owner, &gateway] {
         let way = asked.addr;
         let ask = async |token: &str, session: &str, body: &Value| {
-            asked.ask("POST", token, Some(session), Some(body)).await
+            let answer = asked.ask("POST", token, Some(session), Some(body)).await;
+            refused.fetch_add(u32::from(answer.status == 503), Ordering::SeqCst);
+            answer
         };
         let many = async {
             tokio::join!(
@@ -1824,8 +1844,10 @@ async fn large_requests_do_not_use_up_the_memory() {
             )
         };
         let other = async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            ask(&group.bob, bob.session(), &small).await
+            refusals(2).await;
+            let answer = ask(&group.bob, bob.session(), &small).await;
+            std::fs::write(&seen, "").unwrap();
+            answer
         };
         let ((a, b, c, d), other) = tokio::join!(many, other);
         assert_eq!(other.status, 200, "{way}: {}", other.body);
@@ -1842,6 +1864,8 @@ async fn large_requests_do_not_use_up_the_memory() {
         // All of it is free again.
         let again = ask(&group.alice, &session, &large).await;
         assert_eq!(again.status, 200, "{way}: {}", again.body);
+        std::fs::remove_file(&seen).unwrap();
+        refused.store(0, Ordering::SeqCst);
     }
     // What is only announced takes nothing.
     let mut announced = Vec::new();
@@ -1866,9 +1890,24 @@ async fn large_requests_do_not_use_up_the_memory() {
     for stream in &mut announced {
         stream.write_all(&[b' '; 3_900_000]).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    let busy = ask_medium().await;
-    assert_eq!(busy.status, 503, "{}", busy.body);
+    // Nothing shows when it is counted. Until then a request can take the room that one of them still needs: that
+    // one is refused, and sent again.
+    let mut busy = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let answer = ask_medium().await;
+        busy = answer.status == 503;
+        if busy {
+            break;
+        }
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        for stream in &mut announced {
+            if stream.try_read(&mut [0]).is_ok() {
+                *stream = begin(owner.addr, &group.alice, 4_000_000, 3_900_000).await;
+            }
+        }
+    }
+    assert!(busy, "there is still room");
     drop(announced);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(ask_medium().await.status, 200);
@@ -1898,15 +1937,24 @@ async fn large_requests_do_not_use_up_the_memory() {
     for answer in <[String; 4]>::from(answers) {
         assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
     }
-    // It counts all the same.
-    let ask = || owner.ask("POST", &group.alice, Some(&session), Some(&large));
-    let late = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        chunked(&large).await
+    // It counts all the same: one of three has no room.
+    let count = |status: u16| {
+        refused.fetch_add(u32::from(status == 503), Ordering::SeqCst);
+        status
     };
-    let (one, two, answer) = tokio::join!(ask(), ask(), late);
-    assert_eq!((one.status, two.status), (200, 200));
-    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    let ask = async || {
+        let answer = owner.ask("POST", &group.alice, Some(&session), Some(&large));
+        count(answer.await.status)
+    };
+    let unknown = async || count(chunked(&large).await[9..12].parse().unwrap());
+    let all_seen = async {
+        refusals(1).await;
+        std::fs::write(&seen, "").unwrap();
+    };
+    let (one, two, three, ()) = tokio::join!(ask(), ask(), unknown(), all_seen);
+    let mut statuses = [one, two, three];
+    statuses.sort();
+    assert_eq!(statuses, [200, 200, 503]);
     for gateway in [gateway, owner] {
         gateway.stop().await;
     }
