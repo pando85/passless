@@ -10,7 +10,7 @@ version.workspace = true
 default = []
 tpm = []
 agent = ["dep:psl", "dep:url", "sync"]
-sync = ["dep:base64", "dep:hpke", "dep:serde_bytes", "dep:soft-fido2-ctap", "dep:zeroize"]
+sync = ["dep:base64", "dep:hpke", "dep:serde_bytes", "dep:soft-fido2-ctap", "dep:url", "dep:zeroize"]
 
 [dependencies]
 clap.workspace = true

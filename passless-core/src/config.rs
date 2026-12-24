@@ -567,6 +567,79 @@ impl SecurityConfig {
     }
 }
 
+/// `[sync]`: where the user's passkeys are sent, and which of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncConfig {
+    /// The raa-gateway in front of the remote daemon
+    pub server: String,
+    /// The RP IDs whose passkeys are sent; `*`: all but the login provider's own
+    pub sites: Vec<String>,
+    /// RP IDs that are never sent
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// The OIDC provider that the user logs in at
+    pub issuer: String,
+    pub client_id: String,
+    #[serde(default = "sync_scopes")]
+    pub scopes: Vec<String>,
+    /// Open the login page once when the login is lost
+    #[serde(default = "sync_open_login_page")]
+    pub open_login_page: bool,
+}
+
+fn sync_scopes() -> Vec<String> {
+    vec!["passless_sync".to_string()]
+}
+
+fn sync_open_login_page() -> bool {
+    true
+}
+
+#[cfg(feature = "sync")]
+impl SyncConfig {
+    /// Every site, in [`Self::sites`].
+    pub const ALL_SITES: &str = "*";
+
+    pub fn validate(&self) -> crate::error::Result<()> {
+        let error = |message: String| Err(Error::Config(format!("sync.{message}")));
+        for (name, text) in [("server", &self.server), ("issuer", &self.issuer)] {
+            let valid = url::Url::parse(text).is_ok_and(|url| {
+                let loopback = match url.host() {
+                    Some(url::Host::Domain(name)) => name == "localhost",
+                    Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                    Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                    None => return false,
+                };
+                url.scheme() == "https" || (url.scheme() == "http" && loopback)
+            });
+            if !valid {
+                return error(format!("{name} must be an https URL, got '{text}'"));
+            }
+        }
+        if self.client_id.is_empty() {
+            return error("client_id must not be empty".to_string());
+        }
+        let is_scope = |scope: &String| {
+            !scope.is_empty() && !scope.contains(|c: char| c.is_whitespace() || c.is_control())
+        };
+        if self.scopes.is_empty() || !self.scopes.iter().all(is_scope) {
+            return error("scopes must be a list of scope names".to_string());
+        }
+        for (name, sites) in [("sites", &self.sites), ("exclude", &self.exclude)] {
+            for site in sites {
+                let all = name == "sites" && site == Self::ALL_SITES;
+                if !all && (site.contains('*') || crate::sync::check_rp(site).is_err()) {
+                    return error(format!(
+                        "{name} must hold exact RP IDs in lower case, got '{site}'"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Main application configuration
 /// Note: Cannot derive Clone/Debug because it has #[clap_serde] fields
 #[derive(ClapSerde, Serialize, Deserialize, Debug, ConfigDoc)]
@@ -619,6 +692,10 @@ pub struct AppConfig {
     #[default(false)]
     #[serde(default)]
     pub audit_stdout: bool,
+
+    /// One-way sync of the user's passkeys to a remote daemon; off without it
+    #[arg(skip)]
+    pub sync: Option<SyncConfig>,
 
     /// Pass backend configuration
     #[clap_serde]
@@ -920,7 +997,40 @@ impl AppConfig {
                 self.agents.validate_profile_stores(self.agents_only)?;
             }
         }
-        self.validate_agents_only()
+        self.validate_agents_only()?;
+        match &self.sync {
+            Some(sync) => {
+                self.validate_sync(sync)?;
+                // Until it can log in and send.
+                Err(Error::Config("[sync] is not supported yet".to_string()))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Whether this daemon can sync what is in its store.
+    #[cfg(feature = "sync")]
+    fn validate_sync(&self, sync: &SyncConfig) -> crate::error::Result<()> {
+        let error = |message: &str| Err(Error::Config(format!("[sync] {message}")));
+        if !matches!(self.backend_type.as_str(), "local" | "pass") {
+            return error("needs the `local` or `pass` backend: other keys cannot leave the store");
+        }
+        if self.agents_only {
+            return error(
+                "sends the passkeys of a user, which an agents_only daemon does not have",
+            );
+        }
+        if self.security.signature_counter_mode() != SignatureCounter::Clock {
+            return error("needs signature_counter = \"clock\", or sites may refuse the copies");
+        }
+        sync.validate()
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn validate_sync(&self, _sync: &SyncConfig) -> crate::error::Result<()> {
+        Err(Error::Config(
+            "[sync] requires a passless build with the `sync` feature".to_string(),
+        ))
     }
 
     /// `agents_only` runs nothing but the agent runtime, so it needs agent mode with at least one
@@ -3381,5 +3491,111 @@ authenticate = "allow"
         let config = AppConfig::from(&mut default_args.config);
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("`agent` feature"), "{err}");
+    }
+
+    const SYNC: &str = r#"
+[sync]
+server = "https://raa.example.com"
+sites = ["github.com", "example.org"]
+issuer = "https://id.example.com"
+client_id = "passless-sync"
+"#;
+
+    fn load_sync(text: &str) -> crate::error::Result<AppConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        AppConfig::load(
+            &mut Args::try_parse_from(["passless", "-c", path.to_str().unwrap()]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn sync_is_off_by_default_and_not_printed() {
+        let config = AppConfig::from(&mut Args::parse_from(["passless"]).config);
+        assert_eq!(config.sync, None);
+        config.validate().unwrap();
+        let printed = config.to_toml_with_comments();
+        let is_sync = |line: &str| line.trim_start_matches(['#', ' ', '[']).starts_with("sync");
+        assert!(!printed.lines().any(is_sync), "{printed}");
+        assert!(
+            load_sync("[sync]\nserver = \"https://a.example\"\n").is_err(),
+            "no sites"
+        );
+        assert!(
+            load_sync(&format!("{SYNC}site = []\n")).is_err(),
+            "unknown key"
+        );
+    }
+
+    #[test]
+    fn sync_is_refused_until_it_can_send() {
+        let config = load_sync(SYNC).unwrap();
+        let sync = config.sync.as_ref().unwrap();
+        assert_eq!(sync.scopes, ["passless_sync"]);
+        assert!(sync.exclude.is_empty() && sync.open_login_page);
+        let error = config.validate().unwrap_err().to_string();
+        let expected = if cfg!(feature = "sync") {
+            "not supported yet"
+        } else {
+            "`sync` feature"
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn sync_needs_a_store_and_a_counter_that_can_be_copied() {
+        let valid = |text: String| {
+            let config = load_sync(&text).unwrap();
+            config.validate_sync(config.sync.as_ref().unwrap())
+        };
+        valid(SYNC.to_string()).unwrap();
+        valid(format!("backend_type = \"local\"\n{SYNC}")).unwrap();
+        for (text, expected) in [
+            (format!("backend_type = \"tpm\"\n{SYNC}"), "backend"),
+            (format!("agents_only = true\n{SYNC}"), "agents_only"),
+            (
+                format!("{SYNC}\n[security]\nsignature_counter = \"increment\"\n"),
+                "signature_counter",
+            ),
+            (
+                format!("{SYNC}\n[security]\nconstant_signature_counter = true\n"),
+                "signature_counter",
+            ),
+        ] {
+            let error = valid(text).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+
+        let sync = load_sync(SYNC).unwrap().sync.unwrap();
+        type Change = fn(&mut SyncConfig);
+        let good: [Change; 4] = [
+            |c| c.sites = vec!["*".into(), "id.example.com".into(), "ssh:".into()],
+            |c| c.sites = Vec::new(),
+            |c| c.server = "http://127.0.0.1:8080".into(),
+            |c| c.issuer = "http://[::1]:8080/realm".into(),
+        ];
+        for (n, change) in good.into_iter().enumerate() {
+            let mut sync = sync.clone();
+            change(&mut sync);
+            sync.validate().unwrap_or_else(|e| panic!("good {n}: {e}"));
+        }
+        let bad: [Change; 9] = [
+            |c| c.server = "http://raa.example.com".into(),
+            |c| c.issuer = "id.example.com".into(),
+            |c| c.issuer = "file:///etc/passwd".into(),
+            |c| c.client_id = String::new(),
+            |c| c.scopes = Vec::new(),
+            |c| c.scopes = vec!["a b".into()],
+            |c| c.sites = vec!["*.example.com".into()],
+            |c| c.sites = vec!["Example.com".into()],
+            |c| c.exclude = vec!["*".into()],
+        ];
+        for (n, change) in bad.into_iter().enumerate() {
+            let mut sync = sync.clone();
+            change(&mut sync);
+            assert!(sync.validate().is_err(), "bad {n}");
+        }
     }
 }
