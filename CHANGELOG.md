@@ -5,6 +5,75 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.34.0](https://github.com/pando85/passless/tree/v0.34.0) - 2026-12-24
+
+### Breaking changes
+
+Read these before you upgrade. Who uses none of them needs no change.
+
+- **TPM backend without `portable`**, also as `storage.tpm` of an agent profile: 0.33.0 and older versions cannot open passkeys and PIN state that this version writes. This version opens all older files, so the upgrade itself needs nothing. If you may go back, copy the storage directory (default: `~/.local/share/passless/tpm`) before the upgrade. See [Going back to an older version](https://github.com/pando85/passless/blob/v0.34.0/docs/TPM_PORTABLE.md#going-back-to-an-older-version) ([#780](https://github.com/pando85/passless/pull/780)).
+- **`raa-gateway` with claim rules** (`[[oidc.rules]]`, `oidc.rules` in the Helm chart) does not start in two cases ([#769](https://github.com/pando85/passless/pull/769)):
+  - `audiences` has the issuer itself or the Kubernetes API (`https://kubernetes.default.svc`). Put a name of this server there, such as `https://raa.example.org/mcp`, and let the clients ask for tokens with that audience.
+  - The issuer is GitHub Actions, and a rule has none of the claims `repository_id`, `repository_owner_id`, `repository`, `repository_owner` and `sub`. Add one to each rule, best `repository_id`.
+- **Helm chart:** upgrade with your values file (`--values`) or with `--reset-then-reuse-values` (Helm 3.14 or later). `--reuse-values` fails, since the old values lack the new ones ([#769](https://github.com/pando85/passless/pull/769)).
+
+### Changed
+
+- Signature counters follow the clock by default, for all passkeys: a sign-in carries the unix time in seconds, or the stored counter plus one if that is higher. Copies of a passkey on several machines can then all sign in at sites that check the counter. Give the machines the right time, and update all that share passkeys. Sites can no longer notice a cloned passkey by its counter. To count by one as before, set `signature_counter = "increment"` in `[security]`. `constant_signature_counter` works as before. See [Signature counter](https://github.com/pando85/passless/blob/v0.34.0/docs/SIGNATURE_COUNTER.md) (#777) ([f2cbde5](https://github.com/pando85/passless/commit/f2cbde5c44b6667e368291f056c528f3690bb69a))
+- After three wrong PINs in a row, Passless refuses the PIN until it is restarted, as all security keys do, and says so in a notification: `systemctl --user restart passless` (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `enforcement = "required"` in `[pin]` asks for a PIN that is set in every request, also with `always_uv = false`. For a click there, as before, set `enforcement = "optional"` (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `min_length` in `[pin]` applies to every new PIN. A shorter one from before goes on working (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Passless refuses requests while the stored PIN state can't be read. The log and a notification say why (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `pass` backend: Passless removes `pin_retries.gpg`, the PIN counters that versions before 0.18.0 shared through the store, once it has saved this computer's own, and commits that with `git_sync`. Update all computers that share the store (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `/readyz` of raa-gateway needs the signing keys of one identity provider, no longer of all, and each provider has its own places for requests that wait for its keys: one that is down does not keep out the users of another. The log names those that do not answer (#769) ([30097ca](https://github.com/pando85/passless/commit/30097ca0bd761faa275be1addd09ef0cedc9d84c))
+- The Helm chart refuses an `oidc.name` and an `oidc.jwksUrl` with which raa-gateway would not start (#769) ([30097ca](https://github.com/pando85/passless/commit/30097ca0bd761faa275be1addd09ef0cedc9d84c))
+
+### Added
+
+- Generate the keys of passkeys inside the TPM so that they never leave it, with `device_bound` in `[tpm]`. There is no backup of them. See [Device-bound TPM keys](https://github.com/pando85/passless/blob/v0.34.0/docs/TPM_DEVICE_BOUND.md) (#774) ([c7de006](https://github.com/pando85/passless/commit/c7de00606af3587e9df5d31e2f307cf799dea70a))
+- Let MCP clients of raa-gateway find the identity provider and sign in by themselves, with `resource` in `[[oidc]]`, and `advertised_scopes` for providers such as Entra ID, whose tokens name the scopes differently (#765) ([af96203](https://github.com/pando85/passless/commit/af96203baff6f257d22d197b5e6a913370385459))
+- Accept only access tokens that are for this gateway alone, with `sole_audience` in `[[oidc]]` (#765) ([af96203](https://github.com/pando85/passless/commit/af96203baff6f257d22d197b5e6a913370385459))
+- Let pods and CI jobs connect to raa-gateway with the short-lived token of their Kubernetes cluster or of GitHub Actions, without a stored secret: `workloadIdentity` in the Helm chart, or one more `[[oidc]]` table with claim rules (#769) ([30097ca](https://github.com/pando85/passless/commit/30097ca0bd761faa275be1addd09ef0cedc9d84c))
+- Block single users of a provider in the Helm chart, with `oidc.blocked` and `blocked` of each `workloadIdentity` (#769) ([30097ca](https://github.com/pando85/passless/commit/30097ca0bd761faa275be1addd09ef0cedc9d84c))
+
+### Fixed
+
+- Count PIN attempts as CTAP 2.1 describes (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Write the PIN state atomically (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Follow the stored PIN state while Passless runs, for example when Git brings in a new PIN from another computer (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Say why a PIN was refused, and what to do, in `passless client` (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `pass` backend: Save passkeys and the PIN state also in a store whose folders other users can read, as after a `git clone`, since the entries are encrypted. Folders that others can write to are still refused, and the notification says how to fix that (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Open passkeys and PIN state of the TPM backend also while the TPM is in dictionary-attack lockout, for example after too many wrong PINs for disk encryption, and faster. Files of older versions change when they are next written. Portable mode is unchanged (#780) ([c00443e](https://github.com/pando85/passless/commit/c00443e7d838d1bed6de8256e23fa02b93e4c5e1))
+- Open passkeys again that the TPM backend of 0.13.0 stored (#780) ([c00443e](https://github.com/pando85/passless/commit/c00443e7d838d1bed6de8256e23fa02b93e4c5e1))
+- Keep the passkey when `passless client restore --replace` cannot store the one from the backup, and refuse a backup for another site under the same credential ID (#778) ([9ba5b21](https://github.com/pando85/passless/commit/9ba5b21ad7c53bc4190252c7225e860b2235fed4))
+- Show in the registration of a passkey by an agent that it can be backed up, as its sign-ins do, when `enable_credential_backup` is on. Some sites refuse the sign-ins otherwise. Agent passkeys from before do not change: if a site refuses one, register a new one there. See [Credential backup](https://github.com/pando85/passless/blob/v0.34.0/docs/CREDENTIAL_BACKUP.md) (#787) ([4824f30](https://github.com/pando85/passless/commit/4824f308a2d2a3ae2b8ea2c270c9cb9108f6835b))
+- Install the AUR package `passless-bin` on aarch64 (#782) ([e041517](https://github.com/pando85/passless/commit/e0415173f4e2885c0db2f20d440df3a50a9ec6ca))
+
+### Documentation
+
+- Explain the PIN, its attempts, and what to do when it is forgotten or blocked, in [PIN](https://github.com/pando85/passless/blob/v0.34.0/docs/PIN.md) (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Explain the architecture of remote agent access (#779) ([fc706e1](https://github.com/pando85/passless/commit/fc706e1e75796f23b1fa07322ad154c2143d1894))
+
+### Build
+
+- deps: Update the yanked ecdsa and pin-project-lite (#783) ([d571d78](https://github.com/pando85/passless/commit/d571d78b923fff71acb90551d958ff361c5643fa))
+- deps: Update soft-fido2 to v0.22.2 (#791) ([379c6a8](https://github.com/pando85/passless/commit/379c6a88b5056b3b6a66739d1b4807dd147da51b))
+
+### Refactor
+
+- Parse RP IDs with FromStr (#788) ([67bdf06](https://github.com/pando85/passless/commit/67bdf067797d00c5b2ff0edd7cea9f796ba9426d))
+
+### Testing
+
+- Do not depend on the order in raa-gateway's limit and lock tests (#781) ([e843294](https://github.com/pando85/passless/commit/e843294ade5b0c6204bdf1e3a03e500ea6959110))
+- Keep the ports of raa-gateway's peer tests reserved (#784) ([2d2ec6f](https://github.com/pando85/passless/commit/2d2ec6f9d49e77d78c165c990fefdc598f24efbe))
+- Do not depend on the machine's speed in the Vault counter tests (#785) ([1c1817d](https://github.com/pando85/passless/commit/1c1817dcc241173ea580cd81f28012275b68364d))
+- Answer the gateway's .test lookups in the agent E2E setup (#786) ([517f8f7](https://github.com/pando85/passless/commit/517f8f708f01eb20ad904f59e7f01afee8b3d6d1))
+
+### Ci
+
+- Fail when the crates are not published, and build the AUR packages from the released commit (#782) ([e041517](https://github.com/pando85/passless/commit/e0415173f4e2885c0db2f20d440df3a50a9ec6ca))
+
 ## [v0.33.0](https://github.com/pando85/passless/tree/v0.33.0) - 2026-12-24
 
 ### Breaking changes
