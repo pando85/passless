@@ -758,7 +758,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 
     fn list_credentials(&self, rp_id: &str, _user_id: Option<&[u8]>) -> Result<Vec<Credential>> {
-        if crate::storage::ValidatedRpId::try_from(rp_id).is_err() {
+        if rp_id.parse::<crate::storage::ValidatedRpId>().is_err() {
             warn!("Rejected list_credentials for invalid RP ID");
             return Err(soft_fido2::Error::Other);
         }
