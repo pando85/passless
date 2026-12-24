@@ -645,7 +645,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
 dependencies = [
  "dispatch2",
- "nix 0.32.0",
+ "nix 0.31.3",
  "windows-sys 0.61.2",
 ]
 
@@ -951,7 +951,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2575,7 +2575,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2632,7 +2632,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2956,9 +2956,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2"
-version = "0.22.0"
+version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68191efcf24bd186b22ae7dbe5d2d050b163fc734d47b2c17af64ee4724c0649"
+checksum = "5d70ae525261e76f3ac885d5f1c7acf133092506e550442da62d1b7d9ee136a0"
 dependencies = [
  "aes",
  "cbc",
@@ -2982,9 +2982,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2-crypto"
-version = "0.22.0"
+version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdcc32f78fcf9f5c49af79834e47647c64b221104b3207f9dd0a0e7ebd9c29eb"
+checksum = "68746096f51f539758096ad892fd2d64560ba5decc48dfeeb44f601d08082b96"
 dependencies = [
  "aes",
  "cbc",
@@ -3003,9 +3003,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2-ctap"
-version = "0.22.0"
+version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9b79d5cf11fa78a4ce9462dfe404c49d0b9215185344bbab3705bcd32366cf3"
+checksum = "ddf7a4ae794a1384d8c2889e2623b8a273393639d78fc8fbd2a2ae05f1200d7e"
 dependencies = [
  "cbor4ii",
  "hkdf",
@@ -3023,9 +3023,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2-transport"
-version = "0.22.0"
+version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48bcc21e698c259e5f81a5ed1d27b3ba39d6bcc6975ed0c33942e79a45fec5a1"
+checksum = "ac9fc7063fc4204d0a4583319bde6e7993a10ed2ca3fcbe499068a9e472acbd2"
 dependencies = [
  "hex",
  "hidapi",
@@ -3178,7 +3178,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3676,7 +3676,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
