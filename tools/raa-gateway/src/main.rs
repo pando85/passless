@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
@@ -26,6 +27,8 @@ use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::tls::{CertFiles, DEFAULT_RELOAD, ServerTls};
 use raa_gateway::token::TokenFile;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Notify;
 
 /// Authenticated MCP gateway: bridges MCP Streamable HTTP to `passless agent mcp <server>`.
 #[derive(Debug, Parser)]
@@ -215,6 +218,13 @@ struct ServeArgs {
     /// taken for a peer.
     #[arg(long, env = "RAA_GATEWAY_PEER_CA")]
     peer_ca: Option<PathBuf>,
+    /// Seconds that open sessions may go on after SIGTERM, while new ones start on the peers; 0 ends them at
+    /// once [default: 600 with peers; needs them].
+    #[arg(long, env = "RAA_GATEWAY_DRAIN_TIMEOUT")]
+    drain_timeout: Option<u64>,
+    /// Seconds without a request after which a session counts as finished then [default: 300].
+    #[arg(long, env = "RAA_GATEWAY_DRAIN_IDLE")]
+    drain_idle: Option<u64>,
     /// Wrong tokens from one client before it must wait; 0 disables the back-off [default: 5].
     #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_AFTER")]
     auth_backoff_after: Option<u32>,
@@ -335,6 +345,8 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         peer_cert: args.peer_cert.clone(),
         peer_key: args.peer_key.clone(),
         peer_ca: args.peer_ca.clone(),
+        drain_timeout: args.drain_timeout,
+        drain_idle: args.drain_idle,
         backoff: BackoffSettings {
             after: args.auth_backoff_after,
             initial_ms: args.auth_backoff_initial_ms,
@@ -467,6 +479,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     }
     let audit = Arc::new(audit);
     let listen = resolved.listen;
+    let cut = Arc::<Notify>::default();
     let config = ServeConfig {
         tokens: resolved.tokens,
         oidc: resolved.oidc,
@@ -478,6 +491,8 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         handles,
         peers,
         tls,
+        drain: resolved.drain,
+        cut: cut.clone(),
         daemon_socket: daemon_socket(),
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
@@ -502,6 +517,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
             .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
         // The bound address, not the requested one: `--listen 127.0.0.1:0` picks a free port.
         let local = listener.local_addr().unwrap_or(listen);
+        let stop = stop_signal(cut).map_err(|e| e.to_string())?;
         log::info!("listening on {scheme}://{local}/mcp");
         if config.oidc.has_sync() {
             log::info!("sync of passkeys on {scheme}://{local}/sync/v1");
@@ -520,7 +536,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
                 config.max_sessions,
             ));
         }
-        serve(config, audit, listener, shutdown_signal())
+        serve(config, audit, listener, stop)
             .await
             .map_err(|e| e.to_string())
     });
@@ -529,21 +545,25 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     served
 }
 
-/// Ctrl+C or SIGTERM.
-async fn shutdown_signal() {
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
+/// Completes on SIGTERM and SIGINT (Ctrl+C). SIGINT, or another SIGTERM, also ends sessions and requests that
+/// are allowed to go on (`cut`): it is what the container sends when the daemon is gone.
+fn stop_signal(cut: Arc<Notify>) -> std::io::Result<impl Future<Output = ()> + Send + 'static> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => cut.notify_one(),
         }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate => {}
-    }
-    log::info!("shutting down");
+        log::info!("shutting down");
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            cut.notify_one();
+        });
+    })
 }
 
 /// The IDs of the daemon's enabled profiles; `None` when it does not answer.

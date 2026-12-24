@@ -14,8 +14,8 @@ use passless_core::metrics::{Calls, DaemonMetrics};
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::http::{StatusCode, header};
@@ -94,6 +94,7 @@ struct Histogram {
 #[derive(Default)]
 pub struct Metrics {
     sessions: AtomicUsize,
+    draining_since: OnceLock<Instant>,
     /// By family and label value.
     events: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
     responses: Mutex<BTreeMap<u16, u64>>,
@@ -107,6 +108,10 @@ impl Metrics {
 
     pub fn session_closed(&self) {
         self.sessions.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn drain_started(&self) {
+        let _ = self.draining_since.set(Instant::now());
     }
 
     pub fn event(&self, event: Event, outcome: &'static str) {
@@ -157,6 +162,12 @@ impl Metrics {
         let name = "raa_gateway_sessions_limit";
         describe(out, name, "gauge", "Most live sessions, max_sessions.")?;
         sample(out, name, &[], max_sessions)?;
+
+        let name = "raa_gateway_draining_seconds";
+        let help = "How long the gateway has been draining; 0 if it is not.";
+        describe(out, name, "gauge", help)?;
+        let since = self.draining_since.get().map(Instant::elapsed);
+        sample(out, name, &[], since.unwrap_or_default().as_secs_f64())?;
 
         let events = lock(&self.events);
         for family in &FAMILIES {
@@ -388,6 +399,7 @@ mod tests {
         for expected in [
             "# TYPE raa_gateway_sessions gauge\nraa_gateway_sessions 1\n",
             "raa_gateway_sessions_limit 8\n",
+            "# TYPE raa_gateway_draining_seconds gauge\nraa_gateway_draining_seconds 0\n",
             "# TYPE raa_gateway_session_ends_total counter\n\
              raa_gateway_session_ends_total{reason=\"deleted\"} 2\n",
             "raa_gateway_refusals_total{reason=\"refused\"} 1\n",

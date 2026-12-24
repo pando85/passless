@@ -17,7 +17,7 @@ pub mod forward;
 
 use self::forward::Forwards;
 
-use crate::connections::all_end;
+use crate::connections::ended_before;
 use crate::refusals::Rarely;
 use crate::share::Limits;
 use crate::tls::{self, Validity, certificates, digest, private_key, provider, read};
@@ -329,15 +329,15 @@ pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(BACKLOG)
 }
 
-/// Serve `app` to peers until `shutdown` completes, and then the requests that are still open, for `last`. The
-/// connections of those that take longer are returned; dropping them closes them.
+/// Serve `app` to peers until `shutdown` completes, and then the requests that are still open, until `last` does.
+/// The connections of those that take longer are returned; dropping them closes them.
 pub async fn serve(
     listener: TcpListener,
     tls: PeerTls,
     app: Router,
     limits: Limits,
-    last: Duration,
     shutdown: impl Future<Output = ()>,
+    last: impl Future<Output = ()>,
 ) -> JoinSet<()> {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let requests = Arc::new(Semaphore::new(limits.all));
@@ -377,7 +377,7 @@ pub async fn serve(
         while connections.try_join_next().is_some() {}
     }
     drop(listener);
-    all_end(&mut connections, last).await;
+    ended_before(&mut connections, last).await;
     connections
 }
 

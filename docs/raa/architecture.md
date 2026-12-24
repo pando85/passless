@@ -384,7 +384,7 @@ sequenceDiagram
     else nobody uses it
         G->>G: idle for 15 minutes
     else other reasons
-        G->>G: replaced, token revoked, ...
+        G->>G: replaced, token revoked, gateway stops, ...
     end
     G->>G: forget the session, audit: session_end
     G->>W: end it
@@ -447,13 +447,61 @@ sequenceDiagram
 - **A request of the [sync](sync.md)** is answered by the gateway that gets it, and never sent on: the store is the same for all of
   them. Port 8443 does not serve it.
 
-**Not there yet:**
+### When a pod is replaced
 
-- **Draining.** A gateway that stops gives open requests 10 seconds, and then
-  [ends all sessions](../../tools/raa-gateway/README.md#stopping) instead of letting them finish. So every update
-  interrupts the agents.
-- **The Helm chart runs exactly one pod** and does not set up the certificates and the key. An update replaces the pod, and
-  there is no gateway in between.
+An update starts a new pod and stops the old one. A browser cannot move from one to the other. So the old pod *drains*: it
+opens no new sessions, but keeps those that it has until the agents are done with them. In the diagram, look at the requests
+after the stop: the proxy sends them to the new pod only, and they still reach the old one.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant P as Proxy
+    participant N as New pod
+    participant O as Old pod (has the session)
+
+    Note over O: SIGTERM: not ready any more, starts to drain
+    A->>P: tool call, session ID of the old pod
+    P->>N: only pods that are ready
+    N->>O: port 8443, the owner is in the session ID
+    O-->>A: result, the same way back
+    A->>P: initialize, for one more session
+    P->>N: opens here, with a new browser
+    alt the agent is done
+        A->>O: DELETE, through the new pod
+    else no request for 5 minutes
+        O->>O: end the session, audit: drained
+    else 10 minutes are over
+        O->>O: end what is left, audit: gateway_shutdown
+        O-->>A: a call that still runs: result unknown
+    end
+    Note over O: no session left: lock the stores, exit
+    A->>P: request for a session that ended
+    P->>N: the owner is gone
+    N-->>A: 404, the client starts a new session
+```
+
+- **An agent at work notices nothing** if it is done within `drain_timeout`, 10 minutes by default. Its browser stays signed
+  in, and its session ID stays the same.
+- **An agent that takes longer, or pauses** for `drain_idle` (5 minutes) between two calls, loses its browser, as with any
+  [end of a session](#the-end-of-a-session): it gets a new one, and must sign in again. Longer times avoid that, but every
+  update may then take as long.
+- **During the drain both pods run,** each with browsers of its own. The cluster needs the memory for both.
+- **The old pod keeps its configuration.** A user who was removed in the update keeps their session until the old pod is gone
+  ([how to cut it at once](oidc.md#removing-a-user)).
+- **Kubernetes must wait for it:** `terminationGracePeriodSeconds` has to be 45 seconds more than `drain_timeout`, or it kills
+  the pod and all sessions in it.
+- **With only one gateway nothing drains.** While it drained, nobody could sign in. It gives open requests 10 seconds and then
+  ends all sessions.
+- **If the passless daemon dies,** the gateway beside it ends all sessions at once, also during a drain: without the daemon no
+  browser works.
+
+Exact order and times: [stopping](../../tools/raa-gateway/README.md#stopping).
+
+### Not there yet
+
+**The Helm chart runs exactly one pod** and does not set up the certificates and the key. An update replaces the pod, and
+there is no gateway in between, so it still interrupts the agents.
 
 Settings and exact behaviour: [raa-gateway](../../tools/raa-gateway/README.md#several-gateways). What is planned:
 [RAA V2](../plans/raa-v2.md).

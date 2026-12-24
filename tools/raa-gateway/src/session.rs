@@ -11,6 +11,7 @@
 use crate::allowlist::{McpServer, error_response};
 use crate::files::restore_limit;
 use crate::handle::Handle;
+use crate::share::Share;
 use crate::token::Principal;
 
 use std::ffi::{OsStr, OsString};
@@ -306,15 +307,22 @@ impl Session {
         self.write(message).await
     }
 
-    /// Send a request and wait for the response with the same `id`.
-    pub async fn request(&self, message: &Value, id: &Value) -> Result<Value, BridgeError> {
+    /// Send a request and wait for the response with the same `id`. The message, and its share of the `memory`, are
+    /// given back as soon as the server has it: a call that hangs does not keep them.
+    pub async fn request(
+        &self,
+        message: Value,
+        id: &Value,
+        memory: Option<Share>,
+    ) -> Result<Value, BridgeError> {
         let mut reader = self.turn.lock().await;
         if self.is_closed() {
             return Err(BridgeError::Lost);
         }
         self.touch();
         // If this fails, the server has no whole line.
-        self.write(message).await?;
+        self.write(&message).await?;
+        drop((message, memory));
         let result = self.read_response(&mut reader, id).await;
         self.touch();
         result
