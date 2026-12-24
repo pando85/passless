@@ -74,7 +74,8 @@ Any client with the Streamable HTTP transport and custom headers works. The usua
 
 - Clients that send an `Origin` header (web applications) get 403 unless that origin is in
   `allowed_origins` of `gateway.toml`. Command-line and desktop clients send none.
-- The gateway does not offer OAuth: a client that can only authenticate with OAuth cannot connect.
+- A client that can only authenticate with OAuth needs an identity provider that the gateway
+  [advertises](oidc.md#clients-that-sign-in-by-themselves).
 - For a test deployment on a `*.localhost` or `*.internal` name, the client must trust Caddy's root
   certificate (for Node clients: `NODE_EXTRA_CA_CERTS=caddy-root.crt`).
 

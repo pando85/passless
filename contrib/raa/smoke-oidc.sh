@@ -8,7 +8,7 @@
 #
 # Two users register and sign in with their own passkeys and cannot use each other's; a third, whom the
 # gateway does not list, and a fourth, without the scope, are refused. Then the container and its volume
-# are replaced, and both sign in again.
+# are replaced, and both sign in again. A client that knows only the URL of raa-gateway finds Kanidm by itself.
 #
 # Needs docker, node (>= 20), curl and openssl on the host. Run from anywhere:
 #   contrib/raa/smoke-oidc.sh
@@ -169,6 +169,8 @@ name = "kanidm"
 issuer = "$issuer"
 audiences = ["mcp"]
 required_scopes = ["mcp_passless"]
+sole_audience = true
+resource = "$RAA_URL/mcp"
 unlock_store = true
 
 [[oidc.users]]
@@ -215,7 +217,7 @@ start_raa() {
 	wait_for "the RAA container" curl -fsS "$RAA_URL/readyz"
 }
 drive() {
-	MCP_URL=http://127.0.0.1:$(port agentgateway 3000)/passless/mcp RAA_URL=$RAA_URL/mcp \
+	MCP_URL=http://127.0.0.1:$(port agentgateway 3000)/passless/mcp RAA_URL=$RAA_URL/mcp ADVERTISED=1 \
 		RP_ORIGIN=https://$rp_id DRIVE_STEPS=$1 node "$here/smoke/drive-oidc.js"
 }
 

@@ -48,7 +48,9 @@ ROLE
 ```
 
 One policy serves everyone, so a new user needs nothing in Vault. The scope matters as much here as in the
-gateway: without `bound_claims`, any MCP server that receives a user's token could log in with it.
+gateway: without `bound_claims`, any MCP server that receives a user's token could log in with it. If the MCP gateway
+[exchanges its callers' tokens](oidc.md#which-audiences-are-accepted), `bound_audiences` must be the new audience, without
+the old one.
 
 **Keep `user_claim` at `sub`.** This claim chooses the folder. If it is one that users can change, such as a user
 name or an email address, they can choose someone else's folder. Check what your provider puts in `sub`:

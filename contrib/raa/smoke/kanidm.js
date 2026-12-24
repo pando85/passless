@@ -100,14 +100,32 @@ async function setup() {
   return users;
 }
 
-/** The token response of a new login; throws when Kanidm refuses the scopes. */
-async function accessToken(username, password, scope = 'openid mcp_passless') {
+/**
+ * The metadata of the authorization server `issuer`, at the first place that has it: where MCP clients look, in their
+ * order.
+ */
+async function serverMetadata(issuer) {
+  const { origin, pathname } = new URL(issuer);
+  if (origin !== `https://${HOST}`) throw new Error(`${issuer} is not this Kanidm`);
+  for (const path of [
+    `/.well-known/oauth-authorization-server${pathname}`,
+    `/.well-known/openid-configuration${pathname}`,
+    `${pathname}/.well-known/openid-configuration`,
+  ]) {
+    const { status, body } = await request('GET', path);
+    if (status === 200 && body.issuer === issuer) return body;
+  }
+  throw new Error(`no metadata of ${issuer}`);
+}
+
+/** The token response of a new login; throws when Kanidm refuses the scopes. `resource`: as MCP clients send it. */
+async function accessToken(username, password, scope = 'openid mcp_passless', resource = undefined) {
   const token = await logIn(username, password);
   const verifier = crypto.randomBytes(32).toString('base64url');
   const query = new URLSearchParams({
     response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT, scope, state: 'state',
     code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'),
-    code_challenge_method: 'S256',
+    code_challenge_method: 'S256', ...(resource && { resource }),
   });
   let res = await request('GET', `/oauth2/authorise?${query}`, { token });
   if (res.body && res.body.ConsentRequested) {
@@ -118,6 +136,7 @@ async function accessToken(username, password, scope = 'openid mcp_passless') {
   if (!code) throw new Error(`Kanidm: ${username} is refused (${res.status})`);
   return api('POST', '/oauth2/token', { form: {
     grant_type: 'authorization_code', code, redirect_uri: REDIRECT, client_id: CLIENT, code_verifier: verifier,
+    ...(resource && { resource }),
   } });
 }
 
@@ -125,7 +144,7 @@ const refresh = refreshToken => api('POST', '/oauth2/token', {
   form: { grant_type: 'refresh_token', refresh_token: refreshToken, client_id: CLIENT },
 });
 
-module.exports = { accessToken, refresh };
+module.exports = { accessToken, refresh, serverMetadata };
 
 if (require.main === module) {
   setup().then(users => console.log(JSON.stringify(users)), err => {

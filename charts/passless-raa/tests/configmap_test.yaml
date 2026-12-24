@@ -27,6 +27,18 @@ tests:
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."alice".storage.vault\]'}
       - matchRegex: {path: 'data["config.toml"]', pattern: 'namespace = "agents"'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: 'storage.local'}
+  - it: Advertises the identity provider and accepts one audience alone only when asked to
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [raa], requiredScopes: [s]}
+      users: [{name: alice, subject: a}]
+    asserts:
+      - notMatchRegex: {path: 'data["gateway.toml"]', pattern: 'resource|sole_audience|advertised'}
+  - it: Advertises the identity provider and accepts one audience alone
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [raa], requiredScopes: [s], soleAudience: true, resource: "https://raa.example/mcp", advertisedScopes: ["api://raa/s"]}
+      users: [{name: alice, subject: a}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'audiences = \["raa"\]\nsole_audience = true\nresource = "https://raa.example/mcp"\nadvertised_scopes = \["api://raa/s"\]\nrequired_scopes'}
   - it: Maps claims to a shared profile, after the users
     set:
       oidc:

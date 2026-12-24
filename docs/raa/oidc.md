@@ -30,6 +30,8 @@ token again (signature, issuer, audience, lifetime, scope) and ignores headers s
    audiences = ["mcp"]
    required_scopes = ["mcp_passless"]
    # jwks_url = "https://..."       # found through OIDC discovery when absent
+   # sole_audience = true           # see "Which audiences are accepted"
+   # resource = "https://..."       # see "Clients that sign in by themselves"
 
    [[oidc.users]]
    subject = "5f0c1a2e-..."         # the token's `sub`
@@ -118,11 +120,72 @@ backends:
 
 `contrib/raa/smoke-oidc.sh` tests this setup with agentgateway 1.7.0 and Kanidm 1.12.4.
 
+### Clients that sign in by themselves
+
+Without an MCP gateway in front, a client can find the identity provider and run the OAuth login itself. Give
+the provider's table the URL at which clients reach this server:
+
+```toml
+[[oidc]]
+# ...
+resource = "https://raa.example.org/mcp"
+```
+
+A request without a valid token then gets a 401 whose `WWW-Authenticate` names the
+[protected resource metadata](https://www.rfc-editor.org/rfc/rfc9728) and `required_scopes`, as the
+[MCP specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) says. The metadata
+names the provider. Then configure the client with the URL alone, for example
+`claude mcp add --transport http passless https://raa.example.org/mcp`.
+
+- It is off by default. Leave it off behind an MCP gateway, which advertises its own URL. Some clients, such as
+  Cursor, stop sending a configured static token once a server advertises OAuth.
+- `resource` must be the exact URL that clients use, or they refuse the metadata. A reverse proxy must also pass
+  `/.well-known/oauth-protected-resource/mcp` on: that prefix, then the path of `resource`.
+- Only one `[[oidc]]` table can have it. Tokens of the others, such as a cluster's or a CI's, work all the same.
+- Clients ask the provider for `required_scopes`. If they must ask for them by another name than the token then has,
+  say which: `advertised_scopes = ["api://<application ID>/mcp_passless"]` for Entra ID, whose tokens hold only the last
+  part, `mcp_passless`.
+- The provider must know the client. Without client ID metadata documents or dynamic registration, create a
+  client there and give its ID to the MCP client (Claude Code: `--client-id`).
+- `audiences` must name what the provider puts into `aud`: the URL of `resource`, which MCP clients ask for, or a name
+  of its own, often the client ID.
+
+## Which audiences are accepted
+
+A token's `aud` says which services it is for. One of them must be in `audiences`, compared exactly; a token without
+`aud`, or for others only, gets a 401.
+
+By default a token may name other services too. Each of them receives it, and could send it here. Behind an MCP
+gateway with one audience for all its servers, that is every one of these servers, and only the scope stops them. It
+is better if the gateway exchanges the caller's token ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)) for one
+that is for this server alone. Then accept nothing else:
+
+```toml
+[[oidc]]
+# ...
+audiences = ["raa"]                # the name of this server at the provider, and of nothing else
+sole_audience = true
+```
+
+A token that also names another audience is then refused (`other_audience`). `audiences` must have one entry, and not the
+issuer, which is what tokens for the provider itself have. The gateway cannot tell whether other services use that
+name too: do not take the one of the MCP gateway.
+
+Keep `required_scopes` if the exchanged tokens have scopes. Without them, every client that the provider gives a token
+for this server is accepted for the listed users.
+
+With [passkeys in Vault](vault.md), the exchanged token is also what logs in there: set `bound_audiences` of the role to
+the same name. Vault needs only one match, so it still accepts a token that names other audiences too.
+
+In agentgateway, `oauthTokenExchange` with `audiences: [raa]` takes the place of `passthrough` in `backendAuth`. Keycloak
+exchanges tokens since 26.2. Both by their documentation; this combination was not tested.
+
 ## Refusals
 
 | Status | Audit outcome | Meaning |
 | --- | --- | --- |
 | 401 | `expired_token`, `bad_signature`, `wrong_audience`, `unknown_issuer`, ... | not a valid token for this server; the client should get a new one |
+| 401 | `other_audience` | the token is also for another service, with `sole_audience` |
 | 403 | `insufficient_scope` | the user or the client did not get the required scope |
 | 403 | `unassigned_subject` | the subject is not in `[[oidc.users]]`, and no rule matches |
 | 403 | `unusable_subject` | the `sub` has a space or a character outside ASCII, or is longer than 128 characters together with `oidc:<name>:`; it can be neither listed nor matched by a rule, so configure another `sub` at the provider |
@@ -170,7 +233,8 @@ update may leave it running for long. To end access at once, change the configur
 
 - **Set `required_scopes`.** MCP servers behind one gateway often share an audience, and each receives
   its callers' tokens. The scope is what stops another server from replaying them here. A token that
-  holds the scopes of every server defeats that: give agents only those they use.
+  holds the scopes of every server defeats that: give agents only those they use, or
+  [exchange the tokens](#which-audiences-are-accepted) for ones that are for this server alone.
 - A session belongs to the user, not to one access token, so a client keeps its browser when it
   refreshes. Another user gets 404 for it.
 - Access tokens do not count towards the authentication back-off: behind a gateway all users share one

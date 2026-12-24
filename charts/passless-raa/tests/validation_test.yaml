@@ -30,6 +30,21 @@ tests:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp]}
       users: [{name: alice, subject: a}]
     asserts: [{failedTemplate: {errorPattern: "oidc.requiredScopes"}}]
+  - it: Refuses several audiences where only one is accepted
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp, raa], requiredScopes: [s], soleAudience: true}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "exactly one of oidc.audiences"}}]
+  - it: Refuses to advertise a URL without TLS
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], resource: "http://raa.example/mcp"}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "resource"}}]
+  - it: Refuses scopes for clients that nothing tells them
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], advertisedScopes: ["api://x/s"]}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "advertisedScopes needs oidc.resource"}}]
   - it: Refuses a subject without an identity provider
     set: {users: [{name: alice, subject: a}]}
     asserts: [{failedTemplate: {errorPattern: "needs oidc.enabled"}}]

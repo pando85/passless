@@ -1812,8 +1812,11 @@ impl Idp {
             name: "idp".into(),
             issuer: self.issuer.clone(),
             audiences: vec!["mcp-gateway".into()],
+            sole_audience: false,
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: None,
+            resource: None,
+            advertised_scopes: Vec::new(),
             unlock_store: false,
             users: vec![user("alice-id", "alice"), user("bob-id", "bob")],
             rules: Vec::new(),
@@ -1904,6 +1907,242 @@ async fn access_tokens_select_the_users_profile_and_keep_the_session() {
     gateway.stop().await;
 }
 
+/// `idp` as the only provider, with `more` settings.
+fn oidc_with(idp: &Idp, more: &str) -> Oidc {
+    let settings = format!(
+        "name = \"idp\"\nissuer = \"{}\"\nrequired_scopes = [\"mcp_passless\", \"mcp_browser\"]\n{more}\n\
+         [[users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n",
+        idp.issuer
+    );
+    Oidc::new(vec![toml::from_str(&settings).unwrap()]).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_a_token_is_told_where_to_get_one() {
+    const PATH: &str = "/.well-known/oauth-protected-resource/raa/mcp";
+    let idp = Idp::start().await;
+    let audiences = "audiences = [\"mcp-gateway\"]";
+    let start = |more: String| {
+        let options = Options {
+            oidc: oidc_with(&idp, &more),
+            ..Options::default()
+        };
+        Gateway::start(options)
+    };
+    let both = "mcp_passless mcp_browser";
+    let requests = [
+        (None, 401, None),
+        (Some("wrong".to_string()), 401, None),
+        (
+            Some(idp.token("alice-id", json!({ "exp": 1 }))),
+            401,
+            Some("invalid_token"),
+        ),
+        (
+            Some(idp.token("alice-id", json!({}))),
+            403,
+            Some("insufficient_scope"),
+        ),
+        // A new token would change nothing.
+        (
+            Some(idp.token("eve-id", json!({ "scope": both }))),
+            403,
+            None,
+        ),
+    ];
+
+    let gateway = start(format!(
+        "{audiences}\nresource = \"https://raa.example/raa/mcp\""
+    ))
+    .await;
+    let metadata = http(gateway.addr, "GET", PATH, &[], None).await;
+    assert_eq!(metadata.status, 200);
+    assert_eq!(metadata.header("content-type"), Some("application/json"));
+    assert_eq!(
+        metadata.json(),
+        json!({
+            "resource": "https://raa.example/raa/mcp",
+            "authorization_servers": [idp.issuer],
+            "scopes_supported": ["mcp_passless", "mcp_browser"],
+            "bearer_methods_supported": ["header"],
+            "resource_name": "Passless",
+        })
+    );
+    for other in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-protected-resource/raa/mcp/x",
+    ] {
+        let reply = http(gateway.addr, "GET", other, &[], None).await;
+        assert_eq!(reply.status, 404, "{other}");
+    }
+    let where_to = format!("resource_metadata=\"https://raa.example{PATH}\", scope=\"{both}\"");
+    for (token, status, error) in &requests {
+        let reply = gateway.post(token.as_deref(), None, &initialize(1)).await;
+        assert_eq!(reply.status, *status, "{error:?}");
+        let expected = match (status, error) {
+            (_, Some(error)) => Some(format!("Bearer error=\"{error}\", {where_to}")),
+            (401, None) => Some(format!("Bearer {where_to}")),
+            _ => None,
+        };
+        assert_eq!(reply.header("www-authenticate"), expected.as_deref());
+    }
+    let (_, _, info) = gateway
+        .initialize(&idp.token("alice-id", json!({ "scope": both })))
+        .await;
+    assert_eq!(info["principal"], "oidc:idp:alice-id");
+    gateway.stop().await;
+
+    // Clients ask for the scope by another name than the token then has.
+    let gateway = start(format!(
+        "{audiences}\nresource = \"https://raa.example/raa/mcp\"\nadvertised_scopes = [\"api://mcp/all\"]"
+    ))
+    .await;
+    let metadata = http(gateway.addr, "GET", PATH, &[], None).await;
+    assert_eq!(
+        metadata.json()["scopes_supported"],
+        json!(["api://mcp/all"])
+    );
+    let reply = gateway.post(None, None, &initialize(1)).await;
+    let challenge = reply.header("www-authenticate").unwrap();
+    assert!(
+        challenge.ends_with(", scope=\"api://mcp/all\""),
+        "{challenge}"
+    );
+    gateway
+        .initialize(&idp.token("alice-id", json!({ "scope": both })))
+        .await;
+    gateway.stop().await;
+
+    // Without `resource` nothing is advertised, as before.
+    let gateway = start(audiences.to_string()).await;
+    assert_eq!(http(gateway.addr, "GET", PATH, &[], None).await.status, 404);
+    for (token, status, error) in &requests {
+        let reply = gateway.post(token.as_deref(), None, &initialize(1)).await;
+        assert_eq!(reply.status, *status);
+        let expected = match (status, error) {
+            (_, Some(error)) => Some(format!("Bearer error=\"{error}\"")),
+            (401, None) => Some("Bearer".to_string()),
+            _ => None,
+        };
+        assert_eq!(reply.header("www-authenticate"), expected.as_deref());
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_others_could_send_too_is_refused() {
+    let idp = Idp::start().await;
+    let scope = "mcp_passless mcp_browser";
+    let token = |aud: Value| idp.token("alice-id", json!({ "aud": aud, "scope": scope }));
+    let outcome = |gateway: &Gateway| gateway.audit_lines().last().unwrap()["outcome"].clone();
+    let shared = json!(["mcp-gateway", "grafana"]);
+
+    let sole = "audiences = [\"mcp-gateway\"]\nsole_audience = true";
+    let gateway = Gateway::start(Options {
+        oidc: oidc_with(&idp, sole),
+        ..Options::default()
+    })
+    .await;
+    for ours in [json!("mcp-gateway"), json!(["mcp-gateway"])] {
+        let (session, _, _) = gateway.initialize(&token(ours)).await;
+        // On every request, not only on the first.
+        let reply = gateway
+            .post(Some(&token(shared.clone())), Some(&session), &tools_list(2))
+            .await;
+        assert_eq!(reply.status, 401);
+    }
+    for (aud, expected) in [
+        (shared.clone(), "other_audience"),
+        (json!(["grafana", "mcp-gateway"]), "other_audience"),
+        (json!("grafana"), "wrong_audience"),
+        (json!(["grafana"]), "wrong_audience"),
+        (json!("mcp-gateway grafana"), "wrong_audience"),
+        (json!([]), "wrong_audience"),
+        (json!(null), "missing_claim"),
+    ] {
+        let reply = gateway
+            .post(Some(&token(aud.clone())), None, &initialize(1))
+            .await;
+        assert_eq!(reply.status, 401, "{aud}");
+        assert_eq!(outcome(&gateway), expected, "{aud}");
+    }
+    gateway.stop().await;
+
+    // Without it, one of the audiences is enough, as before.
+    let gateway = Gateway::start(Options {
+        oidc: oidc_with(&idp, "audiences = [\"mcp-gateway\"]"),
+        ..Options::default()
+    })
+    .await;
+    gateway.initialize(&token(shared)).await;
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_provider_cannot_speak_for_another() {
+    let (first, second) = (Idp::start().await, Idp::start().await);
+    // Nobody answers at the address of the third.
+    let gone = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let settings = |name: &str, issuer: &str, profile: &str| {
+        let settings = format!(
+            "name = \"{name}\"\nissuer = \"{issuer}\"\naudiences = [\"mcp-gateway\"]\n\
+             required_scopes = [\"mcp_passless\"]\n\
+             [[users]]\nsubject = \"same-id\"\nprofile = \"{profile}\"\n"
+        );
+        toml::from_str(&settings).unwrap()
+    };
+    let gateway = Gateway::start(Options {
+        oidc: Oidc::new(vec![
+            settings("gone", &gone, "carol"),
+            settings("first", &first.issuer, "alice"),
+            settings("second", &second.issuer, "bob"),
+        ])
+        .unwrap(),
+        ..Options::default()
+    })
+    .await;
+    let outcome = || gateway.audit_lines().last().unwrap()["outcome"].clone();
+
+    // The same subject at two providers: two users, though the third provider is down.
+    let (a, b) = (
+        first.token("same-id", json!({})),
+        second.token("same-id", json!({})),
+    );
+    let (session_a, _, info_a) = gateway.initialize(&a).await;
+    let (session_b, _, info_b) = gateway.initialize(&b).await;
+    assert_eq!(info_a["principal"], "oidc:first:same-id");
+    assert_eq!(info_b["principal"], "oidc:second:same-id");
+    assert_ne!(info_a["argv"], info_b["argv"]);
+    for (token, session, status) in [
+        (&a, &session_a, 200),
+        (&b, &session_b, 200),
+        (&a, &session_b, 404),
+        (&b, &session_a, 404),
+    ] {
+        let reply = gateway
+            .post(Some(token), Some(session), &tools_list(2))
+            .await;
+        assert_eq!(reply.status, status);
+    }
+    let down = first.token("same-id", json!({ "iss": gone }));
+    let reply = gateway.post(Some(&down), None, &initialize(1)).await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(outcome(), "issuer_unavailable");
+
+    // Signed by the second in the name of the first, whose key has the same ID.
+    let forged = second.token("same-id", json!({ "iss": first.issuer }));
+    for session in [None, Some(session_a.as_str())] {
+        let reply = gateway.post(Some(&forged), session, &tools_list(3)).await;
+        assert_eq!(reply.status, 401);
+        assert_eq!(outcome(), "bad_signature");
+    }
+    gateway.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn claim_rules_share_a_profile_but_not_a_session() {
     let idp = Idp::start().await;
@@ -1982,8 +2221,11 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
             name: "idp".into(),
             issuer: idp.issuer.clone(),
             audiences: vec!["mcp-gateway".into()],
+            sole_audience: false,
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: None,
+            resource: None,
+            advertised_scopes: Vec::new(),
             users: vec![
                 user("alice-id", "alice"),
                 user("mallory-id", "mallory"),
@@ -2340,8 +2582,11 @@ async fn an_unreachable_identity_provider_fails_closed() {
             name: "idp".into(),
             issuer: idp.issuer.clone(),
             audiences: vec!["mcp-gateway".into()],
+            sole_audience: false,
             required_scopes: Vec::new(),
             jwks_url: Some(format!("http://127.0.0.1:{port}/keys")),
+            resource: None,
+            advertised_scopes: Vec::new(),
             unlock_store: false,
             users: Vec::new(),
             rules: Vec::new(),
@@ -2439,18 +2684,25 @@ async fn a_session_ends_though_its_client_is_gone_before_the_token_is_checked() 
 async fn a_new_key_does_not_wait_long_for_a_slow_provider() {
     let idp = Idp::start().await;
     let mut gateway = Gateway::start(Options {
-        oidc: idp.oidc(),
+        oidc: oidc_with(
+            &idp,
+            "audiences = [\"mcp-gateway\"]\nresource = \"https://raa.example/mcp\"",
+        ),
         ..Options::default()
     })
     .await;
-    gateway.initialize(&idp.token("alice-id", json!({}))).await;
+    let scope = json!({ "scope": "mcp_passless mcp_browser" });
+    gateway
+        .initialize(&idp.token("alice-id", scope.clone()))
+        .await;
     wait_for_the_next_fetch(&idp, 4500).await;
     *idp.key.lock().unwrap() = ("key-2".into(), new_key());
-    let token = idp.token("alice-id", json!({}));
+    let token = idp.token("alice-id", scope);
     let started = std::time::Instant::now();
     let refused = gateway.post(Some(&token), None, &initialize(1)).await;
-    // Not 401: the client would drop its login.
+    // Not 401: the client would drop its login. Nor is it told to sign in.
     assert_eq!(refused.status, 503);
+    assert_eq!(refused.header("www-authenticate"), None);
     let took = started.elapsed();
     assert!(took > Duration::from_millis(1900), "{took:?}");
     assert!(took < Duration::from_millis(4000), "{took:?}");
@@ -2460,6 +2712,11 @@ async fn a_new_key_does_not_wait_long_for_a_slow_provider() {
     let made_up = idp.sign("nope", &new_key(), "alice-id", json!({}));
     let refused = gateway.post(Some(&made_up), None, &initialize(1)).await;
     assert_eq!(refused.status, 401);
+    let challenge = refused.header("www-authenticate").unwrap();
+    assert!(
+        challenge.starts_with("Bearer error=\"invalid_token\", resource_metadata="),
+        "{challenge}"
+    );
     let _ = gateway.shutdown.take().unwrap().send(());
     gateway.task.take().unwrap().await.unwrap().unwrap();
     let audit = gateway.audit_lines();
@@ -3196,7 +3453,15 @@ async fn calls_whose_clients_are_gone_do_not_shut_their_user_out() {
 /// A request that is answered, but whose body never comes, does not keep others out.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_early_answer_keeps_no_place() {
-    let gateway = Gateway::start(Options::default()).await;
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: oidc_with(
+            &idp,
+            "audiences = [\"mcp-gateway\"]\nresource = \"https://raa.example/mcp\"",
+        ),
+        ..Options::default()
+    })
+    .await;
     let (session, _, _) = gateway.initialize(&gateway.alice).await;
     let alice = format!("Authorization: Bearer {}", gateway.alice);
     let with_session =
@@ -3210,6 +3475,7 @@ async fn an_early_answer_keeps_no_place() {
         "GET /mcp HTTP/1.1".to_string(),
         "PUT /mcp HTTP/1.1".to_string(),
         "GET /healthz HTTP/1.1".to_string(),
+        "GET /.well-known/oauth-protected-resource/mcp HTTP/1.1".to_string(),
         "POST /other HTTP/1.1".to_string(),
         "POST /mcp HTTP/1.1\r\nOrigin: https://other.example".to_string(),
         // Too large, and after some of them over the user's share.
