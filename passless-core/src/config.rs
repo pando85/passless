@@ -167,6 +167,14 @@ pub struct TpmBackendConfig {
     #[serde(default)]
     #[default(false)]
     pub portable: bool,
+
+    /// Generate credential keys inside the TPM that can never leave it (fixedTPM)
+    ///
+    /// Such keys have no backup and do not survive a cleared TPM. Excludes `portable`.
+    #[arg(long = "tpm-device-bound", env = "PASSLESS_TPM_DEVICE_BOUND")]
+    #[serde(default)]
+    #[default(false)]
+    pub device_bound: bool,
 }
 
 /// Security configuration
@@ -587,6 +595,7 @@ pub enum BackendConfig {
         path: String,
         tcti: String,
         portable: bool,
+        device_bound: bool,
     },
 }
 
@@ -774,10 +783,17 @@ impl AppConfig {
                 gpg_backend: self.pass.gpg_backend.clone(),
             }),
             #[cfg(feature = "tpm")]
+            "tpm" if self.tpm.portable && self.tpm.device_bound => {
+                Err(crate::error::Error::Config(
+                    "TPM options 'portable' and 'device_bound' exclude each other".to_string(),
+                ))
+            }
+            #[cfg(feature = "tpm")]
             "tpm" => Ok(BackendConfig::Tpm {
                 path: self.tpm.path.clone(),
                 tcti: self.tpm.tcti.clone(),
                 portable: self.tpm.portable,
+                device_bound: self.tpm.device_bound,
             }),
             _ => Err(crate::error::Error::Config(format!(
                 "Invalid backend_type '{}'. Must be one of: local, pass, tpm",
@@ -1986,6 +2002,26 @@ mod tests {
             auto_lock_timeout: 0,
         };
         assert_eq!(config.max_uv_retries, 8);
+    }
+
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn tpm_portable_and_device_bound_exclude_each_other() {
+        let mut config = AppConfig {
+            backend_type: "tpm".to_string(),
+            ..AppConfig::default()
+        };
+        config.tpm.device_bound = true;
+        assert!(matches!(
+            config.backend(),
+            Ok(BackendConfig::Tpm {
+                portable: false,
+                device_bound: true,
+                ..
+            })
+        ));
+        config.tpm.portable = true;
+        assert!(config.backend().is_err());
     }
 
     #[test]

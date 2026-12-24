@@ -62,7 +62,8 @@ Users should choose the solution that best fits their own security and practical
 - Storage backends:
   - [pass](https://www.passwordstore.org/) (encrypted, git-synced)
   - TPM 2.0 (Experimental), including a [portable TPM backend](docs/TPM_PORTABLE.md)
-    with TPM-resident non-exportable keys syncable across devices via a recovery seed
+    with TPM-resident non-exportable keys syncable across devices via a recovery seed, and
+    [device-bound keys](docs/TPM_DEVICE_BOUND.md) that never leave one TPM
   - Local filesystem (testing only)
 - Security hardening (memory locking, core dump prevention)
 - Credential management via CTAP commands

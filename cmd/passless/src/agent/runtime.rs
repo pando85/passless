@@ -5437,6 +5437,7 @@ mod tests {
                 tcti: "device:/dev/tpmrm0".to_string(),
                 pin_path: "/y".into(),
                 portable: false,
+                device_bound: false,
             };
             assert_eq!(
                 profile_backend_kind(BackendKind::Local, Some(&tpm)),
