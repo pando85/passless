@@ -833,12 +833,12 @@ mod tests {
         tokens: Vec<String>,
         requests: Vec<String>,
         down: bool,
-        /// Refuse every replacement, as if somebody else always wrote first.
-        contended: bool,
+        /// Refuse so many replacements, as if somebody else wrote first.
+        conflicts: usize,
         /// Carry out the next replacement, but cut the connection instead of answering.
         lose_answer: bool,
-        /// Wait before each answer.
-        delay: Duration,
+        /// Carry out the requests, but never answer them. The connections stay open.
+        silent: bool,
     }
 
     impl FakeVault {
@@ -856,6 +856,7 @@ mod tests {
             };
             let state = vault.clone();
             std::thread::spawn(move || {
+                let mut unanswered = Vec::new();
                 for stream in listener.incoming() {
                     let mut stream = BufReader::new(stream.unwrap());
                     let mut head = Vec::new();
@@ -885,11 +886,13 @@ mod tests {
                         .unwrap();
                     let token = header("x-vault-token").unwrap_or_default();
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    let delay = state.lock().unwrap().delay;
-                    std::thread::sleep(delay);
                     let (status, answer) =
                         state.lock().unwrap().answer(method, path, &token, &body);
                     if method == "PATCH" && std::mem::take(&mut state.lock().unwrap().lose_answer) {
+                        continue;
+                    }
+                    if state.lock().unwrap().silent {
+                        unanswered.push(stream);
                         continue;
                     }
                     let answer = answer.to_string();
@@ -954,7 +957,11 @@ mod tests {
                 ("PATCH", _) if !self.secrets.contains_key(&key) => (404, json!({ "errors": [] })),
                 ("POST" | "PATCH", _) => {
                     let version = self.secrets.get(&key).map_or(0, |(version, _)| *version);
-                    if body["options"]["cas"] != version || (method == "PATCH" && self.contended) {
+                    let conflict = method == "PATCH" && self.conflicts > 0;
+                    if conflict {
+                        self.conflicts -= 1;
+                    }
+                    if body["options"]["cas"] != version || conflict {
                         let error = "check-and-set parameter did not match the current version";
                         return (400, json!({ "errors": [error] }));
                     }
@@ -1267,10 +1274,14 @@ mod tests {
 
     #[test]
     fn a_session_that_ends_when_no_time_is_left_still_revokes_its_token() {
-        let (vault, [mut store, _other]) = two_daemons();
+        let (vault, [mut store, mut other]) = two_daemons();
         let before = vault.lock().unwrap().tokens.len();
         store.client.deadline = Some(Instant::now());
         store.log_out();
+        // Vault takes one request after the other: with this answer it has seen the one before, even if
+        // that took longer than `REVOKE_TIMEOUT`.
+        other.envelopes.clear();
+        other.load(&[1; 4]).unwrap();
         assert_eq!(vault.lock().unwrap().tokens.len(), before - 1);
     }
 
@@ -1332,29 +1343,40 @@ mod tests {
     fn a_counter_has_a_time_limit_for_all_its_requests() {
         let (vault, [mut store, _]) = two_daemons();
         let read = store.load(&[1; 4]).unwrap();
-        let limit = Duration::from_millis(500);
-        let timed = |store: &mut VaultStorage| {
-            let start = Instant::now();
-            let result = store.count(&read, 0, limit);
-            let took = start.elapsed();
-            assert!(took < limit + Duration::from_secs(1), "{took:?}");
-            result
-        };
-        vault.lock().unwrap().contended = true;
-        assert!(matches!(
-            timed(&mut store),
-            Err(VaultError::Changed | VaultError::Unavailable(_))
-        ));
-        let tries = requests(&vault);
-        assert!(tries.len() > 4, "it tried again until then: {tries:?}");
-        assert_eq!(version(&vault), 1);
+        requests(&vault);
+        assert!(store.count(&read, 0, Duration::ZERO).is_err());
+        assert!(requests(&vault).is_empty(), "no time for a request");
 
-        // One request that would take longer than what is left.
-        vault.lock().unwrap().contended = false;
-        vault.lock().unwrap().delay = Duration::from_secs(2);
-        assert!(matches!(timed(&mut store), Err(VaultError::Unavailable(_))));
-        // Without that limit, other requests have their usual time.
-        assert!(store.load(&read.id).is_ok());
+        // The limit can end the wait for any answer or the pause between two tries: which one, and so
+        // which error, depends on the speed of the machine. A request without it would take
+        // `REQUEST_TIMEOUT`, and the tries would never end.
+        let runs_out_of_time = |store: &mut VaultStorage| {
+            let start = Instant::now();
+            assert!(store.count(&read, 0, Duration::from_millis(500)).is_err());
+            let took = start.elapsed();
+            assert!(took < REQUEST_TIMEOUT, "{took:?}");
+            // The session goes on, and a counter that Vault may have stored is not used again.
+            vault.lock().unwrap().conflicts = 0;
+            vault.lock().unwrap().silent = false;
+            let next = store.next_counter(&read, 0).unwrap();
+            assert_eq!(u64::from(next), version(&vault) - 1);
+        };
+        // Somebody else always writes first.
+        vault.lock().unwrap().conflicts = usize::MAX;
+        runs_out_of_time(&mut store);
+        // The write is carried out, but not answered.
+        vault.lock().unwrap().silent = true;
+        runs_out_of_time(&mut store);
+    }
+
+    #[test]
+    fn a_counter_that_is_taken_again_and_again_is_tried_again() {
+        let (vault, [mut store, _]) = two_daemons();
+        let read = store.load(&[1; 4]).unwrap();
+        requests(&vault);
+        vault.lock().unwrap().conflicts = 3;
+        assert_eq!(store.next_counter(&read, 0).unwrap(), 1);
+        assert_eq!(requests(&vault).len(), 7, "a read before each new try");
     }
 
     #[test]
