@@ -39,7 +39,8 @@ and `passless tpm migrate` does not convert them. Register new passkeys instead.
 ## There is no backup
 
 Clearing the TPM or losing the machine destroys every credential. **Register a second authenticator at
-each site.**
+each site.** `enable_credential_backup` has no effect in this mode: sites are told that the passkeys
+are not backup eligible, and Passless does not export them.
 
 ## How it works
 

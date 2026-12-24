@@ -132,6 +132,7 @@ fn keys_are_fixed_to_the_tpm_and_work_without_provisioning() {
 
     let generated = provider.generate(ES256).expect("generate key");
     assert_eq!(generated.key.provider.as_bytes(), b"tpm-device-v1");
+    assert_eq!(provider.provider_id().as_bytes(), b"tpm-device-v1");
 
     let material: serde_json::Value =
         serde_json::from_slice(generated.key.material.as_slice()).expect("parse material");
