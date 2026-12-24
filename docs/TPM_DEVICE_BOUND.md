@@ -1,6 +1,7 @@
 # Device-bound TPM keys
 
-> **Status: Experimental.** Tested with software TPMs (swtpm) only.
+> **Status: Experimental.** Tested with software TPMs (swtpm) and one hardware TPM (STMicroelectronics,
+> TPM 2.0 revision 1.38).
 
 With `device_bound`, the TPM backend generates each credential's signing key inside the TPM with the
 attributes `fixedTPM` and `fixedParent`. The key signs inside the TPM, and the TPM refuses to
