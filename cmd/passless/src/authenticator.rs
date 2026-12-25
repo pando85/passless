@@ -5912,6 +5912,8 @@ cat > "$output"
     #[derive(Default)]
     struct PromptLog {
         verifications: usize,
+        /// The operation that every verification prompt named.
+        operations: Vec<String>,
         presences: usize,
         /// `(summary, body)` of every lowering consent question.
         lowerings: Vec<(String, String)>,
@@ -5955,12 +5957,14 @@ cat > "$output"
 
         fn user_verification(
             &mut self,
-            _: &str,
+            operation: &str,
             _: Option<&str>,
             _: Option<&str>,
             _: u32,
         ) -> core::result::Result<NotificationResult, String> {
-            self.log.lock().unwrap().verifications += 1;
+            let mut log = self.log.lock().unwrap();
+            log.verifications += 1;
+            log.operations.push(operation.to_string());
             Ok(self.verification)
         }
 
@@ -6989,6 +6993,39 @@ cat > "$output"
                 assert_ne!(lowered[0], 0x00, "{settings:?}");
                 assert_eq!(stored_level(&human.service, &passkey.id), Some(3));
                 assert_eq!(human.asked(), (0, 0), "{settings:?}");
+            }
+        }
+
+        /// The prompt names everything that the token will allow, with what can do most first.
+        #[test]
+        fn the_prompt_for_a_token_names_what_it_allows() {
+            const REGISTER: u8 = 0x01;
+            const SIGN_IN: u8 = 0x02;
+
+            let passkey = test_credential(1, SITES[0], Some(3));
+            for settings in Settings::all().filter(|settings| !settings.pin) {
+                for (permissions, text) in [
+                    (REGISTER, "Register a passkey"),
+                    (SIGN_IN, "Sign in"),
+                    (REGISTER | SIGN_IN, "Register a passkey, sign in"),
+                    (CM_PERMISSION, "Manage and delete passkeys"),
+                    (
+                        CM_PERMISSION | SIGN_IN,
+                        "Manage and delete passkeys, sign in",
+                    ),
+                    (
+                        CM_PERMISSION | REGISTER,
+                        "Manage and delete passkeys, register a passkey",
+                    ),
+                    (
+                        CM_PERMISSION | REGISTER | SIGN_IN,
+                        "Manage and delete passkeys, register a passkey, sign in",
+                    ),
+                ] {
+                    let mut human = Human::new(&passkey, settings);
+                    human.token(permissions, Some(SITES[0]));
+                    assert_eq!(human.log.lock().unwrap().operations, [text]);
+                }
             }
         }
 

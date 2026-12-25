@@ -40,12 +40,13 @@
 //! # Consent to lower protection
 //!
 //! With a PIN set, typing it is the consent: no UV token can be minted then. Without a PIN the
-//! token comes from one click on a generic "User Verification Required / Credential Management"
-//! prompt that says nothing about what it buys. So when the request would lower any credential
-//! (stored level above the requested one) and no PIN is set, the daemon asks a dedicated
-//! question built only from its own storage ("Lower credential protection: N credential(s) for
-//! <rp>: 3 -> 1 (presence only)") after reading the credentials and before any write. A denial,
-//! timeout or prompt error refuses with no change (`OperationDenied` / `Other`). With
+//! token comes from one click on a "User Verification Required / Manage and delete passkeys"
+//! prompt that does not say which passkeys or what changes. So when the request would lower any
+//! credential (stored level above the requested one) and no PIN is set, the daemon asks a
+//! dedicated question built only from its own storage ("Lower credential protection: N
+//! credential(s) for <rp>: 3 -> 1 (presence only)") after reading the credentials and before any
+//! write. A denial, timeout or prompt error refuses with no change (`OperationDenied` /
+//! `Other`). With
 //! `PASSLESS_INTERACTION_MODE=automatic` the prompt layer would approve everything, so lowering
 //! without a PIN is refused outright (`NotAllowed`). Raising and unchanged levels need no extra
 //! prompt.
