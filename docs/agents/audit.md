@@ -62,7 +62,7 @@ missing between the first and the last record that the input tells of, in each c
 | `ALTERED` | A record does not match its hash, does not follow from the one before, or exists twice with different content. Losing lines does not cause this. |
 | `MISSING` | Records between others, or that the daemon reported as dropped, are not there, or not with all their parts. They were dropped by the daemon (it says how many of them it reported) or lost by the collector, or someone removed them: the lines alone cannot tell. The pod's files have them. |
 | `start` | The input begins after the chain's first record. Normal when the collector no longer keeps older lines. Not an error. |
-| `end` | If the last record is not the daemon's stop, the daemon still runs, or it was killed (as SIGTERM does), or its last lines are missing. **The lines cannot show that their tail is missing.** Compare the last sequence with `entry_count` of `passless agent-admin audit status` while the pod lives. Not an error. |
+| `end` | If the last record is not the daemon's stop, the daemon still runs, or it ended without recording its stop, or its last lines are missing. SIGTERM and Ctrl+C record it; SIGKILL, a second Ctrl+C or a stop that takes over 5 seconds may not. **The lines cannot show that their tail is missing.** Compare the last sequence with `entry_count` of `passless agent-admin audit status` while the pod lives. Not an error. |
 
 The hashes have no key. They show damage and careless changes, but whoever can write to the collector, or runs
 code as the daemon's user, can forge a chain. What they do add: a chain that was already collected exposes a
@@ -76,11 +76,11 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 8; readers accept every version
+Every record carries its schema version as `v`. This is version 9; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
 and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
 `headless` deny reason, version 7 `external_principal` and the `principal.launch` and
-`principal.exit` records, version 8 `browser_cookies.read`.
+`principal.exit` records, version 8 the `sync.*` records, version 9 `browser_cookies.read`.
 
 ## External principal
 
@@ -113,7 +113,7 @@ the same keys; keys that do not apply yet are `null`:
 | Identity | `session_id_hash`, `request_id`, `escalation_id`, `profile_id`, `mode`, `principal_relationship` |
 | Policy state | `revocation_epoch`, `grant_epoch`, `rule` (`exact` or `*`), `grant_source` (`config` or `granted`), `decision`, `evidence_source` (`agent` or absent) |
 | Request | `action`, `rp_id`, `origin`, `top_origin` (null on the proxy path), `cross_origin` |
-| Credential | `credential_ref`, `credential_scope` (`pinned`, `discovered`, `registration_pinned`; null before the candidates are chosen), `selection_rule` (the selector, or `session-account` when an account the agent chose decided it), `backend` (`local`, `pass`, `tpm`), `key_provider`, `counter_before`, `counter_after` |
+| Credential | `credential_ref`, `credential_scope` (`pinned`, `discovered`, `registration_pinned`; null before the candidates are chosen), `selection_rule` (the selector, or `session-account` when an account the agent chose decided it), `backend` (`local`, `pass`, `tpm`, `vault`), `key_provider`, `counter_before`, `counter_after` |
 | Approval | `approval_source` (schema 5): `ceremony` or `pre_request` for an operation that ran on an escalation approval or a pre-approval token, null when it ran on a rule or a grant |
 | Outcome | `result` (`success`, `replay_served`, `denied`, `aborted`, `revoked`, `timeout`, `busy`, `error`), `failure_class` |
 
@@ -124,9 +124,11 @@ reached through `*` behaves once the agent has registered there). See
 [Rules](rules.md#credential-selection).
 
 `counter_before` is the signature counter when the operation was reserved, and `counter_after` the one that
-was stored for the signature; if `result` is not `success`, it is used up. With a store that several daemons
-use ([Vault](../raa/vault.md)), the difference is more than one if another daemon signed in with the same
-passkey in between or shortly before.
+was stored for the signature; if `result` is not `success`, it is used up. By default the counter follows the
+clock: `counter_after` is the unix time in seconds, or one more than the stored counter if that is higher. So
+the difference does not say how many sign-ins there were. With `signature_counter = "increment"` it is one,
+or more if another daemon with the same store ([Vault](../raa/vault.md)) signed in with the passkey in between
+or shortly before. See [Signature counter](../SIGNATURE_COUNTER.md).
 
 A reservation and its terminal record share `request_id`. Evidence is always `agent`: agent-derived
 UP and UV are never recorded, or described, as human interaction.
@@ -183,7 +185,17 @@ either a record or part of a count. `suppressed` is null on every other record.
   `principal.launch` cannot be written is not started.
 - Browser sessions: `grant.request` and `grant.approve` (profile, principal, RP scope, TTL), and
   browser lease creation, expiry, revocation, exit and cleanup.
-- Cookies of a relayed browser (schema 8): `browser_cookies.read` each time the daemon is asked for the
+- Sync (schema 8), for the passkeys that a user's own passless copies into a profile's store: `sync.put`
+  (`result` = `created`, `updated`, `unchanged` or `unknown`), `sync.delete` (`deleted`, `missing` or
+  `unknown`) and `sync.refused` (why), each with `profile_id`, `rp_id` and `credential_ref`. The last two
+  are null if the request named no passkey. `external_principal` is whom the gateway named. `unknown`:
+  the store did not confirm the change, or the daemon stopped meanwhile, so it may have been carried
+  out; the client asks again, and the record of that request can then say `unchanged` or `missing`. A
+  request that changed nothing because the store does not answer, or because the profile has another one in
+  progress, writes no record. Of the same refusals of a profile within a minute only the first is recorded;
+  `suppressed` in the next record says how many followed it. That number is lost if the daemon stops. While
+  the audit cannot be written, the daemon changes nothing.
+- Cookies of a relayed browser (schema 9): `browser_cookies.read` each time the daemon is asked for the
   cookies of a site, which `passless_scrape` does in pipe mode ([Pipe mode](browser-tools.md#pipe-mode)).
   It has `principal_session_id_hash`, `profile_id`, `host` (null if the request held no web address) and
   `outcome`: `granted` (also when the browser had none), `refused` (by the site list, the rules or the

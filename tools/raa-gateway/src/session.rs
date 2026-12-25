@@ -9,7 +9,9 @@
 //! an environment reduced to [`WRAPPER_ENV`] and the operator's `pass_env` names.
 
 use crate::allowlist::{McpServer, error_response};
+use crate::files::restore_limit;
 use crate::handle::Handle;
+use crate::share::Share;
 use crate::token::Principal;
 
 use std::ffi::{OsStr, OsString};
@@ -124,6 +126,8 @@ impl Wrapper {
 pub enum BridgeError {
     /// The wrapper is gone (exited, closed its stdout or ended by the gateway).
     Lost,
+    /// The same after the request was written: it may have been carried out.
+    BrokeOff,
     /// A line from the wrapper exceeded the size bound while a response was awaited.
     TooLarge,
 }
@@ -176,7 +180,8 @@ impl Session {
             .prefix("raa-session-")
             .permissions(Permissions::from_mode(0o700))
             .tempdir()?;
-        let mut child = Command::new(&wrapper.program)
+        let mut command = Command::new(&wrapper.program);
+        command
             .args(wrapper.args(server, &principal.profile))
             .current_dir(workdir.path())
             .env_clear()
@@ -188,8 +193,9 @@ impl Session {
             // Own process group: a terminal Ctrl+C reaches the gateway, which ends the sessions,
             // and a forced end reaches everything the wrapper started in its group.
             .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        restore_limit(command.as_std_mut());
+        let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child
             .stdout
@@ -301,14 +307,22 @@ impl Session {
         self.write(message).await
     }
 
-    /// Send a request and wait for the response with the same `id`.
-    pub async fn request(&self, message: &Value, id: &Value) -> Result<Value, BridgeError> {
+    /// Send a request and wait for the response with the same `id`. The message, and its share of the `memory`, are
+    /// given back as soon as the server has it: a call that hangs does not keep them.
+    pub async fn request(
+        &self,
+        message: Value,
+        id: &Value,
+        memory: Option<Share>,
+    ) -> Result<Value, BridgeError> {
         let mut reader = self.turn.lock().await;
         if self.is_closed() {
             return Err(BridgeError::Lost);
         }
         self.touch();
-        self.write(message).await?;
+        // If this fails, the server has no whole line.
+        self.write(&message).await?;
+        drop((message, memory));
         let result = self.read_response(&mut reader, id).await;
         self.touch();
         result
@@ -332,7 +346,7 @@ impl Session {
         loop {
             buf.clear();
             match read_line(&mut reader.stdout, &mut buf, self.max_line).await {
-                Line::Eof => return Err(BridgeError::Lost),
+                Line::Eof => return Err(BridgeError::BrokeOff),
                 Line::Oversize => {
                     // One request is in flight, so this is almost certainly its response; it
                     // cannot be inspected (and filtered), so it is not returned.
@@ -396,9 +410,7 @@ impl Session {
     /// than it may take.
     pub async fn wait_gone(&self, grace: Duration) {
         let mut gone = self.gone.subscribe();
-        // For its standard input, its exit, SIGTERM and SIGKILL.
-        let limit = 2 * (grace + KILL_GRACE);
-        if tokio::time::timeout(limit, gone.wait_for(|gone| *gone))
+        if tokio::time::timeout(longest_end(grace), gone.wait_for(|gone| *gone))
             .await
             .is_err()
         {
@@ -432,6 +444,11 @@ impl Session {
             let _ = child.kill().await;
         }
     }
+}
+
+/// How long [`Session::shutdown`] may take: for the wrapper's standard input, its exit, SIGTERM and SIGKILL.
+pub fn longest_end(grace: Duration) -> Duration {
+    2 * (grace + KILL_GRACE)
 }
 
 /// Signal the wrapper's process group (its pid: it was started with `process_group(0)`). Only

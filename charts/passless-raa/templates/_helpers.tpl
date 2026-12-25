@@ -63,18 +63,46 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- $rules | default (list (dict "rpId" "*" "authenticate" "allow")) | toJson -}}
 {{- end }}
 
+{{/* The claim rules of every issuer as JSON. */}}
+{{- define "passless-raa.claimRules" -}}
+{{- $rules := .Values.oidc.rules | default list -}}
+{{- range .Values.workloadIdentity -}}
+{{- $rules = concat $rules .rules -}}
+{{- end -}}
+{{- $rules | toJson -}}
+{{- end }}
+
+{{/* A list of claim rules as [[oidc.rules]] of the issuer before it. */}}
+{{- define "passless-raa.claimRulesConfig" -}}
+{{- range . }}
+{{- $claims := list }}
+{{- range $claim, $values := .claims }}
+{{- $claims = append $claims (printf "%s = %s" (toJson $claim) (toJson $values)) }}
+{{- end }}
+
+[[oidc.rules]]
+claims = { {{ join ", " $claims }} }
+profile = {{ toJson .name }}
+shared = {{ .shared }}
+{{- with .server }}
+server = {{ toJson . }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{/*
-The profiles as JSON, each with a name and rules: one for each user, and one for each name in `oidc.rules`, where
+The profiles as JSON, each with a name and rules: one for each user, and one for each name in the claim rules, where
 several entries may lead to the same profile and one of them may have its rules.
 */}}
 {{- define "passless-raa.profiles" -}}
 {{- $profiles := .Values.users | default list -}}
 {{- $shared := list -}}
-{{- range $entry := .Values.oidc.rules -}}
+{{- $claimRules := include "passless-raa.claimRules" . | fromJsonArray -}}
+{{- range $entry := $claimRules -}}
 {{- if not (has $entry.name $shared) -}}
 {{- $shared = append $shared $entry.name -}}
 {{- $rules := list -}}
-{{- range $.Values.oidc.rules -}}
+{{- range $claimRules -}}
 {{- if and (eq .name $entry.name) .rules -}}
 {{- $rules = .rules -}}
 {{- end -}}
@@ -117,14 +145,54 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- if and $v.oidc.rules (not $v.oidc.enabled) -}}
 {{- fail "oidc.rules needs oidc.enabled" -}}
 {{- end -}}
+{{- if and $v.oidc.blocked (not $v.oidc.enabled) -}}
+{{- fail "oidc.blocked needs oidc.enabled" -}}
+{{- end -}}
 {{- if and $v.oidc.rules $v.vault.enabled -}}
 {{- fail "oidc.rules cannot be used with vault.enabled: a store in Vault belongs to one user, and the profile of a rule is shared" -}}
 {{- end -}}
+{{- if and $v.workloadIdentity $v.vault.enabled -}}
+{{- fail "workloadIdentity cannot be used with vault.enabled: a store in Vault belongs to one user, and the profile of a rule is shared" -}}
+{{- end -}}
+{{- $issuers := ternary (list $v.oidc) list $v.oidc.enabled -}}
+{{- $issuerNames := list -}}
+{{- $issuerUrls := list -}}
+{{- range concat $issuers $v.workloadIdentity -}}
+{{- if or (has .name $issuerNames) (has .issuer $issuerUrls) -}}
+{{- fail (printf "oidc and workloadIdentity: the name or the issuer of %q is listed twice" .name) -}}
+{{- end -}}
+{{- $issuerNames = append $issuerNames .name -}}
+{{- $issuerUrls = append $issuerUrls .issuer -}}
+{{- if eq (trimSuffix "/" .issuer) "https://token.actions.githubusercontent.com" -}}
+{{- $name := .name -}}
+{{- range $rule := .rules -}}
+{{- $owned := false -}}
+{{- range list "sub" "repository_id" "repository_owner_id" "repository" "repository_owner" -}}
+{{- if or (hasKey $rule.claims .) (hasKey $rule.claims (printf "/%s" .)) -}}{{- $owned = true -}}{{- end -}}
+{{- end -}}
+{{- if not $owned -}}
+{{- fail (printf "%s: a rule lets in the workflows of everyone on GitHub: it needs repository_id, or another claim that names the owner" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $v.workloadIdentity -}}
+{{- if eq .audience .issuer -}}
+{{- fail (printf "workloadIdentity: the audience of %q is its issuer, not this server" .name) -}}
+{{- end -}}
+{{- if has .audience (list "https://kubernetes.default.svc" "https://kubernetes.default.svc.cluster.local") -}}
+{{- fail (printf "workloadIdentity: the audience of %q is the Kubernetes API, not this server" .name) -}}
+{{- end -}}
+{{- end -}}
+{{- /* TOML gives such a table to the last [[oidc]] before it, whichever that is: it could block nobody. */ -}}
+{{- if and $v.workloadIdentity (hasSuffix "." (regexFind `(?m)^\s*\[\[\s*["']?oidc["']?\s*[.\]]` $v.gateway.extraConfig)) -}}
+{{- fail "gateway.extraConfig: with workloadIdentity it is not clear whose the [[oidc.users]] and [[oidc.rules]] there are: use the values `blocked` and `rules` of oidc and of each workloadIdentity" -}}
+{{- end -}}
 {{- $withRules := list -}}
-{{- range $v.oidc.rules -}}
+{{- range include "passless-raa.claimRules" . | fromJsonArray -}}
 {{- if .rules -}}
 {{- if has .name $withRules -}}
-{{- fail (printf "oidc.rules: more than one entry sets the rules of the profile %q. They belong to the profile: put them all in one entry" .name) -}}
+{{- fail (printf "claim rules: more than one entry sets the rules of the profile %q. They belong to the profile: put them all in one entry" .name) -}}
 {{- end -}}
 {{- $withRules = append $withRules .name -}}
 {{- end -}}
@@ -135,8 +203,25 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- if and $v.oidc.enabled (or (not $v.oidc.issuer) (not $v.oidc.audiences) (not $v.oidc.requiredScopes)) -}}
 {{- fail "oidc.enabled needs oidc.issuer, oidc.audiences and oidc.requiredScopes" -}}
 {{- end -}}
+{{- if and $v.oidc.soleAudience (ne (len $v.oidc.audiences) 1) -}}
+{{- fail "oidc.soleAudience needs exactly one of oidc.audiences, the name of this server" -}}
+{{- end -}}
+{{- if and $v.oidc.enabled $v.oidc.advertisedScopes (not $v.oidc.resource) -}}
+{{- fail "oidc.advertisedScopes needs oidc.resource: nothing is advertised without it" -}}
+{{- end -}}
 {{- if and $v.vault.enabled (or (not $v.oidc.enabled) (not $v.vault.address)) -}}
 {{- fail "vault.enabled needs vault.address and oidc.enabled: a user's access token opens their store" -}}
+{{- end -}}
+{{- if $v.sync.enabled -}}
+{{- if or (not $v.oidc.enabled) (not $v.sync.issuer) (not $v.sync.audiences) (not $v.sync.requiredScopes) -}}
+{{- fail "sync.enabled needs oidc.enabled, sync.issuer, sync.audiences and sync.requiredScopes" -}}
+{{- end -}}
+{{- if $v.pass.enabled -}}
+{{- fail "sync.enabled cannot be used with pass.enabled: git already brings the passkeys of a password store" -}}
+{{- end -}}
+{{- if and $v.vault.enabled (eq $v.vault.sync.role $v.vault.role) (eq ($v.vault.sync.authMount | default $v.vault.authMount) $v.vault.authMount) -}}
+{{- fail "vault.sync.role is vault.role: the sync needs a role of its own, which refuses the tokens of agents" -}}
+{{- end -}}
 {{- end -}}
 {{- if and $v.firecrawl.enabled (or (not $v.firecrawl.url) (not $v.firecrawl.sites)) -}}
 {{- fail "firecrawl.enabled needs firecrawl.url and firecrawl.sites" -}}
@@ -144,7 +229,7 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- $names := list -}}
 {{- $subjects := list -}}
 {{- range $profiles -}}
-{{- if has .name $names -}}{{- fail (printf "users and oidc.rules: %q is listed twice" .name) -}}{{- end -}}
+{{- if has .name $names -}}{{- fail (printf "users and claim rules: %q is listed twice" .name) -}}{{- end -}}
 {{- $names = append $names .name -}}
 {{- range concat $v.rules (.rules | default list) -}}
 {{- if and (eq .rpId "*") (eq (.register | default "deny") "allow") -}}
@@ -156,10 +241,14 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- if .subject -}}
 {{- if not $v.oidc.enabled -}}{{- fail (printf "users: %q has a subject, which needs oidc.enabled" .name) -}}{{- end -}}
 {{- if has .subject $subjects -}}{{- fail (printf "users: the subject of %q is listed twice" .name) -}}{{- end -}}
+{{- if has .subject ($v.oidc.blocked | default list) -}}{{- fail (printf "users: %q is also in oidc.blocked: remove one of the two" .name) -}}{{- end -}}
 {{- $subjects = append $subjects .subject -}}
 {{- else if $v.vault.enabled -}}
 {{- fail (printf "users: %q needs a subject: with vault.enabled, their access token opens their store" .name) -}}
 {{- end -}}
+{{- end -}}
+{{- if and $v.sync.enabled (not $subjects) -}}
+{{- fail "sync.enabled needs users with a subject: others have no store of their own" -}}
 {{- end -}}
 {{- if and $v.oidc.enabled (not $subjects) (not $v.oidc.rules) -}}
 {{- fail "oidc.enabled needs users with a subject, or oidc.rules" -}}
@@ -215,6 +304,14 @@ user_claim = {{ toJson $v.vault.userClaim }}
 {{- with $v.vault.namespace }}
 namespace = {{ toJson . }}
 {{- end }}
+{{- if $v.sync.enabled }}
+
+[agents.vault.sync]
+role = {{ toJson $v.vault.sync.role }}
+{{- with $v.vault.sync.authMount }}
+auth_mount = {{ toJson . }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- if $v.firecrawl.enabled }}
 
@@ -258,6 +355,11 @@ register = {{ .register | default "deny" | toJson }}
 {{- end }}
 {{- end }}
 
+{{/* What the gateway's port speaks, which is also the port's name: some proxies go by that. */}}
+{{- define "passless-raa.scheme" -}}
+{{ ternary "https" "http" (not (empty (.Values.gateway.tls).existingSecret)) }}
+{{- end }}
+
 {{/* gateway.toml. The top-level keys come before the tables. */}}
 {{- define "passless-raa.gatewayConfig" -}}
 {{- $v := .Values -}}
@@ -271,12 +373,39 @@ max_sessions = {{ int $v.gateway.maxSessions }}
 allowed_origins = {{ toJson $v.gateway.allowedOrigins }}
 trusted_proxies = {{ toJson $v.gateway.trustedProxies }}
 allow_private = {{ toJson $v.gateway.allowPrivate }}
+{{- range $v.workloadIdentity }}
+
+[[oidc]]
+name = {{ toJson .name }}
+issuer = {{ toJson .issuer }}
+audiences = [{{ toJson .audience }}]
+sole_audience = true
+{{- with .jwksUrl }}
+jwks_url = {{ toJson . }}
+{{- end }}
+{{- range .blocked }}
+
+[[oidc.users]]
+subject = {{ toJson . }}
+blocked = true
+{{- end }}
+{{- include "passless-raa.claimRulesConfig" .rules }}
+{{- end }}
 {{- if $v.oidc.enabled }}
 
 [[oidc]]
 name = {{ toJson $v.oidc.name }}
 issuer = {{ toJson $v.oidc.issuer }}
 audiences = {{ toJson $v.oidc.audiences }}
+{{- if $v.oidc.soleAudience }}
+sole_audience = true
+{{- end }}
+{{- with $v.oidc.resource }}
+resource = {{ toJson . }}
+{{- end }}
+{{- with $v.oidc.advertisedScopes }}
+advertised_scopes = {{ toJson . }}
+{{- end }}
 required_scopes = {{ toJson $v.oidc.requiredScopes }}
 {{- with $v.oidc.jwksUrl }}
 jwks_url = {{ toJson . }}
@@ -290,20 +419,24 @@ subject = {{ toJson .subject }}
 profile = {{ toJson .name }}
 {{- end }}
 {{- end }}
-{{- range .Values.oidc.rules }}
-{{- $claims := list }}
-{{- range $claim, $values := .claims }}
-{{- $claims = append $claims (printf "%s = %s" (toJson $claim) (toJson $values)) }}
-{{- end }}
+{{- range $v.oidc.blocked }}
 
-[[oidc.rules]]
-claims = { {{ join ", " $claims }} }
-profile = {{ toJson .name }}
-shared = {{ .shared }}
-{{- with .server }}
-server = {{ toJson . }}
+[[oidc.users]]
+subject = {{ toJson . }}
+blocked = true
 {{- end }}
+{{- include "passless-raa.claimRulesConfig" $v.oidc.rules }}
 {{- end }}
+{{- if $v.sync.enabled }}
+
+[sync]
+issuer = {{ toJson $v.sync.issuer }}
+audiences = {{ toJson $v.sync.audiences }}
+required_scopes = {{ toJson $v.sync.requiredScopes }}
+{{- with $v.sync.jwksUrl }}
+jwks_url = {{ toJson . }}
+{{- end }}
+users_of = {{ toJson $v.oidc.name }}
 {{- end }}
 {{- with $v.gateway.extraConfig }}
 

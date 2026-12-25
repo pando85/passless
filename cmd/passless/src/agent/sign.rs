@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use passless_core::agent::protocol::{
     SignAssertionRequest, SignAssertionResponse,
 };
 use passless_core::agent::{CredentialRef, ProfileId, RuleAction, RuleIdentity};
-use passless_core::config::SecurityConfig;
+use passless_core::config::{SecurityConfig, SignatureCounter};
 use passless_core::metrics::StorageOperation;
 
 use super::account_selection::AccountSelections;
@@ -33,7 +34,11 @@ use super::session::{
     ClaimGuard, ClaimRejection, JoinResult, ReplayKey, SessionInvalid, ceremony_deadline,
 };
 
-use crate::storage::CredentialStorage;
+use crate::storage::{
+    CANNOT_OPEN, CredentialFilter, CredentialStorage, for_each_readable, lowest_counter,
+    passed_over,
+};
+use crate::util::constant_time_eq;
 
 use soft_fido2::CredentialKeyProvider;
 
@@ -252,17 +257,6 @@ pub fn verify_origin_context(
 
 fn normalize_rp_id(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
-}
-
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = if a.len() > b.len() { a.len() } else { b.len() };
-    let mut diff: usize = a.len() ^ b.len();
-    for i in 0..max_len {
-        let ab = if i < a.len() { a[i] } else { 0 };
-        let bb = if i < b.len() { b[i] } else { 0 };
-        diff |= (ab ^ bb) as usize;
-    }
-    diff == 0
 }
 
 pub fn generate_bearer_token() -> Result<String, String> {
@@ -1515,50 +1509,134 @@ pub(crate) struct PermittedAccount {
     pub(crate) display_name: String,
 }
 
+/// What the store holds for one site, with what the caller keeps of each credential.
+struct SiteCredentials<T> {
+    found: Vec<(CredentialRef, T)>,
+    /// The credentials that are there but cannot be opened, with their IDs.
+    unreadable: Vec<(CredentialRef, Vec<u8>)>,
+    /// Whether the store told all that it holds.
+    read: soft_fido2::Result<()>,
+}
+
+impl<T> SiteCredentials<T> {
+    /// Only the credentials of `rp_id` are read: a whole-store walk would decrypt every credential under
+    /// the human locks (a GPG operation or a TPM unseal each). The storage indexes are keyed by the RP ID
+    /// as stored, which is what the browser sent (a lowercase hostname), and `rp_id` is trimmed and
+    /// lowercased.
+    fn read(
+        storage: &mut Box<dyn CredentialStorage>,
+        rp_id: &str,
+        mut keep: impl FnMut(soft_fido2::Credential) -> T,
+    ) -> Self {
+        let mut found = Vec::new();
+        let mut read = HashSet::new();
+        let filter = CredentialFilter::ByRp(rp_id.to_string());
+        let walked = for_each_readable(storage, filter, |credential| {
+            read.insert(credential.id.clone());
+            if credential.rp.id.eq_ignore_ascii_case(rp_id) {
+                let credential_ref = CredentialRef::with_default_domain(&credential.id);
+                found.push((credential_ref, keep(credential)));
+            }
+            ControlFlow::Continue(())
+        });
+        let unreadable = walked.and_then(|unreadable| match unreadable {
+            0 => Ok(Vec::new()),
+            _ => passed_over(storage, &read).ok_or(soft_fido2::Error::Other),
+        });
+        let (unreadable, read) = match unreadable {
+            Ok(unreadable) => (unreadable, Ok(())),
+            Err(e) => (Vec::new(), Err(e)),
+        };
+        Self {
+            found,
+            unreadable: unreadable
+                .into_iter()
+                .filter(|(site, _)| site.eq_ignore_ascii_case(rp_id))
+                .map(|(_, id)| (CredentialRef::with_default_domain(&id), id))
+                .collect(),
+            read,
+        }
+    }
+}
+
+impl CandidateSource {
+    /// Those of `stored` that a sign-in may use. A pinned set never falls back to discovery: a pin whose
+    /// credential is gone (or belongs to another RP) leaves fewer, possibly none (fail closed).
+    fn among<T>(&self, mut stored: Vec<(CredentialRef, T)>) -> Vec<(CredentialRef, T)> {
+        match self {
+            Self::Discovered => stored,
+            Self::Pinned(refs) | Self::RegistrationPinned(refs) => refs
+                .iter()
+                .filter_map(|pinned| {
+                    let at = stored.iter().position(|(found, _)| found == pinned)?;
+                    Some(stored.swap_remove(at))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The store could not tell which passkeys it holds.
+pub(crate) fn store_unavailable(rp_id: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        format!("the passkey store cannot be read, so the passkeys for {rp_id} are not known"),
+        RecommendedAction::Retry,
+    )
+}
+
+/// The passkeys that are asked for are stored, but cannot be opened.
+pub(crate) fn cannot_open(rp_id: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        format!(
+            "there is a passkey for {rp_id}, but it cannot be opened: it is damaged, or encrypted \
+             with a key that this daemon does not have"
+        ),
+        RecommendedAction::Abort,
+    )
+}
+
+/// What [`permitted_accounts`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PermittedAccounts {
+    pub(crate) accounts: Vec<PermittedAccount>,
+    /// Those that a sign-in could choose from if they could be opened.
+    pub(crate) unreadable: Vec<CredentialRef>,
+}
+
 /// The credentials a sign-in at `rp_id` may choose from: those of `source` that the store holds
 /// for the RP, narrowed by a `credential:<ref>` selection, as the sign path's candidate set before
 /// `allowCredentials`. Only this RP's credentials are read. The caller holds the backend
-/// operation lock and the storage lock.
+/// operation lock and the storage lock. An error is a store that cannot tell what it holds.
 pub(crate) fn permitted_accounts(
     storage: &mut Box<dyn CredentialStorage>,
     source: &CandidateSource,
     rp_id: &str,
     selection: &CredentialSelection,
-) -> Vec<PermittedAccount> {
-    let mut stored = Vec::new();
-    if let Ok(mut credential) =
-        storage.read_first(crate::storage::CredentialFilter::ByRp(rp_id.to_string()))
-    {
-        loop {
-            if credential.rp.id.eq_ignore_ascii_case(rp_id) {
-                stored.push(PermittedAccount {
-                    credential_ref: CredentialRef::with_default_domain(&credential.id),
-                    user_name: credential.user.name.clone().unwrap_or_default(),
-                    display_name: credential.user.display_name.clone().unwrap_or_default(),
-                });
-            }
-            match storage.read_next() {
-                Ok(next) => credential = next,
-                Err(_) => break,
-            }
-        }
-    }
-    let mut accounts: Vec<PermittedAccount> = match source {
-        CandidateSource::Discovered => stored,
-        CandidateSource::Pinned(refs) | CandidateSource::RegistrationPinned(refs) => refs
-            .iter()
-            .filter_map(|pinned| {
-                stored
-                    .iter()
-                    .find(|account| account.credential_ref == *pinned)
-                    .cloned()
-            })
-            .collect(),
+) -> soft_fido2::Result<PermittedAccounts> {
+    let stored = SiteCredentials::read(storage, rp_id, |credential| PermittedAccount {
+        credential_ref: CredentialRef::with_default_domain(&credential.id),
+        user_name: credential.user.name.unwrap_or_default(),
+        display_name: credential.user.display_name.unwrap_or_default(),
+    });
+    stored.read?;
+    let selected = |credential_ref: &CredentialRef| match selection {
+        CredentialSelection::Credential(pinned) => credential_ref == pinned,
+        _ => true,
     };
-    if let CredentialSelection::Credential(pinned) = selection {
-        accounts.retain(|account| account.credential_ref == *pinned);
-    }
-    accounts
+    let accounts = source.among(stored.found).into_iter();
+    let unreadable = source.among(stored.unreadable).into_iter();
+    Ok(PermittedAccounts {
+        accounts: accounts
+            .map(|(_, account)| account)
+            .filter(|account| selected(&account.credential_ref))
+            .collect(),
+        unreadable: unreadable
+            .map(|(credential_ref, _)| credential_ref)
+            .filter(selected)
+            .collect(),
+    })
 }
 
 impl SignHandler {
@@ -2119,103 +2197,98 @@ impl SignHandler {
         let _op_lock = lock_order::lock(&self.operation_lock, LockLevel::Operation);
         let mut storage = lock_order::lock(&self.credential_storage, LockLevel::Storage);
 
-        // What the storage could not tell. "Not found" is an answer.
-        let mut lookup = Ok(());
-        let mut found = |read: soft_fido2::Result<soft_fido2::Credential>| match read {
-            Ok(credential) => Some(credential),
-            Err(soft_fido2::Error::DoesNotExist) => None,
-            Err(e) => {
-                lookup = Err(e);
-                None
-            }
-        };
         let lookup_started = Instant::now();
+        let stored = SiteCredentials::read(&mut storage, normalized_rp, |credential| {
+            (credential.id, credential.created, credential.sign_count)
+        });
+        let metrics = self.audit_gate.metrics();
+        metrics.storage_took(
+            StorageOperation::Find,
+            &stored.read,
+            lookup_started.elapsed(),
+        );
 
-        let credential_scope = match source {
-            CandidateSource::Discovered => {
-                let mut discovered = Vec::new();
-                // Only this RP's credentials are read (review M-f): `ByRp` is how
-                // `resolve_credential` looks them up too. The storage indexes are keyed by the
-                // RP ID as stored, which is what the browser sent (a lowercase hostname), and
-                // `normalized_rp` is trimmed and lowercased, so a credential this finds is one
-                // `resolve_credential` finds. A whole-store walk would decrypt every credential
-                // under the human locks (a GPG operation or a TPM unseal each).
-                let mut next = found(storage.read_first(crate::storage::CredentialFilter::ByRp(
-                    normalized_rp.to_string(),
-                )));
-                while let Some(credential) = next {
-                    if credential.rp.id.eq_ignore_ascii_case(normalized_rp) {
-                        discovered.push(CredentialRef::with_default_domain(&credential.id));
-                    }
-                    next = found(storage.read_next());
-                }
-                discovered
-            }
-            // A pinned set never falls back to discovery: a pin whose credential is gone (or
-            // belongs to another RP) leaves fewer candidates, possibly none (fail closed).
-            CandidateSource::Pinned(refs) | CandidateSource::RegistrationPinned(refs) => refs,
-        };
-
-        let mut candidates = Vec::new();
         // The counter of every candidate as this selection read it (the operation lock is held, so
         // it cannot change before key use): the reservation's `counter_before` needs no second read.
         let mut counters_before = HashMap::new();
-        for credential_ref in &credential_scope {
-            let resolved = Self::resolve_credential(&mut storage, credential_ref, normalized_rp);
-            if let Some(credential) = found(resolved) {
-                let credential_id = credential.id.clone();
-                counters_before.insert(credential_id.clone(), credential.sign_count);
-                candidates.push((credential_id, credential_ref.clone(), credential.created));
-            }
-        }
-
-        let metrics = self.audit_gate.metrics();
-        metrics.storage_took(StorageOperation::Find, &lookup, lookup_started.elapsed());
-        // The credential that is missing may be the one the storage did not give.
-        let missing = |reason| match lookup {
-            Ok(()) => reason,
-            Err(_) => PolicyDenyReason::CredentialUnavailable,
+        let candidates = source.among(stored.found).into_iter();
+        let candidates = candidates
+            .map(|(credential_ref, (id, created, counter))| {
+                counters_before.insert(id.clone(), counter);
+                (id, credential_ref, created)
+            })
+            .collect();
+        // They are narrowed like the candidates, to tell a request that asks for one of them.
+        let unreadable = source.among(stored.unreadable).into_iter();
+        let unreadable = unreadable
+            .map(|(credential_ref, id)| (id, credential_ref, 0))
+            .collect();
+        // Why there is no candidate left. The one that is missing may be one that the storage did not
+        // give, or that cannot be opened: neither is "there is no passkey".
+        let none_left = |unreadable: &[_], reason, error| {
+            let unavailable = PolicyDenyReason::CredentialUnavailable;
+            let answer = match stored.read {
+                Err(_) => (unavailable, store_unavailable(normalized_rp)),
+                Ok(()) if !unreadable.is_empty() => (unavailable, cannot_open(normalized_rp)),
+                Ok(()) => (reason, error),
+            };
+            self.deny(target, answer)
         };
 
         // ADR 0014 section 10.1: pinning (`credential_refs`, then `credential:<ref>`) narrows the
         // candidate set first, and a non-empty `allowCredentials` chooses within that pinned set.
-        let candidates =
-            Self::narrow_candidates(candidates, &req.allow_credentials, &matched.selection);
+        let narrow = |all| Self::narrow_candidates(all, &req.allow_credentials, &matched.selection);
+        let candidates: Vec<_> = narrow(candidates);
+        let unreadable = narrow(unreadable);
         if candidates.is_empty() && !req.allow_credentials.is_empty() {
-            self.record_policy_deny(target, missing(PolicyDenyReason::AllowCredentialsMismatch));
-            return Err(ProtocolError::new(
-                ErrorCode::Forbidden,
-                "allowCredentials does not contain a permitted credential",
-                RecommendedAction::FixRequest,
+            return Err(none_left(
+                &unreadable,
+                PolicyDenyReason::AllowCredentialsMismatch,
+                ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    "allowCredentials does not contain a permitted credential",
+                    RecommendedAction::FixRequest,
+                ),
             ));
         }
 
         // The session's account choice narrows last, after the pins and `allowCredentials`: it
         // never adds a credential. None left is a deny like an `allowCredentials` mismatch.
-        let candidates = match &session_account {
+        let (candidates, unreadable) = match &session_account {
             Some(chosen) => {
                 let narrowed = Self::narrow_to_account(candidates, chosen);
+                let unreadable = Self::narrow_to_account(unreadable, chosen);
                 if narrowed.is_empty() {
-                    self.record_policy_deny(target, missing(PolicyDenyReason::CredentialNotMatch));
-                    return Err(ProtocolError::new(
-                        ErrorCode::Forbidden,
-                        "the account selected for this session is not a permitted credential \
-                         for this request",
-                        RecommendedAction::FixRequest,
+                    return Err(none_left(
+                        &unreadable,
+                        PolicyDenyReason::CredentialNotMatch,
+                        ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            "the account selected for this session is not a permitted credential \
+                             for this request",
+                            RecommendedAction::FixRequest,
+                        ),
                     ));
                 }
-                narrowed
+                (narrowed, unreadable)
             }
-            None => candidates,
+            None => (candidates, unreadable),
         };
 
-        let none_left = candidates.is_empty();
-        let cred_id =
-            Self::select_credential(candidates, &matched.selection).inspect_err(|_| {
-                let reason = PolicyDenyReason::CredentialNotMatch;
-                let reason = if none_left { missing(reason) } else { reason };
-                self.record_policy_deny(target, reason);
-            })?;
+        // Which one to use may depend on those that the storage did not give, unless the request, the
+        // rule or the session names the one it wants.
+        let named = !req.allow_credentials.is_empty()
+            || session_account.is_some()
+            || matches!(matched.selection, CredentialSelection::Credential(_));
+        let empty = candidates.is_empty() || (stored.read.is_err() && !named);
+        let selected = match empty {
+            true => Self::select_credential(Vec::new(), &matched.selection),
+            false => Self::select_credential(candidates, &matched.selection),
+        };
+        let cred_id = selected.map_err(|error| match empty {
+            true => none_left(&unreadable, PolicyDenyReason::CredentialNotMatch, error),
+            false => self.deny(target, (PolicyDenyReason::CredentialNotMatch, error)),
+        })?;
 
         // 8. Durable audit reservation before key use (invariant 16). From here every exit path
         //    ends in the ceremony's terminal record (`CeremonyAudit::conclude`), carrying the
@@ -2237,13 +2310,17 @@ impl SignHandler {
         target.audit.reserve(target)?;
 
         let read = metrics.storage(StorageOperation::Read, || storage.read(&cred_id));
-        let cred = read.map_err(|_| {
+        let cred = read.map_err(|e| {
             target.audit.fail(PolicyDenyReason::CredentialUnavailable);
-            ProtocolError::new(
-                ErrorCode::NotFound,
-                "credential not found in storage",
-                RecommendedAction::FixRequest,
-            )
+            match e {
+                soft_fido2::Error::DoesNotExist => ProtocolError::new(
+                    ErrorCode::NotFound,
+                    "credential not found in storage",
+                    RecommendedAction::FixRequest,
+                ),
+                CANNOT_OPEN => cannot_open(normalized_rp),
+                _ => store_unavailable(normalized_rp),
+            }
         })?;
 
         // credProtect against the agent evidence (ADR 0014 sections 7 and 10.2, invariant 15).
@@ -2274,12 +2351,13 @@ impl SignHandler {
         // 10. Key use: persist the counter, release storage, then sign. The browser lease is
         //     activated by the caller after the operation lock is released (review H1).
         //     The store chooses the counter: another writer may have counted since `cred` was read.
-        let new_sign_count = if self.security_config.constant_signature_counter
-            || !cred.discoverable
-        {
+        let mode = self.security_config.signature_counter_mode();
+        let new_sign_count = if mode == SignatureCounter::Constant || !cred.discoverable {
             0
         } else {
-            let counted = metrics.storage(StorageOperation::Count, || storage.next_counter(&cred));
+            let counted = metrics.storage(StorageOperation::Count, || {
+                storage.next_counter(&cred, lowest_counter(mode))
+            });
             counted.map_err(|_| {
                 self.record_policy_deny(target, PolicyDenyReason::CounterPersistenceFailure);
                 ProtocolError::new(
@@ -2473,20 +2551,6 @@ impl SignHandler {
                 Ok(candidates.remove(0).0)
             }
         }
-    }
-
-    /// The credential of `rp_id` that `cred_ref` names.
-    fn resolve_credential(
-        storage: &mut Box<dyn CredentialStorage>,
-        cred_ref: &CredentialRef,
-        rp_id: &str,
-    ) -> soft_fido2::Result<soft_fido2::Credential> {
-        let mut credential =
-            storage.read_first(crate::storage::CredentialFilter::ByRp(rp_id.to_string()))?;
-        while CredentialRef::with_default_domain(&credential.id) != *cred_ref {
-            credential = storage.read_next()?;
-        }
-        Ok(credential)
     }
 }
 
@@ -2862,35 +2926,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_constant_time_eq_equal() {
-        assert!(constant_time_eq(b"hello", b"hello"));
-    }
-
-    #[test]
-    fn test_constant_time_eq_not_equal() {
-        assert!(!constant_time_eq(b"hello", b"world"));
-    }
-
-    #[test]
-    fn test_constant_time_eq_different_length() {
-        assert!(!constant_time_eq(b"hello", b"hell"));
-    }
-
-    #[test]
-    fn test_constant_time_eq_43_vs_299_bytes() {
-        let a = vec![0u8; 43];
-        let b = vec![0u8; 299];
-        assert!(!constant_time_eq(&a, &b));
-    }
-
-    #[test]
-    fn test_constant_time_eq_empty_nonempty() {
-        assert!(!constant_time_eq(b"", b"x"));
-        assert!(!constant_time_eq(b"x", b""));
-        assert!(constant_time_eq(b"", b""));
-    }
-
-    #[test]
     fn test_generate_bearer_token_entropy() {
         let token = generate_bearer_token().unwrap();
         let decoded = b64u_decode(&token).unwrap();
@@ -3224,7 +3259,7 @@ pub(crate) mod tests {
             AgentConfig, AgentMode, AgentProfileConfig, AgentRpRule, BrowserScope,
             CredentialSelection, GrantSource,
         };
-        use passless_core::config::SecurityConfig;
+        use passless_core::config::{SecurityConfig, SignatureCounter};
         use soft_fido2::{
             CredentialBackupState, CredentialKey, CredentialKeyError, CredentialKeyProviderId,
             GeneratedCredentialKey, RelyingParty, SoftwareCredentialKeyProvider, User,
@@ -3423,9 +3458,11 @@ pub(crate) mod tests {
             fn next_counter(
                 &mut self,
                 credential: &soft_fido2::Credential,
+                at_least: u32,
             ) -> soft_fido2::Result<u32> {
                 let mut updated = credential.clone();
                 updated.sign_count += self.taken.load(Ordering::Acquire) + 1;
+                updated.sign_count = updated.sign_count.max(at_least);
                 self.write(crate::storage::credential_ref(&updated))?;
                 Ok(updated.sign_count)
             }
@@ -3625,6 +3662,7 @@ pub(crate) mod tests {
                     encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
+                    signature_counter: Some(SignatureCounter::Increment),
                     constant_signature_counter: constant_counter,
                     enable_p384: false,
                     enable_ml_dsa: false,
@@ -4048,12 +4086,14 @@ pub(crate) mod tests {
         use crate::agent::granted_rules::GrantedRulesStore;
         use crate::agent::identity;
         use crate::agent::policy_engine::PolicyRuntime;
+        use crate::agent::register::tests::register_with_backup;
         use crate::storage::CredentialStorage;
+        use crate::storage::tests::{BOTH_ORDERS, Damaged};
 
         use passless_core::agent::{
             AgentProfileConfig, AgentRpRule, CredentialSelection, GrantSource,
         };
-        use passless_core::config::SecurityConfig;
+        use passless_core::config::{SecurityConfig, SignatureCounter};
         use passless_core::metrics::{CeremonyAction, OperationResult, StorageResult};
 
         use soft_fido2::{
@@ -4302,6 +4342,7 @@ pub(crate) mod tests {
                     encryption_previous_key_file: String::new(),
                     check_mlock: false,
                     disable_core_dumps: false,
+                    signature_counter: Some(SignatureCounter::Increment),
                     constant_signature_counter: true,
                     enable_p384: false,
                     enable_ml_dsa: false,
@@ -4453,6 +4494,126 @@ pub(crate) mod tests {
                     super::b64u_decode(&resp.credential_id_b64u).unwrap()
                 }
                 _ => panic!("expected SignAssertionResult"),
+            }
+        }
+
+        /// The fixture with the credentials `ids` of `example.com`, of which `unreadable` cannot be opened.
+        fn damaged(ids: &[u8], unreadable: &[u8], pinned: bool) -> AuditTestFixture {
+            let f = AuditTestFixture::from_spec(FixtureSpec {
+                credentials: ids
+                    .iter()
+                    .map(|id| StoredCred {
+                        id: vec![*id; 4],
+                        rp_id: "example.com",
+                        created: 0,
+                    })
+                    .collect(),
+                dynamic_grant: !pinned,
+                ..FixtureSpec::new(vec![allow_rule("example.com")], vec!["example.com"])
+            });
+            *f.storage.lock().unwrap() = Box::new(Damaged::with(ids, unreadable));
+            f
+        }
+
+        fn signs(f: &AuditTestFixture, allowed: &[u8]) -> Result<PrincipalResponse, ProtocolError> {
+            let mut request = f.make_req();
+            request.allow_credentials = allowed.iter().map(|id| b64u_encode(&[*id; 4])).collect();
+            f.make_handler().sign(&f.make_ctx(), &request)
+        }
+
+        fn assert_unavailable(
+            f: &AuditTestFixture,
+            result: Result<PrincipalResponse, ProtocolError>,
+            message: &str,
+        ) {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(error.message.contains(message), "{}", error.message);
+            let (kind, reason) = f.policy_records().pop().unwrap();
+            assert_eq!(kind, "policy.deny");
+            assert_eq!(reason.as_deref(), Some("credential_unavailable"));
+            assert_eq!(f.key_provider.sign_calls(), 0);
+        }
+
+        #[test]
+        fn a_passkey_that_cannot_be_opened_does_not_hide_the_others() {
+            for pinned in [false, true] {
+                for ids in BOTH_ORDERS {
+                    let f = damaged(ids, &[1], pinned);
+                    assert_eq!(
+                        signed_credential(signs(&f, &[])),
+                        [2; 4],
+                        "{pinned} {ids:?}"
+                    );
+                    assert_eq!(signed_credential(signs(&f, &[2])), [2; 4]);
+                    assert_eq!(signed_credential(signs(&f, &[1, 2])), [2; 4]);
+                }
+            }
+        }
+
+        #[test]
+        fn a_sign_in_tells_that_its_passkey_cannot_be_opened() {
+            for pinned in [false, true] {
+                for ids in BOTH_ORDERS {
+                    // Named by its ID: no other one is used.
+                    let f = damaged(ids, &[1], pinned);
+                    assert_unavailable(&f, signs(&f, &[1]), "cannot be opened");
+                    // All of them.
+                    let f = damaged(ids, &[1, 2], pinned);
+                    assert_unavailable(&f, signs(&f, &[]), "cannot be opened");
+                    // One that is not there at all stays that.
+                    let error = signs(&f, &[3]).unwrap_err();
+                    assert_eq!(error.code, ErrorCode::Forbidden);
+                }
+            }
+        }
+
+        #[test]
+        fn a_store_that_does_not_answer_is_not_one_without_passkeys() {
+            for answers in [0, 1, 2] {
+                let f = damaged(&[1, 2, 3, 4], &[1], false);
+                let mut store = Damaged::with(&[1, 2, 3, 4], &[1]);
+                store.answers = answers;
+                let reads = store.reads.clone();
+                *f.storage.lock().unwrap() = Box::new(store);
+                assert_unavailable(&f, signs(&f, &[]), "cannot be read");
+                assert_eq!(reads.load(Ordering::Acquire), answers + 1);
+            }
+        }
+
+        #[test]
+        fn the_accounts_of_a_site_are_told_without_those_that_cannot_be_opened() {
+            let accounts =
+                |store: Damaged, source: &CandidateSource, selection: &CredentialSelection| {
+                    let mut store: Box<dyn CredentialStorage> = Box::new(store);
+                    permitted_accounts(&mut store, source, "example.com", selection)
+                };
+            let single = &CredentialSelection::Single;
+            let (one, two) = (cred_ref_of(&[1; 4]), cred_ref_of(&[2; 4]));
+            for ids in BOTH_ORDERS {
+                for source in [
+                    CandidateSource::Discovered,
+                    CandidateSource::Pinned(vec![one.clone(), two.clone()]),
+                ] {
+                    let found = accounts(Damaged::with(ids, &[1]), &source, single).unwrap();
+                    assert_eq!(found.accounts.len(), 1);
+                    assert_eq!(found.accounts[0].credential_ref, two);
+                    assert_eq!(found.unreadable, std::slice::from_ref(&one));
+                }
+                // One that the profile may not use, or did not select, is not told.
+                let other = CandidateSource::Pinned(vec![two.clone()]);
+                let found = accounts(Damaged::with(ids, &[1]), &other, single).unwrap();
+                assert!(found.unreadable.is_empty());
+                let selected = CredentialSelection::Credential(two.clone());
+                let source = CandidateSource::Discovered;
+                let found = accounts(Damaged::with(ids, &[1]), &source, &selected).unwrap();
+                assert!(found.unreadable.is_empty());
+                assert_eq!(found.accounts.len(), 1);
+            }
+            for answers in [0, 1, 2] {
+                let mut store = Damaged::with(&[1, 2, 3], &[1]);
+                store.answers = answers;
+                assert!(accounts(store, &CandidateSource::Discovered, single).is_err());
             }
         }
 
@@ -7043,6 +7204,100 @@ pub(crate) mod tests {
                 records_of_kind(&events, "policy.deny").is_empty(),
                 "a success writes no refusal"
             );
+        }
+
+        #[test]
+        fn an_agent_signs_the_clock_unless_the_counter_is_constant() {
+            let clock = crate::storage::test_clock::Clock::at(5_000);
+            let mut f = AuditTestFixture::default_allow();
+            f.security_config.signature_counter = None;
+            for (now, constant, expected) in [
+                (5_000, false, 5_000u32),
+                (5_000, false, 5_001),
+                (100, false, 5_002),
+                (6_000, false, 6_000),
+                (7_000, true, 0),
+            ] {
+                clock.set(now);
+                f.security_config.constant_signature_counter = constant;
+                let writes = get_write_counting_storage(&f.storage).writes();
+                let response = f.make_handler().sign(&f.make_ctx(), &f.make_req()).unwrap();
+                let PrincipalResponse::SignAssertionResult(response) = response else {
+                    panic!("expected SignAssertionResult");
+                };
+                let auth_data = super::b64u_decode(&response.authenticator_data_b64u).unwrap();
+                assert_eq!(auth_data[33..37], expected.to_be_bytes());
+                let written = get_write_counting_storage(&f.storage).writes() - writes;
+                assert_eq!(written, u64::from(!constant));
+            }
+            let events = read_audit_events(&f.audit_dir);
+            let counters: Vec<_> = records_of_kind(&events, "operation.terminal")
+                .iter()
+                .map(|r| [&r["counter_before"], &r["counter_after"]].map(|c| c.as_u64().unwrap()))
+                .collect();
+            assert_eq!(
+                counters,
+                [
+                    [0, 5_000],
+                    [5_000, 5_001],
+                    [5_001, 5_002],
+                    [5_002, 6_000],
+                    [6_000, 0]
+                ]
+            );
+        }
+
+        #[test]
+        fn a_passkey_keeps_the_backup_flags_of_its_registration() {
+            for enabled in [false, true] {
+                let provider = Arc::new(SoftwareCredentialKeyProvider);
+                let (registered, storage) = register_with_backup(provider, enabled);
+                assert_eq!(registered & 0x18, if enabled { 0x08 } else { 0 });
+
+                let mut f = AuditTestFixture::from_spec(FixtureSpec {
+                    dynamic_grant: true,
+                    ..FixtureSpec::new(vec![allow_rule(ANY_RP_ID)], vec!["*"])
+                });
+                f.storage = storage;
+                for setting_later in [enabled, !enabled] {
+                    f.security_config.enable_credential_backup = setting_later;
+                    let response = f.make_handler().sign(&f.make_ctx(), &f.make_req()).unwrap();
+                    let PrincipalResponse::SignAssertionResult(response) = response else {
+                        panic!("expected SignAssertionResult");
+                    };
+                    let signed = super::b64u_decode(&response.authenticator_data_b64u).unwrap()[32];
+                    assert_eq!(signed & 0x18, registered & 0x18, "enabled: {enabled}");
+                }
+            }
+        }
+
+        #[test]
+        fn an_agent_signs_in_with_a_passkey_from_sync() {
+            let _clock = crate::storage::test_clock::Clock::at(5_000);
+            let mut f = AuditTestFixture::default_allow();
+            f.security_config.signature_counter = None;
+            f.security_config.constant_signature_counter = false;
+            let (private, public) = soft_fido2_crypto::ecdsa::generate_keypair();
+            let mut passkey = f.storage.lock().unwrap().read(&[1; 32]).unwrap();
+            passkey.key = soft_fido2::CredentialKey::software(soft_fido2_ctap::SecBytes::new(
+                private.to_vec(),
+            ));
+            passkey.sign_count = 4_000;
+            let (_dir, storage) = crate::agent::sync::tests::synced(&passkey);
+            f.storage = Arc::new(Mutex::new(storage));
+
+            let response = f.make_handler().sign(&f.make_ctx(), &f.make_req()).unwrap();
+            let PrincipalResponse::SignAssertionResult(response) = response else {
+                panic!("expected SignAssertionResult");
+            };
+            let part = |text: &str| super::b64u_decode(text).unwrap();
+            assert_eq!(part(&response.credential_id_b64u), passkey.id);
+            assert_eq!(part(&response.user_handle_b64u), passkey.user.id);
+            let mut signed = part(&response.authenticator_data_b64u);
+            assert_eq!(signed[33..37], 5_000u32.to_be_bytes());
+            signed.extend(Sha256::digest(part(&response.client_data_json_b64u)));
+            soft_fido2_crypto::ecdsa::verify(&public, &signed, &part(&response.signature_b64u))
+                .unwrap();
         }
 
         #[test]

@@ -27,6 +27,18 @@ tests:
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."alice".storage.vault\]'}
       - matchRegex: {path: 'data["config.toml"]', pattern: 'namespace = "agents"'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: 'storage.local'}
+  - it: Advertises the identity provider and accepts one audience alone only when asked to
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [raa], requiredScopes: [s]}
+      users: [{name: alice, subject: a}]
+    asserts:
+      - notMatchRegex: {path: 'data["gateway.toml"]', pattern: 'resource|sole_audience|advertised'}
+  - it: Advertises the identity provider and accepts one audience alone
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [raa], requiredScopes: [s], soleAudience: true, resource: "https://raa.example/mcp", advertisedScopes: ["api://raa/s"]}
+      users: [{name: alice, subject: a}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'audiences = \["raa"\]\nsole_audience = true\nresource = "https://raa.example/mcp"\nadvertised_scopes = \["api://raa/s"\]\nrequired_scopes'}
   - it: Maps claims to a shared profile, after the users
     set:
       oidc:
@@ -65,6 +77,42 @@ tests:
       - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)\[agents.profiles."team"\]\n.*\[agents.profiles."team"\]\n'}
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."team".rules\]\]\nrp_id = "a.example"\nauthenticate = "allow"\n'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)rp_id = .*rp_id = '}
+  - it: Maps workloads to shared profiles, and blocks at the provider that is named
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], blocked: [m, n], rules: [{name: team, claims: {role: staff}, shared: true}]}
+      # A provider of its own there is clear.
+      gateway.extraConfig: "[[oidc]]\nname = \"x\"\n[[oidc.users]]\nsubject = \"y\""
+      workloadIdentity:
+        - name: cluster
+          issuer: https://kubernetes.default.svc.cluster.local
+          audience: https://raa.example/mcp
+          blocked: ["system:serviceaccount:agents:old"]
+          rules: [{name: agents, claims: {/kubernetes.io/namespace: agents}, shared: true, rules: [{rpId: a.example, authenticate: allow}]}]
+        - name: ci
+          issuer: https://token.actions.githubusercontent.com
+          audience: raa
+          jwksUrl: https://keys.example
+          rules:
+            - {name: agents, claims: {repository_id: "123", ref: refs/heads/main}, shared: true, server: chrome-devtools}
+      users: [{name: alice, subject: a}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\n\n\[\[oidc\]\]\nname = "cluster"\nissuer = "https://kubernetes.default.svc.cluster.local"\naudiences = \["https://raa.example/mcp"\]\nsole_audience = true\n\n\[\[oidc.users\]\]\nsubject = "system:serviceaccount:agents:old"\nblocked = true\n\n\[\[oidc.rules\]\]\nclaims = \{ "/kubernetes.io/namespace" = "agents" \}\nprofile = "agents"\nshared = true\n\n\[\[oidc\]\]\nname = "ci"\nissuer = "https://token.actions.githubusercontent.com"\naudiences = \["raa"\]\nsole_audience = true\njwks_url = "https://keys.example"\n\n\[\[oidc.rules\]\]\nclaims = \{ "ref" = "refs/heads/main", "repository_id" = "123" \}\nprofile = "agents"\nshared = true\nserver = "chrome-devtools"\n\n\[\[oidc\]\]\nname = "idp"\n'}
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'subject = "a"\nprofile = "alice"\n\n\[\[oidc.users\]\]\nsubject = "m"\nblocked = true\n\n\[\[oidc.users\]\]\nsubject = "n"\nblocked = true\n\n\[\[oidc.rules\]\]\nclaims = \{ "role" = "staff" \}'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."agents".rules\]\]\nrp_id = "a.example"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)\[agents.profiles."agents"\]\n.*\[agents.profiles."agents"\]\n'}
+  - it: Accepts a comment about the tables that it refuses
+    set:
+      users: []
+      gateway.extraConfig: "# not here: [[oidc.users]]\n[backoff]\nafter = 1"
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\n# not here: \[\[oidc.users\]\]\n\[backoff\]\n'}
+  - it: Needs neither users nor their provider beside workloads
+    set:
+      users: []
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: "system:serviceaccount:a:b"}, shared: true}]}]
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."agents"\]\n'}
   - it: Needs no users beside claim rules
     set:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true}]}
@@ -127,3 +175,22 @@ tests:
       gateway.allowPrivate: [10.20.0.0/16, wiki.corp.example]
     asserts:
       - matchRegex: {path: 'data["gateway.toml"]', pattern: 'allow_private = \["10.20.0.0/16","wiki.corp.example"\]'}
+  - it: Lets the users send passkeys only when asked to
+    values: [values/all.yaml]
+    set: {sync.enabled: false}
+    asserts:
+      - notMatchRegex: {path: 'data["gateway.toml"]', pattern: 'sync'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: 'sync'}
+  - it: Lets the users of the identity provider send passkeys, through a login of its own in Vault
+    values: [values/all.yaml]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\n\n\[sync\]\nissuer = "https://idp.example/oauth2/openid/passless-sync"\naudiences = \["passless-sync"\]\nrequired_scopes = \["passless_sync"\]\nusers_of = "kanidm"\n?$'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\n\n\[agents.vault.sync\]\nrole = "passless-sync"\nauth_mount = "jwt-sync"\n\n'}
+  - it: Lets them send passkeys to the volume, with the same issuer
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync], jwksUrl: "https://idp.example/keys"}
+      users: [{name: alice, subject: a}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'jwks_url = "https://idp.example/keys"\nusers_of = "idp"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: 'sync'}

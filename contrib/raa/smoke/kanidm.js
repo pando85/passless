@@ -3,7 +3,8 @@
 // users, the group and the OAuth2 client, and logs users in with the authorization code flow and PKCE, as
 // an MCP client does.
 //
-//   node kanidm.js setup   prints {"<user>": {"password", "sub"}} for alice, bob, carol and mallory
+//   node kanidm.js setup        prints {"<user>": {"password", "sub"}} for alice, bob, carol and mallory
+//   node kanidm.js block USER   the account expires now, and with it the user's logins; `unblock` undoes it
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -16,6 +17,8 @@ const PORT = process.env.KANIDM_PORT;
 const EXEC = process.env.KANIDM_EXEC;            // for the setup, e.g. docker exec NAME
 const CA = fs.readFileSync(process.env.KANIDM_CA);
 const CLIENT = 'mcp';
+const SYNC_CLIENT = 'passless-sync';             // docs/raa/sync-server.md
+const SYNC_CLIENT_SCOPE = 'passless_sync';
 const REDIRECT = 'http://localhost:9999/callback';
 
 function request(method, path, { token, body, form, headers = {} } = {}) {
@@ -89,6 +92,11 @@ async function setup() {
     name: [CLIENT], displayname: ['MCP gateway'],
     oauth2_rs_origin_landing: ['http://localhost:9999/'], oauth2_allow_localhost_redirect: ['true'],
   } } });
+  await api('POST', '/v1/oauth2/_public', { token, body: { attrs: {
+    name: [SYNC_CLIENT], displayname: ['Passless sync'],
+    oauth2_rs_origin_landing: ['https://raa.test/'], oauth2_allow_localhost_redirect: ['true'],
+  } } });
+  await api('POST', `/v1/oauth2/${SYNC_CLIENT}/_scopemap/passless_users`, { token, body: [SYNC_CLIENT_SCOPE] });
   await api('POST', `/v1/oauth2/${CLIENT}/_attr/oauth2_rs_origin`, { token, body: [REDIRECT] });
   await api('POST', `/v1/oauth2/${CLIENT}/_scopemap/idm_all_persons`, { token, body: ['openid'] });
   await api('POST', `/v1/oauth2/${CLIENT}/_scopemap/passless_users`, { token, body: ['openid', 'mcp_passless'] });
@@ -100,14 +108,38 @@ async function setup() {
   return users;
 }
 
-/** The token response of a new login; throws when Kanidm refuses the scopes. */
-async function accessToken(username, password, scope = 'openid mcp_passless') {
+async function block(name, blocked) {
+  const token = await logIn('idm_admin', resetPassword('idm_admin'));
+  const path = `/v1/person/${name}/_attr/account_expire`;
+  await (blocked ? api('PUT', path, { token, body: [new Date().toISOString()] }) : api('DELETE', path, { token }));
+}
+
+/**
+ * The metadata of the authorization server `issuer`, at the first place that has it: where MCP clients look, in their
+ * order.
+ */
+async function serverMetadata(issuer) {
+  const { origin, pathname } = new URL(issuer);
+  if (origin !== `https://${HOST}`) throw new Error(`${issuer} is not this Kanidm`);
+  for (const path of [
+    `/.well-known/oauth-authorization-server${pathname}`,
+    `/.well-known/openid-configuration${pathname}`,
+    `${pathname}/.well-known/openid-configuration`,
+  ]) {
+    const { status, body } = await request('GET', path);
+    if (status === 200 && body.issuer === issuer) return body;
+  }
+  throw new Error(`no metadata of ${issuer}`);
+}
+
+/** The token response of a new login; throws when Kanidm refuses the scopes. `resource`: as MCP clients send it. */
+async function accessToken(username, password, scope = 'openid mcp_passless', resource = undefined, client = CLIENT) {
   const token = await logIn(username, password);
   const verifier = crypto.randomBytes(32).toString('base64url');
   const query = new URLSearchParams({
-    response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT, scope, state: 'state',
+    response_type: 'code', client_id: client, redirect_uri: REDIRECT, scope, state: 'state',
     code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'),
-    code_challenge_method: 'S256',
+    code_challenge_method: 'S256', ...(resource && { resource }),
   });
   let res = await request('GET', `/oauth2/authorise?${query}`, { token });
   if (res.body && res.body.ConsentRequested) {
@@ -117,18 +149,24 @@ async function accessToken(username, password, scope = 'openid mcp_passless') {
   const code = res.headers.location && new URL(res.headers.location).searchParams.get('code');
   if (!code) throw new Error(`Kanidm: ${username} is refused (${res.status})`);
   return api('POST', '/oauth2/token', { form: {
-    grant_type: 'authorization_code', code, redirect_uri: REDIRECT, client_id: CLIENT, code_verifier: verifier,
+    grant_type: 'authorization_code', code, redirect_uri: REDIRECT, client_id: client, code_verifier: verifier,
+    ...(resource && { resource }),
   } });
 }
+
+/** As the user's passless gets it for the sync. */
+const syncToken = (username, password) => accessToken(username, password, SYNC_CLIENT_SCOPE, undefined, SYNC_CLIENT);
 
 const refresh = refreshToken => api('POST', '/oauth2/token', {
   form: { grant_type: 'refresh_token', refresh_token: refreshToken, client_id: CLIENT },
 });
 
-module.exports = { accessToken, refresh };
+module.exports = { accessToken, refresh, serverMetadata, syncToken };
 
 if (require.main === module) {
-  setup().then(users => console.log(JSON.stringify(users)), err => {
+  const [command, name] = process.argv.slice(2);
+  const work = command === 'setup' ? setup().then(users => console.log(JSON.stringify(users))) : block(name, command === 'block');
+  work.catch(err => {
     console.error(err.message);
     process.exit(1);
   });

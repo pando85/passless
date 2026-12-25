@@ -1,6 +1,9 @@
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{Data, DeriveInput, Expr, Fields, Lit, Meta, Type, parse_macro_input};
+use syn::{
+    Data, DeriveInput, Expr, Fields, GenericArgument, Lit, Meta, PathArguments, Type,
+    parse_macro_input,
+};
 
 /// Extract doc comments from attributes
 fn extract_doc(attrs: &[syn::Attribute]) -> String {
@@ -44,6 +47,18 @@ fn is_option_type(ty: &Type) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a type is an optional config struct
+fn is_optional_config(ty: &Type) -> bool {
+    if let Type::Path(type_path) = ty
+        && let Some(segment) = type_path.path.segments.last()
+        && let PathArguments::AngleBracketed(arguments) = &segment.arguments
+        && let Some(GenericArgument::Type(inner)) = arguments.args.first()
+    {
+        return is_option_type(ty) && is_config_type(inner);
+    }
+    false
+}
+
 /// Derive macro to extract doc comments and generate TOML config with comments
 ///
 /// This macro generates `field_docs()` and for AppConfig, also generates
@@ -68,7 +83,8 @@ pub fn derive_config_doc(input: TokenStream) -> TokenStream {
 
     let mut field_info = Vec::new();
 
-    for field in fields {
+    // An optional section is left out: there is nothing to print while it is not set.
+    for field in fields.iter().filter(|f| !is_optional_config(&f.ty)) {
         let field_name = field.ident.as_ref().unwrap();
         let doc = extract_doc(&field.attrs);
         let type_name = get_type_name(&field.ty);

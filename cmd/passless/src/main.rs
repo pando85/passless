@@ -10,6 +10,8 @@ mod logging;
 mod notification;
 mod pin_storage;
 mod storage;
+#[cfg(feature = "sync")]
+mod sync;
 mod util;
 mod worker;
 
@@ -40,7 +42,7 @@ use signal_hook::low_level::emulate_default_handler;
 #[cfg(feature = "tpm")]
 use storage::TpmStorageAdapter;
 use storage::{CredentialStorage, LocalStorageAdapter, PassStorageAdapter};
-use worker::{UhidEndpoint, WorkerConfig, WorkerOutcome};
+use worker::{UhidEndpoint, WorkerConfig, WorkerHooks, WorkerOutcome};
 
 shadow!(build);
 
@@ -365,6 +367,10 @@ fn run_with_service_inner<
 
     let service_ref = service.storage.clone();
     let pin_ref = service.pin_storage_handle();
+    let hooks = WorkerHooks {
+        cancelled: service.cancelled(),
+        ..WorkerHooks::noop()
+    };
 
     let handler = match operation_lock {
         Some(lock) => ServiceHandler::with_operation_lock(service, lock),
@@ -375,7 +381,7 @@ fn run_with_service_inner<
 
     let config = WorkerConfig::default();
 
-    let handle = worker::spawn(
+    let handle = worker::spawn_with_hooks(
         endpoint,
         ctaphid,
         config,
@@ -386,6 +392,7 @@ fn run_with_service_inner<
                 pin_storage::lock_pin_storage(pin).cleanup_cache();
             }
         }),
+        hooks,
     );
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -487,6 +494,80 @@ fn daemon_store_cipher(
 ) -> Result<Option<storage::envelope::StoreCipher>> {
     use storage::envelope::{DAEMON_STORE, KeyRing, StoreCipher};
     Ok(KeyRing::load(security)?.map(|keys| StoreCipher::new(keys, DAEMON_STORE)))
+}
+
+/// The store of the user, shared with same-user agents.
+struct HumanStore {
+    storage: Arc<Mutex<Box<dyn CredentialStorage>>>,
+    pin_storage: Arc<Mutex<Box<dyn PinStorage>>>,
+    /// Where the sync of its passkeys has its files, if there is one.
+    sync_dir: Option<std::path::PathBuf>,
+}
+
+/// Open a `local` or `pass` store of the user. With and without agents, this is the only place that
+/// does, so that nothing is written behind the sync.
+#[cfg_attr(not(feature = "sync"), allow(unused_variables))]
+fn open_human_store(
+    backend: &BackendConfig,
+    config: &AppConfig,
+    allow_storage_creation: bool,
+    state_home: Option<&std::path::Path>,
+) -> Result<HumanStore> {
+    let (storage, pin_storage): (Box<dyn CredentialStorage>, Box<dyn PinStorage>) = match backend {
+        BackendConfig::Local { path } => {
+            let cipher = daemon_store_cipher(&config.security_config())?;
+            let storage = LocalStorageAdapter::new_with_options(
+                path.into(),
+                allow_storage_creation,
+                cipher.clone(),
+            )?;
+            let pin_storage = LocalPinStorage::new(path.into()).with_cipher(cipher)?;
+            (Box::new(storage), Box::new(pin_storage))
+        }
+        BackendConfig::Pass {
+            store_path,
+            path,
+            gpg_backend,
+        } => {
+            let gpg_backend = gpg_backend.parse::<storage::pass::GpgBackend>()?;
+            let storage = PassStorageAdapter::new_with_availability(
+                store_path.into(),
+                path.into(),
+                gpg_backend,
+                allow_storage_creation,
+                config.pass.git_sync,
+                config.pass.git_auto_push,
+                config.pass.availability.parse()?,
+            )?;
+            let pin_storage = PassPinStorage::new_with_sync(
+                store_path.into(),
+                path.into(),
+                gpg_backend,
+                storage.sync_handle(),
+            );
+            (Box::new(storage), Box::new(pin_storage))
+        }
+        #[cfg(feature = "tpm")]
+        BackendConfig::Tpm { .. } => {
+            return Err(Error::Config("not a `local` or `pass` store".to_string()));
+        }
+    };
+    let (storage, sync_dir) = match &config.sync {
+        #[cfg(feature = "sync")]
+        Some(settings) => sync::share(storage, settings, backend, state_home),
+        #[cfg(not(feature = "sync"))]
+        Some(_) => {
+            return Err(Error::Config(
+                "[sync] requires a passless build with the `sync` feature".to_string(),
+            ));
+        }
+        None => (Arc::new(Mutex::new(storage)), None),
+    };
+    Ok(HumanStore {
+        storage,
+        pin_storage: Arc::new(Mutex::new(pin_storage)),
+        sync_dir,
+    })
 }
 
 fn run() -> Result<()> {
@@ -624,6 +705,8 @@ fn run() -> Result<()> {
                     }
                 },
             },
+            #[cfg(feature = "sync")]
+            Commands::Sync { action } => commands::sync::dispatch(action),
             #[cfg(feature = "agent")]
             Commands::AgentAdmin { output, action } => {
                 commands::agent_admin::dispatch_admin(*output, action)
@@ -638,6 +721,13 @@ fn run() -> Result<()> {
             } => commands::agent::dispatch(profile.as_deref(), *output, action),
             #[cfg(feature = "tpm")]
             Commands::Tpm { action } => commands::tpm::dispatch(action),
+            // `passless-core` can have `Commands::Sync` when this crate lacks `sync`: `agent` and
+            // `raa-gateway`, in the same build, turn it on there.
+            #[cfg(not(feature = "sync"))]
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Config(
+                "this passless was built without the `sync` feature".to_string(),
+            )),
         };
     }
 
@@ -666,6 +756,9 @@ fn run() -> Result<()> {
         error!("{}", e.format_cli());
         return Err(e);
     }
+    for warning in config.security.warnings() {
+        warn!("{warning}");
+    }
 
     if config.verbose && log_level != log::LevelFilter::Debug {
         info!("Enabling verbose logging...");
@@ -688,9 +781,6 @@ fn run() -> Result<()> {
         error!("Backend configuration validation failed: {}", e);
         e
     })?;
-
-    let pass_git_sync = config.pass.git_sync;
-    let pass_git_auto_push = config.pass.git_auto_push;
 
     #[cfg(feature = "agent")]
     let agent_enabled = config.agents.enabled;
@@ -720,7 +810,7 @@ fn run() -> Result<()> {
                 "Acquiring daemon locks (human + {} agent backends)...",
                 agent_backends.len()
             );
-            let _daemon_locks = DaemonLocks::acquire(&backend, &agent_backends, &runtime_dir)?;
+            let daemon_locks = DaemonLocks::acquire(&backend, &agent_backends, &runtime_dir)?;
             debug!("Daemon locks acquired");
 
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -771,84 +861,33 @@ fn run() -> Result<()> {
             let allow_storage_creation = allow_e2e_storage_creation();
 
             match backend {
-                BackendConfig::Local { path } => {
-                    let cipher = daemon_store_cipher(&security_config)?;
-                    let storage = LocalStorageAdapter::new_with_options(
-                        path.clone().into(),
+                BackendConfig::Local { .. } | BackendConfig::Pass { .. } => {
+                    let store = open_human_store(
+                        &backend,
+                        &config,
                         allow_storage_creation,
-                        cipher.clone(),
+                        dirs::state_dir().as_deref(),
                     )?;
-                    let boxed: Box<dyn CredentialStorage> = Box::new(storage);
-                    let shared_storage = Arc::new(Mutex::new(boxed));
-                    let pin_storage_inner =
-                        LocalPinStorage::new(path.into()).with_cipher(cipher)?;
-                    let boxed_pin: Box<dyn crate::pin_storage::PinStorage> =
-                        Box::new(pin_storage_inner);
-                    let pin_storage = Arc::new(Mutex::new(boxed_pin));
+                    if let Some(dir) = &store.sync_dir {
+                        daemon_locks.announce_sync(&backend, dir);
+                    }
+                    let backend_kind = match &backend {
+                        BackendConfig::Local { .. } => agent::audit_events::BackendKind::Local,
+                        _ => agent::audit_events::BackendKind::Pass,
+                    };
                     let service = AuthenticatorService::with_shared_storage(
-                        shared_storage.clone(),
-                        Some(pin_storage.clone()),
+                        store.storage.clone(),
+                        Some(store.pin_storage.clone()),
                         security_config.clone(),
                         pin_config.clone(),
                     )?;
 
                     let agent_runtime = spawn_agent_runtime(
-                        shared_storage.clone(),
-                        pin_storage.clone(),
+                        store.storage,
+                        store.pin_storage,
                         operation_lock.clone(),
                         Arc::new(SoftwareCredentialKeyProvider),
-                        agent::audit_events::BackendKind::Local,
-                        config.agents.clone(),
-                        security_config,
-                        shutdown.clone(),
-                        agent_config_source.clone(),
-                        agents_only,
-                        audit_stdout,
-                    );
-
-                    let result = run_with_service_and_lock(service, uhid, shutdown, operation_lock);
-                    result.and(join_agent_runtime(agent_runtime))
-                }
-                BackendConfig::Pass {
-                    store_path,
-                    path,
-                    gpg_backend,
-                } => {
-                    let gpg_backend = gpg_backend.parse::<storage::pass::GpgBackend>()?;
-                    let storage = PassStorageAdapter::new_with_availability(
-                        store_path.clone().into(),
-                        path.clone().into(),
-                        gpg_backend,
-                        allow_storage_creation,
-                        pass_git_sync,
-                        pass_git_auto_push,
-                        config.pass.availability.parse()?,
-                    )?;
-                    let pass_sync = storage.sync_handle();
-                    let boxed: Box<dyn CredentialStorage> = Box::new(storage);
-                    let shared_storage = Arc::new(Mutex::new(boxed));
-                    let pin_storage_inner = PassPinStorage::new_with_sync(
-                        store_path.into(),
-                        path.into(),
-                        gpg_backend,
-                        pass_sync,
-                    );
-                    let boxed_pin: Box<dyn crate::pin_storage::PinStorage> =
-                        Box::new(pin_storage_inner);
-                    let pin_storage = Arc::new(Mutex::new(boxed_pin));
-                    let service = AuthenticatorService::with_shared_storage(
-                        shared_storage.clone(),
-                        Some(pin_storage.clone()),
-                        security_config.clone(),
-                        pin_config.clone(),
-                    )?;
-
-                    let agent_runtime = spawn_agent_runtime(
-                        shared_storage.clone(),
-                        pin_storage.clone(),
-                        operation_lock.clone(),
-                        Arc::new(SoftwareCredentialKeyProvider),
-                        agent::audit_events::BackendKind::Pass,
+                        backend_kind,
                         config.agents.clone(),
                         security_config,
                         shutdown.clone(),
@@ -865,11 +904,20 @@ fn run() -> Result<()> {
                     path,
                     tcti,
                     portable,
+                    device_bound,
                 } => {
-                    if portable {
-                        use storage::tpm::portable::build_portable_bundle;
+                    if portable || device_bound {
+                        use storage::tpm::portable::{
+                            TpmCredentialKeyProvider, build_device_bound_bundle,
+                            build_portable_bundle,
+                        };
 
-                        let (provider, storage, pin_storage) = build_portable_bundle(
+                        let build_bundle = if device_bound {
+                            build_device_bound_bundle
+                        } else {
+                            build_portable_bundle
+                        };
+                        let (provider, storage, pin_storage) = build_bundle(
                             path.clone().into(),
                             Some(tcti.clone()),
                             allow_storage_creation,
@@ -879,10 +927,14 @@ fn run() -> Result<()> {
                         let pin_storage: Arc<Mutex<Box<dyn crate::pin_storage::PinStorage>>> =
                             Arc::new(Mutex::new(Box::new(pin_storage)));
                         let agent_key_provider: Arc<dyn CredentialKeyProvider + Send + Sync> =
-                            Arc::new(storage::tpm::portable::TpmCredentialKeyProvider::new(
-                                path.clone().into(),
-                                Some(tcti.clone()),
-                            )?);
+                            Arc::new(if device_bound {
+                                TpmCredentialKeyProvider::new_device_bound(Some(tcti.clone()))?
+                            } else {
+                                TpmCredentialKeyProvider::new(
+                                    path.clone().into(),
+                                    Some(tcti.clone()),
+                                )?
+                            });
                         let service = AuthenticatorService::with_shared_storage_and_key_provider(
                             shared_storage.clone(),
                             Some(pin_storage.clone()),
@@ -953,10 +1005,10 @@ fn run() -> Result<()> {
         }
     } else {
         info!("Acquiring instance lock...");
-        let _instance_lock = instance_lock::InstanceLock::acquire(&backend)?;
+        let instance_lock = instance_lock::InstanceLock::acquire(&backend)?;
         debug!(
             "Instance lock acquired at {}",
-            _instance_lock.lock_path().display()
+            instance_lock.lock_path().display()
         );
 
         info!("Creating UHID device...");
@@ -996,49 +1048,19 @@ fn run() -> Result<()> {
         let allow_storage_creation = allow_e2e_storage_creation();
 
         match backend {
-            BackendConfig::Local { path } => {
-                let cipher = daemon_store_cipher(&security_config)?;
-                let storage = LocalStorageAdapter::new_with_options(
-                    path.clone().into(),
+            BackendConfig::Local { .. } | BackendConfig::Pass { .. } => {
+                let store = open_human_store(
+                    &backend,
+                    &config,
                     allow_storage_creation,
-                    cipher.clone(),
+                    dirs::state_dir().as_deref(),
                 )?;
-                let pin_storage = LocalPinStorage::new(path.into()).with_cipher(cipher)?;
-                let pin_storage = Arc::new(Mutex::new(pin_storage));
-                let service = AuthenticatorService::with_pin_storage(
-                    storage,
-                    Some(pin_storage),
-                    security_config,
-                    pin_config,
-                )?;
-                run_with_service(service, uhid, shutdown)
-            }
-            BackendConfig::Pass {
-                store_path,
-                path,
-                gpg_backend,
-            } => {
-                let gpg_backend = gpg_backend.parse::<storage::pass::GpgBackend>()?;
-                let storage = PassStorageAdapter::new_with_availability(
-                    store_path.clone().into(),
-                    path.clone().into(),
-                    gpg_backend,
-                    allow_storage_creation,
-                    pass_git_sync,
-                    pass_git_auto_push,
-                    config.pass.availability.parse()?,
-                )?;
-                let pass_sync = storage.sync_handle();
-                let pin_storage = PassPinStorage::new_with_sync(
-                    store_path.into(),
-                    path.into(),
-                    gpg_backend,
-                    pass_sync,
-                );
-                let pin_storage = Arc::new(Mutex::new(pin_storage));
-                let service = AuthenticatorService::with_pin_storage(
-                    storage,
-                    Some(pin_storage),
+                if let Some(dir) = &store.sync_dir {
+                    instance_lock.announce_sync(dir);
+                }
+                let service = AuthenticatorService::with_shared_storage(
+                    store.storage,
+                    Some(store.pin_storage),
                     security_config,
                     pin_config,
                 )?;
@@ -1049,11 +1071,19 @@ fn run() -> Result<()> {
                 path,
                 tcti,
                 portable,
+                device_bound,
             } => {
-                if portable {
-                    use storage::tpm::portable::build_portable_bundle;
+                if portable || device_bound {
+                    use storage::tpm::portable::{
+                        build_device_bound_bundle, build_portable_bundle,
+                    };
 
-                    let (provider, storage, pin_storage) = build_portable_bundle(
+                    let build_bundle = if device_bound {
+                        build_device_bound_bundle
+                    } else {
+                        build_portable_bundle
+                    };
+                    let (provider, storage, pin_storage) = build_bundle(
                         path.clone().into(),
                         Some(tcti.clone()),
                         allow_storage_creation,

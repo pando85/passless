@@ -17,7 +17,7 @@ raa-gateway token create --tokens tokens.toml --id agent1 --profile remote
 # A token that runs chrome-devtools-mcp instead of the gateway's default server
 raa-gateway token create --tokens tokens.toml --id agent2 --profile remote --server chrome-devtools
 
-# Serve on 127.0.0.1:8080; put a TLS reverse proxy in front of it
+# Serve on 127.0.0.1:8080; put a TLS reverse proxy in front of it, or see "HTTPS"
 raa-gateway serve --tokens tokens.toml --audit-log audit.jsonl
 
 # Revoke: takes effect immediately, live sessions of the token end
@@ -42,7 +42,7 @@ MCP client configuration:
 
 Every `serve` option can be set in a TOML file (`--config FILE` or `RAA_GATEWAY_CONFIG`), in an
 `RAA_GATEWAY_*` environment variable, or as a flag. Precedence, per option: flag, then
-environment, then file, then default. Relative `tokens` and `audit_log` paths in the file are
+environment, then file, then default. Relative paths of files in it are
 relative to the file. `raa-gateway serve --print-config` prints the resolved settings, defaults
 included, and exits; `serve --help` lists the flags and their variables.
 
@@ -52,11 +52,14 @@ audit_log = "/var/log/raa-gateway/audit.jsonl"
 audit_max_bytes = 52428800       # 50 MiB; 0: never rotated (see below)
 audit_stdout = false             # true: to standard output too, for a log collector
 listen = "127.0.0.1:8080"
+# tls_cert = "tls.crt"           # HTTPS on `listen` instead of plain HTTP (see "HTTPS")
+# tls_key = "tls.key"
 metrics_listen = "127.0.0.1:9090"  # Prometheus metrics at /metrics, without a token; none by default
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900
 max_sessions_per_token = 4       # over it: the longest idle one is replaced
 max_sessions = 32                # all tokens together; over it: 503
+max_connections = 416            # see "Connections"; without it, what the open files allow
 allowed_origins = ["https://claude.ai"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
 allow_private = ["wiki.corp.example"]  # private sites agents may open: addresses, networks, names
@@ -80,6 +83,13 @@ required_scopes = ["mcp_passless"]
 [[oidc.users]]
 subject = "5f0c1a2e-..."
 profile = "alice"    # `server` is optional, as for a token
+
+[sync]               # take passkeys from the users' own passless (file only; see below)
+issuer = "https://idp.example/oauth2/openid/passless-sync"
+audiences = ["passless-sync"]
+required_scopes = ["passless_sync"]  # the default
+users_of = "idp"     # whose `[[oidc.users]]` these tokens are for
+# jwks_url = "..."   # as in `[[oidc]]`
 ```
 
 The audit log is rotated before it gets larger than `audit_max_bytes` (0, or at least 1 MiB): `audit.jsonl` becomes
@@ -90,7 +100,9 @@ A symbolic link or a device is not rotated. Set 0 if
 something else rotates the log. Lines on standard output do not depend on any of this.
 
 `[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md), also `[[oidc.rules]]`, which gives
-[one profile to a group](../../docs/raa/oidc.md#one-profile-for-a-group). In the audit
+[one profile to a group](../../docs/raa/oidc.md#one-profile-for-a-group), `resource`, which lets
+[clients sign in by themselves](../../docs/raa/oidc.md#clients-that-sign-in-by-themselves), and `sole_audience`, which
+refuses [tokens that are also for others](../../docs/raa/oidc.md#which-audiences-are-accepted). In the audit
 log its users appear in `token_id` as `oidc:<name>:<subject>`; "token" below means them too.
 
 `--allow-tool [SERVER:]NAME` (`RAA_GATEWAY_ALLOW_TOOLS`, comma-separated) does the same from the
@@ -128,10 +140,14 @@ name resolves to may be:
   name (which includes its subdomains).
 
 Any spelling counts (numeric, hex or short IPv4, IPv4 inside IPv6, trailing dots, case, user info). A name
-that does not resolve passes; one whose lookup takes over 3 seconds is refused.
-Refused calls get -32602 and an audit `refusal` with outcome `url_refused`. The check sees only the URL
-in the call. A redirect, what a page requests by itself, and a name that resolves differently for the
-browser are not caught: block those with the browser policy and a firewall or `NetworkPolicy`.
+that does not resolve passes; one without an answer after 6 seconds is refused. An error that took a second or
+longer is no answer: the resolver may have given up. A name with IPv4 addresses needs an answer about IPv6 too, at least
+that it has none, and the other way round; without one it is refused. Names in `/etc/hosts` need only what is there.
+Refused calls get -32602 and an audit `refusal` with outcome `url_refused`. At most 16 questions for each user and 128
+in all are on their way to the resolver; a URL above that is refused with outcome `lookup_limit`, and can be tried again a few
+seconds later. The check sees only the URL in the call. A redirect, what a page requests by itself, and a name that
+resolves differently for the browser are not caught: block those with the browser policy and a firewall or
+`NetworkPolicy`.
 
 ## Sessions
 
@@ -155,16 +171,231 @@ runs inside the principal session.
 
 ### Several gateways
 
-Not ready for use: gateways do not forward requests to each other yet, so a session is only known to the gateway
-that opened it. What exists is the handle that forwarding needs. With `peer_address` (`RAA_GATEWAY_PEER_ADDRESS`), this
-gateway's own IP address (not loopback), handles also hold that address and a MAC over it and the user: 48
-characters, or 64 with IPv6. `session_id` in the audit is then only the random part of the handle.
+Several gateways can serve one address, behind any proxy. A session lives on one of them, and each sends the requests that
+it gets for another one's sessions on to it. One that stops lets its sessions [finish](#with-other-gateways). In progress:
+the chart does not set this up yet.
+
+```toml
+peer_address = "10.0.0.7"       # this gateway's own IP address, as the others reach it; not loopback
+peer_listen = "10.0.0.7:8443"   # the default: port 8443 of that address; the same port on all gateways
+peer_service = "raa-peers.raa.svc.cluster.local"  # a DNS name with the addresses of all of them, which their certificate must have
+peer_cert = "peers/tls.crt"     # these three, and the name, are the same on all gateways
+peer_key = "peers/tls.key"
+peer_ca = "peers/ca.crt"
+drain_timeout = 600             # seconds that sessions may go on after SIGTERM; 0: end them at once
+drain_idle = 300                # a session without a request for this long counts as finished then
+```
+
+The gateways must have the same configuration otherwise too. Static tokens work only if all have the same token file;
+several gateways are meant for `[[oidc]]` users with passkeys in Vault.
+
+- **A request for a session** goes to its owner, whose address is in the handle. If the owner cannot be reached within 2
+  seconds, the session is lost with it: 404.
+- **A new session** goes to the user's gateway: the addresses of `peer_service`, in an order that depends only on the user. If
+  the first cannot be reached or has no room, the next one is asked. One that could not be reached is left out for 10
+  seconds. If the user is at the limit of their sessions or their store cannot be opened, that is the answer: the next
+  gateway would only multiply the limit, or the outage. The limits are per gateway, not for all together. The name is looked up at
+  most every 5 seconds.
+- **A user whom this gateway does not know**, with a valid token, may be known to another one while a change of the configuration
+  is on its way to all of them. So all are asked before the user is refused, and then not again for 10 seconds. If not all
+  can be asked, the answer is 503. The audit has one `auth_failure`, on the gateway that got the request.
+  A removed user in turn keeps their access until the last gateway with the old configuration is gone:
+  [how to cut it at once](../../docs/raa/oidc.md#removing-a-user).
+- **If a gateway breaks off during a request**, the client is told that the result is unknown: for a tool call this is
+  a result with `isError`, otherwise a JSON-RPC error. It is never sent again, as a click may have been carried out. A
+  gateway that is gone without a word is noticed within 20 seconds. The audit has `result_unknown` for it on the gateway that
+  got the request.
+- **A new gateway** is ready ([`/readyz`](#http-behaviour)) only when it has reached all the others once, since a client gives up
+  a session whose owner cannot be reached. In Kubernetes a `NetworkPolicy` may let it through only after some seconds. It
+  waits for 15 seconds at most, then logs which ones are missing and is ready without them. The first gateway also waits
+  that long if the name has no address yet. What becomes of the others later does not count.
+- What a gateway gets from another one it never sends on.
+- **503** means that nothing was started, and that the client may try again: the gateway, or the session's owner, has too
+  many requests, or the user has too many or too large ones at once. A user can have 8 times `max_sessions_per_token` requests
+  at other gateways. One whose client is gone counts for 5 seconds more there. `DELETE` does not count there, so that a
+  session that hangs can be ended; 8 at once may be on their way, or `max_sessions_per_token` if that is more, but no
+  more than half of what all users may have.
+
+With `peer_address`, handles also hold that address and a MAC over it and the user: 48 characters, or 64 with
+IPv6. `session_id` in the audit is then only the random part of the handle.
+
+`peer_listen` serves only `/peer/v1/mcp`, with TLS 1.3, to callers with a certificate of `peer_ca`. **Make that CA for these
+gateways alone:** whoever has a certificate of it is believed about the client's address. The users' tokens are
+checked there again. The certificate must have `peer_service` as a DNS name (subject alternative name), and be valid for both ends
+of a connection (server and client authentication) or have no extended key usage. A gateway
+sends nothing to an address before it has seen that certificate. The gateway does not start with files that are
+missing or do not fit together. It looks at them every 10 seconds and uses changed ones for new connections; if they are broken,
+it logs that and keeps the previous ones. In the last third of the certificate's
+time, but at most 7 days before it expires, it says so in the log once a day. Let only the other gateways reach the
+port.
+
+To change the CA, take three steps: add the new one to `peer_ca`, then change the certificate and its key, then remove the
+old CA. **Before each next step, wait until all gateways use the files of the last one**: Kubernetes may take a minute
+or more to update a mounted secret, and the gateway up to 10 seconds to read it. Gateways that do not accept each other's
+certificate lose each other's sessions until they do, and a request between them may end with an unknown result.
 
 The key of the MAC is `RAA_GATEWAY_HANDLE_KEY`, the same on all gateways: 32 random bytes in base64 or hexadecimal
 (`openssl rand -base64 32`). It is read only from the environment, and then wiped there; the gateway does not start
 with a missing or weak one. To change it without ending sessions, take two steps, each on all gateways before the next: first set
 `RAA_GATEWAY_HANDLE_PREVIOUS_KEY` to the new key, then swap the two. Remove the old one after the last session it
 signed has ended.
+
+## Passkeys from the users' own passless
+
+With `[sync]`, the gateway also serves `/sync/v1`: a user's own passless sends copies of their passkeys there, for their
+agents to sign in with. Without it, these paths do not exist (404).
+
+```mermaid
+sequenceDiagram
+    participant P as The user's passless
+    participant G as raa-gateway
+    participant D as passless daemon
+    participant V as Vault or local store
+    P->>G: PUT /sync/v1/passkeys/<id><br>token for the sync, sealed passkey
+    G->>G: verify the token, find its user and profile,<br>check the limits, then read the body
+    G->>D: agent-admin sync put <profile><br>token and request on standard input
+    D->>D: open the sealed passkey
+    D->>V: store it, with this token's own login
+    D-->>G: created
+    G-->>P: 200 {"result": "created"}
+```
+
+Only the daemon can open a passkey; neither a proxy in front nor the gateway's logs see it.
+
+**Who may use it.** The user, their profile and the token that opens their store all come from the one token of the request.
+Nothing else in it names a user.
+
+- The token is an access token of `issuer` with one of `audiences` and all of `required_scopes`. Its subject must be in the
+  `[[oidc.users]]` of the provider that `users_of` names, so both must give a user the same `sub`. If `issuer` is that
+  provider's own, the two kinds of token differ in audience or scope.
+  If the two issuers are on different hosts, there is a warning at start: whoever can choose their `sub` at the one for the
+  sync can sync as any user.
+- Static tokens, agents' tokens and users known only by `[[oidc.rules]]` cannot use it.
+- **No token with all of `required_scopes` opens `/mcp`** (401, or 403 if it is valid there otherwise). One that `/mcp` would take without them, because it also has the
+  audience and the scopes of agents, does not open the sync either (`mixed_scopes`). The gateway does not
+  start with settings that would make every token of one kind good for the other.
+- **The profile is the user's alone.** If any other `[[oidc.users]]` entry has it too, even with the same `sub` at another provider,
+  the user cannot sync (`shared_profile`), and there is a warning at start. A static token with the profile of a user of `users_of` is
+  refused at `/mcp` (403, audit outcome `profile_of_oidc_user`).
+
+**Before a profile with a `local` store gets a second user or another one, empty its store.** The gateway does not know what is in it, and
+the new user's agents could sign in with the passkeys of the one before. `passless sync logout --delete-copies` on that user's computer
+deletes the copies that they sent, but not what their agents registered. With `storage.vault`, each `sub` has a folder of its own.
+
+| Request | Answer |
+| --- | --- |
+| `GET /sync/v1/info` | The daemon's public key, the name of the user's store and how it counts signatures |
+| `GET /sync/v1/passkeys?after=<id>` | IDs and sites of the passkeys in the store, up to 64, and `next` for the rest |
+| `PUT /sync/v1/passkeys/<id>` | `{"result": ..}`: `created`, `updated` or `unchanged` |
+| `DELETE /sync/v1/passkeys/<id>` | `{"result": "deleted"}`, also if there is none |
+
+Everything else is `{"error": "<name>"}`:
+
+| Status | Names |
+| --- | --- |
+| 400 | `malformed`, `version` (this server knows only version 1) |
+| 401 | `expired`, `unauthorized`: a new login helps |
+| 403 | About the user: `not_listed`, `blocked`, `shared_profile`. About the token: `insufficient_scope`, `mixed_scopes`. About the daemon: `no_own_store` (the profile has no encrypted store of its own), `off`. `origin_not_allowed`: from a web page |
+| 408, 413 | `timeout`, `too_large` (a request has at most 4 KiB) |
+| 409 | `different_key`, `unknown_key`, `counter_mode`, `deleted_in_vault`, `not_synced` (a deletion of a passkey that did not come this way), `too_many` (512 in the store), `clock` (the two clocks differ by more than 10 minutes; `time` is the server's) |
+| 422 | `cannot_open`: sealed for another key, store, site or ID |
+| 429 | `busy`, `too_many_requests`, with `Retry-After` |
+| 503 | `unavailable`, with `Retry-After`: the daemon, Vault or the identity provider. The change may have been made; the same request again is safe |
+
+**Limits,** for each gateway: a user has one request at a time and may send 20 at once, then one a second. Eight run at the same time
+for all users. The limits below for connections and memory apply as well. A body must arrive within 10
+seconds. A request that has reached the daemon goes on to its end, at most 12 seconds, if the client is gone.
+
+**Several gateways:** whichever gets a request answers it. Nothing is sent on to another one, and `peer_listen` does not serve
+these paths. While a new configuration is on its way to all of them, a new user may get `not_listed` from some.
+
+**Audit:** one line for each request, with the user in `token_id` and `sync/info`, `sync/list`, `sync/put` or `sync/delete` in
+`method`. The event is `sync` if the daemon was asked, with its answer as `outcome`; `refusal` for a limit or a bad request, and
+`auth_failure` for the token. The [limits for refusals](#http-behaviour) hold here too. No log and no metric has the token, the ID of a passkey or its
+site; the daemon's own audit has the site and a short reference to the passkey.
+
+## Connections
+
+Idle or slow connections do not keep others from the gateway, nor use up the files it may have open (`ulimit -n`):
+
+- A connection serves one request. Its head must arrive within 10 seconds, its body within 30 more (408). How long
+  the request or its answer take is not limited, unless the client is gone or takes nothing for a minute.
+- The token is checked before anything of the body is read. A request that is refused for it is answered at once; what
+  the client still sends is thrown away, for 30 seconds or 4 MiB at most, so that it sees the answer.
+- The requests in memory have at most 8 MiB per user and 32 MiB in all; over it: 503, and nothing was started. Each counts
+  with its headers and 16 KiB more until it is answered, and with its body until the MCP server or another gateway has
+  that. So a large call that hangs in the browser leaves room for others, but those that wait behind it do not.
+- A user may have 8 requests open for each session of `max_sessions_per_token`, but at most half of all; over it: 503.
+  Clients that share a token are one user. A call whose client is gone does not count, but still runs to its end
+  and takes its memory until then. `DELETE` does not count either, so that a session that hangs can be ended: a user may
+  send 8 at once, or `max_sessions_per_token` if that is more, but at most a quarter of all.
+- At most `max_connections` are open, from 16 to 1048576. By default that is half of what the open files leave after 64
+  for the gateway and 4 per session of `max_sessions`, and at most 1024: 416 with 1024 open files and 32 sessions. The
+  log says it at start, with a warning if there are too few open files. The gateway raises its limit to the hard one
+  (`ulimit -Hn`); the wrappers get the one that it was started with. A gateway with peers leaves room for theirs too:
+  768 files more, or 256 and 16 for each session of `max_sessions` if that is more.
+- At the limit, a new connection takes the place of the one that has waited longest for its request, if that is a
+  quarter of a second or more; one whose token is accepted and whose body is on its way only when there is no other. A
+  request whose token is being checked, or that is being served, keeps its place. An eighth of the places may be taken
+  by requests that wait for new keys of an identity provider. Each provider has its own part of them, all the same
+  and at least one, so with many providers and few connections it can be more than an eighth. Further requests get 503
+  at once, and tokens whose key is known never wait. Another eighth of the places, at most 32, are not for requests to
+  `/mcp`: when the others are taken, those get 503 with `Retry-After`, and `/healthz`, `/readyz` and the OAuth metadata
+  still answer.
+- There is no share per client address: behind a proxy or an MCP gateway all clients have the same.
+
+## HTTPS
+
+With `tls_cert` (`--tls-cert`, `RAA_GATEWAY_TLS_CERT`) and `tls_key`, two PEM files, `listen` speaks HTTPS and nothing else.
+It is for connections that nothing else encrypts, such as those inside a cluster:
+[when to use it](../../docs/raa/architecture.md#tls-inside-the-cluster). Towards the Internet, keep a proxy in front, which
+also gets the certificates.
+
+- **The certificate** comes first in its file, then those between it and its CA. The gateway does not start with one that has
+  expired, is not valid yet, or is for another key. It does not know which CA its clients trust, nor under which name they come:
+  that name must be in the certificate.
+- **A new certificate needs no restart.** The gateway looks at the files every 10 seconds and uses what changed for the next
+  connection; sessions and open requests go on. If it cannot use the new files, it logs why and keeps the previous certificate.
+- **Its end** is in the log from a week before (or the last third of its time, if that is shorter), once a day, and as
+  an error once it has expired.
+- TLS 1.2 and 1.3, HTTP/1.1. The gateway asks clients for no certificate: they still show their token.
+- A handshake has 10 seconds, and counts as waiting for a request ([Connections](#connections)). The log has at most one
+  failed handshake a minute.
+- `metrics_listen` stays plain HTTP, and the [port of the peers](#several-gateways) has certificates of its own.
+
+## Stopping
+
+On SIGTERM the gateway opens no more sessions, and `/readyz` gets 503. What happens to the sessions that it has depends on
+whether others can take new ones meanwhile.
+
+### Alone
+
+A gateway without peers stops quickly, as nobody can sign in until it is replaced. It accepts no more connections and gives the
+open requests 10 seconds. Then it ends all sessions at once (the result of a call that still runs is unknown, and its
+answer says so), which takes 14 seconds at most, and locks the passkey stores
+(`unlock_store`), 10 at most. With the daemon's 5 that is about 40 seconds: give the container 45, as the chart and
+`contrib/raa/compose.yaml` do. Docker's default is 10. The 14 seconds are for the default `shutdown_grace` of 5: each
+second more there takes 2 more here, and no longer fits into the 45.
+
+### With other gateways
+
+A gateway [with peers](#several-gateways) drains first, so that an update cuts no session that is in use
+([diagram](../../docs/raa/architecture.md#when-a-pod-is-replaced)):
+
+- It still answers, and sends new sessions to the other gateways.
+- It serves its own sessions until they have ended or were idle for `drain_idle`, and still sends on requests for the
+  sessions of others. This takes at least 5 seconds, until proxies have noticed.
+- After `drain_timeout` it ends what is left, all at the same time. A tool call that is cut off has an unknown result,
+  also one that it had sent on.
+
+**Give the container 45 seconds more than `drain_timeout`** before it is killed: `terminationGracePeriodSeconds` in
+Kubernetes, `stop_grace_period` in Compose. That is 645 with the default of 600; a longer `shutdown_grace` needs more, as above.
+With `drain_timeout = 0` the gateway stops like one that is alone; the most is 86400, a day.
+
+### At once
+
+SIGINT (Ctrl+C), or a second SIGTERM, does not wait for sessions or open requests, with or without peers: it ends all sessions
+now. The container does so too when the passless daemon exits, since no browser works without it.
 
 ## Wrapper processes
 
@@ -192,12 +423,20 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   header is treated as `2025-03-26`, as the specification says.
 - `GET /healthz` gets 200 while the gateway runs. `GET /readyz` gets 200 when it can serve agents and 503
   otherwise, without saying why: the log does. Ready means that the passless daemon answers and that the keys of
-  every `[[oidc]]` provider were fetched once. They are fetched at start, and retried until then; while the
-  token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
+  one `[[oidc]]` provider were fetched once, that a new gateway has reached [the others](#several-gateways) or has tried for
+  15 seconds, and that it is not [stopping](#stopping). The keys of all are fetched at start, and retried until then: the
+  log names the providers that do not answer. While the token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
   asked every 5 seconds: `/readyz` changes at once if nobody listens on its socket, and after 90 seconds without an
   answer. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
   looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.
+- `GET /.well-known/oauth-protected-resource/...` gets the OAuth metadata of this server (RFC 9728) if an `[[oidc]]` table
+  has `resource`, else 404. It needs no token. `WWW-Authenticate` then names its URL and the required scopes in every 401,
+  and in the 403 for a missing scope.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
+- A request has at most 4 MiB (else 413) and arrives within 30 seconds (else 408), and its JSON-RPC `id` has at most
+  1 KiB (else 400). There are more [limits](#connections) on what is open at once.
+- If the MCP server ends during a tool call, or the session does, the answer is a result with `isError` that says that the result is unknown:
+  the call may have been carried out. The next request gets 404.
 - Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the
   server; any other request gets -32601 (a second `initialize`, -32600). Only
   `notifications/initialized` is forwarded; other notifications get 202 and are dropped. A message

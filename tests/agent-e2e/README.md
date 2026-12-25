@@ -34,7 +34,7 @@ Chromium's own namespace sandbox abort (exit 134) when the browser runs under bw
 | `AGENT_E2E_ALLOW_SKIP=1` | a SKIP (missing browser, optional tool) no longer fails the run. Without it any SKIP, zero scenarios, or an unmatched filter id exits 1 |
 | `AGENT_E2E_TIMEOUT` | overall limit in whole seconds (default 900 ci, 14400 full); exit 124 when it fires, whole run group stopped (TERM, then KILL after 20 s) |
 | `AGENT_E2E_OFFLINE=1` | never download browsers (a missing browser is a SKIP, i.e. a failure unless allowed) |
-| `AGENT_E2E_SEED` | `device` (default, also in CI): a browser registers the seeded passkeys on this run's own virtual security key. `store`: for a PC where this user cannot open that device; a helper writes them into the human store with the daemon's storage code, and the daemon restarts. This does **not** cover registration on the human device, and "no request reached the human device" then has no positive control. Scenarios that test the device (`humanDevice: true`: E2E-09, 43, 45, 46, 46/refused) are counted as `SKIP-DEVICE`, which does not fail the run |
+| `AGENT_E2E_SEED` | `device` (default, also in CI): a browser registers the seeded passkeys on this run's own virtual security key. `store`: for a PC where this user cannot open that device; a helper writes them into the human store with the daemon's storage code, and the daemon restarts. This does **not** cover registration on the human device, and "no request reached the human device" then has no positive control. Scenarios that test the device (`humanDevice: true`: E2E-09, 43, 45, 46, 46/refused, 88) are counted as `SKIP-DEVICE`, which does not fail the run |
 | `AGENT_E2E_KEEP=1` | keep the temp root; `AGENT_E2E_DEBUG=1` extra logging |
 | `AGENT_E2E_PASSLESS_BIN`, `AGENT_E2E_NOTIFY_DOUBLE_BIN`, `AGENT_E2E_GATEWAY_BIN`, `AGENT_E2E_NO_BUILD=1` | use prebuilt binaries (all three, or none) |
 
@@ -72,8 +72,9 @@ every command goes through `passless agent browser-control` and the daemon's CDP
 ## Prerequisites
 
 Node 20+, `npm ci` (done by `run.sh`, again whenever `package-lock.json` changes), `openssl`, `dbus-run-session`, `dbus-send`, `bwrap` (unprivileged user namespaces), `flock`, `xvfb-run` (headed only), a Rust
-toolchain, and `/dev/uhid` access (`modprobe uhid`, user in the `fido` group, udev rule from `CLAUDE.md`):
-the daemon always creates the human UHID device. Browsers: distro `/usr/bin/chromium`; Playwright Chromium and
+toolchain, a C compiler (`cc`), and `/dev/uhid` access (`modprobe uhid`, user in the `fido` group, udev rule from `CLAUDE.md`):
+the daemon always creates the human UHID device. This user must also be able to open new `/dev/hidraw*` security-key nodes: log in at
+the desktop (logind grants them to the active session, not under the login screen), or add a udev rule as the CI workflow does. Browsers: distro `/usr/bin/chromium`; Playwright Chromium and
 Chrome for Testing are downloaded once into `target/agent-e2e-cache/` (never into `~/.cache/ms-playwright`).
 
 ## Layout
@@ -81,7 +82,7 @@ Chrome for Testing are downloaded once into `target/agent-e2e-cache/` (never int
 - `lib/env.js` hermetic env and guards; `lib/daemon.js` config + daemon + product browser launch;
   `lib/browser.js` discovery and matrix; `lib/rp-server.js` + `pages/` test RP; `lib/tls.js` test CA and
   `rp-a.test` ... `rp-j.test` / `evil.test` via `--host-resolver-rules`; `lib/notify-double.js` (Rust tool in
-  `tools/notify-double`); `lib/escalation.js` (helpers of the P7 escalation scenarios, and the pre-request prompt text); `lib/agent-session.js` (`passless agent request-access` outside and inside a principal session); `lib/mcp-client.js` minimal MCP clients (stdio, and Streamable HTTP for the gateway); `lib/gateway.js` `raa-gateway` in front of the wrapper; `lib/scenario.js` matrix, CI tags and xfail.
+  `tools/notify-double`); `lib/escalation.js` (helpers of the P7 escalation scenarios, and the pre-request prompt text); `lib/agent-session.js` (`passless agent request-access` outside and inside a principal session); `lib/mcp-client.js` minimal MCP clients (stdio, and Streamable HTTP for the gateway); `lib/gateway.js` `raa-gateway` in front of the wrapper; `lib/test-dns.c` (preloaded into the gateway) answers its lookups of `.test` hosts, so no scenario needs a DNS server; `lib/scenario.js` matrix, CI tags and xfail.
 - `scenarios/e2e-NN-*.test.js` follow the catalogue in `docs/plans/agent-delegation-implementation.md`.
 - `lib/helpers.js`: `extensionEndpoint` (bearer, socket and build version from the extension worker), `FramedClient`
   (the daemon's wire protocol v2: `hello`, `request`, `abort`), proxy-shaped request bodies, and the daemon log patterns
@@ -200,6 +201,7 @@ whether a human node appeared anyway.
 | E2E-83 | `PASSLESS_ENCRYPTION_KEY` with a profile's own `local` store: the passkey file is ciphertext without the account name; no process has the key in its environment; it signs in after a daemon restart; with another key the daemon refuses to start |
 | E2E-84 | Multi-user sign-in with `storage.vault`: a real Vault (`vault` binary, else skipped), an identity provider and two users with only their OIDC tokens through `raa-gateway`. Each creates a passkey, which lands encrypted in their own Vault folder; after a daemon restart each signs in with their own; a repeated sign-in reads nothing from Vault; the store locks with the last session; a user unknown to Vault gets no session; no process has the key and no log has a token. `/two-daemons`: two daemons and gateways on one Vault sign in with one passkey, in turns and at once, and never use a counter twice |
 | E2E-86 | Claim rules of `raa-gateway` (`[[oidc.rules]]`), with a stand-in identity provider: two people of a group share the profile `team`; one creates its passkey and both sign in with it, each in their own session and under their own name in the daemon's audit; a listed user of that group keeps their own profile and cannot use the team's passkey, nor the team hers; without the claim, blocked, or with another's session nobody gets in |
+| E2E-89 | `[sync]` of `raa-gateway`: a passkey registered elsewhere is sealed for the daemon (`lib/sync.js`, HPKE of its own, as a check of the format) and sent through the gateway with a token for the sync. It is `created`, then `unchanged`; the user's agent signs in with it and the counter rises. With another user's token it does not open; one sealed 700 s ago is `clock`; the agent's token does not open `/sync/v1`, nor the sync token `/mcp`; a passkey that an agent registered is `not_synced` and stays. Both audits name the user, no log has a token or the ID. `/vault`: the same with `storage.vault` (`vault` binary, else skipped) |
 
 ## Agent-browser easy path (P10b)
 
@@ -254,6 +256,8 @@ E2E-85: tokens `alice` and `bob` with the same `request` rules, in one daemon an
 `bob` sign in, and his requests get prompts and answers of their own; his deny, his cooldown and the end of his session leave
 her pending request alone; his registration does not use the one she holds an approval for; his token with her session ID asks for
 nothing. E2E-85/revoke: both hold a grant for the same site; revoking one leaves the other signing in without a prompt, both ways.
+E2E-88: `passless client list` and `rename` wait for a verification prompt that is answered after 600 ms, while the daemon sends
+CTAPHID keepalives.
 
 ## Expected failures
 

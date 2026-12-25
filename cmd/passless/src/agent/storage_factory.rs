@@ -219,8 +219,8 @@ pub fn create_storage_bundle(config: AgentStorageConfig) -> Result<AgentStorageB
 
 /// Resolve the signing provider that belongs to an agent storage backend.
 ///
-/// Portable TPM storage must never silently fall back to the software provider.
-/// A fresh provider instance uses the same provisioned TPM parent and keeps its
+/// Portable and device-bound TPM storage must never silently fall back to the software provider.
+/// A fresh provider instance uses the same TPM parent and keeps its
 /// own TPM context, while the backend operation lock serializes credential use.
 pub fn key_provider_for_config(
     config: &AgentStorageConfig,
@@ -244,6 +244,27 @@ pub fn key_provider_for_config(
                         Error::Storage(format!(
                             "failed to create portable TPM key provider at {}: {:?}",
                             path.display(),
+                            e
+                        ))
+                    })?;
+            Ok(Arc::new(provider))
+        }
+        #[cfg(feature = "tpm")]
+        AgentStorageConfig::Tpm {
+            tcti,
+            device_bound: true,
+            ..
+        } => {
+            let tcti = if tcti.is_empty() {
+                None
+            } else {
+                Some(tcti.clone())
+            };
+            let provider =
+                crate::storage::tpm::portable::TpmCredentialKeyProvider::new_device_bound(tcti)
+                    .map_err(|e| {
+                        Error::Storage(format!(
+                            "failed to create device-bound TPM key provider: {:?}",
                             e
                         ))
                     })?;
@@ -343,6 +364,7 @@ pub fn create_storage_bundle_with_options(
             ref tcti,
             ref pin_path,
             portable,
+            device_bound,
         } => {
             let tcti_opt = if tcti.is_empty() {
                 None
@@ -404,6 +426,21 @@ pub fn create_storage_bundle_with_options(
                     ))
                 })?;
 
+                let tpm_key_provider = if device_bound {
+                    use crate::storage::tpm::portable::TpmCredentialKeyProvider;
+
+                    let provider = TpmCredentialKeyProvider::new_device_bound(tcti_opt.clone())
+                        .map_err(|e| {
+                            Error::Storage(format!(
+                                "failed to create device-bound TPM key provider: {:?}",
+                                e
+                            ))
+                        })?;
+                    Some(provider)
+                } else {
+                    None
+                };
+
                 let pin_storage =
                     crate::pin_storage::TpmPinStorage::new(pin_path.clone(), tcti_opt);
 
@@ -411,7 +448,7 @@ pub fn create_storage_bundle_with_options(
                     credential_storage: Arc::new(Mutex::new(Box::new(cred_storage))),
                     pin_storage: Arc::new(Mutex::new(Box::new(pin_storage))),
                     config,
-                    tpm_key_provider: None,
+                    tpm_key_provider,
                 })
             }
         }
@@ -902,6 +939,7 @@ mod tests {
             tcti: "device:/dev/tpmrm0".to_string(),
             pin_path: pin_dir.clone(),
             portable: false,
+            device_bound: false,
         };
         let pin_path = config.pin_state_path();
         let expected = passless_core::BackendConfig::canonicalize_path(&pin_dir);
@@ -952,6 +990,7 @@ mod tests {
             tcti: "device:/dev/tpmrm0".to_string(),
             pin_path: pin_dir.clone(),
             portable: false,
+            device_bound: false,
         };
         let bundle = match create_storage_bundle(config) {
             Ok(b) => b,

@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use zeroize::Zeroize;
 
 use super::ids::{CredentialRef, ExternalPrincipal, GrantId, PrincipalSessionId, ProfileId};
 
 use crate::metrics::DaemonMetrics;
+use crate::sync;
 
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
@@ -19,9 +21,10 @@ const MAX_START_URL_LEN: usize = 2048;
 /// Minor 3 (ADR 0014 amendment section 2.3): `PrincipalRequest::RequestAccess`.
 /// Minor 4: `RequestAccess.account` and `ListCredentials.rp_id` (session account selection).
 /// Minor 5: `ListSessions.after` (pages).
-/// Minor 6: `BrowserCookies`, and `EnsureBrowser { direct_cdp }` for a pipe-mode profile, which
+/// Minor 6: `AdminRequest::Sync` and `SyncKey`.
+/// Minor 7: `BrowserCookies`, and `EnsureBrowser { direct_cdp }` for a pipe-mode profile, which
 /// earlier daemons refuse.
-pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 6 };
+pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 7 };
 
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_USER_NAME_LEN: usize = 256;
@@ -307,7 +310,7 @@ impl ProtocolError {
     }
 }
 
-/// Longest user token [`AdminRequest::UnlockProfile`] takes.
+/// Longest user token [`AdminRequest::UnlockProfile`] and [`AdminRequest::Sync`] take.
 pub const MAX_USER_TOKEN_LEN: usize = 12_288;
 
 /// A user's access token: never shown by `Debug`.
@@ -322,6 +325,12 @@ impl UserToken {
 
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Drop for UserToken {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -474,6 +483,75 @@ pub enum AdminRequest {
     /// What the daemon counted since it started. It waits for nothing. A daemon that predates it
     /// refuses the request as malformed.
     Metrics,
+    /// Copy the user's own passkeys into the profile's store ([`crate::sync`]). For a gateway that
+    /// checked who the user is. No request returns a passkey.
+    Sync {
+        profile_id: ProfileId,
+        /// The user's token for sync. Vault checks it; a `local` store does not need it.
+        user_token: UserToken,
+        /// Whom the gateway says the request is from, for the audit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_principal: Option<ExternalPrincipal>,
+        action: SyncAction,
+    },
+    /// The key that synced passkeys are sealed to.
+    SyncKey,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum SyncAction {
+    Info,
+    List {
+        /// `next` of the page before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+    },
+    Put {
+        /// Base64url.
+        id: String,
+        body: sync::PutBody,
+    },
+    Delete {
+        id: String,
+        body: sync::DeleteBody,
+    },
+}
+
+/// Without the IDs, which belong into no log.
+impl fmt::Debug for SyncAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Info => "Info",
+            Self::List { .. } => "List(..)",
+            Self::Put { .. } => "Put(..)",
+            Self::Delete { .. } => "Delete(..)",
+        })
+    }
+}
+
+/// The answer to [`AdminRequest::Sync`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncAnswer {
+    Info(sync::Info),
+    List(sync::PasskeyList),
+    Put(sync::PutResult),
+    /// Also if there was none.
+    Deleted,
+    Refused(sync::SyncError),
+}
+
+impl fmt::Debug for SyncAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Info(_) => f.write_str("Info(..)"),
+            Self::List(_) => f.write_str("List(..)"),
+            Self::Put(result) => write!(f, "Put({result:?})"),
+            Self::Deleted => f.write_str("Deleted"),
+            Self::Refused(error) => write!(f, "Refused({error:?})"),
+        }
+    }
 }
 
 /// Why a principal session ended, as the daemon that ended it recorded it.
@@ -551,6 +629,8 @@ pub enum AdminResponse {
     ShutdownAccepted,
     SessionEnd(SessionEndResponse),
     Metrics(DaemonMetrics),
+    Sync(SyncAnswer),
+    SyncKey(sync::PublicKey),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1254,6 +1334,10 @@ pub struct CredentialSummary {
 pub struct CredentialList {
     pub credentials: Vec<CredentialSummary>,
     pub total: u32,
+    /// What is not in the list, for a human to read: passkeys that cannot be opened, and stores that
+    /// cannot be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1529,7 +1613,8 @@ impl Validate for AdminRequest {
             | Self::Shutdown
             | Self::AuditStatus
             | Self::AuditVerify
-            | Self::Metrics => {}
+            | Self::Metrics
+            | Self::SyncKey => {}
             Self::ListCredentials { rp_id } => {
                 if let Some(id) = rp_id {
                     check_str(id, "rp_id", MAX_RP_ID_LEN, &mut errors);
@@ -1621,6 +1706,15 @@ impl Validate for AdminRequest {
                 MAX_USER_TOKEN_LEN,
                 &mut errors,
             ),
+            // The rest is checked where it is answered, with an error for the user's passless.
+            Self::Sync { user_token, .. } => {
+                let len = user_token.expose().len();
+                if len > MAX_USER_TOKEN_LEN {
+                    errors.push(format!(
+                        "user_token: exceeds maximum length {MAX_USER_TOKEN_LEN} (got {len})"
+                    ));
+                }
+            }
             Self::WaitPrincipal { timeout_ms, .. } => {
                 if *timeout_ms > 5000 {
                     errors.push(format!(
@@ -2454,6 +2548,7 @@ mod tests {
                 created_at: Some(1700000000),
             }],
             total: 1,
+            problems: Vec::new(),
         };
         let frame = ResponseFrame::Admin(AdminResponseFrame::ok(
             3,
@@ -2990,7 +3085,16 @@ mod tests {
         let list = CredentialList {
             credentials: vec![],
             total: 0,
+            problems: Vec::new(),
         };
+        assert_eq!(json_roundtrip(&list), list);
+        // A client that does not know the field reads a list without problems.
+        assert_eq!(
+            serde_json::to_string(&list).unwrap(),
+            r#"{"credentials":[],"total":0}"#
+        );
+        let problems = vec!["profile 'work': its passkey store cannot be read".to_string()];
+        let list = CredentialList { problems, ..list };
         assert_eq!(json_roundtrip(&list), list);
     }
 
@@ -3014,6 +3118,7 @@ mod tests {
                 },
             ],
             total: 2,
+            problems: Vec::new(),
         };
         assert_eq!(json_roundtrip(&list), list);
     }
@@ -3812,5 +3917,67 @@ mod tests {
         let mut pids: Vec<u32> = found.iter().map(|session| session.pid).collect();
         pids.sort_unstable();
         assert_eq!(pids, (0..500).collect::<Vec<_>>());
+    }
+
+    fn sync_put(token: usize, sealed: usize) -> AdminRequest {
+        AdminRequest::Sync {
+            profile_id: ProfileId::new("p".repeat(128)).unwrap(),
+            user_token: UserToken::new("t".repeat(token)),
+            external_principal: Some(format!("oidc:{}", "x".repeat(123)).parse().unwrap()),
+            action: SyncAction::Put {
+                id: sync::encode_id(&[255; sync::MAX_ID_LEN]),
+                body: sync::PutBody {
+                    v: sync::VERSION,
+                    rp: "r".repeat(sync::MAX_RP_LEN),
+                    key: "k".repeat(32),
+                    sealed: sync::encode_id(&vec![255; sealed]),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn the_largest_sync_messages_fit() {
+        let request = sync_put(MAX_USER_TOKEN_LEN, sync::MAX_SEALED_LEN);
+        assert!(request.validate().is_ok());
+        let frame = RequestFrame::Admin(AdminRequestFrame {
+            v: CURRENT_VERSION,
+            seq: u64::MAX,
+            action: request,
+        });
+        let encoded = SeqpacketCodec::encode(&frame).unwrap();
+        assert!(SeqpacketCodec::decode::<RequestFrame>(&encoded).unwrap() == frame);
+        assert!(sync_put(MAX_USER_TOKEN_LEN + 1, 1).validate().is_err());
+
+        let passkeys = (0..sync::MAX_PASSKEYS as u16).map(|n| sync::Passkey {
+            id: sync::encode_id(&[&n.to_be_bytes()[..], &[1; 62]].concat()),
+            rp: "r".repeat(sync::MAX_RP_LEN),
+            synced: false,
+        });
+        let page = sync::PasskeyList::page(passkeys.collect(), None);
+        SeqpacketCodec::encode(&ResponseFrame::Admin(AdminResponseFrame::Ok {
+            v: CURRENT_VERSION,
+            seq: u64::MAX,
+            action: AdminResponse::Sync(SyncAnswer::List(page)),
+        }))
+        .unwrap();
+    }
+
+    /// The sockets of agents take principal requests only.
+    #[test]
+    fn no_principal_request_syncs() {
+        for request in [sync_put(1, 1), AdminRequest::SyncKey] {
+            let json = serde_json::to_vec(&request).unwrap();
+            assert!(serde_json::from_slice::<AdminRequest>(&json).is_ok());
+            assert!(serde_json::from_slice::<PrincipalRequest>(&json).is_err());
+        }
+    }
+
+    #[test]
+    fn the_debug_text_of_a_sync_request_has_no_secret_and_no_id() {
+        let text = format!("{:?}", sync_put(9, 9));
+        for hidden in ["ttt", "____", "rrr", "kkk"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
     }
 }

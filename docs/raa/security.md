@@ -2,7 +2,8 @@
 
 Read the [agent security model](../agents/security.md) first: RAA is agent mode with a network
 front end, and the same limit applies. Passless controls which sites the agent may sign in to with
-which passkey; after a sign-in, the agent can do whatever that browser session can.
+which passkey; after a sign-in, the agent can do whatever that browser session can. The parts, and
+[where the data is](architecture.md#where-the-data-is), are in the [architecture](architecture.md).
 
 ## The trust boundary is the container
 
@@ -13,8 +14,9 @@ Inside the container:
 - **Anyone with a token** can use every passkey its profile's rules allow, within the profile's
   `max_session_ttl` and `max_operations`.
 - **Anyone with the `raa-data` volume** has the encrypted passkeys (`local` backend), the clone of your
-  store (`pass`), the token hashes and the audit logs. The passkeys need `PASSLESS_ENCRYPTION_KEY` too.
-  Whoever controls the Docker daemon on the host has both.
+  store (`pass`), the token hashes and the audit logs. With `local` the passkeys need `PASSLESS_ENCRYPTION_KEY`
+  too. With `pass` the container's GPG key and deploy key are in the volume as well: only a passphrase on the GPG key
+  protects the passkeys there. Whoever controls the Docker daemon on the host has everything.
 - **The key stays with the daemon.** The gateway, the browser and the MCP servers do not inherit it.
   The container's first process (`tini`) and its entrypoint keep every secret variable of the
   container, `RAA_GATEWAY_HANDLE_KEY` too, in `/proc/<pid>/environ`, which code running as the
@@ -39,6 +41,8 @@ server has no sandbox. Code that gets out of either runs as the daemon's own use
 
 - read everything in `/data` and the encryption key, so with the `local` and `pass` backends **every user's
   passkeys**, not only those of the session it came from. With Vault, it can use the stores that are open;
+- read the key of the gateway's certificate, if it [has one](architecture.md#tls-inside-the-cluster), and pose as the gateway
+  elsewhere until that ends;
 - use the daemon's administrative socket: start sessions for any profile, under any name in the audit log;
 - control the other users' browsers, with the sites they are signed in to;
 - add a token to `tokens.toml`, unless it is mounted read-only, and come back with it later;
@@ -62,7 +66,7 @@ A token is a bearer secret bound to one profile and one browser server. With it 
 
 It does not grant the daemon's administrative interface, the configuration, or a shell. Tokens have
 no expiry: rotate them yourself, or use an identity provider's
-[access tokens](oidc.md) instead.
+[access tokens](oidc.md) instead. A static token may not have the profile of a user who can [sync](#passkeys-that-users-send).
 
 The gateway stores only each token's SHA-256. It checks `Origin` (403 before authentication when not
 in `allowed_origins`), and after `backoff.after` wrong tokens from one address it answers 429 for a
@@ -136,6 +140,9 @@ a passkey away from the agent, remove its rule from `config.toml` and restart, o
 passkey at the site. With the Helm chart, add a rule with `authenticate: deny` for the site instead: a
 user without any rule may sign in at every site.
 
+To end a user's [sync](#passkeys-that-users-send), set `blocked = true` or [end their login](sync-server.md#ending-a-login) at the
+identity provider. The copies that they sent stay: delete them in the store, and before somebody else gets the profile, empty it.
+
 ## The audit trail
 
 Two logs, both in the volume:
@@ -145,9 +152,15 @@ Two logs, both in the volume:
   tool. Failures carry the `client` address. Repeated refusals are counted instead of written, so that nobody
   fills the volume with them: `suppressed` says how many. At 50 MiB (`audit_max_bytes`) the file becomes
   `gateway-audit.jsonl.1`, and so on up to `.3`: four files, 200 MiB. A log that was larger before an upgrade
-  is kept until the third rotation after its own. Older lines are deleted. Requests that succeed are not limited,
-  so one busy user can push out the lines of the others: to keep them all, collect [standard
-  output](#the-audit-on-standard-output) elsewhere.
+  is kept until the third rotation after its own. Older lines are deleted. Requests that reach the browser's MCP
+  server are not limited, so whoever has a token can push out all older lines, their own and those of others, with
+  many of them. Turn on [standard output](#the-audit-on-standard-output) and collect it elsewhere to keep them.
+
+  Some answers to a user with a valid token leave no line: 404 for a session that has ended, never existed or is
+  someone else's; 503 for too many or too large requests at once; 408 and 413; and 400, except for a message without a
+  method in a session. (At `/sync/v1` they do leave one, except for 404.) The [metrics](metrics.md) count them by status code, without the user. A connection that is
+  closed before its request has arrived leaves no line either, nor does the 503 at the
+  [limit of connections](../../tools/raa-gateway/README.md#connections), which can come before the token is checked.
 - **The daemon's**, `/data/agent-audit/`: hash-chained records of every policy decision, ceremony,
   browser lease and principal session ([audit](../agents/audit.md)). The gateway launches each
   session with the external principal `token:<token id>` (`oidc:<name>:<subject>` for [OIDC
@@ -158,6 +171,10 @@ Two logs, both in the volume:
 
 So the token ID joins the two: what a client asked for in the gateway log, what it signed in the
 daemon log.
+
+The sync has events of its own: `sync` at the gateway, with `method` (`sync/put`, `sync/delete`...), the user and the outcome, and
+`sync.put`, `sync.delete` and `sync.refused` at the daemon, with the site. If the gateway stops while a change is on its way, only the
+daemon's line may be there.
 
 ```bash
 docker compose exec raa sh -c "grep -h '\"token_id\":\"laptop\"' /data/gateway-audit.jsonl*" | sort  # by time
@@ -201,12 +218,52 @@ docker compose logs raa | docker compose exec -T raa passless agent-admin --outp
 The check holds the lines in memory. For large logs run it elsewhere, not in the container that serves agents:
 `docker run --rm -i --network none <image> passless agent-admin --output plain audit verify-lines <collected.log`.
 
+## Passkeys that users send
+
+With [sync](sync.md), users' computers send copies of their passkeys. Each user has a login for it at the identity provider, whose
+token has a scope of its own. In the diagram, look at what each of the two tokens opens, and at what neither does:
+
+```mermaid
+flowchart LR
+    st["Token for the sync<br>on the user's computer"]
+    at["Token for agents"]
+    subgraph gw["raa-gateway"]
+        s["/sync/v1"]
+        m["/mcp"]
+    end
+    subgraph own["The user's own store"]
+        sent["Passkeys that the user sent"]
+        reg["Passkeys that an agent registered"]
+    end
+    st -->|"add, rename, delete"| s
+    st --x|"401 or 403"| m
+    at --x|"401 or 403"| s
+    at --> m
+    s --> sent
+    s -.->|"site and ID only"| reg
+    m -->|"sign in, where the rules allow it"| sent
+    m --> reg
+```
+
+- **Nobody gets a passkey out.** `/sync/v1` lists IDs and sites, and takes passkeys. No request returns one.
+- **A user reaches only their own store.** The user, the profile and the login at Vault all come from the one token of the request. A
+  profile that somebody else has too is refused.
+- **A stolen token for the sync** can list the sites, add passkeys of the thief's own accounts, delete what came through the sync, and
+  hold up its user's own requests. Another key under the ID of a passkey is refused, so it cannot replace one.
+- **Agents cannot reach it.** There is no tool for it, and `/mcp` and `/sync/v1` refuse each other's tokens. An agent that can sign in at
+  the identity provider as the user could get any token, so leave that site out of the user's passkeys; `*` does so by itself.
+- **Passkeys are sealed for the daemon** by the user's computer. Proxies and logs never have one in the clear. The key comes from
+  `PASSLESS_ENCRYPTION_KEY`: whoever gets that, also years later, can open recorded requests.
+- **A compromised server has everything that was sent to it.** The user's page says
+  [what that means and what to do](sync.md#what-a-compromised-server-means).
+
 ## Headless means fail-closed
 
 The container runs the daemon with `--agents-only`: there is no human to ask. A ceremony or pre-request
 that a `request` rule would put to a desktop prompt is refused instead, and audited as
 `policy.deny` with reason `headless`. A site without a rule is denied. So the agent can use exactly
-the sites with an `allow` rule, and the shipped `config.toml`, with none, allows nothing. Prefer
+the sites with an `allow` rule, and the shipped `config.toml`, with none, allows nothing. The Helm chart differs: for a
+user without any rule it writes one that allows sign-in at every site. Prefer
 exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
 [`isolated`](../agents/isolated.md) identities where the site allows a separate account.
 
@@ -226,10 +283,11 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
   restore from, and review unexpected commits (the container's author is `RAA_PASS_GIT_USER_NAME`).
 - **Using the store from your machine at the same time.** Every sign-in rewrites the passkey's file
   with the next signature counter, as one commit and push; passless pulls before writes and at most
-  every 2 seconds before reads, so each side signs with the other's latest counter.
-  - Run a passless with that pull-before-read behaviour on your machine too (the same version or
-    later). Otherwise its next sign-in after one by the container reuses a counter, and the site
-    refuses it.
+  every 2 seconds before reads. Counters follow the clock, so a sign-in also works before the other
+  side's last one has arrived.
+  - Your machine needs the same: a passless with [counters from the clock](../SIGNATURE_COUNTER.md)
+    and the right time. Otherwise its next sign-in after one by the container can have a lower
+    counter, and a site that checks it refuses the sign-in.
   - Writes on both sides in the same second race: one push is refused, and that side's next pull
     merges. The container merges with `-X theirs` (the remote's file wins a conflict). Set the same
     on your clone, or git stops at "divergent branches" until you merge by hand:
@@ -237,9 +295,10 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
     `git -C ~/.password-store config branch.main.mergeOptions "-X theirs"` (with your branch).
   - A passkey deleted on one side while the other signs with it comes back: the merge keeps the
     modified file. Delete it again once the container is idle.
-  - Nothing is lost or corrupted (each passkey is its own file, written atomically), but a racing
-    sign-in can still reuse a counter; signing in again fixes it. A failed pull or push is logged
-    and retried with the next write; an unreachable remote adds up to 10 seconds to a sign-in.
+  - Nothing is lost or corrupted (each passkey is its own file, written atomically), but two
+    sign-ins in the same second can still use the same counter; signing in again fixes it. A failed
+    pull or push is logged and retried with the next write; an unreachable remote adds up to 10
+    seconds to a sign-in.
 
 ## Known limitations
 
@@ -255,6 +314,8 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
   and back-off events, not on successful requests; Caddy's access log (off by default) has them.
 - **Policy is per profile, not per token.** Tokens bound to the same profile share its rules and
   passkeys; for different permissions, define another profile and bind tokens to it.
+- **A stolen token for the sync can keep its user from syncing.** Each user has one request at a time, and a slow one can take 10
+  seconds. The user's own sign-ins, and their agents, do not notice.
 - **No prompts.** `request` rules and escalations cannot be approved from the container.
 - **Unprivileged user namespaces** must be allowed on the host for Chromium's sandbox
   ([requirements](deploy.md#requirements)).

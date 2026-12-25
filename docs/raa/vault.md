@@ -11,7 +11,8 @@ user's access token --> raa-gateway --> passless daemon --login with the same to
 ```
 
 A sign-in needs both parts. Vault, its operators and its backups see only ciphertext; the container
-without a user's token has only a key and no passkeys.
+without a user's token has only a key and no passkeys. Step by step, as a diagram:
+[unlocking the passkeys](architecture.md#unlocking-the-passkeys-in-vault).
 
 ## Vault
 
@@ -47,7 +48,9 @@ ROLE
 ```
 
 One policy serves everyone, so a new user needs nothing in Vault. The scope matters as much here as in the
-gateway: without `bound_claims`, any MCP server that receives a user's token could log in with it.
+gateway: without `bound_claims`, any MCP server that receives a user's token could log in with it. If the MCP gateway
+[exchanges its callers' tokens](oidc.md#which-audiences-are-accepted), `bound_audiences` must be the new audience, without
+the old one.
 
 **Keep `user_claim` at `sub`.** This claim chooses the folder. If it is one that users can change, such as a user
 name or an email address, they can choose someone else's folder. Check what your provider puts in `sub`:
@@ -88,6 +91,10 @@ loopback. For a private CA, set `SSL_CERT_FILE` to its certificate. That file
 replaces the system's certificates for every service that passless calls: it must hold the CA of Vault, of the
 identity provider and of Firecrawl, if you use it.
 
+For a Vault in the same Kubernetes cluster, use its full name, such as `https://vault.vault.svc.cluster.local:8200`, and
+have that name in its certificate. RAA looks the name up for every request, and
+[a shorter one costs more DNS questions](../../charts/passless-raa/README.md#names-inside-the-cluster).
+
 Keep the Vault role's `token_ttl` at 10 minutes or more: an active user's store is opened again about every
 five. Each profile belongs to one user: the gateway refuses to start if two share one, and
 refuses static tokens for them.
@@ -96,6 +103,8 @@ refuses static tokens for them.
 
 - A store opens when its user starts a session, and locks when their last session ends, or 10 to 15
   minutes after they were last active. Locking revokes the Vault token, which its `default` policy must allow.
+  If locking fails, the gateway logs it and tries again, after 5 seconds and then less and less often, until it
+  works or the user starts a session. It does not if the daemon does not know the profile any more.
 - While a store is open, the daemon keeps the list of passkeys and the encrypted passkeys for a minute.
   Within it, a sign-in reads nothing from Vault and only writes the signature counter. Private keys are
   decrypted for each use only.
@@ -105,8 +114,17 @@ refuses static tokens for them.
   sign-in reads the signature counter again and takes the next one, so no counter is used twice. It fails if
   that takes more than 8 seconds, if Vault's answer to the write is lost, or if it finds that the passkey itself
   was replaced. A new passkey shows up in the others' open stores within a minute.
-- Do not delete a passkey with its metadata and write another by hand under the same name while its user is
-  active: its version numbers start again, so an open store can take it for the one it knows and overwrite it.
+- Vault numbers the versions of a passkey from 1 again if it was deleted with its metadata and stored once
+  more. So a store that was open meanwhile in another RAA container, or while you did that by hand, can take
+  the new one for the one it read before. For a minute at most, a sign-in there can then use the old copy and
+  write it over the new one. Deleting the passkey and sending it again repairs that. The container that syncs
+  a passkey reads Vault again at once.
+- To delete a passkey, use `vault kv metadata delete`. After `vault kv delete` no agent can sign in with it,
+  but Vault still lists it, and sync refuses to store it again (`deleted_in_vault`) until you delete its
+  metadata or run `vault kv undelete`.
+- Sync deletes only passkeys that came through it. Each says so inside what is encrypted, so Vault's operators
+  cannot see or change it. An older passless that signs in with a passkey removes that mark; the user's
+  passless sees that and sends the passkey again.
 - A user disabled at the identity provider loses their passkeys at most 15 minutes after their last access token expires.
 - If Vault does not answer, new sessions are refused (502, audit outcome `unlock_failed`; the reason is in the
   gateway's log).
@@ -123,8 +141,12 @@ vault write "identity/entity/id/$id" disabled=true
 
 Vault then refuses their logins, and the tokens it already gave them like revoked ones (above). Do not delete the entity: the next login
 makes a new one, with the same folder. The sites that their browser is already signed in to stay open:
-[end the sessions](oidc.md#removing-a-user) too.
+[end the sessions](oidc.md#removing-a-user) too. If [sync](sync-server.md#2-vault) has a login of its own, disable the user's entity there as well.
 
 To rotate the encryption key, set the new one and keep the old one in
 `PASSLESS_ENCRYPTION_PREVIOUS_KEY`: old passkeys stay readable and are encrypted again when next written.
 Remove the old key only when none is left under it.
+
+A passkey that is still under a removed key cannot be used: its owner's sign-ins with it fail and say that it
+cannot be opened, and the log names its site. Their other passkeys work, also those for the same site. Set the old
+key again to get it back.

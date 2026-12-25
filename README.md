@@ -58,15 +58,18 @@ Users should choose the solution that best fits their own security and practical
 - FIDO2/WebAuthn authentication without hardware tokens
 - Passkey support (resident credentials)
 - User verification via desktop notifications or PIN
-- PIN support with configurable enforcement policies
+- Optional [PIN](docs/PIN.md) with limited attempts
 - Storage backends:
   - [pass](https://www.passwordstore.org/) (encrypted, git-synced)
   - TPM 2.0 (Experimental), including a [portable TPM backend](docs/TPM_PORTABLE.md)
-    with TPM-resident non-exportable keys syncable across devices via a recovery seed
-  - Local filesystem (testing only)
+    with TPM-resident non-exportable keys syncable across devices via a recovery seed, and
+    [device-bound keys](docs/TPM_DEVICE_BOUND.md) that never leave one TPM
+  - Local filesystem, as plaintext files unless you [set an encryption key](docs/ENCRYPTED_LOCAL_STORE.md)
 - Security hardening (memory locking, core dump prevention)
 - Credential management via CTAP commands
 - Encrypted credential [backup and restore](docs/CREDENTIAL_BACKUP.md) (software credentials)
+- [Signature counters](docs/SIGNATURE_COUNTER.md) that follow the clock, so that several copies of a passkey can sign in
+- [Send copies of chosen passkeys](docs/raa/sync.md) to your agents on a server (experimental)
 - Change a credential's [credProtect level](docs/CRED_PROTECT.md), for example for SSH keys after `always_uv = false`
 
 ## Agent authentication (experimental)
@@ -105,7 +108,8 @@ To let an agent sign in through Playwright MCP, follow the [agent quick start](d
 See the [agent-mode overview](docs/agents/README.md) for configuration and threat-model guidance,
 and read the [agent security model](docs/agents/security.md) before enabling autonomous
 authentication. For agents on other machines, deploy the
-[remote agent access container](docs/raa/README.md).
+[remote agent access container](docs/raa/README.md); its [architecture](docs/raa/architecture.md) is explained
+with diagrams.
 
 ## Android
 
@@ -136,61 +140,23 @@ Password Store (Passkey Edition) is available from:
 
 ## PIN Support
 
-Passless supports optional PIN-based user verification. When a PIN is set, the authenticator
-requires PIN verification for WebAuthn operations based on the configured enforcement policy.
-
-### PIN Enforcement Policies
-
-| Policy | `always_uv=false` | `always_uv=true` |
-|--------|-------------------|------------------|
-| `never` | Notification | Notification |
-| `optional` | Notification | **PIN required** |
-| `required` | **PIN required** | **PIN required** |
-
-**Default:** `enforcement=optional`, `always_uv=true`
-
-### Behavior Matrix
-
-| PIN Set | `enforcement` | `always_uv` | User Verification Method |
-|---------|---------------|-------------|--------------------------|
-| No | any | any | Desktop notification |
-| Yes | `never` | `false` | Desktop notification |
-| Yes | `never` | `true` | Desktop notification |
-| Yes | `optional` | `false` | Desktop notification |
-| Yes | `optional` | `true` | PIN required |
-| Yes | `required` | `false` | PIN required |
-| Yes | `required` | `true` | PIN required |
-
-For OpenSSH `-sk` keys and `always_uv`, see
-[Client Compatibility](docs/CLIENT_COMPATIBILITY.md#openssh-security-keys--sk).
-
-### Setting a PIN
+With a PIN, you type it in the browser instead of clicking a notification:
 
 ```bash
-# Set a new PIN
 passless client pin set 1234
-
-# Change existing PIN
 passless client pin change 1234 5678
 ```
 
-### Configuration
+By default (`security.always_uv = true`) every sign-in and every new passkey needs it, and it is blocked
+after 8 wrong attempts:
 
 ```toml
 [pin]
-# PIN enforcement policy: "never", "optional", "required"
-enforcement = "optional"
-
-# Minimum PIN length (4-63 characters)
-min_length = 4
-
-# Maximum PIN retry attempts before lockout
 max_retries = 8
-
-# Maximum user verification retry attempts before UV is blocked
-# Use `passless client pin uv-reset` to restore after authentication
-max_uv_retries = 8
 ```
+
+See [docs/PIN.md](docs/PIN.md) for what it protects, and for what to do when it is forgotten, blocked or
+can't be read.
 
 Note: For enhanced security with hardware-backed protection, consider using the TPM backend
 which seals credentials to the TPM hardware. The experimental

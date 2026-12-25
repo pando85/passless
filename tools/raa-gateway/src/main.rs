@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
@@ -13,15 +14,21 @@ use passless_core::audit_stdout::AuditStdout;
 use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
-use raa_gateway::config::{BackoffSettings, Settings, allow_tool_flags};
+use raa_gateway::config::{BackoffSettings, Resolved, Settings, allow_tool_flags};
+use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
+use raa_gateway::files::{open_files, raise_limit, restore_limit};
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
-use raa_gateway::navigation::PrivateSite;
+use raa_gateway::navigation::{LOOKUPS, PrivateSite};
+use raa_gateway::peer::{DEFAULT_REACH, Members, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
+use raa_gateway::tls::{CertFiles, DEFAULT_RELOAD, ServerTls};
 use raa_gateway::token::TokenFile;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Notify;
 
 /// Authenticated MCP gateway: bridges MCP Streamable HTTP to `passless agent mcp <server>`.
 #[derive(Debug, Parser)]
@@ -81,10 +88,16 @@ struct ServeArgs {
     /// Token file (TOML, mode 0600). Required.
     #[arg(long, env = "RAA_GATEWAY_TOKENS")]
     tokens: Option<PathBuf>,
-    /// Address to listen on [default: 127.0.0.1:8080]. TLS is terminated by a reverse proxy in
-    /// front of the gateway.
+    /// Address to listen on [default: 127.0.0.1:8080]. Plain HTTP, for a reverse proxy in front of the
+    /// gateway that terminates TLS, unless there is a `--tls-cert`.
     #[arg(long, env = "RAA_GATEWAY_LISTEN")]
     listen: Option<SocketAddr>,
+    /// Speak HTTPS on `--listen`, with this certificate and its chain (PEM). It is read again when it changes.
+    #[arg(long, env = "RAA_GATEWAY_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+    /// The key of `--tls-cert` (PEM).
+    #[arg(long, env = "RAA_GATEWAY_TLS_KEY")]
+    tls_key: Option<PathBuf>,
     /// The passless executable each session runs as `agent mcp <server> --profile P`
     /// [default: passless].
     #[arg(long, env = "RAA_GATEWAY_PASSLESS")]
@@ -101,6 +114,10 @@ struct ServeArgs {
     /// Live sessions allowed on the gateway, all tokens together [default: 32].
     #[arg(long, env = "RAA_GATEWAY_MAX_SESSIONS")]
     max_sessions: Option<usize>,
+    /// Connections open at once [default: as many as the open files (`ulimit -n`) allow besides the
+    /// sessions, at most 1024].
+    #[arg(long, env = "RAA_GATEWAY_MAX_CONNECTIONS")]
+    max_connections: Option<usize>,
     /// Allowed tool (repeatable); replaces the default allowlist of SERVER (the default server
     /// when not given).
     #[arg(
@@ -179,10 +196,35 @@ struct ServeArgs {
     )]
     pass_env: Vec<String>,
     /// This gateway's IP address, as its peers reach it, for several gateways behind one address. Session
-    /// handles then name it, signed with the key in RAA_GATEWAY_HANDLE_KEY. Gateways do not forward
-    /// requests to each other yet.
+    /// handles then name it, signed with the key in RAA_GATEWAY_HANDLE_KEY. Needs the certificate options
+    /// below.
     #[arg(long, env = "RAA_GATEWAY_PEER_ADDRESS")]
     peer_address: Option<IpAddr>,
+    /// DNS name of all these gateways, this one included: a headless Service. Requests for the others'
+    /// sessions are sent on to them. The certificate below must have this name.
+    #[arg(long, env = "RAA_GATEWAY_PEER_SERVICE")]
+    peer_service: Option<String>,
+    /// Address to listen on for peers, with the same port on all [default: port 8443 of the peer address].
+    #[arg(long, env = "RAA_GATEWAY_PEER_LISTEN")]
+    peer_listen: Option<SocketAddr>,
+    /// Certificate of the peers, the same on all (PEM, with its chain). It and the next two files are read
+    /// again when they change.
+    #[arg(long, env = "RAA_GATEWAY_PEER_CERT")]
+    peer_cert: Option<PathBuf>,
+    /// Its private key (PEM).
+    #[arg(long, env = "RAA_GATEWAY_PEER_KEY")]
+    peer_key: Option<PathBuf>,
+    /// The CA that signed it, made for these peers alone (PEM): whoever has a certificate of this CA is
+    /// taken for a peer.
+    #[arg(long, env = "RAA_GATEWAY_PEER_CA")]
+    peer_ca: Option<PathBuf>,
+    /// Seconds that open sessions may go on after SIGTERM, while new ones start on the peers; 0 ends them at
+    /// once [default: 600 with peers; needs them].
+    #[arg(long, env = "RAA_GATEWAY_DRAIN_TIMEOUT")]
+    drain_timeout: Option<u64>,
+    /// Seconds without a request after which a session counts as finished then [default: 300].
+    #[arg(long, env = "RAA_GATEWAY_DRAIN_IDLE")]
+    drain_idle: Option<u64>,
     /// Wrong tokens from one client before it must wait; 0 disables the back-off [default: 5].
     #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_AFTER")]
     auth_backoff_after: Option<u32>,
@@ -207,6 +249,9 @@ fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = undumpable {
         log::warn!("cannot forbid core dumps and ptrace: {e}");
+    }
+    if let Err(e) = raise_limit() {
+        log::warn!("cannot raise the limit on open files: {e}");
     }
     match run(Cli::parse(), handle_keys) {
         Ok(()) => ExitCode::SUCCESS,
@@ -276,11 +321,14 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
     let flags = Settings {
         tokens: args.tokens.clone(),
         listen: args.listen,
+        tls_cert: args.tls_cert.clone(),
+        tls_key: args.tls_key.clone(),
         passless: args.passless.clone(),
         server: args.server,
         idle_timeout: args.idle_timeout,
         max_sessions_per_token: args.max_sessions_per_token,
         max_sessions: args.max_sessions,
+        max_connections: args.max_connections,
         with_access_tool: args.with_access_tool,
         audit_log: args.audit_log.clone(),
         audit_max_bytes: args.audit_max_bytes,
@@ -292,6 +340,13 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         allow_private: (!args.allow_private.is_empty()).then(|| args.allow_private.clone()),
         pass_env: (!args.pass_env.is_empty()).then(|| args.pass_env.clone()),
         peer_address: args.peer_address,
+        peer_service: args.peer_service.clone(),
+        peer_listen: args.peer_listen,
+        peer_cert: args.peer_cert.clone(),
+        peer_key: args.peer_key.clone(),
+        peer_ca: args.peer_ca.clone(),
+        drain_timeout: args.drain_timeout,
+        drain_idle: args.drain_idle,
         backoff: BackoffSettings {
             after: args.auth_backoff_after,
             initial_ms: args.auth_backoff_initial_ms,
@@ -301,8 +356,38 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         allowlist,
         // Config file only.
         oidc: Vec::new(),
+        sync: None,
     };
     Ok(flags.merge(file))
+}
+
+/// The certificate for clients.
+fn tls(resolved: &Resolved) -> Result<Option<ServerTls>, String> {
+    let load = |files: &CertFiles| {
+        warn_if_open(&files.key);
+        ServerTls::load(files.clone())
+    };
+    resolved.tls.as_ref().map(load).transpose()
+}
+
+/// The session handles, and what else a gateway with peers needs.
+fn peers(resolved: &Resolved, handle_keys: &EnvKeys) -> Result<(Handles, Option<Peers>), String> {
+    let settings = resolved.peers.as_ref();
+    let handles = Handles::new(settings.map(|peers| peers.address), handle_keys)?;
+    let peers = settings
+        .map(|settings| {
+            warn_if_open(&settings.files.key);
+            Ok::<_, String>(Peers {
+                listen: settings.listen,
+                members: Members::Name(settings.service.clone()),
+                tls: PeerTls::load(settings.files.clone(), &settings.service)?,
+                reload: DEFAULT_RELOAD,
+                reach: DEFAULT_REACH,
+                forwards: Arc::default(),
+            })
+        })
+        .transpose()?;
+    Ok((handles, peers))
 }
 
 fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
@@ -310,13 +395,16 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     if args.print_config {
         // Validate first: never print settings `serve` would refuse.
         let resolved = settings.clone().resolve()?;
-        Handles::new(resolved.peer_address, handle_keys)?;
+        peers(&resolved, handle_keys)?;
+        tls(&resolved)?;
         let text = toml::to_string(&settings.with_defaults()).map_err(|e| e.to_string())?;
         print!("{text}");
         return Ok(());
     }
     let resolved = settings.resolve()?;
-    let handles = Handles::new(resolved.peer_address, handle_keys)?;
+    let (handles, peers) = peers(&resolved, handle_keys)?;
+    let tls = tls(&resolved)?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
     // Fail early on an unreadable or invalid token file.
     let tokens = TokenFile::load(&resolved.tokens).map_err(|e| e.to_string())?;
     if tokens.tokens.is_empty() && resolved.oidc.is_empty() {
@@ -330,6 +418,14 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         for token in tokens.tokens.iter().filter(|t| t.profile == profile) {
             log::warn!(
                 "token '{}' uses the profile '{profile}' of {rule}: they share its passkeys",
+                token.id
+            );
+        }
+    }
+    for (user, profile) in resolved.oidc.sync_profiles() {
+        for token in tokens.tokens.iter().filter(|t| t.profile == profile) {
+            log::warn!(
+                "token '{}' is refused: its profile '{profile}' is for the passkeys that {user} syncs",
                 token.id
             );
         }
@@ -358,6 +454,15 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         let stdout = AuditStdout::start("gateway").map_err(|e| format!("audit_stdout: {e}"))?;
         audit = audit.with_stdout(stdout);
     }
+    let (max, files) = (resolved.max_connections, open_files());
+    if max > resolved.fitting_connections(files) {
+        log::warn!(
+            "{files} open files are few for {max} connections and {} sessions: raise the hard limit (`ulimit -Hn`), \
+             or the gateway may stop answering",
+            resolved.max_sessions
+        );
+    }
+    log::info!("at most {max} connections at once");
     log::info!("default server: {}", resolved.server);
     for server in McpServer::ALL {
         log::info!(
@@ -375,6 +480,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     }
     let audit = Arc::new(audit);
     let listen = resolved.listen;
+    let cut = Arc::<Notify>::default();
     let config = ServeConfig {
         tokens: resolved.tokens,
         oidc: resolved.oidc,
@@ -384,11 +490,17 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
             pass_env: resolved.pass_env,
         },
         handles,
+        peers,
+        tls,
+        drain: resolved.drain,
+        cut: cut.clone(),
         daemon_socket: daemon_socket(),
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
         max_sessions_per_token: resolved.max_sessions_per_token,
         max_sessions: resolved.max_sessions,
+        connections: Limits::new(resolved.max_connections),
+        lookups: LOOKUPS,
         allowlists: resolved.allowlists,
         allowed_origins: resolved.allowed_origins,
         trusted_proxies: resolved.trusted_proxies,
@@ -406,7 +518,11 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
             .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
         // The bound address, not the requested one: `--listen 127.0.0.1:0` picks a free port.
         let local = listener.local_addr().unwrap_or(listen);
-        log::info!("listening on http://{local}/mcp");
+        let stop = stop_signal(cut).map_err(|e| e.to_string())?;
+        log::info!("listening on {scheme}://{local}/mcp");
+        if config.oidc.has_sync() {
+            log::info!("sync of passkeys on {scheme}://{local}/sync/v1");
+        }
         if let Some(listen) = resolved.metrics_listen {
             let listener = tokio::net::TcpListener::bind(listen)
                 .await
@@ -416,11 +532,12 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
             tokio::spawn(metrics::serve(
                 listener,
                 audit.clone(),
+                config.peers.as_ref().map(|peers| peers.forwards.clone()),
                 Daemon::new(daemon_socket()),
                 config.max_sessions,
             ));
         }
-        serve(config, audit, listener, shutdown_signal())
+        serve(config, audit, listener, stop)
             .await
             .map_err(|e| e.to_string())
     });
@@ -429,32 +546,37 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     served
 }
 
-/// Ctrl+C or SIGTERM.
-async fn shutdown_signal() {
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
+/// Completes on SIGTERM and SIGINT (Ctrl+C). SIGINT, or another SIGTERM, also ends sessions and requests that
+/// are allowed to go on (`cut`): it is what the container sends when the daemon is gone.
+fn stop_signal(cut: Arc<Notify>) -> std::io::Result<impl Future<Output = ()> + Send + 'static> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => cut.notify_one(),
         }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate => {}
-    }
-    log::info!("shutting down");
+        log::info!("shutting down");
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            cut.notify_one();
+        });
+    })
 }
 
 /// The IDs of the daemon's enabled profiles; `None` when it does not answer.
 fn daemon_profiles(passless: &Path) -> Option<BTreeSet<String>> {
-    let mut child = Process::new(passless)
+    let mut command = Process::new(passless);
+    command
         .args(["agent-admin", "profile", "list"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    restore_limit(&mut command);
+    let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

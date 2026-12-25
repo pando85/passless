@@ -9,6 +9,7 @@ use passless_core::agent::{
     ProfileId, SessionEndReason,
 };
 use passless_core::metrics::OperationResult;
+use passless_core::sync::{PutResult, SyncError};
 
 use super::grant::{CeremonyId, GrantRequestId};
 use super::granted_rules::{GrantKind, PermittingRule, RequestSource};
@@ -44,11 +45,13 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 ///   otherwise. `principal.launch` and `principal.exit` are written for every principal session,
 ///   keyed by `principal_session_id_hash`; `principal.exit` gives why the session ended and how
 ///   its process exited.
-/// - 8 (ADR 0014 section 4.3, the CDP relay): new kind `browser_cookies.read`, written each time the
+/// - 8: `sync.put`, `sync.delete` and `sync.refused`, for the passkeys that a user's passless copies
+///   into the store of a profile. `external_principal` is whom the gateway named.
+/// - 9 (ADR 0014 section 4.3, the CDP relay): new kind `browser_cookies.read`, written each time the
 ///   daemon is asked for the cookies of a site in a session's browser, before it answers.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 8;
+pub const AUDIT_SCHEMA_VERSION: u32 = 9;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -263,6 +266,24 @@ const SECTION_12_OTHER_RECORD_FIELDS: &[(&str, &[&str])] = &[
             "reason",
             "exit_code",
             "signal",
+        ],
+    ),
+    (
+        "sync.put",
+        &["profile_id", "rp_id", "credential_ref", "result"],
+    ),
+    (
+        "sync.delete",
+        &["profile_id", "rp_id", "credential_ref", "result"],
+    ),
+    (
+        "sync.refused",
+        &[
+            "profile_id",
+            "rp_id",
+            "credential_ref",
+            "result",
+            "suppressed",
         ],
     ),
     (
@@ -643,6 +664,13 @@ pub enum AuditPayload {
     AdminSessionRevoke(AdminSessionRevokeMeta),
     #[serde(rename = "admin.shutdown_request")]
     AdminShutdownRequest(AdminShutdownRequestMeta),
+
+    #[serde(rename = "sync.put")]
+    SyncPut(SyncMeta<SyncPutResult>),
+    #[serde(rename = "sync.delete")]
+    SyncDelete(SyncMeta<SyncDeleteResult>),
+    #[serde(rename = "sync.refused")]
+    SyncRefused(SyncRefusedMeta),
 }
 
 impl AuditPayload {
@@ -736,6 +764,9 @@ impl AuditPayload {
             Self::AdminGrantRevoke(_) => "admin.grant_revoke",
             Self::AdminSessionRevoke(_) => "admin.session_revoke",
             Self::AdminShutdownRequest(_) => "admin.shutdown_request",
+            Self::SyncPut(_) => "sync.put",
+            Self::SyncDelete(_) => "sync.delete",
+            Self::SyncRefused(_) => "sync.refused",
         }
     }
 }
@@ -2106,6 +2137,55 @@ pub struct AdminCredentialDeleteMeta {
     profile_id: ProfileId,
     credential: CredentialRef,
     rp_id: String,
+}
+
+/// A request of the user's passless about a passkey. Site and credential are null if it named none, or
+/// none that could be read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncMeta<T> {
+    profile_id: ProfileId,
+    rp_id: Option<String>,
+    credential_ref: Option<CredentialRef>,
+    result: T,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRefusedMeta {
+    #[serde(flatten)]
+    refused: SyncMeta<SyncError>,
+    /// How many of the same refusals followed the last such record of the profile without one of their
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suppressed: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncPutResult {
+    Created,
+    Updated,
+    Unchanged,
+    /// The store did not confirm the change: it may have been carried out.
+    Unknown,
+}
+
+impl From<PutResult> for SyncPutResult {
+    fn from(result: PutResult) -> Self {
+        match result {
+            PutResult::Created => Self::Created,
+            PutResult::Updated => Self::Updated,
+            PutResult::Unchanged => Self::Unchanged,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDeleteResult {
+    Deleted,
+    Missing,
+    /// As in [`SyncPutResult::Unknown`]. The same request again may then find nothing.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3712,6 +3792,50 @@ impl AdminCredentialDeleteBuilder {
     }
 }
 
+/// The records of one sync request.
+#[derive(Clone)]
+pub struct SyncRecorder {
+    profile_id: ProfileId,
+    passkey: Option<(String, CredentialRef)>,
+}
+
+impl SyncRecorder {
+    /// `passkey`: its RP ID and credential ID.
+    pub fn new(profile_id: ProfileId, passkey: Option<(&str, &[u8])>) -> Self {
+        Self {
+            profile_id,
+            passkey: passkey
+                .map(|(rp_id, id)| (rp_id.to_string(), CredentialRef::with_default_domain(id))),
+        }
+    }
+
+    fn meta<T>(self, result: T) -> SyncMeta<T> {
+        let (rp_id, credential_ref) = self.passkey.unzip();
+        SyncMeta {
+            profile_id: self.profile_id,
+            rp_id,
+            credential_ref,
+            result,
+        }
+    }
+
+    pub fn put(self, result: SyncPutResult) -> AuditEvent {
+        AuditEvent::new(AuditPayload::SyncPut(self.meta(result)))
+    }
+
+    pub fn delete(self, result: SyncDeleteResult) -> AuditEvent {
+        AuditEvent::new(AuditPayload::SyncDelete(self.meta(result)))
+    }
+
+    /// `suppressed`: how many of the same refusals have no record of their own.
+    pub fn refused(self, error: SyncError, suppressed: u64) -> AuditEvent {
+        AuditEvent::new(AuditPayload::SyncRefused(SyncRefusedMeta {
+            refused: self.meta(error),
+            suppressed: (suppressed > 0).then_some(suppressed),
+        }))
+    }
+}
+
 pub struct AdminCredentialRenameBuilder {
     credential: CredentialRef,
 }
@@ -3890,6 +4014,11 @@ mod tests {
         let cer_id = CeremonyId::new();
 
         vec![
+            SyncRecorder::new(pid.clone(), Some(("example.com", b"id")))
+                .put(SyncPutResult::Created),
+            SyncRecorder::new(pid.clone(), Some(("example.com", b"id")))
+                .delete(SyncDeleteResult::Missing),
+            SyncRecorder::new(pid.clone(), None).refused(SyncError::Expired, 2),
             DaemonStartBuilder::new(1234, BackendKind::Local).build(),
             DaemonStopBuilder::new(StopReason::GracefulShutdown, 3600).build(),
             ConfigReloadBuilder::new(1, 3).build(),
@@ -4164,7 +4293,7 @@ mod tests {
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
         assert_eq!(
-            AUDIT_SCHEMA_VERSION, 8,
+            AUDIT_SCHEMA_VERSION, 9,
             "`browser_cookies.read` records who was given the cookies of a site (ADR 0014 section \
              4.3)"
         );
@@ -4646,12 +4775,12 @@ mod tests {
     #[test]
     fn test_all_event_kinds_constructible() {
         let events = all_test_events();
-        assert_eq!(events.len(), 66);
+        assert_eq!(events.len(), 69);
         let mut kinds = HashSet::new();
         for event in &events {
             kinds.insert(event.kind_name().to_string());
         }
-        assert_eq!(kinds.len(), 66, "duplicate kind names detected");
+        assert_eq!(kinds.len(), 69, "duplicate kind names detected");
     }
 
     #[test]
@@ -4898,6 +5027,9 @@ mod tests {
             "pre_approval.issued",
             "pre_approval.consumed",
             "pre_approval.expired",
+            "sync.put",
+            "sync.delete",
+            "sync.refused",
         ];
         let events = all_test_events();
         let mut actual_kinds: Vec<&str> = events.iter().map(|e| e.kind_name()).collect();

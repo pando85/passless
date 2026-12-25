@@ -13,16 +13,20 @@ MCP client --HTTPS, bearer token--> Caddy --HTTP--> raa-gateway --> passless age
                                                                     (one per session)      passless daemon
 ```
 
+How the parts work together, with diagrams: [architecture](architecture.md).
+
 1. [Deploy](deploy.md): compose, DNS and TLS, the `pass` backend's secrets, upgrades, backups.
 2. [Clients](clients.md): Claude Code and other MCP clients, Playwright or chrome-devtools per token.
 3. [Security](security.md): the trust boundary, what a token grants, revocation, the audit trail,
    known limitations.
 4. [Users from an identity provider](oidc.md) (optional): OIDC access tokens, behind an MCP gateway.
 5. [Passkeys in Vault](vault.md) (optional): each OIDC user's passkeys in their own Vault folder.
-6. [Reading signed-in pages with Firecrawl](firecrawl.md) (optional): page text behind a login, without
+6. [Sending your passkeys to RAA](sync.md) (optional): passless on your computer keeps the server's copies up to date.
+   For operators: [setting it up at the server](sync-server.md).
+7. [Reading signed-in pages with Firecrawl](firecrawl.md) (optional): page text behind a login, without
    showing the agent the session.
-7. [Metrics](metrics.md) (optional): sessions, refusals and durations for Prometheus.
-8. [Kubernetes](../../charts/passless-raa/README.md): the Helm chart, instead of compose.
+8. [Metrics](metrics.md) (optional): sessions, refusals and durations for Prometheus.
+9. [Kubernetes](../../charts/passless-raa/README.md): the Helm chart, instead of compose.
 
 Reference: [the image](../../contrib/raa/README.md) (build, `docker run` flags, variables, smoke
 tests), [raa-gateway](../../tools/raa-gateway/README.md) (configuration, allowlists, HTTP

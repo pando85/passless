@@ -21,6 +21,8 @@ pub mod mcp_relay;
 pub mod mcp_session;
 #[cfg(feature = "agent")]
 pub mod playwright_mcp;
+#[cfg(feature = "sync")]
+pub mod sync;
 #[cfg(feature = "tpm")]
 pub mod tpm;
 #[cfg(feature = "tpm")]

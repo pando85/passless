@@ -9,6 +9,9 @@ tests:
   - it: Needs a user
     set: {users: []}
     asserts: [{failedTemplate: {errorPattern: "users is empty"}}]
+  - it: Refuses the units of Docker, where m is a thousandth in Kubernetes
+    set: {runSize: 512m}
+    asserts: [{failedTemplate: {errorPattern: "runSize"}}]
   - it: Refuses to have metrics scraped that are off
     set: {metrics.serviceMonitor.enabled: true}
     asserts: [{failedTemplate: {errorPattern: "needs metrics.enabled"}}]
@@ -30,6 +33,21 @@ tests:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp]}
       users: [{name: alice, subject: a}]
     asserts: [{failedTemplate: {errorPattern: "oidc.requiredScopes"}}]
+  - it: Refuses several audiences where only one is accepted
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp, raa], requiredScopes: [s], soleAudience: true}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "exactly one of oidc.audiences"}}]
+  - it: Refuses to advertise a URL without TLS
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], resource: "http://raa.example/mcp"}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "resource"}}]
+  - it: Refuses scopes for clients that nothing tells them
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], advertisedScopes: ["api://x/s"]}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "advertisedScopes needs oidc.resource"}}]
   - it: Refuses a subject without an identity provider
     set: {users: [{name: alice, subject: a}]}
     asserts: [{failedTemplate: {errorPattern: "needs oidc.enabled"}}]
@@ -78,12 +96,108 @@ tests:
   - it: Refuses claim rules without an identity provider
     set: {oidc.rules: [{name: team, claims: {role: staff}, shared: true}]}
     asserts: [{failedTemplate: {errorPattern: "oidc.rules needs oidc.enabled"}}]
+  - it: Refuses workloads with Vault
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      vault: {enabled: true, address: "https://vault.example"}
+      users: [{name: alice, subject: a}]
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "workloadIdentity cannot be used with vault.enabled"}}]
+  - it: Refuses workloads with a user's profile
+    set:
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: alice, claims: {sub: a}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "alice. is listed twice"}}]
+  - it: Refuses the same issuer twice
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      users: [{name: alice, subject: a}]
+      workloadIdentity: [{name: cluster, issuer: "https://idp.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "cluster. is listed twice"}}]
+  - it: Refuses the tokens with which pods call the cluster's API
+    set:
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: "https://k8s.example", rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "its issuer, not this server"}}]
+  - it: Refuses the audience of the Kubernetes API
+    set:
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: "https://kubernetes.default.svc", rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "is the Kubernetes API"}}]
+  - it: Refuses a block that could belong to another provider
+    set:
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+      gateway.extraConfig: "[[oidc.users]]\nsubject = \"m\"\nblocked = true"
+    asserts: [{failedTemplate: {errorPattern: "it is not clear whose"}}]
+  - it: Refuses it also below a comment about the provider
+    set:
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+      gateway.extraConfig: "# Added to the last [[oidc]]\n[[oidc.users]]\nsubject = \"m\"\nblocked = true"
+    asserts: [{failedTemplate: {errorPattern: "it is not clear whose"}}]
+  - it: Refuses it also with a quoted key
+    set:
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+      gateway.extraConfig: "  [[ \"oidc\".users ]]\nsubject = \"m\"\nblocked = true"
+    asserts: [{failedTemplate: {errorPattern: "it is not clear whose"}}]
+  - it: Refuses blocked users without their provider
+    set:
+      oidc: {blocked: [m]}
+      users: [{name: alice}]
+    asserts: [{failedTemplate: {errorPattern: "oidc.blocked needs oidc.enabled"}}]
+  - it: Refuses a rule for everyone on GitHub
+    set:
+      workloadIdentity: [{name: github, issuer: "https://token.actions.githubusercontent.com", audience: raa, rules: [{name: agents, claims: {ref: refs/heads/main}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "github: a rule lets in the workflows of everyone"}}]
+  - it: Refuses a user who is also blocked
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], blocked: [a]}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "also in oidc.blocked"}}]
+  - it: Refuses a name for the audit that the gateway refuses
+    set:
+      workloadIdentity: [{name: my.cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "/workloadIdentity/0/name"}}]
+  - it: Refuses a longer one too
+    set:
+      workloadIdentity: [{name: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "/workloadIdentity/0/name"}}]
+  - it: Refuses keys over plain HTTP
+    set:
+      workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, jwksUrl: "http://localhost.example/keys", rules: [{name: agents, claims: {sub: a}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "jwksUrl"}}]
+  - it: Refuses such keys of the users' provider
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], jwksUrl: "http://idp.example/keys"}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "jwksUrl"}}]
+  - it: Needs a rule for each issuer of workloads
+    set: {workloadIdentity: [{name: cluster, issuer: "https://k8s.example", audience: raa, rules: []}]}
+    asserts: [{failedTemplate: {errorPattern: "rules"}}]
   - it: Needs a subject for each user with Vault
     set:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
       vault: {enabled: true, address: "https://vault.example"}
       users: [{name: alice, subject: a}, {name: bob}]
     asserts: [{failedTemplate: {errorPattern: "bob. needs a subject"}}]
+  - it: Needs an identity provider for the sync
+    set: {sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync]}}
+    asserts: [{failedTemplate: {errorPattern: "sync.enabled needs oidc.enabled"}}]
+  - it: Needs a user of the sync's own store
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {a: b}, shared: true}]}
+      sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync]}
+    asserts: [{failedTemplate: {errorPattern: "sync.enabled needs users with a subject"}}]
+  - it: Refuses the sync into a password store
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync]}
+      pass: {enabled: true, gitUrl: "git@git.example:me/store.git", existingSecret: store}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "cannot be used with pass.enabled"}}]
+  - it: Refuses the role of the agents for the sync
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync]}
+      vault: {enabled: true, address: "https://vault.example", sync: {role: passless}}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "needs a role of its own"}}]
   - it: Refuses Vault over plain HTTP
     set: {vault.address: "http://vault.example"}
     asserts: [{failedTemplate: {errorPattern: "vault"}}]
@@ -116,3 +230,6 @@ tests:
   - it: Refuses unknown values
     set: {gateway.idleTimout: 5}
     asserts: [{failedTemplate: {errorPattern: "idleTimout"}}]
+  - it: Refuses a DNS option that is a number, as Kubernetes does
+    set: {dnsConfig.options: [{name: ndots, value: 4}]}
+    asserts: [{failedTemplate: {errorPattern: "dnsConfig.*value"}}]

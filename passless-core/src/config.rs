@@ -167,6 +167,14 @@ pub struct TpmBackendConfig {
     #[serde(default)]
     #[default(false)]
     pub portable: bool,
+
+    /// Generate credential keys inside the TPM that can never leave it (fixedTPM)
+    ///
+    /// Such keys have no backup and do not survive a cleared TPM. Excludes `portable`.
+    #[arg(long = "tpm-device-bound", env = "PASSLESS_TPM_DEVICE_BOUND")]
+    #[serde(default)]
+    #[default(false)]
+    pub device_bound: bool,
 }
 
 /// Security configuration
@@ -185,7 +193,23 @@ pub struct SecurityConfig {
     #[default(true)]
     pub disable_core_dumps: bool,
 
-    /// Enable constant signature counter to help RPs detect cloned authenticators
+    /// How the signature counter of a passkey goes up at each sign-in:
+    /// - "clock" (default): to the unix time in seconds, or by one if that is higher. Copies of a passkey on
+    ///   machines with a correct clock can then all sign in
+    /// - "increment": by one. For passkeys that exist only once
+    /// - "constant": always 0. Sites that have seen a higher value may refuse the sign-in
+    ///
+    /// See docs/SIGNATURE_COUNTER.md before changing it.
+    #[arg(
+        long = "signature-counter",
+        env = "PASSLESS_SIGNATURE_COUNTER",
+        value_name = "MODE",
+        num_args = 1
+    )]
+    #[serde(default)]
+    pub signature_counter: Option<SignatureCounter>,
+
+    /// Same as signature_counter = "constant", and wins over signature_counter
     #[arg(
         long = "constant-signature-counter",
         env = "PASSLESS_CONSTANT_SIGNATURE_COUNTER",
@@ -228,14 +252,15 @@ pub struct SecurityConfig {
     ///
     /// Also sets the WebAuthn backup-eligibility (BE) flag assigned to newly
     /// registered credentials: `false` (default) marks them single-device
-    /// (`BE=0`), `true` marks them backup-eligible (`BE=1`). Existing
-    /// credentials are not migrated; they keep the state they were created with.
+    /// (`BE=0`), `true` marks them backup-eligible (`BE=1`), except those with
+    /// device-bound TPM keys. Existing credentials are not migrated; they
+    /// keep the state they were created with.
     ///
     /// Disabled by default because exporting a software credential changes its
-    /// security model. TPM and other non-exportable key providers remain
-    /// unsupported. Strict relying parties (e.g. Kanidm) reject a credential
-    /// whose BE flag changes after registration, so keep this setting stable.
-    /// See docs/CREDENTIAL_BACKUP.md.
+    /// security model. Keys generated in a TPM cannot be exported; those of
+    /// the legacy TPM mode can. Strict relying parties (e.g. Kanidm) reject a
+    /// credential whose BE flag changes after registration, so keep this
+    /// setting stable. See docs/CREDENTIAL_BACKUP.md.
     #[arg(
         long = "enable-credential-backup",
         env = "PASSLESS_ENABLE_CREDENTIAL_BACKUP",
@@ -269,10 +294,8 @@ pub struct SecurityConfig {
     pub encryption_previous_key_file: String,
 
     /// Always require user verification for all operations
-    /// - When PIN is set + pin.enforcement="required": requires PIN
-    /// - When PIN is set + pin.enforcement="optional": depends on context
-    /// - When PIN is set + pin.enforcement="never": uses notification fallback
-    /// - When PIN not set: uses notification
+    /// - With a PIN: requires the PIN. pin.enforcement="required" does so also when this is false
+    /// - Without a PIN: requires a click on the notification
     #[arg(
         long = "always-uv",
         env = "PASSLESS_ALWAYS_UV",
@@ -315,16 +338,45 @@ pub struct SecurityConfig {
     pub notification_timeout: u32,
 }
 
+/// How the signature counter of a passkey goes up at each sign-in
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SignatureCounter {
+    /// To the unix time in seconds, or by one if that is higher
+    #[default]
+    Clock,
+    /// By one
+    Increment,
+    /// Not at all: always 0
+    Constant,
+}
+
+impl std::str::FromStr for SignatureCounter {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "clock" => Ok(SignatureCounter::Clock),
+            "increment" => Ok(SignatureCounter::Increment),
+            "constant" => Ok(SignatureCounter::Constant),
+            _ => Err(format!(
+                "Invalid signature counter '{}'. Must be: clock, increment, or constant",
+                s
+            )),
+        }
+    }
+}
+
 /// PIN enforcement policy
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PinEnforcement {
-    /// Never require PIN, always use notification fallback (backward compatible)
+    /// As `Optional`, but a PIN that Git brings in during a request still allows a click for it
     Never,
-    /// Use PIN only when always_uv=true or client requests UV
+    /// Ask for a PIN that is set when always_uv=true or the client requests verification
     #[default]
     Optional,
-    /// Always require PIN when set (most secure)
+    /// Always ask for a PIN that is set
     Required,
 }
 
@@ -358,10 +410,11 @@ impl std::fmt::Display for PinEnforcement {
 #[derive(ClapSerde, Debug, Clone, Serialize, Deserialize, ConfigDoc)]
 #[group(id = "pin")]
 pub struct PinConfig {
-    /// PIN enforcement policy when PIN is set:
-    /// - "never": Always use notification fallback (backward compatible, convenience)
-    /// - "optional": Use PIN only when always_uv=true or client requests UV
-    /// - "required": Always require PIN when set (most secure)
+    /// When a PIN that is set is asked for (docs/PIN.md):
+    /// - "optional": as security.always_uv says
+    /// - "required": always, also with always_uv=false
+    /// - "never": as "optional". The difference is only a PIN that Git brings in during a request:
+    ///   that request still accepts a click
     #[arg(
         long = "pin-enforcement",
         env = "PASSLESS_PIN_ENFORCEMENT",
@@ -371,7 +424,8 @@ pub struct PinConfig {
     #[default(PinEnforcement::Optional)]
     pub enforcement: PinEnforcement,
 
-    /// Minimum PIN length in characters (CTAP spec: 4-63)
+    /// Minimum length of a new PIN in bytes (4-63): a letter without an accent and a digit are one.
+    /// A shorter PIN from before goes on working
     #[arg(
         long = "pin-min-length",
         env = "PASSLESS_PIN_MIN_LENGTH",
@@ -405,8 +459,10 @@ pub struct PinConfig {
     #[default(8)]
     pub max_uv_retries: u8,
 
-    /// Auto-lock timeout in seconds after max failed attempts (0 = disabled)
-    /// After lockout, authenticator must be reset to use PIN again
+    /// Seconds until a blocked PIN has all its attempts again. 0: never, the PIN stays blocked until
+    /// it is removed (docs/PIN.md).
+    /// With a timeout, somebody can try max_retries PINs per timeout, without end. With max_retries
+    /// of 3 or less that needs no restart in between: use a long timeout or a long PIN
     #[arg(
         long = "pin-auto-lock-timeout",
         env = "PASSLESS_PIN_AUTO_LOCK_TIMEOUT",
@@ -441,6 +497,31 @@ impl PinConfig {
 }
 
 impl SecurityConfig {
+    /// The signature counter in force: `constant_signature_counter` wins over `signature_counter`.
+    pub fn signature_counter_mode(&self) -> SignatureCounter {
+        if self.constant_signature_counter {
+            SignatureCounter::Constant
+        } else {
+            self.signature_counter.unwrap_or_default()
+        }
+    }
+
+    /// What a valid configuration still tells the operator. The daemon logs it at startup.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.constant_signature_counter
+            && self
+                .signature_counter
+                .is_some_and(|mode| mode != SignatureCounter::Constant)
+        {
+            warnings.push(
+                "security.signature_counter is not used: constant_signature_counter = true wins, also over the command line"
+                    .to_string(),
+            );
+        }
+        warnings
+    }
+
     /// Apply security hardening measures
     pub fn apply_hardening(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.disable_core_dumps {
@@ -486,11 +567,88 @@ impl SecurityConfig {
     }
 }
 
+/// `[sync]`: where the user's passkeys are sent, and which of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncConfig {
+    /// The raa-gateway in front of the remote daemon
+    pub server: String,
+    /// The RP IDs whose passkeys are sent; `*`: all but the login provider's own
+    pub sites: Vec<String>,
+    /// RP IDs that are never sent
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// The OIDC provider that the user logs in at
+    pub issuer: String,
+    pub client_id: String,
+    #[serde(default = "sync_scopes")]
+    pub scopes: Vec<String>,
+    /// Open the login page once when the login is lost
+    #[serde(default = "sync_open_login_page")]
+    pub open_login_page: bool,
+}
+
+fn sync_scopes() -> Vec<String> {
+    vec!["passless_sync".to_string()]
+}
+
+fn sync_open_login_page() -> bool {
+    true
+}
+
+#[cfg(feature = "sync")]
+impl SyncConfig {
+    /// Every site, in [`Self::sites`].
+    pub const ALL_SITES: &str = "*";
+
+    /// Whether tokens and passkeys can go to `url`: `https`, or `http` to this machine.
+    pub fn is_safe_url(url: &str) -> bool {
+        url::Url::parse(url).is_ok_and(|url| {
+            let loopback = match url.host() {
+                Some(url::Host::Domain(name)) => name == "localhost",
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                None => return false,
+            };
+            url.scheme() == "https" || (url.scheme() == "http" && loopback)
+        })
+    }
+
+    pub fn validate(&self) -> crate::error::Result<()> {
+        let error = |message: String| Err(Error::Config(format!("sync.{message}")));
+        for (name, text) in [("server", &self.server), ("issuer", &self.issuer)] {
+            if !Self::is_safe_url(text) {
+                return error(format!("{name} must be an https URL, got '{text}'"));
+            }
+        }
+        if self.client_id.is_empty() {
+            return error("client_id must not be empty".to_string());
+        }
+        let is_scope = |scope: &String| {
+            !scope.is_empty() && !scope.contains(|c: char| c.is_whitespace() || c.is_control())
+        };
+        if self.scopes.is_empty() || !self.scopes.iter().all(is_scope) {
+            return error("scopes must be a list of scope names".to_string());
+        }
+        for (name, sites) in [("sites", &self.sites), ("exclude", &self.exclude)] {
+            for site in sites {
+                let all = name == "sites" && site == Self::ALL_SITES;
+                if !all && (site.contains('*') || crate::sync::check_rp(site).is_err()) {
+                    return error(format!(
+                        "{name} must hold exact RP IDs in lower case, got '{site}'"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Main application configuration
 /// Note: Cannot derive Clone/Debug because it has #[clap_serde] fields
 #[derive(ClapSerde, Serialize, Deserialize, Debug, ConfigDoc)]
 pub struct AppConfig {
-    /// Storage backend type: pass, tpm (experimental), or local (for testing)
+    /// Storage backend type: pass, tpm (experimental), or local (plaintext files unless an encryption key is set)
     #[arg(short = 't', long = "backend-type", env = "PASSLESS_BACKEND_TYPE")]
     #[serde(default)]
     #[default("pass".to_string())]
@@ -538,6 +696,10 @@ pub struct AppConfig {
     #[default(false)]
     #[serde(default)]
     pub audit_stdout: bool,
+
+    /// One-way sync of the user's passkeys to a remote daemon; off without it
+    #[arg(skip)]
+    pub sync: Option<SyncConfig>,
 
     /// Pass backend configuration
     #[clap_serde]
@@ -587,6 +749,7 @@ pub enum BackendConfig {
         path: String,
         tcti: String,
         portable: bool,
+        device_bound: bool,
     },
 }
 
@@ -774,10 +937,17 @@ impl AppConfig {
                 gpg_backend: self.pass.gpg_backend.clone(),
             }),
             #[cfg(feature = "tpm")]
+            "tpm" if self.tpm.portable && self.tpm.device_bound => {
+                Err(crate::error::Error::Config(
+                    "TPM options 'portable' and 'device_bound' exclude each other".to_string(),
+                ))
+            }
+            #[cfg(feature = "tpm")]
             "tpm" => Ok(BackendConfig::Tpm {
                 path: self.tpm.path.clone(),
                 tcti: self.tpm.tcti.clone(),
                 portable: self.tpm.portable,
+                device_bound: self.tpm.device_bound,
             }),
             _ => Err(crate::error::Error::Config(format!(
                 "Invalid backend_type '{}'. Must be one of: local, pass, tpm",
@@ -831,7 +1001,36 @@ impl AppConfig {
                 self.agents.validate_profile_stores(self.agents_only)?;
             }
         }
-        self.validate_agents_only()
+        self.validate_agents_only()?;
+        match &self.sync {
+            Some(sync) => self.validate_sync(sync),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether this daemon can sync what is in its store.
+    #[cfg(feature = "sync")]
+    fn validate_sync(&self, sync: &SyncConfig) -> crate::error::Result<()> {
+        let error = |message: &str| Err(Error::Config(format!("[sync] {message}")));
+        if !matches!(self.backend_type.as_str(), "local" | "pass") {
+            return error("needs the `local` or `pass` backend: other keys cannot leave the store");
+        }
+        if self.agents_only {
+            return error(
+                "sends the passkeys of a user, which an agents_only daemon does not have",
+            );
+        }
+        if self.security.signature_counter_mode() != SignatureCounter::Clock {
+            return error("needs signature_counter = \"clock\", or sites may refuse the copies");
+        }
+        sync.validate()
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn validate_sync(&self, _sync: &SyncConfig) -> crate::error::Result<()> {
+        Err(Error::Config(
+            "[sync] requires a passless build with the `sync` feature".to_string(),
+        ))
     }
 
     /// `agents_only` runs nothing but the agent runtime, so it needs agent mode with at least one
@@ -921,6 +1120,50 @@ impl std::fmt::Display for OutputFormat {
     }
 }
 
+#[cfg(feature = "sync")]
+#[derive(Subcommand, Debug, Clone)]
+pub enum SyncCommand {
+    /// Log in at the login provider, also after a lost login or for a new key of the server
+    Login {
+        /// Print the address of the login page for a browser elsewhere, and take the address that it
+        /// ends at
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Show the login, the server, the sites and how many passkeys are in which state
+    Status {
+        /// Output format: plain (default) or json
+        #[arg(
+            short = 'o',
+            long = "output",
+            value_name = "FORMAT",
+            default_value = "plain"
+        )]
+        output: OutputFormat,
+    },
+    /// Compare and send now. GnuPG may ask for your passphrase, and a smartcard for a touch
+    Now {
+        /// Show the deletions that wait for you, and ask whether to go on with them
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Send passkeys again that are gone from the server
+    Resend {
+        /// The site, as its exact RP ID
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        site: Option<String>,
+        /// Those of all sites
+        #[arg(long)]
+        all: bool,
+    },
+    /// End the sync on this computer. The copies stay at the server
+    Logout {
+        /// Delete the copies that this computer sent
+        #[arg(long)]
+        delete_copies: bool,
+    },
+}
+
 /// Subcommands for passless
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
@@ -956,6 +1199,14 @@ pub enum Commands {
 
         #[command(subcommand)]
         action: ClientAction,
+    },
+    /// Send your passkeys to a remote daemon, for your agents there
+    ///
+    /// These commands need a running passless with `[sync]` in its configuration.
+    #[cfg(feature = "sync")]
+    Sync {
+        #[command(subcommand)]
+        action: SyncCommand,
     },
     /// Agent administration commands
     #[cfg(feature = "agent")]
@@ -1166,6 +1417,15 @@ pub enum AgentAdminAction {
         #[command(subcommand)]
         action: AdminAuditAction,
     },
+    /// Copy a user's own passkeys into the store of a profile
+    ///
+    /// For a gateway that receives them from the user's passless. Standard input holds the user's
+    /// token on the first line (it can be empty for `storage.local`), then the request as JSON. A
+    /// passkey is never returned.
+    Sync {
+        #[command(subcommand)]
+        action: AdminSyncAction,
+    },
     /// Shut down the running daemon
     #[command(hide = true)]
     Shutdown {
@@ -1219,6 +1479,33 @@ pub enum AdminProfileAction {
         #[arg(value_name = "PROFILE")]
         profile: String,
     },
+}
+
+/// Admin sync actions
+#[cfg(feature = "agent")]
+#[derive(Subcommand, Debug, Clone)]
+pub enum AdminSyncAction {
+    /// Show the key that passkeys are sealed to, to compare its ID with the one a client shows
+    Key,
+    /// Tell the store, the key and the kind of signature counter
+    Info(AdminSyncTarget),
+    /// List the IDs and sites of the passkeys in the store: `{"after": <next of the page before>}`
+    List(AdminSyncTarget),
+    /// Store a sealed passkey: `{"id": .., "body": {"v": 1, "rp": .., "key": .., "sealed": ..}}`
+    Put(AdminSyncTarget),
+    /// Delete a passkey: `{"id": .., "body": {"v": 1, "rp": ..}}`
+    Delete(AdminSyncTarget),
+}
+
+#[cfg(feature = "agent")]
+#[derive(clap::Args, Debug, Clone)]
+pub struct AdminSyncTarget {
+    /// Profile identifier
+    #[arg(value_name = "PROFILE")]
+    pub profile: String,
+    /// Whom the request is from, for the audit, such as `oidc:<issuer name>:<subject>`
+    #[arg(long, value_name = "SCHEME:VALUE")]
+    pub external_principal: Option<crate::agent::ExternalPrincipal>,
 }
 
 /// Admin policy actions
@@ -1470,7 +1757,8 @@ pub enum ClientAction {
     Devices,
     /// Get authenticator information (capabilities, AAGUID, versions, etc.)
     Info,
-    /// Reset the authenticator (WARNING: deletes ALL credentials)
+    /// Reset the authenticator (WARNING: deletes ALL credentials). Not needed for a forgotten PIN: see
+    /// docs/PIN.md
     Reset {
         /// Confirmation flag that must be provided twice for safety
         #[arg(long = "yes-i-really-want-to-reset-my-device", action = ArgAction::Count)]
@@ -1564,7 +1852,7 @@ pub enum ClientAction {
         #[arg(long = "yes-i-understand-this-restores-a-passkey")]
         confirm: bool,
     },
-    /// PIN management commands
+    /// PIN management commands (docs/PIN.md has the steps for a forgotten or blocked PIN)
     Pin {
         #[command(subcommand)]
         action: PinAction,
@@ -1986,6 +2274,26 @@ mod tests {
             auto_lock_timeout: 0,
         };
         assert_eq!(config.max_uv_retries, 8);
+    }
+
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn tpm_portable_and_device_bound_exclude_each_other() {
+        let mut config = AppConfig {
+            backend_type: "tpm".to_string(),
+            ..AppConfig::default()
+        };
+        config.tpm.device_bound = true;
+        assert!(matches!(
+            config.backend(),
+            Ok(BackendConfig::Tpm {
+                portable: false,
+                device_bound: true,
+                ..
+            })
+        ));
+        config.tpm.portable = true;
+        assert!(config.backend().is_err());
     }
 
     #[test]
@@ -3235,5 +3543,107 @@ authenticate = "allow"
         let config = AppConfig::from(&mut default_args.config);
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("`agent` feature"), "{err}");
+    }
+
+    const SYNC: &str = r#"
+[sync]
+server = "https://raa.example.com"
+sites = ["github.com", "example.org"]
+issuer = "https://id.example.com"
+client_id = "passless-sync"
+"#;
+
+    fn load_sync(text: &str) -> crate::error::Result<AppConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        AppConfig::load(
+            &mut Args::try_parse_from(["passless", "-c", path.to_str().unwrap()]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn sync_is_off_by_default_and_not_printed() {
+        let config = AppConfig::from(&mut Args::parse_from(["passless"]).config);
+        assert_eq!(config.sync, None);
+        config.validate().unwrap();
+        let printed = config.to_toml_with_comments();
+        let is_sync = |line: &str| line.trim_start_matches(['#', ' ', '[']).starts_with("sync");
+        assert!(!printed.lines().any(is_sync), "{printed}");
+        assert!(
+            load_sync("[sync]\nserver = \"https://a.example\"\n").is_err(),
+            "no sites"
+        );
+        assert!(
+            load_sync(&format!("{SYNC}site = []\n")).is_err(),
+            "unknown key"
+        );
+    }
+
+    #[test]
+    fn sync_needs_a_build_that_has_it() {
+        let config = load_sync(SYNC).unwrap();
+        let sync = config.sync.as_ref().unwrap();
+        assert_eq!(sync.scopes, ["passless_sync"]);
+        assert!(sync.exclude.is_empty() && sync.open_login_page);
+        let error = config.validate().err().map(|e| e.to_string());
+        assert_eq!(error.is_none(), cfg!(feature = "sync"), "{error:?}");
+        assert!(error.is_none_or(|error| error.contains("`sync` feature")));
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn sync_needs_a_store_and_a_counter_that_can_be_copied() {
+        let valid = |text: String| {
+            let config = load_sync(&text).unwrap();
+            config.validate_sync(config.sync.as_ref().unwrap())
+        };
+        valid(SYNC.to_string()).unwrap();
+        valid(format!("backend_type = \"local\"\n{SYNC}")).unwrap();
+        for (text, expected) in [
+            (format!("backend_type = \"tpm\"\n{SYNC}"), "backend"),
+            (format!("agents_only = true\n{SYNC}"), "agents_only"),
+            (
+                format!("{SYNC}\n[security]\nsignature_counter = \"increment\"\n"),
+                "signature_counter",
+            ),
+            (
+                format!("{SYNC}\n[security]\nconstant_signature_counter = true\n"),
+                "signature_counter",
+            ),
+        ] {
+            let error = valid(text).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+
+        let sync = load_sync(SYNC).unwrap().sync.unwrap();
+        type Change = fn(&mut SyncConfig);
+        let good: [Change; 4] = [
+            |c| c.sites = vec!["*".into(), "id.example.com".into(), "ssh:".into()],
+            |c| c.sites = Vec::new(),
+            |c| c.server = "http://127.0.0.1:8080".into(),
+            |c| c.issuer = "http://[::1]:8080/realm".into(),
+        ];
+        for (n, change) in good.into_iter().enumerate() {
+            let mut sync = sync.clone();
+            change(&mut sync);
+            sync.validate().unwrap_or_else(|e| panic!("good {n}: {e}"));
+        }
+        let bad: [Change; 9] = [
+            |c| c.server = "http://raa.example.com".into(),
+            |c| c.issuer = "id.example.com".into(),
+            |c| c.issuer = "file:///etc/passwd".into(),
+            |c| c.client_id = String::new(),
+            |c| c.scopes = Vec::new(),
+            |c| c.scopes = vec!["a b".into()],
+            |c| c.sites = vec!["*.example.com".into()],
+            |c| c.sites = vec!["Example.com".into()],
+            |c| c.exclude = vec!["*".into()],
+        ];
+        for (n, change) in bad.into_iter().enumerate() {
+            let mut sync = sync.clone();
+            change(&mut sync);
+            assert!(sync.validate().is_err(), "bad {n}");
+        }
     }
 }

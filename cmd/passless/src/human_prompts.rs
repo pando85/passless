@@ -6,7 +6,8 @@
 
 use crate::notification::{
     NotificationResult, interaction_mode_is_automatic, show_credential_protection_notification,
-    show_error_notification, show_user_presence_notification, show_verification_notification,
+    show_error_notification, show_refusal_notification, show_user_presence_notification,
+    show_verification_notification,
 };
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,9 +33,10 @@ pub trait HumanPrompts: Send {
         timeout_seconds: u32,
     ) -> Result<NotificationResult, String>;
 
-    /// Consent to lower the protection of stored credentials. `body` is daemon-derived text.
+    /// Consent to lower the protection of stored credentials, or to delete one that cannot be opened.
+    /// `body` is daemon-derived text.
     /// Closing the prompt or letting it time out is `Dismissed`, which refuses just like `Denied`.
-    fn confirm_credential_protection_lowering(
+    fn confirm_credential_change(
         &mut self,
         summary: &str,
         body: &str,
@@ -45,9 +47,21 @@ pub trait HumanPrompts: Send {
     /// (`PASSLESS_INTERACTION_MODE=automatic`). `Err` when the setting cannot be read.
     fn interaction_is_automatic(&self) -> Result<bool, String>;
 
-    /// Tell the user about a storage problem they must fix themselves. Nothing to answer.
-    /// The default does nothing, so scripted test prompts stay silent.
+    /// Tell the user about a problem, mostly of the storage, that they must fix themselves. Nothing
+    /// to answer. The default does nothing, so scripted test prompts stay silent.
     fn storage_problem(&mut self, _title: &str, _body: &str) {}
+
+    /// Tell why a request fails, and wait until the user closes that, for `timeout_seconds` at most and
+    /// while `is_wanted`. Where nobody can close it, it does not wait.
+    fn refusal(
+        &mut self,
+        title: &str,
+        reason: &str,
+        _timeout_seconds: u32,
+        _is_wanted: &dyn Fn() -> bool,
+    ) {
+        self.storage_problem(title, reason);
+    }
 }
 
 /// Desktop notifications.
@@ -74,7 +88,7 @@ impl HumanPrompts for DesktopPrompts {
         show_verification_notification(operation, relying_party, user, timeout_seconds)
     }
 
-    fn confirm_credential_protection_lowering(
+    fn confirm_credential_change(
         &mut self,
         summary: &str,
         body: &str,
@@ -97,6 +111,21 @@ impl HumanPrompts for DesktopPrompts {
     fn storage_problem(&mut self, title: &str, body: &str) {
         if let Err(e) = show_error_notification(title, body) {
             log::warn!("{}", e);
+        }
+    }
+
+    fn refusal(
+        &mut self,
+        title: &str,
+        reason: &str,
+        timeout_seconds: u32,
+        is_wanted: &dyn Fn() -> bool,
+    ) {
+        if self.interaction_is_automatic() != Ok(false) {
+            return self.storage_problem(title, reason);
+        }
+        if let Err(e) = show_refusal_notification(title, reason, timeout_seconds, is_wanted) {
+            log::warn!("{title}: {e}");
         }
     }
 }

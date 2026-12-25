@@ -135,7 +135,8 @@ async function startGateway(stack, o = {}) {
   // The wrappers get a reduced environment (session.rs WRAPPER_ENV): the npx stand-in's own variables are passed by name.
   args.push('--pass-env', ['AGENT_E2E_NPX_LOG', 'AGENT_E2E_NPX_MODULES', ...(o.passEnv || [])].join(','));
   const out = fs.openSync(logFile, 'a');
-  const child = env.spawnTracked(spawn, bins.gateway, args, { env: gwEnv, cwd: dir, stdio: ['ignore', out, out] });
+  // The gateway looks up the RP's host; the preloaded library answers for `.test` (lib/test-dns.c). The wrappers do not get it.
+  const child = env.spawnTracked(spawn, bins.gateway, args, { env: { ...gwEnv, LD_PRELOAD: bins.testDns }, cwd: dir, stdio: ['ignore', out, out] });
   fs.closeSync(out);
   gw.child = child;
   gw.args = args;
@@ -143,6 +144,7 @@ async function startGateway(stack, o = {}) {
   const deadline = Date.now() + 20000;
   for (;;) {
     const m = /listening on (http:\/\/[\d.]+:\d+)\/mcp/.exec(gw.log());
+    if (/LD_PRELOAD cannot be preloaded/.test(gw.log())) throw new Error(`the gateway did not load ${bins.testDns}: ${gw.log().slice(0, 600)}`);
     if (m) { gw.base = m[1]; gw.url = `${m[1]}/mcp`; break; }
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`raa-gateway exited (${child.exitCode ?? child.signalCode}): ${gw.log().slice(-1200)}`);
     if (Date.now() > deadline) { env.killTree(child.pid); throw new Error(`raa-gateway did not listen within 20 s: ${gw.log().slice(-1200)}`); }

@@ -3,6 +3,7 @@
 A Helm chart for [Passless RAA](https://github.com/pando85/passless/blob/master/docs/raa/README.md):
 remote AI agents sign in to websites with passkeys, through an authenticated MCP gateway, without ever
 seeing a credential. One release serves several users, each with their own browser and passkeys.
+How it works, with diagrams: [architecture](https://github.com/pando85/passless/blob/master/docs/raa/architecture.md).
 
 Source code can be found here:
 
@@ -69,6 +70,13 @@ rules:
     authenticate: allow
 ```
 
+Without an MCP gateway in front, set `oidc.resource` to the public URL of the endpoint, for example
+`https://raa.example.com/mcp`: clients then find the identity provider and
+[sign in by themselves](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#clients-that-sign-in-by-themselves).
+With one that exchanges its callers' tokens, set `oidc.soleAudience`, and
+[only tokens for this server](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#which-audiences-are-accepted) are
+accepted.
+
 To give one profile, with the same passkeys, to a whole group, use
 [`oidc.rules`](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#one-profile-for-a-group). Not together with
 Vault:
@@ -85,6 +93,70 @@ oidc:
 Several entries may name the same profile. Sites for that profile only go into the `rules` of one of them: they belong
 to the profile, whichever entry holds them, and so to everyone who gets it.
 
+## Pods and CI jobs without a secret
+
+`workloadIdentity` accepts the tokens that a Kubernetes cluster or a CI gives its workloads. The [OIDC
+guide](https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#workloads) has the pod's side, and what the cluster
+must allow. Not together with Vault:
+
+```yaml
+workloadIdentity:
+  - name: cluster
+    issuer: https://kubernetes.default.svc.cluster.local
+    audience: https://raa.example.com/mcp      # what the pod asks its token for
+    rules:
+      - name: agents
+        claims:
+          /kubernetes.io/namespace: agents
+        shared: true
+caBundle:
+  configMap: kube-root-ca.crt                  # the CA of the cluster's API
+```
+
+## Passkeys that users send from their computers
+
+With `sync`, the passless of each user in `oidc.users` can send copies of their passkeys. It needs a second client at the
+identity provider, a role for it in Vault, and a public route to `/sync/v1` alone. What each part is for, and the settings
+of Vault and of the providers: [the operator's guide](https://github.com/pando85/passless/blob/master/docs/raa/sync-server.md).
+
+```yaml
+sync:
+  enabled: true
+  issuer: https://idp.example/oauth2/openid/passless-sync
+  audiences: [passless-sync]
+vault:
+  sync:
+    role: passless-sync
+    authMount: jwt-sync        # only if it has a login of its own in Vault
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: raa.example.com
+      paths: [{path: /sync/v1, pathType: Prefix}]
+networkPolicy:
+  enabled: true
+  from:                        # the MCP gateway, and the ingress controller
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agentgateway-system}}
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
+```
+
+## Names inside the cluster
+
+For a Vault in the same cluster, set `vault.address` to its full name, such as `https://vault.vault.svc.cluster.local:8200`,
+if its certificate has that name; the same goes for `firecrawl.url`. The pod then finds it without trying the search domains
+first. Leave issuers as the provider names them: they must be the same as in the tokens.
+
+The pod's `dnsConfig` repeats a lost DNS question after 1 second instead of 5, and sets `ndots` to 4. Do not lower it: with
+3, `vault-0.vault-internal.vault.svc` is asked outside the cluster first, with 2 also `vault.vault.svc`, and with 1 even
+`vault.vault`, which may then lead to someone else's server. If you change one option, repeat the others: the list is
+replaced as a whole. To get the cluster's defaults back:
+
+```yaml
+dnsConfig:
+  options: []
+```
+
 ## Reading signed-in pages with Firecrawl
 
 `firecrawl.url` and `firecrawl.sites` add a tool that returns pages behind a login as Markdown, read by a
@@ -96,7 +168,7 @@ first.
 ```yaml
 firecrawl:
   enabled: true
-  url: http://firecrawl-api.firecrawl.svc:3002
+  url: http://firecrawl-api.firecrawl.svc.cluster.local:3002
   sites: [example.com]
 networkPolicy:
   enabled: true
@@ -115,11 +187,44 @@ networkPolicy:
 
 ## Exposing it
 
-The gateway speaks plain HTTP. Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
+The gateway speaks plain HTTP, unless it has a [certificate](#tls-inside-the-cluster). Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
 `ingress` or `httpRoute`. Its sessions are long-lived: raise the proxy's read timeout above a minute.
 
 With static tokens, also set `gateway.trustedProxies` to the proxy's addresses. Otherwise the gateway sees all
 clients as one, and one client's wrong tokens make all of them wait.
+
+## TLS inside the cluster
+
+Between the ingress or MCP gateway and the pod, tokens travel in plain HTTP. If neither a service mesh nor your network plugin
+encrypts that, let the gateway do it ([when it helps](https://github.com/pando85/passless/blob/master/docs/raa/architecture.md#tls-inside-the-cluster)).
+For example with cert-manager and a CA of your own:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: raa-internal-tls, namespace: raa}
+spec:
+  secretName: raa-internal-tls    # not the one of the ingress, which is for its public name
+  dnsNames: [passless-raa.raa.svc, passless-raa.raa.svc.cluster.local]
+  issuerRef: {name: internal-ca, kind: ClusterIssuer}
+```
+
+```yaml
+gateway:
+  tls: {existingSecret: raa-internal-tls}    # with tls.crt and tls.key
+```
+
+- The Service's port then speaks **only HTTPS**, and its name is `https` instead of `http`. Clients in the cluster use
+  `https://passless-raa.raa.svc:8080/mcp` and must trust the CA (Node: `NODE_EXTRA_CA_CERTS`).
+- **What is in front must speak HTTPS to it**, and check the certificate: with `httpRoute` a
+  [BackendTLSPolicy](https://gateway-api.sigs.k8s.io/reference/api-types/policy/backendtlspolicy/) for the Service, in agentgateway
+  [`backendTLS`](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/backend-tls/), with
+  `ingress` the annotations of its controller. The one that turns on HTTPS often checks nothing: ingress-nginx needs
+  `proxy-ssl-secret`, `proxy-ssl-verify: "on"` and `proxy-ssl-name` besides `backend-protocol: HTTPS`.
+- **A renewal needs no restart** and ends no session. Kubernetes takes about a minute to bring the new files into the pod, and the
+  gateway looks at them every 10 seconds.
+- The Secret must exist before the pod starts. Metrics stay plain HTTP.
+- With `existingConfigMap` too, turn it on with this value and not in `gateway.toml`: the probes and the Service follow it.
 
 ## Security
 
@@ -182,7 +287,8 @@ helm upgrade passless-raa oci://ghcr.io/pando85/helm-charts/passless-raa -n pass
 ```
 
 To rotate the encryption key, add the new one to the Secret, point `encryption.key` to it and
-`encryption.previousKey` to the old one, and upgrade.
+`encryption.previousKey` to the old one, and upgrade. Keep the old one: a passkey that is still under a removed key
+cannot be opened, until you set that key again. The other passkeys work.
 
 ## Uninstallation
 

@@ -5,7 +5,9 @@ use crate::storage::pass::sync::PassGitSync;
 use crate::storage::pass::{
     GpgBackend, PassStorageAdapter as InnerPassStorageAdapter, TEMP_FILE_EXCLUDE_PATTERN,
 };
-use crate::storage::{CredentialFilter, CredentialStorage, RelyingPartyMetadata};
+use crate::storage::{CredentialFilter, CredentialStorage, OtherCopies, RelyingPartyMetadata};
+#[cfg(feature = "sync")]
+use crate::storage::{Stamp, SyncReader, pass::reader::PassReader};
 use git2::{Oid, Repository};
 use log::{debug, warn};
 use passless_core::error::Result;
@@ -356,7 +358,7 @@ impl PassStorageAdapter {
             return self.inner.count_for_rp(rp_id);
         }
         match load_credential_paths(&self.store_path.join(&self.path), "gpg") {
-            Ok(indexes) => Some(indexes.count_for_rp(rp_id)),
+            Ok(indexes) => indexes.known_count_for_rp(rp_id),
             Err(error) => {
                 warn!(
                     "Failed to count credentials from changed repository state: {}",
@@ -460,8 +462,8 @@ impl CredentialStorage for PassStorageAdapter {
         self.current_count_for_rp(rp_id)
     }
 
-    fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
-        crate::storage::index::insecure_rp_dirs(&self.store_path.join(&self.path))
+    fn write_blocked(&self, rp_id: Option<&str>) -> Option<String> {
+        self.inner.write_blocked(rp_id)
     }
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
@@ -484,8 +486,41 @@ impl CredentialStorage for PassStorageAdapter {
         }
     }
 
+    fn other_copies(&self, _rp_id: &str) -> OtherCopies {
+        OtherCopies {
+            git: self.sync.copies(),
+            ..OtherCopies::default()
+        }
+    }
+
+    fn unlisted_sites(&mut self) -> Vec<String> {
+        self.inner.unlisted_sites()
+    }
+
     fn disable_user_verification(&self) -> bool {
         self.inner.disable_user_verification()
+    }
+
+    #[cfg(feature = "sync")]
+    fn sync_reader(&self) -> Option<Box<dyn SyncReader>> {
+        Some(Box::new(PassReader::new(
+            self.store_path.clone(),
+            &self.path,
+            self.sync.policy(),
+        )))
+    }
+
+    #[cfg(feature = "sync")]
+    fn keep_written(&mut self, credential: &soft_fido2::CredentialRef) {
+        // Not in a store that was closed right after the write.
+        if self.availability_epoch.is_some() {
+            self.inner.keep_written(credential);
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    fn take_written(&mut self, id: &[u8]) -> Option<(soft_fido2::Credential, Stamp)> {
+        self.inner.take_written(id)
     }
 
     fn cleanup_expired_cache(&mut self) {
@@ -908,6 +943,7 @@ mod tests {
     /// pushed after it started: a new passkey, or a counter that its next signature must exceed.
     #[test]
     fn a_read_pulls_what_another_clone_pushed() {
+        use crate::storage::GitCopies;
         use crate::storage::pass::sync::test_support;
 
         if !test_support::in_isolated_git_process(
@@ -929,6 +965,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(adapter.indexed_credentials(), Some(Vec::new()));
+        assert_eq!(adapter.other_copies("example.com").git, GitCopies::Pushed);
 
         // Pushed after the adapter started (and pulled once). The file is not a real GPG
         // message, so the read itself fails; what matters is what it pulled and indexed.

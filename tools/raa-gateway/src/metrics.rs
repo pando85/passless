@@ -7,14 +7,15 @@
 
 use crate::audit::{Audit, Event};
 use crate::daemon::Daemon;
+use crate::peer::forward::Forwards;
 
 use passless_core::metrics::{Calls, DaemonMetrics};
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::http::{StatusCode, header};
@@ -52,6 +53,11 @@ const REQUESTS: Family = Family {
     label: "outcome",
     help: "Requests that sessions answered, without those that start one.",
 };
+const SYNCS: Family = Family {
+    name: "raa_gateway_sync_requests_total",
+    label: "outcome",
+    help: "Requests for the sync of passkeys, by the daemon's answer.",
+};
 const REFUSALS: Family = Family {
     name: "raa_gateway_refusals_total",
     label: "reason",
@@ -67,10 +73,11 @@ const AUTH_BACKOFFS: Family = Family {
     label: "outcome",
     help: "Waits after wrong tokens (blocked), and those in which the client came back (throttled).",
 };
-const FAMILIES: [Family; 6] = [
+const FAMILIES: [Family; 7] = [
     SESSION_STARTS,
     SESSION_ENDS,
     REQUESTS,
+    SYNCS,
     REFUSALS,
     AUTH_FAILURES,
     AUTH_BACKOFFS,
@@ -87,6 +94,7 @@ struct Histogram {
 #[derive(Default)]
 pub struct Metrics {
     sessions: AtomicUsize,
+    draining_since: OnceLock<Instant>,
     /// By family and label value.
     events: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
     responses: Mutex<BTreeMap<u16, u64>>,
@@ -102,11 +110,16 @@ impl Metrics {
         self.sessions.fetch_sub(1, Ordering::Relaxed);
     }
 
+    pub fn drain_started(&self) {
+        let _ = self.draining_since.set(Instant::now());
+    }
+
     pub fn event(&self, event: Event, outcome: &'static str) {
         let family = match event {
             Event::SessionStart => SESSION_STARTS,
             Event::SessionEnd => SESSION_ENDS,
             Event::Request => REQUESTS,
+            Event::Sync => SYNCS,
             Event::Refusal => REFUSALS,
             Event::AuthFailure => AUTH_FAILURES,
             Event::AuthBackoff => AUTH_BACKOFFS,
@@ -150,6 +163,12 @@ impl Metrics {
         describe(out, name, "gauge", "Most live sessions, max_sessions.")?;
         sample(out, name, &[], max_sessions)?;
 
+        let name = "raa_gateway_draining_seconds";
+        let help = "How long the gateway has been draining; 0 if it is not.";
+        describe(out, name, "gauge", help)?;
+        let since = self.draining_since.get().map(Instant::elapsed);
+        sample(out, name, &[], since.unwrap_or_default().as_secs_f64())?;
+
         let events = lock(&self.events);
         for family in &FAMILIES {
             describe(out, family.name, "counter", family.help)?;
@@ -192,6 +211,16 @@ impl Metrics {
         }
         Ok(())
     }
+}
+
+fn write_forwards(out: &mut String, forwards: &Forwards) -> fmt::Result {
+    let name = "raa_gateway_forwards_total";
+    let help = "Requests sent on to other gateways, by how that ended.";
+    describe(out, name, "counter", help)?;
+    for (outcome, count) in forwards.counts() {
+        sample(out, name, &[("outcome", &outcome)], count)?;
+    }
+    Ok(())
 }
 
 /// `daemon`: its numbers, if it gave any.
@@ -307,17 +336,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 const MAX_CONNECTIONS: usize = 8;
 const CONNECTION_LIMIT: Duration = Duration::from_secs(5);
 
-/// Serve what `audit` and `daemon` count at `/metrics`, to whoever reaches `listener`. Each connection
-/// gets one answer.
+/// Serve what `audit` and `daemon` count at `/metrics`, and `forwards` if there are other gateways, to whoever
+/// reaches `listener`. Each connection gets one answer.
 pub async fn serve(
     listener: TcpListener,
     audit: Arc<Audit>,
+    forwards: Option<Arc<Forwards>>,
     daemon: Arc<Daemon>,
     max_sessions: usize,
 ) {
     let metrics = move || async move {
         let mut text = audit.metrics().render(max_sessions, audit.stdout_dropped());
         // Writing to a string does not fail.
+        if let Some(forwards) = forwards {
+            let _ = write_forwards(&mut text, &forwards);
+        }
         let _ = write_daemon(&mut text, daemon.metrics().await);
         ([(header::CONTENT_TYPE, CONTENT_TYPE)], text)
     };
@@ -366,6 +399,7 @@ mod tests {
         for expected in [
             "# TYPE raa_gateway_sessions gauge\nraa_gateway_sessions 1\n",
             "raa_gateway_sessions_limit 8\n",
+            "# TYPE raa_gateway_draining_seconds gauge\nraa_gateway_draining_seconds 0\n",
             "# TYPE raa_gateway_session_ends_total counter\n\
              raa_gateway_session_ends_total{reason=\"deleted\"} 2\n",
             "raa_gateway_refusals_total{reason=\"refused\"} 1\n",

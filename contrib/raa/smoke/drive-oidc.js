@@ -6,17 +6,18 @@
 //
 // MCP_URL       the endpoint that the agents use
 // RAA_URL       optional: raa-gateway's own endpoint, if MCP_URL is an MCP gateway in front of it
+// ADVERTISED    optional: set if raa-gateway advertises the identity provider (`resource`)
 // USERS         output of `kanidm.js setup`
 // RP_ORIGIN     the relying party, as the browsers open it
 // DRIVE_STEPS   `register,signin` or `signin` (after the container and its volume were replaced)
 // KANIDM_*      see kanidm.js
 
-const { accessToken, refresh } = require('./kanidm');
+const { accessToken, refresh, serverMetadata } = require('./kanidm');
 
 const { MCP_URL, RP_ORIGIN } = process.env;
 const RAA_URL = process.env.RAA_URL || MCP_URL;
 const USERS = JSON.parse(process.env.USERS);
-const REGISTER = process.env.DRIVE_STEPS.includes('register');
+const REGISTER = (process.env.DRIVE_STEPS || '').includes('register');
 
 const log = (...args) => console.log('[drive]', ...args);
 function check(condition, message) {
@@ -28,7 +29,7 @@ function send(token, message, session, url = MCP_URL) {
   return fetch(url, {
     method: message ? 'POST' : 'DELETE',
     headers: {
-      authorization: `Bearer ${token}`,
+      ...(token && { authorization: `Bearer ${token}` }),
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
       ...(session && { 'mcp-session-id': session }),
@@ -76,6 +77,8 @@ class Agent {
     await this.call('browser_navigate', { url: `${RP_ORIGIN}/login` });
   }
 
+  end() { return this.token().then(token => send(token, null, this.session)); }
+
   /** Press a button of the RP's page for `username`; returns the page's status line. */
   async press(button, username) {
     const page = await this.call('browser_snapshot');
@@ -95,7 +98,26 @@ class Agent {
   }
 }
 
+/** Alice's token as a client gets it that knows nothing but the URL (MCP authorization, RFC 9728). */
+async function discoverAndLogIn() {
+  const refused = await send(null, INITIALIZE, undefined, RAA_URL);
+  const challenge = refused.headers.get('www-authenticate') || '';
+  const parameter = name => (new RegExp(`${name}="([^"]*)"`).exec(challenge) || [])[1];
+  check(refused.status === 401 && parameter('resource_metadata'), `without a token: 401, ${challenge}`);
+  const metadata = await (await fetch(parameter('resource_metadata'))).json();
+  check(metadata.resource === RAA_URL, `the metadata is for ${RAA_URL}`);
+  const server = await serverMetadata(metadata.authorization_servers[0]);
+  check(server.code_challenge_methods_supported.includes('S256') && server.token_endpoint, `it leads to ${server.issuer}`);
+  return (await accessToken('alice', USERS.alice.password, parameter('scope'), metadata.resource)).access_token;
+}
+
 async function main() {
+  if (process.env.ADVERTISED) {
+    const token = await discoverAndLogIn();
+    const opened = await send(token, INITIALIZE, undefined, RAA_URL);
+    check(opened.ok, 'a client that knows only the URL signs alice in');
+    await send(token, null, opened.headers.get('mcp-session-id'), RAA_URL);
+  }
   const agents = ['alice', 'bob'].map(name => new Agent(name));
   const [alice, bob] = agents;
   await Promise.all(agents.map(agent => agent.open()));
@@ -127,13 +149,17 @@ async function main() {
     check((await send(unscoped, INITIALIZE, undefined, RAA_URL)).status === 403, 'raa-gateway itself refuses it too (403)');
   }
   for (const agent of agents) {
-    const ended = await send(await agent.token(), null, agent.session);
+    const ended = await agent.end();
     check(ended.ok, `${agent.name} ends the session (${ended.status})`);
   }
   log('PASS');
 }
 
-main().catch(err => {
-  console.error(`[drive] FAIL: ${err.stack || err}`);
-  process.exit(1);
-});
+module.exports = { Agent };
+
+if (require.main === module) {
+  main().catch(err => {
+    console.error(`[drive] FAIL: ${err.stack || err}`);
+    process.exit(1);
+  });
+}

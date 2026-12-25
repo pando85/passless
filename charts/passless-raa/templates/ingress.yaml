@@ -29,7 +29,7 @@ spec:
               service:
                 name: {{ include "passless-raa.fullname" $ }}
                 port:
-                  name: http
+                  name: {{ include "passless-raa.scheme" $ }}
           {{- end }}
     {{- end }}
 {{- end }}

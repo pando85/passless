@@ -3,10 +3,12 @@
 //! This module provides desktop notification support with compatibility for
 //! different notification servers (notify-osd, mako, Dunst, etc.).
 
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
-use notify_rust::{Notification, Timeout, Urgency};
+use notify_rust::{Notification, NotificationHandle, Timeout, Urgency};
 
 const INTERACTION_MODE_ENV: &str = "PASSLESS_INTERACTION_MODE";
 
@@ -40,6 +42,8 @@ enum PromptKind {
     /// A dedicated consent prompt for lowering credential protection. Never auto-approved.
     CredentialProtection,
     YesNo,
+    /// Tells something, and its button approves nothing.
+    Notice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +95,27 @@ pub fn interaction_mode_is_automatic() -> Result<bool, String> {
     Ok(configured_interaction_mode()? == InteractionMode::Automatic)
 }
 
+/// Every notification starts here. Its body can hold names that a site, a server or a file chose.
+fn new_notification(summary: &str, body: &str) -> Notification {
+    let capabilities = notify_rust::get_capabilities().ok();
+    let mut notification = Notification::new();
+    notification
+        .summary(summary)
+        .body(&body_text(body, capabilities.as_deref()));
+    notification
+}
+
+/// `body` for a notification server with `capabilities`: one that shows markup must not take a part of
+/// the text for it, such as a link. The others would show the escapes.
+fn body_text(body: &str, capabilities: Option<&[String]>) -> String {
+    if capabilities.is_some_and(|all| !all.iter().any(|one| one == "body-markup")) {
+        return body.to_string();
+    }
+    body.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NotificationActionMode {
     Explicit,
@@ -111,6 +136,9 @@ impl NotificationActionMode {
 /// supported but normally invoked through Dunst's interaction model instead
 /// of visible buttons. User verification deliberately keeps explicit actions
 /// so the UP compatibility path cannot silently weaken UV semantics.
+///
+/// notify-osd cannot close a dialog, and all of them have the id 0. So the button of an old notice there
+/// must have another action than a prompt, which it would approve.
 fn action_mode_for_server(
     server_name: &str,
     server_version: &str,
@@ -119,10 +147,11 @@ fn action_mode_for_server(
     let server_name = server_name.to_lowercase();
 
     match (server_name.as_str(), server_version) {
+        ("notify-osd", _) if prompt_kind == PromptKind::Notice => NotificationActionMode::Explicit,
         ("notify-osd", "1.0") | ("mako", "0.0.0") | ("quickshell", "") => {
             NotificationActionMode::Default
         }
-        ("dunst", _) if prompt_kind == PromptKind::UserPresence => {
+        ("dunst", _) if matches!(prompt_kind, PromptKind::UserPresence | PromptKind::Notice) => {
             NotificationActionMode::DunstDefault
         }
         _ => NotificationActionMode::Explicit,
@@ -177,7 +206,7 @@ fn show_confirmation_notification(
 ) -> Result<NotificationResult, String> {
     debug_assert!(!matches!(
         prompt_kind,
-        PromptKind::YesNo | PromptKind::CredentialProtection
+        PromptKind::YesNo | PromptKind::CredentialProtection | PromptKind::Notice
     ));
 
     if configured_interaction_mode()? == InteractionMode::Automatic {
@@ -201,7 +230,7 @@ fn show_confirmation_notification(
     let summary = match prompt_kind {
         PromptKind::UserPresence => "👆 User Presence Required",
         PromptKind::UserVerification => "🔒 User Verification Required",
-        PromptKind::CredentialProtection | PromptKind::YesNo => {
+        PromptKind::CredentialProtection | PromptKind::YesNo | PromptKind::Notice => {
             unreachable!("handled by their own functions")
         }
     };
@@ -282,10 +311,8 @@ fn show_prompt(
     let action_result = Arc::new(Mutex::new(None));
     let action_result_clone = action_result.clone();
 
-    let mut notification = Notification::new();
+    let mut notification = new_notification(summary, &message);
     notification
-        .summary(summary)
-        .body(&message)
         .icon("security-high")
         .timeout(Timeout::Milliseconds(timeout_seconds * 1000))
         .urgency(Urgency::Critical);
@@ -407,10 +434,8 @@ pub fn show_yes_no_notification(title: &str, question: &str) -> Result<YesNoResu
     let action_result = Arc::new(Mutex::new(None));
     let action_result_clone = action_result.clone();
 
-    let mut notification = Notification::new();
+    let mut notification = new_notification(title, question);
     notification
-        .summary(title)
-        .body(question)
         .icon("dialog-question")
         .timeout(Timeout::Never)
         .urgency(Urgency::Critical);
@@ -452,6 +477,118 @@ pub fn show_yes_no_notification(title: &str, question: &str) -> Result<YesNoResu
     }
 }
 
+/// The label of an action, and whether it still makes sense.
+#[cfg(feature = "sync")]
+pub type SyncAction<'a> = (&'a str, &'a dyn Fn() -> bool);
+
+/// Tell the user about the sync of passkeys. With an action, wait until the notification is closed, and
+/// return whether the user chose the action. It is closed when the action makes no sense any more.
+#[cfg(feature = "sync")]
+pub fn show_sync_notification(text: &str, action: Option<SyncAction<'_>>) -> Result<bool, String> {
+    const ACTION: &str = "passless-sync-login";
+    const LOOK_AGAIN: Duration = Duration::from_secs(5);
+    let mut notification = new_notification("Passkey sync", text);
+    notification
+        .icon("dialog-information")
+        .timeout(Timeout::Never);
+    let waits = action.map(|(label, makes_sense)| {
+        let mode = notification_action_mode(PromptKind::Notice);
+        let key = if mode.uses_default_action() {
+            "default"
+        } else {
+            ACTION
+        };
+        notification.action(key, label);
+        (mode, makes_sense)
+    });
+    let handle = notification
+        .show()
+        .map_err(|e| format!("Failed to show notification: {e}"))?;
+    let Some((mode, makes_sense)) = waits else {
+        return Ok(false);
+    };
+    wait_while(handle, (ACTION, mode), LOOK_AGAIN, makes_sense)
+}
+
+/// Tell why a request fails, and wait until the user closes that, for `timeout_seconds` at most and while
+/// `is_wanted`. Then it is closed. 0 is no limit, as for the prompts.
+pub fn show_refusal_notification(
+    title: &str,
+    reason: &str,
+    timeout_seconds: u32,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    const ACTION: &str = "passless-close";
+    const LOOK_AGAIN: Duration = Duration::from_millis(100);
+    let mode = notification_action_mode(PromptKind::Notice);
+    let key = if mode.uses_default_action() {
+        "default"
+    } else {
+        ACTION
+    };
+    let handle = new_notification(title, reason)
+        .icon("dialog-error")
+        .timeout(Timeout::Milliseconds(timeout_seconds.saturating_mul(1000)))
+        .urgency(Urgency::Critical)
+        .action(key, "Close")
+        .show()
+        .map_err(|e| format!("Failed to show notification: {e}"))?;
+    let start = Instant::now();
+    let limit = Duration::from_secs(timeout_seconds.into());
+    let goes_on = || (limit.is_zero() || start.elapsed() < limit) && is_wanted();
+    wait_while(handle, (ACTION, mode), LOOK_AGAIN, &goes_on).map(drop)
+}
+
+/// Wait until a notification is closed, and return whether its action was chosen. It is closed when it
+/// makes no sense any more, which is asked every `look_again`.
+fn wait_while(
+    handle: NotificationHandle,
+    (action, mode): (&'static str, NotificationActionMode),
+    look_again: Duration,
+    makes_sense: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    let id = handle.id();
+    let (sender, answer) = channel();
+    // A thread of its own: a notification server that restarts never says that it is closed.
+    std::thread::Builder::new()
+        .name("notice".to_string())
+        .spawn(move || {
+            handle.wait_for_action(|chosen| {
+                let _ = sender.send(action_is_accepted(chosen, action, mode));
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    loop {
+        match answer.recv_timeout(look_again) {
+            Ok(accepted) => return Ok(accepted),
+            Err(RecvTimeoutError::Timeout) if makes_sense() => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if let Err(e) = zbus::block_on(close_notification(id)) {
+                    debug!("Failed to close a notification: {e}");
+                }
+                return Ok(false);
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(false),
+        }
+    }
+}
+
+async fn close_notification(id: u32) -> zbus::Result<()> {
+    zbus::connection::Builder::session()
+        .method_timeout(Duration::from_secs(5))
+        .build()
+        .await?
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "CloseNotification",
+            &id,
+        )
+        .await
+        .map(drop)
+}
+
 /// Show an informational notification (no user response needed)
 ///
 /// # Arguments
@@ -465,9 +602,7 @@ pub fn show_yes_no_notification(title: &str, question: &str) -> Result<YesNoResu
 pub fn show_info_notification(title: &str, message: &str) -> Result<(), String> {
     info!("Showing info notification: {}", title);
 
-    Notification::new()
-        .summary(title)
-        .body(message)
+    new_notification(title, message)
         .icon("dialog-information")
         .timeout(Timeout::Milliseconds(5000))
         .show()
@@ -489,9 +624,7 @@ pub fn show_info_notification(title: &str, message: &str) -> Result<(), String> 
 pub fn show_error_notification(title: &str, error_message: &str) -> Result<(), String> {
     warn!("Showing error notification: {}", title);
 
-    Notification::new()
-        .summary(title)
-        .body(error_message)
+    new_notification(title, error_message)
         .icon("dialog-error")
         .timeout(Timeout::Milliseconds(8000))
         .show()
@@ -510,6 +643,17 @@ mod tests {
         assert_eq!(NotificationResult::Denied, NotificationResult::Denied);
         assert_ne!(NotificationResult::Accepted, NotificationResult::Denied);
         assert_ne!(NotificationResult::Denied, NotificationResult::Dismissed);
+    }
+
+    #[test]
+    fn a_body_is_shown_as_it_is_written() {
+        let body = "Relying Party: <a href='https://evil.example'>x</a>\nUser: a&b &lt;";
+        let escaped = "Relying Party: &lt;a href='https://evil.example'&gt;x&lt;/a&gt;\n\
+                       User: a&amp;b &amp;lt;";
+        let markup = ["body", "body-markup"].map(str::to_string);
+        assert_eq!(body_text(body, Some(&markup)), escaped);
+        assert_eq!(body_text(body, None), escaped);
+        assert_eq!(body_text(body, Some(&markup[..1])), body);
     }
 
     #[test]
@@ -646,6 +790,26 @@ mod tests {
                     action_mode_for_server(name, version, prompt_kind),
                     NotificationActionMode::Default
                 );
+            }
+        }
+    }
+
+    /// An old notice of notify-osd stays, and its click must not count as "default" for a newer prompt.
+    #[test]
+    fn the_button_of_a_notice_approves_no_prompt() {
+        let mode = |name: &str, version: &str| {
+            action_mode_for_server(name, version, PromptKind::Notice).uses_default_action()
+        };
+        assert!(!mode("notify-osd", "1.0"));
+        for (name, version) in [("mako", "0.0.0"), ("quickshell", ""), ("dunst", "1.13.0")] {
+            assert!(mode(name, version), "{name}");
+        }
+        for mode in [
+            NotificationActionMode::Default,
+            NotificationActionMode::Explicit,
+        ] {
+            for action in ["passless-close", "passless-sync-login"] {
+                assert!(!action_is_accepted(action, "approve", mode));
             }
         }
     }

@@ -9,11 +9,19 @@ on:
     branches:
       - v[0-9]*
 
+permissions:
+  contents: read
+
 jobs:
   aur-publish:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    # Only for a release: the tag was pushed to this repository and everything in the run succeeded.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     strategy:
+      fail-fast: false
       matrix:
         package:
           - name: passless
@@ -22,48 +30,50 @@ jobs:
             pkgbuild: PKGBUILD-bin
 
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout the released commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
 
-      - name: Extract crate information
-        shell: bash
+      - name: Check the release tag
+        env:
+          TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
-          echo "PROJECT_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' ./Cargo.toml | head -n1)" >> $GITHUB_ENV
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          git fetch --quiet --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          tag_commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if [[ "$TAG" != "v$version" || "$tag_commit" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The tag $TAG ($tag_commit) is not the release $version at $(git rev-parse HEAD)."
+            exit 1
+          fi
+          # Pre-releases are left out: `sort -V` puts vX.Y.Z-rc1 after vX.Y.Z.
+          set -o pipefail
+          latest=$(git ls-remote --tags --refs origin 'v[0-9]*' | sed -n 's|.*/\(v[0-9.]*\)$|\1|p' | sort -V | tail -n1)
+          if [[ "$TAG" != "$latest" ]]; then
+            echo "::error::$TAG is not the newest release ($latest)."
+            exit 1
+          fi
+          echo "PROJECT_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install rash
+        env:
+          VERSION: 3.1.2
+          SHA256: 7efc01e77bd8191f3da5394042648cda7cbc9d6ca8fc8f0b3e48287e37fa19cb
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/rash.tar.gz" "https://github.com/rash-sh/rash/releases/download/v$VERSION/rash-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/rash.tar.gz" | sha256sum -c
+          sudo tar -xzf "$RUNNER_TEMP/rash.tar.gz" -C /usr/local/bin rash
+          rash --version
 
       - name: Create PKGBUILD
-        shell: bash
-        run: |
-          curl -s https://api.github.com/repos/rash-sh/rash/releases/latest \
-            | grep browser_download_url \
-            | grep -v sha256 \
-            | grep x86_64 \
-            | grep linux \
-            | grep gnu \
-            | cut -d '"' -f 4 \
-            | xargs curl -L \
-            | tar xvz -C /usr/local/bin
-          .ci/generate-pkgbuild.rh ${{ matrix.package.pkgbuild }}
+        run: .ci/generate-pkgbuild.rh ${{ matrix.package.pkgbuild }}
 
-      - name: Prepare AUR source signing key
+      - name: Check the source signing key
         if: matrix.package.pkgbuild == 'PKGBUILD'
-        shell: bash
-        env:
-          AUR_PGP_PUBLIC_KEY: ${{ secrets.AUR_PGP_PUBLIC_KEY }}
         run: |
-          set -euo pipefail
           fingerprint="CD1DB60B2C8465FD50028EF6D381D73787B45B3E"
-          key_file=".ci/keys/pgp/${fingerprint}.asc"
-
-          # A committed public key takes precedence over the optional Actions secret.
-          if [[ ! -f "$key_file" ]]; then
-            if [[ -z "$AUR_PGP_PUBLIC_KEY" ]]; then
-              echo "::error::Commit $key_file or set the AUR_PGP_PUBLIC_KEY Actions secret (ASCII-armored public key)."
-              exit 1
-            fi
-            mkdir -p "$(dirname "$key_file")"
-            printf '%s\n' "$AUR_PGP_PUBLIC_KEY" > "$key_file"
-          fi
-
-          actual_fingerprint="$(gpg --batch --show-keys --with-colons --fingerprint "$key_file" |
+          actual_fingerprint="$(gpg --batch --show-keys --with-colons --fingerprint ".ci/keys/pgp/$fingerprint.asc" |
             awk -F: '$1 == "pub" { primary = 1; next } primary && $1 == "fpr" { print $10; primary = 0 }')"
           if [[ "$actual_fingerprint" != "$fingerprint" ]]; then
             echo "::error::The AUR public key does not match the fingerprint in validpgpkeys."
@@ -71,7 +81,7 @@ jobs:
           fi
 
       - name: Publish AUR package
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: ${{ matrix.package.name }}
           pkgbuild: ./${{ matrix.package.pkgbuild }}

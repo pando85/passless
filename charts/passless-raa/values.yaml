@@ -65,8 +65,20 @@ oidc:
   ## Set a scope that only this server's clients get: without one, another server behind the same MCP
   ## gateway could replay its callers' tokens here.
   requiredScopes: []
+  ## Accept only tokens for this server alone: one of `audiences`, and no other service in the token. For an MCP
+  ## gateway that exchanges its callers' tokens.
+  soleAudience: false
   ## Found through discovery when empty
   jwksUrl: ""
+  ## The public URL of the endpoint, such as https://raa.example.com/mcp, to let clients without a token find the
+  ## identity provider and sign in by themselves. Leave it empty behind an MCP gateway. The route must also pass
+  ## /.well-known/oauth-protected-resource on.
+  resource: ""
+  ## What those clients ask the provider for, if that is not `requiredScopes`: for Entra ID
+  ## api://<application ID>/<scope>, though its tokens hold only the last part.
+  advertisedScopes: []
+  ## Subjects (the token's `sub`) that are refused, whatever the rules say
+  blocked: []
   ## Profiles for users who are not in `users`, by the claims of their tokens; the first that matches decides.
   ## Everyone who matches uses the same passkeys, which `shared: true` confirms. Not with `vault.enabled`.
   ## Match only claims that users cannot change themselves, such as groups and roles.
@@ -82,6 +94,38 @@ oidc:
   #   ## only one may set its sites: they belong to the profile, and so to everyone who gets it by any entry.
   #   rules: []
 
+## Workloads that connect with a token of their platform, beside the users above: pods with a service account token, or
+## the jobs of a CI. Each issuer accepts only tokens for this server alone, and its rules are as `oidc.rules`. Not
+## with `vault.enabled`.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#workloads
+workloadIdentity: []
+# - name: cluster              # in the audit logs
+#   issuer: https://kubernetes.default.svc.cluster.local
+#   ## What the workload asks its token for: a name of this server that nothing else uses
+#   audience: https://raa.example.com/mcp
+#   ## Found through discovery when empty
+#   jwksUrl: ""
+#   ## Refused, whatever the rules say, such as system:serviceaccount:agents:old
+#   blocked: []
+#   rules:
+#     - name: agents
+#       claims:
+#         /kubernetes.io/namespace: agents
+#       shared: true
+
+## Let the users of `oidc` send passkeys from their own computers, with their own passless. They need a second client at
+## the identity provider, whose tokens agents never get, and the route has to pass /sync/v1 on (see `ingress`). Only for
+## `users` with a subject, and not with `pass.enabled`. Write `rules` first: without any, agents sign in at every site sent.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/sync-server.md
+sync:
+  enabled: false
+  ## That client's issuer, which can be the one of `oidc`. Both must give a user the same `sub`.
+  issuer: ""
+  audiences: []
+  requiredScopes: [passless_sync]
+  ## Found through discovery when empty
+  jwksUrl: ""
+
 ## Keep each user's passkeys in HashiCorp Vault instead of on the volume. Needs `oidc.enabled`.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/vault.md
 vault:
@@ -95,6 +139,11 @@ vault:
   userClaim: sub
   ## Vault Enterprise namespace
   namespace: ""
+  ## The login of `sync.enabled`: a role that takes only its tokens. A client with an issuer of its own, as at Kanidm,
+  ## also needs its own mount; empty: `authMount`.
+  sync:
+    role: passless-sync
+    authMount: ""
 
 ## Use the passkeys of your password store (https://www.passwordstore.org), over git. For one user.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/deploy.md
@@ -117,7 +166,7 @@ pass:
 firecrawl:
   enabled: false
   ## Its REST API, not its MCP server: https://, or http:// inside the cluster, e.g.
-  ## http://firecrawl-api.firecrawl.svc:3002
+  ## http://firecrawl-api.firecrawl.svc.cluster.local:3002
   url: ""
   ## Domains whose session may be sent there, each with its subdomains. No "*". The user also needs a rule
   ## that lets them sign in there.
@@ -138,7 +187,7 @@ gateway:
   idleTimeout: 900
   ## Live sessions of each user or token
   maxSessionsPerUser: 4
-  ## Live sessions together. Each is a Chromium of a few hundred MB: see `resources`.
+  ## Live sessions together. Each is a Chromium of a few hundred MB: see `runSize` and `resources`.
   maxSessions: 8
   ## Browser origins allowed to call the gateway. MCP clients that are not web pages need none.
   allowedOrigins: []
@@ -147,6 +196,12 @@ gateway:
   ## wrong tokens make all of them wait (429). Access tokens of `oidc` are not affected. List only the proxies:
   ## any other client in these networks could choose the address it is counted and audited as.
   trustedProxies: []
+  ## HTTPS on the Service's port instead of plain HTTP, for connections inside the cluster that nothing else
+  ## encrypts. A Secret with `tls.crt` and `tls.key`, as cert-manager writes it. A renewed certificate is used
+  ## without a restart. An Ingress or a route then has to speak HTTPS to the Service: see "TLS inside the
+  ## cluster" in the chart's README.
+  tls:
+    existingSecret: ""
   ## Private sites that agents may open: addresses, networks, or host names with their subdomains. Others
   ## are refused, such as the cluster's Services. `networkPolicy` also covers what a page itself requests.
   allowPrivate: []
@@ -165,7 +220,8 @@ passless:
   extraConfig: ""
 
 ## Use your own ConfigMap with the keys config.toml and gateway.toml instead of the generated one. The
-## values `users`, `rules`, `oidc`, `vault`, `firecrawl`, `gateway` and `passless` are then ignored.
+## values `users`, `rules`, `oidc`, `workloadIdentity`, `vault`, `firecrawl`, `gateway` (except
+## `gateway.tls`) and `passless` are then ignored.
 existingConfigMap: ""
 
 ## CA certificates (PEM bundle) for the identity provider, Vault and Firecrawl. They replace the system's: include
@@ -247,12 +303,22 @@ containerSecurityContext:
 ## Size of /dev/shm, which Chromium needs. It counts as memory of the pod.
 shmSize: 256Mi
 
+## Size of /run/passless, with the browsers' profiles and caches, for example 2Gi. Empty: 128 MiB for each of
+## `gateway.maxSessions`, and at least 1 GiB. A browser needs 3 MiB for a small page and about 50 MiB after eight large
+## sites. One that is used for long can fill a fifth of the volume with its cache. When it is full, browsers fail. What is
+## used of it counts as memory of the pod, and it is never larger than the pod's memory limit.
+runSize: ""
+
+## Memory that eight sessions take, with what the two volumes above hold: about 2.2 GiB with small pages, 4 GiB after two
+## large sites in each, and 6.5 GiB after eight. The limit suggested here, for eight sessions, has room for full volumes too:
+## a pod that goes over its limit is killed with all its sessions. The request is enough for one browser: set it to what your
+## pod uses, or it is among the first to go when its node runs out of memory.
 resources:
   requests:
     cpu: 100m
     memory: 512Mi
   # limits:
-  #   memory: 4Gi
+  #   memory: 8Gi
 
 serviceAccount:
   create: true
@@ -264,7 +330,7 @@ service:
   port: 8080
   annotations: {}
 
-## The gateway speaks plain HTTP: expose it only over TLS.
+## The gateway speaks plain HTTP, unless `gateway.tls` is set: expose it only over TLS.
 ingress:
   enabled: false
   className: ""
@@ -272,7 +338,7 @@ ingress:
   hosts: []
   # - host: raa.example.com
   #   paths:
-  #     - path: /
+  #     - path: /            # only /sync/v1 for `sync`, if agents come through an MCP gateway
   #       pathType: Prefix
   tls: []
   # - secretName: raa-tls
@@ -359,20 +425,31 @@ podAnnotations: {}
 podLabels: {}
 deploymentAnnotations: {}
 revisionHistoryLimit: 3
-## Sessions end on a stop: give the browsers time to exit
+## Sessions end on a stop: give the browsers time to exit (tools/raa-gateway/README.md, "Stopping")
 terminationGracePeriodSeconds: 45
 priorityClassName: ""
 runtimeClassName: ""
 nodeSelector: {}
 tolerations: []
 affinity: {}
+## How the pod looks up names, as in a pod's `dnsConfig`. The system's resolver repeats a lost question after 5 seconds,
+## about as long as a request may take; here after 1. With `ndots` 4 the full name of a service
+## (vault.vault.svc.cluster.local, with the usual cluster domain) is found without trying the search domains first. Keep it
+## at 4 or more: with less, shorter names of services are asked outside the cluster first.
+## If you change one option, repeat the others. An empty list, `options: []`, gives back the cluster's defaults
+## (`dnsConfig: {}` changes nothing).
+dnsConfig:
+  options:
+    - {name: ndots, value: "4"}
+    - {name: timeout, value: "1"}
+    - {name: attempts, value: "4"}
 
 startupProbe:
   periodSeconds: 2
   timeoutSeconds: 2
   ## The first start with `pass` clones the store
   failureThreshold: 90
-## On /readyz: the daemon answers and the identity provider's keys were fetched once
+## On /readyz: the daemon answers and the keys of one identity provider were fetched once
 readinessProbe:
   periodSeconds: 10
   timeoutSeconds: 2

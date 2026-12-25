@@ -2,6 +2,7 @@
 
 The gateway is an MCP server over Streamable HTTP at `https://<RAA_DOMAIN>/mcp`, authenticated with
 `Authorization: Bearer <token>`. Create one token per client ([deploy](deploy.md#tokens)).
+What happens behind that address: [architecture](architecture.md).
 
 ## Claude Code
 
@@ -53,7 +54,8 @@ provider, see [OIDC](oidc.md).
 
 With the [Helm chart](../../charts/passless-raa/README.md), an agent in a pod uses the `Service`, without TLS:
 `http://passless-raa.<namespace>.svc:8080/mcp`. Keep its token in a Secret of its namespace. If the chart's
-network policy limits who may connect (`networkPolicy.from`), list that namespace.
+network policy limits who may connect (`networkPolicy.from`), list that namespace. To encrypt this hop, give the gateway
+[a certificate](architecture.md#tls-inside-the-cluster).
 
 ## Other MCP clients
 
@@ -73,7 +75,8 @@ Any client with the Streamable HTTP transport and custom headers works. The usua
 
 - Clients that send an `Origin` header (web applications) get 403 unless that origin is in
   `allowed_origins` of `gateway.toml`. Command-line and desktop clients send none.
-- The gateway does not offer OAuth: a client that can only authenticate with OAuth cannot connect.
+- A client that can only authenticate with OAuth needs an identity provider that the gateway
+  [advertises](oidc.md#clients-that-sign-in-by-themselves).
 - For a test deployment on a `*.localhost` or `*.internal` name, the client must trust Caddy's root
   certificate (for Node clients: `NODE_EXTRA_CA_CERTS=caddy-root.crt`).
 
@@ -119,7 +122,7 @@ container itself (`localhost`, `127.0.0.1`), or is on a private network and not 
   that exits without `DELETE` leaves its session, and its browser, open until `idle_timeout`.
 - A session ends on `DELETE`, when a new one replaces it, after `idle_timeout` seconds without a request (default 900), on
   revocation of its token, or on a restart. Its next request then gets 404, and the client must
-  initialize again.
+  initialize again. With several gateways, a restart lets sessions in use go on for up to 10 minutes (`drain_timeout`).
 - Each session gets its own principal session in the daemon, limited by the profile's
   `max_session_ttl` and `max_operations` ([configuration](../agents/configuration.md)).
 
@@ -152,9 +155,11 @@ session was ended under a client process that kept running, which then called a 
 | 401 | no token, or a wrong or revoked one |
 | 403 | an `Origin` not in `allowed_origins`, or an OIDC user without the scope or a profile ([more](oidc.md#refusals)) |
 | 404 | the session ended: initialize again |
+| 408 | the request did not arrive within 30 seconds |
+| 413 | the request is larger than 4 MiB |
 | 429 | too many wrong tokens from this address (`Retry-After`), or the token's sessions are at the limit and all busy |
 | 502 | the browser server did not start: see `docker compose logs raa` |
-| 503 | `max_sessions` live sessions already, from all tokens, or the identity provider's keys cannot be fetched: retry later |
+| 503 | `max_sessions` live sessions already, from all tokens; too many or too large requests at once, of this user or in all ([limits](../../tools/raa-gateway/README.md#connections)); the identity provider's keys cannot be fetched; or the gateway is stopping: retry later |
 
 A passkey refused by policy is not an HTTP error: the page's WebAuthn call fails, and the daemon
 audit records a `policy.deny` with its reason.

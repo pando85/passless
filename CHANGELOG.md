@@ -5,6 +5,213 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.35.0](https://github.com/pando85/passless/tree/v0.35.0) - 2026-12-25
+
+The one-way sync is new: your own Passless can send copies of chosen passkeys to a server, for your agents there. It is experimental, and off until you set it up.
+
+### Before you upgrade
+
+- **Helm chart:** upgrade with your values file (`--values`) or with `--reset-then-reuse-values` (Helm 3.14 or later). `--reuse-values` fails, since the old values lack the new ones ([#801](https://github.com/pando85/passless/pull/801)).
+- **Helm chart, DNS:** the pod now asks a DNS server again after 1 second, not after 5. With one DNS server, a lookup gives up after about 4 seconds, not 10. If your DNS is slower than that, change `dnsConfig` ([#805](https://github.com/pando85/passless/pull/805)).
+- **Helm chart, memory:** all eight browsers that the chart allows can now run, where six did. If you limit the pod's memory, check the limit: eight sessions take about 4 GiB after two large sites in each, and 6.5 GiB after eight. The example in `values.yaml` is now 8 GiB ([#806](https://github.com/pando85/passless/pull/806)).
+- **`raa-gateway` with `[sync]`** (`sync.enabled` in the Helm chart): `/mcp` then refuses static tokens whose profile belongs to one of the users in `users_of`, also to one who never syncs. Without `[sync]`, nothing changes for them ([#794](https://github.com/pando85/passless/pull/794)).
+- **Going back to 0.34.0 after you used the sync:** run `passless sync logout --delete-copies` first. See [Limits](https://github.com/pando85/passless/blob/v0.35.0/docs/raa/sync.md#limits).
+
+### Added
+
+- Send the passkeys of the sites in `[sync]` from your own `local` or `pass` store to a server, for your agents there. Each new, renamed or deleted passkey goes out in the background, and nothing comes back. See [Sync](https://github.com/pando85/passless/blob/v0.35.0/docs/raa/sync.md) (#796) ([6b22388](https://github.com/pando85/passless/commit/6b223883d25dd28557fb0034b3105d79d81d3352)) (#797) ([4bcd0a4](https://github.com/pando85/passless/commit/4bcd0a4bcddc7aa128ed1dea0e433782c1f75314))
+- Set the sync up and look after it with `passless sync login`, `status`, `now`, `resend` and `logout`. You log in at your identity provider in the browser, or with `--no-browser` from another machine. When that login ends, its page opens once by itself. `open_login_page = false` in `[sync]` turns that off (#797) ([4bcd0a4](https://github.com/pando85/passless/commit/4bcd0a4bcddc7aa128ed1dea0e433782c1f75314))
+- Take users' passkeys into the store of their agents, in Vault or in an encrypted `local` store. Each passkey is sealed to a key of the server, and no request returns one. `[agents.vault.sync]` names the role for it in Vault (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+- Take these passkeys over HTTP in raa-gateway, at `/sync/v1`, with `[sync]` in its configuration. They need an access token of their own, which does not open `/mcp`. The metric `raa_gateway_sync_requests_total` counts the requests (#794) ([617a754](https://github.com/pando85/passless/commit/617a754a970ddc45cbe6a65db25007ef3b4143b0))
+- Turn the sync on in the Helm chart, with `sync` and `vault.sync` (#801) ([f662d98](https://github.com/pando85/passless/commit/f662d9838f316025cff02e34299bf25c1a53bc68))
+
+### Changed
+
+- The Helm chart sets `dnsConfig` for the pod: a lost DNS question is repeated after 1 second, and the full name of a service is found without trying the search domains first. `dnsConfig: {options: []}` gives the cluster's own settings back (#805) ([38b00ef](https://github.com/pando85/passless/commit/38b00ef549f28b0b5bef528825cf0e508fa05d4c))
+- The Helm chart refuses a `shmSize` such as `256m`, which means megabytes to Docker, but less than one byte to Kubernetes. Write `256Mi` (#806) ([619727c](https://github.com/pando85/passless/commit/619727c147cb86bca2aa12a889f2123b1ce9db52))
+- raa-gateway checks a site's IPv4 and IPv6 addresses each by their own answer. A site whose DNS server has addresses of one kind, but fails or stays silent for the other, is refused: the server has to say that there are none (#803) ([2957f49](https://github.com/pando85/passless/commit/2957f4999bf2d3059a6d7750a02de76ecacc37ad))
+- raa-gateway limits its lookups of sites, to 16 at a time for each user and 128 in all, and refuses a name whose lookup fails only after a second or longer (#799) ([e5311ad](https://github.com/pando85/passless/commit/e5311adfb81d77cb5c49208364e616d21a8c84b5)) (#803) ([2957f49](https://github.com/pando85/passless/commit/2957f4999bf2d3059a6d7750a02de76ecacc37ad))
+- The audit has schema version 8, with `sync.put`, `sync.delete` and `sync.refused`, and the daemon's protocol is 1.6 (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+- The log no longer shows the subject of a Vault user or the full ID of a passkey (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+- The daemon waits at most one second for open admin requests when it stops (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+
+### Fixed
+
+- One lost DNS packet no longer makes a sign-in with a passkey in Vault fail: the daemon asks for Vault's name again after 2 seconds (#798) ([ce80d20](https://github.com/pando85/passless/commit/ce80d206094df71deaad698c28e52c49b61c3f1e))
+- One lost DNS packet no longer makes raa-gateway refuse to open a site, nor fail to reach the other gateways or fetch the keys of an identity provider: it asks again after 2 seconds (#799) ([e5311ad](https://github.com/pando85/passless/commit/e5311adfb81d77cb5c49208364e616d21a8c84b5))
+- Give the browsers of the Helm chart room for their profiles: `/run/passless` has 128 MiB for each of `gateway.maxSessions`, and at least 1 GiB, or the size in `runSize`. It had 16 MiB, so the seventh browser did not start (#806) ([619727c](https://github.com/pando85/passless/commit/619727c147cb86bca2aa12a889f2123b1ce9db52))
+- A sign-in no longer fails if the account name of the passkey changes in Vault at the same moment (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+- Show markup in desktop notifications as text. The name of a site or an account could contain a link or other formatting (#797) ([4bcd0a4](https://github.com/pando85/passless/commit/4bcd0a4bcddc7aa128ed1dea0e433782c1f75314))
+
+### Documentation
+
+- Explain the sync, with diagrams, to [users](https://github.com/pando85/passless/blob/v0.35.0/docs/raa/sync.md) and to [operators](https://github.com/pando85/passless/blob/v0.35.0/docs/raa/sync-server.md): what is sent, deleted and encrypted where, what a compromised server means, and the settings for Kanidm, Keycloak, authentik and Entra ID (#801) ([f662d98](https://github.com/pando85/passless/commit/f662d9838f316025cff02e34299bf25c1a53bc68))
+- Say in the TPM guides that swtpm is reached over TCP, since a socket path is ignored (#795) ([11c72f1](https://github.com/pando85/passless/commit/11c72f18bba6a6c06a67cbb92b3d18e1949931ec))
+
+### Build
+
+- deps: Update Rust crate httpdate to v1.0.4 (#800) ([a946f72](https://github.com/pando85/passless/commit/a946f72cfa0a58a5dae126063700d3de53d54c9e))
+
+### Ci
+
+- deps: Update softprops/action-gh-release action to v3.1.1 (#804) ([1ba4561](https://github.com/pando85/passless/commit/1ba45618107f35682eaf1d8b683e1c2f3cb1434e))
+
+### Testing
+
+- Send a synced passkey with the time it was created (#802) ([97eb3f9](https://github.com/pando85/passless/commit/97eb3f9c72b94e8c5b1c6119eb549ef59b7570aa))
+
+## [v0.34.0](https://github.com/pando85/passless/tree/v0.34.0) - 2026-12-24
+
+### Breaking changes
+
+Read these before you upgrade. Who uses none of them needs no change.
+
+- **TPM backend without `portable`**, also as `storage.tpm` of an agent profile: 0.33.0 and older versions cannot open passkeys and PIN state that this version writes. This version opens all older files, so the upgrade itself needs nothing. If you may go back, copy the storage directory (default: `~/.local/share/passless/tpm`) before the upgrade. See [Going back to an older version](https://github.com/pando85/passless/blob/v0.34.0/docs/TPM_PORTABLE.md#going-back-to-an-older-version) ([#780](https://github.com/pando85/passless/pull/780)).
+- **`raa-gateway` with claim rules** (`[[oidc.rules]]`, `oidc.rules` in the Helm chart) does not start in two cases ([#769](https://github.com/pando85/passless/pull/769)):
+  - `audiences` has the issuer itself or the Kubernetes API (`https://kubernetes.default.svc`). Put a name of this server there, such as `https://raa.example.org/mcp`, and let the clients ask for tokens with that audience.
+  - The issuer is GitHub Actions, and a rule has none of the claims `repository_id`, `repository_owner_id`, `repository`, `repository_owner` and `sub`. Add one to each rule, best `repository_id`.
+- **Helm chart:** upgrade with your values file (`--values`) or with `--reset-then-reuse-values` (Helm 3.14 or later). `--reuse-values` fails, since the old values lack the new ones ([#769](https://github.com/pando85/passless/pull/769)).
+
+### Changed
+
+- Signature counters follow the clock by default, for all passkeys: a sign-in carries the unix time in seconds, or the stored counter plus one if that is higher. Copies of a passkey on several machines can then all sign in at sites that check the counter. Give the machines the right time, and update all that share passkeys. Sites can no longer notice a cloned passkey by its counter. To count by one as before, set `signature_counter = "increment"` in `[security]`. `constant_signature_counter` works as before. See [Signature counter](https://github.com/pando85/passless/blob/v0.34.0/docs/SIGNATURE_COUNTER.md) (#777) ([f2cbde5](https://github.com/pando85/passless/commit/f2cbde5c44b6667e368291f056c528f3690bb69a))
+- After three wrong PINs in a row, Passless refuses the PIN until it is restarted, as all security keys do, and says so in a notification: `systemctl --user restart passless` (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `enforcement = "required"` in `[pin]` asks for a PIN that is set in every request, also with `always_uv = false`. For a click there, as before, set `enforcement = "optional"` (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `min_length` in `[pin]` applies to every new PIN. A shorter one from before goes on working (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Passless refuses requests while the stored PIN state can't be read. The log and a notification say why (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `pass` backend: Passless removes `pin_retries.gpg`, the PIN counters that versions before 0.18.0 shared through the store, once it has saved this computer's own, and commits that with `git_sync`. Update all computers that share the store (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `/readyz` of raa-gateway needs the signing keys of one identity provider, no longer of all, and each provider has its own places for requests that wait for its keys: one that is down does not keep out the users of another. The log names those that do not answer (#769) ([30097ca](https://github.com/pando85/passless/commit/30097ca0bd761faa275be1addd09ef0cedc9d84c))
+- The Helm chart refuses an `oidc.name` and an `oidc.jwksUrl` with which raa-gateway would not start (#769) ([30097ca](https://github.com/pando85/passless/commit/30097ca0bd761faa275be1addd09ef0cedc9d84c))
+
+### Added
+
+- Generate the keys of passkeys inside the TPM so that they never leave it, with `device_bound` in `[tpm]`. There is no backup of them. See [Device-bound TPM keys](https://github.com/pando85/passless/blob/v0.34.0/docs/TPM_DEVICE_BOUND.md) (#774) ([c7de006](https://github.com/pando85/passless/commit/c7de00606af3587e9df5d31e2f307cf799dea70a))
+- Let MCP clients of raa-gateway find the identity provider and sign in by themselves, with `resource` in `[[oidc]]`, and `advertised_scopes` for providers such as Entra ID, whose tokens name the scopes differently (#765) ([af96203](https://github.com/pando85/passless/commit/af96203baff6f257d22d197b5e6a913370385459))
+- Accept only access tokens that are for this gateway alone, with `sole_audience` in `[[oidc]]` (#765) ([af96203](https://github.com/pando85/passless/commit/af96203baff6f257d22d197b5e6a913370385459))
+- Let pods and CI jobs connect to raa-gateway with the short-lived token of their Kubernetes cluster or of GitHub Actions, without a stored secret: `workloadIdentity` in the Helm chart, or one more `[[oidc]]` table with claim rules (#769) ([30097ca](https://github.com/pando85/passless/commit/30097ca0bd761faa275be1addd09ef0cedc9d84c))
+- Block single users of a provider in the Helm chart, with `oidc.blocked` and `blocked` of each `workloadIdentity` (#769) ([30097ca](https://github.com/pando85/passless/commit/30097ca0bd761faa275be1addd09ef0cedc9d84c))
+
+### Fixed
+
+- Count PIN attempts as CTAP 2.1 describes (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Write the PIN state atomically (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Follow the stored PIN state while Passless runs, for example when Git brings in a new PIN from another computer (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Say why a PIN was refused, and what to do, in `passless client` (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- `pass` backend: Save passkeys and the PIN state also in a store whose folders other users can read, as after a `git clone`, since the entries are encrypted. Folders that others can write to are still refused, and the notification says how to fix that (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Open passkeys and PIN state of the TPM backend also while the TPM is in dictionary-attack lockout, for example after too many wrong PINs for disk encryption, and faster. Files of older versions change when they are next written. Portable mode is unchanged (#780) ([c00443e](https://github.com/pando85/passless/commit/c00443e7d838d1bed6de8256e23fa02b93e4c5e1))
+- Open passkeys again that the TPM backend of 0.13.0 stored (#780) ([c00443e](https://github.com/pando85/passless/commit/c00443e7d838d1bed6de8256e23fa02b93e4c5e1))
+- Keep the passkey when `passless client restore --replace` cannot store the one from the backup, and refuse a backup for another site under the same credential ID (#778) ([9ba5b21](https://github.com/pando85/passless/commit/9ba5b21ad7c53bc4190252c7225e860b2235fed4))
+- Show in the registration of a passkey by an agent that it can be backed up, as its sign-ins do, when `enable_credential_backup` is on. Some sites refuse the sign-ins otherwise. Agent passkeys from before do not change: if a site refuses one, register a new one there. See [Credential backup](https://github.com/pando85/passless/blob/v0.34.0/docs/CREDENTIAL_BACKUP.md) (#787) ([4824f30](https://github.com/pando85/passless/commit/4824f308a2d2a3ae2b8ea2c270c9cb9108f6835b))
+- Install the AUR package `passless-bin` on aarch64 (#782) ([e041517](https://github.com/pando85/passless/commit/e0415173f4e2885c0db2f20d440df3a50a9ec6ca))
+
+### Documentation
+
+- Explain the PIN, its attempts, and what to do when it is forgotten or blocked, in [PIN](https://github.com/pando85/passless/blob/v0.34.0/docs/PIN.md) (#790) ([ecd46b8](https://github.com/pando85/passless/commit/ecd46b8b17866c71f5b71180c9e12d063e4035c4))
+- Explain the architecture of remote agent access (#779) ([fc706e1](https://github.com/pando85/passless/commit/fc706e1e75796f23b1fa07322ad154c2143d1894))
+
+### Build
+
+- deps: Update the yanked ecdsa and pin-project-lite (#783) ([d571d78](https://github.com/pando85/passless/commit/d571d78b923fff71acb90551d958ff361c5643fa))
+- deps: Update soft-fido2 to v0.22.2 (#791) ([379c6a8](https://github.com/pando85/passless/commit/379c6a88b5056b3b6a66739d1b4807dd147da51b))
+
+### Refactor
+
+- Parse RP IDs with FromStr (#788) ([67bdf06](https://github.com/pando85/passless/commit/67bdf067797d00c5b2ff0edd7cea9f796ba9426d))
+
+### Testing
+
+- Do not depend on the order in raa-gateway's limit and lock tests (#781) ([e843294](https://github.com/pando85/passless/commit/e843294ade5b0c6204bdf1e3a03e500ea6959110))
+- Keep the ports of raa-gateway's peer tests reserved (#784) ([2d2ec6f](https://github.com/pando85/passless/commit/2d2ec6f9d49e77d78c165c990fefdc598f24efbe))
+- Do not depend on the machine's speed in the Vault counter tests (#785) ([1c1817d](https://github.com/pando85/passless/commit/1c1817dcc241173ea580cd81f28012275b68364d))
+- Answer the gateway's .test lookups in the agent E2E setup (#786) ([517f8f7](https://github.com/pando85/passless/commit/517f8f708f01eb20ad904f59e7f01afee8b3d6d1))
+
+### Ci
+
+- Fail when the crates are not published, and build the AUR packages from the released commit (#782) ([e041517](https://github.com/pando85/passless/commit/e0415173f4e2885c0db2f20d440df3a50a9ec6ca))
+
+## [v0.33.0](https://github.com/pando85/passless/tree/v0.33.0) - 2026-12-24
+
+### Breaking changes
+
+These concern the `passless-raa` container, its Helm chart and `raa-gateway`. The desktop authenticator needs no
+change.
+
+- `raa-gateway` refuses to open sites on private networks. List those that agents need in `allow_private`
+  (`gateway.allowPrivate` in the chart).
+- Helm: upgrade with `--values` or `--reset-then-reuse-values`. `--reuse-values` fails, since the chart has new
+  required values. If you set `image.tag`, change it too: the readiness probe needs `/readyz` of this version.
+- `max_sessions_per_token` is 4 by default, no longer 1. If a profile's `max_concurrent_sessions` is lower, set it to
+  that.
+- The gateway's audit log is rotated at 50 MiB, and three old files are kept. `audit_max_bytes = 0` turns that off.
+
+### Added
+
+- Keep agents out of private networks in raa-gateway (#729) ([93b541d](https://github.com/pando85/passless/commit/93b541d7beb160f9695f9f750e3fac08c79b4f8f))
+- Write the RAA audit to standard output too (#745) ([dbdcb99](https://github.com/pando85/passless/commit/dbdcb99c334bed653245415f50aa555ce9f5b7e9))
+- Add /readyz to raa-gateway and use it in the chart (#741) ([f166d7a](https://github.com/pando85/passless/commit/f166d7aff1f51e71304b798923d71291a9bfd675))
+- Rotate the gateway's audit log (#747) ([99eaeee](https://github.com/pando85/passless/commit/99eaeeefaf3f9d69ca2bd996191e495e2a286e67))
+- Give raa-gateway sessions handles that peers can check (#751) ([2167d6e](https://github.com/pando85/passless/commit/2167d6e53acf7f29c30077cf9a8f213713f3fa93))
+- Map claims of access tokens to a shared profile (#763) ([6eaa4d5](https://github.com/pando85/passless/commit/6eaa4d5596eaf46bad3f7981a5ef53629d50b10e))
+- Count what raa-gateway does for Prometheus (#757) ([cf57043](https://github.com/pando85/passless/commit/cf570431a7033c5269ecffaed5b030279263c82e))
+- Show the daemon's numbers in the metrics of raa-gateway (#759) ([8f280f2](https://github.com/pando85/passless/commit/8f280f2dee02b6d7ae98b434247b29397f4e1756))
+- Let raa-gateway serve its peers on a port of their own (#756) ([8fcc989](https://github.com/pando85/passless/commit/8fcc98945ebbfa858d73337d8c060d2576903d5f))
+- Forward requests between raa-gateways (#761) ([aec8510](https://github.com/pando85/passless/commit/aec851020cf2554167b45e469ca683c574b1b14f))
+- Say between raa-gateways what became of a request (#764) ([ae10f28](https://github.com/pando85/passless/commit/ae10f2854d3b9f9a8e9f7fc88d6842a143da2c5f))
+- Give raa-gateway limits for connections, requests and stopping ([#775](https://github.com/pando85/passless/pull/775))
+
+### Fixed
+
+- Keep page cookies on their own host in the Firecrawl overlay (#730) ([35af277](https://github.com/pando85/passless/commit/35af2772a007a6a5ffbb7909ccd96a938de4cea9))
+- Allow four sessions per token in the RAA image (#737) ([98f5c95](https://github.com/pando85/passless/commit/98f5c95533958169bcb0bf8b3e185d3b015b353a))
+- Bound what refused requests write to the gateway's audit (#734) ([29de7c0](https://github.com/pando85/passless/commit/29de7c052a1f36c86e351ffe269d3b3b43ed8112))
+- Keep signature counters right when daemons share a Vault (#739) ([2cccd36](https://github.com/pando85/passless/commit/2cccd364152a7ef4745df4b4d6fdd78f53b4d7cd))
+- Refuse more platform addresses in raa-gateway (#744) ([4616751](https://github.com/pando85/passless/commit/4616751d2024c7354c648d66fdfbf107d2f8b955))
+- Trust the system's certificates for Vault (#733) ([9b3a813](https://github.com/pando85/passless/commit/9b3a813ac672573cb33ff541e6e6d15a04890478))
+- Stop the daemon on SIGTERM as on Ctrl+C (#748) ([6e231e6](https://github.com/pando85/passless/commit/6e231e6c6fcd388b4b505c708c3aa817e7fad5ed))
+- Build the AUR package with the bundled libgit2 (#766) ([4542e27](https://github.com/pando85/passless/commit/4542e27a0346d095b0bf7bf736b329f2dd5bfc48))
+- Let client commands wait for a prompt that is answered late (#770) ([5a5b9da](https://github.com/pando85/passless/commit/5a5b9dabfc86a4d4cc058062b4040f98980f9db4))
+- Keep administrative requests fast with many sessions ([#775](https://github.com/pando85/passless/pull/775))
+- Parse URLs in the browser filter ([#775](https://github.com/pando85/passless/pull/775))
+
+### Documentation
+
+- Plan high availability with Vault first in RAA V2 (#728) ([9b003c1](https://github.com/pando85/passless/commit/9b003c19095f8c0adc4d59ebf355e69ab213fb50))
+- Design the next MCP revision in RAA V2 (#735) ([e2f63a8](https://github.com/pando85/passless/commit/e2f63a8e12c300d5797b3a2bba73e6d742a2d263))
+- Design browser isolation in RAA V2 (#742) ([76f88cf](https://github.com/pando85/passless/commit/76f88cf513dae21adfbb5f7e305e92b8d1596d35))
+- Record how MCP clients recover from an ended RAA session (#740) ([92d1afe](https://github.com/pando85/passless/commit/92d1afef6afeda149a72c5ac328f550fb3624b16))
+- Close the RAA V1 documentation (#754) ([09dd53b](https://github.com/pando85/passless/commit/09dd53beb980023d098f18357392863aa6f997e4))
+- Design users without a restart in RAA V2 (#750) ([8b74d73](https://github.com/pando85/passless/commit/8b74d73a54bcc67d480b307ae86315611cf73681))
+- Record the labels that keep the Forkline bot off a pull request (#772) ([8f33126](https://github.com/pando85/passless/commit/8f331266d73372ac675e8f689d2143dd1cb088f3))
+- Bring the audit, the daemon's stop and the state of RAA up to date ([#775](https://github.com/pando85/passless/pull/775))
+
+### Build
+
+- deps: Update Rust crate thiserror to v2.0.24 (#732) ([03bb708](https://github.com/pando85/passless/commit/03bb70810c90abc93de8a9828a72a47fd5e293c1))
+- deps: Update Rust crate socket2 to v0.6.7 (#755) ([ee379e5](https://github.com/pando85/passless/commit/ee379e55af028422e9ae14342e880d3f6d9d2328))
+- deps: Update Rust crate hyper-util to v0.1.22 (#768) ([57554ae](https://github.com/pando85/passless/commit/57554ae1c0212220156cb2822b291c676339366a))
+- deps: Update soft-fido2 to v0.22.1 (#773) ([76935e6](https://github.com/pando85/passless/commit/76935e657ddfcce8a21c0b1f5e441a4541d36840))
+
+### Refactor
+
+- Rename the MCP wrapper's session broker to session holder (#746) ([07f97ef](https://github.com/pando85/passless/commit/07f97efaae005d7ef44dfb5824e40eb57e885f65))
+
+### Testing
+
+- Keep the raa-gateway tests off the network (#736) ([babad52](https://github.com/pando85/passless/commit/babad52ccaebe38d6cebecd60b3a396fa2f90e95))
+- Run the chart with several users on kind (#743) ([7bcd5b2](https://github.com/pando85/passless/commit/7bcd5b291608555106da74651bcffec75d7de398))
+- Wait for the Services in the chart's multi-user test (#762) ([2bea9b4](https://github.com/pando85/passless/commit/2bea9b4aa75e321ae292697d7c5f351a202d12a2))
+- Check grants and passless_scrape across two users (#760) ([6880ff8](https://github.com/pando85/passless/commit/6880ff85ee4e9ae73fada8c77d05eaed8d8eef56))
+- Say when a browser test cannot open its security key (#767) ([d1da71e](https://github.com/pando85/passless/commit/d1da71e365fe9eaad65234060e4225771c14f95b))
+- Seed browser tests without the human device (#771) ([aa5b907](https://github.com/pando85/passless/commit/aa5b907cf4c761c0cdc33970af4ef28832f7552b))
+- Let a socket go that another test's process still holds ([#775](https://github.com/pando85/passless/pull/775))
+- Keep covered headed browsers drawing in the agent E2E harness ([#775](https://github.com/pando85/passless/pull/775))
+
+### Ci
+
+- Build release images without a shared cache (#731) ([136550f](https://github.com/pando85/passless/commit/136550f699d370252c25dc0c1750f57f5036c132))
+- Run the RAA smoke test on arm64 (#738) ([53cc296](https://github.com/pando85/passless/commit/53cc296176dc5869db8a4710abb6b89d1ee6fcc8))
+- Cancel runs that a newer push replaced (#758) ([d42169d](https://github.com/pando85/passless/commit/d42169df0c6759dfc829bfa3dc1b5cc55f132c06))
+
 ## [v0.32.0](https://github.com/pando85/passless/tree/v0.32.0) - 2026-12-23
 
 ### Added

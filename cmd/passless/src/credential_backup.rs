@@ -5,6 +5,9 @@
 //! Wrapping keys are resolved by identifier from authenticator-local storage; key
 //! bytes never cross the CTAP/client IPC boundary.
 
+#[cfg(feature = "tpm")]
+use crate::storage::tpm::portable::provider::DEVICE_BOUND_PROVIDER_ID;
+
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
@@ -204,6 +207,57 @@ impl PortableCredentialV1 {
             return Err(BackupError::InvalidBundle);
         }
         Ok(())
+    }
+}
+
+/// The backup state of a new passkey whose key `provider` generates, with
+/// `enable_credential_backup` as `enabled`.
+///
+/// A device-bound key never leaves its TPM, so its passkey is not eligible whatever the setting says.
+pub fn new_credential_backup_state(
+    enabled: bool,
+    provider: &CredentialKeyProviderId,
+) -> CredentialBackupState {
+    #[cfg(feature = "tpm")]
+    let enabled = enabled && provider.as_bytes() != DEVICE_BOUND_PROVIDER_ID;
+    #[cfg(not(feature = "tpm"))]
+    let _ = provider;
+
+    if enabled {
+        CredentialBackupState::Eligible
+    } else {
+        CredentialBackupState::NotEligible
+    }
+}
+
+/// Has the ID of the provider of device-bound keys, but makes software keys: it needs no TPM.
+#[cfg(all(test, feature = "tpm"))]
+pub(crate) struct DeviceBoundTestProvider;
+
+#[cfg(all(test, feature = "tpm"))]
+impl soft_fido2::CredentialKeyProvider for DeviceBoundTestProvider {
+    fn provider_id(&self) -> CredentialKeyProviderId {
+        CredentialKeyProviderId::new(DEVICE_BOUND_PROVIDER_ID)
+    }
+
+    fn supports_algorithm(&self, algorithm: i32) -> bool {
+        soft_fido2::SoftwareCredentialKeyProvider.supports_algorithm(algorithm)
+    }
+
+    fn generate(
+        &self,
+        algorithm: i32,
+    ) -> Result<soft_fido2::GeneratedCredentialKey, soft_fido2::CredentialKeyError> {
+        soft_fido2::SoftwareCredentialKeyProvider.generate(algorithm)
+    }
+
+    fn sign(
+        &self,
+        key: &CredentialKey,
+        algorithm: i32,
+        data: &[u8],
+    ) -> Result<Vec<u8>, soft_fido2::CredentialKeyError> {
+        soft_fido2::SoftwareCredentialKeyProvider.sign(key, algorithm, data)
     }
 }
 
@@ -456,7 +510,7 @@ fn validate_recipient(recipient: &str) -> Result<(), BackupError> {
     Ok(())
 }
 
-fn valid_portable_software_key(algorithm: i32, version: u16, material: &[u8]) -> bool {
+pub(crate) fn valid_portable_software_key(algorithm: i32, version: u16, material: &[u8]) -> bool {
     match (algorithm, version) {
         (-7 | -8 | -19, 1) => material.len() == 32,
         (-35 | -51, 2) => soft_fido2_crypto::ecdsa_p384::valid_private_key(material),

@@ -1,12 +1,14 @@
 use crate::storage::CredentialFilter;
 use crate::storage::rp_id::ValidatedRpId;
+#[cfg(feature = "sync")]
+use crate::storage::{Stamp, StoredFile};
 use crate::util::{bytes_to_hex, shell_quote};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use log::{debug, warn};
+use log::{debug, error, info, warn};
 use sha2::{Digest, Sha256};
 
 pub const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -35,7 +37,7 @@ impl CredentialPathInfo {
         let parent = path.parent()?;
         let rp_id_str = parent.file_name()?.to_str()?;
 
-        let rp_id = match ValidatedRpId::try_from(rp_id_str) {
+        let rp_id = match rp_id_str.parse::<ValidatedRpId>() {
             Ok(id) => id,
             Err(e) => {
                 warn!(
@@ -70,6 +72,9 @@ pub struct CredentialIndexes {
     pub id: HashMap<Vec<u8>, CredentialPathInfo>,
     pub rp: HashMap<String, Vec<Vec<u8>>>,
     pub rp_hash: HashMap<[u8; 32], Vec<Vec<u8>>>,
+    /// Names of the sites' directories that could not be listed: they may have credentials that are not in
+    /// the index.
+    pub unlisted: BTreeSet<String>,
 }
 
 impl CredentialIndexes {
@@ -137,6 +142,59 @@ impl CredentialIndexes {
             .count()
     }
 
+    /// [`Self::count_for_rp`], unless the site's directory could not be listed.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    pub fn known_count_for_rp(&self, rp_id: &str) -> Option<usize> {
+        let mut unlisted = self.unlisted.iter();
+        let is_unlisted = unlisted.any(|site| site.eq_ignore_ascii_case(rp_id.trim()));
+        (!is_unlisted).then(|| self.count_for_rp(rp_id))
+    }
+
+    /// A copy of a site's directory has the same credentials under another name, so each site keeps its own
+    /// list.
+    fn add(&mut self, path_info: CredentialPathInfo) {
+        let cred_id = path_info.cred_id.clone();
+        let site = self.rp.entry(path_info.rp_id.to_string()).or_default();
+        site.push(cred_id.clone());
+        let by_hash = self.rp_hash.entry(path_info.rp_id_hash()).or_default();
+        by_hash.push(cred_id.clone());
+        self.id.insert(cred_id, path_info);
+    }
+
+    /// List the directories again that could not be listed, for a store that otherwise reads its
+    /// directory only at the start. Returns those that still cannot be.
+    pub fn list_again(&mut self, storage_dir: &Path, extension: &str) -> Vec<String> {
+        for site in std::mem::take(&mut self.unlisted) {
+            match list_site(&storage_dir.join(&site), extension) {
+                Ok(found) => {
+                    info!("The credentials of {site} can be listed again");
+                    for path_info in found {
+                        // It may have been written meanwhile.
+                        let known = self.id.get(&path_info.cred_id);
+                        if known.is_none_or(|known| known.rp_id != path_info.rp_id) {
+                            self.add(path_info);
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.unlisted.insert(site);
+                }
+            }
+        }
+        self.unlisted.iter().cloned().collect()
+    }
+
+    /// For a command that has to treat every credential of the store.
+    pub fn all_listed(self) -> std::io::Result<Self> {
+        if self.unlisted.is_empty() {
+            return Ok(self);
+        }
+        let sites = Vec::from_iter(self.unlisted).join(", ");
+        Err(std::io::Error::other(format!(
+            "the credentials of {sites} cannot be listed: check the permissions of the directory"
+        )))
+    }
+
     /// Every indexed credential as `(RP ID, credential ID)`, read from the path index alone: no
     /// credential file is opened, decrypted or unsealed. Sorted for stable reports.
     // Read by the agent doctor checks only.
@@ -194,6 +252,13 @@ impl CredentialCache {
         if let Some(cached) = self.cache.remove(path) {
             drop(cached.credential);
         }
+    }
+
+    /// Remove an entry and return its credential, unless it expired.
+    #[cfg(feature = "sync")]
+    pub fn take(&mut self, path: &Path) -> Option<soft_fido2::Credential> {
+        let cached = self.cache.remove(path)?;
+        (Instant::now() < cached.expires_at).then_some(cached.credential)
     }
 
     pub fn evict_expired(&mut self) {
@@ -268,6 +333,29 @@ pub fn get_credential_path(
         .join(get_filename(cred_id, extension))
 }
 
+/// The credentials in the directory of one site. None if it is not a directory, or gone.
+fn list_site(dir: &Path, extension: &str) -> std::io::Result<Vec<CredentialPathInfo>> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    match std::fs::metadata(dir) {
+        Err(e) if gone(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+        Ok(found) if !found.is_dir() => return Ok(Vec::new()),
+        Ok(_) => {}
+    }
+    let files = match std::fs::read_dir(dir) {
+        Err(e) if gone(&e) => return Ok(Vec::new()),
+        files => files?,
+    };
+    let mut found = Vec::new();
+    for file in files {
+        let path = file?.path();
+        if path.extension().is_some_and(|of| of == extension) {
+            found.extend(CredentialPathInfo::from_path(&path, extension));
+        }
+    }
+    Ok(found)
+}
+
 pub fn load_credential_paths(
     storage_dir: &Path,
     extension: &str,
@@ -275,69 +363,88 @@ pub fn load_credential_paths(
     debug!("Loading credential paths (extension: {})", extension);
 
     let entries = match std::fs::read_dir(storage_dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            debug!("Failed to read storage directory: {}", e);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            debug!("There is no storage directory");
             return Ok(CredentialIndexes::default());
         }
+        entries => entries?,
     };
 
-    let rp_dirs: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_dir()
-                || path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.starts_with('.'))
-            {
-                return None;
-            }
-
-            Some(path)
-        })
-        .collect();
-
-    debug!("Found {} RP directories", rp_dirs.len());
-
     let mut indexes = CredentialIndexes::default();
-
-    for rp_dir in rp_dirs {
-        let cred_files = match std::fs::read_dir(&rp_dir) {
-            Ok(entries) => entries
-                .filter_map(|entry| entry.ok())
-                .filter_map(|entry| {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) == Some(extension) {
-                        Some(path)
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>(),
-            Err(_) => Vec::new(),
-        };
-
-        for cred_path in cred_files {
-            if let Some(path_info) = CredentialPathInfo::from_path(&cred_path, extension) {
-                let cred_id = path_info.cred_id.clone();
-                let rp_id = path_info.rp_id.clone();
-                let rp_hash = path_info.rp_id_hash();
-
-                indexes.id.insert(cred_id.clone(), path_info);
-                indexes
-                    .rp
-                    .entry(rp_id.to_string())
-                    .or_default()
-                    .push(cred_id.clone());
-                indexes.rp_hash.entry(rp_hash).or_default().push(cred_id);
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        // The root of a volume has a `lost+found` that only root can open.
+        if name.as_encoded_bytes().starts_with(b".") || name == "lost+found" {
+            continue;
+        }
+        let found = match list_site(&entry.path(), extension) {
+            Ok(found) => found,
+            Err(e) => {
+                let site = name.to_string_lossy();
+                if site.parse::<ValidatedRpId>().is_ok() {
+                    error!("Cannot list the credentials of {site}: {e}");
+                    indexes.unlisted.insert(site.into_owned());
+                }
+                continue;
             }
+        };
+        for path_info in found {
+            indexes.add(path_info);
         }
     }
 
     debug!("Loaded {} credentials into indexes", indexes.id.len());
     Ok(indexes)
+}
+
+/// Every credential file under `storage_dir`; `None` if there is no such directory. Unlike
+/// [`load_credential_paths`] it fails if any part cannot be read: a caller deletes what is missing.
+#[cfg(feature = "sync")]
+pub fn scan_credentials(
+    storage_dir: &Path,
+    extension: &str,
+) -> std::io::Result<Option<Vec<StoredFile>>> {
+    match scan_credentials_once(storage_dir, extension) {
+        // Somebody deleted a file meanwhile.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            scan_credentials_once(storage_dir, extension)
+        }
+        found => found,
+    }
+}
+
+#[cfg(feature = "sync")]
+fn scan_credentials_once(
+    storage_dir: &Path,
+    extension: &str,
+) -> std::io::Result<Option<Vec<StoredFile>>> {
+    let entries = match std::fs::read_dir(storage_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let hidden = entry.file_name().as_encoded_bytes().starts_with(b".");
+        if hidden || !std::fs::metadata(entry.path())?.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(entry.path())? {
+            let path = file?.path();
+            if path.extension().is_none_or(|found| found != extension) {
+                continue;
+            }
+            if let Some(named) = CredentialPathInfo::from_path(&path, extension) {
+                files.push(StoredFile {
+                    rp_id: named.rp_id.to_string(),
+                    id: named.cred_id,
+                    stamp: Stamp::of(&path)?,
+                });
+            }
+        }
+    }
+    Ok(Some(files))
 }
 
 /// Relying-party directories under `storage_dir` that the current user owns but that grant group
@@ -520,7 +627,7 @@ mod tests {
     fn count_for_rp_follows_index_writes_and_deletes() {
         let dir = unreadable_store("bin");
         let mut indexes = load_credential_paths(dir.path(), "bin").unwrap();
-        let rp = ValidatedRpId::try_from("example.org").unwrap();
+        let rp = "example.org".parse::<ValidatedRpId>().unwrap();
         let path = get_credential_path(dir.path(), &rp, &[0x01, 0x02], "bin");
         update_indexes_on_write(
             &mut indexes,
@@ -563,5 +670,117 @@ mod tests {
     fn insecure_rp_dirs_is_empty_for_a_missing_storage_dir() {
         let dir = tempfile::tempdir().unwrap();
         assert!(insecure_rp_dirs(&dir.path().join("missing")).is_empty());
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_scan_finds_every_credential_file_and_nothing_else() {
+        let dir = unreadable_store("gpg");
+        std::fs::write(dir.path().join("pin.gpg"), b"x").unwrap();
+        std::fs::write(dir.path().join("example.com/notes.gpg"), b"x").unwrap();
+        let mut found: Vec<_> = scan_credentials(dir.path(), "gpg")
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|file| (file.rp_id, file.id))
+            .collect();
+        found.sort();
+        let indexes = load_credential_paths(dir.path(), "gpg").unwrap();
+        assert_eq!(found, indexes.credentials());
+
+        let missing = scan_credentials(&dir.path().join("missing"), "gpg");
+        assert_eq!(missing.unwrap(), None);
+    }
+
+    /// A link to itself does not open, for root neither.
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_not_an_empty_one() {
+        let unreadable = |path: &Path| std::os::unix::fs::symlink(path, path).unwrap();
+        let dir = unreadable_store("bin");
+        std::fs::write(dir.path().join("a file"), b"").unwrap();
+        for ignored in ["lost+found", ".closed"] {
+            unreadable(&dir.path().join(ignored));
+        }
+        std::os::unix::fs::symlink("gone", dir.path().join("dangling")).unwrap();
+        let count = {
+            let indexes = load_credential_paths(dir.path(), "bin").unwrap();
+            assert!(indexes.unlisted.is_empty(), "{:?}", indexes.unlisted);
+            indexes.all_listed().unwrap().id.len()
+        };
+
+        let site = dir.path().join("closed.example");
+        unreadable(&site);
+        let indexes = load_credential_paths(dir.path(), "bin").unwrap();
+        assert_eq!(indexes.id.len(), count, "the others are there");
+        assert_eq!(Vec::from_iter(&indexes.unlisted), ["closed.example"]);
+        assert_eq!(indexes.known_count_for_rp("Closed.example"), None);
+        assert_eq!(indexes.known_count_for_rp("example.com"), Some(2));
+        let error = indexes.all_listed().err().unwrap().to_string();
+        assert!(error.contains("closed.example"), "{error}");
+
+        let mut indexes = load_credential_paths(dir.path(), "bin").unwrap();
+        assert_eq!(indexes.list_again(dir.path(), "bin"), ["closed.example"]);
+        std::fs::remove_file(&site).unwrap();
+        std::fs::create_dir(&site).unwrap();
+        std::fs::write(site.join("ab.bin"), b"").unwrap();
+        for _ in 0..2 {
+            assert!(indexes.list_again(dir.path(), "bin").is_empty());
+            assert_eq!(indexes.known_count_for_rp("closed.example"), Some(1));
+            assert_eq!(indexes.id.len(), count + 1);
+        }
+
+        // A copy of the directory does not hide the original.
+        std::fs::create_dir(dir.path().join("copy.closed.example")).unwrap();
+        std::fs::create_dir(dir.path().join("a.closed.example")).unwrap();
+        for copy in ["copy.closed.example", "a.closed.example"] {
+            std::fs::write(dir.path().join(copy).join("ab.bin"), b"").unwrap();
+        }
+        let copied = load_credential_paths(dir.path(), "bin").unwrap();
+        for site in ["closed.example", "copy.closed.example", "a.closed.example"] {
+            assert_eq!(copied.count_for_rp(site), 1, "{site}");
+        }
+
+        // The store itself.
+        let site = dir.path().join("itself");
+        unreadable(&site);
+        assert!(load_credential_paths(&site, "bin").is_err());
+        let missing = load_credential_paths(&dir.path().join("missing"), "bin").unwrap();
+        assert!(missing.id.is_empty() && missing.unlisted.is_empty());
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_scan_fails_if_any_part_of_the_store_cannot_be_read() {
+        // Links to themselves: they do not open, for root neither.
+        let unreadable = |path: &Path| std::os::unix::fs::symlink(path, path).unwrap();
+        let dir = unreadable_store("bin");
+        scan_credentials(dir.path(), "bin").unwrap();
+
+        let file = dir.path().join("example.com/ff.bin");
+        unreadable(&file);
+        assert!(scan_credentials(dir.path(), "bin").is_err(), "a file");
+        std::fs::remove_file(&file).unwrap();
+
+        let site = dir.path().join("example.net");
+        unreadable(&site);
+        assert!(scan_credentials(dir.path(), "bin").is_err(), "a site");
+
+        assert!(scan_credentials(&site, "bin").is_err(), "the store");
+        let file = dir.path().join("example.com/aa.bin");
+        assert!(scan_credentials(&file, "bin").is_err(), "not a directory");
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn a_stamp_tells_a_file_from_the_one_that_replaced_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("aa.bin");
+        std::fs::write(&file, b"one").unwrap();
+        let first = Stamp::of(&file).unwrap();
+        assert_eq!(Stamp::of(&file).unwrap(), first);
+        let next = dir.path().join("next");
+        std::fs::write(&next, b"two").unwrap();
+        std::fs::rename(&next, &file).unwrap();
+        assert_ne!(Stamp::of(&file).unwrap(), first);
     }
 }

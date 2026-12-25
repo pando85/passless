@@ -205,6 +205,8 @@ fn test_portable_pin_storage_missing_parent() {
 
 #[test]
 fn test_legacy_pin_storage_still_works() {
+    use std::os::unix::fs::PermissionsExt;
+
     let _ = env_logger::builder().is_test(true).try_init();
 
     let swtpm = SwtpmInstance::new((24745, 24744));
@@ -212,8 +214,21 @@ fn test_legacy_pin_storage_still_works() {
     let storage_dir = dir.path().to_path_buf();
 
     let pin_storage = TpmPinStorage::new(storage_dir.clone(), Some(swtpm.tcti()));
+    let path = storage_dir.join("pin_state.json.tpm");
+    std::fs::write(&path, b"previous").unwrap();
+    // Others can read it: that must not stop a save, or cost the state.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::hard_link(&path, storage_dir.join("previous")).unwrap();
     let state = make_pin_state("5678");
     pin_storage.save_pin_state(&state).expect("save legacy");
+    assert_eq!(
+        std::fs::read(storage_dir.join("previous")).unwrap(),
+        b"previous",
+        "the file was replaced and not overwritten"
+    );
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(std::fs::read_dir(&storage_dir).unwrap().count(), 2);
 
     let loaded = pin_storage.load_pin_state().expect("load legacy");
     assert!(loaded.is_pin_set());
@@ -222,6 +237,23 @@ fn test_legacy_pin_storage_still_works() {
         loaded.pin_hash.as_ref().map(|h| h.as_array().to_vec()),
         state.pin_hash.as_ref().map(|h| h.as_array().to_vec())
     );
+}
+
+#[test]
+fn test_pin_state_that_cannot_be_read_is_not_a_missing_one() {
+    let dir = make_secure_tempdir();
+    // Nothing answers there, as when the TPM is gone.
+    let tcti = Some("swtpm:host=127.0.0.1,port=1".to_string());
+    let pin_storage = TpmPinStorage::new(dir.path().to_path_buf(), tcti);
+    let loaded = pin_storage.load_pin_state().expect("first start");
+    assert!(!loaded.is_pin_set());
+
+    let path = dir.path().join("pin_state.json.tpm");
+    std::os::unix::fs::symlink(dir.path().join("not-mounted"), &path).unwrap();
+    assert!(pin_storage.load_pin_state().is_err(), "out of reach");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"sealed").unwrap();
+    assert!(pin_storage.load_pin_state().is_err(), "no TPM");
 }
 
 #[test]

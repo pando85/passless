@@ -4,7 +4,7 @@ use super::directory_created::DirectoryCreated;
 
 use crate::notification::{YesNoResult, show_info_notification, show_yes_no_notification};
 use crate::storage::pass::{GpgBackend, gpg_id};
-use crate::util::create_secure_dir_all;
+use crate::util::create_dir_all_for_encrypted;
 
 use passless_core::error::{Error, Result};
 
@@ -73,7 +73,7 @@ impl Uninitialized {
         }
 
         if !self.scope_path.exists() {
-            create_secure_dir_all(&self.scope_path).map_err(|e| {
+            create_dir_all_for_encrypted(&self.scope_path).map_err(|e| {
                 let msg = format!("Failed to create password store scope: {}", e);
                 let _ = crate::notification::show_error_notification("Initialization Failed", &msg);
                 Error::Storage(msg)

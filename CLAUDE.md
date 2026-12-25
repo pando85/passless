@@ -126,11 +126,12 @@ For detailed TPM and swtpm setup instructions, see:
 - Processes CBOR commands through `AuthenticatorService`
 - Sends response packets back through UHID
 - Periodically cleans up expired credential cache (every 5 seconds)
-- Implements graceful shutdown on Ctrl+C with 5-second timeout:
-  - Sets shutdown flag when Ctrl+C is received
-  - Spawns a timeout thread that forcefully exits after 5 seconds
+- Stops on Ctrl+C and SIGTERM alike (`stop_on_signals()`):
+  - A signal thread sets the shutdown flag and an alarm of 5 seconds
+  - The agent runtime ends its sessions and browsers and records `daemon.stop` in the audit
   - Performs final cache cleanup before normal exit
-  - If graceful shutdown takes longer than 5 seconds, process is forcefully terminated
+  - If the stop takes longer than 5 seconds, SIGALRM kills the browsers that are left and the process
+  - A second Ctrl+C does the same at once
 
 **AuthenticatorService** (`src/authenticator.rs`):
 - Orchestrates FIDO2 operations using dependency-injected `CredentialStorage`
@@ -313,6 +314,26 @@ Release process:
 2. Run `make update-changelog` to generate changelog
 3. Tag with `v*` pattern
 4. CI builds, runs tests, publishes to crates.io, creates GitHub release
+
+### Forkline labels
+
+The [Forkline](https://forkline.dev) bot pushes to open pull requests by itself: it fixes failed CI runs and merges the base
+branch when there are conflicts. Give a pull request that you drive yourself these labels when you create it:
+
+```bash
+gh pr create --label no-ci-auto-fix --label no-merge-conflict-fix ...
+```
+
+| Label | Keeps this routine away |
+|---|---|
+| `no-ci-auto-fix` | [CI auto-fix](https://forkline.dev/docs/automation/ci-auto-fix) |
+| `no-merge-conflict-fix` | [Merge conflict fix](https://forkline.dev/docs/automation/merge-conflicts/) |
+| `no-auto-review` | [Automatic review](https://forkline.dev/docs/automation/auto-pr-review); this repository does not have the label yet |
+
+- There is no single label for all of them.
+- A label does not stop a fix that is already scheduled or running, so don't add it only after CI has failed.
+- Remove a label to let the bot work on the pull request again.
+- If the bot has pushed to a branch, GitHub adds a `Co-authored-by` line for it to the squash message. Delete that line when merging.
 
 ## Documentation Guidelines
 

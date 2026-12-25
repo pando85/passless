@@ -91,6 +91,7 @@ checks (for example `sign_path_follows_the_lock_order`, and the `lock_order` uni
 | 82 T | `NotificationPrompter::drivers` (per-profile driver channels) | `prompt.rs` | A leaf: only a channel send (and, on first use, a thread spawn) happens under it. Called by the escalation service after its mutex is released. A failed driver spawn is reported to the sink only after this lock is dropped, because the sink re-enters the prompter (a withdrawal, the next queued prompt). |
 | — | `PreRequestRefusals::ledgers`, `PreRequestRefusals::parked` | `runtime/pre_request.rs` | Bookkeeping of pre-requests per principal session (refusal ledgers, parked calls). A map or set section only; never held across another lock. A removed ledger is dropped after the guard is released. |
 | 85 T | `RefusalLedger::inner` (per session) | `refusal_ledger.rs` | A leaf (final review M2). `CeremonyAudit::deny` counts a refusal under it and releases it before any record is written; the pending summaries it returns (and `AgentSession::revoke`'s flush, and the ledger's drop) are written after it is released. Ranked above the key-use gates (66, 69) and the policy locks because a refusal can be raised with a key-use gate held; below the audit gate. Only the closure that builds a summary template runs under it, and it takes no lock (atomics). The runtime loop also sweeps the ledgers of tombstoned (revoked) sessions about once a second (`SignContextRegistry::flush_due_revoked_refusals`): it copies the ledger handles out under the tombstone maps (50) and then flushes each, so the audit gate is never reached under a registry lock (review L5). |
+| 88 T | `SyncService::requests` (the requests of sync in progress, one for each profile, and the refusals recorded last) | `sync.rs` | Taken with nothing else held. Held across the record that ends a request, so that only the request or `SyncService::close` (the stop of the daemon) writes it. |
 | 90 | `AuditGate`: `append_lock`, then `sequence`, `last_hash`, `writer`, `current_segment(_name)`, `segment_index`, `anchor`, `anchor_inode`, `segment_file_ino` | `audit.rs` | Terminal leaf (rule 5). |
 | — | `Metrics` | `passless-core/src/metrics.rs` | A leaf: held to add a number or to copy them all, with any lock above held. `AdminRequest::Metrics` takes only this one, so it waits for no browser, storage or ceremony. |
 | — | TPM `Context` mutex | `storage/tpm/portable/provider.rs`, `parent.rs`, `storage/tpm/mod.rs` | A leaf inside the TPM key provider and the TPM storage adapter. It is released before the call returns. A poisoned lock is recovered (`portable::context::lock_context`): the context is reusable after a failed call, the session settings are cleared and any transient objects the unwound call left loaded are flushed. |
@@ -138,6 +139,14 @@ credential is written. A registration escalation parks like an authentication on
 joined). After an approved registration has written its credential and released the operation
 lock, storage and the gates, `record_registration_grant` persists the grant with nothing else
 held: writer (64), then view (71), then audit (90).
+
+**Sync** (`AdminRequest::Sync`, `sync.rs`) opens the sent passkey with no lock held. For a `local` store it
+then takes the operation lock (20) and storage (40), as a sign-in does. For Vault it takes neither: it has a
+Vault session of its own, and check-and-set in Vault decides between it and a sign-in. A flag without a lock
+(`storage::vault::Outdated`) tells the profile's store to read Vault again. Each request is registered under
+(88) before it starts, unless its profile has one already, and ends under (88) with all else released, where a
+put or delete is recorded. The stop of the daemon waits a second for
+the workers and then records those still registered.
 
 **Sign transport** (`transport/mod.rs`). The connection's reader thread authenticates `hello`
 through the registry maps (50) and the session and policy reads of the bearer, one at a time;
@@ -327,9 +336,8 @@ happens under the lifecycle lock (10), and the order of the table above is uncha
   user-presence prompt. Agent ceremonies of same-user profiles queue behind it (rule 4 keeps the
   reverse from happening).
 - A same-user sign holds the human operation lock (and storage) while it reads the target RP's
-  credentials (`SignHandler::sign_fresh`: one `ByRp` read, then a `ByRp` read per candidate in
-  `resolve_credential`, as the RP ID is normalized the way the storage indexes key it; review
-  M-f). Credentials of other RPs are never read or decrypted. With the `pass` backend that still
+  credentials (`SignHandler::sign_fresh`: one `ByRp` read, as the RP ID is normalized the way the
+  storage indexes key it; review M-f). Credentials of other RPs are never read or decrypted. With the `pass` backend that still
   decrypts each of the RP's own credentials (a GPG operation each), so an RP with many credentials
   makes the section longer and a human CTAP command queues behind it (final review M4). Pinning
   `credential_refs` does not skip the `ByRp` read of the RP. `RegisterHandler::register_fresh`

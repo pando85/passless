@@ -12,7 +12,8 @@ MCP client --user's access token--> MCP gateway --same token--> raa-gateway --> 
 
 The MCP gateway handles the OAuth login. `raa-gateway` does not trust it for identity: it checks every
 token again (signature, issuer, audience, lifetime, scope) and ignores headers such as
-`X-Forwarded-User`. Static tokens keep working beside it.
+`X-Forwarded-User`. Static tokens keep working beside it. Step by step, as a diagram:
+[a login, and the way of the token](architecture.md#a-login-and-the-way-of-the-token).
 
 ## Set up
 
@@ -29,6 +30,8 @@ token again (signature, issuer, audience, lifetime, scope) and ignores headers s
    audiences = ["mcp"]
    required_scopes = ["mcp_passless"]
    # jwks_url = "https://..."       # found through OIDC discovery when absent
+   # sole_audience = true           # see "Which audiences are accepted"
+   # resource = "https://..."       # see "Clients that sign in by themselves"
 
    [[oidc.users]]
    subject = "5f0c1a2e-..."         # the token's `sub`
@@ -55,6 +58,9 @@ token again (signature, issuer, audience, lifetime, scope) and ignores headers s
 To find a user's subject, let them connect once: the refusal they see and the gateway's log name it.
 Being known to the identity provider gives no access until the subject is listed, or a rule matches.
 
+To let users send their own passkeys from their computers, add a second client with another scope: [sync](sync-server.md). One client
+with both scopes is refused.
+
 ### One profile for a group
 
 A rule gives a profile to everyone whose token has certain claims, without listing them. They all use the same
@@ -80,15 +86,14 @@ blocked = true                     # refused, whatever the rules say
 - A missing claim never matches. Entra ID leaves out `groups` for people in more than 200: use `roles` there.
 - Use only claims that users cannot change themselves: groups, roles or scopes, not `email` or
   `preferred_username`. With an issuer that anyone can use, such as GitHub's, the rule itself must name the owner.
-- For GitHub Actions, match `repository_id` and `ref`: without `ref`, a workflow on any branch gets the passkeys, and
-  `repository` is a name that somebody else can take once it is free.
+- For GitHub Actions, see [below](#github-actions).
 - Each user keeps their own sessions, and the audit names each. The limits of the profile, such as
   `max_concurrent_sessions`, are for all of them together. With `browser_scope = "profile"` they also share one
   browser and its sign-ins, which the audit then records under the name of the user who started it.
 - Give the profile its own `storage`, as in step 3. It cannot be the profile of a listed user, nor
   be used with `unlock_store`: a store in Vault belongs to one user.
 
-In the Helm chart the rules are `oidc.rules`, and blocked users go into `gateway.extraConfig`, as above.
+In the Helm chart the rules are `oidc.rules`, and the blocked subjects `oidc.blocked`.
 
 ### agentgateway
 
@@ -117,24 +122,207 @@ backends:
 
 `contrib/raa/smoke-oidc.sh` tests this setup with agentgateway 1.7.0 and Kanidm 1.12.4.
 
+### Clients that sign in by themselves
+
+Without an MCP gateway in front, a client can find the identity provider and run the OAuth login itself. Give
+the provider's table the URL at which clients reach this server:
+
+```toml
+[[oidc]]
+# ...
+resource = "https://raa.example.org/mcp"
+```
+
+A request without a valid token then gets a 401 whose `WWW-Authenticate` names the
+[protected resource metadata](https://www.rfc-editor.org/rfc/rfc9728) and `required_scopes`, as the
+[MCP specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) says. The metadata
+names the provider. Then configure the client with the URL alone, for example
+`claude mcp add --transport http passless https://raa.example.org/mcp`.
+
+- It is off by default. Leave it off behind an MCP gateway, which advertises its own URL. Some clients, such as
+  Cursor, stop sending a configured static token once a server advertises OAuth.
+- `resource` must be the exact URL that clients use, or they refuse the metadata. A reverse proxy must also pass
+  `/.well-known/oauth-protected-resource/mcp` on: that prefix, then the path of `resource`.
+- Only one `[[oidc]]` table can have it. Tokens of the others, such as a cluster's or a CI's, work all the same.
+- Clients ask the provider for `required_scopes`. If they must ask for them by another name than the token then has,
+  say which: `advertised_scopes = ["api://<application ID>/mcp_passless"]` for Entra ID, whose tokens hold only the last
+  part, `mcp_passless`.
+- The provider must know the client. Without client ID metadata documents or dynamic registration, create a
+  client there and give its ID to the MCP client (Claude Code: `--client-id`).
+- `audiences` must name what the provider puts into `aud`: the URL of `resource`, which MCP clients ask for, or a name
+  of its own, often the client ID.
+
+## Which audiences are accepted
+
+A token's `aud` says which services it is for. One of them must be in `audiences`, compared exactly; a token without
+`aud`, or for others only, gets a 401.
+
+By default a token may name other services too. Each of them receives it, and could send it here. Behind an MCP
+gateway with one audience for all its servers, that is every one of these servers, and only the scope stops them. It
+is better if the gateway exchanges the caller's token ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)) for one
+that is for this server alone. Then accept nothing else:
+
+```toml
+[[oidc]]
+# ...
+audiences = ["raa"]                # the name of this server at the provider, and of nothing else
+sole_audience = true
+```
+
+A token that also names another audience is then refused (`other_audience`). `audiences` must have one entry, and not the
+issuer, which is what tokens for the provider itself have. The gateway cannot tell whether other services use that
+name too: do not take the one of the MCP gateway.
+
+Keep `required_scopes` if the exchanged tokens have scopes. Without them, every client that the provider gives a token
+for this server is accepted for the listed users.
+
+With [passkeys in Vault](vault.md), the exchanged token is also what logs in there: set `bound_audiences` of the role to
+the same name. Vault needs only one match, so it still accepts a token that names other audiences too.
+
+In agentgateway, `oauthTokenExchange` with `audiences: [raa]` takes the place of `passthrough` in `backendAuth`. Keycloak
+exchanges tokens since 26.2. Both by their documentation; this combination was not tested.
+
+## Workloads
+
+A pod or a CI job needs no user and no secret: it connects with the short-lived token that its platform gives it.
+The platform is one more `[[oidc]]` table, beside the one of your users if you have both:
+
+```toml
+[[oidc]]
+name = "cluster"
+issuer = "https://kubernetes.default.svc.cluster.local"   # `iss` of the cluster's tokens
+audiences = ["https://raa.example.org/mcp"]               # what the workload asks its token for
+sole_audience = true
+
+[[oidc.rules]]
+claims = { "/kubernetes.io/namespace" = "agents" }
+profile = "agents"
+shared = true
+```
+
+These tokens have no scopes, so the audience is what makes them tokens for this server. Set `sole_audience`, and take
+a name that nothing else uses. With an issuer that serves more than you, such as GitHub, the rule must name what is
+yours.
+
+- **Renew the token in time.** Every request is verified, also within a session. Once the token has expired, the next
+  request gets a 401, though the pod or the job still runs. A session belongs to the workload and not to one token, so
+  a client that sends a new one goes on with it.
+- **Names are limited.** The audit names the workload, for example `oidc:cluster:system:serviceaccount:agents:claude`. Such a
+  name may have 128 characters and no space; a workload with another is refused (`unusable_subject`). Keep the table's
+  `name` short, since a GitHub `sub` holds the names of the repository and of the branch or environment.
+- **To block one workload** that a rule matches, list its `sub` as `blocked` in the table of its issuer, as
+  [above](#one-profile-for-a-group).
+
+### Kubernetes
+
+Give the pod a token for this server. The one it has by default is for the cluster's API, and is refused:
+
+```yaml
+spec:
+  serviceAccountName: claude
+  containers:
+    - name: agent
+      volumeMounts: [{name: raa-token, mountPath: /var/run/secrets/raa}]
+  volumes:
+    - name: raa-token
+      projected:
+        sources:
+          - serviceAccountToken: {path: token, audience: "https://raa.example.org/mcp", expirationSeconds: 3600}
+```
+
+The kubelet replaces the token in the file before it expires, and the client must read it again. Claude Code does so when
+it connects, and after a 401, when it connects anew: that is a new session, with a new browser. So let
+`expirationSeconds` be longer than the usual task. In `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "passless": {
+      "type": "http",
+      "url": "https://raa.example.org/mcp",
+      "headersHelper": "printf '{\"Authorization\": \"Bearer %s\"}' \"$(cat /var/run/secrets/raa/token)\""
+    }
+  }
+}
+```
+
+- **One service account:** match `sub = "system:serviceaccount:agents:claude"` instead of the namespace. Never match its name
+  alone (`/kubernetes.io/serviceaccount/name`): everyone who may create one in any namespace can take that name.
+- **A deleted pod's token works until it expires:** the API is not asked about each token.
+- **The issuer** is what `kubectl get --raw /.well-known/openid-configuration` shows. Managed
+  clusters usually have a public URL, which needs none of the next three.
+- **The cluster's API as the issuer:** `raa-gateway` reads the public keys there, without a token of its own. By
+  default the API refuses that. This lets everyone who reaches the API read the keys, and nothing else:
+  `kubectl create clusterrolebinding raa-issuer-discovery --clusterrole=system:service-account-issuer-discovery
+  --group=system:unauthenticated`.
+- **Its certificate** is signed by the cluster's CA: in the Helm chart, `caBundle: {configMap: kube-root-ca.crt}`, which
+  every namespace has. The bundle replaces the system's CAs, so beside a public provider make one with both.
+- **With `networkPolicy.enabled`,** allow the API server's address and port in `networkPolicy.extraEgress`, as `kubectl
+  get endpointslices kubernetes` shows them. The browser can then connect to the API too, without credentials.
+
+### GitHub Actions
+
+```toml
+[[oidc]]
+name = "github"
+issuer = "https://token.actions.githubusercontent.com"
+audiences = ["https://raa.example.org/mcp"]
+sole_audience = true
+
+[[oidc.rules]]
+claims = { repository_id = "123456789", ref = "refs/heads/main", event_name = "push" }
+profile = "ci"
+shared = true
+```
+
+The job needs `permissions: {id-token: write}`, and asks for the token with the audience:
+
+```bash
+curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+  "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://raa.example.org/mcp" | jq -r .value
+```
+
+Such a token lasts a few minutes: ask for a new one each time the client connects, and before it expires.
+`gh api repos/OWNER/REPO --jq .id` prints the `repository_id`.
+
+- **The rule must name the owner.** Everyone on GitHub gets tokens of this issuer, for any audience. `raa-gateway` refuses
+  to start with a rule that has none of `repository_id`, `repository_owner_id`, `repository`, `repository_owner` and `sub`. Use the
+  IDs: a name can be taken by somebody else once it is free.
+- **Without `ref`,** a workflow on any branch gets the passkeys.
+- **`ref` alone does not say who started the workflow.** `pull_request_target`, `issue_comment` and `workflow_run` run with
+  the `ref` of the default branch, and strangers can cause them. If such a workflow runs their code or follows their text,
+  they reach the passkeys. So match `event_name` too, or an `environment` whose protection rules ask for a review.
+- **`https://gitlab.com` is an issuer for everyone too.** There, match `project_id` or `namespace_id`, with `ref` and
+  `pipeline_source`. `raa-gateway` does not check that such a rule names the owner.
+
+In the Helm chart, each of these issuers is an entry of `workloadIdentity`, with its own `rules` and `blocked`.
+The chart's `tests/e2e-workload.sh` tests pods in a kind cluster; GitHub's tokens are tested only with claims made like
+its own.
+
 ## Refusals
 
 | Status | Audit outcome | Meaning |
 | --- | --- | --- |
 | 401 | `expired_token`, `bad_signature`, `wrong_audience`, `unknown_issuer`, ... | not a valid token for this server; the client should get a new one |
+| 401 | `other_audience` | the token is also for another service, with `sole_audience` |
 | 403 | `insufficient_scope` | the user or the client did not get the required scope |
 | 403 | `unassigned_subject` | the subject is not in `[[oidc.users]]`, and no rule matches |
 | 403 | `unusable_subject` | the `sub` has a space or a character outside ASCII, or is longer than 128 characters together with `oidc:<name>:`; it can be neither listed nor matched by a rule, so configure another `sub` at the provider |
 | 403 | `blocked_subject` | the subject is `blocked` in `[[oidc.users]]` |
-| 503 | `issuer_unavailable` | the provider's keys cannot be fetched |
+| 403 | `sync_token` | the token is for the [sync](sync-server.md), and opens only `/sync/v1` |
+| 403 | `profile_of_oidc_user` | a static token has the profile of a user who can sync |
+| 503 | `issuer_unavailable` | the provider's keys cannot be fetched, or not in time |
 | 502 | `unlock_failed` | the user's [Vault store](vault.md) did not open; the gateway's log has the reason |
 
 ## When the provider is down
 
 - **At start:** the gateway fetches the keys of every provider, and retries until it has them, at most 30 seconds
   apart. Without static tokens nobody could connect yet, so `/readyz` answers 503, and in Kubernetes the pod gets no
-  traffic. All providers count, so remove one that is gone from `gateway.toml`. With static tokens the gateway is ready at once.
-- **Later:** nothing changes for up to an hour, and `/readyz` stays at 200.
+  traffic. The keys of one provider are enough. The log names each of the others, whose users get a 503 until it answers.
+  With static tokens the gateway is ready at once.
+- **Later:** nothing changes for up to an hour, and `/readyz` stays at 200. Only a token with a new key gets 503.
+- **The [sync](sync-server.md)** has a provider of its own, `oidc 'sync'` in the log. Without its keys, users' computers get 503 and try
+  again later. `/readyz` does not mention it, since agents can work without it.
 
 ## Removing a user
 
@@ -155,15 +343,27 @@ To end access at once, do not wait for the provider:
 docker compose exec raa passless agent-admin profile disable alice    # ends their sessions; until a restart
 ```
 
+This stops their agents, not their [sync](sync-server.md#when-a-user-leaves): their computers can still send passkeys, which nobody
+can use then. The next step ends both.
+
 To make it last, remove the subject from `[[oidc.users]]` and restart, which ends everyone's sessions. With
 passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) does it without a restart. If a rule may match
-the user, set `blocked = true` instead of removing the subject. Disabling the profile of a rule stops everyone who uses it.
+the user, set `blocked = true` instead of removing the subject (in the Helm chart: `blocked`). Disabling the profile of a rule stops everyone who uses it.
+
+With [several gateways](../../tools/raa-gateway/README.md#several-gateways) a subject that was removed or `blocked` keeps
+access until **the last gateway with the old configuration is gone**: a request that reaches it is served. The new ones
+refuse a blocked user, but send one whom they do not know on to it. The user can even open a session on another one of
+the old ones. A rolling update may leave them running for `drain_timeout`, 10 minutes, or longer. To end access at once,
+change the configuration, wait until Kubernetes is stopping all old pods, and then end the drain of each with
+`kubectl exec POD -c raa -- sh -c 'kill -INT 1'`. In a pod that is not being stopped yet, this only restarts the
+container. `kubectl delete pod --now` does not shorten a drain that has begun. All users of these pods lose their sessions.
 
 ## Security
 
 - **Set `required_scopes`.** MCP servers behind one gateway often share an audience, and each receives
   its callers' tokens. The scope is what stops another server from replaying them here. A token that
-  holds the scopes of every server defeats that: give agents only those they use.
+  holds the scopes of every server defeats that: give agents only those they use, or
+  [exchange the tokens](#which-audiences-are-accepted) for ones that are for this server alone.
 - A session belongs to the user, not to one access token, so a client keeps its browser when it
   refreshes. Another user gets 404 for it.
 - Access tokens do not count towards the authentication back-off: behind a gateway all users share one

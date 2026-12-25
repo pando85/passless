@@ -9,7 +9,10 @@ use std::time::Duration;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::connections::Limits;
+use raa_gateway::drain::Drain;
 use raa_gateway::handle::Handles;
+use raa_gateway::navigation::LOOKUPS;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
@@ -17,6 +20,7 @@ use raa_gateway::token::TokenFile;
 use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 const READY: (u16, &str) = (200, "ok\n");
@@ -101,12 +105,19 @@ impl Idp {
     }
 
     fn oidc(&self) -> Oidc {
-        Oidc::new(vec![IssuerSettings {
-            name: "idp".into(),
+        Oidc::new(vec![self.settings("idp")]).unwrap()
+    }
+
+    fn settings(&self, name: &str) -> IssuerSettings {
+        IssuerSettings {
+            name: name.into(),
             issuer: self.url.clone(),
             audiences: vec!["mcp".into()],
+            sole_audience: false,
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: Some(format!("{}/keys", self.url)),
+            resource: None,
+            advertised_scopes: Vec::new(),
             unlock_store: false,
             users: vec![UserSettings {
                 subject: "alice-id".into(),
@@ -115,14 +126,14 @@ impl Idp {
                 blocked: false,
             }],
             rules: Vec::new(),
-        }])
-        .unwrap()
+        }
     }
 }
 
 struct Gateway {
     addr: std::net::SocketAddr,
     dir: tempfile::TempDir,
+    shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<std::io::Result<()>>,
 }
 
@@ -144,11 +155,21 @@ impl Gateway {
                 pass_env: Vec::new(),
             },
             handles: Handles::default(),
+            peers: None,
+            drain: Some(Drain {
+                limit: Duration::from_secs(60),
+                idle: Duration::from_secs(60),
+                settle: SETTLED + Duration::from_secs(3),
+            }),
+            cut: Arc::default(),
+            tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: McpServer::Playwright,
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
             max_sessions: 1,
+            connections: Limits::new(64),
+            lookups: LOOKUPS,
             allowlists: Allowlists::default(),
             allowed_origins: Vec::new(),
             trusted_proxies: TrustedProxies::default(),
@@ -159,8 +180,16 @@ impl Gateway {
         let audit = Audit::file(&dir.path().join("audit.jsonl")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(serve(config, audit, listener, std::future::pending()));
-        Self { addr, dir, task }
+        let (shutdown, stopped) = oneshot::channel();
+        let task = tokio::spawn(serve(config, audit, listener, async move {
+            _ = stopped.await;
+        }));
+        Self {
+            addr,
+            dir,
+            shutdown: Some(shutdown),
+            task,
+        }
     }
 
     fn create_token(&self) {
@@ -233,6 +262,22 @@ async fn waits_for_the_first_keys_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_provider_that_is_down_does_not_keep_out_the_others() {
+    let (people, cluster) = (Idp::start().await, Idp::start().await);
+    let settings = vec![people.settings("people"), cluster.settings("cluster")];
+    let gateway = Gateway::start(Oidc::new(settings).unwrap()).await;
+    let _daemon = Daemon::start(gateway.dir.path());
+    gateway.stays(NOT_READY).await;
+    people.up.store(true, Ordering::SeqCst);
+    gateway.becomes(READY, Duration::from_secs(12)).await;
+    // The other is still asked, until it answers.
+    let asked = cluster.asked.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(cluster.asked.load(Ordering::SeqCst) > asked);
+    gateway.becomes(READY, Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn static_tokens_do_not_wait_for_an_identity_provider() {
     let idp = Idp::start().await;
     let gateway = Gateway::start(idp.oidc()).await;
@@ -240,4 +285,16 @@ async fn static_tokens_do_not_wait_for_an_identity_provider() {
     gateway.stays(NOT_READY).await;
     gateway.create_token();
     gateway.becomes(READY, SETTLED).await;
+}
+
+/// Agents go to other gateways, though nothing is wrong with this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_drains_is_not_ready() {
+    let mut gateway = Gateway::start(Oidc::default()).await;
+    let _daemon = Daemon::start(gateway.dir.path());
+    gateway.becomes(READY, SETTLED).await;
+    let _ = gateway.shutdown.take().unwrap().send(());
+    gateway.becomes(NOT_READY, Duration::from_secs(1)).await;
+    gateway.stays(NOT_READY).await;
+    assert_eq!(gateway.get("/healthz").await.0, 200);
 }

@@ -1,4 +1,4 @@
-use crate::storage::index::load_credential_paths;
+use crate::storage::index::{CredentialIndexes, load_credential_paths};
 use crate::storage::tpm::TpmStorageAdapter;
 use crate::storage::tpm::portable::TpmCredentialKeyProvider;
 use crate::storage::tpm::portable::provider::compute_public_from_scalar;
@@ -75,6 +75,7 @@ pub fn migrate_credentials(
     };
 
     let cred_paths = load_credential_paths(&storage_dir, "tpm")
+        .and_then(CredentialIndexes::all_listed)
         .map_err(|e| Error::Other(format!("Failed to scan credentials: {}", e)))?;
 
     let legacy_adapter =

@@ -393,9 +393,7 @@ impl CredMgmtAuthenticator for Transport {
     }
 
     fn info(&mut self) -> Result<AuthenticatorInfo> {
-        let info_response = Client::authenticator_get_info(self).map_err(|e| {
-            passless_core::Error::Other(format!("Failed to get authenticator info: {:?}", e))
-        })?;
+        let info_response = Client::authenticator_get_info(self).map_err(info_failure)?;
 
         let info_value: soft_fido2_ctap::cbor::Value =
             soft_fido2_ctap::cbor::decode(&info_response).map_err(|e| {
@@ -490,6 +488,18 @@ fn acquire_credential_management_token<D: CredMgmtAuthenticator>(
     }
 }
 
+const CANNOT_BE_OPENED: &str = "a stored credential cannot be opened: it is damaged, or encrypted with \
+     a key that Passless does not have. When you sign in at its site, Passless shows how to delete it";
+
+/// Whether the credentials of a site cannot be opened, or their files not be read.
+fn is_about_stored(error: &soft_fido2::Error) -> bool {
+    let codes = [
+        soft_fido2::StatusCode::IntegrityFailure as u8,
+        soft_fido2::StatusCode::Other as u8,
+    ];
+    matches!(error, soft_fido2::Error::CtapError(code) if codes.contains(code))
+}
+
 /// Describe a failed credential-management request. A refused verification, a blocked UV and a
 /// token the authenticator did not accept get a sentence of their own instead of `CtapError(n)`.
 fn credential_management_failure(
@@ -520,8 +530,47 @@ fn credential_management_failure(
         if code == StatusCode::NoCredentials as u8 {
             return passless_core::Error::Other(format!("{what}: credential not found"));
         }
+        if code == StatusCode::IntegrityFailure as u8 {
+            return passless_core::Error::Other(format!("{what}: {CANNOT_BE_OPENED}"));
+        }
+        if code == StatusCode::Other as u8 {
+            return passless_core::Error::Other(format!(
+                "{what}: the store cannot be read. The log of the daemon tells why"
+            ));
+        }
     }
     passless_core::Error::Other(format!("{what}: {:?}", error))
+}
+
+/// Describe a failed getInfo. Passless answers it with an error only while it refuses every request,
+/// because it cannot read its PIN state.
+fn info_failure(error: soft_fido2::Error) -> passless_core::Error {
+    pin_state_failure("Failed to get authenticator info", &error)
+}
+
+/// Describe a failed request that depends on the stored PIN state.
+fn pin_state_failure(what: &str, error: &soft_fido2::Error) -> passless_core::Error {
+    use soft_fido2::StatusCode;
+
+    let is = |status: StatusCode| matches!(error, soft_fido2::Error::CtapError(code) if *code == status as u8);
+    let reason = if is(StatusCode::Other) {
+        "the authenticator refused the request. If it is Passless, its PIN state can't be read or \
+         saved, or has just changed: try again, and see the log of the daemon for the reason \
+         (journalctl --user -u passless)"
+    } else if is(StatusCode::PinInvalid) {
+        "wrong PIN"
+    } else if is(StatusCode::PinPolicyViolation) {
+        "the PIN is too short or too long. It needs pin.min_length (at least 4) to 63 bytes"
+    } else if is(StatusCode::PinAuthBlocked) {
+        "three wrong PINs in a row. Even the right PIN is refused until Passless is restarted \
+         (systemctl --user restart passless)"
+    } else if is(StatusCode::PinBlocked) {
+        "the PIN is blocked, because no attempts are left. The passkeys are still there: \
+         https://github.com/pando85/passless/blob/master/docs/PIN.md says how to set a new PIN"
+    } else {
+        return passless_core::Error::Other(format!("{what}: {error:?}"));
+    };
+    passless_core::Error::Other(format!("{what}: {reason}"))
 }
 
 /// Check if a soft_fido2 error represents a UV-blocked condition
@@ -590,10 +639,9 @@ fn fallback_to_pin_auth<D: CredMgmtAuthenticator>(
             let token = device.pin_token(&pin).map_err(|e| {
                 // A rejected PIN must not be offered again.
                 *pin_cache = None;
-                passless_core::Error::Other(format!(
-                    "PIN authentication failed: {:?}. UV was also unavailable: {:?}",
-                    e, uv_error
-                ))
+                let what =
+                    format!("PIN authentication failed (UV was also unavailable: {uv_error:?})");
+                pin_state_failure(&what, &e)
             })?;
             *pin_cache = Some(pin);
             Ok(token)
@@ -729,8 +777,7 @@ pub fn info(output: OutputFormat, device: Option<&str>) -> Result<()> {
         println!("Querying authenticator information...\n");
     }
 
-    let response = Client::authenticator_get_info(&mut transport)
-        .map_err(|e| passless_core::Error::Other(format!("Failed to get info: {:?}", e)))?;
+    let response = Client::authenticator_get_info(&mut transport).map_err(info_failure)?;
 
     // Parse CBOR response
     let info_value: soft_fido2_ctap::cbor::Value = soft_fido2_ctap::cbor::decode(&response)
@@ -1001,8 +1048,15 @@ pub fn list(output: OutputFormat, device: Option<&str>, rp_id_filter: Option<&st
                 }
             }
             Err(e) => {
+                let failure = credential_management_failure(
+                    "Failed to enumerate credentials",
+                    &e,
+                    "nothing was changed",
+                );
                 if output == OutputFormat::Plain {
-                    println!("   Failed to enumerate credentials: {:?}", e);
+                    println!("   {failure}");
+                } else {
+                    eprintln!("{}: {failure}", rp.id);
                 }
             }
         }
@@ -1077,10 +1131,13 @@ pub fn show(output: OutputFormat, device: Option<&str>, credential_id_hex: &str)
 
     let mut found_credential = None;
     let mut found_rp = None;
+    let mut unread = None;
 
     for rp in rps {
         let enum_request = EnumerateCredentialsRequest::new(pin_uv_auth.clone(), rp.rp_id_hash);
-        if let Ok(credentials) = Client::enumerate_credentials(&mut transport, enum_request) {
+        let credentials = Client::enumerate_credentials(&mut transport, enum_request)
+            .inspect_err(|_| unread = Some(rp.id.clone()));
+        if let Ok(credentials) = credentials {
             for cred in credentials {
                 if cred.credential_id.id == credential_id {
                     found_credential = Some(cred);
@@ -1094,8 +1151,15 @@ pub fn show(output: OutputFormat, device: Option<&str>, credential_id_hex: &str)
         }
     }
 
-    let credential = found_credential
-        .ok_or_else(|| passless_core::Error::Other("Credential not found".to_string()))?;
+    let credential = found_credential.ok_or_else(|| {
+        passless_core::Error::Other(match unread {
+            None => "Credential not found".to_string(),
+            Some(rp_id) => format!(
+                "Credential not found, but the credentials of {rp_id} could not be read: \
+                 `passless client list` tells why"
+            ),
+        })
+    })?;
 
     let rp = found_rp.unwrap();
 
@@ -1292,9 +1356,7 @@ pub fn rename(
     }
 
     // Get authenticator info to check credential management support
-    let info_response = Client::authenticator_get_info(&mut transport).map_err(|e| {
-        passless_core::Error::Other(format!("Failed to get authenticator info: {:?}", e))
-    })?;
+    let info_response = Client::authenticator_get_info(&mut transport).map_err(info_failure)?;
 
     let info_value: soft_fido2_ctap::cbor::Value = soft_fido2_ctap::cbor::decode(&info_response)
         .map_err(|e| {
@@ -1739,6 +1801,8 @@ fn set_cred_protect_error(error: &soft_fido2::Error) -> String {
             .to_string()
     } else if code == StatusCode::NoCredentials as u8 {
         "credential not found".to_string()
+    } else if code == StatusCode::IntegrityFailure as u8 {
+        format!("{CANNOT_BE_OPENED}; nothing was changed")
     } else if code == StatusCode::PuatRequired as u8
         || code == StatusCode::PinAuthInvalid as u8
         || code == StatusCode::UnauthorizedPermission as u8
@@ -1768,9 +1832,7 @@ const VERIFY_STATE_HINT: &str = "\n\nThe state may be partly changed: a failed b
 
 /// Refuse to send a vendor command to anything that is not a Passless authenticator.
 fn require_passless_authenticator(transport: &mut Transport) -> Result<()> {
-    let info_response = Client::authenticator_get_info(transport).map_err(|e| {
-        passless_core::Error::Other(format!("Failed to get authenticator info: {:?}", e))
-    })?;
+    let info_response = Client::authenticator_get_info(transport).map_err(info_failure)?;
     let info_value: soft_fido2_ctap::cbor::Value = soft_fido2_ctap::cbor::decode(&info_response)
         .map_err(|e| {
             passless_core::Error::Other(format!("Failed to decode info response: {:?}", e))
@@ -1803,13 +1865,25 @@ fn enumerate_credentials_with(
         .into_iter()
         .filter(|rp| rp_filter.is_none_or(|filter| rp.id == filter))
     {
-        let credentials = Client::enumerate_credentials(
+        let credentials = match Client::enumerate_credentials(
             transport,
             EnumerateCredentialsRequest::new(Some(token.clone()), rp.rp_id_hash),
-        )
-        .map_err(|e| {
-            passless_core::Error::Other(format!("Failed to enumerate credentials: {:?}", e))
-        })?;
+        ) {
+            // It does not hide those of the other sites.
+            Err(e) if rp_filter.is_none() && is_about_stored(&e) => {
+                let what = format!("The credentials of {} are missing", rp.id);
+                let failure = credential_management_failure(&what, &e, "nothing was changed");
+                eprintln!("{failure}");
+                continue;
+            }
+            result => result.map_err(|e| {
+                credential_management_failure(
+                    "Failed to enumerate credentials",
+                    &e,
+                    "nothing was changed",
+                )
+            })?,
+        };
         found.extend(credentials.into_iter().map(|credential| RpCredential {
             id: credential.credential_id.id,
             rp_id: rp.id.clone(),
@@ -2192,9 +2266,7 @@ pub fn pin_set(output: OutputFormat, device: Option<&str>, pin: &str) -> Result<
     }
 
     // Get authenticator info to check PIN capability
-    let info_response = Client::authenticator_get_info(&mut transport).map_err(|e| {
-        passless_core::Error::Other(format!("Failed to get authenticator info: {:?}", e))
-    })?;
+    let info_response = Client::authenticator_get_info(&mut transport).map_err(info_failure)?;
 
     let info_value: soft_fido2_ctap::cbor::Value = soft_fido2_ctap::cbor::decode(&info_response)
         .map_err(|e| passless_core::Error::Other(format!("Failed to decode info: {:?}", e)))?;
@@ -2227,7 +2299,7 @@ pub fn pin_set(output: OutputFormat, device: Option<&str>, pin: &str) -> Result<
 
     encapsulation
         .set_pin(&mut transport, pin)
-        .map_err(|e| passless_core::Error::Other(format!("Failed to set PIN: {:?}", e)))?;
+        .map_err(|e| pin_state_failure("Failed to set PIN", &e))?;
 
     match output {
         OutputFormat::Plain => {
@@ -2282,9 +2354,7 @@ pub fn pin_change(
     }
 
     // Get authenticator info to verify PIN is set
-    let info_response = Client::authenticator_get_info(&mut transport).map_err(|e| {
-        passless_core::Error::Other(format!("Failed to get authenticator info: {:?}", e))
-    })?;
+    let info_response = Client::authenticator_get_info(&mut transport).map_err(info_failure)?;
 
     let info_value: soft_fido2_ctap::cbor::Value = soft_fido2_ctap::cbor::decode(&info_response)
         .map_err(|e| passless_core::Error::Other(format!("Failed to decode info: {:?}", e)))?;
@@ -2313,7 +2383,7 @@ pub fn pin_change(
 
     encapsulation
         .change_pin(&mut transport, old_pin, new_pin)
-        .map_err(|e| passless_core::Error::Other(format!("Failed to change PIN: {:?}", e)))?;
+        .map_err(|e| pin_state_failure("Failed to change PIN", &e))?;
 
     match output {
         OutputFormat::Plain => {
@@ -2367,9 +2437,7 @@ pub fn pin_uv_reset(output: OutputFormat, device: Option<&str>) -> Result<()> {
     let mut transport = open_authenticator(device)?;
 
     // Get authenticator info to determine PIN status
-    let info_response = Client::authenticator_get_info(&mut transport).map_err(|e| {
-        passless_core::Error::Other(format!("Failed to get authenticator info: {:?}", e))
-    })?;
+    let info_response = Client::authenticator_get_info(&mut transport).map_err(info_failure)?;
 
     let info_value: soft_fido2_ctap::cbor::Value = soft_fido2_ctap::cbor::decode(&info_response)
         .map_err(|e| {
@@ -2433,9 +2501,7 @@ pub fn pin_uv_reset(output: OutputFormat, device: Option<&str>) -> Result<()> {
                 permissions,
                 None,
             )
-            .map_err(|e| {
-                passless_core::Error::Other(format!("Failed to get PIN token: {:?}", e))
-            })?;
+            .map_err(|e| pin_state_failure("Failed to get PIN token", &e))?;
 
         let auth_data = [CMD_PASSLESS_RESET_UV_RETRIES, RESET_UV_RETRIES_SUBCOMMAND];
 
@@ -3325,6 +3391,33 @@ mod tests {
                 .contains("PIN authentication failed")
         );
         assert!(cache.is_none(), "a rejected PIN is not offered again");
+    }
+
+    #[test]
+    fn a_refused_get_info_points_to_the_pin_state_and_the_log() {
+        let text = info_failure(ctap(soft_fido2::StatusCode::Other)).to_string();
+        assert!(text.contains("PIN state can't be read"), "{text}");
+        assert!(text.contains("log"), "{text}");
+        assert!(!text.contains("CtapError"), "{text}");
+        let text = info_failure(ctap(soft_fido2::StatusCode::InvalidCommand)).to_string();
+        assert!(!text.contains("PIN state"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_pin_says_what_to_do() {
+        use soft_fido2::StatusCode;
+        for (status, expected) in [
+            (StatusCode::PinInvalid, "wrong PIN"),
+            (StatusCode::PinPolicyViolation, "pin.min_length"),
+            (
+                StatusCode::PinAuthBlocked,
+                "systemctl --user restart passless",
+            ),
+            (StatusCode::PinBlocked, "docs/PIN.md"),
+        ] {
+            let text = pin_state_failure("Failed to change PIN", &ctap(status)).to_string();
+            assert!(text.contains(expected), "{text}");
+        }
     }
 
     #[test]

@@ -103,7 +103,7 @@ tell your users:
 
 ## Upgrading to the pipe-mode relay
 
-- **The audit schema goes to version 8.** The new kind `browser_cookies.read` records each request for
+- **The audit schema goes to version 9.** The new kind `browser_cookies.read` records each request for
   the cookies of a relayed browser. A reader that rejects unknown record kinds must accept it. See
   [Audit](audit.md#other-records).
 

@@ -1,3 +1,5 @@
+use crate::util::constant_time_eq;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -565,17 +567,6 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, RequestError> {
     })
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max {
-        let left = a.get(i).copied().unwrap_or(0);
-        let right = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(left ^ right);
-    }
-    diff == 0
-}
-
 /// The daemon hands out only `ws://127.0.0.1:<port>/devtools/browser/<id>`, after verifying that
 /// the listener there is the managed browser's (ADR 0014 section 4.3). Anything else, such as an
 /// `[::1]` endpoint, is not relayed.
@@ -845,12 +836,5 @@ mod tests {
         let line = bootstrap_failure_message(class, refusal);
         assert!(line.contains(refusal), "{line}");
         assert!(line.contains("(refused)"), "{line}");
-    }
-
-    #[test]
-    fn constant_time_comparison_handles_different_lengths() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 }

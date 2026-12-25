@@ -235,6 +235,10 @@ jobs:
           cargo test -p passless-rs --bin passless mounted_bind_mount_lifecycle -- --ignored
           cargo test -p passless-rs --bin passless tomb_dm_crypt_mount_lifecycle -- --ignored
 
+      - name: Test the checks of sites with a DNS server that does not answer
+        if: matrix.job.target == 'x86_64-unknown-linux-gnu'
+        run: cargo test -p raa-gateway --test resolver -- --ignored
+
       - name: Extract crate information
         shell: bash
         run: |
@@ -298,13 +302,6 @@ jobs:
           sha256sum ${{ steps.package.outputs.PKG_BASE_NAME }}.tar.gz > ${{ steps.package.outputs.PKG_BASE_NAME }}.tar.gz.sha256
           cat ${{ steps.package.outputs.PKG_BASE_NAME }}.tar.gz.sha256
 
-      - name: Publish crates
-        if: matrix.job.target == 'x86_64-unknown-linux-gnu'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
-        shell: bash
-        run: make publish || true
-
       - name: Get Changelog Entry
         id: changelog_reader
         uses: mindsers/changelog-reader-action@1faaf50aa09d5793d9a100819973df801febfb31 # v2.4.0
@@ -327,7 +324,7 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
 
       - name: Publish release
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           body: ${{ steps.changelog_reader.outputs.changes }}
           prerelease: ${{ steps.changelog_reader.outputs.status == 'prereleased' }}
@@ -336,6 +333,35 @@ jobs:
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # A job of its own: when crates.io fails, the run is red, but the GitHub release, the image and the chart
+  # are still published. The AUR packages wait until the whole run is green: "Re-run failed jobs" publishes the
+  # crates that are missing, and then the AUR packages.
+  publish-crates:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    name: Publish crates
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Update apt
+        run: sudo apt update
+
+      - name: Install udev and tss2
+        run: sudo apt-get install -y libudev-dev libtss2-dev
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+
+      - name: Publish crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: make publish
 
   raa-image:
     name: RAA image (linux/amd64, smoke tests)
@@ -374,6 +400,7 @@ jobs:
         run: |
           docker build -q -f contrib/raa/smoke/rp.Dockerfile -t passless-raa-smoke-rp:smoke .
           docker build -q -t passless-raa-smoke-git:smoke - < contrib/raa/smoke/git-ssh.Dockerfile
+          docker build -q -f contrib/raa/smoke/pc.Dockerfile -t passless-raa-smoke-pc:smoke .
 
       - name: Smoke test (local backend)
         env:
@@ -400,6 +427,11 @@ jobs:
         env:
           SMOKE_SKIP_BUILD: 1
         run: contrib/raa/smoke-oidc.sh
+
+      - name: Smoke test (passkeys that users send from their computers)
+        env:
+          SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke-sync.sh
 
       - name: Smoke test (cookies in Firecrawl's renderer)
         run: contrib/raa/smoke-firecrawl.sh

@@ -9,7 +9,9 @@ use crate::storage::index::{
     update_indexes_on_write, warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
-use crate::storage::{CredentialFilter, CredentialStorage, open_error};
+use crate::storage::{CANNOT_OPEN, CredentialFilter, CredentialStorage, open_error};
+#[cfg(feature = "sync")]
+use crate::storage::{ReadError, ScanError, Stamp, StoredFile, SyncReader, ValidatedRpId, index};
 use crate::util::{atomic_write_in_dir, create_secure_dir_all};
 
 use soft_fido2::Result;
@@ -70,31 +72,9 @@ impl LocalStorageAdapter {
         })
     }
 
-    fn load_credential_from_path(&self, path: &Path) -> Result<soft_fido2::Credential> {
-        debug!("Loading credential");
-        let mut file = fs::File::open(path).map_err(|e| {
-            error!("Failed to open credential file {}: {e}", path.display());
-            open_error(&e)
-        })?;
-        let mut contents = Zeroizing::new(Vec::new());
-        file.read_to_end(&mut contents)
-            .map_err(|_| soft_fido2::Error::Other)?;
-        // The identity the file claims by its name, which the envelope has to confirm.
-        let named = CredentialPathInfo::from_path(path, "bin").ok_or(soft_fido2::Error::Other)?;
-        let record = Record::Credential {
-            rp_id: named.rp_id.as_str(),
-            id: &named.cred_id,
-        };
-        let contents = open_record(self.cipher.as_ref(), record, contents).map_err(|e| {
-            error!("Cannot open credential {}: {e}", path.display());
-            soft_fido2::Error::Other
-        })?;
-
-        Credential::from_bytes(&contents).map(|cred| cred.to_soft_fido2())
-    }
-
-    fn save_credential(&mut self, cred: &soft_fido2::Credential) -> Result<()> {
-        let our_cred = Credential::from_soft_fido2(cred);
+    /// `synced`: mark it. Otherwise it keeps the mark that it has.
+    fn save_credential(&mut self, cred: &soft_fido2::Credential, synced: bool) -> Result<()> {
+        let mut our_cred = Credential::from_soft_fido2(cred);
 
         let rp_id = validate_rp_id_for_storage(cred.rp.id.as_str())
             .map_err(|_| soft_fido2::Error::Other)?;
@@ -102,6 +82,9 @@ impl LocalStorageAdapter {
         let path_info = CredentialPathInfo::new(rp_id, cred.id.clone(), "bin".to_string());
 
         let path = path_info.to_path(&self.storage_dir);
+        our_cred.synced = synced
+            || path.exists()
+                && read_record(&path, self.cipher.as_ref()).is_ok_and(|old| old.synced);
 
         let parent = path.parent().ok_or(soft_fido2::Error::Other)?;
         create_secure_dir_all(parent).map_err(|e| {
@@ -140,15 +123,78 @@ impl LocalStorageAdapter {
             self.iteration_files.len()
         );
 
-        if self.iteration_index >= self.iteration_files.len() {
-            debug!("No more credentials matching filter");
-            return Err(soft_fido2::Error::DoesNotExist);
+        while let Some(path) = self.iteration_files.get(self.iteration_index) {
+            self.iteration_index += 1;
+            match load_credential(path, self.cipher.as_ref()) {
+                // Its file is gone since the index was made. There can be others.
+                Err(soft_fido2::Error::DoesNotExist) => continue,
+                result => return result,
+            }
         }
+        debug!("No more credentials matching filter");
+        Err(soft_fido2::Error::DoesNotExist)
+    }
+}
 
-        let path = &self.iteration_files[self.iteration_index];
-        self.iteration_index += 1;
+fn load_credential(path: &Path, cipher: Option<&StoreCipher>) -> Result<soft_fido2::Credential> {
+    read_record(path, cipher).map(|record| record.to_soft_fido2())
+}
 
-        self.load_credential_from_path(path)
+fn read_record(path: &Path, cipher: Option<&StoreCipher>) -> Result<Credential<'static>> {
+    debug!("Loading credential");
+    // The identity the file claims by its name, which the envelope has to confirm. The name holds
+    // the credential ID, so only the site is logged.
+    let named = CredentialPathInfo::from_path(path, "bin").ok_or(CANNOT_OPEN)?;
+    let rp_id = named.rp_id.as_str();
+    let mut file = fs::File::open(path).map_err(|e| {
+        error!("Failed to open a credential file of {rp_id}: {e}");
+        open_error(&e)
+    })?;
+    let mut contents = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut contents).map_err(|e| {
+        error!("Failed to read a credential file of {rp_id}: {e}");
+        soft_fido2::Error::Other
+    })?;
+    let record = Record::Credential {
+        rp_id,
+        id: &named.cred_id,
+    };
+    let contents = open_record(cipher, record, contents).map_err(|e| {
+        error!("Cannot open a credential of {rp_id}: {e}");
+        CANNOT_OPEN
+    })?;
+
+    Credential::from_bytes(&contents).map_err(|_| {
+        error!("Cannot open a credential of {rp_id}: it is malformed");
+        CANNOT_OPEN
+    })
+}
+
+#[cfg(feature = "sync")]
+struct LocalReader {
+    storage_dir: PathBuf,
+    cipher: Option<StoreCipher>,
+}
+
+#[cfg(feature = "sync")]
+impl SyncReader for LocalReader {
+    fn scan(&self) -> std::result::Result<Option<Vec<StoredFile>>, ScanError> {
+        index::scan_credentials(&self.storage_dir, "bin")
+            .map_err(|e| ScanError::Failed(e.to_string()))
+    }
+
+    fn read(
+        &self,
+        rp_id: &str,
+        id: &[u8],
+        _card: bool,
+    ) -> std::result::Result<(soft_fido2::Credential, Stamp), ReadError> {
+        let rp_id = rp_id.parse::<ValidatedRpId>().map_err(|e| e.to_string())?;
+        let path = index::get_credential_path(&self.storage_dir, &rp_id, id, "bin");
+        let stamp = Stamp::of(&path).map_err(|e| e.to_string())?;
+        let credential =
+            load_credential(&path, self.cipher.as_ref()).map_err(|e| format!("{e:?}"))?;
+        Ok((credential, stamp))
     }
 }
 
@@ -178,12 +224,25 @@ impl CredentialStorage for LocalStorageAdapter {
             .ok_or(soft_fido2::Error::DoesNotExist)?;
 
         let path = path_info.to_path(&self.storage_dir);
-        self.load_credential_from_path(&path)
+        load_credential(&path, self.cipher.as_ref())
     }
 
     fn write(&mut self, cred_ref: soft_fido2::CredentialRef) -> Result<()> {
-        let cred = cred_ref.to_owned();
-        self.save_credential(&cred)
+        self.save_credential(&cred_ref.to_owned(), false)
+    }
+
+    #[cfg(feature = "agent")]
+    fn write_synced(&mut self, credential: soft_fido2::CredentialRef) -> Result<()> {
+        self.save_credential(&credential.to_owned(), true)
+    }
+
+    #[cfg(feature = "agent")]
+    fn is_synced(&mut self, id: &[u8]) -> Result<bool> {
+        let info = self.indexes.id.get(id);
+        let path = info
+            .ok_or(soft_fido2::Error::DoesNotExist)?
+            .to_path(&self.storage_dir);
+        read_record(&path, self.cipher.as_ref()).map(|record| record.synced)
     }
 
     fn delete(&mut self, id: &[u8]) -> Result<()> {
@@ -213,7 +272,7 @@ impl CredentialStorage for LocalStorageAdapter {
 
     /// From the path index: no credential file is read.
     fn count_for_rp(&self, rp_id: &str) -> Option<usize> {
-        Some(self.indexes.count_for_rp(rp_id))
+        self.indexes.known_count_for_rp(rp_id)
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
@@ -223,6 +282,18 @@ impl CredentialStorage for LocalStorageAdapter {
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         Some(self.indexes.credentials())
+    }
+
+    fn unlisted_sites(&mut self) -> Vec<String> {
+        self.indexes.list_again(&self.storage_dir, "bin")
+    }
+
+    #[cfg(feature = "sync")]
+    fn sync_reader(&self) -> Option<Box<dyn SyncReader>> {
+        Some(Box::new(LocalReader {
+            storage_dir: self.storage_dir.clone(),
+            cipher: self.cipher.clone(),
+        }))
     }
 }
 
@@ -297,7 +368,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let credential = credential(1);
         let mut store = open(dir.path(), None).unwrap();
-        store.save_credential(&credential).unwrap();
+        store.save_credential(&credential, false).unwrap();
         let file = dir.path().join("example.com/01010101.bin");
         fs::remove_file(&file).unwrap();
         // It does not open, for root neither.
@@ -323,7 +394,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let original = credential(1);
         let mut store = open(dir.path(), cipher("alice", 1)).unwrap();
-        store.save_credential(&original).unwrap();
+        store.save_credential(&original, false).unwrap();
 
         let file = dir.path().join("example.com/01010101.bin");
         let on_disk = fs::read(&file).unwrap();
@@ -347,12 +418,52 @@ pub mod tests {
         assert!(bob.read(&original.id).is_err());
     }
 
+    /// A file under a key that is gone, or damaged, between or besides good ones.
+    #[test]
+    fn a_passkey_that_cannot_be_opened_does_not_hide_the_others() {
+        let good = |store: &mut LocalStorageAdapter| {
+            let mut found = Vec::new();
+            let site = CredentialFilter::ByRp("example.com".into());
+            let unreadable = crate::storage::for_each_readable(store, site, |credential| {
+                found.push(credential.id[0]);
+                std::ops::ControlFlow::Continue(())
+            });
+            found.sort();
+            (found, unreadable.unwrap())
+        };
+        for encrypted in [false, true] {
+            // The order of a directory is not known, so each of them is the bad one once.
+            for bad in 1..=3 {
+                let dir = tempfile::tempdir().unwrap();
+                let key = || encrypted.then(|| cipher("alice", 1)).flatten();
+                let mut store = open(dir.path(), key()).unwrap();
+                for id in 1..=3 {
+                    store.save_credential(&credential(id), false).unwrap();
+                }
+                let other = tempfile::tempdir().unwrap();
+                let mut old = open(other.path(), cipher("alice", 9)).unwrap();
+                old.save_credential(&credential(bad), false).unwrap();
+                let name = format!("example.com/{}.bin", format!("{bad:02x}").repeat(4));
+                let under_old_key = fs::read(other.path().join(&name)).unwrap();
+                for bytes in [&under_old_key[..], b"junk", b""] {
+                    fs::write(dir.path().join(&name), bytes).unwrap();
+                    let expected: Vec<_> = (1..=3).filter(|id| *id != bad).collect();
+                    assert_eq!(good(&mut store), (expected, 1));
+                    assert_eq!(store.read(&[bad; 4]).unwrap_err(), CANNOT_OPEN);
+                }
+                // Its file is gone, but the index still has it.
+                fs::remove_file(dir.path().join(&name)).unwrap();
+                assert_eq!(good(&mut store).0.len(), 2);
+            }
+        }
+    }
+
     #[test]
     fn a_store_and_its_key_must_match_at_startup() {
         let dir = tempfile::tempdir().unwrap();
         open(dir.path(), None)
             .unwrap()
-            .save_credential(&credential(1))
+            .save_credential(&credential(1), false)
             .unwrap();
         let error = open(dir.path(), cipher("alice", 1)).err().unwrap();
         assert!(error.to_string().contains("encrypt-store"), "{error}");
@@ -360,7 +471,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         open(dir.path(), cipher("alice", 1))
             .unwrap()
-            .save_credential(&credential(1))
+            .save_credential(&credential(1), false)
             .unwrap();
         for wrong in [None, cipher("alice", 2)] {
             let error = open(dir.path(), wrong).err().unwrap();
@@ -375,7 +486,7 @@ pub mod tests {
         for (name, cipher) in [("plaintext", None), ("encrypted", cipher("alice", 1))] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = open(dir.path(), cipher).unwrap();
-            store.save_credential(&credential(1)).unwrap();
+            store.save_credential(&credential(1), false).unwrap();
             let start = std::time::Instant::now();
             for _ in 0..10_000 {
                 store.read(&[1; 4]).unwrap();

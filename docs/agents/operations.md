@@ -180,6 +180,9 @@ Disabling agent support does not delete your credentials.
   ([Browser tools](browser-tools.md#playwright-mcp)).
 - **Orphan credential** after a registration the page reported as failed (unfocused tab): find it in the
   audit and delete it with `passless agent-admin credential delete <ref> --confirm`.
+- **Passkey that cannot be opened**: it is damaged, or encrypted with a key that the daemon no longer has.
+  `passless agent-admin credential list` names it. Sign-ins with it fail, and the site gets no new passkey for the
+  same account. Give the daemon the key back, or delete the passkey as above.
 
 ## Host requirements
 

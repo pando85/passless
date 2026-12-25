@@ -166,9 +166,12 @@ function matrix() {
   return { name: m, variants: out, expose };
 }
 
-/** Flags that belong to the variant (put after the executable in browser_command). */
+/**
+ * Flags that belong to the variant (put after the executable in browser_command). Headed windows cover each other on Xvfb,
+ * and Chromium hides the page of a covered window and draws no frames, for which the click of Playwright's MCP server waits.
+ */
 function variantArgs(variant) {
-  return variant.mode === 'new' ? ['--headless=new'] : [];
+  return variant.mode === 'new' ? ['--headless=new'] : ['--disable-backgrounding-occluded-windows'];
 }
 
 /** Attach Playwright to a CDP endpoint (http://127.0.0.1:PORT). Uses the default context, as Playwright MCP does. */

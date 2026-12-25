@@ -1169,7 +1169,7 @@ and `ts`; the field is absent otherwise. New kinds `principal.launch` (`principa
 written for every principal session; a session whose `principal.launch` cannot be written is not
 started. (Version 6 added the `headless` deny reason of an agents-only daemon.)
 
-*Amendment (schema version 8, CDP relay).* New kind `browser_cookies.read` (§4.3) with
+*Amendment (schema version 9, CDP relay).* New kind `browser_cookies.read` (§4.3) with
 `principal_session_id_hash`, `profile_id`, `host` and `outcome` (`granted`, `refused` or `error`).
 
 **Coalesced refusals** (final security review M2). Every record is fsynced, and a page can loop a

@@ -1,14 +1,16 @@
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use passless_core::agent::config::CdpExposeMode;
+use passless_core::agent::config::{ANY_RP_ID, CdpExposeMode, LOCALHOST_RP_ID};
 use passless_core::agent::protocol::{
     BrowserStatusResponse, ErrorCode, MAX_MESSAGE_SIZE, PrincipalResponse, ProtocolError,
     RecommendedAction,
 };
 use passless_core::agent::{
-    BrowserLeaseId, BrowserScope, ExternalPrincipal, PrincipalSessionId, ProfileId,
+    BrowserLeaseId, BrowserScope, CredentialRef, ExternalPrincipal, PrincipalSessionId, ProfileId,
 };
 
 use super::launches::{LaunchTurn, WaitsFor};
@@ -32,7 +34,7 @@ use crate::agent::cookies;
 use crate::agent::identity::ProcessIdentityDigest;
 use crate::agent::lock_order::{LockLevel, Tracked, lock};
 use crate::agent::sign::BrowserLeaseActivation;
-use crate::storage::CredentialFilter;
+use crate::storage::{CredentialFilter, CredentialStorage, for_each_readable, passed_over};
 
 const BROWSER_TTL: Duration = Duration::from_secs(3600);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -52,6 +54,50 @@ fn poisoned(what: &str) -> ProtocolError {
         format!("{what} lock poisoned"),
         RecommendedAction::Abort,
     )
+}
+
+/// The credentials of the store that a browser of `profile_id` may sign in with, for its grant: those of
+/// `rp_ids` that are among `pins`, if there are any. Which of them a sign-in uses is decided then, from
+/// what the store has and what the policy says, so this neither fails nor leaves out what cannot be read
+/// now: the sign-in tells the reason.
+pub(super) fn credentials_in_scope(
+    storage: &mut dyn CredentialStorage,
+    profile_id: &ProfileId,
+    rp_ids: &[String],
+    pins: Option<&[CredentialRef]>,
+) -> Vec<CredentialRef> {
+    let mut credential_refs = Vec::new();
+    let mut add = |rp_id: &str, id: &[u8]| {
+        // A `*` scope covers every RP but `localhost` (ADR 0014 section 6.1).
+        let rp_allowed = rp_ids.iter().any(|rp| {
+            rp.eq_ignore_ascii_case(rp_id)
+                || (rp == ANY_RP_ID && !rp_id.eq_ignore_ascii_case(LOCALHOST_RP_ID))
+        });
+        let credential_ref = CredentialRef::with_default_domain(id);
+        if rp_allowed && pins.is_none_or(|pins| pins.contains(&credential_ref)) {
+            credential_refs.push(credential_ref);
+        }
+    };
+    let mut read = HashSet::new();
+    let walked = for_each_readable(storage, CredentialFilter::None, |credential| {
+        add(&credential.rp.id, &credential.id);
+        read.insert(credential.id);
+        ControlFlow::Continue(())
+    });
+    if !matches!(walked, Ok(0)) {
+        for (rp_id, id) in passed_over(storage, &read).into_iter().flatten() {
+            add(&rp_id, &id);
+        }
+    }
+    if walked.is_err() {
+        log::warn!("profile '{profile_id}': the passkey store cannot be read at the launch");
+        for pin in pins.into_iter().flatten() {
+            if !credential_refs.contains(pin) {
+                credential_refs.push(pin.clone());
+            }
+        }
+    }
+    credential_refs
 }
 
 impl AgentRuntime {
@@ -667,36 +713,16 @@ impl AgentRuntime {
                 RecommendedAction::FixRequest,
             )
         })?;
-        let mut credential_refs = Vec::new();
         let mut storage = crate::agent::lock_order::lock(
             &profile.backend.credential_storage,
             crate::agent::lock_order::LockLevel::Storage,
         );
-        if let Ok(mut credential) = storage.read_first(CredentialFilter::None) {
-            loop {
-                // A `*` scope covers every RP but `localhost` (ADR 0014 section 6.1).
-                let rp_allowed = config.rp_ids.iter().any(|rp| {
-                    rp.eq_ignore_ascii_case(&credential.rp.id)
-                        || (rp == passless_core::agent::config::ANY_RP_ID
-                            && !credential.rp.id.eq_ignore_ascii_case(
-                                passless_core::agent::config::LOCALHOST_RP_ID,
-                            ))
-                });
-                let credential_ref =
-                    passless_core::agent::CredentialRef::with_default_domain(&credential.id);
-                let credential_allowed = profile_config
-                    .credential_refs
-                    .as_ref()
-                    .is_none_or(|refs| refs.iter().any(|candidate| candidate == &credential_ref));
-                if rp_allowed && credential_allowed {
-                    credential_refs.push(credential_ref);
-                }
-                match storage.read_next() {
-                    Ok(next) => credential = next,
-                    Err(_) => break,
-                }
-            }
-        }
+        let credential_refs = credentials_in_scope(
+            &mut **storage,
+            profile_id,
+            &config.rp_ids,
+            profile_config.credential_refs.as_deref(),
+        );
         drop(storage);
 
         // Nothing below waits. From here on the end of the session finds the lease and its grant in

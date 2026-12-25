@@ -37,7 +37,7 @@ want_headed() {
 if [[ -z "${AGENT_E2E_INNER:-}" ]]; then
   # ---- outer phase: real environment, no scenario code runs here ----
   missing=()
-  for tool in node npm dbus-run-session dbus-send openssl bwrap flock; do command -v "$tool" >/dev/null || missing+=("$tool"); done
+  for tool in node npm cc dbus-run-session dbus-send openssl bwrap flock; do command -v "$tool" >/dev/null || missing+=("$tool"); done
   if want_headed; then command -v xvfb-run >/dev/null || missing+=("xvfb-run"); fi
   if (( ${#missing[@]} )); then echo "missing prerequisites: ${missing[*]}" >&2; exit 2; fi
   [[ -r /dev/uhid && -w /dev/uhid ]] || { echo "/dev/uhid is not accessible (modprobe uhid; join the fido group, see README.md)" >&2; exit 2; }
@@ -121,7 +121,7 @@ CONF
   # whole private-bus session and returns 124 when the limit fired.
   inner=(env AGENT_E2E_PRIVATE_BUS=1 AGENT_E2E_INNER=1 bash "$HERE/run.sh")
   if want_headed; then
-    inner=(xvfb-run -a -s "-screen 0 1280x1024x24" "${inner[@]}")
+    inner=(xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" "${inner[@]}")
   fi
   rc=0
   run_limited "$limit" 20 "${clean_env[@]}" dbus-run-session --config-file="$RUN_ROOT/bus.conf" -- "${inner[@]}" || rc=$?

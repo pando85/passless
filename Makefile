@@ -88,6 +88,7 @@ test-agent-fuzz-smoke:	## run bounded agent protocol fuzz smoke tests (requires 
 	cargo +nightly fuzz run agent_request_validation -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 	cargo +nightly fuzz run raa_gateway_jsonrpc -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=20000
 	cargo +nightly fuzz run raa_gateway_handle -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=256
+	cargo +nightly fuzz run sync_record -- -max_total_time=$(AGENT_FUZZ_SMOKE_SECS) -max_len=4096
 
 .PHONY: chart-lint
 chart-lint:	## lint and unit test the Helm chart (requires helm with the unittest plugin)
@@ -96,9 +97,10 @@ chart-lint:	## lint and unit test the Helm chart (requires helm with the unittes
 	helm unittest charts/passless-raa
 
 .PHONY: chart-e2e
-chart-e2e:	## install the Helm chart in throwaway kind clusters and sign in through it, with one user and with several
+chart-e2e:	## install the Helm chart in throwaway kind clusters and sign in through it, with one user, several, and workloads
 	charts/passless-raa/tests/e2e.sh
 	charts/passless-raa/tests/e2e-multi-user.sh
+	charts/passless-raa/tests/e2e-workload.sh
 
 .PHONY: update-changelog
 update-changelog:	## automatically update changelog based on commits
@@ -141,13 +143,13 @@ update-version: */Cargo.toml
 	echo updated to version "$$VERSION" cargo files and chart ; \
 
 .PHONY: publish
-publish:	## publish crate
-	cargo publish --workspace
+publish:	## publish the crates that crates.io does not have at this version yet
+	.ci/publish-crates.sh
 
 # Installation targets
 .PHONY: install-binary
 install-binary:	## install passless binary to ~/.cargo/bin
-	cargo install --path cmd/passless --features agent
+	cargo install --path cmd/passless --features agent,sync
 
 .PHONY: install
 install: install-binary install-sysusers install-udev install-systemd install-modules	## install everything (binary, sysusers, udev, systemd)

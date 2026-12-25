@@ -19,13 +19,16 @@ use std::sync::OnceLock;
 use log::{debug, error};
 use tss_esapi::Context;
 use tss_esapi::attributes::ObjectAttributesBuilder;
+use tss_esapi::constants::tss::TPM2_ALG_ECC;
 use tss_esapi::constants::{AlgorithmIdentifier, CapabilityType, EccCurveIdentifier};
+use tss_esapi::handles::KeyHandle;
 use tss_esapi::interface_types::algorithm::HashingAlgorithm;
 use tss_esapi::interface_types::algorithm::PublicAlgorithm;
 use tss_esapi::interface_types::ecc::EccCurve;
+use tss_esapi::interface_types::resource_handles::Hierarchy;
 use tss_esapi::structures::{
-    EccPoint, EccScheme, HashScheme, KeyDerivationFunctionScheme, Public, PublicBuilder,
-    PublicEccParametersBuilder, SignatureScheme, SymmetricDefinitionObject,
+    CapabilityData, EccPoint, EccScheme, HashScheme, KeyDerivationFunctionScheme, Public,
+    PublicBuilder, PublicEccParametersBuilder, SignatureScheme, SymmetricDefinitionObject,
 };
 use tss_esapi::traits::{Marshall, UnMarshall};
 
@@ -58,9 +61,20 @@ pub fn validate_record_version(
     Ok(())
 }
 
+/// Provider identifier for device-bound TPM credentials
+pub const DEVICE_BOUND_PROVIDER_ID: &[u8] = b"tpm-device-v1";
+
+/// Storage key that the credential signing keys are created under
+enum SigningParent {
+    /// Persistent parent imported from a recovery seed
+    Portable(PortableParent),
+    /// Primary key derived from this TPM's owner seed for each operation
+    DeviceBound,
+}
+
 /// TPM credential key provider
 pub struct TpmCredentialKeyProvider {
-    parent: PortableParent,
+    parent: SigningParent,
     context: Mutex<Context>,
     capabilities_checked: OnceLock<bool>,
 }
@@ -80,7 +94,16 @@ impl TpmCredentialKeyProvider {
     /// Create a new TPM credential key provider
     pub fn new(storage_dir: PathBuf, tcti: Option<String>) -> Result<Self> {
         let parent = PortableParent::new(storage_dir.clone(), tcti.clone())?;
+        Self::with_parent(SigningParent::Portable(parent), tcti)
+    }
 
+    /// Create a provider whose keys are `fixedTPM` and `fixedParent`: they work on this TPM only,
+    /// and the TPM refuses to duplicate them. It needs no provisioning and no persistent handle.
+    pub fn new_device_bound(tcti: Option<String>) -> Result<Self> {
+        Self::with_parent(SigningParent::DeviceBound, tcti)
+    }
+
+    fn with_parent(parent: SigningParent, tcti: Option<String>) -> Result<Self> {
         let context = super::context::create_tpm_context(tcti.as_deref()).map_err(|e| {
             error!("Failed to create TPM context: {}", e);
             soft_fido2::Error::Other
@@ -93,9 +116,47 @@ impl TpmCredentialKeyProvider {
         })
     }
 
-    /// Check if the provider is ready (parent is provisioned)
+    /// Check if the provider is ready (a portable parent must be provisioned)
     pub fn is_ready(&self) -> bool {
-        self.parent.is_provisioned()
+        match &self.parent {
+            SigningParent::Portable(parent) => parent.is_provisioned(),
+            SigningParent::DeviceBound => true,
+        }
+    }
+
+    fn is_device_bound(&self) -> bool {
+        matches!(self.parent, SigningParent::DeviceBound)
+    }
+
+    fn provider_id_bytes(&self) -> &'static [u8] {
+        match self.parent {
+            SigningParent::Portable(_) => parent::PROVIDER_ID,
+            SigningParent::DeviceBound => DEVICE_BOUND_PROVIDER_ID,
+        }
+    }
+
+    /// Get the handle of the parent key. Release it with [`Self::close_parent`].
+    fn open_parent(&self, context: &mut Context) -> Result<KeyHandle> {
+        match &self.parent {
+            SigningParent::Portable(parent) => {
+                let metadata = parent.load_metadata()?;
+                let tpm_handle =
+                    tss_esapi::handles::PersistentTpmHandle::new(metadata.persistent_handle)
+                        .map_err(|_| soft_fido2::Error::Other)?;
+                let object = context.tr_from_tpm_public(tpm_handle.into()).map_err(|e| {
+                    error!("Failed to register parent handle: {}", e);
+                    soft_fido2::Error::Other
+                })?;
+                Ok(KeyHandle::from(object))
+            }
+            SigningParent::DeviceBound => create_device_primary(context),
+        }
+    }
+
+    fn close_parent(&self, context: &mut Context, handle: KeyHandle) {
+        if self.is_device_bound() {
+            let _ = context.flush_context(handle.into());
+        }
     }
 
     fn verify_tpm_capabilities(&self) -> core::result::Result<(), CredentialKeyError> {
@@ -115,7 +176,7 @@ impl TpmCredentialKeyProvider {
             })?;
 
         let alg_list = match alg_data {
-            tss_esapi::structures::CapabilityData::Algorithms(list) => list,
+            CapabilityData::Algorithms(list) => list,
             _ => {
                 error!("Unexpected capability data type for Algorithms query");
                 return Err(CredentialKeyError::TransientFailure(
@@ -144,26 +205,14 @@ impl TpmCredentialKeyProvider {
             }
         }
 
-        let (curve_data, _) = context
-            .get_capability(CapabilityType::EccCurves, 0, 16)
-            .map_err(|e| {
-                error!("TPM2_GetCapability(EccCurves) failed: {}", e);
-                CredentialKeyError::TransientFailure(
-                    "Failed to query TPM ECC curve capabilities".to_string(),
-                )
-            })?;
+        let has_p256 = supports_p256(&mut context).map_err(|e| {
+            error!("TPM2_GetCapability(EccCurves) failed: {}", e);
+            CredentialKeyError::TransientFailure(
+                "Failed to query TPM ECC curve capabilities".to_string(),
+            )
+        })?;
 
-        let curve_list = match curve_data {
-            tss_esapi::structures::CapabilityData::EccCurves(list) => list,
-            _ => {
-                error!("Unexpected capability data type for EccCurves query");
-                return Err(CredentialKeyError::TransientFailure(
-                    "Unexpected TPM capability response".to_string(),
-                ));
-            }
-        };
-
-        if !curve_list.as_ref().contains(&EccCurveIdentifier::NistP256) {
+        if !has_p256 {
             error!("TPM does not support required ECC curve NIST P-256");
             return Err(CredentialKeyError::TransientFailure(
                 "TPM missing required ECC curve: NIST P-256".to_string(),
@@ -179,12 +228,16 @@ impl TpmCredentialKeyProvider {
         &self,
         private_scalar: &[u8; 32],
     ) -> Result<GeneratedCredentialKey> {
+        let SigningParent::Portable(parent) = &self.parent else {
+            error!("Device-bound keys are generated by the TPM and cannot be imported");
+            return Err(soft_fido2::Error::Other);
+        };
         debug!("Importing existing ES256 key into TPM");
 
         let (pub_x, pub_y) = compute_public_from_scalar(private_scalar)?;
 
-        let metadata = self.parent.load_metadata()?;
-        self.parent.verify_parent(&metadata)?;
+        let metadata = parent.load_metadata()?;
+        parent.verify_parent(&metadata)?;
 
         let mut context = super::context::lock_context(&self.context);
 
@@ -299,23 +352,16 @@ impl TpmCredentialKeyProvider {
     fn generate_es256_key(&self) -> Result<GeneratedCredentialKey> {
         debug!("Generating ES256 credential key in TPM");
 
-        let metadata = self.parent.load_metadata()?;
-        self.parent.verify_parent(&metadata)?;
+        if let SigningParent::Portable(parent) = &self.parent {
+            let metadata = parent.load_metadata()?;
+            parent.verify_parent(&metadata)?;
+        }
+
+        let key_public = build_signing_key_public(self.is_device_bound())?;
 
         let mut context = super::context::lock_context(&self.context);
 
-        let parent_tpm_handle =
-            tss_esapi::handles::PersistentTpmHandle::new(metadata.persistent_handle)
-                .map_err(|_| soft_fido2::Error::Other)?;
-        let parent_obj = context
-            .tr_from_tpm_public(parent_tpm_handle.into())
-            .map_err(|e| {
-                error!("Failed to register parent handle: {}", e);
-                soft_fido2::Error::Other
-            })?;
-        let parent_handle = tss_esapi::handles::KeyHandle::from(parent_obj);
-
-        let key_public = build_signing_key_public()?;
+        let parent_handle = self.open_parent(&mut context)?;
 
         let create_result = session::execute_with_encrypted_session(&mut context, |ctx| {
             ctx.create(parent_handle, key_public, None, None, None, None)
@@ -323,7 +369,9 @@ impl TpmCredentialKeyProvider {
                     error!("Failed to create signing key: {}", e);
                     soft_fido2::Error::Other
                 })
-        })?;
+        });
+        self.close_parent(&mut context, parent_handle);
+        let create_result = create_result?;
 
         let public_blob = create_result.out_public.marshall().map_err(|e| {
             error!("Failed to marshall signing key public: {}", e);
@@ -346,7 +394,7 @@ impl TpmCredentialKeyProvider {
         })?;
 
         let key = CredentialKey::new(
-            CredentialKeyProviderId::new(parent::PROVIDER_ID),
+            CredentialKeyProviderId::new(self.provider_id_bytes()),
             parent::FORMAT_VERSION,
             SecBytes::from_slice(&material_bytes),
         );
@@ -377,26 +425,9 @@ impl TpmCredentialKeyProvider {
             CredentialKeyError::InvalidKeyMaterial
         })?;
 
-        validate_signing_template(&public)?;
+        validate_signing_template(&public, self.is_device_bound())?;
 
         let mut context = super::context::lock_context(&self.context);
-
-        let metadata = self.parent.load_metadata().map_err(|e| {
-            error!("Failed to load parent metadata: {}", e);
-            CredentialKeyError::TransientFailure("Failed to load parent".to_string())
-        })?;
-
-        let parent_tpm_handle = tss_esapi::handles::PersistentTpmHandle::new(
-            metadata.persistent_handle,
-        )
-        .map_err(|_| CredentialKeyError::TransientFailure("Invalid parent handle".to_string()))?;
-        let parent_obj = context
-            .tr_from_tpm_public(parent_tpm_handle.into())
-            .map_err(|e| {
-                error!("Failed to register parent handle: {}", e);
-                CredentialKeyError::TransientFailure("Failed to register parent handle".to_string())
-            })?;
-        let parent_handle = tss_esapi::handles::KeyHandle::from(parent_obj);
 
         let private = tss_esapi::structures::Private::try_from(material.private_blob.clone())
             .map_err(|e| {
@@ -404,12 +435,17 @@ impl TpmCredentialKeyProvider {
                 CredentialKeyError::InvalidKeyMaterial
             })?;
 
-        let loaded_key = context
-            .execute_with_nullauth_session(|ctx| ctx.load(parent_handle, private, public.clone()))
-            .map_err(|e| {
-                error!("Failed to load signing key: {}", e);
-                CredentialKeyError::InvalidKeyMaterial
-            })?;
+        let parent_handle = self.open_parent(&mut context).map_err(|e| {
+            error!("Failed to open parent: {:?}", e);
+            CredentialKeyError::TransientFailure("Failed to open parent".to_string())
+        })?;
+        let loaded = context
+            .execute_with_nullauth_session(|ctx| ctx.load(parent_handle, private, public.clone()));
+        self.close_parent(&mut context, parent_handle);
+        let loaded_key = loaded.map_err(|e| {
+            error!("Failed to load signing key: {}", e);
+            CredentialKeyError::InvalidKeyMaterial
+        })?;
 
         let result = (|| -> std::result::Result<Vec<u8>, CredentialKeyError> {
             use sha2::Digest;
@@ -453,7 +489,7 @@ impl TpmCredentialKeyProvider {
 
 impl CredentialKeyProvider for TpmCredentialKeyProvider {
     fn provider_id(&self) -> CredentialKeyProviderId {
-        CredentialKeyProviderId::new(parent::PROVIDER_ID)
+        CredentialKeyProviderId::new(self.provider_id_bytes())
     }
 
     fn supports_algorithm(&self, algorithm: i32) -> bool {
@@ -495,7 +531,7 @@ impl CredentialKeyProvider for TpmCredentialKeyProvider {
         algorithm: i32,
         message: &[u8],
     ) -> core::result::Result<Vec<u8>, CredentialKeyError> {
-        if key.provider.as_bytes() != parent::PROVIDER_ID {
+        if key.provider.as_bytes() != self.provider_id_bytes() {
             return Err(CredentialKeyError::UnsupportedProvider);
         }
 
@@ -573,14 +609,98 @@ pub fn verify_public_key_matches(
     Ok(expected == cose_public_key)
 }
 
-fn build_signing_key_public() -> Result<Public> {
+/// Whether the TPM has the curve P-256, which the parent of [`create_device_primary`] needs.
+pub(crate) fn supports_p256(context: &mut Context) -> core::result::Result<bool, tss_esapi::Error> {
+    context.execute_without_session(|ctx| {
+        // A TPM without ECC may answer the query for curves with an error.
+        let (data, _) =
+            ctx.get_capability(CapabilityType::Algorithms, u32::from(TPM2_ALG_ECC), 1)?;
+        let has_ecc = matches!(
+            data,
+            CapabilityData::Algorithms(algorithms)
+                if algorithms.find(AlgorithmIdentifier::Ecc).is_some()
+        );
+        if !has_ecc {
+            return Ok(false);
+        }
+
+        let (data, _) = ctx.get_capability(CapabilityType::EccCurves, 0, 16)?;
+        Ok(matches!(
+            data,
+            CapabilityData::EccCurves(curves)
+                if curves.as_ref().contains(&EccCurveIdentifier::NistP256)
+        ))
+    })
+}
+
+/// Create the device-bound parent: an ECC P-256 storage key that the TPM derives from its owner
+/// seed, so that it is the same each time until the TPM is cleared.
+///
+/// It must be `fixedTPM` itself: the TPM refuses `fixedTPM` children under any other parent.
+/// `noDA` keeps it usable during a dictionary-attack lockout: its auth value is empty, so there is
+/// nothing to guess. Any change to this template gives another parent, and so loses all keys and all
+/// that is sealed to this TPM.
+pub(crate) fn create_device_primary(context: &mut Context) -> Result<KeyHandle> {
+    let build_error = |e: tss_esapi::Error| {
+        error!("Failed to build device primary template: {}", e);
+        soft_fido2::Error::Other
+    };
+
     let object_attributes = ObjectAttributesBuilder::new()
-        .with_fixed_tpm(false)
-        .with_fixed_parent(false)
+        .with_fixed_tpm(true)
+        .with_fixed_parent(true)
+        .with_sensitive_data_origin(true)
+        .with_user_with_auth(true)
+        .with_decrypt(true)
+        .with_restricted(true)
+        .with_no_da(true)
+        .build()
+        .map_err(build_error)?;
+
+    let ecc_params = PublicEccParametersBuilder::new()
+        .with_symmetric(SymmetricDefinitionObject::AES_128_CFB)
+        .with_ecc_scheme(EccScheme::Null)
+        .with_curve(EccCurve::NistP256)
+        .with_is_signing_key(false)
+        .with_is_decryption_key(true)
+        .with_restricted(true)
+        .with_key_derivation_function_scheme(KeyDerivationFunctionScheme::Null)
+        .build()
+        .map_err(build_error)?;
+
+    let public = PublicBuilder::new()
+        .with_public_algorithm(PublicAlgorithm::Ecc)
+        .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+        .with_object_attributes(object_attributes)
+        .with_ecc_parameters(ecc_params)
+        .with_ecc_unique_identifier(EccPoint::default())
+        .build()
+        .map_err(build_error)?;
+
+    let create =
+        |ctx: &mut Context| ctx.create_primary(Hierarchy::Owner, public, None, None, None, None);
+    // Use the session of the context if it has one: the TPM refuses to start another under it
+    // (TPM_RC_ATTRIBUTES), and TPMs without a resource manager have few slots for sessions.
+    let primary = if context.sessions().0.is_some() {
+        create(context)
+    } else {
+        context.execute_with_nullauth_session(create)
+    };
+    primary.map(|primary| primary.key_handle).map_err(|e| {
+        error!("Failed to create device primary key: {}", e);
+        soft_fido2::Error::Other
+    })
+}
+
+fn build_signing_key_public(device_bound: bool) -> Result<Public> {
+    let object_attributes = ObjectAttributesBuilder::new()
+        .with_fixed_tpm(device_bound)
+        .with_fixed_parent(device_bound)
         .with_sensitive_data_origin(true)
         .with_user_with_auth(true)
         .with_sign_encrypt(true)
         .with_restricted(false)
+        .with_no_da(device_bound)
         .build()
         .map_err(|e| {
             error!("Failed to build signing key attributes: {}", e);
@@ -643,7 +763,10 @@ fn extract_cose_public_key(public: &Public) -> Result<Vec<u8>> {
 }
 
 /// Validate that a public template is suitable for signing
-fn validate_signing_template(public: &Public) -> core::result::Result<(), CredentialKeyError> {
+fn validate_signing_template(
+    public: &Public,
+    device_bound: bool,
+) -> core::result::Result<(), CredentialKeyError> {
     match public {
         Public::Ecc { parameters, .. } => {
             if public.name_hashing_algorithm() != HashingAlgorithm::Sha256 {
@@ -656,10 +779,10 @@ fn validate_signing_template(public: &Public) -> core::result::Result<(), Creden
             if attrs.restricted() {
                 return Err(CredentialKeyError::InvalidKeyMaterial);
             }
-            if attrs.fixed_tpm() {
+            if attrs.fixed_tpm() != device_bound {
                 return Err(CredentialKeyError::InvalidKeyMaterial);
             }
-            if attrs.fixed_parent() {
+            if attrs.fixed_parent() != device_bound {
                 return Err(CredentialKeyError::InvalidKeyMaterial);
             }
             if !attrs.user_with_auth() {

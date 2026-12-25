@@ -1,8 +1,12 @@
 //! Tests of the `raa-gateway` executable itself (the HTTP behaviour is in `gateway.rs`).
 
+mod common;
+
+use common::write_script;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -11,6 +15,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_raa-gateway");
 
 /// `serve` on a free port, with its files in `dir`, and the address that it logs.
 fn start(dir: &Path, args: &[&str]) -> (Child, SocketAddr) {
+    start_with(dir, args, Vec::new())
+}
+
+fn start_with(dir: &Path, args: &[&str], envs: Vec<(&str, PathBuf)>) -> (Child, SocketAddr) {
     let tokens = dir.join("tokens.toml");
     let created = Command::new(BIN)
         .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
@@ -32,6 +40,7 @@ fn start(dir: &Path, args: &[&str]) -> (Child, SocketAddr) {
         .arg("--audit-log")
         .arg(dir.join("audit.jsonl"))
         .args(args)
+        .envs(envs)
         .env("RUST_LOG", "info")
         .env("RUST_LOG_STYLE", "never")
         .stdin(Stdio::null())
@@ -107,6 +116,54 @@ fn serve_logs_the_bound_address_of_an_ephemeral_port() {
         exited_cleanly || terminated_by_sigterm,
         "graceful exit on SIGTERM: {status:?}"
     );
+}
+
+/// With peers it drains at SIGTERM, for 5 seconds also without sessions. SIGINT, which the container sends when
+/// the daemon is gone, and a second SIGTERM do not wait.
+#[test]
+fn signals_tell_whether_to_drain() {
+    let alone = print_config(gateway().args(["serve", "--tokens", "t"]));
+    assert!(!alone.contains_key("drain_timeout") && !alone.contains_key("drain_idle"));
+
+    let start = || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut envs = peer_certificate(dir.path()).to_vec();
+        envs.push(("RAA_GATEWAY_HANDLE_KEY", HANDLE_KEY.into()));
+        let (child, _) = start_with(
+            dir.path(),
+            &["--peer-address", "10.0.0.7", "--peer-listen", "127.0.0.1:0"],
+            envs,
+        );
+        (child, dir)
+    };
+    let took = |signals: &[libc::c_int]| {
+        let (mut child, _dir) = start();
+        for signal in signals {
+            // SAFETY: kill(2) on our own child's pid; it has no memory effects.
+            unsafe { libc::kill(child.id() as libc::pid_t, *signal) };
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let asked = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if asked.elapsed() > Duration::from_secs(20) {
+                child.kill().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(child.wait().unwrap().success(), "{signals:?}");
+        asked.elapsed()
+    };
+    let drained = took(&[libc::SIGTERM]);
+    assert!(drained > Duration::from_secs(3), "{drained:?}");
+    assert!(drained < Duration::from_secs(10), "{drained:?}");
+    for signals in [
+        &[libc::SIGINT][..],
+        &[libc::SIGTERM, libc::SIGTERM],
+        &[libc::SIGTERM, libc::SIGINT],
+    ] {
+        let took = took(signals);
+        assert!(took < Duration::from_secs(2), "{signals:?}: {took:?}");
+    }
 }
 
 #[test]
@@ -219,6 +276,7 @@ chrome-devtools = ["navigate_page"]
             )
             .env("RAA_GATEWAY_AUTH_BACKOFF_AFTER", "4")
             .env("RAA_GATEWAY_MAX_SESSIONS", "7")
+            .env("RAA_GATEWAY_MAX_CONNECTIONS", "99")
             .env(
                 "RAA_GATEWAY_ALLOW_TOOLS",
                 "take_snapshot,playwright:browser_click",
@@ -235,6 +293,7 @@ chrome-devtools = ["navigate_page"]
     assert_eq!(merged["idle_timeout"].as_integer(), Some(333));
     assert_eq!(merged["max_sessions_per_token"].as_integer(), Some(3));
     assert_eq!(merged["max_sessions"].as_integer(), Some(7));
+    assert_eq!(merged["max_connections"].as_integer(), Some(99));
     assert_eq!(merged["with_access_tool"].as_bool(), Some(false));
     assert_eq!(merged["audit_max_bytes"].as_integer(), Some(3_000_000));
     assert_eq!(merged["audit_stdout"].as_bool(), Some(false));
@@ -329,11 +388,49 @@ fn serve_rejects_bad_settings() {
 
 const HANDLE_KEY: &str = "AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09o=";
 
-/// Key and address go together, and a weak key stops the gateway.
+/// Write a certificate for peers into `dir`; returns the options that name it.
+fn peer_certificate(dir: &std::path::Path) -> [(&'static str, std::path::PathBuf); 4] {
+    let mut ca = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["peers.test".to_string()])
+        .unwrap()
+        .signed_by(&key, &rcgen::Issuer::new(ca, ca_key))
+        .unwrap();
+    let [cert, key, ca] = [
+        ("RAA_GATEWAY_PEER_CERT", cert.pem()),
+        ("RAA_GATEWAY_PEER_KEY", key.serialize_pem()),
+        ("RAA_GATEWAY_PEER_CA", ca_pem),
+    ]
+    .map(|(name, pem)| {
+        let path = dir.join(name);
+        std::fs::write(&path, pem).unwrap();
+        (name, path)
+    });
+    [
+        cert,
+        key,
+        ca,
+        ("RAA_GATEWAY_PEER_SERVICE", "peers.test".into()),
+    ]
+}
+
+/// Key, address and certificate go together, and a weak key stops the gateway.
 #[test]
 fn serve_refuses_a_missing_or_weak_handle_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = peer_certificate(dir.path());
     let serve = |variables: &[(&str, &str)]| {
-        let output = gateway()
+        let mut command = gateway();
+        if variables
+            .iter()
+            .any(|(name, _)| *name == "RAA_GATEWAY_PEER_ADDRESS")
+        {
+            command.envs(files.iter().cloned());
+        }
+        let output = command
             .args(["serve", "--print-config", "--tokens", "t"])
             .envs(variables.iter().copied())
             .output()
@@ -346,10 +443,19 @@ fn serve_refuses_a_missing_or_weak_handle_key() {
     let (ok, text) = serve(&[address, key]);
     assert!(ok, "{text}");
     assert!(text.contains("peer_address = \"10.0.0.7\""), "{text}");
+    assert!(text.contains("peer_listen = \"10.0.0.7:8443\""), "{text}");
+    assert!(
+        text.contains("drain_timeout = 600\ndrain_idle = 300\n"),
+        "{text}"
+    );
     assert!(!text.contains(HANDLE_KEY), "the key is not printed");
     let zeros = "A".repeat(43) + "=";
     for (variables, expected) in [
         (&[address][..], "peer_address needs RAA_GATEWAY_HANDLE_KEY"),
+        (
+            &[address, key, ("RAA_GATEWAY_PEER_CERT", "/dev/null")],
+            "/dev/null: no certificate",
+        ),
         (&[key], "without peer_address"),
         (
             &[address, ("RAA_GATEWAY_HANDLE_KEY", "a password")],
@@ -371,18 +477,15 @@ fn serve_refuses_a_missing_or_weak_handle_key() {
 /// environment of the gateway and its wrappers.
 #[test]
 fn handles_and_their_key_do_not_leak() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
-    std::fs::write(
-        path("passless"),
+    write_script(
+        &path("passless"),
         "#!/bin/sh\nenv > \"${0%/*}/env-$2\"\n[ \"$2\" = mcp ] || exit 1\nread -r line\n\
          echo 'not JSON'\n\
          echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}'\n\
          read -r line\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(path("passless"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let created = gateway()
         .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
         .arg(path("tokens.toml"))
@@ -400,6 +503,8 @@ fn handles_and_their_key_do_not_leak() {
     let child = gateway()
         .args(["serve", "--listen", "127.0.0.1:0"])
         .args(["--peer-address", "10.0.0.7", "--pass-env"])
+        .envs(peer_certificate(dir.path()))
+        .env("RAA_GATEWAY_PEER_LISTEN", "127.0.0.1:0")
         .arg("RAA_GATEWAY_HANDLE_KEY,RAA_GATEWAY_PEER_ADDRESS")
         .arg("--tokens")
         .arg(path("tokens.toml"))
@@ -557,8 +662,14 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
         printed["oidc"][0]["users"][0]["profile"].as_str(),
         Some("alice")
     );
-    assert!(printed["oidc"][0].get("rules").is_none(), "{printed}");
+    for absent in ["rules", "resource", "advertised_scopes", "sole_audience"] {
+        assert!(printed["oidc"][0].get(absent).is_none(), "{printed}");
+    }
 
+    let text = &text.replace(
+        "required_scopes",
+        "sole_audience = true\nresource = \"https://raa.example/mcp\"\nadvertised_scopes = [\"api://mcp/x\"]\nrequired_scopes",
+    );
     let rule = "[[oidc.users]]\nsubject = \"m\"\nblocked = true\n\
                 [[oidc.rules]]\nclaims = { \"/a.b/c\" = [\"x\", \"y\"], ref = \"main\" }\n\
                 profile = \"team\"\nshared = true\nserver = \"chrome-devtools\"\n";
@@ -566,13 +677,18 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
     let printed = print_config(gateway().arg("serve").arg("--config").arg(&config));
     assert_eq!(printed["oidc"][0]["users"][1]["blocked"], true.into());
     let expected: toml::Value = toml::from_str(&format!("{text}{rule}")).unwrap();
-    assert_eq!(printed["oidc"][0]["rules"], expected["oidc"][0]["rules"]);
+    for same in ["rules", "resource", "advertised_scopes", "sole_audience"] {
+        assert_eq!(printed["oidc"][0][same], expected["oidc"][0][same]);
+    }
     // What was printed is a configuration again.
     std::fs::write(&config, toml::to_string(&printed).unwrap()).unwrap();
     print_config(gateway().arg("serve").arg("--config").arg(&config));
 
     for (text, expected) in [
-        (text.replace("https:", "http:"), "must be an https URL"),
+        (
+            text.replace("https://idp", "http://idp"),
+            "must be an https URL",
+        ),
         (
             format!("{text}{}", rule.replace("shared = true", "")),
             "rule 1: everyone who matches",
@@ -633,22 +749,88 @@ fn serve_warns_of_a_token_with_the_profile_of_a_rule() {
     assert!(!log.contains("t-alone"), "{log}");
 }
 
+#[test]
+fn sync_settings_survive_print_config_and_serve_warns_of_a_shared_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path().join("tokens.toml");
+    for profile in ["alice", "other", "blocked"] {
+        let created = gateway()
+            .args(["token", "create", "--id", &format!("t-{profile}")])
+            .args(["--profile", profile, "--tokens"])
+            .arg(&tokens)
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+    }
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = dir.path().join("gateway.toml");
+    let text = format!(
+        "tokens = \"tokens.toml\"\nlisten = \"{}\"\npassless = \"/bin/false\"\n\
+         [[oidc]]\nname = \"idp\"\nissuer = \"https://idp.example/a\"\naudiences = [\"mcp\"]\n\
+         required_scopes = [\"agents\"]\n\
+         [[oidc.users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n\
+         [[oidc.users]]\nsubject = \"mallory-id\"\nprofile = \"blocked\"\nblocked = true\n\
+         [sync]\nissuer = \"https://idp.example/s\"\naudiences = [\"passless-sync\"]\nusers_of = \"idp\"\n",
+        taken.local_addr().unwrap()
+    );
+    std::fs::write(&config, &text).unwrap();
+    let printed = print_config(gateway().arg("serve").arg("--config").arg(&config));
+    let expected: toml::Table = toml::from_str(
+        "issuer = \"https://idp.example/s\"\naudiences = [\"passless-sync\"]\n\
+         required_scopes = [\"passless_sync\"]\nusers_of = \"idp\"\n",
+    )
+    .unwrap();
+    assert_eq!(printed["sync"].as_table(), Some(&expected));
+    let again = dir.path().join("printed.toml");
+    std::fs::write(&again, toml::to_string(&printed).unwrap()).unwrap();
+    let again = print_config(gateway().arg("serve").arg("--config").arg(&again));
+    assert_eq!(again["sync"], printed["sync"]);
+
+    let output = gateway()
+        .args(["serve", "--config"])
+        .arg(&config)
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("cannot listen"), "{log}");
+    assert!(
+        log.contains(
+            "token 't-alice' is refused: its profile 'alice' is for the passkeys that user 'alice-id' of 'idp' syncs"
+        ),
+        "{log}"
+    );
+    // What a blocked user sent before is still there.
+    assert!(log.contains("token 't-blocked' is refused"), "{log}");
+    assert!(!log.contains("t-other"), "{log}");
+
+    std::fs::write(
+        &config,
+        text.replace("users_of = \"idp\"", "users_of = \"it\""),
+    )
+    .unwrap();
+    let output = gateway()
+        .args(["serve", "--print-config", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("no [[oidc]] is named 'it'"), "{error}");
+}
+
 /// A profile the daemon does not have is reported when the token is created, not only when an agent
 /// connects.
 #[test]
 fn token_create_warns_about_an_unknown_profile() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let passless = dir.path().join("passless");
-    std::fs::write(
+    write_script(
         &passless,
         "#!/bin/sh\n[ \"$*\" = 'agent-admin profile list' ] || exit 1\n\
          echo '{\"version\":1,\"status\":\"ok\",\"data\":{\"total\":2,\"profiles\":[\
          {\"profile_id\":\"alice\",\"enabled\":true,\"mode\":\"same-user\"},\
          {\"profile_id\":\"old\",\"enabled\":false,\"mode\":\"same-user\"}]}}'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&passless, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let create = |profile: &str, passless: &std::path::Path| {
         let output = Command::new(BIN)
             .args([
@@ -712,4 +894,174 @@ fn a_hanging_identity_provider_does_not_delay_the_exit() {
     child.wait().unwrap();
     // A fetch may take 5 seconds.
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// `serve` on a free port, as a process that may have `soft` files open and raise that to `hard`.
+struct Limited {
+    child: Child,
+    stderr: BufReader<std::process::ChildStderr>,
+    log: String,
+    addr: String,
+}
+
+impl Limited {
+    fn start(dir: &Path, passless: &Path, (soft, hard): (u64, u64), args: &[&str]) -> Self {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = gateway();
+        command
+            .args(["serve", "--listen", "127.0.0.1:0", "--tokens"])
+            .arg(dir.join("tokens.toml"))
+            .arg("--passless")
+            .arg(passless)
+            .args(args)
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("RUST_LOG_STYLE", "never")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: setrlimit(2) is async-signal-safe and reads the valid struct it is given.
+        unsafe {
+            command.pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: soft,
+                    rlim_max: hard,
+                };
+                match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut limited = Self {
+            child,
+            stderr,
+            log: String::new(),
+            addr: String::new(),
+        };
+        while limited.addr.is_empty() {
+            let mut line = String::new();
+            let read = limited.stderr.read_line(&mut line).unwrap();
+            assert_ne!(read, 0, "{}", limited.log);
+            limited.log += &line;
+            if let Some((_, rest)) = line.split_once("listening on http://") {
+                limited.addr = rest.trim_end().strip_suffix("/mcp").unwrap().to_string();
+            }
+        }
+        limited
+    }
+
+    fn answer(&self, request: &str) -> String {
+        let mut stream = TcpStream::connect(&self.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    }
+}
+
+/// Not left behind when the test fails.
+impl Drop for Limited {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// More idle connections than the gateway may have open files, and it still answers.
+#[test]
+fn idle_connections_do_not_use_up_the_open_files() {
+    const OPEN_FILES: u64 = 256;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tokens.toml"), "").unwrap();
+    let limits = (OPEN_FILES, OPEN_FILES);
+    let sessions = ["--max-sessions", "4"];
+    let gateway = Limited::start(dir.path(), Path::new("/bin/false"), limits, &sessions);
+    let log = &gateway.log;
+    assert!(log.contains("at most 88 connections"), "{log}");
+    let idle: Vec<_> = (0..OPEN_FILES + 100)
+        .map(|_| TcpStream::connect(&gateway.addr).unwrap())
+        .collect();
+    for (request, expected) in [
+        ("GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n", "HTTP/1.1 200"),
+        (
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer x\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 401",
+        ),
+    ] {
+        let answer = gateway.answer(request);
+        assert!(answer.starts_with(expected), "{answer}");
+    }
+    let files = std::fs::read_dir(format!("/proc/{}/fd", gateway.child.id()));
+    // Closed to others since the gateway cannot be dumped; root may look.
+    if let Ok(files) = files {
+        assert!(files.count() < 88 + 64);
+    }
+    drop(idle);
+}
+
+/// The gateway uses all the files it may have open; what it starts gets the limit that it was given.
+#[test]
+fn the_limit_on_open_files_is_raised_for_the_gateway_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let script = "#!/bin/sh\necho \"$2 $(ulimit -Sn)\" >> \"${0%/*}/log\"\nexit 1\n";
+    std::fs::write(&source, script).unwrap();
+    let passless = dir.path().join("passless");
+    // By another process: a file that is written here may be open in what another test starts just then,
+    // and could not be run.
+    let installed = Command::new("install")
+        .args(["-m", "700"])
+        .args([&source, &passless])
+        .status();
+    assert!(installed.unwrap().success());
+    let created = gateway()
+        .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
+        .arg(dir.path().join("tokens.toml"))
+        .env("RAA_GATEWAY_PASSLESS", "/bin/false")
+        .output()
+        .unwrap();
+    let token = String::from_utf8(created.stdout).unwrap();
+    let sessions = ["--max-sessions", "4"];
+    let gateway = Limited::start(dir.path(), &passless, (256, 1024), &sessions);
+    let log = &gateway.log;
+    assert!(log.contains("at most 472 connections"), "{log}");
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let answer = gateway.answer(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+        token.trim(),
+        body.len()
+    ));
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    let limits = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert_eq!(limits, "profile 256\nmcp 256\n");
+}
+
+/// It says so once, goes on, and still stops at once.
+#[test]
+fn a_gateway_without_open_files_does_not_fill_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tokens.toml"), "").unwrap();
+    let connections = ["--max-connections", "1000"];
+    let passless = Path::new("/bin/false");
+    let mut gateway = Limited::start(dir.path(), passless, (40, 40), &connections);
+    let _idle: Vec<_> = (0..60)
+        .map(|_| TcpStream::connect(&gateway.addr).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(3500));
+    let stopping = std::time::Instant::now();
+    // SAFETY: kill(2) on our own child's pid; it has no memory effects.
+    unsafe {
+        libc::kill(gateway.child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let mut log = String::new();
+    gateway.stderr.read_to_string(&mut log).unwrap();
+    assert!(gateway.child.wait().unwrap().success(), "{log}");
+    assert!(stopping.elapsed() < Duration::from_secs(5), "{log}");
+    let failed = log.matches("cannot accept connections").count();
+    assert_eq!(failed, 1, "{log}");
 }

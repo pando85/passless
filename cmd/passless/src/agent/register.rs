@@ -29,10 +29,11 @@ use super::session::{
 use super::sign::{
     Escalation, PreparedEscalation, aborted_error, b64u_decode, b64u_encode, claim_rejection_error,
     decode_challenge, extensions_supported, join_timeout_error, session_invalid_error,
-    verify_origin_context,
+    store_unavailable, verify_origin_context,
 };
 
-use crate::storage::CredentialStorage;
+use crate::credential_backup::new_credential_backup_state;
+use crate::storage::{CANNOT_OPEN, CredentialStorage, is_unlisted};
 
 use soft_fido2::CredentialKeyProvider;
 
@@ -860,24 +861,68 @@ impl RegisterHandler {
 
         // The exclude list is matched within this RP only (WebAuthn section 5.4.4 scopes it to the
         // RP): a credential ID that exists for another RP must not be revealed (review L8).
+        // So that a site that can be listed again is read.
+        storage.unlisted_sites();
         for excluded_b64u in &req.exclude_credentials {
-            if let Ok(excluded_id) = b64u_decode(excluded_b64u)
-                && storage
-                    .read(&excluded_id)
-                    .is_ok_and(|existing| existing.rp.id.eq_ignore_ascii_case(normalized_rp))
-            {
-                return Err(self.deny(
-                    target,
-                    (
-                        PolicyDenyReason::CredentialExcluded,
-                        ProtocolError::new(
-                            ErrorCode::InvalidState,
-                            "credential matches exclude list",
-                            RecommendedAction::FixRequest,
+            let Ok(excluded_id) = b64u_decode(excluded_b64u) else {
+                continue;
+            };
+            let excluded = match storage.read(&excluded_id) {
+                Ok(existing) if existing.rp.id.eq_ignore_ascii_case(normalized_rp) => {
+                    "credential matches exclude list".to_string()
+                }
+                // Asked now: the read may have refreshed the index.
+                Err(soft_fido2::Error::DoesNotExist)
+                    if !is_unlisted(&mut **storage, normalized_rp) =>
+                {
+                    continue;
+                }
+                Ok(_) => continue,
+                // It is there all the same, so the account is not free. The store's index tells its site.
+                Err(CANNOT_OPEN)
+                    if storage.indexed_credentials().is_none_or(|stored| {
+                        stored.iter().any(|(site, id)| {
+                            *id == excluded_id && site.eq_ignore_ascii_case(normalized_rp)
+                        })
+                    }) =>
+                {
+                    let mut message = "credential matches exclude list, but it cannot be opened: it is \
+                                       damaged, or encrypted with a key that this daemon does not have"
+                        .to_string();
+                    // The operator has no command for the store of a same-user profile.
+                    if self.audit_deployment.mode
+                        == Some(passless_core::agent::config::AgentMode::Isolated.to_string())
+                    {
+                        message += &format!(
+                            ". To register again, the operator deletes it: `passless agent-admin \
+                             credential delete {} --confirm`",
+                            CredentialRef::with_default_domain(&excluded_id)
+                        );
+                    }
+                    message
+                }
+                Err(CANNOT_OPEN) => continue,
+                Err(_) => {
+                    return Err(self.deny(
+                        target,
+                        (
+                            PolicyDenyReason::CredentialUnavailable,
+                            store_unavailable(normalized_rp),
                         ),
+                    ));
+                }
+            };
+            return Err(self.deny(
+                target,
+                (
+                    PolicyDenyReason::CredentialExcluded,
+                    ProtocolError::new(
+                        ErrorCode::InvalidState,
+                        excluded,
+                        RecommendedAction::FixRequest,
                     ),
-                ));
-            }
+                ),
+            ));
         }
 
         // 7. Durable audit reservation before key use (invariant 16). From here every exit path
@@ -926,6 +971,12 @@ impl RegisterHandler {
                 )
             })?;
 
+        // Sites compare the flag for backup eligibility in every sign-in with the one they see here,
+        // so both come from the stored state.
+        let backup_state = new_credential_backup_state(
+            self.security_config.enable_credential_backup,
+            &self.key_provider.provider_id(),
+        );
         let authenticator_data = build_authenticator_data_for_registration(
             normalized_rp,
             &credential_id,
@@ -934,6 +985,7 @@ impl RegisterHandler {
             // (ADR 0014 section 7).
             true,
             true,
+            backup_state.flags(),
         );
 
         let client_data_json = build_client_data_json_for_registration(
@@ -973,11 +1025,7 @@ impl RegisterHandler {
             key: generated.key,
             created: now_ms,
             discoverable: true,
-            backup_state: if self.security_config.enable_credential_backup {
-                soft_fido2::CredentialBackupState::Eligible
-            } else {
-                soft_fido2::CredentialBackupState::NotEligible
-            },
+            backup_state,
             extensions: soft_fido2::Extensions::default(),
         };
 
@@ -1071,13 +1119,14 @@ fn build_authenticator_data_for_registration(
     cose_public_key: &[u8],
     up: bool,
     uv: bool,
+    backup_flags: u8,
 ) -> Vec<u8> {
     let mut auth_data = Vec::with_capacity(37 + credential_id.len() + cose_public_key.len());
 
     let rp_id_hash = Sha256::digest(rp_id.as_bytes());
     auth_data.extend_from_slice(&rp_id_hash);
 
-    let mut flags = 0x40;
+    let mut flags = 0x40 | backup_flags;
     if up {
         flags |= 0x01;
     }
@@ -1162,7 +1211,7 @@ fn build_attestation_object(auth_data: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use passless_core::metrics::{self, OperationResult, StorageResult};
@@ -1173,6 +1222,8 @@ mod tests {
     use crate::agent::escalation::{EscalationService, PromptEvent};
     use crate::agent::granted_rules::{GrantKind, GrantedRulesStore};
     use crate::storage::CredentialStorage;
+    use crate::storage::local::tests::credential;
+    use crate::storage::tests::Damaged;
     use passless_core::agent::config::ANY_RP_ID as WILDCARD_RP_ID;
     use passless_core::agent::{
         AgentConfig, AgentMode, AgentProfileConfig, AgentRpRule, BrowserScope, CredentialSelection,
@@ -1216,20 +1267,21 @@ mod tests {
                     .iter()
                     .find(|c| c.rp.id == rp_id)
                     .cloned()
-                    .ok_or(soft_fido2::Error::Other),
-                crate::storage::CredentialFilter::None => {
-                    creds.first().cloned().ok_or(soft_fido2::Error::Other)
-                }
+                    .ok_or(soft_fido2::Error::DoesNotExist),
+                crate::storage::CredentialFilter::None => creds
+                    .first()
+                    .cloned()
+                    .ok_or(soft_fido2::Error::DoesNotExist),
                 crate::storage::CredentialFilter::ById(id) => creds
                     .iter()
                     .find(|c| c.id == id)
                     .cloned()
-                    .ok_or(soft_fido2::Error::Other),
+                    .ok_or(soft_fido2::Error::DoesNotExist),
                 crate::storage::CredentialFilter::ByHash(_) => Err(soft_fido2::Error::Other),
             }
         }
         fn read_next(&mut self) -> soft_fido2::Result<soft_fido2::Credential> {
-            Err(soft_fido2::Error::Other)
+            Err(soft_fido2::Error::DoesNotExist)
         }
         fn read(&mut self, id: &[u8]) -> soft_fido2::Result<soft_fido2::Credential> {
             self.creds
@@ -1238,7 +1290,7 @@ mod tests {
                 .iter()
                 .find(|c| c.id == id)
                 .cloned()
-                .ok_or(soft_fido2::Error::Other)
+                .ok_or(soft_fido2::Error::DoesNotExist)
         }
         fn write(&mut self, cred: soft_fido2::CredentialRef) -> soft_fido2::Result<()> {
             if self.read_only {
@@ -1281,6 +1333,7 @@ mod tests {
             encryption_previous_key_file: String::new(),
             check_mlock: false,
             disable_core_dumps: false,
+            signature_counter: None,
             constant_signature_counter: false,
             enable_p384: false,
             enable_ml_dsa: false,
@@ -1511,7 +1564,7 @@ mod tests {
         let cose_key = vec![0xBB; 20];
 
         let auth_data =
-            build_authenticator_data_for_registration(rp_id, &cred_id, &cose_key, true, false);
+            build_authenticator_data_for_registration(rp_id, &cred_id, &cose_key, true, false, 0);
 
         assert_eq!(auth_data[32], 0x41);
         assert_eq!(&auth_data[33..37], &0u32.to_be_bytes());
@@ -1526,7 +1579,7 @@ mod tests {
     fn test_build_authenticator_data_rp_id_hash() {
         let rp_id = "example.com";
         let auth_data =
-            build_authenticator_data_for_registration(rp_id, &[0; 10], &[0; 10], true, false);
+            build_authenticator_data_for_registration(rp_id, &[0; 10], &[0; 10], true, false, 0);
 
         let mut hasher = Sha256::new();
         hasher.update(rp_id.as_bytes());
@@ -1744,6 +1797,76 @@ mod tests {
             "a credential of another RP in excludeCredentials must be ignored: {:?}",
             result.err()
         );
+    }
+
+    /// The site only learns that the account has a passkey, as it does of one that can be opened.
+    #[test]
+    fn an_excluded_passkey_that_cannot_be_opened_is_excluded() {
+        let register_in =
+            |mode: AgentMode, excluded: &[u8], answers: Option<usize>, unlisted: &[&str]| {
+                let f = RegisterTestFixture::new();
+                let mut other = credential(3);
+                other.rp.id = "other.example".into();
+                let mut store = Damaged::new(vec![credential(1), credential(2), other], &[1, 3]);
+                store.closing = unlisted.iter().map(ToString::to_string).collect();
+                store.answers = answers.unwrap_or(store.answers);
+                *f.storage.lock().unwrap() = Box::new(store);
+                let mut request = f.make_req();
+                request.exclude_credentials =
+                    excluded.iter().map(|id| b64u_encode(&[*id; 4])).collect();
+                let mut handler = f.make_handler();
+                handler.audit_deployment.mode = Some(mode.to_string());
+                let result = handler.register(&f.make_ctx(), &request);
+                let stored = f.storage.lock().unwrap().count_credentials();
+                assert_eq!(stored, if result.is_ok() { 4 } else { 3 });
+                let events = f.policy_events();
+                let reason = events.last().unwrap()["reason"].as_str();
+                (result.map(|_| ()), reason.map(str::to_string))
+            };
+        let register = |excluded: &[u8], answers: Option<usize>, unlisted: &[&str]| {
+            register_in(AgentMode::Isolated, excluded, answers, unlisted)
+        };
+        // Only the store of an isolated profile has this command.
+        for (mode, has_command) in [(AgentMode::Isolated, true), (AgentMode::SameUser, false)] {
+            let error = register_in(mode, &[1], None, &[]).0.unwrap_err();
+            let command = format!(
+                "passless agent-admin credential delete {} --confirm",
+                CredentialRef::with_default_domain(&[1; 4])
+            );
+            assert_eq!(error.message.contains(&command), has_command);
+        }
+        for excluded in [&[1][..], &[4, 1], &[1, 4]] {
+            let (result, reason) = register(excluded, None, &[]);
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState);
+            assert!(
+                error.message.contains("cannot be opened"),
+                "{}",
+                error.message
+            );
+            assert_eq!(reason.as_deref(), Some("credential_excluded"));
+        }
+        // That the ID is one of another site is not told.
+        register(&[3, 4], None, &[]).0.unwrap();
+        register(&[4], None, &["closed.example"]).0.unwrap();
+
+        // Without an answer nobody knows whether the account has one.
+        let site = &["example.com"][..];
+        for (excluded, answers, unlisted) in [
+            (&[4][..], Some(0), &[][..]),
+            (&[4, 5], Some(1), &[]),
+            (&[4], None, site),
+        ] {
+            let (result, reason) = register(excluded, answers, unlisted);
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(
+                error.message.contains("cannot be read"),
+                "{}",
+                error.message
+            );
+            assert_eq!(reason.as_deref(), Some("credential_unavailable"));
+        }
     }
 
     #[test]
@@ -2509,6 +2632,45 @@ mod tests {
             data: &[u8],
         ) -> Result<Vec<u8>, soft_fido2::CredentialKeyError> {
             self.inner.sign(key, algorithm, data)
+        }
+    }
+
+    /// The flags that the site gets when an agent registers a passkey, and the store with it.
+    pub(crate) fn register_with_backup(
+        key_provider: Arc<dyn CredentialKeyProvider + Send + Sync>,
+        enable_credential_backup: bool,
+    ) -> (u8, Arc<Mutex<Box<dyn CredentialStorage>>>) {
+        let f = RegisterTestFixture::new();
+        let mut handler = f.make_handler();
+        handler.key_provider = key_provider;
+        handler.security_config.enable_credential_backup = enable_credential_backup;
+        let response = handler.register(&f.make_ctx(), &f.make_req()).unwrap();
+        let authenticator_data = b64u_decode(&response.authenticator_data_b64u).unwrap();
+        (authenticator_data[32], f.storage.clone())
+    }
+
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn device_bound_passkeys_are_not_backup_eligible() {
+        let providers: [(Arc<dyn CredentialKeyProvider + Send + Sync>, _); 2] = [
+            (
+                Arc::new(crate::credential_backup::DeviceBoundTestProvider),
+                CredentialBackupState::NotEligible,
+            ),
+            (
+                Arc::new(SoftwareCredentialKeyProvider),
+                CredentialBackupState::Eligible,
+            ),
+        ];
+        for (key_provider, expected) in providers {
+            let (flags, storage) = register_with_backup(key_provider, true);
+            assert_eq!(flags & 0x18, expected.flags());
+            let stored = storage
+                .lock()
+                .unwrap()
+                .read_first(crate::storage::CredentialFilter::None)
+                .unwrap();
+            assert_eq!(stored.backup_state, expected);
         }
     }
 

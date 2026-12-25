@@ -34,11 +34,21 @@ enable_credential_backup = true
 The option is `false` by default. It does two things:
 
 - enables Passless backup/restore vendor commands;
-- makes **newly registered** software credentials backup eligible (`BE=1`).
+- makes **newly registered** credentials backup eligible (`BE=1`), except those with
+  [device-bound TPM keys](TPM_DEVICE_BOUND.md), which nothing can copy.
 
 Existing credentials are not migrated. In particular, a credential created with `BE=0` is not exportable: Passless refuses the backup instead of changing its BE bit after registration. This is required because WebAuthn backup eligibility is invariant for a credential's lifetime and strict relying parties can reject a credential whose BE value changes.
 
+A credential keeps the BE of its registration in every sign-in, also when the option changes later. Two kinds of older credentials do not: their registration said `BE=0`, but their sign-ins say `BE=1`.
+
+- Credentials that an [agent](agents/README.md) registered with Passless 0.33.0 or older while the option was on.
+- Credentials that were registered with `BE=0` and exported later with Passless 0.15.0 to 0.17.0, which did not check BE.
+
+Passless does not change them, because it cannot tell which value the site has now: some sites refuse these sign-ins, others accepted the new value and would refuse the old one. If a site refuses such a credential, register a new one there. Do not export one that an agent registered: it then says `BS=1` too, and a site that still has `BE=0` can refuse that.
+
 The same setting is available as `--enable-credential-backup` and `PASSLESS_ENABLE_CREDENTIAL_BACKUP`.
+
+The [sync to a remote agent server](raa/sync.md#the-signature-counter) also copies credentials with `BE=0`, and never changes their flags.
 
 ## Security model
 
@@ -53,7 +63,8 @@ The important boundary is the running authenticator:
 - bundle ciphertext contains an explicit, versioned credential-source schema rather than the Rust `soft_fido2::Credential` serialization;
 - private credential key material and wrapping keys are never placed in command-line arguments, temporary files, logs, or CTAP IPC messages;
 - decrypted plaintext and loaded wrapping-key buffers are zeroized after use;
-- TPM/non-exportable credential providers are rejected.
+- credentials whose key was generated in a TPM (portable or device-bound) are rejected. The legacy TPM
+  mode only seals software keys, so its credentials can be exported.
 
 A successful export is two-phase. Passless first prepares the encrypted bundle. The client writes it with mode `0600`, fsyncs it, atomically renames it into place and fsyncs the parent directory. Only then does the client send a commit token back to the authenticator. The source credential changes from `BE=1, BS=0` to `BE=1, BS=1` only after that commit succeeds.
 
@@ -135,7 +146,7 @@ passless client restore example.com-passkey.pbackup \
   --yes-i-understand-this-restores-a-passkey
 ```
 
-A restored credential remains backup eligible and is marked backed up (`BE=1, BS=1`). Restore preserves the credential ID, RP and user data, signing key, algorithm, sign counter, discoverability, `credProtect`, `credRandom`, creation timestamp and backup eligibility.
+A restored credential remains backup eligible and is marked backed up (`BE=1, BS=1`). Restore preserves the credential ID, RP and user data, signing key, algorithm, sign counter, discoverability, `credProtect`, `credRandom`, creation timestamp and backup eligibility. A restored counter can be lower than the last one a site saw; with the default [signature counter](SIGNATURE_COUNTER.md), which follows the clock, the next sign-in is above it.
 
 Tampered bundles, malformed metadata, unsupported versions and the wrong wrapping key fail before credential installation.
 
@@ -167,11 +178,13 @@ If you created a v1 bundle, restore it with a pre-v2 Passless build in a control
 Common failures are deliberate and fail closed:
 
 - backup feature disabled → vendor command is unsupported;
-- non-exportable/TPM credential → export rejected;
+- credential with a key generated in a TPM → export rejected;
 - credential has `BE=0` → export rejected without changing BE;
 - missing/insecure wrapping-key file → crypto unavailable/invalid input;
 - wrong wrapping key → authenticated decryption failure;
 - modified ciphertext or recipient metadata → authenticated decryption failure;
 - malformed/unknown bundle version → invalid bundle;
 - restore ID collision without `--replace` → collision error;
+- `--replace` when the stored credential with that ID is for another site → restore refused (`0x22`; the reason is in the daemon's log);
+- the restored credential cannot be stored → error, and with `--replace` the old credential stays;
 - output path already exists → client refuses overwrite.

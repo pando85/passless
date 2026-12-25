@@ -543,6 +543,8 @@ pub enum AgentStorageConfig {
         pin_path: PathBuf,
         #[serde(default)]
         portable: bool,
+        #[serde(default)]
+        device_bound: bool,
     },
     /// The user's folder in the Vault of `[agents.vault]`, opened with the user's own token.
     Vault {},
@@ -571,6 +573,20 @@ pub struct VaultConfig {
     /// Vault Enterprise namespace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// How a user's passkeys are synced into these stores. Without it they are not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<VaultSyncConfig>,
+}
+
+/// `[agents.vault.sync]`: the login for a user's sync token, which no agent has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultSyncConfig {
+    /// Role of the JWT auth method that takes sync tokens only.
+    pub role: String,
+    /// Mount path of the JWT auth method, if it is not `auth_mount` of `[agents.vault]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mount: Option<String>,
 }
 
 fn default_vault_auth_mount() -> String {
@@ -611,10 +627,12 @@ impl VaultConfig {
                 self.address
             )));
         }
+        let sync_mount = self.sync.as_ref().and_then(|sync| sync.auth_mount.as_ref());
         for (name, path) in [
             ("auth_mount", &self.auth_mount),
             ("kv_mount", &self.kv_mount),
             ("prefix", &self.prefix),
+            ("sync.auth_mount", sync_mount.unwrap_or(&self.auth_mount)),
         ] {
             let valid = path.split('/').all(|segment| {
                 !segment.is_empty()
@@ -630,7 +648,32 @@ impl VaultConfig {
         if self.role.is_empty() || self.user_claim.is_empty() {
             return Err(error("role and user_claim must not be empty".to_string()));
         }
+        if let Some(login) = self.for_sync() {
+            if login.role.is_empty() {
+                return Err(error("sync.role must not be empty".to_string()));
+            }
+            // An agent's token would open the store for sync too.
+            if login.role == self.role && login.auth_mount == self.auth_mount {
+                return Err(error(
+                    "sync needs a role of its own, which refuses the tokens of agents".to_string(),
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// The same stores with the login of `[agents.vault.sync]`.
+    pub fn for_sync(&self) -> Option<Self> {
+        let sync = self.sync.as_ref()?;
+        Some(Self {
+            role: sync.role.clone(),
+            auth_mount: sync
+                .auth_mount
+                .clone()
+                .unwrap_or_else(|| self.auth_mount.clone()),
+            sync: None,
+            ..self.clone()
+        })
     }
 }
 
@@ -686,11 +729,13 @@ impl AgentStorageConfig {
                 path,
                 tcti,
                 portable,
+                device_bound,
                 ..
             } => crate::config::BackendConfig::Tpm {
                 path: path.display().to_string(),
                 tcti: tcti.clone(),
                 portable: *portable,
+                device_bound: *device_bound,
             },
         })
     }
@@ -750,6 +795,16 @@ impl AgentStorageConfig {
                 }
             }
             Self::Local { .. } | Self::Vault {} => {}
+            #[cfg(feature = "tpm")]
+            Self::Tpm {
+                portable: true,
+                device_bound: true,
+                ..
+            } => {
+                return Err(Error::Config(
+                    "TPM options 'portable' and 'device_bound' exclude each other".to_string(),
+                ));
+            }
             #[cfg(feature = "tpm")]
             Self::Tpm { .. } => {}
         }
@@ -3775,6 +3830,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 tcti,
                 pin_path,
                 portable,
+                ..
             }) => {
                 assert_eq!(path, &PathBuf::from("/var/lib/passless-agent/secure/tpm"));
                 assert_eq!(tcti, "swtpm:path=/tmp/swtpm-sock");
@@ -4199,6 +4255,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             tcti: "swtpm:host=127.0.0.1,port=2321".to_string(),
             pin_path: PathBuf::from("/tmp/tpm-pin"),
             portable: true,
+            device_bound: false,
         };
         let backend = storage.to_backend_config().unwrap();
         match backend {
@@ -4206,6 +4263,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 path,
                 tcti,
                 portable,
+                ..
             } => {
                 assert_eq!(path, "/tmp/tpm-creds");
                 assert_eq!(tcti, "swtpm:host=127.0.0.1,port=2321");
@@ -4223,6 +4281,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             tcti: "device:/dev/tpmrm0".to_string(),
             pin_path: PathBuf::from("/tmp/tpm-pin"),
             portable: false,
+            device_bound: false,
         };
         let backend = storage.to_backend_config().unwrap();
         match backend {
@@ -4230,6 +4289,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
                 path,
                 tcti,
                 portable,
+                ..
             } => {
                 assert_eq!(path, "/tmp/tpm-creds");
                 assert_eq!(tcti, "device:/dev/tpmrm0");
@@ -4237,6 +4297,28 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             }
             _ => panic!("expected Tpm backend"),
         }
+    }
+
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn tpm_storage_portable_and_device_bound_exclude_each_other() {
+        let storage = |portable| AgentStorageConfig::Tpm {
+            path: PathBuf::from("/tmp/tpm-creds"),
+            tcti: "device:/dev/tpmrm0".to_string(),
+            pin_path: PathBuf::from("/tmp/tpm-pin"),
+            portable,
+            device_bound: true,
+        };
+        assert!(storage(false).validate().is_ok());
+        assert!(storage(true).validate().is_err());
+        assert!(matches!(
+            storage(false).to_backend_config(),
+            Some(crate::config::BackendConfig::Tpm {
+                portable: false,
+                device_bound: true,
+                ..
+            })
+        ));
     }
 
     #[cfg(feature = "tpm")]
@@ -4270,6 +4352,7 @@ portable = true
                 tcti,
                 pin_path,
                 portable,
+                ..
             }) => {
                 assert_eq!(path, &PathBuf::from("/var/lib/passless-agent/secure/tpm"));
                 assert_eq!(tcti, "swtpm:path=/tmp/swtpm-sock");
@@ -5997,6 +6080,29 @@ register = "request"
             "url = 'http://firecrawl:3002'\ntimeout = 301",
         ] {
             assert!(parse(bad).validate().is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn vault_sync_logs_in_with_another_role_than_the_agents() {
+        let parse = |sync: &str| {
+            let text = format!("address = \"https://vault.example\"\nrole = \"passless\"\n{sync}");
+            let config: VaultConfig = toml::from_str(&text).unwrap();
+            config.validate().map(|()| config.for_sync())
+        };
+        assert!(parse("").unwrap().is_none());
+        let login = parse("[sync]\nrole = \"passless-sync\"").unwrap().unwrap();
+        assert_eq!(login.role, "passless-sync");
+        assert_eq!(login.auth_mount, default_vault_auth_mount());
+        let login = parse("[sync]\nrole = \"passless\"\nauth_mount = \"sync\"");
+        assert_eq!(login.unwrap().unwrap().auth_mount, "sync");
+        for refused in [
+            "[sync]\nrole = \"\"",
+            "[sync]\nrole = \"passless\"",
+            "[sync]\nrole = \"passless\"\nauth_mount = \"jwt\"",
+            "[sync]\nrole = \"other\"\nauth_mount = \"../sys\"",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
         }
     }
 }

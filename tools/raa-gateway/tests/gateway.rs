@@ -5,6 +5,10 @@
 //! newline-delimited JSON-RPC on stdio. (libtest prints a header line to stdout first; the gateway
 //! drops it like any non JSON-RPC line.)
 
+mod common;
+
+use common::write_script;
+
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -16,17 +20,20 @@ use std::collections::BTreeMap;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
-use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
+use raa_gateway::navigation::LOOKUPS;
+use raa_gateway::oidc::{IssuerSettings, Oidc, SyncSettings, UserSettings};
 use raa_gateway::refusals::WINDOW;
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
+use raa_gateway::share;
 use raa_gateway::token::TokenFile;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 
 const FAKE_TOOLS: &[&str] = &["browser_navigate", "browser_evaluate", "browser_click"];
@@ -35,6 +42,17 @@ const FAKE_DEVTOOLS_TOOLS: &[&str] = &["navigate_page", "evaluate_script", "take
 /// A site the gateway lets through. An address, not a name: the gateway looks names up, and a slow DNS
 /// server would fail the test.
 const PUBLIC_URL: &str = "https://192.0.2.1/";
+
+/// Tell the test what the fake wrapper does.
+fn admin_log(line: &str) {
+    let log = std::env::var("RAA_FAKE_ADMIN_LOG").unwrap();
+    let mut log = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(log)
+        .unwrap();
+    writeln!(log, "{line}").unwrap();
+}
 
 /// The fake MCP server, and the fake `agent-admin profile unlock|lock`, which logs what it was given
 /// next to the wrapper (a token of mallory is refused). A normal test run passes through it as a no-op.
@@ -47,13 +65,7 @@ fn fake_mcp_child() {
     if let Some(action) = argv.strip_prefix("agent-admin profile ") {
         let mut token = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut token).unwrap();
-        let log = std::env::var("RAA_FAKE_ADMIN_LOG").unwrap();
-        let mut log = std::fs::File::options()
-            .append(true)
-            .create(true)
-            .open(log)
-            .unwrap();
-        writeln!(log, "{action} {token}").unwrap();
+        admin_log(&format!("{action} {token}"));
         std::process::exit(i32::from(action == "unlock mallory"));
     }
     let principal = std::env::var("PASSLESS_AGENT_EXTERNAL_PRINCIPAL").ok();
@@ -144,7 +156,10 @@ fn fake_mcp_child() {
                     }
                     "fake_exit" => std::process::exit(3),
                     "browser_wait_for" => std::thread::sleep(Duration::from_millis(300)),
-                    "fake_hang" => std::thread::sleep(Duration::from_secs(20)),
+                    "fake_hang" => {
+                        admin_log("fake_hang");
+                        std::thread::sleep(Duration::from_secs(20));
+                    }
                     _ => {}
                 }
                 let echo = json!({
@@ -182,6 +197,8 @@ struct Options {
     idle_timeout: Duration,
     max_sessions_per_token: usize,
     max_sessions: usize,
+    connections: Limits,
+    lookups: share::Limits,
     with_access_tool: bool,
     pass_env: Vec<String>,
     server: McpServer,
@@ -200,6 +217,8 @@ impl Default for Options {
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
             max_sessions: 32,
+            connections: Limits::new(64),
+            lookups: LOOKUPS,
             with_access_tool: false,
             pass_env: Vec::new(),
             server: McpServer::Playwright,
@@ -225,22 +244,35 @@ struct Gateway {
     carol: String,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
+
+/// The daemon's side of the sync: it logs its arguments and its input, takes as long as `.slow` says, and gives the
+/// answer in `.answer`.
+const FAKE_SYNC: &str = r#"if [ "$1 $2" = "agent-admin sync" ]; then
+    input=$(cat)
+    # First: a test removes the file when it sees the request.
+    slow=$(cat "$0.slow" 2>/dev/null)
+    printf '%s\n%s\n' "$*" "$input" >> "$0.sync"
+    sleep "${slow:-0}"
+    cat "$0.answer"
+    echo "no answer" >&2
+    ! grep -q error "$0.answer"
+    exit
+fi
+"#;
 
 fn write_fake_wrapper(dir: &Path) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let script = dir.join("fake-passless");
-    std::fs::write(
+    write_script(
         &script,
-        format!(
-            "#!/bin/sh\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
+        &format!(
+            "#!/bin/sh\n{FAKE_SYNC}export RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
              --exact --nocapture --quiet --test-threads=1\n",
             exe.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     script
 }
 
@@ -271,11 +303,17 @@ impl Gateway {
                 pass_env: options.pass_env,
             },
             handles: options.handles,
+            peers: None,
+            drain: None,
+            cut: Arc::default(),
+            tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: options.server,
             idle_timeout: options.idle_timeout,
             max_sessions_per_token: options.max_sessions_per_token,
             max_sessions: options.max_sessions,
+            connections: options.connections,
+            lookups: options.lookups,
             allowlists: options.allowlists,
             allowed_origins: options.allowed_origins,
             trusted_proxies: options.trusted_proxies,
@@ -292,6 +330,7 @@ impl Gateway {
         tokio::spawn(metrics::serve(
             metrics_listener,
             audit_log.clone(),
+            None,
             Daemon::new(dir.path().join("admin.sock")),
             options.max_sessions,
         ));
@@ -311,13 +350,15 @@ impl Gateway {
             carol,
             shutdown: Some(tx),
             task: Some(task),
-            _dir: dir,
+            dir,
         }
     }
 
-    async fn stop(mut self) {
+    /// Returns the directory of its files.
+    async fn stop(mut self) -> tempfile::TempDir {
         let _ = self.shutdown.take().unwrap().send(());
         self.task.take().unwrap().await.unwrap().unwrap();
+        self.dir
     }
 
     async fn post(&self, token: Option<&str>, session: Option<&str>, body: &Value) -> Reply {
@@ -717,6 +758,22 @@ async fn bridges_a_session_and_enforces_the_allowlist() {
     gateway.stop().await;
 }
 
+/// It would stay in memory until the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_id_is_refused() {
+    let gateway = Gateway::start(Options::default()).await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    for (length, status) in [(1024, 200), (1025, 400)] {
+        let id = "x".repeat(length);
+        let ping = json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        let reply = gateway
+            .post(Some(&gateway.alice), Some(&session), &ping)
+            .await;
+        assert_eq!(reply.status, status, "{length}");
+    }
+    gateway.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn forwards_only_the_methods_a_tool_client_needs() {
     let gateway = Gateway::start(Options::default()).await;
@@ -1104,7 +1161,8 @@ async fn wrapper_exit_ends_the_session() {
             &call(2, "fake_exit", json!({})),
         )
         .await;
-    assert_eq!(exiting.status, 404);
+    assert_eq!(exiting.status, 200);
+    assert!(exiting.text().contains("the result is unknown"));
     assert!(wait_gone(pid, Duration::from_secs(5)).await);
     let after = gateway
         .post(Some(&gateway.alice), Some(&session), &tools_list(3))
@@ -1335,6 +1393,35 @@ async fn refuses_local_and_non_http_navigation_urls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_site_is_refused_without_room_to_look_it_up() {
+    let gateway = Gateway::start(Options {
+        lookups: share::Limits {
+            all: 1,
+            per_user: 0,
+        },
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let navigate = async |id: u64, url: &str| {
+        let navigate = call(id, "browser_navigate", json!({ "url": url }));
+        let reply = gateway.post(Some(&gateway.alice), Some(&session), &navigate);
+        reply.await.json()
+    };
+    let refused = navigate(2, "https://a.example/").await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("too many sites are being looked up"));
+    // An address needs no lookup.
+    let allowed = navigate(3, PUBLIC_URL).await;
+    assert!(allowed["error"].is_null(), "{allowed}");
+    let lines = gateway.audit_lines();
+    let refusal = lines.iter().find(|line| line["event"] == "refusal");
+    assert_eq!(refusal.unwrap()["outcome"], "lookup_limit");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn validates_origin() {
     let gateway = Gateway::start(Options {
         allowed_origins: vec!["https://claude.ai".to_string()],
@@ -1416,7 +1503,7 @@ async fn handles_protocol_versions_like_an_http_client() {
             &["MCP-Protocol-Version: 2025-06-18"],
         )
         .await;
-    assert_eq!(init.status, 200);
+    assert_eq!(init.status, 200, "{}", init.text());
     assert_eq!(init.json()["result"]["protocolVersion"], "2025-06-18");
     let session = init.header("mcp-session-id").unwrap().to_string();
     let with = |version: &'static str| [version];
@@ -1760,10 +1847,18 @@ impl Idp {
                     json!({ "keys": [{ "kty": "unknown" }, served.jwk()] })
                 }
                 .to_string();
+                // Keys as the API of Kubernetes serves them.
+                let (status, kind) = if !request.contains("GET /idp/keys") {
+                    ("200 OK", "application/json")
+                } else if request.contains("application/jwk-set+json") {
+                    ("200 OK", "application/jwk-set+json")
+                } else {
+                    ("406 Not Acceptable", "text/plain")
+                };
                 let _ = stream
                     .write_all(
                         format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                            "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\n\
                              content-length: {}\r\nconnection: close\r\n\r\n{body}",
                             body.len()
                         )
@@ -1795,8 +1890,11 @@ impl Idp {
             name: "idp".into(),
             issuer: self.issuer.clone(),
             audiences: vec!["mcp-gateway".into()],
+            sole_audience: false,
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: None,
+            resource: None,
+            advertised_scopes: Vec::new(),
             unlock_store: false,
             users: vec![user("alice-id", "alice"), user("bob-id", "bob")],
             rules: Vec::new(),
@@ -1887,6 +1985,340 @@ async fn access_tokens_select_the_users_profile_and_keep_the_session() {
     gateway.stop().await;
 }
 
+/// `idp` as the only provider, with `more` settings.
+fn oidc_with(idp: &Idp, more: &str) -> Oidc {
+    let settings = format!(
+        "name = \"idp\"\nissuer = \"{}\"\nrequired_scopes = [\"mcp_passless\", \"mcp_browser\"]\n{more}\n\
+         [[users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n",
+        idp.issuer
+    );
+    Oidc::new(vec![toml::from_str(&settings).unwrap()]).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_a_token_is_told_where_to_get_one() {
+    const PATH: &str = "/.well-known/oauth-protected-resource/raa/mcp";
+    let idp = Idp::start().await;
+    let audiences = "audiences = [\"mcp-gateway\"]";
+    let start = |more: String| {
+        let options = Options {
+            oidc: oidc_with(&idp, &more),
+            ..Options::default()
+        };
+        Gateway::start(options)
+    };
+    let both = "mcp_passless mcp_browser";
+    let requests = [
+        (None, 401, None),
+        (Some("wrong".to_string()), 401, None),
+        (
+            Some(idp.token("alice-id", json!({ "exp": 1 }))),
+            401,
+            Some("invalid_token"),
+        ),
+        (
+            Some(idp.token("alice-id", json!({}))),
+            403,
+            Some("insufficient_scope"),
+        ),
+        // A new token would change nothing.
+        (
+            Some(idp.token("eve-id", json!({ "scope": both }))),
+            403,
+            None,
+        ),
+    ];
+
+    let gateway = start(format!(
+        "{audiences}\nresource = \"https://raa.example/raa/mcp\""
+    ))
+    .await;
+    let metadata = http(gateway.addr, "GET", PATH, &[], None).await;
+    assert_eq!(metadata.status, 200);
+    assert_eq!(metadata.header("content-type"), Some("application/json"));
+    assert_eq!(
+        metadata.json(),
+        json!({
+            "resource": "https://raa.example/raa/mcp",
+            "authorization_servers": [idp.issuer],
+            "scopes_supported": ["mcp_passless", "mcp_browser"],
+            "bearer_methods_supported": ["header"],
+            "resource_name": "Passless",
+        })
+    );
+    for other in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-protected-resource/raa/mcp/x",
+    ] {
+        let reply = http(gateway.addr, "GET", other, &[], None).await;
+        assert_eq!(reply.status, 404, "{other}");
+    }
+    let where_to = format!("resource_metadata=\"https://raa.example{PATH}\", scope=\"{both}\"");
+    for (token, status, error) in &requests {
+        let reply = gateway.post(token.as_deref(), None, &initialize(1)).await;
+        assert_eq!(reply.status, *status, "{error:?}");
+        let expected = match (status, error) {
+            (_, Some(error)) => Some(format!("Bearer error=\"{error}\", {where_to}")),
+            (401, None) => Some(format!("Bearer {where_to}")),
+            _ => None,
+        };
+        assert_eq!(reply.header("www-authenticate"), expected.as_deref());
+    }
+    let (_, _, info) = gateway
+        .initialize(&idp.token("alice-id", json!({ "scope": both })))
+        .await;
+    assert_eq!(info["principal"], "oidc:idp:alice-id");
+    gateway.stop().await;
+
+    // Clients ask for the scope by another name than the token then has.
+    let gateway = start(format!(
+        "{audiences}\nresource = \"https://raa.example/raa/mcp\"\nadvertised_scopes = [\"api://mcp/all\"]"
+    ))
+    .await;
+    let metadata = http(gateway.addr, "GET", PATH, &[], None).await;
+    assert_eq!(
+        metadata.json()["scopes_supported"],
+        json!(["api://mcp/all"])
+    );
+    let reply = gateway.post(None, None, &initialize(1)).await;
+    let challenge = reply.header("www-authenticate").unwrap();
+    assert!(
+        challenge.ends_with(", scope=\"api://mcp/all\""),
+        "{challenge}"
+    );
+    gateway
+        .initialize(&idp.token("alice-id", json!({ "scope": both })))
+        .await;
+    gateway.stop().await;
+
+    // Without `resource` nothing is advertised, as before.
+    let gateway = start(audiences.to_string()).await;
+    assert_eq!(http(gateway.addr, "GET", PATH, &[], None).await.status, 404);
+    for (token, status, error) in &requests {
+        let reply = gateway.post(token.as_deref(), None, &initialize(1)).await;
+        assert_eq!(reply.status, *status);
+        let expected = match (status, error) {
+            (_, Some(error)) => Some(format!("Bearer error=\"{error}\"")),
+            (401, None) => Some("Bearer".to_string()),
+            _ => None,
+        };
+        assert_eq!(reply.header("www-authenticate"), expected.as_deref());
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_others_could_send_too_is_refused() {
+    let idp = Idp::start().await;
+    let scope = "mcp_passless mcp_browser";
+    let token = |aud: Value| idp.token("alice-id", json!({ "aud": aud, "scope": scope }));
+    let outcome = |gateway: &Gateway| gateway.audit_lines().last().unwrap()["outcome"].clone();
+    let shared = json!(["mcp-gateway", "grafana"]);
+
+    let sole = "audiences = [\"mcp-gateway\"]\nsole_audience = true";
+    let gateway = Gateway::start(Options {
+        oidc: oidc_with(&idp, sole),
+        ..Options::default()
+    })
+    .await;
+    for ours in [json!("mcp-gateway"), json!(["mcp-gateway"])] {
+        let (session, _, _) = gateway.initialize(&token(ours)).await;
+        // On every request, not only on the first.
+        let reply = gateway
+            .post(Some(&token(shared.clone())), Some(&session), &tools_list(2))
+            .await;
+        assert_eq!(reply.status, 401);
+    }
+    for (aud, expected) in [
+        (shared.clone(), "other_audience"),
+        (json!(["grafana", "mcp-gateway"]), "other_audience"),
+        (json!("grafana"), "wrong_audience"),
+        (json!(["grafana"]), "wrong_audience"),
+        (json!("mcp-gateway grafana"), "wrong_audience"),
+        (json!([]), "wrong_audience"),
+        (json!(null), "missing_claim"),
+    ] {
+        let reply = gateway
+            .post(Some(&token(aud.clone())), None, &initialize(1))
+            .await;
+        assert_eq!(reply.status, 401, "{aud}");
+        assert_eq!(outcome(&gateway), expected, "{aud}");
+    }
+    gateway.stop().await;
+
+    // Without it, one of the audiences is enough, as before.
+    let gateway = Gateway::start(Options {
+        oidc: oidc_with(&idp, "audiences = [\"mcp-gateway\"]"),
+        ..Options::default()
+    })
+    .await;
+    gateway.initialize(&token(shared)).await;
+    gateway.stop().await;
+}
+
+/// The configuration of docs/raa/oidc.md, "Workloads", with claims as in the documentation of each platform.
+#[tokio::test(flavor = "multi_thread")]
+async fn workloads_connect_with_the_tokens_of_their_platform() {
+    let (cluster, github) = (Idp::start().await, Idp::start().await);
+    let settings = |name: &str, idp: &Idp, claims: &str, profile: &str| {
+        let settings = format!(
+            "name = \"{name}\"\nissuer = \"{}\"\naudiences = [\"raa\"]\nsole_audience = true\n\
+             [[rules]]\nclaims = {{ {claims} }}\nprofile = \"{profile}\"\nshared = true\n",
+            idp.issuer
+        );
+        toml::from_str(&settings).unwrap()
+    };
+    let namespace = "\"/kubernetes.io/namespace\" = \"agents\"";
+    let main = "repository_id = \"74\", ref = \"refs/heads/main\", event_name = \"push\"";
+    let gateway = Gateway::start(Options {
+        oidc: Oidc::new(vec![
+            settings("cluster", &cluster, namespace, "team"),
+            settings("github", &github, main, "guests"),
+        ])
+        .unwrap(),
+        ..Options::default()
+    })
+    .await;
+    let pod = |namespace: &str, aud: Value| {
+        let claims = json!({ "aud": aud, "scope": null, "kubernetes.io": {
+            "namespace": namespace, "pod": { "name": "agent" }, "serviceaccount": { "name": "claude" } } });
+        cluster.token(&format!("system:serviceaccount:{namespace}:claude"), claims)
+    };
+    let job = |repository_id: &str, git_ref: &str, event: &str, aud: &str| {
+        let claims = json!({ "aud": aud, "scope": null, "repository": "octo-org/octo-repo",
+            "repository_id": repository_id, "ref": git_ref, "event_name": event });
+        github.token(&format!("repo:octo-org/octo-repo:ref:{git_ref}"), claims)
+    };
+
+    for (token, principal, profile) in [
+        (
+            pod("agents", json!(["raa"])),
+            "oidc:cluster:system:serviceaccount:agents:claude",
+            "team",
+        ),
+        (
+            job("74", "refs/heads/main", "push", "raa"),
+            "oidc:github:repo:octo-org/octo-repo:ref:refs/heads/main",
+            "guests",
+        ),
+    ] {
+        let (_, _, info) = gateway.initialize(&token).await;
+        assert_eq!(info["principal"], principal);
+        assert_eq!(
+            info["argv"],
+            format!("agent mcp playwright --profile {profile}")
+        );
+    }
+    for (token, status, outcome) in [
+        (pod("default", json!(["raa"])), 403, "unassigned_subject"),
+        // What a pod has for the cluster's API, and one for both.
+        (
+            pod("agents", json!([cluster.issuer])),
+            401,
+            "wrong_audience",
+        ),
+        (
+            pod("agents", json!(["raa", cluster.issuer])),
+            401,
+            "other_audience",
+        ),
+        (
+            job("75", "refs/heads/main", "push", "raa"),
+            403,
+            "unassigned_subject",
+        ),
+        (
+            job("74", "refs/pull/1/merge", "pull_request", "raa"),
+            403,
+            "unassigned_subject",
+        ),
+        // Started by a stranger, with the `ref` of the default branch.
+        (
+            job("74", "refs/heads/main", "pull_request_target", "raa"),
+            403,
+            "unassigned_subject",
+        ),
+        // GitHub's default audience.
+        (
+            job(
+                "74",
+                "refs/heads/main",
+                "push",
+                "https://github.com/octo-org",
+            ),
+            401,
+            "wrong_audience",
+        ),
+    ] {
+        let reply = gateway.post(Some(&token), None, &initialize(1)).await;
+        assert_eq!(reply.status, status, "{outcome}");
+        assert_eq!(gateway.audit_lines().last().unwrap()["outcome"], outcome);
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_provider_cannot_speak_for_another() {
+    let (first, second) = (Idp::start().await, Idp::start().await);
+    // Nobody answers at the address of the third.
+    let (_closed, gone) = closed();
+    let settings = |name: &str, issuer: &str, profile: &str| {
+        let settings = format!(
+            "name = \"{name}\"\nissuer = \"{issuer}\"\naudiences = [\"mcp-gateway\"]\n\
+             required_scopes = [\"mcp_passless\"]\n\
+             [[users]]\nsubject = \"same-id\"\nprofile = \"{profile}\"\n"
+        );
+        toml::from_str(&settings).unwrap()
+    };
+    let gateway = Gateway::start(Options {
+        oidc: Oidc::new(vec![
+            settings("gone", &gone, "carol"),
+            settings("first", &first.issuer, "alice"),
+            settings("second", &second.issuer, "bob"),
+        ])
+        .unwrap(),
+        ..Options::default()
+    })
+    .await;
+    let outcome = || gateway.audit_lines().last().unwrap()["outcome"].clone();
+
+    // The same subject at two providers: two users, though the third provider is down.
+    let (a, b) = (
+        first.token("same-id", json!({})),
+        second.token("same-id", json!({})),
+    );
+    let (session_a, _, info_a) = gateway.initialize(&a).await;
+    let (session_b, _, info_b) = gateway.initialize(&b).await;
+    assert_eq!(info_a["principal"], "oidc:first:same-id");
+    assert_eq!(info_b["principal"], "oidc:second:same-id");
+    assert_ne!(info_a["argv"], info_b["argv"]);
+    for (token, session, status) in [
+        (&a, &session_a, 200),
+        (&b, &session_b, 200),
+        (&a, &session_b, 404),
+        (&b, &session_a, 404),
+    ] {
+        let reply = gateway
+            .post(Some(token), Some(session), &tools_list(2))
+            .await;
+        assert_eq!(reply.status, status);
+    }
+    let down = first.token("same-id", json!({ "iss": gone }));
+    let reply = gateway.post(Some(&down), None, &initialize(1)).await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(outcome(), "issuer_unavailable");
+
+    // Signed by the second in the name of the first, whose key has the same ID.
+    let forged = second.token("same-id", json!({ "iss": first.issuer }));
+    for session in [None, Some(session_a.as_str())] {
+        let reply = gateway.post(Some(&forged), session, &tools_list(3)).await;
+        assert_eq!(reply.status, 401);
+        assert_eq!(outcome(), "bad_signature");
+    }
+    gateway.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn claim_rules_share_a_profile_but_not_a_session() {
     let idp = Idp::start().await;
@@ -1965,8 +2397,11 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
             name: "idp".into(),
             issuer: idp.issuer.clone(),
             audiences: vec!["mcp-gateway".into()],
+            sole_audience: false,
             required_scopes: vec!["mcp_passless".into()],
             jwks_url: None,
+            resource: None,
+            advertised_scopes: Vec::new(),
             users: vec![
                 user("alice-id", "alice"),
                 user("mallory-id", "mallory"),
@@ -2311,20 +2746,29 @@ async fn counts_are_written_before_the_sessions_end_at_shutdown() {
     assert!(counted.unwrap() < ended.unwrap(), "{audit:?}");
 }
 
+/// The URL of a port where nobody listens. No other test gets it while the socket is there.
+fn closed() -> (TcpSocket, String) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    (socket, url)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_identity_provider_fails_closed() {
     let idp = Idp::start().await;
     let token = idp.token("alice-id", json!({}));
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let (_closed, nobody) = closed();
     let gateway = Gateway::start(Options {
         oidc: Oidc::new(vec![IssuerSettings {
             name: "idp".into(),
             issuer: idp.issuer.clone(),
             audiences: vec!["mcp-gateway".into()],
+            sole_audience: false,
             required_scopes: Vec::new(),
-            jwks_url: Some(format!("http://127.0.0.1:{port}/keys")),
+            jwks_url: Some(format!("{nobody}/keys")),
+            resource: None,
+            advertised_scopes: Vec::new(),
             unlock_store: false,
             users: Vec::new(),
             rules: Vec::new(),
@@ -2387,6 +2831,140 @@ async fn a_client_that_disconnects_does_not_waste_the_key_fetch() {
     gateway.initialize(&idp.token("alice-id", json!({}))).await;
     assert_eq!(idp.fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
     gateway.stop().await;
+}
+
+/// New keys are fetched every 10 seconds at most.
+async fn wait_for_the_next_fetch(idp: &Idp, delay: u64) {
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    idp.delay.store(delay, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_though_its_client_is_gone_before_the_token_is_checked() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        ..Options::default()
+    })
+    .await;
+    let (session, pid, _) = gateway.initialize(&idp.token("alice-id", json!({}))).await;
+    *idp.key.lock().unwrap() = ("key-2".into(), new_key());
+    wait_for_the_next_fetch(&idp, 1000).await;
+    let token = idp.token("alice-id", json!({}));
+    let headers = format!("Mcp-Session-Id: {session}\r\n");
+    send_and_leave(&gateway, "DELETE", &token, &headers, "").await;
+    assert!(!process_gone(pid));
+    assert!(wait_gone(pid, Duration::from_secs(10)).await);
+    let gone = gateway
+        .post(Some(&token), Some(&session), &tools_list(2))
+        .await;
+    assert_eq!(gone.status, 404);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_key_does_not_wait_long_for_a_slow_provider() {
+    let idp = Idp::start().await;
+    let mut gateway = Gateway::start(Options {
+        oidc: oidc_with(
+            &idp,
+            "audiences = [\"mcp-gateway\"]\nresource = \"https://raa.example/mcp\"",
+        ),
+        ..Options::default()
+    })
+    .await;
+    let scope = json!({ "scope": "mcp_passless mcp_browser" });
+    gateway
+        .initialize(&idp.token("alice-id", scope.clone()))
+        .await;
+    wait_for_the_next_fetch(&idp, 4500).await;
+    *idp.key.lock().unwrap() = ("key-2".into(), new_key());
+    let token = idp.token("alice-id", scope);
+    let started = std::time::Instant::now();
+    let refused = gateway.post(Some(&token), None, &initialize(1)).await;
+    // Not 401: the client would drop its login. Nor is it told to sign in.
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.header("www-authenticate"), None);
+    let took = started.elapsed();
+    assert!(took > Duration::from_millis(1900), "{took:?}");
+    assert!(took < Duration::from_millis(4000), "{took:?}");
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    gateway.initialize(&token).await;
+    // Now the provider has answered.
+    let made_up = idp.sign("nope", &new_key(), "alice-id", json!({}));
+    let refused = gateway.post(Some(&made_up), None, &initialize(1)).await;
+    assert_eq!(refused.status, 401);
+    let challenge = refused.header("www-authenticate").unwrap();
+    assert!(
+        challenge.starts_with("Bearer error=\"invalid_token\", resource_metadata="),
+        "{challenge}"
+    );
+    let _ = gateway.shutdown.take().unwrap().send(());
+    gateway.task.take().unwrap().await.unwrap().unwrap();
+    let audit = gateway.audit_lines();
+    let refused = audit.iter().filter(|line| line["event"] == "auth_failure");
+    let outcomes: Vec<_> = refused.map(|line| &line["outcome"]).collect();
+    assert_eq!(outcomes, ["issuer_unavailable", "unknown_key"]);
+}
+
+/// Anyone can send tokens with made-up key IDs. Those with a key that is known, or a static token, are served
+/// meanwhile, however slow the provider is.
+async fn made_up_key_ids_keep_nobody_out(keys_are_known: bool) {
+    let idp = Idp::start().await;
+    if !keys_are_known {
+        idp.delay.store(4500, std::sync::atomic::Ordering::SeqCst);
+    }
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        ..Options::default()
+    })
+    .await;
+    let mut tokens = vec![gateway.alice.clone()];
+    if keys_are_known {
+        let token = idp.token("alice-id", json!({}));
+        gateway.initialize(&token).await;
+        tokens.push(token);
+        wait_for_the_next_fetch(&idp, 4500).await;
+    }
+    let (addr, idp) = (gateway.addr, idp.clone());
+    let flood = tokio::spawn(async move {
+        let mut answers = tokio::task::JoinSet::new();
+        let key = new_key();
+        for n in 0..200 {
+            let token = idp.sign(&format!("made-up-{n}"), &key, "alice-id", json!({}));
+            answers.spawn(async move {
+                let headers = [format!("Authorization: Bearer {token}")];
+                http(addr, "POST", "/mcp", &headers, Some(&initialize(1)))
+                    .await
+                    .status
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        answers.join_all().await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut refused = 0;
+    for n in 0..100 {
+        let token = &tokens[n % tokens.len()];
+        // Accepted, but without a session.
+        let asked = gateway.post(Some(token), None, &tools_list(1)).await;
+        refused += usize::from(asked.status != 400);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(refused, 0);
+    let answers = flood.await.unwrap();
+    assert!(answers.contains(&503), "{answers:?}");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn made_up_key_ids_keep_nobody_out_while_new_keys_are_fetched() {
+    made_up_key_ids_keep_nobody_out(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn made_up_key_ids_keep_nobody_out_before_there_are_keys() {
+    made_up_key_ids_keep_nobody_out(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2649,7 +3227,6 @@ async fn a_request_does_not_wait_for_the_end_of_a_revoked_session() {
             gateway
                 .post(Some(&gateway.alice), Some(&session), &hang)
                 .await
-                .status
         })
     };
     // By then the wrapper hangs, and only a signal after the grace of 2 seconds ends it.
@@ -2663,7 +3240,10 @@ async fn a_request_does_not_wait_for_the_end_of_a_revoked_session() {
     assert_eq!(foreign.status, 404);
     assert!(took < Duration::from_secs(1), "{took:?}");
     assert!(wait_gone(pid, Duration::from_secs(10)).await);
-    assert_eq!(hanging.await.unwrap(), 404);
+    // It had begun: its result is unknown, and that is all the client learns.
+    let hanging = hanging.await.unwrap();
+    assert_eq!(hanging.status, 200);
+    assert!(hanging.text().contains("the result is unknown"));
     Arc::into_inner(gateway).unwrap().stop().await;
 }
 
@@ -2739,5 +3319,1287 @@ async fn an_edited_token_does_not_reach_its_old_session() {
         assert_eq!(info["argv"], argv);
         assert!(process_gone(pid));
     }
+    gateway.stop().await;
+}
+
+/// Connections that say nothing take no place from a tool call, nor from new requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_idle_connections_does_not_cut_a_tool_call() {
+    let gateway = Gateway::start(Options {
+        allowlists: with_fake_tools(),
+        connections: Limits::new(16),
+        ..Options::default()
+    })
+    .await;
+    let (session, pid, _) = gateway.initialize(&gateway.alice).await;
+    let hang = call(2, "fake_hang", json!({})).to_string();
+    let mut calling = TcpStream::connect(gateway.addr).await.unwrap();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {session}\r\n\
+         Content-Length: {}\r\n\r\n{hang}",
+        gateway.alice,
+        hang.len()
+    );
+    calling.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut idle = Vec::new();
+    for _ in 0..40 {
+        idle.push(TcpStream::connect(gateway.addr).await.unwrap());
+    }
+    let health = gateway.request("HEALTH", None, None, None).await;
+    assert_eq!(health.status, 200);
+    gateway.initialize(&gateway.bob).await;
+    let answer = tokio::time::timeout(Duration::from_millis(100), calling.read_u8()).await;
+    assert!(answer.is_err(), "the call goes on: {answer:?}");
+    revoke(&gateway.tokens, "alice");
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(15), calling.read_to_string(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(answer.contains("the result is unknown"), "{answer}");
+    assert!(process_gone(pid));
+    gateway.stop().await;
+}
+
+/// The head of a request for `length` bytes, of which none are sent.
+async fn announce(gateway: &Gateway, token: &str, length: usize) -> TcpStream {
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: {length}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+async fn answer_now(mut stream: TcpStream) -> String {
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut answer))
+        .await
+        .expect("an answer without the body")
+        .unwrap();
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_does_not_wait_for_the_body() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        backoff: BackoffConfig {
+            after: 2,
+            initial: Duration::from_secs(60),
+            ..fast_backoff()
+        },
+        ..Options::default()
+    })
+    .await;
+    let expired = idp.token("alice-id", json!({ "exp": 1 }));
+    let stranger = idp.token("mallory-id", json!({}));
+    for (token, status) in [
+        (expired.as_str(), 401),
+        (stranger.as_str(), 403),
+        ("wrong", 401),
+        ("wrong", 401),
+        ("wrong", 429),
+    ] {
+        let answer = answer_now(announce(&gateway, token, 1000).await).await;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{answer}"
+        );
+    }
+    let outcomes: Vec<_> = gateway
+        .audit_lines()
+        .iter()
+        .map(|line| line["outcome"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            "expired_token",
+            "unassigned_subject",
+            "unauthorized",
+            "unauthorized",
+            "blocked",
+            "throttled"
+        ]
+    );
+    gateway.stop().await;
+}
+
+/// Each user has a share of the memory for requests. A body counts as it arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn bodies_have_a_limit_for_each_user_and_for_all() {
+    const LARGEST: usize = 4 * 1024 * 1024;
+    // What each request counts with besides its body, if its headers are that small.
+    const BESIDES: usize = 16 * 1024 + 1000;
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc(),
+        ..Options::default()
+    })
+    .await;
+    let too_large = answer_now(announce(&gateway, &gateway.alice, LARGEST + 1).await).await;
+    assert!(too_large.starts_with("HTTP/1.1 413 "), "{too_large}");
+    // A body that is only announced takes nothing.
+    let mut announced = Vec::new();
+    for _ in 0..2 {
+        announced.push(announce(&gateway, &gateway.alice, LARGEST).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gateway.initialize(&gateway.alice).await;
+    let begin = async |(token, sent): &(&str, usize)| {
+        let mut stream = announce(&gateway, token, LARGEST).await;
+        stream.write_all(&vec![b' '; *sent]).await.unwrap();
+        stream
+    };
+    // So much that all four of them just have room.
+    let mut bodies = vec![(gateway.alice.as_str(), LARGEST - 2 * BESIDES); 2];
+    let mut sent = Vec::new();
+    for body in &bodies {
+        sent.push(begin(body).await);
+    }
+    let small = call_of(200, "browser_click");
+    let ask = || gateway.post(Some(&gateway.alice), None, &small);
+    let refused = busy(ask, &mut sent, async |n| begin(&bodies[n]).await).await;
+    assert!(refused.contains("of this user"), "{refused}");
+    gateway.initialize(&gateway.bob).await;
+    // The others together.
+    let (alice, bob) = (
+        idp.token("alice-id", json!({})),
+        idp.token("bob-id", json!({})),
+    );
+    for token in [&gateway.bob, &alice, &bob] {
+        bodies.extend([(token.as_str(), LARGEST - BESIDES); 2]);
+    }
+    for body in &bodies[2..] {
+        sent.push(begin(body).await);
+    }
+    let ask = || gateway.post(Some(&gateway.carol), None, &small);
+    let full = busy(ask, &mut sent, async |n| begin(&bodies[n]).await).await;
+    assert!(full.contains("on this gateway"), "{full}");
+    // Whoever goes away frees it.
+    drop((announced, sent));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gateway.initialize(&gateway.alice).await;
+    gateway.initialize(&gateway.carol).await;
+    gateway.stop().await;
+}
+
+/// A tool call of `length` bytes.
+fn call_of(length: usize, tool: &str) -> Value {
+    let empty = call(1, tool, json!({ "text": "" })).to_string().len();
+    call(1, tool, json!({ "text": "x".repeat(length - empty) }))
+}
+
+/// Send a request without waiting for its answer.
+async fn send(gateway: &Gateway, token: &str, session: &str, body: &Value) -> TcpStream {
+    let body = body.to_string();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {session}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// The answer to `ask`, a request without a session, once the bodies in `sent` leave no room for it. Nothing shows
+/// when they are counted. Until then `ask` can take the room that one of them still needs: that one is refused, and
+/// sent `again`.
+async fn busy(
+    ask: impl AsyncFn() -> Reply,
+    sent: &mut [TcpStream],
+    again: impl AsyncFn(usize) -> TcpStream,
+) -> String {
+    for _ in 0..100 {
+        let reply = ask().await;
+        if reply.status == 503 {
+            assert_eq!(reply.header("retry-after"), Some("5"));
+            return reply.text();
+        }
+        assert_eq!(reply.status, 400, "{}", reply.text());
+        for (n, stream) in sent.iter_mut().enumerate() {
+            if stream.try_read(&mut [0]).is_ok() {
+                *stream = again(n).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("there is still room");
+}
+
+/// A call that hangs in the browser does not take the room of others, but those that wait behind it do, also when the
+/// clients that sent them have gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn bodies_count_until_the_mcp_server_has_them() {
+    let gateway = Gateway::start(Options {
+        allowlists: with_fake_tools(),
+        max_sessions_per_token: 2,
+        ..Options::default()
+    })
+    .await;
+    const LARGE: usize = 4_000_000;
+    let large = call_of(LARGE, "fake_hang");
+    let log = gateway.dir.path().join("fake-passless.log");
+    let begun = || std::fs::read_to_string(&log).unwrap_or_default();
+    let (mut calls, mut pids, mut sessions) = (Vec::new(), Vec::new(), Vec::new());
+    for n in 1..=2 {
+        let (session, pid, _) = gateway.initialize(&gateway.alice).await;
+        calls.push(send(&gateway, &gateway.alice, &session, &large).await);
+        for _ in 0..600 {
+            if begun().lines().count() == n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        pids.push(pid);
+        sessions.push(session);
+    }
+    assert_eq!(begun(), "fake_hang\nfake_hang\n");
+    for session in &sessions {
+        calls.push(send(&gateway, &gateway.alice, session, &large).await);
+    }
+    // Until they have arrived.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for call in &calls {
+        assert!(call.try_read(&mut [0]).is_err(), "answered");
+    }
+    drop(calls);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Each also counts with 16 KiB and its headers, the first two only with that.
+    let room = 8 * 1024 * 1024 - 2 * LARGE - 5 * 16 * 1024;
+    for (length, status) in [(room, 503), (room - 3000, 400)] {
+        let request = call_of(length, "browser_click");
+        let reply = gateway.post(Some(&gateway.alice), None, &request).await;
+        assert_eq!(reply.status, status, "{}", reply.text());
+    }
+    revoke(&gateway.tokens, "alice");
+    gateway.stop().await;
+    assert!(pids.into_iter().all(process_gone));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_that_a_user_queues_up_do_not_keep_others_out() {
+    let gateway = Gateway::start(Options {
+        allowlists: with_fake_tools(),
+        connections: Limits::new(16),
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let hang = call(2, "fake_hang", json!({}));
+    let mut calls = Vec::new();
+    // As many as the gateway serves at once.
+    for _ in 0..14 {
+        calls.push(send(&gateway, &gateway.alice, &session, &hang).await);
+    }
+    // The user's share is taken when the other half is refused.
+    let mut refused = 0;
+    for _ in 0..200 {
+        refused += calls
+            .extract_if(.., |call| call.try_read(&mut [0]).is_ok())
+            .count();
+        if refused == 7 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(refused, 7);
+    let refused = gateway
+        .post(Some(&gateway.alice), Some(&session), &tools_list(3))
+        .await;
+    assert_eq!(refused.status, 503);
+    assert!(
+        refused.text().contains("of this user"),
+        "{}",
+        refused.text()
+    );
+    gateway.initialize(&gateway.bob).await;
+    // They can still end their session.
+    let ended = gateway
+        .request("DELETE", Some(&gateway.alice), Some(&session), None)
+        .await;
+    assert_eq!(ended.status, 204);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    gateway.initialize(&gateway.alice).await;
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_whose_clients_are_gone_do_not_shut_their_user_out() {
+    let gateway = Gateway::start(Options {
+        allowlists: with_fake_tools(),
+        connections: Limits::new(16),
+        max_sessions_per_token: 2,
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let hang = call(2, "fake_hang", json!({}));
+    let mut calls = Vec::new();
+    for _ in 0..14 {
+        calls.push(send(&gateway, &gateway.alice, &session, &hang).await);
+    }
+    // Half of them are refused, and those that are not wait.
+    let mut waiting = Vec::new();
+    for mut call in calls {
+        let mut answer = String::new();
+        let answered = call.read_to_string(&mut answer);
+        match tokio::time::timeout(Duration::from_secs(1), answered).await {
+            Ok(_) => assert!(answer.contains("of this user"), "{answer}"),
+            Err(_) => waiting.push(call),
+        }
+    }
+    assert_eq!(waiting.len(), 7);
+    drop(waiting);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let called = gateway
+        .post(
+            Some(&gateway.alice),
+            Some(&session),
+            &call(3, "browser_click", json!({})),
+        )
+        .await;
+    assert_eq!(called.status, 200);
+    gateway.stop().await;
+}
+
+/// A request that is answered, but whose body never comes, does not keep others out.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_answer_keeps_no_place() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: oidc_with(
+            &idp,
+            "audiences = [\"mcp-gateway\"]\nresource = \"https://raa.example/mcp\"",
+        ),
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let alice = format!("Authorization: Bearer {}", gateway.alice);
+    let with_session =
+        |id: &str| format!("DELETE /mcp HTTP/1.1\r\n{alice}\r\nMcp-Session-Id: {id}");
+    let delete = with_session(&"x".repeat(22));
+    let heads = [
+        delete.clone(),
+        format!("DELETE /mcp HTTP/1.1\r\n{alice}"),
+        // Without a token: wrong ones would lock this address out.
+        "DELETE /mcp HTTP/1.1".to_string(),
+        "GET /mcp HTTP/1.1".to_string(),
+        "PUT /mcp HTTP/1.1".to_string(),
+        "GET /healthz HTTP/1.1".to_string(),
+        "GET /.well-known/oauth-protected-resource/mcp HTTP/1.1".to_string(),
+        "POST /other HTTP/1.1".to_string(),
+        "POST /mcp HTTP/1.1\r\nOrigin: https://other.example".to_string(),
+        // Too large, and after some of them over the user's share.
+        format!("POST /mcp HTTP/1.1\r\n{alice}"),
+    ];
+    for head in heads {
+        let mut open = Vec::new();
+        for _ in 0..60 {
+            let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+            let request = format!("{head}\r\nHost: x\r\nContent-Length: 5000000\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            open.push(stream);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let asked = gateway.post(Some(&gateway.bob), None, &tools_list(1)).await;
+        assert_eq!(asked.status, 400, "{head}: {}", asked.text());
+    }
+    // The client keeps its side open.
+    let mut open = Vec::new();
+    let mut ask = async |head: &str, body: &str| {
+        let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+        let request = format!("{head}\r\nHost: x\r\n{body}");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        let read = stream.read_to_string(&mut answer);
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        read.expect("an answer without the body").unwrap();
+        open.push(stream);
+        answer
+    };
+    // An accepted one gives back its share with the answer: a user may send 8 at once.
+    for _ in 0..20 {
+        let gone = ask(&delete, "Content-Length: 1000\r\n\r\n").await;
+        assert!(gone.starts_with("HTTP/1.1 404 "), "{gone}");
+    }
+    // An empty body is none.
+    let chunked = "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let ended = ask(&with_session(&session), chunked).await;
+    assert!(ended.starts_with("HTTP/1.1 204 "), "{ended}");
+    gateway.stop().await;
+}
+
+/// Without a client they do not count as requests, but their headers stay in memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_whose_clients_are_gone_do_not_use_up_the_memory() {
+    let gateway = Gateway::start(Options {
+        allowlists: with_fake_tools(),
+        connections: Limits::new(16),
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let hang = call(2, "fake_hang", json!({})).to_string();
+    let request = format!(
+        "POST /mcp?{} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {session}\r\n\
+         X-Large: {}\r\nContent-Length: {}\r\n\r\n{hang}",
+        "x".repeat(50_000),
+        gateway.alice,
+        "x".repeat(250_000),
+        hang.len()
+    );
+    // 8 MiB have room for 26 of them.
+    let (mut accepted, mut refused) = (0, 0);
+    for _ in 0..8 {
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            waiting.spawn(async move {
+                let mut answer = String::new();
+                let answered = stream.read_to_string(&mut answer);
+                let answered = tokio::time::timeout(Duration::from_secs(1), answered).await;
+                answered.is_ok().then_some(answer)
+            });
+        }
+        while let Some(answer) = waiting.join_next().await {
+            match answer.unwrap() {
+                Some(answer) => {
+                    assert!(answer.contains("of this user"), "{answer}");
+                    refused += 1;
+                }
+                None => accepted += 1,
+            }
+        }
+    }
+    assert_eq!((accepted, refused), (26, 6));
+    // Their session can still be ended, and all of them with it.
+    let ended = gateway
+        .request("DELETE", Some(&gateway.alice), Some(&session), None)
+        .await;
+    assert_eq!(ended.status, 204);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    gateway.initialize(&gateway.alice).await;
+    gateway.stop().await;
+}
+
+/// Requests that are on their way when the gateway stops still get an answer, but no session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_stops_opens_no_more_sessions() {
+    let mut gateway = Gateway::start(Options::default()).await;
+    let body = initialize(1).to_string();
+    let (begun, rest) = body.split_at(body.len() - 8);
+    let mut stream = announce(&gateway, &gateway.alice, body.len()).await;
+    stream.write_all(begun.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = gateway.shutdown.take().unwrap().send(());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stream.write_all(rest.as_bytes()).await.unwrap();
+    let refused = answer_now(stream).await;
+    assert!(refused.starts_with("HTTP/1.1 503 "), "{refused}");
+    assert!(refused.contains("this gateway is stopping"), "{refused}");
+    gateway.task.take().unwrap().await.unwrap().unwrap();
+    let audit = gateway.audit_lines();
+    assert!(!audit.iter().any(|line| line["event"] == "session_start"));
+}
+
+/// The sessions still end, in the time that the container has to stop, and the client gets an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_does_not_wait_for_a_call_for_ever() {
+    let gateway = Gateway::start(Options {
+        allowlists: with_fake_tools(),
+        connections: Limits {
+            last: Duration::from_secs(1),
+            ..Limits::new(16)
+        },
+        ..Options::default()
+    })
+    .await;
+    let (session, pid, _) = gateway.initialize(&gateway.alice).await;
+    let headers = [
+        format!("Authorization: Bearer {}", gateway.alice),
+        format!("Mcp-Session-Id: {session}"),
+    ];
+    let addr = gateway.addr;
+    let calling = tokio::spawn(async move {
+        let hang = call(2, "fake_hang", json!({}));
+        http(addr, "POST", "/mcp", &headers, Some(&hang)).await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let audit = gateway.audit.clone();
+    let (started, dir) = (std::time::Instant::now(), gateway.stop().await);
+    assert!(started.elapsed() < Duration::from_secs(12), "{started:?}");
+    assert!(process_gone(pid));
+    let called = calling.await.unwrap();
+    assert_eq!(called.status, 200);
+    assert!(called.text().contains("the result is unknown"));
+    let log = std::fs::read_to_string(audit).unwrap();
+    assert!(log.contains("gateway_shutdown"), "{log}");
+    drop(dir);
+}
+
+const INFO: &str = "/sync/v1/info";
+const PASSKEYS: &str = "/sync/v1/passkeys";
+/// The ID of a passkey, and a request to store it.
+const ID: &str = "AQEBAQEBAQE";
+
+fn sync_body() -> Value {
+    json!({ "v": 1, "rp": "site.example", "key": "k", "sealed": "c2VhbGVk" })
+}
+
+fn sync_answers() -> [(&'static str, String, Value, &'static str); 4] {
+    let passkey = format!("{PASSKEYS}/{ID}");
+    let info = json!({ "version": 1, "store": "profile:alice", "key": { "id": "k", "public": "p" },
+        "counter": "clock" });
+    let list =
+        json!({ "items": [{ "id": ID, "rp": "site.example", "synced": true }], "next": null });
+    [
+        ("GET", INFO.into(), info, "ok"),
+        ("GET", PASSKEYS.into(), list, "ok"),
+        (
+            "PUT",
+            passkey.clone(),
+            json!({ "result": "created" }),
+            "created",
+        ),
+        ("DELETE", passkey, json!({ "result": "deleted" }), "deleted"),
+    ]
+}
+
+/// `[sync]` with tokens of `idp`, for the users of the first `[[oidc]]` table.
+fn sync_settings(idp: &Idp) -> SyncSettings {
+    SyncSettings {
+        issuer: idp.issuer.clone(),
+        audiences: vec!["passless-sync".into()],
+        required_scopes: vec!["passless_sync".into()],
+        jwks_url: None,
+        users_of: "idp".into(),
+    }
+}
+
+/// A token of `subject` for the sync, with `changes`.
+fn sync_token(idp: &Idp, subject: &str, changes: Value) -> String {
+    let mut claims = json!({ "aud": "passless-sync", "scope": "openid passless_sync" });
+    for (name, value) in changes.as_object().unwrap() {
+        claims[name] = value.clone();
+    }
+    idp.token(subject, claims)
+}
+
+impl Gateway {
+    async fn start_sync(oidc: Oidc) -> Self {
+        let gateway = Self::start(Options {
+            oidc,
+            ..Options::default()
+        })
+        .await;
+        gateway.daemon_says(&json!({ "result": "created" }));
+        gateway
+    }
+
+    fn sync_file(&self, name: &str) -> PathBuf {
+        self.dir.path().join(format!("fake-passless.{name}"))
+    }
+
+    fn daemon_says(&self, answer: &Value) {
+        std::fs::write(self.sync_file("answer"), answer.to_string()).unwrap();
+    }
+
+    /// What the daemon's command was given, each time: its arguments, the token and the request.
+    fn asked(&self) -> Vec<(String, String, Value)> {
+        let log = std::fs::read_to_string(self.sync_file("sync")).unwrap_or_default();
+        let lines: Vec<_> = log.lines().collect();
+        let asked = lines.chunks(3).map(|call| {
+            let request = serde_json::from_str(call[2]).unwrap();
+            (call[0].to_string(), call[1].to_string(), request)
+        });
+        asked.collect()
+    }
+
+    async fn sync(&self, method: &str, path: &str, token: &str, body: Option<&Value>) -> Reply {
+        let authorization = format!("Authorization: Bearer {token}");
+        http(self.addr, method, path, &[authorization], body).await
+    }
+
+    async fn put(&self, token: &str) -> Reply {
+        let path = format!("{PASSKEYS}/{ID}");
+        self.sync("PUT", &path, token, Some(&sync_body())).await
+    }
+
+    /// Everything that it wrote.
+    async fn written(&self) -> String {
+        std::fs::read_to_string(&self.audit).unwrap_or_default() + &self.metrics().await
+    }
+}
+
+fn refused_with(reply: &Reply, status: u16, name: &str) {
+    assert_eq!(
+        (reply.status, reply.json()),
+        (status, json!({ "error": name }))
+    );
+    // A new login helps with these only. The metadata is about `/mcp`.
+    let challenge = (status == 401).then_some("Bearer error=\"invalid_token\"");
+    assert_eq!(reply.header("www-authenticate"), challenge, "{name}");
+    let later = matches!(status, 429 | 503);
+    assert_eq!(reply.header("retry-after").is_some(), later, "{name}");
+}
+
+/// The profile, the user and the token that the daemon gets are those of the verified token, whatever else the request
+/// says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_syncs_with_their_own_profile_only() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    let token = sync_token(
+        &idp,
+        "alice-id",
+        json!({ "profile": "bob", "email": "bob-id" }),
+    );
+    let headers = [
+        format!("Authorization: Bearer {token}"),
+        "X-Forwarded-User: bob-id".into(),
+        "X-Profile: bob".into(),
+        "Mcp-Session-Id: bob".into(),
+    ];
+    let put = sync_body();
+    let delete = json!({ "v": 1, "rp": "site.example" });
+    for (index, (method, path, answer, outcome)) in sync_answers().into_iter().enumerate() {
+        gateway.daemon_says(&answer);
+        let (action, body, request) = [
+            ("info", None, json!({})),
+            ("list", None, json!({ "after": ID })),
+            ("put", Some(&put), json!({ "id": ID, "body": put })),
+            ("delete", Some(&delete), json!({ "id": ID, "body": delete })),
+        ][index]
+            .clone();
+        let query = if action == "list" {
+            format!("?after={ID}")
+        } else {
+            String::new()
+        };
+        let reply = http(
+            gateway.addr,
+            method,
+            &format!("{path}{query}"),
+            &headers,
+            body,
+        )
+        .await;
+        assert_eq!((reply.status, reply.json()), (200, answer), "{action}");
+        assert!(
+            reply.header("date").is_some(),
+            "clients compare their clock"
+        );
+        assert_eq!(reply.header("cache-control"), Some("no-store"));
+        let args =
+            format!("agent-admin sync {action} alice --external-principal oidc:idp:alice-id");
+        assert_eq!(gateway.asked()[index], (args, token.clone(), request));
+
+        let audit = gateway.audit_lines();
+        let line = audit.last().unwrap();
+        let logged = |name: &str| line[name].as_str().unwrap().to_string();
+        assert_eq!(audit.len(), index + 1);
+        assert_eq!(logged("event"), "sync");
+        assert_eq!(logged("token_id"), "oidc:idp:alice-id");
+        assert_eq!(logged("method"), format!("sync/{action}"));
+        assert_eq!(logged("outcome"), outcome);
+    }
+    // Another's name in what they can choose is refused, and does not reach the daemon.
+    let mut named = put.clone();
+    named["profile"] = "bob".into();
+    let passkey = format!("{PASSKEYS}/{ID}");
+    let list = format!("{PASSKEYS}?profile=bob");
+    refused_with(
+        &gateway.sync("PUT", &passkey, &token, Some(&named)).await,
+        400,
+        "malformed",
+    );
+    refused_with(
+        &gateway.sync("GET", &list, &token, None).await,
+        400,
+        "malformed",
+    );
+    assert_eq!(gateway.asked().len(), 4);
+
+    let written = gateway.written().await;
+    assert!(written.contains("raa_gateway_sync_requests_total{outcome=\"created\"} 1\n"));
+    for hidden in [token.as_str(), ID, "site.example", "c2VhbGVk"] {
+        assert!(!written.contains(hidden), "{hidden}: {written}");
+    }
+    gateway.stop().await;
+}
+
+/// Without `[sync]` there is no such path, whatever the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sync_is_off_by_default() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start_sync(idp.oidc()).await;
+    let token = sync_token(&idp, "alice-id", json!({}));
+    for (method, path, ..) in sync_answers() {
+        let reply = gateway.sync(method, &path, &token, None).await;
+        assert_eq!(
+            (reply.status, reply.body.len()),
+            (404, 0),
+            "{method} {path}"
+        );
+    }
+    assert!(gateway.asked().is_empty());
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_tokens_for_the_sync_open_it_and_for_users_with_a_profile_of_their_own() {
+    let idp = Idp::start().await;
+    let settings = format!(
+        "name = \"idp\"\nissuer = \"{}\"\naudiences = [\"mcp-gateway\"]\nrequired_scopes = [\"mcp_passless\"]\n\
+         [[users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n\
+         [[users]]\nsubject = \"mallory-id\"\nblocked = true\n\
+         [[users]]\nsubject = \"bob-id\"\nprofile = \"both\"\n\
+         [[users]]\nsubject = \"carol-id\"\nprofile = \"both\"\n\
+         [[users]]\nsubject = \"dave-id\"\nprofile = \"dave\"\n\
+         [[rules]]\nclaims = {{ role = \"staff\" }}\nprofile = \"team\"\nshared = true\n",
+        idp.issuer
+    );
+    // Whoever that is at another provider.
+    let other = "name = \"other\"\nissuer = \"https://other.example\"\naudiences = [\"mcp-gateway\"]\n\
+         required_scopes = [\"mcp_passless\"]\n[[users]]\nsubject = \"dave-id\"\nprofile = \"dave\"\n";
+    let issuers = [settings.as_str(), other].map(|text| toml::from_str(text).unwrap());
+    let oidc = Oidc::new(issuers.into())
+        .unwrap()
+        .with_sync(sync_settings(&idp));
+    let gateway = Gateway::start_sync(oidc.unwrap()).await;
+
+    let token = |subject, changes| sync_token(&idp, subject, changes);
+    let stranger = Idp::start().await;
+    let forged = idp.sign(
+        "key-1",
+        &new_key(),
+        "alice-id",
+        json!({ "aud": "passless-sync", "scope": "passless_sync" }),
+    );
+    let agents =
+        json!({ "aud": ["passless-sync", "mcp-gateway"], "scope": "passless_sync mcp_passless" });
+    let mut unauthorized = 0;
+    for (what, token, status, name, outcome) in [
+        (
+            "a static token",
+            gateway.alice.clone(),
+            401,
+            "unauthorized",
+            "unknown_issuer",
+        ),
+        (
+            "no token at all",
+            "wrong".into(),
+            401,
+            "unauthorized",
+            "unknown_issuer",
+        ),
+        (
+            "expired",
+            token("alice-id", json!({ "exp": 1 })),
+            401,
+            "expired",
+            "expired_token",
+        ),
+        ("forged", forged, 401, "unauthorized", "bad_signature"),
+        (
+            "another issuer",
+            sync_token(&stranger, "alice-id", json!({})),
+            401,
+            "unauthorized",
+            "unknown_issuer",
+        ),
+        (
+            "an agent's token",
+            idp.token("alice-id", json!({})),
+            401,
+            "unauthorized",
+            "wrong_audience",
+        ),
+        (
+            "another audience",
+            token("alice-id", json!({ "aud": "wiki" })),
+            401,
+            "unauthorized",
+            "wrong_audience",
+        ),
+        (
+            "no scope",
+            token("alice-id", json!({ "scope": "openid" })),
+            403,
+            "insufficient_scope",
+            "insufficient_scope",
+        ),
+        (
+            "the agents' scope",
+            token("alice-id", json!({ "scope": "mcp_passless" })),
+            403,
+            "insufficient_scope",
+            "insufficient_scope",
+        ),
+        (
+            "good for /mcp too",
+            token("alice-id", agents),
+            403,
+            "mixed_scopes",
+            "mixed_scopes",
+        ),
+        (
+            "not listed",
+            token("eve-id", json!({})),
+            403,
+            "not_listed",
+            "unassigned_subject",
+        ),
+        (
+            "by a rule",
+            token("erin-id", json!({ "role": "staff" })),
+            403,
+            "not_listed",
+            "unassigned_subject",
+        ),
+        (
+            "blocked",
+            token("mallory-id", json!({})),
+            403,
+            "blocked",
+            "blocked_subject",
+        ),
+        (
+            "two users",
+            token("bob-id", json!({})),
+            403,
+            "shared_profile",
+            "shared_profile",
+        ),
+        (
+            "of two providers",
+            token("dave-id", json!({})),
+            403,
+            "shared_profile",
+            "shared_profile",
+        ),
+    ] {
+        eprintln!("{what}");
+        // Its body is not waited for.
+        let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+        let head = format!(
+            "PUT {PASSKEYS}/{ID} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let answer = answer_now(stream).await;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{answer}"
+        );
+        refused_with(&gateway.sync("GET", INFO, &token, None).await, status, name);
+        let audit = gateway.audit_lines();
+        for line in &audit[audit.len() - 2..] {
+            assert_eq!(
+                (&line["event"], &line["outcome"]),
+                (&json!("auth_failure"), &json!(outcome))
+            );
+        }
+        unauthorized += u32::from(status == 401);
+    }
+    let without = http(gateway.addr, "GET", INFO, &[], None).await;
+    refused_with(&without, 401, "unauthorized");
+    assert_eq!(
+        gateway.audit_lines().last().unwrap()["outcome"],
+        "no_credentials"
+    );
+    assert!(gateway.asked().is_empty());
+
+    // None of this counts as guessing static tokens.
+    assert!(unauthorized > BackoffConfig::default().after);
+    gateway.initialize(&gateway.alice).await;
+    let alice = token("alice-id", json!({}));
+    assert_eq!(gateway.put(&alice).await.status, 200);
+    gateway.stop().await;
+}
+
+/// Also when the sync has a client, and so an issuer, of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_for_the_sync_is_refused_at_mcp() {
+    let (idp, syncs) = (Idp::start().await, Idp::start().await);
+    for issuer in [&idp, &syncs] {
+        let oidc = idp.oidc().with_sync(sync_settings(issuer)).unwrap();
+        let gateway = Gateway::start_sync(oidc).await;
+        let sync = sync_token(issuer, "alice-id", json!({}));
+        assert_eq!(gateway.put(&sync).await.status, 200);
+        let refused = gateway.post(Some(&sync), None, &initialize(1)).await;
+        assert_eq!(refused.status, 401, "{}", refused.text());
+
+        let both = json!({ "aud": ["mcp-gateway", "passless-sync"], "scope": "mcp_passless passless_sync" });
+        let both = idp.token("alice-id", both);
+        let refused = gateway.post(Some(&both), None, &initialize(1)).await;
+        assert_eq!(refused.status, 403, "{}", refused.text());
+        assert_eq!(refused.header("www-authenticate"), None);
+        assert_eq!(
+            gateway.audit_lines().last().unwrap()["outcome"],
+            "sync_token"
+        );
+        gateway.initialize(&idp.token("alice-id", json!({}))).await;
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_checked_before_the_daemon_gets_it() {
+    let idp = Idp::start().await;
+    let mut connections = Limits::new(64);
+    connections.body = Duration::from_millis(500);
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc().with_sync(sync_settings(&idp)).unwrap(),
+        connections,
+        ..Options::default()
+    })
+    .await;
+    gateway.daemon_says(&json!({ "result": "created" }));
+    let alice = sync_token(&idp, "alice-id", json!({}));
+    let with = |change: fn(&mut Value)| {
+        let mut body = sync_body();
+        change(&mut body);
+        body
+    };
+    for (path, body, name) in [
+        (format!("{PASSKEYS}/a.b"), sync_body(), "malformed"),
+        (
+            format!("{PASSKEYS}/{}", "A".repeat(100)),
+            sync_body(),
+            "malformed",
+        ),
+        (format!("{PASSKEYS}/{ID}"), json!([]), "malformed"),
+        (
+            format!("{PASSKEYS}/{ID}"),
+            with(|b| b["id"] = "x".into()),
+            "malformed",
+        ),
+        (
+            format!("{PASSKEYS}/{ID}"),
+            with(|b| b["sealed"] = Value::Null),
+            "malformed",
+        ),
+        (
+            format!("{PASSKEYS}/{ID}"),
+            json!({ "v": 2, "new": 1 }),
+            "version",
+        ),
+    ] {
+        let reply = gateway.sync("PUT", &path, &alice, Some(&body)).await;
+        refused_with(&reply, 400, name);
+    }
+    let other = format!("{PASSKEYS}?after=a.b");
+    refused_with(
+        &gateway.sync("GET", &other, &alice, None).await,
+        400,
+        "malformed",
+    );
+
+    let put = |length: &str| {
+        format!(
+            "PUT {PASSKEYS}/{ID} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {alice}\r\n{length}\r\n\r\n"
+        )
+    };
+    // What is announced is refused at once, and what is not when it gets too long.
+    let long = format!("1100\r\n{}\r\n", "x".repeat(0x1100));
+    for (sent, status) in [
+        (put("Content-Length: 4097"), "413"),
+        (put("Transfer-Encoding: chunked") + &long, "413"),
+        (put("Content-Length: 9") + "{", "408"),
+    ] {
+        let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+        stream.write_all(sent.as_bytes()).await.unwrap();
+        let answer = answer_now(stream).await;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{answer}"
+        );
+        assert!(answer.contains("{\"error\":\""), "{answer}");
+    }
+    let origin = [
+        format!("Authorization: Bearer {alice}"),
+        "Origin: https://evil.example".into(),
+    ];
+    let browser = http(gateway.addr, "GET", INFO, &origin, None).await;
+    refused_with(&browser, 403, "origin_not_allowed");
+    assert!(gateway.asked().is_empty());
+
+    let mut largest = sync_body();
+    let room = 4096 - largest.to_string().len();
+    largest["sealed"] = ("c2VhbGVk".to_string() + &"A".repeat(room)).into();
+    let path = format!("{PASSKEYS}/{ID}");
+    assert_eq!(
+        gateway
+            .sync("PUT", &path, &alice, Some(&largest))
+            .await
+            .status,
+        200
+    );
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_error_of_the_daemon_has_its_answer() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    // Two users: each may ask 20 times at once.
+    let tokens = ["alice-id", "bob-id"].map(|user| sync_token(&idp, user, json!({})));
+    for (index, (name, status)) in [
+        ("malformed", 400),
+        ("version", 400),
+        ("too_large", 413),
+        ("expired", 401),
+        ("unauthorized", 401),
+        ("no_own_store", 403),
+        ("off", 403),
+        ("cannot_open", 422),
+        ("different_key", 409),
+        ("unknown_key", 409),
+        ("counter_mode", 409),
+        ("deleted_in_vault", 409),
+        ("not_synced", 409),
+        ("too_many", 409),
+        ("busy", 429),
+        ("unavailable", 503),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        gateway.daemon_says(&json!({ "error": name }));
+        let token = &tokens[index % 2];
+        refused_with(&gateway.put(token).await, status, name);
+        let audit = gateway.audit_lines();
+        let line = audit.last().unwrap();
+        assert_eq!(
+            (&line["event"], &line["outcome"]),
+            (&json!("sync"), &json!(name))
+        );
+    }
+    gateway.daemon_says(&json!({ "error": "clock", "time": 1_800_000_000 }));
+    let clock = gateway.put(&tokens[0]).await;
+    assert_eq!(clock.status, 409);
+    assert_eq!(
+        clock.json(),
+        json!({ "error": "clock", "time": 1_800_000_000 })
+    );
+
+    // No daemon, or another version of it.
+    for answer in [
+        json!({ "error": "something_new" }),
+        json!({ "result": 1 }),
+        json!(null),
+    ] {
+        gateway.daemon_says(&answer);
+        refused_with(&gateway.put(&tokens[1]).await, 503, "unavailable");
+    }
+    std::fs::remove_file(gateway.dir.path().join("fake-passless")).unwrap();
+    refused_with(&gateway.put(&tokens[1]).await, 503, "unavailable");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_has_one_request_for_the_sync_at_a_time_even_if_they_leave() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    let alice = sync_token(&idp, "alice-id", json!({}));
+    let bob = sync_token(&idp, "bob-id", json!({}));
+    std::fs::write(gateway.sync_file("slow"), "2").unwrap();
+    let (body, authorization) = (
+        sync_body().to_string(),
+        format!("Authorization: Bearer {alice}"),
+    );
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let request = format!(
+        "PUT {PASSKEYS}/{ID} HTTP/1.1\r\nHost: x\r\n{authorization}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    while gateway.asked().is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(stream);
+    std::fs::remove_file(gateway.sync_file("slow")).unwrap();
+    for _ in 0..30 {
+        // More than they may send at once: they do not count.
+        refused_with(&gateway.sync("GET", INFO, &alice, None).await, 429, "busy");
+    }
+    assert_eq!(gateway.put(&bob).await.status, 200);
+    let ended = |line: &Value| line["event"] == "sync" && line["token_id"] == "oidc:idp:alice-id";
+    while !gateway.audit_lines().iter().any(ended) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // One after the other, without a pause.
+    for _ in 0..5 {
+        assert_eq!(gateway.put(&alice).await.status, 200);
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_for_the_sync_are_limited_for_each_user_and_for_all() {
+    let idp = Idp::start().await;
+    let users: String = (0..10)
+        .map(|n| format!("[[users]]\nsubject = \"u{n}\"\nprofile = \"p{n}\"\n"))
+        .collect();
+    let settings = format!(
+        "name = \"idp\"\nissuer = \"{}\"\naudiences = [\"mcp-gateway\"]\nrequired_scopes = [\"mcp_passless\"]\n{users}",
+        idp.issuer
+    );
+    let oidc = Oidc::new(vec![toml::from_str(&settings).unwrap()]).unwrap();
+    let gateway = Gateway::start_sync(oidc.with_sync(sync_settings(&idp)).unwrap()).await;
+    let token = |n: usize| sync_token(&idp, &format!("u{n}"), json!({}));
+
+    // What a client that logs in sends, and more. The others are not kept waiting.
+    let (first, second) = (token(0), token(1));
+    let mut sent = 0;
+    let refused = loop {
+        let reply = gateway.put(&first).await;
+        if reply.status != 200 {
+            break reply;
+        }
+        sent += 1;
+        assert!(sent < 60, "no limit");
+    };
+    assert!(sent >= 20, "{sent}");
+    refused_with(&refused, 429, "too_many_requests");
+    assert_eq!(refused.header("retry-after"), Some("1"));
+    assert_eq!(gateway.put(&second).await.status, 200);
+
+    // The daemon has eight at once.
+    let before = gateway.asked().len();
+    std::fs::write(gateway.sync_file("slow"), "2").unwrap();
+    let mut running = tokio::task::JoinSet::new();
+    for user in 1..9 {
+        let (address, authorization) = (
+            gateway.addr,
+            format!("Authorization: Bearer {}", token(user)),
+        );
+        running.spawn(async move {
+            http(address, "GET", INFO, &[authorization], None)
+                .await
+                .status
+        });
+    }
+    while gateway.asked().len() < before + 8 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    refused_with(&gateway.put(&token(9)).await, 429, "busy");
+    // `info` got the answer to a `put`.
+    assert_eq!(running.join_all().await, [503; 8]);
+    assert_eq!(gateway.put(&token(9)).await.status, 200);
+    gateway.stop().await;
+}
+
+/// What agents have open counts too, for their user and for the connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sync_has_no_more_places_than_other_requests() {
+    let idp = Idp::start().await;
+    let gateway = Gateway::start(Options {
+        oidc: idp.oidc().with_sync(sync_settings(&idp)).unwrap(),
+        allowlists: with_fake_tools(),
+        connections: Limits::new(16),
+        ..Options::default()
+    })
+    .await;
+    gateway.daemon_says(&json!({ "result": "created" }));
+    let users = ["alice-id", "bob-id"];
+    let [alice, bob] = users.map(|user| sync_token(&idp, user, json!({})));
+    let hang = call(2, "fake_hang", json!({}));
+    let mut calls = Vec::new();
+    let agent = idp.token("alice-id", json!({}));
+    for token in [&agent, &gateway.bob] {
+        let (session, _, _) = gateway.initialize(token).await;
+        // The connections of `initialize` have ended.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if token == &agent {
+            assert_eq!(gateway.put(&alice).await.status, 200);
+        } else {
+            // All that alice may have open are her agent's; bob's own passless still gets in.
+            refused_with(&gateway.put(&alice).await, 429, "busy");
+            assert_eq!(gateway.put(&bob).await.status, 200);
+        }
+        // Half of what the gateway serves at once.
+        for _ in 0..7 {
+            calls.push(send(&gateway, token, &session, &hang).await);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    refused_with(&gateway.put(&bob).await, 503, "unavailable");
+    assert_eq!(gateway.asked().len(), 2);
+    drop(calls);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_that_does_not_answer_is_not_waited_for_longer_than_the_client_does() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    std::fs::write(gateway.sync_file("slow"), "17").unwrap();
+    let start = std::time::Instant::now();
+    let reply = gateway.put(&sync_token(&idp, "alice-id", json!({}))).await;
+    refused_with(&reply, 503, "unavailable");
+    // The daemon takes 10 seconds at most, and a client waits for 15.
+    let took = start.elapsed().as_secs();
+    assert!((11..14).contains(&took), "{took} s");
+    gateway.stop().await;
+}
+
+/// Also one that was made after the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_static_token_does_not_open_the_profile_of_a_user_who_syncs() {
+    let idp = Idp::start().await;
+    for syncs in [true, false] {
+        let mut oidc = idp.oidc();
+        if syncs {
+            oidc = oidc.with_sync(sync_settings(&idp)).unwrap();
+        }
+        let gateway = Gateway::start_sync(oidc).await;
+        let mut file = TokenFile::load(&gateway.tokens).unwrap();
+        let token = file.create("late", "alice", "now".into()).unwrap();
+        file.store(&gateway.tokens).unwrap();
+        let opened = gateway.post(Some(&token), None, &initialize(1)).await;
+        assert_eq!(opened.status, if syncs { 403 } else { 200 });
+        if syncs {
+            let audit = gateway.audit_lines();
+            let line = audit.last().unwrap();
+            assert_eq!(line["token_id"], "late");
+            assert_eq!(line["outcome"], "profile_of_oidc_user");
+        }
+        // Another profile, and the user's own agent.
+        gateway.initialize(&gateway.bob).await;
+        gateway.initialize(&idp.token("bob-id", json!({}))).await;
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_body_does_not_keep_the_users_place_for_long() {
+    let idp = Idp::start().await;
+    let oidc = idp.oidc().with_sync(sync_settings(&idp)).unwrap();
+    let gateway = Gateway::start_sync(oidc).await;
+    let alice = sync_token(&idp, "alice-id", json!({}));
+    let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let head = format!(
+        "PUT {PASSKEYS}/{ID} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {alice}\r\nContent-Length: 9\r\n\r\n{{"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    refused_with(&gateway.put(&alice).await, 429, "busy");
+    let answer = answer_now(stream).await;
+    assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+    assert_eq!(gateway.put(&alice).await.status, 200);
     gateway.stop().await;
 }

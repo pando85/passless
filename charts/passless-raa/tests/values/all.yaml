@@ -16,10 +16,15 @@ oidc:
   issuer: https://idp.example/oauth2/openid/mcp
   audiences: [mcp]
   requiredScopes: [mcp_passless]
+sync:
+  enabled: true
+  issuer: https://idp.example/oauth2/openid/passless-sync
+  audiences: [passless-sync]
 vault:
   enabled: true
   address: https://vault.example:8200
   namespace: agents
+  sync: {authMount: jwt-sync}
 caBundle: {configMap: corporate-ca}
 audit: {stdout: true}
 metrics:

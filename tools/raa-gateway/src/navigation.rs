@@ -10,6 +10,8 @@
 //! the deployment are the control for those.
 
 use crate::backoff::IpNet;
+use crate::lookup::{self, Family, LookupError};
+use crate::share::{Full, Limits};
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
@@ -19,7 +21,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use url::{Host, ParseError, Url};
 
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
+/// The questions at once to the resolver. Each keeps a thread, and other requests need some too.
+pub const LOOKUPS: Limits = Limits {
+    all: 128,
+    per_user: 16,
+};
 
 /// One `allow_private` entry: an address, a network, or a host name with its subdomains.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +116,10 @@ pub enum UrlRefusal {
     LocalHost,
     Private,
     LookupTimeout,
+    /// The site has addresses, but it is not known whether it has some of this kind too.
+    NoAnswer(Family),
+    /// Too many are being looked up, of this user or in all.
+    LookupLimit,
 }
 
 impl UrlRefusal {
@@ -124,6 +135,23 @@ impl UrlRefusal {
                 "the site is on a private network (the operator can list it in `allow_private`)"
             }
             Self::LookupTimeout => "the address of the site could not be checked in time",
+            Self::NoAnswer(Family::V4) => {
+                "there was no answer whether the site has IPv4 addresses, which must be checked too"
+            }
+            Self::NoAnswer(Family::V6) => {
+                "there was no answer whether the site has IPv6 addresses, which must be checked too"
+            }
+            Self::LookupLimit => {
+                "too many sites are being looked up at the moment; try again in a few seconds"
+            }
+        }
+    }
+
+    /// As audited.
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            Self::LookupLimit => "lookup_limit",
+            _ => "url_refused",
         }
     }
 }
@@ -223,14 +251,32 @@ fn check_address(ip: IpAddr, allow: &AllowPrivate) -> Result<(), UrlRefusal> {
 /// enough: the browser may use any of them.
 ///
 /// A name that does not resolve passes: the browser cannot open it either, or reaches it through a
-/// proxy that resolves it. One that takes too long is refused, as it may still resolve for the
-/// browser, which looks it up again: a DNS server that changes its answer in between gets past this.
-pub async fn check_name(name: &str, allow: &AllowPrivate) -> Result<(), UrlRefusal> {
-    let lookup = tokio::net::lookup_host((name, 0));
-    match tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await {
-        Ok(Ok(addresses)) => check_resolved(name, addresses.map(|address| address.ip()), allow),
-        Ok(Err(_)) => Ok(()),
-        Err(_) => Err(UrlRefusal::LookupTimeout),
+/// proxy that resolves it. One without an answer in time is refused, also if the resolver gave up, as it
+/// may still resolve for the browser, which looks it up again: a DNS server that changes its answer in
+/// between gets past this. If it has addresses of one kind, IPv4 or IPv6, there must be an answer about the
+/// other kind too.
+///
+/// Each question to the resolver takes a `place` (see [`LOOKUPS`]).
+pub async fn check_name<P: Send + 'static>(
+    name: &str,
+    allow: &AllowPrivate,
+    place: impl Fn() -> Result<P, Full>,
+) -> Result<(), UrlRefusal> {
+    let answer = lookup::all_addresses(name, LOOKUP_TIMEOUT, place).await;
+    check_answer(name, answer, allow)
+}
+
+fn check_answer(
+    name: &str,
+    answer: Result<Vec<IpAddr>, LookupError>,
+    allow: &AllowPrivate,
+) -> Result<(), UrlRefusal> {
+    match answer {
+        Ok(addresses) => check_resolved(name, addresses.into_iter(), allow),
+        Err(LookupError::Answer(_)) => Ok(()),
+        Err(LookupError::Late) => Err(UrlRefusal::LookupTimeout),
+        Err(LookupError::Without(family)) => Err(UrlRefusal::NoAnswer(family)),
+        Err(LookupError::Full) => Err(UrlRefusal::LookupLimit),
     }
 }
 
@@ -560,5 +606,23 @@ mod tests {
         for url in ["", "   ", "http://", "https://[::1", "http://a b/"] {
             assert!(check_url(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn a_name_without_an_answer_is_refused() {
+        let answer = |answer| check_answer("a.example", answer, &AllowPrivate::default());
+        assert_eq!(
+            answer(Err(LookupError::Late)),
+            Err(UrlRefusal::LookupTimeout)
+        );
+        let half = answer(Err(LookupError::Without(Family::V6)));
+        assert_eq!(half, Err(UrlRefusal::NoAnswer(Family::V6)));
+        let full = Err(LookupError::Full);
+        assert_eq!(answer(full), Err(UrlRefusal::LookupLimit));
+        let no_such_name = LookupError::Answer(std::io::Error::other("no such name"));
+        assert_eq!(answer(Err(no_such_name)), Ok(()));
+        assert_eq!(answer(Ok(vec!["1.1.1.1".parse().unwrap()])), Ok(()));
+        let private = vec!["1.1.1.1".parse().unwrap(), "10.0.0.1".parse().unwrap()];
+        assert_eq!(answer(Ok(private)), Err(UrlRefusal::Private));
     }
 }

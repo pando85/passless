@@ -1,14 +1,13 @@
 //! TPM 2.0 PIN storage
 
-use crate::pin_storage::{PinStorage, SerializablePinState};
-use crate::util::{create_secure_dir_all, create_secure_file};
+use crate::pin_storage::{PinStamp, PinStorage, SerializablePinState, read_stored};
+use crate::util::{atomic_write, create_secure_dir_all, remove_interrupted_writes_of};
 
 use soft_fido2::{PinState, StatusCode};
 
-use std::io::Write;
 use std::path::PathBuf;
 
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 
 const PIN_STATE_FILENAME: &str = "pin_state.json.tpm";
 const PORTABLE_PIN_STATE_FILENAME: &str = "pin_state.json.tpm.portable";
@@ -35,6 +34,7 @@ impl TpmPinStorage {
         let path = storage_dir.join(PIN_STATE_FILENAME);
         let tcti = tcti.unwrap_or_else(|| "device:/dev/tpmrm0".to_string());
         debug!("TPM PIN storage path: {}, TCTI: {}", path.display(), tcti);
+        remove_interrupted_writes_of(&path);
         Self {
             path,
             storage_dir: storage_dir.clone(),
@@ -55,6 +55,7 @@ impl TpmPinStorage {
             path.display(),
             tcti
         );
+        remove_interrupted_writes_of(&path);
         Self {
             path,
             storage_dir,
@@ -66,31 +67,29 @@ impl TpmPinStorage {
 
 impl PinStorage for TpmPinStorage {
     fn load_pin_state(&self) -> Result<PinState, StatusCode> {
-        if !self.path.exists() {
+        let Some(sealed_data) = read_stored(&self.path)? else {
             debug!(
                 "PIN state file does not exist, returning default state (no TPM operation needed)"
             );
-            return Ok(PinState::new());
-        }
+            return SerializablePinState::default().try_into();
+        };
 
         debug!(
             "Loading PIN state from TPM storage: {}",
             self.path.display()
         );
 
-        let sealed_data = std::fs::read(&self.path).map_err(|e| {
-            warn!("Failed to read sealed PIN state: {}", e);
-            StatusCode::Other
-        })?;
+        let state = self.unseal(&sealed_data).and_then(|json_bytes| {
+            let json_bytes = zeroize::Zeroizing::new(json_bytes);
+            SerializablePinState::from_json_bytes(&json_bytes)?.try_into()
+        });
+        state.inspect_err(|e| {
+            error!("Cannot open the PIN state {}: {e:?}", self.path.display());
+        })
+    }
 
-        let json_bytes = self.unseal(&sealed_data)?;
-
-        let state: SerializablePinState = serde_json::from_slice(&json_bytes).map_err(|e| {
-            warn!("Failed to parse PIN state: {}", e);
-            StatusCode::InvalidParameter
-        })?;
-
-        Ok(state.into())
+    fn stamp(&self) -> Result<PinStamp, StatusCode> {
+        PinStamp::of(&self.path)
     }
 
     fn save_pin_state(&self, state: &PinState) -> Result<(), StatusCode> {
@@ -100,8 +99,7 @@ impl PinStorage for TpmPinStorage {
                 state.retries
             );
         } else {
-            info!("Skipping PIN state save (no PIN set, no changes needed)");
-            return Ok(());
+            info!("Saving PIN state (no PIN set)");
         }
 
         debug!("Saving PIN state to TPM storage: {}", self.path.display());
@@ -118,12 +116,7 @@ impl PinStorage for TpmPinStorage {
             })?;
         }
 
-        let mut file = create_secure_file(&self.path).map_err(|e| {
-            warn!("Failed to create sealed PIN state file: {}", e);
-            StatusCode::Other
-        })?;
-
-        file.write_all(&sealed_data).map_err(|e| {
+        atomic_write(&self.path, &sealed_data).map_err(|e| {
             warn!("Failed to write sealed PIN state: {}", e);
             StatusCode::Other
         })?;
@@ -169,8 +162,10 @@ impl TpmPinStorage {
 
         self.setup_encrypted_session(&mut context)?;
 
-        let (parent_key, is_portable_parent) = self.load_parent_key(&mut context)?;
-        let sealing_pub = self.build_sealing_template(is_portable_parent)?;
+        let is_portable_parent = self.mode == TpmPinStorageMode::Portable;
+        let no_da = !is_portable_parent && crate::storage::tpm::seals_with_no_da(&mut context);
+        let parent_key = self.load_parent_key(&mut context, is_portable_parent, no_da)?;
+        let sealing_pub = self.build_sealing_template(is_portable_parent, no_da)?;
 
         let mut aes_key = [0u8; 32];
         OsRng.fill_bytes(&mut aes_key);
@@ -273,10 +268,10 @@ impl TpmPinStorage {
         })?;
 
         let is_portable_parent = sealed_blob.mode.as_deref() == Some("portable");
-        let (parent_key, _) = self.load_parent_key_for_mode(&mut context, is_portable_parent)?;
-
         let private = self.deserialize_private(&sealed_blob.tpm_private)?;
         let public = self.deserialize_public(&sealed_blob.tpm_public, is_portable_parent)?;
+        let no_da = public.object_attributes().no_da();
+        let parent_key = self.load_parent_key(&mut context, is_portable_parent, no_da)?;
 
         let sealed_handle = context.load(parent_key, private, public).map_err(|e| {
             warn!("Failed to load sealed object: {:?}", e);
@@ -361,34 +356,21 @@ impl TpmPinStorage {
     fn load_parent_key(
         &self,
         context: &mut tss_esapi::Context,
-    ) -> Result<(tss_esapi::handles::KeyHandle, bool), StatusCode> {
-        let is_portable = self.mode == TpmPinStorageMode::Portable;
-        let key = if is_portable {
-            self.load_portable_parent(context)?
-        } else {
-            self.create_legacy_primary(context)?
-        };
-        Ok((key, is_portable))
-    }
-
-    #[cfg(feature = "tpm")]
-    fn load_parent_key_for_mode(
-        &self,
-        context: &mut tss_esapi::Context,
         is_portable: bool,
-    ) -> Result<(tss_esapi::handles::KeyHandle, bool), StatusCode> {
-        let key = if is_portable {
-            self.load_portable_parent(context)?
+        no_da: bool,
+    ) -> Result<tss_esapi::handles::KeyHandle, StatusCode> {
+        if is_portable {
+            self.load_portable_parent(context)
         } else {
-            self.create_legacy_primary(context)?
-        };
-        Ok((key, is_portable))
+            self.create_legacy_primary(context, no_da)
+        }
     }
 
     #[cfg(feature = "tpm")]
     fn build_sealing_template(
         &self,
         is_portable: bool,
+        no_da: bool,
     ) -> Result<tss_esapi::structures::Public, StatusCode> {
         use tss_esapi::attributes::ObjectAttributesBuilder;
         use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
@@ -401,6 +383,7 @@ impl TpmPinStorage {
             .with_fixed_tpm(fixed_tpm)
             .with_fixed_parent(fixed_parent)
             .with_user_with_auth(true)
+            .with_no_da(no_da)
             .build()
             .map_err(|e| {
                 warn!("Failed to build sealing object attributes: {:?}", e);
@@ -562,10 +545,9 @@ impl TpmPinStorage {
     fn create_legacy_primary(
         &self,
         context: &mut tss_esapi::Context,
+        no_da: bool,
     ) -> Result<tss_esapi::handles::KeyHandle, StatusCode> {
-        use tss_esapi::interface_types::resource_handles::Hierarchy;
-
-        crate::storage::tpm::create_rsa_primary(context, Hierarchy::Owner).map_err(|e| {
+        crate::storage::tpm::create_sealing_primary(context, no_da).map_err(|e| {
             warn!("Failed to create primary key: {:?}", e);
             StatusCode::Other
         })

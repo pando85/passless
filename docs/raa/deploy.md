@@ -3,7 +3,8 @@
 [contrib/raa/compose.yaml](../../contrib/raa/compose.yaml) runs two services: `raa` (the image, with
 the hardening flags of [contrib/raa](../../contrib/raa/README.md#run)) and `caddy`, which gets a
 certificate for your domain and is the only one that publishes ports. Passkeys, tokens and audit
-logs live in the `raa-data` volume.
+logs live in the `raa-data` volume. How this compares with several users
+in Kubernetes: [deployment shapes](architecture.md#deployment-shapes).
 
 ## Requirements
 
@@ -55,8 +56,8 @@ curl -fsS https://raa.example.org/readyz
 ```
 
 A start fails, with a message in the log, on an invalid configuration or a missing `pass` input. `/readyz`
-answers `503` while the daemon does not answer or an
-[identity provider's](oidc.md#when-the-provider-is-down) keys are missing; the log says which. `/healthz` only
+answers `503` while the daemon does not answer or the keys of every
+[identity provider](oidc.md#when-the-provider-is-down) are missing; the log says which. `/healthz` only
 says that the gateway runs.
 
 ## Tokens
@@ -174,7 +175,8 @@ Stop the service for a consistent copy, then stream the volume through the image
 
 ```bash
 docker compose stop raa
-docker compose run --rm --no-deps -T raa tar -czf - -C /data . > raa-data-$(date +%F).tar.gz
+docker compose run --rm --no-deps -T raa \
+  tar -czf - -C /data --exclude=./gnupg --exclude=./ssh . > raa-data-$(date +%F).tar.gz
 docker compose start raa
 ```
 
@@ -186,4 +188,5 @@ docker compose up -d
 docker compose exec raa passless agent-admin audit verify
 ```
 
-The passkeys in it are encrypted: keep `PASSLESS_ENCRYPTION_KEY` elsewhere, and never lose it. `caddy-data` needs no backup; Caddy obtains a new certificate.
+The passkeys in it are encrypted: keep `PASSLESS_ENCRYPTION_KEY` elsewhere, and never lose it. With `pass`, the command leaves
+out the GPG key and the deploy key, which every start rebuilds: a backup with them could be opened. `caddy-data` needs no backup; Caddy obtains a new certificate.
