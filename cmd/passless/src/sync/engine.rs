@@ -571,6 +571,7 @@ impl Engine {
                         self.compare_at = self.compare_at.min(now + SETTLE);
                     }
                 }
+                Event::Missing => self.compare_at = self.compare_at.min(now + SETTLE),
                 Event::Deleted { id } => {
                     if self.is_syncing() {
                         self.mark_deleted(encode_id(&id), now);

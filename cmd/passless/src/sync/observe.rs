@@ -4,7 +4,7 @@ use super::Sites;
 use super::state::digest;
 
 use crate::storage::{
-    CredentialFilter, CredentialStorage, RelyingPartyMetadata, Stamp, SyncReader,
+    CredentialFilter, CredentialStorage, OtherCopies, RelyingPartyMetadata, Stamp, SyncReader,
 };
 
 use soft_fido2::Result;
@@ -28,6 +28,8 @@ pub enum Event {
     Deleted {
         id: Vec<u8>,
     },
+    /// A passkey that could not be opened was deleted here. The user is asked about its copy.
+    Missing,
     /// A passkey was read, so the store is open and its key unlocked.
     Readable,
 }
@@ -110,6 +112,19 @@ impl CredentialStorage for Observed {
         self.inner.delete(id)?;
         self.send(Event::Deleted { id: id.to_vec() });
         Ok(())
+    }
+
+    fn delete_unopened(&mut self, id: &[u8]) -> Result<()> {
+        self.inner.delete_unopened(id)?;
+        self.send(Event::Missing);
+        Ok(())
+    }
+
+    fn other_copies(&self, rp_id: &str) -> OtherCopies {
+        OtherCopies {
+            is_synced: self.sites.contains(rp_id),
+            ..self.inner.other_copies(rp_id)
+        }
     }
 
     fn list_relying_parties(&mut self) -> Result<Vec<RelyingPartyMetadata>> {

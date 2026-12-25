@@ -1,5 +1,6 @@
-use soft_fido2_transport::{CommandHandler, CtapHidHandler, Packet, UhidDevice};
+use soft_fido2_transport::{Cmd, CommandHandler, CtapHidHandler, Packet, UhidDevice};
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -116,17 +117,21 @@ impl Drop for WorkerHandle {
 
 pub struct WorkerHooks {
     pub on_response_sent: Option<Box<dyn FnMut() + Send + 'static>>,
+    /// Set while a request is handled that the host has cancelled.
+    pub cancelled: Arc<AtomicBool>,
 }
 
 impl WorkerHooks {
     pub fn noop() -> Self {
         Self {
             on_response_sent: None,
+            cancelled: Arc::default(),
         }
     }
 }
 
-pub fn spawn<E, H>(
+#[cfg(test)]
+fn spawn<E, H>(
     endpoint: E,
     ctaphid: CtapHidHandler<H>,
     config: WorkerConfig,
@@ -177,6 +182,33 @@ where
     }
 }
 
+/// How many packets are kept that come while a request is handled. The kernel keeps some more.
+const MAX_WAITING: usize = 256;
+
+/// Whether `packet` ends the request before it on channel `cid`. A host that opens its channel again has
+/// also given up.
+fn cancels(packet: &[u8; 64], cid: u32) -> bool {
+    let packet = Packet::from_bytes(*packet);
+    packet.cid() == cid && matches!(packet.cmd(), Some(Cmd::Cancel | Cmd::Init))
+}
+
+/// Take what came while a request on channel `cid` is handled, and look whether it was cancelled.
+fn take_waiting<E: HidEndpoint>(
+    endpoint: &mut E,
+    cid: u32,
+    cancelled: &AtomicBool,
+    waiting: &mut VecDeque<[u8; 64]>,
+) {
+    let mut buffer = [0u8; 64];
+    while waiting.len() < MAX_WAITING && matches!(endpoint.read_packet(&mut buffer), Ok(Some(_))) {
+        if cancels(&buffer, cid) {
+            info!("The host cancelled the request");
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        waiting.push_back(buffer);
+    }
+}
+
 fn run_loop<E: HidEndpoint, H: CommandHandler>(
     mut endpoint: E,
     mut ctaphid: CtapHidHandler<H>,
@@ -188,6 +220,7 @@ fn run_loop<E: HidEndpoint, H: CommandHandler>(
     let mut buffer = [0u8; 64];
     let mut last_cache_cleanup = Instant::now();
     let mut draining = false;
+    let mut waiting = VecDeque::new();
 
     info!("Worker started");
 
@@ -202,15 +235,27 @@ fn run_loop<E: HidEndpoint, H: CommandHandler>(
             last_cache_cleanup = Instant::now();
         }
 
-        match endpoint.read_packet(&mut buffer) {
+        let received = match waiting.pop_front() {
+            Some(packet) => {
+                buffer = packet;
+                Ok(Some(buffer.len()))
+            }
+            None => endpoint.read_packet(&mut buffer),
+        };
+        match received {
             Ok(Some(_)) => {
                 debug!("Worker received packet from host");
                 let packet = Packet::from_bytes(buffer);
+                let cid = packet.cid();
+                // It can be cancelled already, if it came while another request was handled.
+                let is_cancelled = waiting.iter().any(|packet| cancels(packet, cid));
+                hooks.cancelled.store(is_cancelled, Ordering::Relaxed);
 
                 // Keepalives tell the host that a slow request (user verification prompt,
                 // storage write, Git sync) is still being processed; without them Firefox
                 // gives up on the request after about two seconds.
                 let processed = ctaphid.process_packet_with_keepalive(packet, |keepalive| {
+                    take_waiting(&mut endpoint, cid, &hooks.cancelled, &mut waiting);
                     endpoint
                         .write_packet(keepalive.as_bytes())
                         .inspect_err(|e| {
@@ -861,6 +906,7 @@ mod tests {
                 on_response_sent: Some(Box::new(move || {
                     *hook_count_clone.lock().unwrap() += 1;
                 })),
+                ..WorkerHooks::noop()
             },
         );
 
@@ -913,6 +959,7 @@ mod tests {
                 on_response_sent: Some(Box::new(move || {
                     *hook_count_clone.lock().unwrap() += 1;
                 })),
+                ..WorkerHooks::noop()
             },
         );
 
@@ -951,6 +998,7 @@ mod tests {
                 on_response_sent: Some(Box::new(move || {
                     *hook_count_clone.lock().unwrap() += 1;
                 })),
+                ..WorkerHooks::noop()
             },
         );
 
@@ -999,6 +1047,7 @@ mod tests {
                 on_response_sent: Some(Box::new(move || {
                     *hook_count_clone.lock().unwrap() += 1;
                 })),
+                ..WorkerHooks::noop()
             },
         );
 
@@ -1117,6 +1166,87 @@ mod tests {
         let msg = extract_response_message(&outbound[first_response..]).expect("response");
         assert_eq!(msg.cmd, Cmd::Cbor);
         assert_eq!(msg.data, vec![0x00, 0xA0]);
+    }
+
+    /// Handles requests until they are cancelled, for two seconds at most.
+    struct Cancellable {
+        cancelled: Arc<AtomicBool>,
+        seen: Arc<Mutex<Vec<(u8, bool)>>>,
+    }
+
+    impl CommandHandler for Cancellable {
+        fn handle_command(&mut self, _: Cmd, data: &[u8]) -> soft_fido2_transport::Result<Vec<u8>> {
+            let start = Instant::now();
+            let cancelled = || self.cancelled.load(Ordering::Relaxed);
+            // The second request is not cancelled, and has nothing to wait for.
+            while data[0] == 1 && !cancelled() && start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.seen.lock().unwrap().push((data[0], cancelled()));
+            Ok(vec![data[0]])
+        }
+    }
+
+    #[test]
+    fn a_cancel_reaches_the_request_that_is_handled() {
+        const CID: u32 = 0x0BADCAFE;
+        const OTHER: u32 = CID + 1;
+        let request = |cid: u32, data: u8| make_cbor_packet(cid, &[data]);
+        let ends = |cid: u32, cmd: Cmd| {
+            let message = Message::new(cid, cmd, vec![0; 8], None);
+            message.to_packets().unwrap().remove(0)
+        };
+        let cancel = |cid: u32| ends(cid, Cmd::Cancel);
+        for (packets, expected) in [
+            // What came meanwhile is handled after it.
+            (
+                vec![request(CID, 1), cancel(CID), request(CID, 2)],
+                [(1, true), (2, false)],
+            ),
+            (
+                vec![request(CID, 1), ends(CID, Cmd::Init), request(CID, 2)],
+                [(1, true), (2, false)],
+            ),
+            (
+                vec![request(CID, 1), cancel(OTHER), request(CID, 2)],
+                [(1, false), (2, false)],
+            ),
+            // Cancelled before its turn.
+            (
+                vec![request(CID, 1), request(OTHER, 2), cancel(OTHER)],
+                [(1, false), (2, true)],
+            ),
+            (
+                vec![request(CID, 1), cancel(CID), request(CID, 1), cancel(CID)],
+                [(1, true), (1, true)],
+            ),
+        ] {
+            let endpoint = FakeEndpoint::new();
+            for packet in &packets {
+                endpoint.push_packet(packet);
+            }
+            let hooks = WorkerHooks::noop();
+            let seen = Arc::<Mutex<Vec<(u8, bool)>>>::default();
+            let handler = Cancellable {
+                cancelled: Arc::clone(&hooks.cancelled),
+                seen: Arc::clone(&seen),
+            };
+            let handle = spawn_with_hooks(
+                endpoint.clone(),
+                CtapHidHandler::new(handler).with_keepalive_interval(Duration::from_millis(20)),
+                WorkerConfig::default(),
+                Arc::default(),
+                Box::new(|| {}),
+                hooks,
+            );
+            let start = Instant::now();
+            while seen.lock().unwrap().len() < 2 && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            handle.cancel();
+            assert!(matches!(handle.join(), WorkerOutcome::Clean));
+            assert_eq!(*seen.lock().unwrap(), expected);
+        }
     }
 
     #[test]
