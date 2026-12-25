@@ -3368,7 +3368,11 @@ impl AgentRuntime {
 
         match result {
             Ok(cdp_result) => {
-                let outcome = super::audit_events::BrowserControlOutcome::Success;
+                let outcome = if cdp_result.refused {
+                    super::audit_events::BrowserControlOutcome::Denied
+                } else {
+                    super::audit_events::BrowserControlOutcome::Success
+                };
                 let _ = self.audit_gate.record(
                     super::audit_events::BrowserControlRequestBuilder::new(
                         profile_id.clone(),

@@ -221,8 +221,12 @@ adapter) sends `direct_cdp = true` and a pipe-mode profile refuses it before any
 takes it only to write the request and to process what the browser wrote): a `Runtime.evaluate`
 with `awaitPromise` that waits for a WebAuthn ceremony would otherwise block the ceremony's own
 lease activation, which needs the manager, until the call timed out. One call per lease runs at a
-time; a second gets a `Busy` error. With `browser_scope = "profile"` the sessions of a profile share one browser and its
-pipe, so they see each other's targets and events.
+time; a second gets a `Busy` error. With `browser_scope = "profile"` the
+sessions of a profile share one browser and its pipe, so they see each other's targets and events.
+A message of the browser over 1 MiB is skipped, and the call ends with an error. The sessions stay
+after an answer (a large screenshot) or an event of a page (a long `console.log`). After an event of
+the `Target` domain, which the filter needs, or a message that is not recognised, every session is
+detached and the agent attaches again.
 
 `browser_user` must differ from `principal_user` (and from the daemon user, and must not be
 root) only under a root daemon, where the browser is a separate Unix user that the principal

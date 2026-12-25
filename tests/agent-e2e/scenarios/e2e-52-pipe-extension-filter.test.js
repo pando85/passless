@@ -24,6 +24,7 @@ const EXTENSION_ID = 'lfbahamapdlbimlffmhiomfdemnjhjkc';
 // - even with the worker's target ID in hand (the harness reads it from the daemon's debug log, which the agent does not
 //   need: the filter refuses it either way), attaching to it, asking for its info, activating or closing it is refused;
 // - ordinary page CDP works: the agent navigates the page and evaluates in it;
+// - the sessions of its workers, its service worker and an iframe of another site work too;
 // - the extension still intercepts afterwards: a WebAuthn get() driven through browser-control on the RP page is signed
 //   on the agent path (a pipe-mode passkey login), without touching the human authenticator;
 // - the session's end tears the browser down, and the lease is audited (launch, with its CDP mode, then revoke/cleanup).
@@ -31,7 +32,7 @@ scenario({
   id: 'E2E-52', title: 'pipe mode: browser-control cannot reach the extension worker', ci: true, pinsExpose: 'pipe',
 }, async ctx => {
   const stack = await ctx.stack({
-    rps: { a: { host: 'rp-a.test' } },
+    rps: { a: { host: 'rp-a.test' }, b: { host: 'rp-b.test' } },
     profiles: { agent: { mode: 'same-user', cdpExpose: 'pipe', rules: [{ rp: 'rp-a.test', authenticate: 'allow', register: 'deny' }] } },
   });
   const rp = stack.rp.a;
@@ -158,6 +159,84 @@ scenario({
     assert.equal(evaluated.rc, 0, evaluated.stderr);
     assertVerifiedAssertion(rp, evaluated.response.result.result.value, { username: 'alice' });
     await assertAgentAllowed(stack, { rpId: 'rp-a.test', n: 1 });
+
+    // The page's other targets: a worker, a service worker and an iframe of another site, which is a target of its own.
+    const attached = {};
+    const kinds = { worker: 'blob:', service_worker: `${rp.origin}/service-worker.js`, iframe: '' };
+    const note = r => {
+      for (const { method, params } of r.messages) {
+        const info = method === 'Target.attachedToTarget' && params.targetInfo;
+        if (info && info.url.startsWith(kinds[info.type] ?? '-')) attached[info.type] = params.sessionId;
+      }
+      return r;
+    };
+    note(await control('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, session));
+    const started = note(await control('Runtime.evaluate', {
+      expression: `(() => { window.worker = new Worker(URL.createObjectURL(new Blob(["self.answer = 'worker'"])));
+        const frame = document.createElement('iframe'); frame.src = ${JSON.stringify(`${stack.rp.b.origin}/probe`)}; document.body.append(frame);
+        return navigator.serviceWorker.register('/service-worker.js').then(() => 1); })()`,
+      awaitPromise: true, returnByValue: true,
+    }, session));
+    assert.equal(started.rc, 0, started.stderr);
+    assert.equal(started.response.result.result.value, 1, JSON.stringify(started.response));
+    await waitFor('the sessions of the other targets', async () => {
+      note(await control('Browser.getVersion'));
+      return Object.keys(kinds).every(kind => attached[kind]);
+    }, { timeoutMs: 30000, intervalMs: 200 });
+    for (const [kind, expression, expected] of [['worker', 'self.answer', 'worker'],
+      ['service_worker', 'self.answer', 'service_worker'], ['iframe', 'location.origin', stack.rp.b.origin]]) {
+      // An iframe can be announced before its page is loaded.
+      await waitFor(`${kind} to answer`, async () => {
+        const r = await control('Runtime.evaluate', { expression, returnByValue: true }, attached[kind]);
+        assert.equal(r.rc, 0, `${kind}: ${r.stderr}`);
+        return r.response.result?.result.value === expected;
+      }, { timeoutMs: 30000, intervalMs: 200 });
+    }
+
+    // An answer that is too large (a screenshot of noise) ends its call; the session goes on.
+    const noise = `(() => { const c = document.createElement('canvas'); c.width = c.height = 1000; const x = c.getContext('2d');
+      const d = x.createImageData(1000, 1000); for (let i = 0; i < d.data.length; i++) d.data[i] = i % 4 === 3 ? 255 : Math.random() * 256;
+      x.putImageData(d, 0, 0); document.body.prepend(c); return 1; })()`;
+    assert.equal((await control('Runtime.evaluate', { expression: noise }, session)).rc, 0);
+    const clip = { x: 0, y: 0, width: 1000, height: 1000, scale: 1 };
+    const shot = await control('Page.captureScreenshot', { format: 'png', clip, captureBeyondViewport: true }, session);
+    assert.notEqual(shot.rc, 0, 'the screenshot is over the size limit');
+    assert.match(shot.stderr, /response exceeds size limit/, shot.stderr);
+    const still = await control('Runtime.evaluate', { expression: '6 * 8', returnByValue: true }, session);
+    assert.equal(still.rc, 0, still.stderr);
+    assert.equal(still.response.result.result.value, 48);
+
+    // An event of the page that is too large ends its call too; the session goes on.
+    assert.equal((await control('Runtime.enable', undefined, session)).rc, 0);
+    const logged = await control('Runtime.evaluate', { expression: "console.log('x'.repeat(2 * 1024 * 1024))" }, session);
+    assert.notEqual(logged.rc, 0, 'the event is over the size limit');
+    assert.match(logged.stderr, /response exceeds size limit/, logged.stderr);
+    const onward = await control('Runtime.evaluate', { expression: '7 * 7', returnByValue: true }, session);
+    assert.equal(onward.rc, 0, onward.stderr);
+    assert.equal(onward.response.result.result.value, 49);
+
+    // One that says what a target is (its URL is too large) detaches the sessions, and the agent attaches again.
+    const longUrl = `(() => { const url = location.href; history.replaceState(null, '', '#' + 'x'.repeat(1.5 * 1024 * 1024));
+      setTimeout(() => history.replaceState(null, '', url), 1000); return 1; })()`;
+    let detached = await control('Runtime.evaluate', { expression: longUrl }, session);
+    await waitFor('the event with the long URL', async () => {
+      if (/all sessions were detached/.test(detached.stderr)) return true;
+      detached = await control('Browser.getVersion');
+      return false;
+    }, { timeoutMs: 30000, intervalMs: 200 });
+    await assertDenied('the detached session', 'Runtime.evaluate', { expression: '1' }, session);
+    const again = await waitFor('the page to be attached again', async () => {
+      const r = await control('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+      return r.rc === 0 && r.response.result?.sessionId;
+    }, { timeoutMs: 30000, intervalMs: 200 });
+    const anew = await control('Runtime.evaluate', { expression: '6 * 9', returnByValue: true }, again);
+    assert.equal(anew.rc, 0, anew.stderr);
+    assert.equal(anew.response.result.result.value, 54);
+
+    // A target that is gone: Chromium's own answer, audited as denied.
+    const gone = await control('Target.activateTarget', { targetId: 'GONE' });
+    assert.equal(gone.rc, 0, gone.stderr);
+    assert.equal(gone.response.error.message, 'No target with given id found');
     assert.doesNotMatch(stack.daemon.log().slice(logBefore), HUMAN_CTAP_LOG, 'the human authenticator handled a request');
 
     const denied = auditEvents(await stack.daemon.audit())
@@ -169,6 +248,7 @@ scenario({
     }
     const allowed = auditEvents(await stack.daemon.audit())
       .filter(e => e.kind === 'browser_control.request' && e.outcome === 'success').map(e => e.cdp_method);
+    assert.ok(!allowed.includes('Target.activateTarget'), 'a request for a target that is gone is not audited as a success');
     assert.ok(allowed.includes('Runtime.evaluate') && allowed.includes('Page.navigate'), `ordinary page CDP is audited per command: ${JSON.stringify(allowed)}`);
 
     // The lease is the principal session's: launched once with its CDP mode, and torn down with the session.

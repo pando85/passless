@@ -26,7 +26,9 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json;
 
-use super::cdp_filter::{ExtensionCdpFilter, Inbound, RequestVerdict, TARGET_DENIED};
+use super::cdp_filter::{
+    ExtensionCdpFilter, Inbound, LookedUp, NO_TARGET, RequestVerdict, TARGET_DENIED,
+};
 use super::containment::{ContainmentPlan, ContainmentPolicy, refuse_if_hidraw_accessible};
 use super::launched::{LAUNCHED, Launched, is_running};
 use super::launcher::{
@@ -74,6 +76,9 @@ pub const CDP_MAX_RESPONSE_TOTAL_BYTES: usize = 64 * 1024;
 pub const CDP_MAX_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CDP_MIN_TIMEOUT: Duration = Duration::from_millis(100);
 const CDP_READ_BUF_SIZE: usize = 16 * 1024;
+/// The largest message that is read from the browser. A larger one could not be delivered
+/// ([`CDP_MAX_RESPONSE_TOTAL_BYTES`]).
+const CDP_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 /// The interception extension's manifest. It carries the committed public `key` that fixes the
 /// extension ID ([`AGENT_EXTENSION_ID`]); it is written verbatim, never edited.
 const EXTENSION_MANIFEST_TEMPLATE: &str =
@@ -648,6 +653,8 @@ pub enum CdpError {
     ReadFailed(String),
     Timeout,
     ResponseTooLarge,
+    /// An event that the filter needs was skipped, and so the sessions were detached.
+    EventMissed,
     TooManyMessages,
     /// The pipe-mode extension filter refused the request (`cdp_filter.rs`, review M3).
     Denied(String),
@@ -667,6 +674,11 @@ impl fmt::Display for CdpError {
             Self::ReadFailed(e) => write!(f, "CDP read failed: {}", e),
             Self::Timeout => write!(f, "CDP round-trip timed out"),
             Self::ResponseTooLarge => write!(f, "CDP response exceeds size limit"),
+            Self::EventMissed => write!(
+                f,
+                "a CDP event exceeds the size limit; all sessions were detached, attach to the \
+                 targets again"
+            ),
             Self::TooManyMessages => write!(f, "CDP response exceeds message count limit"),
             Self::Denied(reason) => write!(f, "CDP request denied: {}", reason),
             Self::Busy => write!(
@@ -682,6 +694,8 @@ impl std::error::Error for CdpError {}
 #[derive(Debug)]
 pub struct CdpRoundTripResult {
     pub messages: Vec<String>,
+    /// The request was not forwarded: its target or session is not known to the browser.
+    pub refused: bool,
 }
 
 /// A `browser-control` call that waits for the browser
@@ -1012,6 +1026,8 @@ pub struct BrowserLease {
     pub cdp: Option<DaemonCdpEndpoints>,
     pub cdp_buffer: VecDeque<String>,
     pub cdp_read_buf: Vec<u8>,
+    /// What the browser writes next is the rest of a message that was too large.
+    cdp_skipping: bool,
     /// A `browser-control` call is waiting for its answer on the pipe.
     cdp_busy: bool,
     /// Keeps the agent's pipe-mode CDP traffic away from the Passless extension (review M3).
@@ -1710,6 +1726,7 @@ impl BrowserLauncher {
             cdp: daemon_endpoints,
             cdp_buffer: VecDeque::new(),
             cdp_read_buf: Vec::with_capacity(CDP_READ_BUF_SIZE),
+            cdp_skipping: false,
             cdp_busy: false,
             cdp_filter: ExtensionCdpFilter::new(AGENT_EXTENSION_ID),
             child_reaped: false,
@@ -4192,16 +4209,49 @@ fn read_cdp_pipe(entry: &mut BrowserLease) -> Result<(), CdpError> {
     }
 }
 
-/// The next complete message already read from the browser's CDP pipe.
-fn next_cdp_message(entry: &mut BrowserLease) -> Option<String> {
+/// The next complete message already read from the browser's CDP pipe. One that is too large is an
+/// error once, and then skipped. The filter does not see it: if it may need it, all sessions are
+/// detached.
+fn next_cdp_message(entry: &mut BrowserLease) -> Result<Option<String>, CdpError> {
     loop {
-        let nul_pos = entry.cdp_read_buf.iter().position(|&b| b == 0)?;
+        let nul_pos = entry.cdp_read_buf.iter().position(|&b| b == 0);
+        if entry.cdp_skipping {
+            let Some(nul_pos) = nul_pos else {
+                entry.cdp_read_buf.clear();
+                return Ok(None);
+            };
+            entry.cdp_read_buf.drain(..=nul_pos);
+            entry.cdp_skipping = false;
+            continue;
+        }
+        if nul_pos.unwrap_or(entry.cdp_read_buf.len()) > CDP_MAX_MESSAGE_BYTES {
+            entry.cdp_skipping = true;
+            if ExtensionCdpFilter::can_miss(&entry.cdp_read_buf) {
+                return Err(CdpError::ResponseTooLarge);
+            }
+            return Err(event_missed(entry));
+        }
+        let Some(nul_pos) = nul_pos else {
+            return Ok(None);
+        };
         let mut message = entry.cdp_read_buf.drain(..=nul_pos).collect::<Vec<_>>();
         message.pop();
         if !message.is_empty() {
-            return Some(String::from_utf8_lossy(&message).into_owned());
+            return Ok(Some(String::from_utf8_lossy(&message).into_owned()));
         }
     }
+}
+
+/// The filter did not see an event that it may need: detach all sessions, also those that a message
+/// still waiting for the agent has opened.
+fn event_missed(entry: &mut BrowserLease) -> CdpError {
+    for raw in std::mem::take(&mut entry.cdp_buffer) {
+        entry.cdp_filter.inbound(&raw);
+    }
+    entry.cdp_filter.message_missed();
+    write_filter_commands(entry)
+        .err()
+        .unwrap_or(CdpError::EventMissed)
 }
 
 /// Process the messages already read for `call`: the answers to its target lookups, then (once
@@ -4216,23 +4266,31 @@ fn process_cdp_messages(
                 call.lookup = Some(lookup);
                 return Ok(None);
             }
-            Some(hostile) => {
-                // A target found to be hostile (the extension's or a browser-internal one) has
-                // its sessions detached now.
-                write_filter_commands(entry)?;
-                if hostile {
-                    return Err(CdpError::Denied(TARGET_DENIED.to_string()));
-                }
+            Some(LookedUp::WebContent) => {
                 call.lookup = look_up_or_forward(entry, lookup.rest, lookup.request)?;
+            }
+            Some(LookedUp::Hostile) => {
+                // Its sessions are detached now.
+                write_filter_commands(entry)?;
+                return Err(CdpError::Denied(TARGET_DENIED.to_string()));
+            }
+            Some(LookedUp::Unknown) => {
+                return Ok(Some(CdpRoundTripResult {
+                    messages: vec![answer_for_unknown_target(&lookup)],
+                    refused: true,
+                }));
             }
         }
     }
 
-    while let Some(raw) = entry
-        .cdp_buffer
-        .pop_front()
-        .or_else(|| next_cdp_message(entry))
-    {
+    loop {
+        let raw = match entry.cdp_buffer.pop_front() {
+            Some(raw) => raw,
+            None => match next_cdp_message(entry)? {
+                Some(raw) => raw,
+                None => return Ok(None),
+            },
+        };
         let inbound = entry.cdp_filter.inbound(&raw);
         write_filter_commands(entry)?;
         let message = match inbound {
@@ -4254,10 +4312,10 @@ fn process_cdp_messages(
         if found_response {
             return Ok(Some(CdpRoundTripResult {
                 messages: std::mem::take(&mut call.messages),
+                refused: false,
             }));
         }
     }
-    Ok(None)
 }
 
 /// Write the commands the extension filter decided on (detaches).
@@ -4290,14 +4348,37 @@ fn look_up_or_forward(
     }))
 }
 
-/// Look for the answer to `lookup` in what was read: true when the target is hostile (the
-/// extension's or a browser-internal target), `None` when it is not there yet. The other messages
-/// are kept for the agent (they pass the filter when delivered).
+/// What Chromium answers to a request whose target or session is gone. The request is not forwarded.
+fn answer_for_unknown_target(lookup: &TargetLookup) -> String {
+    let named = lookup.request.pointer("/params/targetId");
+    let (code, message) = if named.and_then(serde_json::Value::as_str) == Some(&lookup.target) {
+        (-32602, NO_TARGET)
+    } else {
+        (-32001, "Session with given id not found.")
+    };
+    serde_json::json!({"id": lookup.request["id"], "error": {"code": code, "message": message}})
+        .to_string()
+}
+
+/// Look for the answer to `lookup` in what was read, `None` when it is not there yet. The other
+/// messages are kept for the agent (they pass the filter when delivered).
 fn lookup_answer(
     entry: &mut BrowserLease,
     lookup: &TargetLookup,
-) -> Result<Option<bool>, CdpError> {
-    while let Some(raw) = next_cdp_message(entry) {
+) -> Result<Option<LookedUp>, CdpError> {
+    let answer = format!("{{\"id\":{},", lookup.id).into_bytes();
+    loop {
+        let raw = match next_cdp_message(entry) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Ok(None),
+            Err(CdpError::ResponseTooLarge) if entry.cdp_read_buf.starts_with(&answer) => {
+                // Without its answer the target is not known to be web content.
+                entry.cdp_filter.refuse_target_sessions(&lookup.target);
+                write_filter_commands(entry)?;
+                return Err(CdpError::ResponseTooLarge);
+            }
+            Err(error) => return Err(error),
+        };
         let id = serde_json::from_str::<serde_json::Value>(&raw)
             .ok()
             .and_then(|message| {
@@ -4306,20 +4387,22 @@ fn lookup_answer(
             });
         match id {
             Some((id, response)) if id == lookup.id => {
-                let hostile = entry.cdp_filter.lookup_result(&lookup.target, &response);
-                return Ok(Some(hostile));
+                let found = entry.cdp_filter.lookup_result(&lookup.target, &response);
+                return Ok(Some(found));
             }
             // A stale answer to an earlier daemon command of the filter.
             Some((id, _)) if ExtensionCdpFilter::is_internal_id(id) => {}
             _ => {
                 if entry.cdp_buffer.len() >= CDP_MAX_RESPONSE_MESSAGES {
+                    // Only the agent does not get it.
+                    entry.cdp_filter.inbound(&raw);
+                    write_filter_commands(entry)?;
                     return Err(CdpError::TooManyMessages);
                 }
                 entry.cdp_buffer.push_back(raw);
             }
         }
     }
-    Ok(None)
 }
 
 fn validate_cdp_request(json: &str) -> Result<(), CdpError> {
@@ -8018,6 +8101,273 @@ mod tests {
             mgr.cdp_round_trip(&lease_id, evaluate, Duration::from_secs(1)),
             Err(CdpError::Denied(_))
         ));
+    }
+
+    fn page_with_session() -> serde_json::Value {
+        let info = serde_json::json!({"targetId": "PAGE", "type": "page", "url": "https://a.test"});
+        serde_json::json!({"method": "Target.attachedToTarget",
+                           "params": {"sessionId": "S", "targetInfo": info}})
+    }
+
+    #[test]
+    fn an_answer_that_is_too_large_ends_its_call_and_no_session() {
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let (daemon_write, daemon_read, mut browser_read, mut browser_write) =
+            create_fake_cdp_pair();
+        let lease_id = inject_lease_with_fake_cdp(&mut mgr, daemon_write, daemon_read);
+        let attached = page_with_session();
+        let filter = &mut mgr.leases.get_mut(&lease_id).unwrap().cdp_filter;
+        filter.inbound(&attached.to_string());
+        let info = attached["params"]["targetInfo"].clone();
+        let browser = std::thread::spawn(move || {
+            let mut forwarded = Vec::new();
+            for data in ["x".repeat(4 * CDP_MAX_MESSAGE_BYTES), "x".to_string()] {
+                let lookup = read_frames(&mut browser_read, 1).remove(0);
+                assert_eq!(lookup["method"], "Target.getTargetInfo", "{lookup}");
+                write_frame(
+                    &mut browser_write,
+                    &serde_json::json!({"id": lookup["id"], "result": {"targetInfo": info}}),
+                );
+                let request = read_frames(&mut browser_read, 1).remove(0);
+                // As Chromium writes it.
+                let answer = format!(
+                    "{{\"id\":{},\"result\":{{\"data\":\"{data}\"}},\"sessionId\":\"S\"}}\0",
+                    request["id"]
+                );
+                browser_write.write_all(answer.as_bytes()).unwrap();
+                forwarded.push(request["method"].clone());
+            }
+            forwarded
+        });
+
+        let ask = |mgr: &mut BrowserProcessManager, id: u64, method: &str| {
+            let request = serde_json::json!({"id": id, "method": method, "sessionId": "S"});
+            mgr.cdp_round_trip(&lease_id, &request.to_string(), Duration::from_secs(5))
+        };
+        let refused = ask(&mut mgr, 1, "Page.captureScreenshot");
+        assert!(
+            matches!(refused, Err(CdpError::ResponseTooLarge)),
+            "{refused:?}"
+        );
+        let answered = ask(&mut mgr, 2, "Runtime.evaluate").unwrap().messages;
+        assert!(answered[0].contains(r#""id":2"#), "{answered:?}");
+        assert_eq!(
+            browser.join().unwrap(),
+            ["Page.captureScreenshot", "Runtime.evaluate"]
+        );
+    }
+
+    #[test]
+    fn a_target_the_browser_does_not_know_is_answered_as_chromium_does() {
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let (daemon_write, daemon_read, mut browser_read, mut browser_write) =
+            create_fake_cdp_pair();
+        let lease_id = inject_lease_with_fake_cdp(&mut mgr, daemon_write, daemon_read);
+        let filter = &mut mgr.leases.get_mut(&lease_id).unwrap().cdp_filter;
+        filter.inbound(&page_with_session().to_string());
+        let browser = std::thread::spawn(move || {
+            for answer in [
+                serde_json::json!({"error": {"code": -32602, "message": NO_TARGET}}),
+                serde_json::json!({"result": {}}),
+            ] {
+                let lookup = read_frames(&mut browser_read, 1).remove(0);
+                assert_eq!(lookup["method"], "Target.getTargetInfo", "{lookup}");
+                let mut answer = answer.clone();
+                answer["id"] = lookup["id"].clone();
+                write_frame(&mut browser_write, &answer);
+            }
+            // Nothing else was sent.
+            let next = read_frames(&mut browser_read, 1).remove(0);
+            write_frame(
+                &mut browser_write,
+                &serde_json::json!({"id": next["id"], "result": {}}),
+            );
+            next["method"].clone()
+        });
+        let ask = |mgr: &mut BrowserProcessManager, request: serde_json::Value| {
+            let timeout = Duration::from_secs(5);
+            let answer = mgr.cdp_round_trip(&lease_id, &request.to_string(), timeout);
+            let answer = answer.unwrap();
+            assert_eq!(answer.messages.len(), 1);
+            let message = serde_json::from_str::<serde_json::Value>(&answer.messages[0]).unwrap();
+            assert_eq!(answer.refused, message.get("error").is_some());
+            message
+        };
+        let close = serde_json::json!({"id": 1, "method": "Target.closeTarget",
+                                       "params": {"targetId": "GONE"}});
+        assert_eq!(
+            ask(&mut mgr, close),
+            serde_json::json!({"id": 1, "error": {"code": -32602, "message": NO_TARGET}})
+        );
+        let reload = serde_json::json!({"id": 2, "method": "Page.reload", "sessionId": "S"});
+        let gone = "Session with given id not found.";
+        assert_eq!(
+            ask(&mut mgr, reload),
+            serde_json::json!({"id": 2, "error": {"code": -32001, "message": gone}})
+        );
+        let version = serde_json::json!({"id": 3, "method": "Browser.getVersion"});
+        assert_eq!(ask(&mut mgr, version)["id"], 3);
+        assert_eq!(browser.join().unwrap(), "Browser.getVersion");
+    }
+
+    /// The browser sends an event of 8 MiB and then answers: the error of the first call, and the
+    /// commands the browser gets.
+    fn call_with_a_large_event(event: &str, expected: &'static [&'static str]) -> CdpError {
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let (daemon_write, daemon_read, mut browser_read, mut browser_write) =
+            create_fake_cdp_pair();
+        let lease_id = inject_lease_with_fake_cdp(&mut mgr, daemon_write, daemon_read);
+        let filter = &mut mgr.leases.get_mut(&lease_id).unwrap().cdp_filter;
+        filter.inbound(&page_with_session().to_string());
+        let mut event = event.as_bytes().to_vec();
+        event.resize(8 * CDP_MAX_MESSAGE_BYTES, b' ');
+        event.push(0);
+        // It is not read to its end by the first call: the next one skips the rest.
+        let browser = std::thread::spawn(move || {
+            browser_write.write_all(&event).unwrap();
+            let requests = read_frames(&mut browser_read, expected.len());
+            let methods: Vec<_> = requests.iter().map(|r| r["method"].clone()).collect();
+            assert_eq!(methods, expected);
+            let last = requests.last().unwrap();
+            write_frame(
+                &mut browser_write,
+                &serde_json::json!({"id": last["id"], "result": {}}),
+            );
+        });
+
+        let request = make_cdp_request(1, "Page.reload");
+        let refused = mgr.cdp_round_trip(&lease_id, &request, Duration::from_secs(5));
+        let kept = mgr.leases[&lease_id].cdp_read_buf.len();
+        assert!(kept <= CDP_MAX_MESSAGE_BYTES + CDP_READ_BUF_SIZE, "{kept}");
+
+        let request = make_cdp_request(2, "Browser.getVersion");
+        let answered = mgr.cdp_round_trip(&lease_id, &request, Duration::from_secs(5));
+        let messages = answered.unwrap().messages;
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains(r#""id":2"#));
+        browser.join().unwrap();
+        refused.unwrap_err()
+    }
+
+    /// During the lookup for a command on session `S` the browser writes `text`, while an attach to
+    /// `OTHER` is pending: the error of that call, the detached sessions, and those that are detached
+    /// when `OTHER` becomes hostile afterwards.
+    fn call_with_a_lookup_and(
+        text: Vec<u8>,
+    ) -> (CdpError, Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let detached_session = |command: serde_json::Value| {
+            assert_eq!(command["method"], "Target.detachFromTarget", "{command}");
+            command["params"]["sessionId"].clone()
+        };
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let (daemon_write, daemon_read, mut browser_read, mut browser_write) =
+            create_fake_cdp_pair();
+        let lease_id = inject_lease_with_fake_cdp(&mut mgr, daemon_write, daemon_read);
+        let filter = &mut mgr.leases.get_mut(&lease_id).unwrap().cdp_filter;
+        filter.inbound(&page_with_session().to_string());
+        filter.note_forwarded(&serde_json::json!({
+            "id": 9, "method": "Target.attachToTarget", "params": {"targetId": "OTHER"}
+        }));
+        let browser = std::thread::spawn(move || {
+            let lookup = read_frames(&mut browser_read, 1).remove(0);
+            let text = String::from_utf8(text).unwrap();
+            let text = text.replace("LOOKUP", &lookup["id"].to_string());
+            // The daemon does not read a message that is too large to its end.
+            let _ = browser_write.write_all(text.as_bytes());
+            // Until the daemon closes the pipe.
+            let mut rest = Vec::new();
+            browser_read.read_to_end(&mut rest).unwrap();
+            rest.split(|&byte| byte == 0)
+                .filter(|frame| !frame.is_empty())
+                .map(|frame| detached_session(serde_json::from_slice(frame).unwrap()))
+                .collect()
+        });
+        let request = serde_json::json!({"id": 1, "method": "Page.reload", "sessionId": "S"});
+        let answer = mgr.cdp_round_trip(&lease_id, &request.to_string(), Duration::from_secs(5));
+        let filter = &mut mgr.leases.get_mut(&lease_id).unwrap().cdp_filter;
+        let info =
+            r#"{"targetInfo":{"targetId":"OTHER","type":"page","url":"chrome://extensions"}}"#;
+        filter.inbound(&make_cdp_event("Target.targetInfoChanged", info));
+        let later = filter.take_commands();
+        let later = later
+            .iter()
+            .map(|text| detached_session(serde_json::from_str(text).unwrap()));
+        let later = later.collect();
+        drop(mgr);
+        (answer.unwrap_err(), browser.join().unwrap(), later)
+    }
+
+    #[test]
+    fn a_message_that_finds_no_place_still_passes_the_filter() {
+        let event = |method: &str, params: &str| make_cdp_event(method, params) + "\0";
+        let full = event("Runtime.consoleAPICalled", "{}").repeat(CDP_MAX_RESPONSE_MESSAGES);
+        let call = |text: &str| {
+            let (error, detached, later) = call_with_a_lookup_and((full.clone() + text).into());
+            assert_eq!(error, CdpError::TooManyMessages, "{text}");
+            (detached, later)
+        };
+        let changed = |url: &str| {
+            let info =
+                format!(r#"{{"targetInfo":{{"targetId":"PAGE","type":"page","url":"{url}"}}}}"#);
+            event("Target.targetInfoChanged", &info)
+        };
+        assert_eq!(call(&changed("chrome://extensions")).0, ["S"]);
+        assert!(call(&changed("https://b.test")).0.is_empty());
+        // The answer to the attach that is pending: its session is known from now on.
+        let (detached, later) = call("{\"id\":9,\"result\":{\"sessionId\":\"NEW\"}}\0");
+        assert!(detached.is_empty(), "{detached:?}");
+        assert_eq!(later, ["NEW"]);
+    }
+
+    #[test]
+    fn a_missed_event_also_detaches_the_sessions_of_messages_that_wait() {
+        let mut text = page_with_session().to_string().replace("\"S\"", "\"NEW\"");
+        text += "\0{\"method\":\"Target.targetInfoChanged\",";
+        text += &" ".repeat(2 * CDP_MAX_MESSAGE_BYTES);
+        text += "\0";
+        let (error, mut detached, _) = call_with_a_lookup_and(text.into_bytes());
+        assert_eq!(error, CdpError::EventMissed);
+        detached.sort_by_key(|session| session.to_string());
+        assert_eq!(detached, ["NEW", "S"]);
+    }
+
+    #[test]
+    fn a_lookup_whose_answer_is_too_large_detaches_the_sessions_of_its_target() {
+        let other = page_with_session()
+            .to_string()
+            .replace("\"S\"", "\"OTHER\"");
+        let other = other.replace("PAGE", "SECOND-PAGE");
+        let url = "x".repeat(2 * CDP_MAX_MESSAGE_BYTES);
+        let answer =
+            format!("{{\"id\":LOOKUP,\"result\":{{\"targetInfo\":{{\"url\":\"{url}\"}}}}}}\0");
+        let (error, detached, _) = call_with_a_lookup_and((other + "\0" + &answer).into_bytes());
+        assert_eq!(error, CdpError::ResponseTooLarge);
+        assert_eq!(detached, ["S"]);
+    }
+
+    #[test]
+    fn a_large_event_that_can_name_a_target_detaches_the_sessions() {
+        for event in [
+            r#"{"method":"Target.targetInfoChanged","params":{"targetInfo":{"#,
+            r#"{"params":{},"method":"Runtime.consoleAPICalled"}"#,
+        ] {
+            let error = call_with_a_large_event(
+                event,
+                &[
+                    "Page.reload",
+                    "Target.detachFromTarget",
+                    "Browser.getVersion",
+                ],
+            );
+            assert_eq!(error, CdpError::EventMissed, "{event}");
+        }
+    }
+
+    #[test]
+    fn a_large_event_of_a_page_ends_its_call_and_no_session() {
+        let event = make_cdp_event("Runtime.consoleAPICalled", "{}");
+        let error = call_with_a_large_event(&event, &["Page.reload", "Browser.getVersion"]);
+        assert_eq!(error, CdpError::ResponseTooLarge);
     }
 
     #[test]
