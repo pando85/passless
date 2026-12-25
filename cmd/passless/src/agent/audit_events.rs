@@ -8,7 +8,7 @@ use passless_core::agent::{
     BrowserLeaseId, CredentialRef, ExternalPrincipal, GrantId, IntentId, PrincipalSessionId,
     ProfileId, SessionEndReason,
 };
-use passless_core::metrics::OperationResult;
+use passless_core::metrics::{AuditDeleteReason, OperationResult};
 use passless_core::sync::{PutResult, SyncError};
 
 use super::grant::{CeremonyId, GrantRequestId};
@@ -998,16 +998,6 @@ pub struct DaemonRecoverMeta {
     truncated_size: u64,
     anchor_segment: u64,
     anchor_sequence: u64,
-}
-
-/// Why old audit records were deleted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuditDeleteReason {
-    /// The log had reached `agents.audit_max_mib`.
-    Limit,
-    /// There was no space left for a new record.
-    DiskFull,
 }
 
 /// How many deleted records are about a profile and an external principal, as far as they name them.

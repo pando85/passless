@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 use super::capacity::RESERVED_DESCRIPTORS;
 
+use passless_core::metrics::Volume;
+
 /// How deep a tree is walked to remove it: each level takes a descriptor and a part of the stack, and a
 /// browser decides how deep its profile is. Directories below are moved up.
 const MAX_REMOVE_DEPTH: usize = 16;
@@ -564,14 +566,22 @@ impl Dir {
 
     /// What is used of the filesystem of this directory, in bytes.
     pub fn filesystem_used(&self) -> io::Result<u64> {
-        let st = self.statvfs()?;
-        Ok(st.f_blocks.saturating_sub(st.f_bfree) * st.f_frsize)
+        Ok(self.filesystem()?.used)
     }
 
     /// What unprivileged users can still store on the filesystem of this directory, in bytes.
     pub fn filesystem_free(&self) -> io::Result<u64> {
         let st = self.statvfs()?;
         Ok(st.f_bavail * st.f_frsize)
+    }
+
+    /// The filesystem of this directory.
+    pub fn filesystem(&self) -> io::Result<Volume> {
+        let st = self.statvfs()?;
+        Ok(Volume {
+            used: st.f_blocks.saturating_sub(st.f_bfree) * st.f_frsize,
+            size: st.f_blocks * st.f_frsize,
+        })
     }
 
     fn statvfs(&self) -> io::Result<libc::statvfs> {
