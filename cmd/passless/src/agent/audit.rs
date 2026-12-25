@@ -252,6 +252,7 @@ pub enum FaultPoint {
     FsyncHeader,
     WriteReserve,
     DeleteFile,
+    FsyncDeletion,
 }
 
 #[cfg(test)]
@@ -696,6 +697,7 @@ impl Tally {
     }
 
     /// Those with the most records, but first those who are in `listed`; and the records of all others.
+    /// Whoever is in a list also fits in the next one: the size is that with the largest number.
     fn list(mut self, listed: &[DeletedOf]) -> (Vec<DeletedOf>, u64) {
         let is_listed = |of: &DeletedOf| {
             listed.iter().any(|l| {
@@ -714,7 +716,11 @@ impl Tally {
         let mut list = Vec::new();
         let mut bytes = 0;
         for of in all {
-            bytes += serde_json::to_vec(&of).map_or(usize::MAX, |json| json.len() + 1);
+            let largest = DeletedOf {
+                records: u64::MAX,
+                ..of.clone()
+            };
+            bytes += serde_json::to_vec(&largest).map_or(usize::MAX, |json| json.len() + 1);
             if list.len() < AuditDeleteMeta::MAX_PROFILES
                 && bytes <= AuditDeleteMeta::MAX_LIST_BYTES
             {
@@ -1161,14 +1167,16 @@ impl AuditGate {
             let Some(name) = name.to_str() else { continue };
             if name.starts_with(EXPORT_TMP_PREFIX) && name.ends_with(".tmp") {
                 log::warn!("agent audit: removing {name}, an export that was not finished");
-                unlinkat(&self.dir_fd, name, UnlinkatFlags::NoRemoveDir)
-                    .map_err(|e| io_error(&format!("delete {name}"), e))?;
+                if let Err(e) = unlinkat(&self.dir_fd, name, UnlinkatFlags::NoRemoveDir) {
+                    log::warn!("agent audit: {name} still takes space: {e}");
+                }
             }
         }
         Ok(())
     }
 
-    /// Delete the file that the log already says is deleted, if the daemon ended before it did so.
+    /// Delete the file that the log already says is deleted, if the daemon ended before it did so. If
+    /// that fails, it is tried again after each record.
     fn finish_deletion(&self, log: &mut Log) -> Result<(), AuditError> {
         let first = log.segments[0].index;
         for deletion in log.deletions.iter().filter(|d| d.segment >= first) {
@@ -1179,7 +1187,11 @@ impl AuditGate {
                     segment_name(deletion.segment)
                 )));
             }
-            self.remove_file(&segment_name(oldest.index))?;
+            if let Err(e) = self.remove_file(&segment_name(oldest.index)) {
+                log::error!("agent audit: {e}; it is tried again after each record");
+                *self.lock_state(&self.undeleted)? = Some(deletion.clone());
+                break;
+            }
             log.segments.remove(0);
         }
         Ok(())
@@ -1190,8 +1202,15 @@ impl AuditGate {
         if self.fault_injector.should_fail(FaultPoint::DeleteFile) {
             return Err(AuditError::Io("injected delete failure".into()));
         }
-        unlinkat(&self.dir_fd, name, UnlinkatFlags::NoRemoveDir)
-            .map_err(|e| io_error(&format!("delete {name}"), e))?;
+        match unlinkat(&self.dir_fd, name, UnlinkatFlags::NoRemoveDir) {
+            // An earlier try deleted it, and failed after that.
+            Ok(()) | Err(nix::Error::ENOENT) => {}
+            Err(e) => return Err(io_error(&format!("delete {name}"), e)),
+        }
+        #[cfg(test)]
+        if self.fault_injector.should_fail(FaultPoint::FsyncDeletion) {
+            return Err(AuditError::Io("injected fsync failure".into()));
+        }
         fsync_dir(&self.dir_fd)
     }
 

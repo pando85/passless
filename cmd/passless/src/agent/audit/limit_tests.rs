@@ -24,9 +24,11 @@ fn user_event(profile: &str, user: &str) -> AuditEvent {
 }
 
 fn names(of: &[DeletedOf]) -> Vec<(&str, u64)> {
-    let name = |of: &DeletedOf| of.external_principal.as_ref().or(of.profile_id.as_ref());
     of.iter()
-        .map(|of| (name(of).unwrap().as_str(), of.records))
+        .map(|of| {
+            let name = of.external_principal.as_ref().or(of.profile_id.as_ref());
+            (name.unwrap().as_str(), of.records)
+        })
         .collect()
 }
 
@@ -590,35 +592,36 @@ fn a_deletion_lists_the_profiles_with_the_most_records() {
 fn whoever_was_deleted_once_stays_in_the_newest_record() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path().join("audit");
-    let mut gate = open(&dir, Some(LIMIT)).unwrap();
+    // A record about a deletion has to be smaller than a file, as it is with every limit that can be set.
+    let limit = Some(256 * 1024);
+    let mut gate = open(&dir, limit).unwrap();
     for _ in 0..5 {
         gate.record(user_event("team", "oidc:victim")).unwrap();
     }
-    record_until_deleted(&gate, &dir, 1);
-    // Longer than all files together, with more names than a list has room for, and a restart.
-    let mut flooded = 0;
-    for round in 0..2 {
-        for at in 0..400 {
-            let user = format!("oidc:{at}-{}", "\"".repeat(100));
+    // More names than a list has room for, until the first record about a deletion is gone too, and with
+    // a restart after each part.
+    let mut names = 0;
+    for files in [2, 6, 12] {
+        while first_file(&dir) < files {
+            let user = format!("oidc:{names}");
             gate.record(user_event("team", &user)).unwrap();
-            flooded += 1;
+            names += 1;
         }
         drop(gate);
-        gate = open(&dir, Some(LIMIT)).unwrap();
-        let deletions = deletions(&gate);
-        assert!(deletions[0].segment > 1, "the first ones are gone, {round}");
-        let last = deletions.last().unwrap();
-        let of = &last.in_all.profiles;
-        assert_eq!(of.iter().filter(|of| of.records == 5).count(), 1);
-        let victim = of.iter().find(|of| of.records == 5).unwrap();
-        assert_eq!(victim.external_principal.as_deref(), Some("oidc:victim"));
-        assert_eq!(victim.profile_id.as_deref(), Some("team"));
-        // Every deleted record is in the totals.
-        let listed: u64 = of.iter().map(|of| of.records).sum();
-        assert_eq!(listed + last.in_all.other_records, last.last_sequence);
-        assert!(serde_json::to_vec(of).unwrap().len() <= AuditDeleteMeta::MAX_LIST_BYTES + 2);
-        assert!(last.last_sequence < flooded + 100);
+        gate = open(&dir, limit).unwrap();
     }
+    let deletions = deletions(&gate);
+    assert!(deletions[0].segment > 1, "the first ones are gone");
+    let last = deletions.last().unwrap();
+    let of = &last.in_all.profiles;
+    assert_eq!(of.len(), AuditDeleteMeta::MAX_PROFILES);
+    assert_eq!(of[0].external_principal.as_deref(), Some("oidc:victim"));
+    assert_eq!(of[0].profile_id.as_deref(), Some("team"));
+    assert_eq!(of[0].records, 5);
+    // Every deleted record is in the totals.
+    let listed: u64 = of.iter().map(|of| of.records).sum();
+    assert!(last.in_all.other_records > 0);
+    assert_eq!(listed + last.in_all.other_records, last.last_sequence);
 }
 
 #[test]
@@ -716,36 +719,93 @@ fn the_record_about_a_deletion_always_fits() {
     }
 }
 
-/// Fails the first deletions.
-struct NotYet(AtomicU64);
+/// Fails the first times.
+struct NotYet(FaultPoint, AtomicU64);
 
 impl FaultInjector for NotYet {
     fn should_fail(&self, point: FaultPoint) -> bool {
         let left = |left: u64| left.checked_sub(1);
-        point == FaultPoint::DeleteFile
+        point == self.0
             && self
-                .0
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+                .1
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, left)
                 .is_ok()
     }
 }
 
+fn about_first(gate: &AuditGate) -> usize {
+    deletions(gate).iter().filter(|d| d.segment == 0).count()
+}
+
 #[test]
 fn a_file_that_cannot_be_deleted_is_tried_again_and_stops_nothing() {
+    for point in [FaultPoint::DeleteFile, FaultPoint::FsyncDeletion] {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("audit");
+        let gate = open_with(&dir, NotYet(point, AtomicU64::new(30))).unwrap();
+        while gate.undeleted.lock().unwrap().is_none() {
+            gate.record(start_event()).unwrap();
+        }
+        let mut records = 0;
+        while gate.undeleted.lock().unwrap().is_some() {
+            gate.record(start_event()).unwrap();
+            gate.verify_all().unwrap();
+            records += 1;
+        }
+        assert_eq!(records, 30);
+        assert!(first_file(&dir) > 0);
+        assert_eq!(about_first(&gate), 1);
+        assert!(size(&dir) <= LIMIT);
+        record_until_deleted(&gate, &dir, 20);
+    }
+}
+
+#[test]
+fn a_start_goes_on_with_a_file_that_cannot_be_deleted() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path().join("audit");
-    let gate = open_with(&dir, NotYet(AtomicU64::new(30))).unwrap();
-    while first_file(&dir) == 0 {
+    let never = || NotYet(FaultPoint::DeleteFile, AtomicU64::new(u64::MAX));
+    let gate = open_with(&dir, never()).unwrap();
+    while gate.undeleted.lock().unwrap().is_none() {
         gate.record(start_event()).unwrap();
-        gate.verify_all().unwrap();
     }
-    assert_eq!(
-        deletions(&gate).iter().filter(|d| d.segment == 0).count(),
-        1
-    );
-    assert!(size(&dir) <= LIMIT);
-    assert!(gate.undeleted.lock().unwrap().is_none());
-    record_until_deleted(&gate, &dir, 4);
+    drop(gate);
+    let gate = open_with(&dir, never()).unwrap();
+    gate.record(start_event()).unwrap();
+    gate.verify_all().unwrap();
+    assert_eq!(first_file(&dir), 0);
+    drop(gate);
+
+    let gate = open_with(&dir, NotYet(FaultPoint::DeleteFile, AtomicU64::new(1))).unwrap();
+    assert_eq!(first_file(&dir), 0);
+    gate.record(start_event()).unwrap();
+    assert!(first_file(&dir) > 0);
+    assert_eq!(about_first(&gate), 1);
+    gate.verify_all().unwrap();
+}
+
+#[test]
+fn nobody_falls_out_of_a_list_when_the_numbers_grow() {
+    let flood = |of: &mut Tally, records| {
+        for at in 0..AuditDeleteMeta::MAX_PROFILES {
+            let external = format!("x:{at:03}{}", "u".repeat(123));
+            of.add(Some("p".repeat(64)), Some(external), records);
+        }
+    };
+    let mut listed = Vec::new();
+    for records in [0, 99, 9_999, 99_999_999] {
+        let mut tally = Tally::default();
+        tally.add(Some("p".repeat(64)), Some("v".repeat(128)), 3);
+        if records > 0 {
+            flood(&mut tally, records);
+        }
+        let (list, others) = tally.list(&listed);
+        assert_eq!(list.last().unwrap().records, 3, "the victim stays");
+        let all: u64 = list.iter().map(|of| of.records).sum();
+        assert_eq!(all + others, 3 + 100 * records);
+        listed = list;
+    }
+    assert!(listed.len() < AuditDeleteMeta::MAX_PROFILES);
 }
 
 #[test]

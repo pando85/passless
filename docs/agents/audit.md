@@ -74,8 +74,8 @@ sequenceDiagram
   the record about that, in `audit.reserve`. It never deletes the newest two files. If one deletion does not help, it
   deletes no more, and agent operations stop, as without a limit. Something else then takes the space, or a snapshot
   of the file system (btrfs, ZFS, LVM) still holds the deleted file.
-- **An old file that cannot be deleted** is tried again after each record, and the log takes more than its limit until
-  then. The daemon's log has the error.
+- **An old file that cannot be deleted** is tried again after each record and at each start, and the log takes more than
+  its limit until then. The daemon's log has the error.
 - **An old file that is damaged** is not deleted, since nobody could say what was in it. Agent operations stop, and the
   daemon does not start again, as after any damage: see below.
 - **Exports are not counted.** They stay in the directory until you delete them.
