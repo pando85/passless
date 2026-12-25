@@ -97,7 +97,7 @@ async function createPin(page, pin, { cancelWhen } = {}) {
   for (let i = 0; i < 300; i++) {
     const shown = await dialog.evaluate(d => d.shown_ ?? d.shadowRoot.querySelector('cr-page-selector')?.selected).catch(() => null);
     if (shown === 'success' || shown === 'error') {
-      return `${shown}: ${(await dialog.locator(`#${shown}`).innerText()).trim()}`;
+      return `${shown}: ${(await dialog.locator(`cr-page-selector > #${shown}`).innerText()).trim()}`;
     }
     await sleep(100);
   }
