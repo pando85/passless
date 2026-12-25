@@ -618,8 +618,7 @@ impl Shared {
             }
             return Err("unauthorized");
         };
-        let epoch = entry.policy_runtime().revocation_epoch();
-        if entry.session().validity(epoch, Instant::now()).is_err() {
+        if entry.session().check(entry.policy_runtime()).is_err() {
             return Err("unauthorized");
         }
         // The relay must run as the lease's browser user (or as the daemon's user when the

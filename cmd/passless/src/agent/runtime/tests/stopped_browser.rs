@@ -38,7 +38,7 @@ impl Echoing {
         let active = ActiveBrowserLease {
             lease_id,
             session_id: session.clone(),
-            over_limit: false,
+            ended: None,
         };
         let browsers = &runtime.profiles[profile].active_browser;
         browsers.lock().unwrap().insert(session.clone(), active);

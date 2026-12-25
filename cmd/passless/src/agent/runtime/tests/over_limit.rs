@@ -1,4 +1,5 @@
-//! A browser that an MCP server uses through the relay, and whose profile goes over its limit.
+//! A browser that an MCP server uses through the relay, and that the daemon ends while the session goes
+//! on: its profile goes over its limit, or its rules change.
 
 use super::super::super::audit::test_support::read_audit_events;
 use super::super::super::cdp_relay::RelayOptions;
@@ -53,7 +54,7 @@ impl Relayed {
         let active = ActiveBrowserLease {
             lease_id: lease.clone(),
             session_id: session.clone(),
-            over_limit: false,
+            ended: None,
         };
         let browsers = &runtime.profiles[profile].active_browser;
         browsers.lock().unwrap().insert(session.clone(), active);
@@ -75,6 +76,22 @@ impl Relayed {
     fn assert_serves(&mut self) {
         let answer = call(&mut self.client, 1, "Browser.getVersion", json!({}));
         assert_eq!(answer["result"]["did"], "Browser.getVersion", "{answer}");
+    }
+
+    /// The answer to the session's next request for a browser, which gets none.
+    fn refused_browser(&self, runtime: &AgentRuntime, profile: &ProfileId) -> String {
+        let answer = runtime.handle_ensure_browser(
+            profile,
+            &self.session,
+            &super::super::super::identity::ProcessIdentityDigest::compute(0, 0, 0, &[]),
+            None,
+            None,
+            false,
+            true,
+            &[],
+            &runtime.profiles[profile],
+        );
+        answer.unwrap_err().message
     }
 
     /// What the daemon tells the session about its browser.
@@ -240,19 +257,8 @@ fn a_relayed_browser_over_its_limit_is_ended_alone_and_its_agent_is_told() {
     };
     let told = read_cookies();
     assert!(told.contains(OVER_LIMIT), "{told}");
-    let told = runtime.handle_ensure_browser(
-        &profile,
-        &full.session,
-        &super::super::super::identity::ProcessIdentityDigest::compute(0, 0, 0, &[]),
-        None,
-        None,
-        false,
-        true,
-        &[],
-        profile_runtime,
-    );
-    let told = told.unwrap_err();
-    assert!(told.message.contains(OVER_LIMIT), "{told:?}");
+    let told = full.refused_browser(&runtime, &profile);
+    assert!(told.contains(OVER_LIMIT), "{told}");
     assert_eq!(full.status(&runtime, &profile), "no_browser");
     let told = read_cookies();
     assert!(told.contains("has no browser"), "{told}");
@@ -262,7 +268,57 @@ fn a_relayed_browser_over_its_limit_is_ended_alone_and_its_agent_is_told() {
     other.assert_serves();
     assert!(runs(other.browser as libc::pid_t) && runs(other.process));
     let active = profile_runtime.active_browser.lock().unwrap();
-    assert!(active[&other.session].lease_id == other.lease && !active[&other.session].over_limit);
+    assert!(
+        active[&other.session].lease_id == other.lease && active[&other.session].ended.is_none()
+    );
     drop(active);
+    runtime.shutdown();
+}
+
+#[test]
+fn an_agent_is_told_once_that_its_rules_changed_and_goes_on() {
+    const NAME: &str = "agent::runtime::tests::over_limit::an_agent_is_told_once_that_its_rules_changed_and_goes_on";
+    let Some((_, dir)) = own_process() else {
+        in_own_process(NAME, "relayed").unwrap_or_else(|output| panic!("{output}"));
+        return;
+    };
+    let (runtime, _) = start_runtime(&dir);
+    *runtime.manager() = BrowserProcessManager::with_spawner(
+        Arc::new(SystemClock),
+        Arc::new(super::super::super::browser::DirectExecSpawner),
+    );
+    let profile = ProfileId::new("one").unwrap();
+    let browsers = tempfile::tempdir().unwrap();
+    let config = sleeping_browser(browsers.path());
+    let agent = Relayed::start(&runtime, &profile, &config);
+    let reload = |from: &str, to: &str| {
+        let path = dir.join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from));
+        std::fs::write(&path, text.replace(from, to)).unwrap();
+        runtime.handle_reload_policy(&profile).unwrap();
+    };
+
+    reload(
+        "rp_id = \"rp.test\"",
+        "# The same rules.\nrp_id = \"rp.test\"",
+    );
+    assert!(runs(agent.browser as libc::pid_t));
+
+    reload("authenticate = \"allow\"", "authenticate = \"deny\"");
+    assert!(!runs(agent.browser as libc::pid_t));
+    // Before it has asked, the reason stays, whatever else changes.
+    reload(
+        "mode = \"same-user\"",
+        "mode = \"same-user\"\nmax_operations = 5",
+    );
+    assert_eq!(agent.status(&runtime, &profile), "policy_changed");
+    let told = agent.refused_browser(&runtime, &profile);
+    assert!(told.contains(POLICY_CHANGED), "{told}");
+    assert!(told.contains("sign-ins are gone"), "{told}");
+    assert_eq!(agent.status(&runtime, &profile), "no_browser");
+    let next = agent.refused_browser(&runtime, &profile);
+    assert!(!next.contains(POLICY_CHANGED), "{next}");
+    assert!(runs(agent.process), "its session goes on");
     runtime.shutdown();
 }

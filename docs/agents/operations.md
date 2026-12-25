@@ -99,7 +99,8 @@ rejected as `replayed_operation`. A different request that reuses a challenge is
 the budget is used up, requests fail with `operation_budget_exhausted`. Treat both as terminal: do not
 retry in a loop. The daemon answers `busy` when a limit in `agents.limits` is reached.
 
-A reload that changes the effective policy revokes every session; an unchanged reload revokes none.
+A reload revokes the sessions of the profiles whose effective policy it changes, and no others
+([Policy reload](configuration.md#policy-reload)). Revoking a granted rule ends the sessions of its profile.
 
 ## Same-user and isolated
 
@@ -154,14 +155,34 @@ passless agent-admin grants clear --profile <profile> --confirm
 ```
 
 `sessions` are browser bearer sessions, `principals` are agent sessions, `grants` are the approvals
-stored by escalation ([Rules](rules.md#granted-rules)). Revoking a grant revokes every active
-session. Revoking a wildcard registration grant (`KIND` `registration`, `RULE` `*`) frees a slot under
+stored by escalation ([Rules](rules.md#granted-rules)). Revoking a grant ends the active sessions of
+its profile, not those of others. Revoking a wildcard registration grant (`KIND` `registration`, `RULE` `*`) frees a slot under
 `max_wildcard_registrations` but leaves the credential: delete it with
 `passless agent-admin credential delete <ref> --confirm`, and remove the passkey at the site. After a compromise also end the managed browsers and use the site's own session revocation.
 
+### Emergency: end all sessions at once
+
+```bash
+passless agent-admin principals revoke --all --confirm
+```
+
+It ends the sessions of all profiles in one step. When it returns, their agents, browsers and pending approvals are gone,
+and none of them can sign any more; a signature under way is either finished before or refused. The answer says how many
+sessions ended, and the audit has a record for each. Also no pre-approval of before is valid.
+
+It keeps nobody out: agents can start new sessions. To prevent that, run `profile disable` for a profile before, or stop
+the daemon, which ends all sessions as well. In a Helm release with several pods each pod has its own sessions, so run it
+in each:
+
+```bash
+for pod in $(kubectl get pods -l app.kubernetes.io/name=passless-raa -o name); do
+    kubectl exec "$pod" -- passless agent-admin principals revoke --all --confirm
+done
+```
+
 ## Rollback
 
-1. Disable every profile and revoke active sessions.
+1. Disable every profile and [revoke all sessions](#emergency-end-all-sessions-at-once).
 2. End managed browsers; quarantine runtime state you cannot verify.
 3. Set `[agents].enabled = false` and restart the daemon.
 4. Revoke site-side sessions or credentials separately.

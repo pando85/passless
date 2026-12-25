@@ -277,7 +277,7 @@ request is only accepted from that session (or, under `browser_scope = "session"
 for its own browser). The first registration ceremony of that browser at that site consumes it (or
 adopts the request while it is still pending), with no second prompt; a second registration prompts
 again. It lasts 10 minutes at most and never outlives its principal session. It is dropped when its
-session ends, its browser lease is revoked, the policy reloads with a change, or `grants revoke` or
+session ends, its browser lease is revoked, a reload changes the policy of its profile, or `grants revoke` or
 `grants clear` reaches the site. The audit records each token as `pre_approval.issued`, `consumed` or
 `expired` with the reason. The prompt still counts toward `wildcard_registration_prompts_per_day` when the approval is lost this way, and `agent-admin profile check` shows how many of those prompts the last 24 hours used.
 
@@ -334,7 +334,7 @@ passless agent request-access linear.app --profile coding --account bob --json
   records `selection_rule = "session-account"`. The page sees nothing new: a mismatch is the usual
   `NotAllowedError`.
 - **Lifetime.** It ends with the principal session that made it (its end or its `max_session_ttl`), a
-  policy reload with a change, or a revocation (`grants revoke`, `grants clear`). With `browser_scope = "session"` it applies to that session's browser only. With
+  policy reload that changes its profile, or a revocation (`grants revoke`, `grants clear`). With `browser_scope = "session"` it applies to that session's browser only. With
   `browser_scope = "profile"` the browser is shared and so is the choice: the last choice for a site
   wins for every session attached to the browser. Use `browser_scope = "session"` when two agents of one
   profile must use different accounts at the same site.

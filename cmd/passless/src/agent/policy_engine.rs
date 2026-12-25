@@ -167,6 +167,47 @@ impl EscalationSettings {
     }
 }
 
+/// Settings outside the profiles that no digest has and that still bear on what an agent may do: a
+/// change ends the sessions of all profiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SettingsOfAll {
+    allow_automatic_human_path: bool,
+    browser_path: Option<std::path::PathBuf>,
+}
+
+impl SettingsOfAll {
+    /// Every field of the configuration is named, so that a new one does not compile until somebody
+    /// has decided where it belongs. In doubt, that is here.
+    fn of(config: &AgentConfig) -> Self {
+        let AgentConfig {
+            allow_automatic_human_path,
+            browser_path,
+            // In the digest of each profile that it affects.
+            profiles: _,
+            acknowledge_global_same_user: _,
+            acknowledge_same_user_registration: _,
+            acknowledge_global_registration: _,
+            escalation_timeout: _,
+            escalation_cooldown: _,
+            // A reload refuses a change (`AgentConfig::reload_incompatibility`).
+            enabled: _,
+            audit_path: _,
+            audit_max_mib: _,
+            limits: _,
+            notify_user: _,
+            state_dir: _,
+            firecrawl: _,
+            vault: _,
+            // The space of new browsers, which decides nothing.
+            browser_profile_mib: _,
+        } = config;
+        Self {
+            allow_automatic_human_path: *allow_automatic_human_path,
+            browser_path: browser_path.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PolicyGenerationSnapshot {
     pub generation_id: PolicyGenerationId,
@@ -175,12 +216,33 @@ pub struct PolicyGenerationSnapshot {
     pub generation: u64,
     pub snapshots: Vec<PolicySnapshot>,
     pub digest: PolicyDigest,
+    settings_of_all: SettingsOfAll,
     pub created_at_mono: u64,
 }
 
 impl PolicyGenerationSnapshot {
     pub fn find_snapshot(&self, profile_id: &ProfileId) -> Option<&PolicySnapshot> {
         self.snapshots.iter().find(|s| s.profile_id == *profile_id)
+    }
+
+    /// The profiles of either generation whose policy is not the same in `next`: all, if a setting
+    /// for everybody changed.
+    fn changed_profiles(&self, next: &Self) -> Vec<ProfileId> {
+        let digest = |generation: &Self, profile: &ProfileId| {
+            generation.find_snapshot(profile).map(|s| s.digest.clone())
+        };
+        let of_both = self.snapshots.iter().chain(&next.snapshots);
+        let mut changed: Vec<ProfileId> = of_both
+            .map(|snapshot| &snapshot.profile_id)
+            .filter(|profile| {
+                self.settings_of_all != next.settings_of_all
+                    || digest(self, profile) != digest(next, profile)
+            })
+            .cloned()
+            .collect();
+        changed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        changed.dedup();
+        changed
     }
 
     pub fn is_stale(&self, max_age: Duration, now_mono: u64) -> bool {
@@ -232,16 +294,22 @@ pub struct PolicyRuntime {
     /// Serializes reloads, so the numeric generation is read, bumped and published atomically:
     /// concurrent reloads get distinct, strictly increasing generations.
     reload_lock: Mutex<()>,
-    /// Revocation epoch (ADR 0014 section 6.4, plan R16): bumped by a reload that changes the
-    /// effective policy, a granted-rule revocation and any other config change. Every bearer
-    /// session records it at creation and is revoked once it moves.
-    revocation_epoch: AtomicU64,
+    /// The revocation epoch of each profile (ADR 0014 section 6.4, plan R16): bumped by a reload
+    /// that changes the effective policy of the profile and by a revocation of its granted rules.
+    /// Every bearer session records its profile's at creation and is revoked once it moves. The
+    /// keys are the profiles of the start: a reload cannot add one. A profile that is gone has
+    /// [`NO_REVOCATION_EPOCH`].
+    revocation_epochs: HashMap<String, AtomicU64>,
+    /// The last number given to any profile as its revocation epoch. It only goes up, so a number
+    /// never comes back, for no profile: also one that was removed and added again does not get one
+    /// that an old session or approval still holds.
+    last_revocation_epoch: AtomicU64,
     /// Grant epoch: bumped when a granted rule is added (P7). It never revokes sessions.
     grant_epoch: AtomicU64,
-    /// Key-use gate for the revocation epoch (review M1): ceremonies hold the read side from the
-    /// pre-key-use re-check to the end of key use; [`Self::bump_revocation_epoch`] takes the
-    /// write side, so once a bump returns no ceremony that checked the old epoch can still use a
-    /// key.
+    /// Key-use gate for the revocation epochs (review M1): ceremonies hold the read side from the
+    /// pre-key-use re-check to the end of key use; [`Self::bump_revocation_epoch`] and a reload
+    /// take the write side, so once a bump returns no ceremony that checked the old epoch can
+    /// still use a key. One gate for all profiles: it is held for one use of a key only.
     key_use_gate: RwLock<()>,
 }
 
@@ -252,11 +320,25 @@ pub struct ReloadOutcome {
     pub digest: PolicyDigest,
     /// The numeric generation now in force.
     pub generation: u64,
-    /// Whether the effective policy changed. An unchanged digest leaves the generation, the
-    /// session grants and the revocation epoch untouched.
-    pub changed: bool,
-    /// The revocation epoch now in force.
-    pub revocation_epoch: u64,
+    /// The profiles whose effective policy changed: their sessions are revoked. All others keep
+    /// their session grants and their revocation epoch.
+    pub changed_profiles: Vec<ProfileId>,
+}
+
+impl ReloadOutcome {
+    /// Whether the effective policy of any profile changed. If not, the generation stays too.
+    pub fn changed(&self) -> bool {
+        !self.changed_profiles.is_empty()
+    }
+}
+
+/// The revocation epoch of a profile that does not exist. Nothing is valid under it.
+pub const NO_REVOCATION_EPOCH: u64 = 0;
+
+/// Whether what was issued under the revocation epoch `held` is still valid while `live` is that of
+/// its profile.
+pub fn epoch_holds(held: u64, live: u64) -> bool {
+    live != NO_REVOCATION_EPOCH && held == live
 }
 
 impl PolicyRuntime {
@@ -269,18 +351,15 @@ impl PolicyRuntime {
         let gen_arc = Arc::new(generation);
 
         let mut grant_registries = HashMap::new();
+        let mut revocation_epochs = HashMap::new();
+        let mut last_revocation_epoch = NO_REVOCATION_EPOCH;
         for snapshot in &gen_arc.snapshots {
-            let registry = GrantRegistry::new(
-                Arc::clone(&clock),
-                gen_arc.generation_id.clone(),
-                snapshot.digest.clone(),
-                snapshot.max_grant_ttl_secs,
-                snapshot.allowed_actions.clone(),
-                snapshot.max_concurrent_grants,
-                audit_gate.clone(),
-            )
-            .with_max_session_ttl(snapshot.max_session_ttl_secs);
-            grant_registries.insert(snapshot.profile_id.as_str().to_string(), registry);
+            let profile = snapshot.profile_id.as_str().to_string();
+            let registry =
+                Self::grant_registry(&clock, &gen_arc.generation_id, snapshot, &audit_gate);
+            grant_registries.insert(profile.clone(), registry);
+            last_revocation_epoch += 1;
+            revocation_epochs.insert(profile, AtomicU64::new(last_revocation_epoch));
         }
 
         Ok(Self {
@@ -290,10 +369,30 @@ impl PolicyRuntime {
             audit_gate,
             granted_rules: Arc::new(NoGrantedRules),
             reload_lock: Mutex::new(()),
-            revocation_epoch: AtomicU64::new(1),
+            revocation_epochs,
+            last_revocation_epoch: AtomicU64::new(last_revocation_epoch),
             grant_epoch: AtomicU64::new(1),
             key_use_gate: RwLock::new(()),
         })
+    }
+
+    /// An empty registry for the session grants of a profile under `snapshot`.
+    fn grant_registry(
+        clock: &Arc<dyn Clock>,
+        generation_id: &PolicyGenerationId,
+        snapshot: &PolicySnapshot,
+        audit_gate: &Option<Arc<AuditGate>>,
+    ) -> GrantRegistry {
+        GrantRegistry::new(
+            Arc::clone(clock),
+            generation_id.clone(),
+            snapshot.digest.clone(),
+            snapshot.max_grant_ttl_secs,
+            snapshot.allowed_actions.clone(),
+            snapshot.max_concurrent_grants,
+            audit_gate.clone(),
+        )
+        .with_max_session_ttl(snapshot.max_session_ttl_secs)
     }
 
     /// Install the granted-rules store consulted by [`Self::resolve`].
@@ -350,6 +449,7 @@ impl PolicyRuntime {
             generation,
             snapshots,
             digest,
+            settings_of_all: SettingsOfAll::of(config),
             created_at_mono: now_mono,
         })
     }
@@ -360,6 +460,35 @@ impl PolicyRuntime {
         acknowledged: Acknowledgements,
         escalation: EscalationSettings,
     ) -> Result<PolicySnapshot, PolicyRuntimeError> {
+        // Every field is named, so that a new one does not compile until somebody has put it into the
+        // digest below, or here with the reason why not.
+        let AgentProfileConfig {
+            mode: _,
+            principal_user: _,
+            credential_refs: _,
+            max_grant_ttl: _,
+            max_session_ttl: _,
+            max_operations: _,
+            max_concurrent_sessions: _,
+            max_concurrent_grants: _,
+            browser_scope: _,
+            max_granted_rules: _,
+            credential_selection: _,
+            max_wildcard_registrations: _,
+            wildcard_registration_prompts_per_day: _,
+            pre_request_actions: _,
+            storage: _,
+            rules: _,
+            start_url: _,
+            browser_command: _,
+            browser_user: _,
+            browser_runtime_root: _,
+            browser_cdp_expose: _,
+            browser_cdp_port: _,
+            // Not in the digest: ignored since agents use no UHID device, and what the parser saw.
+            device: _,
+            legacy: _,
+        } = config;
         let mut rules = config.rules.clone();
         rules.sort_by_key(|rule| rule.rp_id.trim().to_ascii_lowercase());
         let mut normalized_rp_ids: Vec<String> = rules
@@ -492,9 +621,12 @@ impl PolicyRuntime {
         lock_order::lock(&self.grants, LockLevel::Policy)
     }
 
-    /// The live revocation epoch (ADR 0014 section 6.4).
-    pub fn revocation_epoch(&self) -> u64 {
-        self.revocation_epoch.load(Ordering::Acquire)
+    /// The live revocation epoch of a profile (ADR 0014 section 6.4), or [`NO_REVOCATION_EPOCH`]
+    /// if it does not exist.
+    pub fn revocation_epoch(&self, profile_id: &ProfileId) -> u64 {
+        self.revocation_epochs
+            .get(profile_id.as_str())
+            .map_or(NO_REVOCATION_EPOCH, |epoch| epoch.load(Ordering::Acquire))
     }
 
     /// The live grant epoch. Adding a granted rule bumps it; it never revokes sessions.
@@ -502,13 +634,39 @@ impl PolicyRuntime {
         self.grant_epoch.load(Ordering::Acquire)
     }
 
-    /// Revoke every bearer session: bump the revocation epoch. Called for a policy change, a
-    /// granted-rule revocation (P7) and any other configuration change. Returns the new epoch.
+    /// Revoke every bearer session of a profile: bump its revocation epoch. Called for a
+    /// granted-rule revocation (P7); a reload does it for the profiles it changes.
     ///
     /// Waits for every ceremony between its pre-key-use re-check and the end of key use.
-    pub fn bump_revocation_epoch(&self) -> u64 {
+    pub fn bump_revocation_epoch(&self, profile_id: &ProfileId) {
+        self.bump_revocation_epochs(std::slice::from_ref(profile_id));
+    }
+
+    /// [`Self::bump_revocation_epoch`] of every profile: no session is valid afterwards.
+    pub fn bump_all_revocation_epochs(&self) {
+        let generation = self.current_generation();
+        let all: Vec<ProfileId> = generation
+            .snapshots
+            .iter()
+            .map(|snapshot| snapshot.profile_id.clone())
+            .collect();
+        self.bump_revocation_epochs(&all);
+    }
+
+    fn bump_revocation_epochs(&self, profiles: &[ProfileId]) {
         let _gate = lock_order::write(&self.key_use_gate, LockLevel::EpochKeyUse);
-        self.revocation_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        // Read under the gate, so that the last of two bumps at the same time sees a profile gone.
+        let generation = self.current_generation();
+        for profile in profiles {
+            let Some(epoch) = self.revocation_epochs.get(profile.as_str()) else {
+                continue;
+            };
+            let next = match generation.find_snapshot(profile) {
+                Some(_) => self.last_revocation_epoch.fetch_add(1, Ordering::AcqRel) + 1,
+                None => NO_REVOCATION_EPOCH,
+            };
+            epoch.store(next, Ordering::Release);
+        }
     }
 
     /// Hold off a revocation-epoch bump until the guard is dropped (review M1). Ceremonies take it
@@ -737,44 +895,45 @@ impl PolicyRuntime {
 
     /// Replace the compiled policy with `config` (already read and validated by the caller).
     ///
-    /// A reload whose digest is unchanged is a no-op: the generation, the session grants and the
-    /// revocation epoch stay as they are, so live sessions continue. A reload that changes the
-    /// effective policy compiles a new generation, replaces the session-grant registries, cancels
-    /// and bumps the revocation epoch, which revokes every bearer session (ADR 0014
-    /// sections 6.4 and 9, invariant 18). An invalid configuration leaves everything untouched.
+    /// The digests of the compiled profiles are compared, not the text of the file. A profile whose
+    /// digest is the same keeps its session grants and its revocation epoch, so its live sessions
+    /// continue. The digest of a profile has the global settings that affect it, so a change of one
+    /// counts for every such profile. For each changed profile a new session-grant registry takes
+    /// the place of the old one and the revocation epoch is bumped, which revokes its bearer
+    /// sessions (ADR 0014 sections 6.4 and 9, invariant 18). If no profile changed, the generation
+    /// stays as well. An invalid configuration leaves everything untouched.
     pub fn reload(&self, config: &AgentConfig) -> Result<ReloadOutcome, PolicyRuntimeError> {
         let _reload = lock_order::lock(&self.reload_lock, LockLevel::PolicyReload);
         let current = self.current_generation();
         let now_mono = self.clock.monotonic_secs();
         let next_generation = current.generation.saturating_add(1);
         let new_generation = Self::compile_generation(config, now_mono, next_generation)?;
-        if new_generation.digest == current.digest {
+        let changed_profiles = current.changed_profiles(&new_generation);
+        if changed_profiles.is_empty() {
             return Ok(ReloadOutcome {
                 digest: current.digest.clone(),
                 generation: current.generation,
-                changed: false,
-                revocation_epoch: self.revocation_epoch(),
+                changed_profiles,
             });
         }
         let new_digest = new_generation.digest.clone();
 
-        let mut new_registries = HashMap::new();
-        for snapshot in &new_generation.snapshots {
-            let registry = GrantRegistry::new(
-                Arc::clone(&self.clock),
-                new_generation.generation_id.clone(),
-                snapshot.digest.clone(),
-                snapshot.max_grant_ttl_secs,
-                snapshot.allowed_actions.clone(),
-                snapshot.max_concurrent_grants,
-                self.audit_gate.clone(),
-            )
-            .with_max_session_ttl(snapshot.max_session_ttl_secs);
-            new_registries.insert(snapshot.profile_id.as_str().to_string(), registry);
-        }
-
         // Each policy lock is taken alone (LOCKING.md): no policy guard is held across another.
-        *self.lock_grants() = new_registries;
+        {
+            let mut grants = self.lock_grants();
+            for profile in &changed_profiles {
+                grants.remove(profile.as_str());
+                if let Some(snapshot) = new_generation.find_snapshot(profile) {
+                    let registry = Self::grant_registry(
+                        &self.clock,
+                        &new_generation.generation_id,
+                        snapshot,
+                        &self.audit_gate,
+                    );
+                    grants.insert(profile.as_str().to_string(), registry);
+                }
+            }
+        }
         {
             let _level = lock_order::enter(LockLevel::Policy);
             let mut current = self
@@ -785,13 +944,12 @@ impl PolicyRuntime {
         }
         // Published after the new generation, so a ceremony that sees the new epoch also sees the
         // new rules when it re-resolves.
-        let revocation_epoch = self.bump_revocation_epoch();
+        self.bump_revocation_epochs(&changed_profiles);
 
         Ok(ReloadOutcome {
             digest: new_digest,
             generation: next_generation,
-            changed: true,
-            revocation_epoch,
+            changed_profiles,
         })
     }
 
@@ -1126,20 +1284,20 @@ mod tests {
         let before = runtime.digest();
         let mut unpinned = config.clone();
         unpinned.profiles.get_mut("coding").unwrap().credential_refs = None;
-        assert!(runtime.reload(&unpinned).unwrap().changed);
+        assert!(runtime.reload(&unpinned).unwrap().changed());
         assert_ne!(runtime.digest(), before);
         assert_eq!(runtime.profile_pins(&id), Some(ProfilePins::Unset));
         // An empty pin list is not the same as no pin list (digest version 6).
         let mut empty = unpinned.clone();
         empty.profiles.get_mut("coding").unwrap().credential_refs = Some(vec![]);
-        assert!(runtime.reload(&empty).unwrap().changed);
+        assert!(runtime.reload(&empty).unwrap().changed());
         assert_eq!(
             runtime.profile_pins(&id),
             Some(ProfilePins::Configured(vec![]))
         );
         let mut unacknowledged = empty.clone();
         unacknowledged.acknowledge_global_registration.clear();
-        assert!(runtime.reload(&unacknowledged).unwrap().changed);
+        assert!(runtime.reload(&unacknowledged).unwrap().changed());
         assert!(
             !runtime
                 .escalation_profile(&id)
@@ -1486,7 +1644,8 @@ mod tests {
         let (runtime, _clock) = make_runtime(&config);
         assert_eq!(runtime.generation_number(), 1);
         assert_eq!(runtime.current_generation().generation, 1);
-        assert_eq!(runtime.revocation_epoch(), 1);
+        let pid = ProfileId::new("gen").unwrap();
+        assert_eq!(runtime.revocation_epoch(&pid), 1);
 
         let digest_before = runtime.digest();
         let generation_id_before = runtime.current_generation().generation_id.clone();
@@ -1494,7 +1653,7 @@ mod tests {
         // A reload with an unchanged digest is a no-op: same generation, same generation id, and
         // no session is revoked (the revocation epoch stays).
         let outcome = runtime.reload(&config).unwrap();
-        assert!(!outcome.changed);
+        assert!(!outcome.changed());
         assert_eq!(outcome.digest, digest_before);
         assert_eq!(runtime.digest(), digest_before);
         assert_eq!(runtime.generation_number(), 1);
@@ -1502,21 +1661,175 @@ mod tests {
             runtime.current_generation().generation_id,
             generation_id_before
         );
-        assert_eq!(runtime.revocation_epoch(), 1);
+        assert_eq!(runtime.revocation_epoch(&pid), 1);
 
         let mut changed = config.clone();
         changed.profiles.get_mut("gen").unwrap().rules[0].authenticate = RuleAction::Request;
         let outcome = runtime.reload(&changed).unwrap();
-        assert!(outcome.changed);
+        assert!(outcome.changed());
         assert_ne!(outcome.digest, digest_before);
         assert_eq!(runtime.generation_number(), 2);
-        assert_eq!(outcome.revocation_epoch, 2);
-        assert_eq!(runtime.revocation_epoch(), 2);
+        assert_eq!(runtime.revocation_epoch(&pid), 2);
         assert_eq!(
             runtime.grant_epoch(),
             1,
             "a reload never touches the grant epoch"
         );
+    }
+
+    /// A runtime of three profiles, with an active session grant in each.
+    fn three_profiles() -> (AgentConfig, PolicyRuntime, Vec<(ProfileId, GrantId)>) {
+        let mut config = make_isolated_config("alice", vec!["a.example", "b.example"], false);
+        for name in ["bob", "carol"] {
+            let other = make_isolated_config(name, vec!["a.example", "b.example"], false);
+            config.profiles.extend(other.profiles);
+        }
+        let (runtime, _clock) = make_runtime(&config);
+        let grants = ["alice", "bob", "carol"].map(|name| {
+            let profile = ProfileId::new(name).unwrap();
+            let grant = active_session_grant(&runtime, &profile);
+            (profile, grant)
+        });
+        (config, runtime, grants.into())
+    }
+
+    fn active_session_grant(runtime: &PolicyRuntime, profile: &ProfileId) -> GrantId {
+        let request = GrantRequestParams {
+            profile_id: profile.clone(),
+            session_id: PrincipalSessionId::new(),
+            principal_digest: [3u8; 32],
+            rp_ids: vec!["a.example".to_string()],
+            credentials: Vec::new(),
+            requested_ttl_secs: 60,
+            external_principal: None,
+        };
+        let request = runtime.admin_request_session_grant(request, true).unwrap();
+        runtime
+            .admin_approve_grant(&request, &super::super::identity::admin_authority())
+            .unwrap()
+    }
+
+    /// The names of the profiles that `next` changes, after a check that exactly these lost their
+    /// session grants and their epoch and that all others can still sign and get new grants.
+    fn reload_and_check(change: impl FnOnce(&mut AgentConfig)) -> Vec<String> {
+        let (config, runtime, grants) = three_profiles();
+        let before: Vec<u64> = grants
+            .iter()
+            .map(|(profile, _)| runtime.revocation_epoch(profile))
+            .collect();
+        let mut next = config.clone();
+        change(&mut next);
+        let outcome = runtime.reload(&next).unwrap();
+        for ((profile, grant), before) in grants.iter().zip(before) {
+            let kept = !outcome.changed_profiles.contains(profile);
+            let active = runtime
+                .resolve_grant_for_sign(profile, grant)
+                .is_some_and(|g| !g.is_revoked);
+            assert_eq!(active, kept, "{profile}");
+            let holds = epoch_holds(before, runtime.revocation_epoch(profile));
+            assert_eq!(holds, kept, "{profile}");
+            active_session_grant(&runtime, profile);
+        }
+        let generation = if outcome.changed() { 2 } else { 1 };
+        assert_eq!(runtime.generation_number(), generation);
+        let names = outcome.changed_profiles.iter();
+        names.map(|p| p.as_str().to_string()).collect()
+    }
+
+    #[test]
+    fn a_reload_ends_only_the_sessions_of_the_profiles_it_changes() {
+        let profile =
+            |config: &mut AgentConfig, name: &str, change: fn(&mut AgentProfileConfig)| {
+                change(config.profiles.get_mut(name).unwrap());
+            };
+        // Tighter, looser, a new rule and a limit: each counts for its own profile.
+        let changes: [fn(&mut AgentProfileConfig); 5] = [
+            |p| p.rules[0].authenticate = RuleAction::Deny,
+            |p| p.rules[0].register = RuleAction::Allow,
+            |p| {
+                p.rules
+                    .push(rule("c.example", RuleAction::Allow, RuleAction::Deny))
+            },
+            |p| p.max_operations = 3,
+            |p| p.credential_refs = Some(Vec::new()),
+        ];
+        for change in changes {
+            assert_eq!(reload_and_check(|c| profile(c, "bob", change)), ["bob"]);
+        }
+        let both = reload_and_check(|c| {
+            profile(c, "carol", |p| p.max_operations = 3);
+            profile(c, "alice", |p| p.max_operations = 4);
+        });
+        assert_eq!(both, ["alice", "carol"]);
+    }
+
+    #[test]
+    fn a_reload_with_another_text_and_the_same_policy_ends_no_session() {
+        assert!(reload_and_check(|_| ()).is_empty());
+        let reordered = reload_and_check(|c| c.profiles.get_mut("bob").unwrap().rules.reverse());
+        assert!(reordered.is_empty(), "{reordered:?}");
+    }
+
+    #[test]
+    fn a_reload_of_a_global_setting_ends_the_sessions_of_all_it_affects() {
+        let all = ["alice", "bob", "carol"];
+        assert_eq!(reload_and_check(|c| c.escalation_cooldown += 1), all);
+        assert_eq!(reload_and_check(|c| c.escalation_timeout = Some(77)), all);
+        let path = |c: &mut AgentConfig| c.browser_path = Some("/opt/chromium".into());
+        assert_eq!(reload_and_check(path), all);
+        assert_eq!(
+            reload_and_check(|c| c.allow_automatic_human_path = true),
+            all
+        );
+        assert!(reload_and_check(|c| c.browser_profile_mib += 1).is_empty());
+        let named = reload_and_check(|c| c.acknowledge_global_registration.push("bob".into()));
+        assert_eq!(named, ["bob"]);
+    }
+
+    /// `reload_incompatibility` refuses these before; without it, nothing stays usable.
+    #[test]
+    fn a_profile_that_is_unknown_removed_or_added_again_has_no_epoch_of_before() {
+        let (config, runtime, grants) = three_profiles();
+        let epoch = |profile: &ProfileId| runtime.revocation_epoch(profile);
+        let ((alice, _), (bob, bob_grant)) = (&grants[0], &grants[1]);
+        let dave = ProfileId::new("dave").unwrap();
+        assert_eq!(epoch(&dave), NO_REVOCATION_EPOCH);
+        let mut held = vec![epoch(bob)];
+        let of_alice = epoch(alice);
+
+        let mut without_bob = config.clone();
+        without_bob.profiles.remove("bob");
+        let added = make_isolated_config("dave", vec!["a.example"], false);
+        without_bob.profiles.extend(added.profiles);
+        for _ in 0..3 {
+            let outcome = runtime.reload(&without_bob).unwrap();
+            assert_eq!(outcome.changed_profiles, [bob.clone(), dave.clone()]);
+            assert_eq!(epoch(bob), NO_REVOCATION_EPOCH);
+            assert_eq!(epoch(&dave), NO_REVOCATION_EPOCH);
+            assert!(runtime.resolve_grant_for_sign(bob, bob_grant).is_none());
+            // A revocation for a profile that is gone does not bring it back.
+            runtime.bump_revocation_epoch(bob);
+            assert_eq!(epoch(bob), NO_REVOCATION_EPOCH);
+
+            runtime.reload(&config).unwrap();
+            assert!(runtime.resolve_grant_for_sign(bob, bob_grant).is_none());
+            assert!(!held.iter().any(|held| epoch_holds(*held, epoch(bob))));
+            held.push(epoch(bob));
+        }
+        assert!(epoch_holds(of_alice, epoch(alice)), "never changed");
+        assert!(!epoch_holds(NO_REVOCATION_EPOCH, NO_REVOCATION_EPOCH));
+    }
+
+    #[test]
+    fn no_two_profiles_ever_get_the_same_epoch() {
+        let (_, runtime, grants) = three_profiles();
+        let mut seen = std::collections::HashSet::new();
+        for round in 0..4 {
+            for (profile, _) in &grants {
+                assert!(seen.insert(runtime.revocation_epoch(profile)), "{round}");
+            }
+            runtime.bump_all_revocation_epochs();
+        }
     }
 
     #[test]
@@ -1724,7 +2037,7 @@ mod tests {
                         next.profiles.get_mut("genrace").unwrap().max_operations =
                             u16::try_from(2 + thread * RELOADS_PER_THREAD + reload).unwrap();
                         let outcome = runtime.reload(&next).unwrap();
-                        assert!(outcome.changed);
+                        assert!(outcome.changed());
                         observed.lock().unwrap().push(outcome.generation);
                     }
                 });
@@ -1736,7 +2049,10 @@ mod tests {
             runtime.generation_number(),
             1 + THREADS * RELOADS_PER_THREAD
         );
-        assert_eq!(runtime.revocation_epoch(), 1 + THREADS * RELOADS_PER_THREAD);
+        assert_eq!(
+            runtime.revocation_epoch(&ProfileId::new("genrace").unwrap()),
+            1 + THREADS * RELOADS_PER_THREAD
+        );
         let mut observed = observed.into_inner().unwrap();
         observed.sort_unstable();
         observed.dedup();
@@ -1811,7 +2127,7 @@ mod tests {
             PreRequestAction::Register,
         ];
         let outcome = runtime.reload(&changed).unwrap();
-        assert!(outcome.changed);
+        assert!(outcome.changed());
         assert_ne!(outcome.digest, before);
         // Sorted and deduplicated in the live snapshot, the policy and the escalation profile.
         let expected = vec![PreRequestAction::Authenticate, PreRequestAction::Register];
@@ -1834,6 +2150,6 @@ mod tests {
             .get_mut("pre")
             .unwrap()
             .pre_request_actions = vec![PreRequestAction::Authenticate, PreRequestAction::Register];
-        assert!(!runtime.reload(&reordered).unwrap().changed);
+        assert!(!runtime.reload(&reordered).unwrap().changed());
     }
 }

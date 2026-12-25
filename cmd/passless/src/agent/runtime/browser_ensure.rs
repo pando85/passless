@@ -15,8 +15,8 @@ use passless_core::agent::{
 
 use super::launches::{LaunchTurn, WaitsFor};
 use super::{
-    ActiveBrowserLease, AgentRuntime, ProfileRuntime, SharedBrowserLease, check_descriptors, gates,
-    launch_failed, require_enabled,
+    ActiveBrowserLease, AgentRuntime, BrowserEnd, POLICY_CHANGED, ProfileRuntime,
+    SharedBrowserLease, check_descriptors, gates, launch_failed, require_enabled,
 };
 use crate::agent::audit::AuditGate;
 use crate::agent::audit_events::{
@@ -144,7 +144,7 @@ impl AgentRuntime {
         let profile_config = &live_config;
         let mode = profile_config.browser_cdp_expose.unwrap_or_default();
         gates::check_ensure_browser_mode(mode, direct_cdp, profile_config.browser_scope)?;
-        self.report_browser_over_limit(profile, session_id)?;
+        self.report_ended_browser(profile, session_id)?;
         let relayed = direct_cdp && mode == CdpExposeMode::Pipe;
         // The endpoint for this caller, of a lease that is in the bookkeeping.
         let endpoint_for_caller = |lease_id: &BrowserLeaseId, endpoint: Option<String>| {
@@ -199,7 +199,7 @@ impl AgentRuntime {
                                 ActiveBrowserLease {
                                     lease_id: lease_id.clone(),
                                     session_id: session_id.clone(),
-                                    over_limit: false,
+                                    ended: None,
                                 },
                             );
                         Ok(())
@@ -404,9 +404,9 @@ impl AgentRuntime {
         Ok(ensured)
     }
 
-    /// Tell the session once that its last browser was ended because of the space its profile took;
-    /// otherwise the agent would only find its pages gone.
-    fn report_browser_over_limit(
+    /// Tell the session once why the daemon ended its last browser; otherwise the agent would only
+    /// find its pages gone, and go on as if it were still signed in.
+    fn report_ended_browser(
         &self,
         profile: &ProfileRuntime,
         session_id: &PrincipalSessionId,
@@ -415,11 +415,11 @@ impl AgentRuntime {
             .active_browser
             .lock()
             .map_err(|_| poisoned("active browser"))?;
-        if !active.get(session_id).is_some_and(|lease| lease.over_limit) {
+        let Some(why) = active.get(session_id).and_then(|lease| lease.ended) else {
             return Ok(());
-        }
+        };
         active.remove(session_id);
-        Err(browser_over_limit())
+        Err(browser_ended(why))
     }
 
     pub(super) fn manager(
@@ -900,7 +900,7 @@ impl AgentRuntime {
                     ActiveBrowserLease {
                         lease_id: lease_id.clone(),
                         session_id: session_id.clone(),
-                        over_limit: false,
+                        ended: None,
                     },
                 );
 
@@ -956,8 +956,8 @@ fn session_ended() -> ProtocolError {
     )
 }
 
-/// The session's browser, if it has one. When the last one was ended because of the space its profile
-/// took, that is the answer until the session asks for a new one.
+/// The session's browser, if it has one. When the daemon ended the last one and the session goes on, the
+/// reason is the answer until the session asks for a new one.
 pub(super) fn browser_of_session(
     profile: &ProfileRuntime,
     session_id: &PrincipalSessionId,
@@ -967,18 +967,25 @@ pub(super) fn browser_of_session(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match active.get(session_id) {
-        Some(lease) if lease.over_limit => Err(browser_over_limit()),
+        Some(ActiveBrowserLease {
+            ended: Some(why), ..
+        }) => Err(browser_ended(*why)),
         lease => Ok(lease.map(|lease| lease.lease_id.clone())),
     }
 }
 
-/// The answer to a session whose browser was ended by [`AgentRuntime::close_over_limit`].
-fn browser_over_limit() -> ProtocolError {
+/// The answer to a session whose browser the daemon ended.
+fn browser_ended(why: BrowserEnd) -> ProtocolError {
+    let why = match why {
+        BrowserEnd::OverLimit => {
+            format!("{OVER_LIMIT} (agents.browser_profile_mib), or directories nested too deep")
+        }
+        BrowserEnd::PolicyChanged => POLICY_CHANGED.to_string(),
+    };
     ProtocolError::new(
         ErrorCode::Internal,
         format!(
-            "{OVER_LIMIT} (agents.browser_profile_mib), or directories nested too deep. Its pages and sign-ins are gone; the next \
-             request for a browser starts a new one"
+            "{why}. Its pages and sign-ins are gone; the next request for a browser starts a new one"
         ),
         RecommendedAction::Retry,
     )

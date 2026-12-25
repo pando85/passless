@@ -32,6 +32,8 @@ use std::time::Instant;
 
 use passless_core::agent::{CredentialRef, PrincipalSessionId, ProfileId};
 
+use super::policy_engine::epoch_holds;
+
 /// Most selections held at once, daemon-wide.
 pub const MAX_SELECTIONS: usize = 4096;
 
@@ -247,7 +249,7 @@ impl AccountSelections {
             let Some(entry) = entries.get(&key) else {
                 continue;
             };
-            if now >= entry.expires_at || entry.revocation_epoch != revocation_epoch {
+            if now >= entry.expires_at || !epoch_holds(entry.revocation_epoch, revocation_epoch) {
                 entries.remove(&key);
                 continue;
             }

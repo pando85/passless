@@ -2057,8 +2057,8 @@ impl AgentConfig {
 
     /// Why `next` cannot replace `self` in a running daemon, if it cannot.
     ///
-    /// A policy reload applies rules, selection, acknowledgements, budgets and TTLs. It cannot add
-    /// or remove profiles or change what was bound when the daemon started (backends, users, modes,
+    /// A policy reload applies rules, selection, acknowledgements, budgets and TTLs, and ends the access
+    /// of profiles that are gone. It cannot add profiles or change what was bound when the daemon started (backends, users, modes,
     /// browser scope, session concurrency, audit location, request caps); those need a restart.
     pub fn reload_incompatibility(&self, next: &AgentConfig) -> Option<String> {
         if self.enabled != next.enabled {
@@ -2085,12 +2085,16 @@ impl AgentConfig {
         if self.vault != next.vault {
             return Some("agents.vault changed".to_string());
         }
-        if !self.profiles.keys().eq(next.profiles.keys()) {
-            return Some("the set of agent profiles changed".to_string());
+        if let Some(name) = next
+            .profiles
+            .keys()
+            .find(|n| !self.profiles.contains_key(*n))
+        {
+            return Some(format!("agent profile '{}' was added", name));
         }
         for (name, current) in &self.profiles {
             let Some(candidate) = next.profiles.get(name) else {
-                return Some(format!("agent profile '{}' was removed", name));
+                continue;
             };
             let storage = |p: &AgentProfileConfig| p.storage.as_ref().map(|s| format!("{:?}", s));
             let changed = if current.mode != candidate.mode {
@@ -2113,6 +2117,15 @@ impl AgentConfig {
             }
         }
         None
+    }
+
+    /// The names of the profiles that `next` no longer has, in order.
+    pub fn profiles_missing_in(&self, next: &AgentConfig) -> Vec<String> {
+        let missing = self.profiles.keys();
+        missing
+            .filter(|name| !next.profiles.contains_key(*name))
+            .cloned()
+            .collect()
     }
 
     pub fn validate(&self, human_state_path: Option<&std::path::Path>) -> Result<()> {
@@ -6124,6 +6137,15 @@ register = "request"
         next.escalation_timeout = Some(300);
         next.profiles.get_mut("coding").unwrap().max_granted_rules = 8;
         assert_eq!(current.reload_incompatibility(&next), None);
+        assert!(current.profiles_missing_in(&next).is_empty());
+        // A profile can go, but none can come.
+        next.profiles.clear();
+        assert_eq!(current.reload_incompatibility(&next), None);
+        assert_eq!(current.profiles_missing_in(&next), ["coding"]);
+        assert_eq!(
+            next.reload_incompatibility(&current).as_deref(),
+            Some("agent profile 'coding' was added")
+        );
     }
 
     #[test]

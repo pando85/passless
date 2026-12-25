@@ -269,12 +269,13 @@ The order is unchanged.
 
 1. `agent_config` write (45);
 2. `reload_lock` (68);
-3. each policy lock in turn (70);
+3. each policy lock in turn (70), then the epoch gate (69) to bump the revocation epochs of the changed
+   profiles, all together;
 4. then everything is released, and `revoke_stale_sessions` takes the registry maps (50), one at a
    time: it removes the stale sign and registration bearers, records them in the `revoked_*`
    tombstone maps (so a late use is audited as `policy.deny(bearer_revoked)`, bounded per bearer)
    and returns the leases they were bound to;
-5. `take_browsers_of_profiles` cancels the launches under way and takes the browsers out of the
+5. `take_browsers_of_profiles` cancels the launches under way of the changed profiles and takes their browsers out of the
    bookkeeping, as at the end of a session; these and the returned leases are taken out of
    `browser_manager` (30) together, then revoked, audited, stopped and cleaned up with nothing held.
    A lease an admin launched lives only in the manager.

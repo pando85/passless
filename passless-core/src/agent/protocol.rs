@@ -25,7 +25,8 @@ const MAX_START_URL_LEN: usize = 2048;
 /// Minor 7: `BrowserCookies`, and `EnsureBrowser { direct_cdp }` for a pipe-mode profile, which
 /// earlier daemons refuse.
 /// Minor 8: `Sites`, `AwaitSignIn` and `SignInResult`.
-pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 8 };
+/// Minor 9: `AdminRequest::RevokeAllSessions`.
+pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 9 };
 
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_USER_NAME_LEN: usize = 256;
@@ -389,6 +390,8 @@ pub enum AdminRequest {
     RevokeSession {
         session_id: PrincipalSessionId,
     },
+    /// End every session of every profile at once.
+    RevokeAllSessions,
     AuditStatus,
     AuditVerify,
     AuditExport {
@@ -605,6 +608,10 @@ pub enum AdminResponse {
     SessionInfo(SessionInfo),
     GrantRevoked,
     SessionRevoked,
+    AllSessionsRevoked {
+        /// The principal sessions that ended.
+        sessions: u32,
+    },
     AuditStatus(AuditStatusResponse),
     AuditVerified(AuditVerifyResponse),
     AuditExported(AuditExportedResponse),
@@ -621,12 +628,16 @@ pub enum AdminResponse {
     PrincipalLaunched(PrincipalLaunchedResponse),
     BrowserLaunched(BrowserLaunchedResponse),
     PrincipalTerminated,
-    ProfileUnlocked { credentials: u32 },
+    ProfileUnlocked {
+        credentials: u32,
+    },
     ProfileLocked,
     PrincipalWait(PrincipalWaitResponse),
     ProfileCheck(ProfileDiagnosticReport),
     GrantedRuleList(GrantedRuleList),
-    GrantedRulesRevoked { revoked: u32 },
+    GrantedRulesRevoked {
+        revoked: u32,
+    },
     ShutdownAccepted,
     SessionEnd(SessionEndResponse),
     Metrics(DaemonMetrics),
@@ -1738,6 +1749,7 @@ impl Validate for AdminRequest {
             | Self::ListSessions { .. }
             | Self::ShowSession { .. }
             | Self::RevokeSession { .. }
+            | Self::RevokeAllSessions
             | Self::SessionEnd { .. }
             | Self::ListProfiles
             | Self::EnableProfile { .. }
