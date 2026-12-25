@@ -254,7 +254,8 @@ helm upgrade passless-raa oci://ghcr.io/pando85/helm-charts/passless-raa -n pass
 ```
 
 To rotate the encryption key, add the new one to the Secret, point `encryption.key` to it and
-`encryption.previousKey` to the old one, and upgrade.
+`encryption.previousKey` to the old one, and upgrade. Keep the old one: a passkey that is still under a removed key
+cannot be opened, until you set that key again. The other passkeys work.
 
 ## Uninstallation
 

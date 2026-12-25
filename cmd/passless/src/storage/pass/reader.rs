@@ -2,7 +2,7 @@
 //! notification, no GnuPG prompt. Only when the user asked for it, a smartcard may ask for a touch.
 
 use super::availability::{Availability, AvailabilityPolicy};
-use super::{decrypt_with_gnupg_binary, gpg_id, parse_recipient_key_ids, run_gpg};
+use super::{NEVER_ASK, decrypt_with_gnupg_binary, gpg_id, parse_recipient_key_ids, run_gpg};
 
 use crate::storage::credential::Credential;
 use crate::storage::index::{get_credential_path, scan_credentials};
@@ -12,8 +12,6 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// GnuPG fails where it would ask for a passphrase: it can only use a key that gpg-agent holds unlocked.
-const NEVER_ASK: [&str; 3] = ["--batch", "--pinentry-mode", "error"];
 /// Nobody touches the card, or gpg-agent hangs.
 const LIMIT: Duration = Duration::from_secs(60);
 /// For what needs no touch.

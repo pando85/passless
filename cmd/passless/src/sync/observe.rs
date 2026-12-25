@@ -128,6 +128,10 @@ impl CredentialStorage for Observed {
         self.inner.indexed_credentials()
     }
 
+    fn unlisted_sites(&mut self) -> Vec<String> {
+        self.inner.unlisted_sites()
+    }
+
     fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
         self.inner.insecure_credential_dirs()
     }

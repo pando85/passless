@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
+use std::ops::ControlFlow;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -57,7 +58,7 @@ use super::storage_factory::{create_storage_bundle_with_options, key_provider_fo
 use super::transport::{ReadinessRegistry, SignTransportServer, TransportOptions};
 use passless_core::agent::config::CdpExposeMode;
 
-use crate::storage::CredentialStorage;
+use crate::storage::{CANNOT_OPEN, CredentialStorage, for_each_readable, passed_over};
 mod browser_ensure;
 mod gates;
 mod interception;
@@ -670,9 +671,15 @@ fn pin_store_view(
     if audience != ReportAudience::Admin {
         return None;
     }
-    let indexed = super::lock_order::lock(storage, super::lock_order::LockLevel::Storage)
-        .indexed_credentials();
-    Some(match indexed {
+    let mut storage = super::lock_order::lock(storage, super::lock_order::LockLevel::Storage);
+    let unlisted = storage.unlisted_sites();
+    if !unlisted.is_empty() {
+        return Some(super::doctor_pins::StoreView::Unknown(format!(
+            "the passkeys of {} cannot be listed",
+            unlisted.join(", ")
+        )));
+    }
+    Some(match storage.indexed_credentials() {
         Some(credentials) => super::doctor_pins::StoreView::from_indexed(credentials),
         None => super::doctor_pins::StoreView::Unknown(
             "the backend cannot list its credentials without decrypting them".into(),
@@ -4004,18 +4011,9 @@ impl AgentRuntime {
         rp_id: &Option<String>,
     ) -> Result<AdminResponse, ProtocolError> {
         let mut all_credentials = Vec::new();
+        let mut problems = Vec::new();
 
         for profile in self.profiles.values() {
-            let _op = super::lock_order::lock(
-                &profile.operation_lock,
-                super::lock_order::LockLevel::Operation,
-            );
-
-            let mut storage = super::lock_order::lock(
-                &profile.credential_storage,
-                super::lock_order::LockLevel::Storage,
-            );
-
             let filter = if let Some(rp) = rp_id {
                 // Only RPs the profile has a rule for (exact, or through the wildcard).
                 if self
@@ -4035,45 +4033,22 @@ impl AgentRuntime {
                 crate::storage::CredentialFilter::None
             };
 
-            let mut has_more = true;
-            let first_result = storage.read_first(filter);
-            let mut cred = match first_result {
-                Ok(c) => c,
-                Err(_) => {
-                    break;
+            let in_scope = |stored: &str| match rp_id {
+                Some(rp) => stored.trim().eq_ignore_ascii_case(rp.trim()),
+                None => {
+                    let configured = profile.profile_config.allowed_rp_ids();
+                    let mut configured = configured.iter();
+                    configured.any(|rp| rp.trim().eq_ignore_ascii_case(stored.trim()))
                 }
             };
-
-            while has_more {
-                let rp_match = if let Some(rp) = rp_id {
-                    cred.rp.id.trim().eq_ignore_ascii_case(rp.trim())
-                } else {
-                    profile
-                        .profile_config
-                        .allowed_rp_ids()
-                        .iter()
-                        .any(|configured_rp| {
-                            configured_rp.trim().eq_ignore_ascii_case(cred.rp.id.trim())
-                        })
-                };
-
-                if rp_match {
-                    let cred_ref =
-                        passless_core::agent::CredentialRef::with_default_domain(&cred.id);
-                    all_credentials.push(passless_core::agent::CredentialSummary {
-                        credential_ref: cred_ref,
-                        rp_id: cred.rp.id.clone(),
-                        user_name: cred.user.name.clone().unwrap_or_default(),
-                        display_name: cred.user.display_name.clone().unwrap_or_default(),
-                        created_at: None,
-                    });
-                }
-
-                match storage.read_next() {
-                    Ok(next) => cred = next,
-                    Err(_) => has_more = false,
-                }
-            }
+            let store = ProfileStore {
+                profile_id: &profile.profile_id,
+                operation_lock: &profile.operation_lock,
+                storage: &profile.credential_storage,
+            };
+            let (credentials, problem) = list_credentials(store, filter, in_scope);
+            all_credentials.extend(credentials);
+            problems.extend(problem);
         }
 
         let total = all_credentials.len() as u32;
@@ -4081,6 +4056,7 @@ impl AgentRuntime {
             passless_core::agent::CredentialList {
                 credentials: all_credentials,
                 total,
+                problems,
             },
         ))
     }
@@ -4089,6 +4065,7 @@ impl AgentRuntime {
         &self,
         credential_ref: &passless_core::agent::CredentialRef,
     ) -> Result<AdminResponse, ProtocolError> {
+        let mut unreadable = None;
         for profile in self.profiles.values() {
             let is_in_profile = profile
                 .profile_config
@@ -4110,22 +4087,12 @@ impl AgentRuntime {
                 super::lock_order::LockLevel::Storage,
             );
 
-            let mut has_more = true;
-            let first_result = storage.read_first(crate::storage::CredentialFilter::None);
-            let mut cred = match first_result {
-                Ok(c) => c,
-                Err(e) => {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Internal,
-                        format!("storage enumeration failed: {}", e),
-                        RecommendedAction::Retry,
-                    ));
+            match find_credential_by_ref(&mut **storage, credential_ref) {
+                // Another profile may have it too.
+                Ok(Some(Stored::Unreadable { rp_id, .. })) => {
+                    unreadable.get_or_insert(super::sign::cannot_open(&rp_id));
                 }
-            };
-
-            while has_more {
-                let actual_ref = passless_core::agent::CredentialRef::with_default_domain(&cred.id);
-                if actual_ref == *credential_ref {
+                Ok(Some(Stored::Readable(cred))) => {
                     return Ok(AdminResponse::CredentialInfo(
                         passless_core::agent::CredentialInfo {
                             credential_ref: credential_ref.clone(),
@@ -4135,19 +4102,20 @@ impl AgentRuntime {
                         },
                     ));
                 }
-
-                match storage.read_next() {
-                    Ok(next) => cred = next,
-                    Err(_) => has_more = false,
+                Ok(None) => {}
+                Err(e) => {
+                    unreadable.get_or_insert(unreadable_store(&profile.profile_id, &e));
                 }
             }
         }
 
-        Err(ProtocolError::new(
-            ErrorCode::NotFound,
-            "credential not found",
-            RecommendedAction::FixRequest,
-        ))
+        Err(unreadable.unwrap_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::NotFound,
+                "credential not found",
+                RecommendedAction::FixRequest,
+            )
+        }))
     }
 
     fn handle_admin_revoke_credential(
@@ -4818,37 +4786,16 @@ impl AgentRuntime {
         // backend that is both in RP scope and in the optional configured
         // credential scope. Selection for a concrete ceremony happens in the
         // sign handler using allowCredentials/discoverable semantics.
-        let mut credential_refs = Vec::new();
         let mut storage = super::lock_order::lock(
             &profile.backend.credential_storage,
             super::lock_order::LockLevel::Storage,
         );
-        if let Ok(mut cred) = storage.read_first(crate::storage::CredentialFilter::None) {
-            loop {
-                // A `*` scope covers every RP but `localhost` (ADR 0014 section 6.1).
-                let rp_allowed = config.rp_ids.iter().any(|rp| {
-                    rp.eq_ignore_ascii_case(&cred.rp.id)
-                        || (rp == passless_core::agent::config::ANY_RP_ID
-                            && !cred.rp.id.eq_ignore_ascii_case(
-                                passless_core::agent::config::LOCALHOST_RP_ID,
-                            ))
-                });
-                let credential_ref =
-                    passless_core::agent::CredentialRef::with_default_domain(&cred.id);
-                let credential_allowed = profile_config
-                    .credential_refs
-                    .as_ref()
-                    .is_none_or(|refs| refs.iter().any(|candidate| candidate == &credential_ref));
-                if rp_allowed && credential_allowed {
-                    credential_refs.push(credential_ref);
-                }
-                match storage.read_next() {
-                    Ok(next) => cred = next,
-                    Err(_) => break,
-                }
-            }
-        }
-
+        let credential_refs = browser_ensure::credentials_in_scope(
+            &mut **storage,
+            profile_id,
+            &config.rp_ids,
+            profile_config.credential_refs.as_deref(),
+        );
         drop(storage);
 
         // Nothing until the activation waits. From here on whoever cancels the launch finds the lease
@@ -5369,8 +5316,63 @@ struct ProfileStore<'a> {
     storage: &'a Mutex<Box<dyn CredentialStorage>>,
 }
 
-/// Delete a credential from the first of `stores` that has it. One that cannot be read does not keep the
-/// others from being searched, and is the error if none has it: it may be there.
+/// The credentials that `filter` finds and whose site is `in_scope`, and what there is besides them.
+fn list_credentials(
+    store: ProfileStore,
+    filter: crate::storage::CredentialFilter,
+    in_scope: impl Fn(&str) -> bool,
+) -> (Vec<passless_core::agent::CredentialSummary>, Option<String>) {
+    use super::lock_order::{LockLevel, lock};
+
+    let _op = lock(store.operation_lock, LockLevel::Operation);
+    let mut storage = lock(store.storage, LockLevel::Storage);
+    let mut credentials = Vec::new();
+    let mut read = HashSet::new();
+    let walked = for_each_readable(&mut *storage, filter, |cred| {
+        read.insert(cred.id.clone());
+        if in_scope(&cred.rp.id) {
+            credentials.push(passless_core::agent::CredentialSummary {
+                credential_ref: passless_core::agent::CredentialRef::with_default_domain(&cred.id),
+                rp_id: cred.rp.id,
+                user_name: cred.user.name.unwrap_or_default(),
+                display_name: cred.user.display_name.unwrap_or_default(),
+                created_at: None,
+            });
+        }
+        ControlFlow::Continue(())
+    });
+    let mut sites = match walked {
+        Ok(0) => return (credentials, None),
+        Ok(_) => passed_over(&*storage, &read),
+        Err(_) => None,
+    };
+    let id = store.profile_id;
+    let Some(sites) = &mut sites else {
+        let problem =
+            format!("profile '{id}': its passkey store cannot be read, or not completely");
+        return (credentials, Some(problem));
+    };
+    sites.retain(|(site, _)| in_scope(site));
+    let unreadable: Vec<_> = sites
+        .iter()
+        .map(|(site, id)| {
+            let credential_ref = passless_core::agent::CredentialRef::with_default_domain(id);
+            format!("{credential_ref} ({site})")
+        })
+        .collect();
+    let problem = (!unreadable.is_empty()).then(|| {
+        format!(
+            "profile '{id}': cannot be opened (damaged, or encrypted with a key that this daemon does \
+             not have): {}",
+            unreadable.join(", ")
+        )
+    });
+    (credentials, problem)
+}
+
+/// Delete a credential from the first of `stores` that has it, also if it cannot be opened. A store that
+/// cannot be read does not keep the others from being searched, and is the error if none has it: it may be
+/// there.
 fn delete_credential<'a>(
     stores: impl Iterator<Item = ProfileStore<'a>>,
     audit_gate: &AuditGate,
@@ -5382,20 +5384,18 @@ fn delete_credential<'a>(
     for store in stores {
         let _op = lock(store.operation_lock, LockLevel::Operation);
         let mut storage = lock(store.storage, LockLevel::Storage);
-        let cred = match find_credential_by_ref(&mut **storage, credential_ref) {
-            Ok(Some(cred)) => cred,
+        let (rp_id, id) = match find_credential_by_ref(&mut **storage, credential_ref) {
+            Ok(Some(Stored::Readable(cred))) => (cred.rp.id, cred.id),
+            Ok(Some(Stored::Unreadable { rp_id, id })) => (rp_id, id),
             Ok(None) => continue,
             Err(e) => {
-                let message = format!(
-                    "failed to read the credential store of profile '{}': {e}",
-                    store.profile_id
-                );
-                warn!("{message}");
-                unreadable.get_or_insert(message);
+                let error = unreadable_store(store.profile_id, &e);
+                warn!("{}", error.message);
+                unreadable.get_or_insert(error);
                 continue;
             }
         };
-        storage.delete(&cred.id).map_err(|e| {
+        storage.delete(&id).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 format!("failed to delete credential: {e}"),
@@ -5406,7 +5406,7 @@ fn delete_credential<'a>(
         let delete_event = super::audit_events::AdminCredentialDeleteBuilder::new(
             store.profile_id.clone(),
             credential_ref.clone(),
-            &cred.rp.id,
+            &rp_id,
         )
         .build();
         let _ = audit_gate.record(delete_event);
@@ -5414,43 +5414,92 @@ fn delete_credential<'a>(
         return Ok(AdminResponse::Deleted);
     }
 
-    Err(match unreadable {
-        Some(message) => ProtocolError::new(ErrorCode::Internal, message, RecommendedAction::Retry),
-        None => ProtocolError::new(
+    Err(unreadable.unwrap_or_else(|| {
+        ProtocolError::new(
             ErrorCode::NotFound,
             "credential not found in any isolated profile",
             RecommendedAction::FixRequest,
-        ),
-    })
+        )
+    }))
 }
 
-/// The credential of `storage` whose reference is `credential_ref`. `DoesNotExist` ends the
-/// iteration (an empty store has no first credential); any other storage error is returned, never
-/// mistaken for "not found".
+/// [`find_credential_by_ref`] failed for a profile.
+fn unreadable_store(profile_id: &ProfileId, error: &soft_fido2::Error) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        format!("profile '{profile_id}': failed to read the credential store: {error}"),
+        RecommendedAction::Retry,
+    )
+}
+
+/// A credential that the store has.
+enum Stored {
+    Readable(Box<soft_fido2::Credential>),
+    /// It cannot be opened. Only its file or its name in the store tells this.
+    Unreadable {
+        rp_id: String,
+        id: Vec<u8>,
+    },
+}
+
+/// The credential of `storage` whose reference is `credential_ref`. An error is a store that cannot tell,
+/// never mistaken for "not found".
 fn find_credential_by_ref(
     storage: &mut dyn CredentialStorage,
     credential_ref: &passless_core::agent::CredentialRef,
-) -> std::result::Result<Option<soft_fido2::Credential>, soft_fido2::Error> {
-    let mut next = storage.read_first(crate::storage::CredentialFilter::None);
-    loop {
-        match next {
-            Ok(cred) => {
-                if passless_core::agent::CredentialRef::with_default_domain(&cred.id)
-                    == *credential_ref
-                {
-                    return Ok(Some(cred));
-                }
-            }
-            Err(soft_fido2::Error::DoesNotExist) => return Ok(None),
-            Err(e) => return Err(e),
+) -> soft_fido2::Result<Option<Stored>> {
+    let is_wanted =
+        |id: &[u8]| passless_core::agent::CredentialRef::with_default_domain(id) == *credential_ref;
+    // The index tells it without opening the others, which can take long or fail.
+    if let Some(found) = read_indexed(storage, is_wanted)? {
+        return Ok(Some(found));
+    }
+    let mut found = None;
+    let walked = for_each_readable(storage, crate::storage::CredentialFilter::None, |cred| {
+        if is_wanted(&cred.id) {
+            found = Some(Stored::Readable(Box::new(cred)));
+            return ControlFlow::Break(());
         }
-        next = storage.read_next();
+        ControlFlow::Continue(())
+    });
+    if found.is_some() {
+        return Ok(found);
+    }
+    // The walk may have refreshed the index.
+    if let Some(found) = read_indexed(storage, is_wanted)? {
+        return Ok(Some(found));
+    }
+    match walked? {
+        0 => Ok(None),
+        // One of those that cannot be opened may be it.
+        _ if storage.indexed_credentials().is_none() => Err(soft_fido2::Error::Other),
+        _ => Ok(None),
+    }
+}
+
+/// The credential that `is_wanted`, if the index of the store has it.
+fn read_indexed(
+    storage: &mut dyn CredentialStorage,
+    is_wanted: impl Fn(&[u8]) -> bool,
+) -> soft_fido2::Result<Option<Stored>> {
+    let mut stored = storage.indexed_credentials().into_iter().flatten();
+    let Some((rp_id, id)) = stored.find(|(_, id)| is_wanted(id)) else {
+        return Ok(None);
+    };
+    match storage.read(&id) {
+        Ok(credential) => Ok(Some(Stored::Readable(Box::new(credential)))),
+        Err(CANNOT_OPEN) => Ok(Some(Stored::Unreadable { rp_id, id })),
+        // Its file is gone since the index was made.
+        Err(soft_fido2::Error::DoesNotExist) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::storage::tests::{BOTH_ORDERS, Damaged};
 
     /// A storage that only reports a credential count.
     struct CountOnlyStorage(usize);
@@ -5529,6 +5578,14 @@ mod tests {
         );
         drop(held);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let mut closed = Damaged::with(&[1], &[]);
+        closed.unlisted = vec!["closed.example".into()];
+        let closed: Mutex<Box<dyn CredentialStorage>> = Mutex::new(Box::new(closed));
+        assert!(matches!(
+            pin_store_view(ReportAudience::Admin, &closed),
+            Some(super::super::doctor_pins::StoreView::Unknown(why)) if why.contains("closed.example")
+        ));
 
         // The operator's report does read the index, once.
         let view = pin_store_view(ReportAudience::Admin, &storage).expect("admin view");
@@ -5821,6 +5878,156 @@ mod tests {
             find_credential_by_ref(&mut broken, &reference),
             Err(soft_fido2::Error::Other)
         ));
+    }
+
+    fn ref_of(id: u8) -> passless_core::agent::CredentialRef {
+        passless_core::agent::CredentialRef::with_default_domain(&[id; 4])
+    }
+
+    #[test]
+    fn credential_lookup_goes_past_what_cannot_be_opened() {
+        for ids in BOTH_ORDERS {
+            let mut store = Damaged::with(ids, &[1]);
+            let found = find_credential_by_ref(&mut store, &ref_of(2)).unwrap();
+            assert!(matches!(found, Some(Stored::Readable(found)) if found.id == [2; 4]));
+            assert!(matches!(
+                find_credential_by_ref(&mut store, &ref_of(1)),
+                Ok(Some(Stored::Unreadable { rp_id, id })) if rp_id == "example.com" && id == [1; 4]
+            ));
+            assert!(matches!(
+                find_credential_by_ref(&mut store, &ref_of(3)),
+                Ok(None)
+            ));
+            // A site that cannot be listed does not hide those of the others.
+            store.unlisted = vec!["closed.example".into()];
+            assert!(matches!(
+                find_credential_by_ref(&mut store, &ref_of(1)),
+                Ok(Some(Stored::Unreadable { .. }))
+            ));
+            assert!(find_credential_by_ref(&mut store, &ref_of(3)).is_err());
+            store.unlisted.clear();
+            // It may be one of those that the store does not give any more.
+            store.answers = 1;
+            assert!(matches!(
+                find_credential_by_ref(&mut store, &ref_of(3)),
+                Err(soft_fido2::Error::Other)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_credential_whose_file_was_removed_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let mut store = crate::storage::LocalStorageAdapter::new(path.clone()).unwrap();
+        let credential = crate::storage::local::tests::credential(1);
+        store
+            .write(crate::storage::credential_ref(&credential))
+            .unwrap();
+        std::fs::remove_file(path.join("example.com/01010101.bin")).unwrap();
+        assert!(matches!(
+            find_credential_by_ref(&mut store, &ref_of(1)),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn the_admin_list_has_all_that_can_be_opened_and_tells_the_rest() {
+        let profile_id = ProfileId::new("a").unwrap();
+        let list = |store: Damaged| {
+            let store = ProfileStore {
+                profile_id: &profile_id,
+                operation_lock: &Mutex::new(()),
+                storage: &Mutex::new(Box::new(store) as Box<dyn CredentialStorage>),
+            };
+            let all = crate::storage::CredentialFilter::None;
+            let (found, problem) = list_credentials(store, all, |site| site == "example.com");
+            let found: Vec<_> = found.into_iter().map(|c| c.credential_ref).collect();
+            (found, problem.unwrap_or_default())
+        };
+        for ids in BOTH_ORDERS {
+            let (found, problem) = list(Damaged::with(ids, &[1]));
+            assert_eq!(found, [ref_of(2)]);
+            assert!(
+                problem.ends_with(&format!(": {} (example.com)", ref_of(1))),
+                "{problem}"
+            );
+        }
+        let (found, problem) = list(Damaged::with(&[1, 2], &[1, 2]));
+        assert!(
+            found.is_empty() && problem.contains(&ref_of(2).to_string()),
+            "{problem}"
+        );
+
+        // One of a site that was not asked for is not told.
+        let mut other = Damaged::with(&[1, 2], &[1]);
+        other.stored[0].rp.id = "other.example".into();
+        assert_eq!(list(other), (vec![ref_of(2)], String::new()));
+        assert_eq!(list(Damaged::with(&[], &[])), (vec![], String::new()));
+
+        for answers in [0, 1] {
+            let mut down = Damaged::with(&[2, 3], &[]);
+            down.answers = answers;
+            let (found, problem) = list(down);
+            assert_eq!(found.len(), answers);
+            assert!(problem.contains("cannot be read"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn a_launch_has_the_passkeys_that_cannot_be_opened_in_its_scope() {
+        let profile_id = ProfileId::new("a").unwrap();
+        let scope = |mut store: Damaged, pins: Option<&[_]>| {
+            let sites = ["example.com".to_string()];
+            let mut found =
+                browser_ensure::credentials_in_scope(&mut store, &profile_id, &sites, pins);
+            found.sort_by_key(|found| *found != ref_of(1));
+            found
+        };
+        for ids in BOTH_ORDERS {
+            let store = || Damaged::with(ids, &[1]);
+            assert_eq!(scope(store(), None), [ref_of(1), ref_of(2)]);
+            assert_eq!(scope(store(), Some(&[ref_of(1)])), [ref_of(1)]);
+            assert_eq!(scope(store(), Some(&[ref_of(2)])), [ref_of(2)]);
+            let mut other = store();
+            for credential in &mut other.stored {
+                credential.rp.id = "other.example".into();
+            }
+            assert!(scope(other, None).is_empty());
+        }
+        let mut down = Damaged::with(&[1, 2], &[]);
+        down.answers = 1;
+        assert_eq!(
+            scope(down, Some(&[ref_of(1), ref_of(2)])),
+            [ref_of(1), ref_of(2)]
+        );
+    }
+
+    #[test]
+    fn a_passkey_is_deleted_past_one_that_cannot_be_opened_and_so_is_that_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_gate, _) = lease_audit_gate(dir.path());
+        let profile_id = ProfileId::new("a").unwrap();
+        for ids in BOTH_ORDERS {
+            let lock = Mutex::new(());
+            let storage: Box<dyn CredentialStorage> = Box::new(Damaged::with(ids, &[1]));
+            let storage = Mutex::new(storage);
+            let delete = |id| {
+                let store = ProfileStore {
+                    profile_id: &profile_id,
+                    operation_lock: &lock,
+                    storage: &storage,
+                };
+                delete_credential([store].into_iter(), &audit_gate, &ref_of(id))
+            };
+            assert_eq!(delete(2).unwrap(), AdminResponse::Deleted);
+            assert_eq!(delete(3).unwrap_err().code, ErrorCode::NotFound);
+            assert_eq!(storage.lock().unwrap().count_credentials(), 1);
+            // It has no other use than to be deleted.
+            assert_eq!(delete(1).unwrap(), AdminResponse::Deleted);
+            assert_eq!(delete(1).unwrap_err().code, ErrorCode::NotFound);
+            assert_eq!(storage.lock().unwrap().count_credentials(), 0);
+        }
     }
 
     #[test]

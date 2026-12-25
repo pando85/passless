@@ -27,6 +27,8 @@ use passless_core::config::SignatureCounter;
 
 use soft_fido2::Result;
 
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -202,7 +204,84 @@ pub(crate) mod test_clock {
 }
 
 /// The stored credential is damaged, or encrypted with another key: reading it again does not help.
+///
+/// A store returns it only for what is wrong with that one credential. All that can be wrong with the
+/// store itself (closed, no answer, no permission) is another error.
 pub const CANNOT_OPEN: soft_fido2::Error = soft_fido2::Error::InvalidCallbackResult;
+
+/// A store that gives this many unreadable credentials does not go on to the next one.
+const MAX_UNREADABLE: usize = 10_000;
+
+/// Give every credential that `filter` matches to `each`, until it breaks, and return how many cannot be
+/// opened: those are passed over, and the store has written to the log why.
+///
+/// Any other error ends it at once: a store that does not answer is not one without credentials, and is
+/// not asked again for each of them. It is also an error, at the end, if there can be more that the store
+/// cannot list ([`CredentialStorage::unlisted_sites`]).
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
+pub fn for_each_readable<S: CredentialStorage + ?Sized>(
+    storage: &mut S,
+    filter: CredentialFilter,
+    each: impl FnMut(soft_fido2::Credential) -> ControlFlow<()>,
+) -> Result<usize> {
+    let concerned: Box<dyn Fn(&String) -> bool> = match &filter {
+        CredentialFilter::None => Box::new(|_| true),
+        CredentialFilter::ByRp(rp_id) => {
+            let rp_id = rp_id.clone();
+            Box::new(move |site| site.eq_ignore_ascii_case(&rp_id))
+        }
+        CredentialFilter::ById(_) | CredentialFilter::ByHash(_) => Box::new(|_| false),
+    };
+    // What can be listed again belongs to the walk. Afterwards too: a store can refresh its index in it.
+    storage.unlisted_sites();
+    let (unreadable, ended) = walk(storage, filter, each)?;
+    if !ended && storage.unlisted_sites().iter().any(concerned) {
+        return Err(soft_fido2::Error::Other);
+    }
+    Ok(unreadable)
+}
+
+/// Whether [`CredentialStorage::unlisted_sites`] has `rp_id`.
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
+pub fn is_unlisted<S: CredentialStorage + ?Sized>(storage: &mut S, rp_id: &str) -> bool {
+    let unlisted = storage.unlisted_sites();
+    unlisted.iter().any(|site| site.eq_ignore_ascii_case(rp_id))
+}
+
+/// [`for_each_readable`] for what the store can list. Also returns whether `each` ended it.
+fn walk<S: CredentialStorage + ?Sized>(
+    storage: &mut S,
+    filter: CredentialFilter,
+    mut each: impl FnMut(soft_fido2::Credential) -> ControlFlow<()>,
+) -> Result<(usize, bool)> {
+    let mut unreadable = 0;
+    let mut next = storage.read_first(filter);
+    loop {
+        match next {
+            Ok(credential) => {
+                if each(credential).is_break() {
+                    return Ok((unreadable, true));
+                }
+            }
+            Err(soft_fido2::Error::DoesNotExist) => return Ok((unreadable, false)),
+            Err(CANNOT_OPEN) if unreadable < MAX_UNREADABLE => unreadable += 1,
+            Err(e) => return Err(e),
+        }
+        next = storage.read_next();
+    }
+}
+
+/// `(RP ID, credential ID)` of what [`for_each_readable`] passed over: all that the store has, without the
+/// credentials it could read. `None` if the store cannot tell.
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
+pub fn passed_over<S: CredentialStorage + ?Sized>(
+    storage: &S,
+    read: &HashSet<Vec<u8>>,
+) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut stored = storage.indexed_credentials()?;
+    stored.retain(|(_, id)| !read.contains(id));
+    Some(stored)
+}
 
 /// Why the file of a credential did not open. Only a file that is gone is a credential that does not
 /// exist: one that this process may not read, for example, is a store that does not work.
@@ -304,7 +383,11 @@ pub trait SyncReader: Send {
 ///
 /// Any storage backend must implement this trait.
 pub trait CredentialStorage: Send + Sync {
-    /// Start a new iteration and return the first matching credential
+    /// Start a new iteration and return the first matching credential. [`Error::DoesNotExist`]: there is
+    /// none (left). After [`CANNOT_OPEN`] the iteration goes on with the next one; see
+    /// [`for_each_readable`].
+    ///
+    /// [`Error::DoesNotExist`]: soft_fido2::Error::DoesNotExist
     fn read_first(&mut self, filter: CredentialFilter) -> Result<soft_fido2::Credential>;
 
     /// Continue the current iteration and return the next credential
@@ -395,6 +478,13 @@ pub trait CredentialStorage: Send + Sync {
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         None
+    }
+
+    /// The sites whose credentials the store cannot list now, because it may not open their directory for
+    /// example. None of them is in the other answers, and [`Self::read`] does not find them either. A store
+    /// that keeps an index of its directory tries to list them again first.
+    fn unlisted_sites(&mut self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Relying-party directories that grant group or other access, with their modes.
@@ -541,6 +631,10 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
         (**self).indexed_credentials()
     }
 
+    fn unlisted_sites(&mut self) -> Vec<String> {
+        (**self).unlisted_sites()
+    }
+
     fn insecure_credential_dirs(&self) -> Vec<(PathBuf, u32)> {
         (**self).insecure_credential_dirs()
     }
@@ -605,8 +699,182 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A store with credentials that cannot be opened, and that can stop to answer.
+    pub(crate) struct Damaged {
+        /// In the order in which they are read.
+        pub(crate) stored: Vec<soft_fido2::Credential>,
+        pub(crate) unreadable: HashSet<Vec<u8>>,
+        /// How many reads it answers before it is down.
+        pub(crate) answers: usize,
+        pub(crate) reads: Arc<AtomicUsize>,
+        pub(crate) unlisted: Vec<String>,
+        /// Cannot be listed from the next read on, as after a refresh of the index.
+        pub(crate) closing: Vec<String>,
+        left: VecDeque<soft_fido2::Credential>,
+    }
+
+    impl Damaged {
+        pub(crate) fn new(stored: Vec<soft_fido2::Credential>, unreadable: &[u8]) -> Self {
+            Self {
+                stored,
+                unreadable: unreadable.iter().map(|id| vec![*id; 4]).collect(),
+                answers: usize::MAX,
+                reads: Arc::default(),
+                unlisted: Vec::new(),
+                closing: Vec::new(),
+                left: VecDeque::new(),
+            }
+        }
+
+        /// With the credentials `ids` of `example.com`.
+        pub(crate) fn with(ids: &[u8], unreadable: &[u8]) -> Self {
+            let stored = ids.iter().map(|id| local::tests::credential(*id));
+            Self::new(stored.collect(), unreadable)
+        }
+
+        fn open(
+            &mut self,
+            credential: Option<soft_fido2::Credential>,
+        ) -> Result<soft_fido2::Credential> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.answers == 0 {
+                return Err(soft_fido2::Error::Other);
+            }
+            self.answers -= 1;
+            match credential.ok_or(soft_fido2::Error::DoesNotExist)? {
+                credential if self.unreadable.contains(&credential.id) => Err(CANNOT_OPEN),
+                credential => Ok(credential),
+            }
+        }
+    }
+
+    impl CredentialStorage for Damaged {
+        fn read_first(&mut self, filter: CredentialFilter) -> Result<soft_fido2::Credential> {
+            let mut left = self.stored.clone();
+            left.retain(|credential| match &filter {
+                CredentialFilter::None => true,
+                CredentialFilter::ByRp(rp_id) => credential.rp.id == *rp_id,
+                CredentialFilter::ById(id) => credential.id == *id,
+                CredentialFilter::ByHash(_) => unimplemented!(),
+            });
+            self.left = left.into();
+            self.read_next()
+        }
+        fn read_next(&mut self) -> Result<soft_fido2::Credential> {
+            let next = self.left.pop_front();
+            self.open(next)
+        }
+        fn read(&mut self, id: &[u8]) -> Result<soft_fido2::Credential> {
+            self.unlisted.append(&mut self.closing);
+            let found = self.stored.iter().find(|stored| stored.id == id).cloned();
+            self.open(found)
+        }
+        fn write(&mut self, cred: soft_fido2::CredentialRef) -> Result<()> {
+            self.stored.retain(|stored| stored.id != cred.id);
+            self.stored.push(cred.to_owned());
+            Ok(())
+        }
+        fn delete(&mut self, id: &[u8]) -> Result<()> {
+            self.stored.retain(|stored| stored.id != id);
+            Ok(())
+        }
+        fn count_credentials(&self) -> usize {
+            self.stored.len()
+        }
+        fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
+            let stored = self.stored.iter();
+            Some(stored.map(|c| (c.rp.id.clone(), c.id.clone())).collect())
+        }
+        fn unlisted_sites(&mut self) -> Vec<String> {
+            self.unlisted.clone()
+        }
+    }
+
+    /// Two credentials: the one that cannot be opened is read first, or last.
+    #[allow(dead_code)] // The library has no agents.
+    pub(crate) const BOTH_ORDERS: [&[u8]; 2] = [&[1, 2], &[2, 1]];
+
+    #[test]
+    fn credentials_that_cannot_be_opened_are_passed_over() {
+        for (ids, unreadable) in [
+            (&[1, 2, 3][..], &[1][..]),
+            (&[1, 2, 3], &[3]),
+            (&[1, 2, 3], &[1, 2]),
+            (&[1, 2, 3], &[1, 2, 3]),
+            (&[], &[]),
+        ] {
+            let mut store = Damaged::with(ids, unreadable);
+            let mut read = HashSet::new();
+            let count = for_each_readable(&mut store, CredentialFilter::None, |credential| {
+                read.insert(credential.id);
+                ControlFlow::Continue(())
+            });
+            assert_eq!(count.unwrap(), unreadable.len());
+            assert_eq!(read.len(), ids.len() - unreadable.len());
+            let mut expected: Vec<_> = unreadable.iter().map(|id| vec![*id; 4]).collect();
+            expected.sort();
+            let left = passed_over(&store, &read).unwrap();
+            assert_eq!(
+                left.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    /// Each question to a store that is down can take until its timeout.
+    #[test]
+    fn a_store_that_is_down_is_asked_once() {
+        for answers in [0, 1, 2] {
+            let mut store = Damaged::with(&[1, 2, 3, 4], &[1]);
+            store.answers = answers;
+            let walked = for_each_readable(&mut store, CredentialFilter::None, |_| {
+                ControlFlow::Continue(())
+            });
+            assert!(matches!(walked, Err(soft_fido2::Error::Other)));
+            assert_eq!(store.reads.load(Ordering::Relaxed), answers + 1);
+        }
+    }
+
+    /// Its `read_next` never gets to the next credential.
+    #[test]
+    fn a_store_that_does_not_move_on_ends() {
+        let mut store = Damaged::with(&[1; MAX_UNREADABLE + 10], &[1]);
+        let walked = for_each_readable(&mut store, CredentialFilter::None, |_| {
+            ControlFlow::Continue(())
+        });
+        assert!(walked.is_err());
+        assert_eq!(store.reads.load(Ordering::Relaxed), MAX_UNREADABLE + 1);
+    }
+
+    #[test]
+    fn a_site_that_cannot_be_listed_is_not_one_without_credentials() {
+        let mut store = Damaged::with(&[1, 2], &[]);
+        store.unlisted = vec!["closed.example".into()];
+        let mut walked = |filter| {
+            let mut found = 0;
+            let result = for_each_readable(&mut store, filter, |_| {
+                found += 1;
+                ControlFlow::Continue(())
+            });
+            (found, result)
+        };
+        let of = |site: &str| CredentialFilter::ByRp(site.into());
+        assert!(matches!(walked(of("example.com")), (2, Ok(0))));
+        assert!(matches!(walked(of("closed.example")), (0, Err(_))));
+        assert!(matches!(walked(CredentialFilter::None), (2, Err(_))));
+        // The one that was looked for is there.
+        for_each_readable(&mut store, CredentialFilter::None, |_| {
+            ControlFlow::Break(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn the_default_next_counter_writes_one_more_and_keeps_the_rest() {

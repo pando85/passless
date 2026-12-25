@@ -358,7 +358,7 @@ impl PassStorageAdapter {
             return self.inner.count_for_rp(rp_id);
         }
         match load_credential_paths(&self.store_path.join(&self.path), "gpg") {
-            Ok(indexes) => Some(indexes.count_for_rp(rp_id)),
+            Ok(indexes) => indexes.known_count_for_rp(rp_id),
             Err(error) => {
                 warn!(
                     "Failed to count credentials from changed repository state: {}",
@@ -484,6 +484,10 @@ impl CredentialStorage for PassStorageAdapter {
                 None
             }
         }
+    }
+
+    fn unlisted_sites(&mut self) -> Vec<String> {
+        self.inner.unlisted_sites()
     }
 
     fn disable_user_verification(&self) -> bool {
