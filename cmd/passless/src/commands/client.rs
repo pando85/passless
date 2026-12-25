@@ -553,6 +553,22 @@ fn pin_state_failure(what: &str, error: &soft_fido2::Error) -> passless_core::Er
     passless_core::Error::Other(format!("{what}: {reason}"))
 }
 
+/// Why the first PIN was not set. Passless asks the user before.
+fn first_pin_failure(error: &soft_fido2::Error) -> passless_core::Error {
+    use soft_fido2::StatusCode;
+
+    let is = |status: StatusCode| matches!(error, soft_fido2::Error::CtapError(code) if *code == status as u8);
+    let reason = if is(StatusCode::OperationDenied) {
+        "the question on the desktop was refused, closed or not answered in time"
+    } else if is(StatusCode::NotAllowed) {
+        "Passless could not ask you, because it cannot show a notification. \
+         https://github.com/pando85/passless/blob/master/docs/PIN.md says how to set a PIN without a desktop"
+    } else {
+        return pin_state_failure("Failed to set PIN", error);
+    };
+    passless_core::Error::Other(format!("Failed to set PIN: {reason}"))
+}
+
 /// Check if a soft_fido2 error represents a UV-blocked condition
 fn is_uv_blocked_error(error: &soft_fido2::Error) -> bool {
     match error {
@@ -2248,7 +2264,7 @@ pub fn pin_set(output: OutputFormat, device: Option<&str>, pin: &str) -> Result<
 
     encapsulation
         .set_pin(&mut transport, pin)
-        .map_err(|e| pin_state_failure("Failed to set PIN", &e))?;
+        .map_err(|e| first_pin_failure(&e))?;
 
     match output {
         OutputFormat::Plain => {

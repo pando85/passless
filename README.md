@@ -274,9 +274,9 @@ The default is `desktop`. An unknown `PASSLESS_INTERACTION_MODE` value is reject
 falling back to automatic approval. Likewise, an unavailable or broken D-Bus notification service
 never enables automatic approval implicitly.
 
-This setting only changes WebAuthn UP/UV confirmation. General yes/no prompts used for storage
-initialization or key selection remain interactive, and PIN policies that require PIN verification
-are still evaluated before the notification fallback path is reached.
+This setting changes WebAuthn UP/UV confirmation, and the first PIN is set without a question.
+General yes/no prompts used for storage initialization or key selection remain interactive, and PIN
+policies that require PIN verification are still evaluated before the notification fallback path is reached.
 
 ## Installation
 
