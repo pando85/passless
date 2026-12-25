@@ -19,27 +19,12 @@ a server. You decide which sites they can access, and they never see your keys.*
   files. There is no account to create.
 - **Your agents can sign in for you.** For each site you choose: allow, ask me first, or deny.
 
-```mermaid
-flowchart LR
-    you["You"] --> browser["Your browser"]
-    agent["AI agent"] -->|"MCP"| managed["Browser started<br/>by Passless"]
-    subgraph passless["Passless"]
-        confirm{"Your click<br/>or PIN"}
-        rules{"Your rule<br/>for this site"}
-        ask{"Passless<br/>asks you"}
-        sign["Sign in"]
-        no["Refused"]
-    end
-    browser -->|"virtual USB key"| confirm
-    managed --> rules
-    confirm --> sign
-    rules -->|"allow"| sign
-    rules -->|"ask first"| ask
-    ask -->|"yes"| sign
-    rules -->|"deny"| no
-    ask -->|"no"| no
-    sign --- keys[("Your passkeys:<br/>pass, TPM or<br/>encrypted files")]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/pando85/passless/master/assets/how-it-works-dark.svg">
+    <img src="https://raw.githubusercontent.com/pando85/passless/master/assets/how-it-works-light.svg" alt="You use your own browser and confirm each sign-in with a click or your PIN. An AI agent uses a browser that Passless starts, and your rule for the site decides: allow, ask first or deny. Passless keeps the passkeys in pass, a TPM or encrypted files." width="860">
+  </picture>
+</p>
 
 **Before you start:** a software key is [less isolated](#security) than a hardware key. Everything for agents is
 **experimental** and not yet validated for production use.
