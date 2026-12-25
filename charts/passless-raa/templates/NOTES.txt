@@ -37,6 +37,13 @@ every passkey that the user sends. Write `rules` before they do.
 {{- end }}
 {{- end }}
 {{- if include "passless-raa.peers" . }}
+{{- $before := lookup "apps/v1" "Deployment" .Release.Namespace $name }}
+{{- if and (gt (int .Values.replicaCount) 1) (eq (dig "spec" "strategy" "type" "" $before) "Recreate") }}
+
+WARNING: this changes from one pod without peers to {{ .Values.replicaCount }} pods in one step. Until all of them are ready, the old
+pod gets requests too, and agents may lose their sessions again and again (404). Next time, upgrade with replicaCount=1
+first, and raise it in a second upgrade.
+{{- end }}
 
 The pods work together over port 8443. Their certificate needs the DNS name
   {{ include "passless-raa.peersHost" . }}
