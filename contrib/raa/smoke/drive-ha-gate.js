@@ -152,6 +152,39 @@ async function bothLook(agents) {
   }));
 }
 
+/** Agents with stores that were open before use a passkey that was sent then. docs/raa/vault.md: within a minute. */
+async function allUse(agents, account, sent) {
+  for (const agent of agents) {
+    await until(`the sent passkey on ${owner(agent)}`, 75, () => agent.signsIn(account));
+    time(`the agent on ${owner(agent)} signs in with it`, Date.now() - sent);
+  }
+}
+
+async function noneUses(agents, account, deleted) {
+  for (const agent of agents) {
+    await until(`the end of the passkey on ${owner(agent)}`, 75, async () => !await agent.signsIn(account));
+    time(`the agent on ${owner(agent)} cannot use it any more`, Date.now() - deleted);
+  }
+}
+
+/** Asks the pods as alice's passless does: `ask(ADDRESS, METHOD, PATH, BODY)`. */
+async function syncClient() {
+  const { access_token: token } = await syncToken('alice', JSON.parse(process.env.USERS).alice.password);
+  return async (address, ...request) => {
+    const { status, json } = await syncRequest({ base: new URL(at(address)).origin }, token, ...request);
+    if (status !== 200) throw new Error(`${request[0]} ${request[1]} at ${address}: ${status} ${JSON.stringify(json)}`);
+    return json;
+  };
+}
+
+/** One agent of alice on each of two pods that have room for one. */
+async function onBoth(addresses) {
+  const agents = [await opened('alice', at(addresses[0])), await opened('alice', at(addresses[0]))];
+  const [here, there] = agents.map(owner);
+  check(here !== there, `alice's agents are on ${here} and ${there}`);
+  return agents;
+}
+
 /** What the tool tells an agent that it refuses. */
 const refusal = promise => promise.then(() => 'not refused', err => err.status ? `status ${err.status}` : err.message);
 
@@ -619,18 +652,12 @@ const steps = {
    * that were open before.
    */
   async sync(...addresses) {
-    const { access_token: token } = await syncToken('alice', JSON.parse(process.env.USERS).alice.password);
-    const ask = async (address, ...request) => {
-      const { status, json } = await syncRequest({ base: new URL(at(address)).origin }, token, ...request);
-      if (status !== 200) throw new Error(`${request[0]} ${request[1]} at ${address}: ${status} ${JSON.stringify(json)}`);
-      return json;
-    };
+    const ask = await syncClient();
     const infos = await Promise.all(addresses.map(address => ask(address, 'GET', 'info')));
     check(new Set(infos.map(info => JSON.stringify(info))).size === 1, `all pods have the key ${infos[0].key.id}`);
 
-    const agents = [await opened('alice', at(addresses[0])), await opened('alice', at(addresses[0]))];
+    const agents = await onBoth(addresses);
     const [here, there] = agents.map(owner);
-    check(here !== there, `alice's agents are on ${here} and ${there}`);
     for (const agent of agents) await signIn(agent);
 
     const account = 'alice at home';
@@ -645,21 +672,44 @@ const steps = {
     const sent = Date.now();
     const lists = await Promise.all(addresses.map(address => ask(address, 'GET', 'passkeys')));
     check(lists.every(list => list.items.some(item => item.id === id && item.synced)), 'both pods list it');
-    // docs/raa/vault.md: within a minute
-    for (const agent of agents.toReversed()) {
-      await until(`the sent passkey on ${owner(agent)}`, 75, () => agent.signsIn(account));
-      time(`the agent on ${owner(agent)} signs in with it`, Date.now() - sent);
-    }
+    await allUse(agents.toReversed(), account, sent);
     check((await ask(there, 'DELETE', `passkeys/${id}`, { v: 1, rp: passkey.rp })).result === 'deleted', `it is deleted at ${there}`);
     const deleted = Date.now();
     for (const address of addresses) {
       check(!(await ask(address, 'GET', 'passkeys')).items.some(item => item.id === id), `${address} no longer lists it`);
     }
-    for (const agent of agents) {
-      await until(`the end of the passkey on ${owner(agent)}`, 75, async () => !await agent.signsIn(account));
-      time(`the agent on ${owner(agent)} cannot use it any more`, Date.now() - deleted);
-    }
+    await noneUses(agents, account, deleted);
     for (const agent of agents) { await signIn(agent); await agent.end(); }
+  },
+
+  /** alice's passless sends the passkey of `account` before /tmp/broken and deletes it before /tmp/mended. */
+  async follows(account, ...addresses) {
+    const agents = await onBoth(addresses);
+    for (const agent of agents) await signIn(agent);
+    check(!await agents[0].signsIn(account), `there is no ${account} yet`);
+    console.log('send it now');
+    await allUse(agents, account, await appears('/tmp/broken'));
+    console.log('delete it now');
+    await noneUses(agents, account, await appears('/tmp/mended'));
+    for (const agent of agents) { await signIn(agent); await agent.end(); }
+  },
+
+  /** Every pod lists the passkeys with these IDs, and no other one that came through the sync. */
+  async sent(ids, ...addresses) {
+    const ask = await syncClient();
+    const expected = ids.split(',').filter(Boolean).sort().join();
+    for (const address of addresses) {
+      const { items } = await ask(address, 'GET', 'passkeys');
+      const found = items.filter(item => item.synced).map(item => item.id).sort().join();
+      check(found === expected, `${address} has ${expected || 'none'} (${found})`);
+    }
+  },
+
+  /** Agents on both pods use a passkey that was sent before. */
+  async use(account, ...addresses) {
+    const agents = await onBoth(addresses);
+    await allUse(agents, account, Date.now());
+    for (const agent of agents) await agent.end();
   },
 
   /** What a pod that does not have the session refuses. */

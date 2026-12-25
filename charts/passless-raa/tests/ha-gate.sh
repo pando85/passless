@@ -6,14 +6,17 @@
 #   charts/passless-raa/tests/ha-gate.sh [PART...]     all of them if none is named
 #
 # Lines that begin with TIME are what docs/raa/high-availability.md says about how long things take.
+# Part `sync` also needs the image RAA_PC_IMAGE, of contrib/raa/smoke/pc.Dockerfile.
 # Needs jq besides what e2e-ha.sh needs, and 6 GB of memory. RAA_RELEASE is the version that part `release` starts from.
 # Part `builds` goes from RAA_IMAGE to RAA_NEXT_IMAGE, by default the same one: RELEASE.md says what to compare. A released
 # image starts with the chart of its release.
 # shellcheck disable=SC2329 # the parts and what they do meanwhile are called by a name in a variable
 # shellcheck source=SCRIPTDIR/ha.sh
 source "$(dirname "$0")/ha.sh"
+# shellcheck source=SCRIPTDIR/../../../contrib/raa/smoke/pc.sh
+source "$smoke/pc.sh"
 
-parts=(sharing revisions proxy dns owner bystander builds release network outages keys space)
+parts=(sharing sync revisions proxy dns owner bystander builds release network outages keys space)
 if [ $# != 1 ]; then
 	[ $# != 0 ] || set -- "${parts[@]}"
 	for part in "$@"; do "$0" "$part"; done
@@ -48,7 +51,8 @@ cluster() {
 nodeSelector: {only: raa}
 tolerations: [{key: only, value: raa, effect: NoSchedule}]
 EOT
-	start_agents drive-ha-gate.js drive-ha.js drive-oidc.js stateless.js ../../../tests/agent-e2e/lib/sync.js
+	start_agents drive-ha-gate.js drive-ha.js drive-oidc.js stateless.js login.js sync-front.js \
+		../../../tests/agent-e2e/lib/sync.js
 	follow_all
 }
 
@@ -171,6 +175,147 @@ part_sharing() {
 	jq -n --rawfile cert "$work/other.crt" --rawfile key "$work/other.key" '{$cert, $key}' |
 		k exec -i "$(pod_on "${addresses[0]}")" -c raa -- \
 			node -e "$(cat "$chart/tests/peer-refused.js")" "${addresses[1]}" "$peers"
+}
+
+# The real passless of a user sends to two pods through a proxy that picks the pod and breaks connections. What is sent to
+# one pod is deleted at the other; an answer gets lost; a sending arrives after its deletion; and all pods are replaced.
+pc_image=${RAA_PC_IMAGE:-passless-raa-smoke-pc:smoke}
+front=front.agents.svc.cluster.local
+on() { kubectl -n agents exec -i "$1" -- "${@:2}"; }
+front() { on front node /app/sync-front.js "$@"; }
+# front_saw REGEX: within 30 seconds, a request of the user's passless; prints it.
+front_saw() {
+	front_has() { kubectl -n agents logs front | grep -E "$1"; }
+	until_true 30 front_has "$1"
+}
+new_passkey() { on pc pc register "https://$rp" "$1" | jq -r .id; }
+
+start_pc() {
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=front \
+		-addext "subjectAltName=DNS:$front" -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth \
+		-CA "$work/ca.crt" -CAkey "$work/ca.key" -keyout "$work/front.key" -out "$work/front.crt" 2>/dev/null
+	kubectl -n agents create secret tls front --cert "$work/front.crt" --key "$work/front.key" >/dev/null
+	kubectl -n agents apply -f - >/dev/null <<EOT
+apiVersion: v1
+kind: Pod
+metadata: {name: front, labels: {app: front}}
+spec:
+  containers:
+    - name: front
+      image: $rp_image
+      command: [node, /app/sync-front.js]
+      resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+      volumeMounts: [{name: app, mountPath: /app}, {name: tls, mountPath: /tls}]
+      readinessProbe: {tcpSocket: {port: 8443}, periodSeconds: 1}
+  terminationGracePeriodSeconds: 0
+  volumes: [{name: app, configMap: {name: agent}}, {name: tls, secret: {secretName: front}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: front}
+spec: {selector: {app: front}, ports: [{port: 443, targetPort: 8443}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: pc}
+spec:
+  containers:
+    - name: pc
+      image: $pc_image
+      imagePullPolicy: Never
+      env:
+        - {name: SSL_CERT_FILE, value: /app/ca.crt}
+        - {name: PASSLESS_CONFIG, value: /data/config.toml}
+        - {name: PASSLESS_BACKEND_TYPE, value: local}
+        - {name: PASSLESS_LOCAL_PATH, value: /data/fido2}
+      resources: {requests: {cpu: 10m, memory: 128Mi}, limits: {memory: 1Gi}}
+      volumeMounts: [{name: app, mountPath: /app}, {name: app, mountPath: /login.js, subPath: login.js}]
+  terminationGracePeriodSeconds: 0
+  volumes: [{name: app, configMap: {name: agent}}]
+EOT
+	kubectl -n agents wait --for=condition=Ready pod/front pod/pc --timeout=60s >/dev/null
+	kubectl -n agents logs -f front >"$work/step-front.log" 2>&1 &
+	configure_sync pc "https://$front" "$sync_issuer"
+	export USERS=$users
+}
+
+part_sync() {
+	local one two id begun account="alice at home"
+	drain_timeout=20
+	cluster 2
+	kind load docker-image --name "$cluster" --quiet "$pc_image"
+	start 2 --set gateway.maxSessions=1
+	mapfile -t addresses < <(pods address)
+	one=${addresses[0]} two=${addresses[1]}
+	start_pc
+	front to "$one"
+	run_passless pc "[\"$rp\"]"
+	log_in pc
+
+	say "sent to one pod, deleted at the other"
+	agent rm -f /tmp/broken /tmp/mended
+	gate follows "$account" "$one" "$two" >"$work/step.log" 2>&1 &
+	working=$!
+	wait_for_line "$work/step.log" "^send it now" >/dev/null
+	id=$(new_passkey "$account")
+	front_saw "^PUT .*/$id $one 200$"
+	agent touch /tmp/broken
+	until_true 160 grep -q "^delete it now" "$work/step.log"
+	front to "$two"
+	on pc pc delete "$id" >/dev/null
+	front_saw "^DELETE .*/$id $two 200$"
+	agent touch /tmp/mended
+	wait "$working"
+	grep -v "it now" "$work/step.log"
+
+	say "the answer gets lost, and the next try goes to the other pod"
+	front lose "$one"
+	id=$(new_passkey "$account 2")
+	front_saw "^PUT .*/$id $one 200 lost$"
+	front_saw "^PUT .*/$id $two 200$"
+	check "it is sent" is pc passkeys '{"sent":1}'
+	gate sent "$id" "$one" "$two"
+	gate use "$account 2" "$one" "$two"
+	kept=$id
+
+	say "a sending arrives at one pod after it was deleted at the other"
+	front hold
+	id=$(new_passkey "$account 3")
+	front_saw "^PUT .*/$id - - held$"
+	on pc pc delete "$id" >/dev/null
+	front_saw "^DELETE .*/$id $two 200$"
+	begun=$SECONDS
+	gate sent "$kept" "$one" "$two"
+	front release "$one"
+	front_saw "^PUT .*/$id $one 200 late$"
+	gate sent "$kept,$id" "$one" "$two"
+	deleted_again() { [ "$(kubectl -n agents logs front | grep -c "^DELETE .*/$id $two 200$")" = 2 ]; }
+	until_true 120 deleted_again
+	time_since "it is deleted once more" "$begun"
+	gate sent "$kept" "$one" "$two"
+	check "passless has the other one" is pc passkeys '{"sent":1}'
+
+	say "all pods are replaced while the user changes passkeys"
+	front to "passless-raa.$ns.svc.cluster.local"
+	upgrade --set gateway.maxSessions=1 --set podAnnotations.again=yes
+	rolled_out &
+	working=$!
+	local round=0
+	while kill -0 "$working" 2>/dev/null; do
+		round=$((round + 1))
+		on pc pc rename "$kept" "$account $((round + 3))" >/dev/null
+		sleep 3
+	done
+	wait "$working"
+	id=$(new_passkey "$account new")
+	on pc pc delete "$kept" >/dev/null
+	check "$round new names, a new passkey and a deletion" is pc passkeys '{"sent":1}'
+	wait_for_old_pods
+	mapfile -t addresses < <(pods address)
+	gate sent "$id" "${addresses[@]}"
+	gate use "$account new" "${addresses[@]}"
+	say "what passless asked"
+	cut -d " " -f 1,4- "$work/step-front.log" | sort | uniq -c
 }
 
 # Clients of the older MCP revisions, which have a session, and of 2026-07-28, which have none, at the same time.
