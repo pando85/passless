@@ -477,7 +477,8 @@ The launcher tries out what a session needs before it connects, and says in the 
 | `... has no size limit`, `is not a memory volume`, `is a part of a volume` | Give each of the three paths a tmpfs of its own with a size |
 | `... is used by another slot` | Two slots share a volume: give each its own |
 | `WARNING: the container may swap` | It connects all the same. Turn swap off, see [above](#what-a-browser-can-fill-up) |
-| `... can be written to` | Make the root of the container read-only, and mount nothing else that the slot's user can write to |
+| `/ can be written to` | Make the root of the container read-only |
+| `/data can be written to`, or another path | Mount nothing there that the slot's user can write to. The image declares a volume at `/data`, so a container has one even with a read-only root: mount an empty one over it, read-only (`--tmpfs /data:ro,size=4k`, or an `emptyDir` with `readOnly: true`) |
 | `the container has no memory limit` | Set one that covers the volumes and the browser |
 | `cannot read the memory limit` | The host needs control groups of version 2 |
 | `user namespaces are refused` | Use the seccomp profile `contrib/raa/seccomp.json`, and allow them on the host |

@@ -133,11 +133,12 @@ rp_port=$(docker port "$rp" 443/tcp | head -n1 | sed 's/.*://')
 uid=10010
 for slot in "${slot_names[@]}"; do
 	uid=$((uid + 1))
-	# The flags that a slot needs, see docs/raa/slots.md. The group is that of the launcher socket.
+	# The flags that a slot needs, see docs/raa/slots.md. The group is that of the launcher socket. The image
+	# declares a volume at /data, which a slot must not be able to write to.
 	docker run -d --name "$slot" --network "$net" --user "$uid:$uid" --group-add 10001 --entrypoint raa-browser \
 		--security-opt seccomp="$here/seccomp.json" --security-opt no-new-privileges --cap-drop ALL \
 		--read-only --memory 2g --memory-swap 2g --shm-size 128m \
-		--tmpfs /browser:size=256m,mode=1777 --tmpfs /tmp:size=64m,mode=1777 \
+		--tmpfs /browser:size=256m,mode=1777 --tmpfs /tmp:size=64m,mode=1777 --tmpfs /data:ro,size=4k \
 		--mount "type=volume,src=$launch,dst=/run/launch,volume-subpath=slots,readonly" \
 		"$image" /run/launch/launcher.sock >/dev/null
 done

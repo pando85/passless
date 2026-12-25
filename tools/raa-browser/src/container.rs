@@ -51,10 +51,19 @@ pub fn check() -> Result<Limits, String> {
     }
     let mounts = mounts::read()?;
     if let Some(path) = writable_place(&mounts, is_writable) {
+        let advice = match path == Path::new("/") {
+            true => {
+                "make it read-only (`read_only: true` in compose, `readOnlyRootFilesystem: true` in \
+                 Kubernetes)"
+            }
+            // A runtime mounts a volume that the image declares even if nobody asks for it.
+            false => {
+                "it is a mount, maybe a volume that the image declares: mount nothing there, or an \
+                 empty volume, read-only"
+            }
+        };
         return Err(format!(
-            "{} can be written to, so a session could leave something there for the next one: make \
-             it read-only (`read_only: true` in compose, `readOnlyRootFilesystem: true` in \
-             Kubernetes)",
+            "{} can be written to, so a session could leave something there for the next one: {advice}",
             path.display()
         ));
     }
