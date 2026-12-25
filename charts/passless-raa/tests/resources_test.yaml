@@ -17,6 +17,19 @@ tests:
     asserts:
       - equal: {path: spec.type, value: ClusterIP}
       - equal: {path: 'spec.ports[0].port', value: 8080}
+  - it: Names the ports for HTTPS with a certificate
+    templates: [templates/service.yaml, templates/ingress.yaml, templates/networkpolicy.yaml, templates/tests/health.yaml]
+    values: [values/all.yaml]
+    set: {gateway.tls.existingSecret: raa-tls}
+    asserts:
+      - template: templates/service.yaml
+        equal: {path: 'spec.ports[0]', value: {name: https, port: 8080, targetPort: https, protocol: TCP}}
+      - template: templates/ingress.yaml
+        equal: {path: 'spec.rules[0].http.paths[0].backend.service.port', value: {name: https}}
+      - template: templates/networkpolicy.yaml
+        equal: {path: 'spec.ingress[0].ports[0].port', value: https}
+      - template: templates/tests/health.yaml
+        matchRegex: {path: 'spec.containers[0].command[2]', pattern: "'https://passless-raa:8080'"}
   - it: Creates none of the optional resources by default
     templates: [templates/ingress.yaml, templates/httproute.yaml, templates/networkpolicy.yaml, templates/seccomp-installer.yaml, templates/metrics.yaml]
     asserts: [{hasDocuments: {count: 0}}]

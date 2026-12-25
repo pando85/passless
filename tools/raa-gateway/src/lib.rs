@@ -27,5 +27,6 @@ pub mod server;
 pub mod session;
 pub mod share;
 pub mod snapshot;
+pub mod tls;
 pub mod token;
 pub mod unlock;

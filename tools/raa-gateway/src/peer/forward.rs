@@ -625,7 +625,7 @@ mod tests {
             listen: SocketAddr::new(own, 8443),
             members,
             tls: PeerTls::load(files, "peers.test").unwrap(),
-            reload: super::super::DEFAULT_RELOAD,
+            reload: crate::tls::DEFAULT_RELOAD,
             forwards: Arc::default(),
         };
         let limits = super::super::limits(1, 1);

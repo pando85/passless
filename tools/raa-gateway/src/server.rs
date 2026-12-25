@@ -26,6 +26,7 @@ use crate::resource;
 use crate::session::{BridgeError, Session, Wrapper, longest_end, short};
 use crate::share::{Full, Limits, Share, Shares};
 use crate::snapshot::inline_snapshots;
+use crate::tls::ServerTls;
 use crate::token::{Principal, TokenFile};
 use crate::unlock::Stores;
 
@@ -128,6 +129,8 @@ pub struct ServeConfig {
     pub handles: Handles,
     /// Other gateways behind the same address, which `handles` then knows of too.
     pub peers: Option<Peers>,
+    /// The certificate of the port for clients; without it, that port speaks plain HTTP.
+    pub tls: Option<ServerTls>,
     /// The daemon's administrative socket, watched for `/readyz`.
     pub daemon_socket: PathBuf,
     /// The server of tokens that do not name one.
@@ -593,7 +596,11 @@ pub async fn serve(
     let stopping = gateway.clone();
     let (stop_peers, stopped) = oneshot::channel::<()>();
     let limits_of_clients = gateway.config.connections;
-    let clients = connections::serve(listener, limits_of_clients, app, async move {
+    let tls = gateway.config.tls.clone();
+    let certificate = tls
+        .clone()
+        .map(|tls| tokio::spawn(async move { tls.watch().await }));
+    let clients = connections::serve(listener, tls, limits_of_clients, app, async move {
         shutdown.await;
         // Now: open requests and sessions take a while to end, and the gateway may be killed before.
         stopping.audit.flush();
@@ -616,6 +623,9 @@ pub async fn serve(
     reaper.abort();
     keys.abort();
     watcher.abort();
+    if let Some(certificate) = certificate {
+        certificate.abort();
+    }
     gateway.stores.open_no_more();
     // What is still open gets its answer from here on: that the result is unknown.
     if let Some(others) = &gateway.others {

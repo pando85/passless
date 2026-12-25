@@ -196,6 +196,12 @@ gateway:
   ## wrong tokens make all of them wait (429). Access tokens of `oidc` are not affected. List only the proxies:
   ## any other client in these networks could choose the address it is counted and audited as.
   trustedProxies: []
+  ## HTTPS on the Service's port instead of plain HTTP, for connections inside the cluster that nothing else
+  ## encrypts. A Secret with `tls.crt` and `tls.key`, as cert-manager writes it. A renewed certificate is used
+  ## without a restart. An Ingress or a route then has to speak HTTPS to the Service: see "TLS inside the
+  ## cluster" in the chart's README.
+  tls:
+    existingSecret: ""
   ## Private sites that agents may open: addresses, networks, or host names with their subdomains. Others
   ## are refused, such as the cluster's Services. `networkPolicy` also covers what a page itself requests.
   allowPrivate: []
@@ -214,7 +220,8 @@ passless:
   extraConfig: ""
 
 ## Use your own ConfigMap with the keys config.toml and gateway.toml instead of the generated one. The
-## values `users`, `rules`, `oidc`, `workloadIdentity`, `vault`, `firecrawl`, `gateway` and `passless` are then ignored.
+## values `users`, `rules`, `oidc`, `workloadIdentity`, `vault`, `firecrawl`, `gateway` (except
+## `gateway.tls`) and `passless` are then ignored.
 existingConfigMap: ""
 
 ## CA certificates (PEM bundle) for the identity provider, Vault and Firecrawl. They replace the system's: include
@@ -323,7 +330,7 @@ service:
   port: 8080
   annotations: {}
 
-## The gateway speaks plain HTTP: expose it only over TLS.
+## The gateway speaks plain HTTP, unless `gateway.tls` is set: expose it only over TLS.
 ingress:
   enabled: false
   className: ""

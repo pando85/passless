@@ -2,7 +2,7 @@
 Passless RAA {{ include "passless-raa.version" . }} is installed as {{ $name }} in {{ .Release.Namespace }}.
 
 MCP endpoint inside the cluster:
-  http://{{ $name }}.{{ .Release.Namespace }}:{{ .Values.service.port }}/mcp
+  {{ include "passless-raa.scheme" . }}://{{ $name }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/mcp
 {{- range .Values.ingress.hosts }}
 {{- $host := .host }}
 {{- $toAgents := false }}
