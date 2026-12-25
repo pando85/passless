@@ -141,6 +141,22 @@ networkPolicy:
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
 ```
 
+## Names inside the cluster
+
+For a Vault in the same cluster, set `vault.address` to its full name, such as `https://vault.vault.svc.cluster.local:8200`,
+if its certificate has that name; the same goes for `firecrawl.url`. The pod then finds it without trying the search domains
+first. Leave issuers as the provider names them: they must be the same as in the tokens.
+
+The pod's `dnsConfig` repeats a lost DNS question after 1 second instead of 5, and sets `ndots` to 4. Do not lower it: with
+3, `vault-0.vault-internal.vault.svc` is asked outside the cluster first, with 2 also `vault.vault.svc`, and with 1 even
+`vault.vault`, which may then lead to someone else's server. If you change one option, repeat the others: the list is
+replaced as a whole. To get the cluster's defaults back:
+
+```yaml
+dnsConfig:
+  options: []
+```
+
 ## Reading signed-in pages with Firecrawl
 
 `firecrawl.url` and `firecrawl.sites` add a tool that returns pages behind a login as Markdown, read by a
@@ -152,7 +168,7 @@ first.
 ```yaml
 firecrawl:
   enabled: true
-  url: http://firecrawl-api.firecrawl.svc:3002
+  url: http://firecrawl-api.firecrawl.svc.cluster.local:3002
   sites: [example.com]
 networkPolicy:
   enabled: true

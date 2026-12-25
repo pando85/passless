@@ -221,6 +221,14 @@ spec:
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      {{- $dns := dict }}
+      {{- range $key, $list := .Values.dnsConfig }}
+      {{- if $list }}{{ $_ := set $dns $key $list }}{{ end }}
+      {{- end }}
+      {{- with $dns }}
+      dnsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

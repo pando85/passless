@@ -1162,6 +1162,45 @@
     "affinity": {
       "type": "object"
     },
+    "dnsConfig": {
+      "type": "object",
+      "description": "DNS settings of the pod. Empty options give back the cluster's defaults.",
+      "additionalProperties": false,
+      "properties": {
+        "nameservers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "searches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "value": {
+                "type": "string",
+                "description": "A string, also if it is a number."
+              }
+            }
+          }
+        }
+      }
+    },
     "startupProbe": {
       "type": "object",
       "description": "Startup probe.",
