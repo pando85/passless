@@ -1,0 +1,164 @@
+# Alerts for the metrics of docs/raa/metrics.md. With `metrics.prometheusRule.enabled` the chart installs them for the
+# Prometheus operator, with its own namespace and job in place of this job. Elsewhere, use the file as it is, and name the
+# job `passless-raa-metrics`. Its tests: tests/alerts.promtool.yaml.
+groups:
+  - name: passless-raa
+    rules:
+      - alert: PasslessRaaDown
+        expr: |-
+          absent(up{job="passless-raa-metrics"})
+          or sum by (namespace, job) (up{job="passless-raa-metrics"}) == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: No raa-gateway answers
+          description: >-
+            Prometheus reached no pod of the release for 5 minutes. If agents still work, it cannot reach port 9090 of the pods:
+            look at the ServiceMonitor and the network policy.
+      - alert: PasslessPodDown
+        expr: up{job="passless-raa-metrics"} == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} does not answer"
+          description: >-
+            Prometheus has not reached this pod for 10 minutes, and other pods may still work. A pod whose daemon does not start,
+            for example on a full disk, looks like this. Look at its log.
+      - alert: PasslessDaemonDown
+        expr: passless_up{job="passless-raa-metrics"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: The passless daemon in {{ $labels.pod }} does not answer
+          description: Agents in this pod cannot sign in, and new sessions fail. Look at the log of the pod.
+      - alert: PasslessAuditStopped
+        expr: passless_audit_works{job="passless-raa-metrics"} == 0
+        labels: {severity: critical}
+        annotations:
+          summary: The daemon in {{ $labels.pod }} signs nothing any more
+          description: >-
+            It could not write its audit, for example because the disk is full, and refuses every sign-in until it is
+            restarted. Its log says why. Make room first.
+      - alert: PasslessAuditDiskFull
+        expr: |-
+          sum by (namespace, job, pod)
+          (increase(passless_audit_deleted_total{job="passless-raa-metrics", reason="disk_full"}[1h])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: The disk with the audit of {{ $labels.pod }} is full
+          description: >-
+            The daemon had to delete its oldest audit file to write a new record. It does that twice in 24 hours at most, and
+            then signs nothing until it is restarted. Something fills the volume of /data: make room now.
+      - alert: PasslessAuditDeleted
+        expr: |-
+          sum by (namespace, job, pod) (increase(passless_audit_deleted_total{job="passless-raa-metrics", reason="limit"}[1h])) > 0
+          or sum by (namespace, job, pod) (increase(raa_gateway_audit_deleted_total{job="passless-raa-metrics"}[1h])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Audit records are being deleted in {{ $labels.pod }}
+          description: >-
+            The audit reached the size that it may have, and the oldest records went. If you do not collect the logs, they are
+            lost. The new record audit.delete or audit_deleted says whose records they were: many of one user in a short time
+            can be an attempt to hide something.
+      - alert: PasslessAuditIncomplete
+        expr: |-
+          sum by (namespace, job, pod) (increase(raa_gateway_audit_failures_total{job="passless-raa-metrics"}[15m])) > 0
+          or sum by (namespace, job, pod) (increase(raa_gateway_audit_dropped_total{job="passless-raa-metrics"}[15m])) > 0
+          or sum by (namespace, job, pod) (increase(passless_audit_dropped_total{job="passless-raa-metrics"}[15m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Audit records of {{ $labels.pod }} are missing
+          description: >-
+            Its gateway could not write records to its file, or standard output did not take some, so that your log collector
+            misses them. The metrics raa_gateway_audit_failures_total and *_audit_dropped_total say which.
+      - alert: PasslessRaaFull
+        expr: |-
+          sum by (namespace, job) (raa_gateway_sessions{job="passless-raa-metrics"}
+            and on (namespace, job, pod) raa_gateway_draining_seconds == 0)
+          >= sum by (namespace, job) (raa_gateway_sessions_limit{job="passless-raa-metrics"}
+            and on (namespace, job, pod) raa_gateway_draining_seconds == 0)
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: There is no room for more agents
+          description: >-
+            All pods have had gateway.maxSessions sessions for 10 minutes, so new ones are refused. Add pods, or raise the limit
+            and the memory.
+      - alert: PasslessSessionsFail
+        expr: >-
+          sum by (namespace, job, outcome)
+          (increase(raa_gateway_session_starts_total{job="passless-raa-metrics", outcome!="ok"}[15m])) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: Agents get no session ({{ $labels.outcome }})
+          description: More than three sessions did not start within 15 minutes, for the reason above. Look at the log of the pods.
+      - alert: PasslessSignInsFail
+        expr: >-
+          sum by (namespace, job) (increase(passless_ceremonies_total{job="passless-raa-metrics", result="error"}[15m])) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: Sign-ins of agents fail
+          description: >-
+            More than three sign-ins or registrations failed within 15 minutes for a reason of passless, not of the site or a
+            rule. The daemon's audit has the reasons.
+      - alert: PasslessVaultFails
+        expr: >-
+          sum by (namespace, job, result)
+          (increase(passless_vault_requests_total{job="passless-raa-metrics", result=~"refused|unavailable"}[10m])) > 3
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Vault does not serve passless ({{ $labels.result }})
+          description: >-
+            Agents cannot sign in with passkeys in Vault. unavailable: it is sealed, down or not reached. refused: its policy or
+            the user's login does not allow the request.
+      - alert: PasslessProfileVolumeFull
+        expr: >-
+          passless_profile_volume_used_bytes{job="passless-raa-metrics"}
+          / passless_profile_volume_size_bytes{job="passless-raa-metrics"} > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The volume for browsers in {{ $labels.pod }} is {{ $value | humanizePercentage }} full
+          description: >-
+            With no space left, no new browser starts, and sites in those that run cannot store anything. Raise
+            runSize, or lower passless.browserProfileMib or gateway.maxSessions.
+      - alert: PasslessBrowsersDoNotStart
+        expr: >-
+          sum by (namespace, job, pod) (increase(passless_browser_start_failures_total{job="passless-raa-metrics"}[15m])) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: Browsers do not start in {{ $labels.pod }}
+          description: >-
+            More than three did not run, or were not ready in time, within 15 minutes. Often the volume for browsers is full, or
+            the pod has too little memory or CPU.
+      - alert: PasslessBrowsersCrash
+        expr: >-
+          sum by (namespace, job, pod) (increase(passless_browser_crashes_total{job="passless-raa-metrics"}[1h])) > 5
+        labels: {severity: warning}
+        annotations:
+          summary: Browsers crash in {{ $labels.pod }}
+          description: >-
+            More than five in an hour ended by themselves, each with the sign-ins in it. The most common reason is too little
+            memory for the pod.
+      - alert: PasslessTokensTried
+        expr: >-
+          sum by (namespace, job)
+          (increase(raa_gateway_auth_backoffs_total{job="passless-raa-metrics", outcome="blocked"}[15m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Somebody tries wrong tokens
+          description: >-
+            A client sent so many wrong tokens that it has to wait. The gateway's audit has its address (auth_backoff). It can also
+            be an agent whose token was revoked.
+      - alert: PasslessPodsLoseRequests
+        expr: >-
+          sum by (namespace, job, pod)
+          (increase(raa_gateway_forwards_total{job="passless-raa-metrics", outcome=~"lost|not_sent"}[3m])) > 5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} does not reach the sessions of other pods"
+          description: >-
+            Requests to other pods broke off or were not sent. While a node is lost this is expected for about a minute. If it
+            goes on, look at the network policy and the certificate of the pods.

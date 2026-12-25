@@ -494,7 +494,7 @@ jobs:
       - name: Lint and unit test the Helm chart
         run: |
           helm plugin install https://github.com/helm-unittest/helm-unittest.git --version 54dc6c670c07d347ac9bdfa5043be5697285de09 --verify=false # v1.3.0
-          make chart-lint
+          make chart-lint chart-alerts
 
       - name: Helm chart in a kind cluster
         run: make chart-e2e

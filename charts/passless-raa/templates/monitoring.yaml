@@ -1,0 +1,38 @@
+{{- with .Values.metrics }}
+{{- if and .prometheusRule.enabled (not .enabled) }}
+{{- fail "metrics.prometheusRule needs metrics.enabled: without metrics its alerts say that the release is down" }}
+{{- end }}
+{{- end }}
+{{- if .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "passless-raa.fullname" . }}
+  labels:
+    {{- include "passless-raa.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- $scraped := printf "namespace=%q, job=%q" .Release.Namespace (include "passless-raa.metricsName" .) }}
+  {{- .Files.Get "files/alerts.yaml" | replace "job=\"passless-raa-metrics\"" $scraped | nindent 2 }}
+{{- end }}
+{{- if .Values.metrics.dashboard.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-dashboard" (include "passless-raa.fullname" . | trunc 53 | trimSuffix "-") }}
+  labels:
+    {{- include "passless-raa.labels" . | nindent 4 }}
+    {{- with .Values.metrics.dashboard.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.dashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  passless-raa.json: |-
+    {{- .Files.Get "files/dashboard.json" | nindent 4 }}
+{{- end }}
