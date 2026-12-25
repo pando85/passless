@@ -1,10 +1,11 @@
 //! What the audit log says when a principal session or its browser ends, for each way it can end.
 
 use super::super::super::escalation::test_support::give_pre_approval;
+use super::super::super::refusal_ledger::FULL_RECORDS_PER_WINDOW;
 use super::super::super::sign::tests::sign_handler_tests::TestFixture;
 use super::*;
 
-use passless_core::agent::CredentialRef;
+use passless_core::agent::{CredentialRef, GrantAction};
 
 const CHILD: &str = "PASSLESS_TEST_SESSION_END";
 
@@ -33,6 +34,7 @@ const CASES: &[Case] = &[
         },
         records: &[
             ("pre_approval.expired", Some("session_end")),
+            ("policy.deny", Some("pre_request_not_enabled")),
             ("browser_lease.revoke", Some("principal_exit")),
             ("browser_lease.cleanup", None),
             ("principal.exit", Some("terminated")),
@@ -46,6 +48,7 @@ const CASES: &[Case] = &[
         records: &[
             ("admin.session_revoke", None),
             ("pre_approval.expired", Some("session_end")),
+            ("policy.deny", Some("pre_request_not_enabled")),
             ("browser_lease.revoke", Some("principal_exit")),
             ("browser_lease.cleanup", None),
             ("principal.exit", Some("revoked")),
@@ -58,6 +61,7 @@ const CASES: &[Case] = &[
         },
         records: &[
             ("pre_approval.expired", Some("session_end")),
+            ("policy.deny", Some("pre_request_not_enabled")),
             ("browser_lease.revoke", Some("principal_exit")),
             ("browser_lease.cleanup", None),
             ("principal.exit", Some("exited")),
@@ -68,6 +72,7 @@ const CASES: &[Case] = &[
         end: |runtime, _| runtime.shutdown(),
         records: &[
             ("pre_approval.expired", Some("session_end")),
+            ("policy.deny", Some("pre_request_not_enabled")),
             ("browser_lease.revoke", Some("principal_exit")),
             ("browser_lease.cleanup", None),
             ("principal.exit", Some("daemon_shutdown")),
@@ -128,7 +133,8 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// A runtime with one session, which has a pre-approval, and a browser whose bearer has a grant.
+/// A runtime with one session, which has a pre-approval and refusals that are not recorded yet, and
+/// a browser whose bearer has a grant.
 fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedIds) {
     let config_path = dir.join("config.toml");
     let source = AgentConfigSource {
@@ -199,6 +205,23 @@ fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedI
     browsers.lock().unwrap().insert(session.clone(), active);
     let slot = &runtime.managed_sessions[&profile];
     slot.lock().unwrap().push(managed);
+    for _ in 0..=FULL_RECORDS_PER_WINDOW {
+        let requester = pre_request::Requester {
+            session_id: session.clone(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            external_principal: None,
+        };
+        let request = pre_request::AccessRequest {
+            rp_id: "rp.test",
+            action: &GrantAction::Register,
+            note: None,
+            wait_ms: None,
+            account: None,
+        };
+        runtime
+            .handle_request_access(&profile, &runtime.profiles[&profile], requester, request)
+            .unwrap();
+    }
 
     let ids = ManagedIds {
         profile,

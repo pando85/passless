@@ -422,7 +422,7 @@ fn cut_off(sign_registry: &SignContextRegistry, leases: &mut [(BrowserLease, Lea
 /// What ended sessions could still act with, already taken from them. It is recorded and closed by
 /// [`AgentRuntime::close_cut_off`].
 struct CutOff {
-    escalations: Vec<super::escalation::SessionEndEffects>,
+    sessions: Vec<(PrincipalSessionId, super::escalation::SessionEndEffects)>,
     browsers: Vec<(BrowserLease, LeaseEnd)>,
 }
 
@@ -2079,8 +2079,10 @@ impl AgentRuntime {
 
     /// Record what [`Self::cut_off_sessions`] took from ended sessions, and close their browsers.
     fn close_cut_off(&self, cut_off: CutOff) {
-        for ended in cut_off.escalations {
+        for (session_id, ended) in cut_off.sessions {
             self.escalation.finish_session_end(ended);
+            // This writes how many more requests were refused.
+            self.pre_request_refusals.session_ended(&session_id);
         }
         self.finish_closing(cut_off.browsers);
     }
@@ -2092,13 +2094,12 @@ impl AgentRuntime {
         // Every way a principal session ends comes through here: its pending pre-requests are
         // withdrawn and its pre-approvals dropped (ADR 0014 amendment section 2.3). This comes
         // before its browser, whose end would drop them for another reason.
-        let escalations = ended
+        let sessions = ended
             .iter()
             .map(|(_, session_id)| {
                 let ended = self.escalation.end_principal_session(session_id);
-                self.pre_request_refusals.session_ended(session_id);
                 self.account_selections.session_ended(session_id);
-                ended
+                ((*session_id).clone(), ended)
             })
             .collect();
         let mut lease_ids = Vec::new();
@@ -2120,10 +2121,7 @@ impl AgentRuntime {
         let mut browsers =
             take_revoked(&mut self.manager(), &lease_ids, RevokeReason::PrincipalExit);
         cut_off(&self.sign_registry, &mut browsers);
-        CutOff {
-            escalations,
-            browsers,
-        }
+        CutOff { sessions, browsers }
     }
 
     /// Drop `session_id` from the bookkeeping of the profile's browsers, and return the browser
