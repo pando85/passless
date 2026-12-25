@@ -589,7 +589,7 @@ fn set_dir_mode(path: &Path, mode: u32) -> Result<(), IpcError> {
     Ok(())
 }
 
-fn create_seqpacket_listener(
+pub(super) fn create_seqpacket_listener(
     path: &Path,
     owner_uid: u32,
     owner_gid: u32,
@@ -653,7 +653,7 @@ fn set_socket_mode(path: &Path, mode: u32) -> Result<(), IpcError> {
     Ok(())
 }
 
-fn accept_nonblocking(listener: &OwnedFd) -> Result<Option<OwnedFd>, IpcError> {
+pub(super) fn accept_nonblocking(listener: &OwnedFd) -> Result<Option<OwnedFd>, IpcError> {
     let fd = unsafe {
         libc::accept4(
             listener.as_raw_fd(),

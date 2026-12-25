@@ -1610,6 +1610,11 @@ pub struct AgentConfig {
     /// HashiCorp Vault for the profiles with `storage.vault`. Read when the daemon starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultConfig>,
+
+    /// Unfinished, do not set it: where the launchers of browser slots connect (docs/raa/slots.md).
+    /// Read when the daemon starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_socket: Option<PathBuf>,
 }
 
 /// Default seconds a Firecrawl scrape may take.
@@ -1800,6 +1805,7 @@ impl Default for AgentConfig {
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
         }
     }
 }
@@ -2073,6 +2079,9 @@ impl AgentConfig {
         if self.vault != next.vault {
             return Some("agents.vault changed".to_string());
         }
+        if self.launcher_socket != next.launcher_socket {
+            return Some("agents.launcher_socket changed".to_string());
+        }
         if !self.profiles.keys().eq(next.profiles.keys()) {
             return Some("the set of agent profiles changed".to_string());
         }
@@ -2222,6 +2231,20 @@ impl AgentConfig {
             all_roots.push((
                 "state_dir/granted-rules".to_string(),
                 crate::config::BackendConfig::canonicalize_path(&state_dir.join("granted-rules")),
+            ));
+        }
+
+        if let Some(ref socket) = self.launcher_socket {
+            // The slots mount the directory of the socket, so nothing else may be in it.
+            let Some(dir) = socket.parent().filter(|_| socket.is_absolute()) else {
+                return Err(Error::Config(format!(
+                    "agents.launcher_socket must be the absolute path of a socket, got '{}'",
+                    socket.display()
+                )));
+            };
+            all_roots.push((
+                "directory of launcher_socket".to_string(),
+                crate::config::BackendConfig::canonicalize_path(dir),
             ));
         }
 
@@ -2844,6 +2867,7 @@ mod tests {
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2924,6 +2948,7 @@ product_id = 22136
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3131,6 +3156,7 @@ verbose = false
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3192,6 +3218,7 @@ verbose = false
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3243,6 +3270,7 @@ product_id = 2
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles: BTreeMap::new(),
@@ -3267,6 +3295,7 @@ product_id = 2
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: false,
             profiles: BTreeMap::new(),
@@ -3323,6 +3352,7 @@ product_id = 2
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3513,6 +3543,7 @@ backend_type = "local"
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3584,6 +3615,7 @@ backend_type = "local"
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3647,6 +3679,7 @@ backend_type = "local"
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -4040,6 +4073,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -4162,6 +4196,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -4221,6 +4256,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -6068,6 +6104,12 @@ register = "request"
             Some("agents.state_dir changed")
         );
         let mut next = current.clone();
+        next.launcher_socket = Some(PathBuf::from("/run/launch/sock"));
+        assert_eq!(
+            current.reload_incompatibility(&next).as_deref(),
+            Some("agents.launcher_socket changed")
+        );
+        let mut next = current.clone();
         next.escalation_cooldown = 60;
         next.escalation_timeout = Some(300);
         next.profiles.get_mut("coding").unwrap().max_granted_rules = 8;
@@ -6080,6 +6122,24 @@ register = "request"
         config.state_dir = Some(PathBuf::from("/tmp/test-agent/creds"));
         let err = config.validate(None).unwrap_err().to_string();
         assert!(err.contains("granted-rules"), "{err}");
+    }
+
+    #[test]
+    fn the_launcher_socket_has_a_directory_of_its_own() {
+        let mut config = escalation_config("agent", None);
+        config.launcher_socket = Some(PathBuf::from("/run/launch/sock"));
+        config.validate(None).unwrap();
+        for (path, why) in [
+            ("launch/sock", "absolute"),
+            ("/", "absolute"),
+            // The slots would see what else is there.
+            ("/tmp/test-agent/creds/sock", "overlap"),
+            ("/tmp/sock", "overlap"),
+        ] {
+            config.launcher_socket = Some(PathBuf::from(path));
+            let error = config.validate(None).unwrap_err().to_string();
+            assert!(error.contains(why), "{path}: {error}");
+        }
     }
 
     #[test]

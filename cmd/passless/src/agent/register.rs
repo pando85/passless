@@ -1502,6 +1502,7 @@ pub(crate) mod tests {
             browser_path: None,
             firecrawl: None,
             vault: None,
+            launcher_socket: None,
             limits: Default::default(),
             enabled: true,
             profiles,

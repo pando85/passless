@@ -11,13 +11,14 @@ decisions behind this are in the [V2 plan](../plans/raa-v2.md#v2-b-process-separ
 | Part | State |
 | --- | --- |
 | The launcher `raa-browser` and its protocol | This page |
-| The daemon's side of the protocol | Next |
-| The browser in a slot, then the MCP server | After that |
+| The daemon's side: who may connect, and which slot is free | This page. No session uses it yet |
+| The browser in a slot, then the MCP server | Next |
 | No network but a proxy that checks addresses | Before slots can be used |
 | Image, compose and chart | Last |
 
 - [What a slot is](#what-a-slot-is)
 - [A session in a slot](#a-session-in-a-slot)
+- [Which slot is free](#which-slot-is-free)
 - [Between the launcher and a program](#between-the-launcher-and-a-program)
 - [Nobody can pose as a launcher](#nobody-can-pose-as-a-launcher)
 - [What a browser can fill up](#what-a-browser-can-fill-up)
@@ -122,7 +123,49 @@ What a session could leave behind, and what happens to it:
 | The flags `nodump` and `noatime` of a volume's directory | Stay, if the slot's user owns the directory. They are two bits |
 | Every other place | Not writable: the launcher checks the list of mounts, and does not connect if one is |
 
-The messages are defined in `passless-core/src/slot.rs`, and the launcher is in `tools/raa-browser`.
+The messages are defined in `passless-core/src/slot.rs`, the launcher is in `tools/raa-browser`, and the daemon's side in
+`cmd/passless/src/agent/slots.rs`.
+
+## Which slot is free
+
+The daemon keeps a table with one entry for each Unix user that is connected. Look at the way back from "in use" to "free":
+the only one is through `Clean`. Everything that goes wrong leads out of the table, and the slot comes back as a new one,
+which its launcher has emptied.
+
+```mermaid
+stateDiagram-v2
+    state "greeting" as greeting
+    state "free" as free
+    state "in use" as used
+    state "ending" as ending
+    state "gone: connection closed" as gone
+
+    [*] --> greeting: a launcher connects
+    greeting --> free: Hello, same version, volumes of its own
+    free --> used: a session takes it
+    used --> ending: the session ends
+    ending --> free: Clean
+    greeting --> gone: refused, or 5 s pass
+    free --> gone
+    used --> gone: the session ends
+    ending --> gone: 60 s pass
+    gone --> [*]
+```
+
+- **The slot that is free the longest is taken first.** When none is free, the session is refused.
+- **The kernel says who connects.** The daemon refuses its own user, root, a user that has a slot already, and one that it
+  cannot tell because the slot is in another user namespace.
+- **No volume is shared.** `Hello` has the number of the file system of each volume. The daemon refuses a slot if it has one of them
+  mounted itself, or if another slot has it.
+- **Each reason for a refusal is logged once**, though the launcher tries again every second.
+- **A message has to fit the state.** The daemon takes `Started` only as the answer to a start, with one socket of the right kind that
+  listens, and `Exited` only for a program that runs. Anything else ends the connection, and with it this session and no
+  other.
+- **A slot cannot hold up the daemon.** Each connection has a thread of its own that reads it, every answer has a time limit, and so
+  has every message to it.
+- **The daemon makes all pipes.** If a slot made one, it could change how the daemon's end behaves.
+- **The directory of the socket** belongs to the daemon, nobody else may write there, and the daemon does not start otherwise. Mount it
+  read-only in the slots: a browser that replaces the socket would be the daemon for the other slots.
 
 ## Between the launcher and a program
 
@@ -197,7 +240,7 @@ All that a session can write to is memory with a hard size: a tmpfs for each of 
   launcher logs when a session left 100,000 files or more.
 - **`/dev/shm` always needs a volume of its own in Kubernetes.** Without one, all containers of a pod share theirs, RAA's
   included. The launcher sees that another slot uses it, but not that RAA's container does. So it tells the
-  daemon the number of each volume's file system, and the daemon has to refuse a slot that has one of its own. Neither sees a
+  daemon the number of each volume's file system, and the daemon refuses a slot that shares one with it. Neither sees a
   third container that shares it, such as a sidecar.
 - **One file is no larger than the largest volume.** Kubernetes puts a file of the node's disk into each container that everybody
   may write to (`/dev/termination-log`), and this limits it.

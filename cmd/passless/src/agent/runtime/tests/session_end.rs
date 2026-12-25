@@ -257,6 +257,8 @@ fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedI
 
 fn end_and_compare(case: &Case, dir: &std::path::Path) {
     let (runtime, ids) = runtime_with_a_session(dir);
+    let launcher_socket = dir.join("slots/launcher.sock");
+    assert!(launcher_socket.exists());
     let read = || super::super::super::audit::test_support::read_audit_events(&dir.join("audit"));
     let before = read().len();
     (case.end)(&runtime, &ids);
@@ -285,6 +287,7 @@ fn end_and_compare(case: &Case, dir: &std::path::Path) {
     }
     assert_eq!(records, expected, "{}", case.name);
     runtime.shutdown();
+    assert!(!launcher_socket.exists());
 }
 
 /// Run the test `name` again, with `case`, in a process of its own: a runtime has the runtime directory
@@ -306,6 +309,7 @@ pub(super) fn in_own_process(name: &str, case: &str) -> Result<(), String> {
 enabled = true
 audit_path = "{root}/audit"
 state_dir = "{root}/state"
+launcher_socket = "{root}/slots/launcher.sock"
 
 [agents.profiles.one]
 mode = "same-user"

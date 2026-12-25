@@ -59,6 +59,10 @@ pub enum LockLevel {
     TransportConnection = 74,
     /// A transport connection's write mutex (one frame at a time). A leaf.
     TransportWrite = 76,
+    /// The right to send to the launcher of a browser slot (`slots::Link::sending`).
+    SlotSend = 77,
+    /// The table of browser slots (`slots::Shared::table`). A leaf.
+    Slots = 78,
     /// The escalation service mutex (`EscalationService::inner`) and its condvar. A leaf: no audit,
     /// store, prompt or D-Bus call happens under it, and waiters park on its condvar holding
     /// nothing else.
@@ -86,6 +90,7 @@ impl LockLevel {
                 | Self::TransportReadiness
                 | Self::TransportConnection
                 | Self::TransportWrite
+                | Self::Slots
                 | Self::Escalation
                 | Self::PromptDriver
                 | Self::RefusalLedger

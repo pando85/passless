@@ -55,6 +55,7 @@ use super::policy_engine::PolicyRuntime;
 use super::profile_size;
 use super::prompt::{NotificationPrompter, ProcessSpawner};
 use super::sign::SignContextRegistry;
+use super::slots::SlotPool;
 use super::storage_factory::{create_storage_bundle_with_options, key_provider_for_config};
 use super::transport::{ReadinessRegistry, SignTransportServer, TransportOptions};
 use passless_core::agent::config::CdpExposeMode;
@@ -1346,6 +1347,8 @@ pub struct AgentRuntime {
     /// The session account selections (`RequestAccess { account }`), in memory only.
     account_selections: Arc<AccountSelections>,
     sync: super::sync::SyncService,
+    /// The browser slots, if `agents.launcher_socket` is set.
+    slots: Option<SlotPool>,
 }
 
 impl AgentRuntime {
@@ -1771,6 +1774,20 @@ impl AgentRuntime {
             TransportOptions::from_env(),
         );
 
+        let slots = match &agent_config.launcher_socket {
+            Some(path) => {
+                let slots = SlotPool::listen(path, daemon_uid, daemon_gid)
+                    .map_err(|e| RuntimeError::Config(format!("agents.launcher_socket: {e}")))?;
+                warn!(
+                    "agents.launcher_socket is unfinished and not for use: browser slots connect at \
+                     {}, but every browser still runs next to the daemon, not in a slot",
+                    path.display()
+                );
+                Some(slots)
+            }
+            None => None,
+        };
+
         let mut profiles = BTreeMap::new();
 
         for (((name, profile), resolved), browser_resolved) in agent_config
@@ -1900,6 +1917,7 @@ impl AgentRuntime {
             pre_request_refusals: pre_request::PreRequestRefusals::default(),
             account_selections: Arc::new(AccountSelections::default()),
             sync,
+            slots,
         });
 
         runtime.spawn_loop("agent-accept-loop", Self::accept_loop)?;
@@ -2400,6 +2418,9 @@ impl AgentRuntime {
 
         // First: what follows can take longer than the daemon has.
         super::launched::LAUNCHED.end_all(super::launched::STOP_GRACE);
+        if let Some(slots) = &self.slots {
+            slots.stop();
+        }
         self.sign_registry.revoke_all();
         self.sign_server_shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.sign_server_handle.lock().unwrap().take() {

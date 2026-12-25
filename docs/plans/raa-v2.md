@@ -179,8 +179,8 @@ no port: it connects to the daemon and waits for work. [Browser slots](../raa/sl
 - **One connection, for the launcher's whole life.** The daemon refuses a second one from the same UID
   (`SO_PEERCRED`) while the first is open, and for a second after it closed unexpectedly. The browser has the same UID:
   if the connection closed at the end of each session, a browser that was taken over could connect before it is
-  killed, pose as a free slot and get the next user's session. The daemon also refuses its own UID, and 65534, which
-  is how it sees a container of another user namespace.
+  killed, pose as a free slot and get the next user's session. The daemon also refuses root, its own UID, and 65534,
+  which is how it sees a container of another user namespace.
 - **No process of a session can connect there at all.** One connection alone leaves a gap while the daemon starts
   again. So the launcher socket is of the type `SOCK_SEQPACKET`, and the session's seccomp filter refuses to make
   sockets of that type, which the kernel requires on both sides.
