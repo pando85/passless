@@ -250,22 +250,12 @@ A new passkey is made in the same way, if the rule also allows `register`. The o
 An agent can ask before it tries, with `passless_list_sites`. In the diagram, look at who answers: the daemon, from the
 rules that also decide about a sign-in. The browser has no part in it.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant G as raa-gateway
-    participant W as passless agent mcp
-    participant D as passless daemon
-
-    A->>G: passless_list_sites
-    G->>G: token, session, tool on the allowlist?
-    G->>W: the call
-    W->>D: sites of my session's profile?
-    D->>D: rules in force, and what a person approved
-    D-->>W: sites, not_allowed, other_sites
-    W-->>G: the same, with a sentence that explains it
-    G-->>A: tool result
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/list-sites-dark.svg">
+    <img src="images/list-sites-light.svg" alt="The agent calls passless_list_sites. raa-gateway checks the token, the session and that the tool is on its list, and passes the call to passless agent mcp. That asks the passless daemon for the sites of its session's profile. The daemon looks at the rules in force and at what a person approved, and answers with sites, not_allowed and other_sites. The agent gets them with a sentence that explains them. The browser has no part in it." width="860">
+  </picture>
+</p>
 
 - **It says what the rules allow, not where there is a passkey.** Otherwise a profile with a `*` rule would show an agent at
   which sites its user has accounts.
@@ -282,29 +272,12 @@ sequenceDiagram
 With `passless_sign_in` the agent learns what became of a sign-in. In the diagram, look at the two ways: the page asks for the
 passkey as always, and the tool asks the daemon what came of it. The page has no part in the answer.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant W as passless agent mcp
-    participant B as MCP server, browser
-    participant D as passless daemon
-
-    A->>W: passless_sign_in(site, url), through the gateway
-    W->>D: from now on, keep the results for this site
-    alt the rules refuse the site
-        D->>D: audit: policy.deny
-        D-->>W: policy_denied, reason
-    else
-        W->>B: open the page
-        B-->>W: text of the page, not passed on
-        B->>D: the page asks for a passkey: rules, audit, signature
-        loop until there is a result, or time is up
-            W->>D: result for this site?
-            D-->>W: none yet, or what the daemon did
-        end
-    end
-    W-->>A: state, reason and a fixed text
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/sign-in-result-dark.svg">
+    <img src="images/sign-in-result-light.svg" alt="The agent calls passless_sign_in with a site and a URL, through the gateway. passless agent mcp tells the passless daemon to keep the results for this site from now on. If the rules refuse the site, the daemon records policy.deny in the audit and answers policy_denied with the reason, and no page is opened. Otherwise passless agent mcp opens the page in the browser and drops the page's text. The page asks the daemon for a passkey as always, with rules, audit and signature. passless agent mcp asks the daemon for the result until there is one or time is up. The agent gets the state, the reason and a fixed text." width="860">
+  </picture>
+</p>
 
 - **Which requests count:** of this session's browser, for exactly this site, from a page of the site itself, and begun after
   the call. A page or frame of another site cannot make a result, nor hide one.
