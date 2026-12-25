@@ -34,8 +34,8 @@ use super::audit_events::{
 };
 use super::backend::CredentialBackendHandle;
 use super::browser::{
-    BrowserConfig, BrowserLease, BrowserProcessManager, Clock, StopTimeouts, SystemClock,
-    await_interception, clean_up_lease, stop_browsers, wait_for_relays,
+    BrowserConfig, BrowserLease, BrowserProcessManager, Clock, LaunchError, StopTimeouts,
+    SystemClock, await_interception, clean_up_lease, stop_browsers, wait_for_relays,
 };
 use super::capacity::{decrement, descriptors_low, try_increment};
 use super::escalation::{
@@ -58,7 +58,7 @@ use super::prompt::{NotificationPrompter, ProcessSpawner};
 use super::sign::SignContextRegistry;
 use super::slots::SlotPool;
 use super::storage_factory::{create_storage_bundle_with_options, key_provider_for_config};
-use super::transport::{ReadinessRegistry, SignTransportServer, TransportOptions};
+use super::transport::{BrowserSockets, ReadinessRegistry, SignTransportServer, TransportOptions};
 use passless_core::agent::config::CdpExposeMode;
 
 use crate::storage::{CANNOT_OPEN, CredentialStorage, for_each_readable, passed_over};
@@ -332,10 +332,14 @@ fn launch_failed(
     audit_gate: &AuditGate,
     sign_registry: &SignContextRegistry,
     bearer_token: &str,
-    error: &dyn std::fmt::Display,
+    error: &LaunchError,
 ) -> ProtocolError {
-    audit_gate.metrics().browser_start_failure();
     sign_registry.revoke_registration(bearer_token);
+    // Nothing failed. The pool counts it.
+    if let LaunchError::NoSlot(why) = error {
+        return ProtocolError::new(ErrorCode::Busy, why, RecommendedAction::RetryWithBackoff);
+    }
+    audit_gate.metrics().browser_start_failure();
     ProtocolError::new(
         ErrorCode::Internal,
         format!("failed to launch browser: {error}"),
@@ -495,6 +499,7 @@ fn finish_closing(
             CleanupSafety::Clean => None,
             CleanupSafety::Quarantined { .. } => Some(QuarantineReason::IntegrityViolation),
             CleanupSafety::Failed { .. } => Some(QuarantineReason::ManifestTampered),
+            CleanupSafety::SlotNotClean => Some(QuarantineReason::SlotNotClean),
         };
         let _ = audit_gate.record(
             BrowserLeaseCleanupBuilder::new(lease.id.clone())
@@ -517,12 +522,14 @@ fn audit_lease_launch(
     lease_id: &BrowserLeaseId,
     profile_id: &ProfileId,
     cdp_expose: passless_core::agent::config::CdpExposeMode,
+    slot_user: Option<u32>,
     external_principal: Option<&ExternalPrincipal>,
 ) {
     audit_gate.metrics().browser_start();
     let _ = audit_gate.record(
         super::audit_events::BrowserLeaseLaunchBuilder::new(lease_id.clone(), profile_id.clone())
             .with_cdp_expose(cdp_expose.to_string())
+            .with_slot_user(slot_user)
             .build()
             .attributed_to(external_principal),
     );
@@ -576,6 +583,13 @@ fn extract_cdp_method_for_audit(json: &str) -> String {
                 .map(|s| s.to_string())
         })
         .unwrap_or_else(|| "<unknown>".to_string())
+}
+
+/// Where browsers run if `agents.launcher_socket` is set.
+struct Slots {
+    pool: SlotPool,
+    /// Where the sign transport gets the socket of each of them.
+    sockets: BrowserSockets,
 }
 
 pub struct ActiveBrowserLease {
@@ -1375,8 +1389,8 @@ pub struct AgentRuntime {
     /// The session account selections (`RequestAccess { account }`), in memory only.
     account_selections: Arc<AccountSelections>,
     sync: super::sync::SyncService,
-    /// The browser slots, if `agents.launcher_socket` is set.
-    slots: Option<SlotPool>,
+    /// The browser slots, if `agents.launcher_socket` is set. Then every browser runs in one.
+    slots: Option<Slots>,
 }
 
 impl AgentRuntime {
@@ -1795,6 +1809,7 @@ impl AgentRuntime {
             sign_uid_sockets.insert(browser_user.uid, bound);
         }
         let sign_readiness = Arc::new(ReadinessRegistry::new());
+        let browser_sockets = sign_server.browser_sockets();
         let sign_server_handle = sign_server.serve(
             sign_registry.clone(),
             super::capacity::RequestLimiter::new(agent_config.limits),
@@ -1822,11 +1837,20 @@ impl AgentRuntime {
                 let slots = SlotPool::listen(path, daemon_uid, group, profile_uids)
                     .map_err(|e| RuntimeError::Config(format!("agents.launcher_socket: {e}")))?;
                 warn!(
-                    "agents.launcher_socket is unfinished and not for use: browser slots connect at \
-                     {}, but every browser still runs next to the daemon, not in a slot",
+                    "agents.launcher_socket is unfinished and not for use: browsers run in the slots \
+                     that connect at {}, but with the network of the slot's container, and the MCP \
+                     servers still run next to the daemon",
                     path.display()
                 );
-                Some(slots)
+                super::lock_order::lock(
+                    &browser_manager,
+                    super::lock_order::LockLevel::BrowserManager,
+                )
+                .use_slots_only();
+                Some(Slots {
+                    pool: slots,
+                    sockets: browser_sockets,
+                })
             }
             None => None,
         };
@@ -2057,11 +2081,26 @@ impl AgentRuntime {
     /// Ends the browsers whose profiles take too much space, on a thread of its own: the runtime loop
     /// can wait for seconds.
     fn profile_size_loop(self: &Arc<Self>) {
+        if self.slots.is_some() {
+            return self.slot_size_loop();
+        }
         profile_size::watch(
             &self.shutdown,
             || self.manager().open_profiles(),
             |lease_id| self.close_over_limit(lease_id),
         );
+    }
+
+    /// [`Self::profile_size_loop`] for browsers in slots: their launchers look, and tell. A slot that is
+    /// over the limit stays within its own volume, so these can wait for each other.
+    fn slot_size_loop(self: &Arc<Self>) {
+        while !self.shutdown.load(Ordering::Acquire) {
+            let over = self.manager().slots_over_limit();
+            for lease_id in over {
+                self.close_over_limit(&lease_id);
+            }
+            std::thread::sleep(LOOP_INTERVAL);
+        }
     }
 
     /// End a browser at once, whose profile is over the limit.
@@ -2462,7 +2501,7 @@ impl AgentRuntime {
         // First: what follows can take longer than the daemon has.
         super::launched::LAUNCHED.end_all(super::launched::STOP_GRACE);
         if let Some(slots) = &self.slots {
-            slots.stop();
+            slots.pool.stop();
         }
         self.sign_registry.revoke_all();
         self.sign_server_shutdown.store(true, Ordering::Release);
@@ -2556,6 +2595,7 @@ impl AgentRuntime {
         lease_id: &BrowserLeaseId,
         profile_id: &ProfileId,
         config: &BrowserConfig,
+        slot_user: Option<u32>,
         external_principal: Option<&ExternalPrincipal>,
     ) {
         audit_lease_launch(
@@ -2563,6 +2603,7 @@ impl AgentRuntime {
             lease_id,
             profile_id,
             config.cdp_expose,
+            slot_user,
             external_principal,
         );
     }
@@ -4928,7 +4969,6 @@ impl AgentRuntime {
         // An admin-launched browser has no principal process: its session is bound to the
         // all-zero principal digest, like its session grant.
         let session = self.new_bearer_session(profile_id, [0u8; 32], profile_config);
-        session.bind_browser_uid(browser_uid);
         let register_ctx =
             super::register::RegisterContext::new(profile_id.clone(), session.clone());
 
@@ -4960,7 +5000,8 @@ impl AgentRuntime {
         };
 
         turn.set_bearer(&bearer_token);
-        let lease_id = match self.start_browser(&config, profile_id, None, &metadata, turn) {
+        let started = self.start_browser(&config, profile_id, &session, &metadata, turn);
+        let lease_id = match started {
             Ok(id) => id,
             Err(e) => {
                 let registry = &self.sign_registry;
@@ -4997,7 +5038,7 @@ impl AgentRuntime {
         ) {
             Ok(readiness) => readiness,
             Err(e) => {
-                let e = e.or_no_space(&config.runtime_root);
+                let e = self.with_space(e, &config);
                 warn!("browser launch for profile={} failed: {}", profile_id, e);
                 self.sign_registry.revoke_registration(&bearer_token);
                 self.close_failed_launch(&lease_id, turn);
@@ -5331,6 +5372,7 @@ impl AdminHandler for AgentRuntime {
             AdminRequest::SessionEnd { session_id } => self.handle_session_end(session_id),
             AdminRequest::Metrics => Ok(AdminResponse::Metrics(DaemonMetrics {
                 audit_stdout_dropped: self.audit_gate.stdout_dropped(),
+                browser_slots: self.slots.as_ref().map(|slots| slots.pool.numbers()),
                 ..self.audit_gate.metrics().snapshot()
             })),
         }
@@ -5761,6 +5803,7 @@ mod tests {
 
     mod over_limit;
     mod session_end;
+    mod slots;
 
     /// A storage that only reports a credential count.
     struct CountOnlyStorage(usize);
@@ -7197,7 +7240,14 @@ register = "deny"
         let profile = ProfileId::new("test-profile").unwrap();
         let lease_id = BrowserLeaseId::new();
 
-        audit_lease_launch(&audit_gate, &lease_id, &profile, CdpExposeMode::Pipe, None);
+        audit_lease_launch(
+            &audit_gate,
+            &lease_id,
+            &profile,
+            CdpExposeMode::Pipe,
+            None,
+            None,
+        );
 
         let launches = lease_records(&audit_dir, "browser_lease.launch");
         assert_eq!(launches.len(), 1, "{launches:?}");
@@ -7214,8 +7264,13 @@ register = "deny"
         let registry = SignContextRegistry::new();
         let failures = || audit_gate.metrics().snapshot().browser_start_failures;
 
-        launch_failed(&audit_gate, &registry, "bearer", &"no such file");
+        let error = LaunchError::SpawnFailed("no such file".to_string());
+        launch_failed(&audit_gate, &registry, "bearer", &error);
         assert_eq!(failures(), 1);
+        // Nothing failed: there was no slot.
+        let error = LaunchError::NoSlot("none".to_string());
+        let answer = launch_failed(&audit_gate, &registry, "bearer", &error);
+        assert_eq!((answer.code, failures()), (ErrorCode::Busy, 1));
 
         let profile = ProfileId::new("test-profile").unwrap();
         for (cancelled, expected) in [(true, 1), (false, 2)] {

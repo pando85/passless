@@ -2243,6 +2243,23 @@ impl AgentConfig {
             ));
         }
 
+        if self.launcher_socket.is_some() {
+            for (name, profile) in &self.profiles {
+                let unfit = if profile.browser_cdp_expose == Some(CdpExposeMode::Port) {
+                    "browser_cdp_expose = 'port': the browser is in another container, and only the \
+                     daemon reaches it, through pipes"
+                } else if profile.browser_scope == BrowserScope::Profile {
+                    "browser_scope = 'profile': a slot belongs to one session"
+                } else {
+                    continue;
+                };
+                return Err(Error::Config(format!(
+                    "agents.launcher_socket: browsers run in slots, so profile '{name}' cannot have \
+                     {unfit}"
+                )));
+            }
+        }
+
         if let Some(ref socket) = self.launcher_socket {
             // The slots mount the directory of the socket, so nothing else may be in it. The daemon
             // looks at what is there when it starts.
@@ -6169,6 +6186,22 @@ register = "request"
             let error = config.validate(None).unwrap_err().to_string();
             assert!(error.contains(why), "{path}: {error}");
         }
+    }
+
+    #[test]
+    fn a_profile_whose_browser_runs_in_a_slot_has_pipes_and_no_shared_browser() {
+        let mut config = escalation_config("agent", None);
+        config.launcher_socket = Some(PathBuf::from("/run/launch/sock"));
+        let with = |change: fn(&mut AgentProfileConfig)| {
+            let mut config = config.clone();
+            change(config.profiles.values_mut().next().unwrap());
+            config.validate(None).map_err(|error| error.to_string())
+        };
+        with(|profile| profile.browser_cdp_expose = Some(CdpExposeMode::Pipe)).unwrap();
+        let error = with(|profile| profile.browser_cdp_expose = Some(CdpExposeMode::Port));
+        assert!(error.unwrap_err().contains("browser_cdp_expose = 'port'"));
+        let error = with(|profile| profile.browser_scope = BrowserScope::Profile);
+        assert!(error.unwrap_err().contains("browser_scope = 'profile'"));
     }
 
     #[test]

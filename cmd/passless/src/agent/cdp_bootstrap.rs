@@ -1,4 +1,5 @@
 use super::profile_size::OVER_LIMIT;
+use super::slots::{NO_FREE_SLOT, NO_SLOT_CONNECTED};
 
 use crate::util::constant_time_eq;
 
@@ -338,6 +339,11 @@ const KNOWN_CLASSES: &[&str] = &[
     "runtime_root_invalid",
     "no_space",
     "profile_over_limit",
+    "no_slot_connected",
+    "no_free_slot_1m",
+    "no_free_slot_5m",
+    "no_free_slot_15m",
+    "no_free_slot_60m",
     "launch_failed",
     "grant_limit",
     "refused",
@@ -379,6 +385,16 @@ fn hint_for(class: &str) -> String {
              (agents.browser_profile_mib). Its pages and sign-ins are gone. Try again for a new \
              browser, and avoid the page that stores so much"
         }
+        "no_slot_connected" => {
+            return format!(
+                "browsers run in slots here, and none is connected to the daemon. If the server has \
+                 just started, try again in a few seconds; else the operator has to look: see {log}"
+            );
+        }
+        "no_free_slot_1m" => return no_free_slot("in a minute"),
+        "no_free_slot_5m" => return no_free_slot("in 5 minutes"),
+        "no_free_slot_15m" => return no_free_slot("in 15 minutes"),
+        "no_free_slot_60m" => return no_free_slot("in an hour"),
         "launch_failed" => {
             return format!(
                 "the daemon could not start the browser: see {log} and run `passless doctor --agents`"
@@ -394,6 +410,26 @@ fn hint_for(class: &str) -> String {
         _ => return format!("see {log}"),
     };
     hint.to_string()
+}
+
+fn no_free_slot(when: &str) -> String {
+    format!(
+        "every browser slot of this server is in use, so there is no browser for this session now. \
+         One gets free when another session closes its browser. Try again {when}, not at once"
+    )
+}
+
+/// The class for [`NO_FREE_SLOT`]: the daemon says in how many minutes to try again.
+fn no_free_slot_class(error: &str) -> &'static str {
+    let minutes = error
+        .split_once("Try again in ")
+        .and_then(|(_, rest)| rest.split(' ').next()?.parse::<u64>().ok());
+    match minutes {
+        None | Some(0..=1) => "no_free_slot_1m",
+        Some(2..=5) => "no_free_slot_5m",
+        Some(6..=15) => "no_free_slot_15m",
+        Some(_) => "no_free_slot_60m",
+    }
 }
 
 /// Where the daemon's log is: a container has no journal.
@@ -424,6 +460,10 @@ fn classify_ensure_error(error: &str) -> (&'static str, String) {
         "grant_limit"
     } else if has("no space left for the browser's profile") {
         "no_space"
+    } else if has(NO_FREE_SLOT) {
+        no_free_slot_class(error)
+    } else if has(NO_SLOT_CONNECTED) {
+        "no_slot_connected"
     } else if has(OVER_LIMIT) {
         "profile_over_limit"
     } else if has("invalid runtime root") {
@@ -829,6 +869,24 @@ mod tests {
     #[test]
     fn ensure_errors_are_classified() {
         let class = |e: &str| classify_ensure_error(e).0;
+        for (minutes, expected) in [
+            (1, "no_free_slot_1m"),
+            (2, "no_free_slot_5m"),
+            (5, "no_free_slot_5m"),
+            (6, "no_free_slot_15m"),
+            (16, "no_free_slot_60m"),
+        ] {
+            let error = format!("busy: {NO_FREE_SLOT}: all in use. Try again in {minutes} min");
+            assert_eq!(class(&error), expected);
+        }
+        assert_eq!(class(NO_FREE_SLOT), "no_free_slot_1m");
+        assert_eq!(class(NO_SLOT_CONNECTED), "no_slot_connected");
+        for known in KNOWN_CLASSES.iter().filter(|class| class.contains("slot")) {
+            assert!(
+                hint_for(known).to_lowercase().contains("try again"),
+                "{known}"
+            );
+        }
         assert_eq!(
             class("the passless daemon is not running: no agent socket at /x"),
             "daemon_unreachable"

@@ -22,6 +22,9 @@ const SHM: &str = "/dev/shm";
 /// session.
 const QUEUES: &str = "/dev/mqueue";
 
+/// What a file takes of the kernel's memory besides its content.
+const FILE_COST: u64 = 1024;
+
 /// How long emptying one volume may take.
 const EMPTY_WITHIN: Duration = Duration::from_secs(60);
 
@@ -66,6 +69,16 @@ impl Volumes {
         Ok(files)
     }
 
+    /// How much a session put into `/browser`, as one question to the kernel. That is all that takes memory:
+    /// also deleted files that are still open, and the files themselves, of which each takes about 1 KiB
+    /// even if it is empty.
+    pub fn browser_used(&self) -> io::Result<u64> {
+        let stat = statvfs(BROWSER)?;
+        let blocks = stat.f_blocks.saturating_sub(stat.f_bfree);
+        let files = stat.f_files.saturating_sub(stat.f_ffree);
+        Ok(blocks * stat.f_frsize + files * FILE_COST)
+    }
+
     pub fn total(&self) -> u64 {
         self.info.browser.size + self.info.tmp.size + self.info.shm.size
     }
@@ -106,15 +119,20 @@ fn check_mount(mounts: &[Mount], path: &str) -> Result<(), String> {
 
 fn volume(path: &str) -> io::Result<Volume> {
     let device = fs::metadata(path)?.dev();
+    let stat = statvfs(path)?;
+    let size = stat.f_blocks * stat.f_frsize;
+    Ok(Volume { size, device })
+}
+
+fn statvfs(path: &str) -> io::Result<libc::statvfs> {
     let path = std::ffi::CString::new(path)?;
     // SAFETY: a zeroed statvfs is valid, and both pointers outlive the call.
     unsafe {
         let mut stat: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(path.as_ptr(), &mut stat) != 0 {
-            return Err(io::Error::last_os_error());
+        match libc::statvfs(path.as_ptr(), &mut stat) {
+            0 => Ok(stat),
+            _ => Err(io::Error::last_os_error()),
         }
-        let size = stat.f_blocks * stat.f_frsize;
-        Ok(Volume { size, device })
     }
 }
 

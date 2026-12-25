@@ -525,6 +525,8 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         if config.oidc.has_sync() {
             log::info!("sync of passkeys on {scheme}://{local}/sync/v1");
         }
+        let daemon = Daemon::new(daemon_socket());
+        tokio::spawn(daemon.clone().check_slots(config.max_sessions));
         if let Some(listen) = resolved.metrics_listen {
             let listener = tokio::net::TcpListener::bind(listen)
                 .await
@@ -535,7 +537,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
                 listener,
                 audit.clone(),
                 config.peers.as_ref().map(|peers| peers.forwards.clone()),
-                Daemon::new(daemon_socket()),
+                daemon,
                 config.max_sessions,
             ));
         }

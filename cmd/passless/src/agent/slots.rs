@@ -13,11 +13,27 @@
 //!   slot that stalls holds up nobody else.
 //! - **Closing what came from a slot can block** for as long as it likes: a socket with `SO_LINGER`,
 //!   also one in a message that nobody read. So a [`SlotFd`] closes on a thread of its own.
+//! - **Silence is a lost slot.** The launcher says every second that it works, and only it can tell that
+//!   a browser stores too much.
 
-// TODO: sessions do not use the slots yet.
+// TODO: only the browser of a session runs in its slot. The MCP server still runs next to the daemon.
+
+/// Lets a test play a slot: all its processes have one user.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const NOBODY: u32 = u32::MAX;
+    /// Whom the daemon sees at the other end of each new connection of a slot.
+    pub static PEER: AtomicU32 = AtomicU32::new(NOBODY);
+
+    pub fn peer() -> Option<u32> {
+        Some(PEER.load(Ordering::SeqCst)).filter(|peer| *peer != NOBODY)
+    }
+}
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use super::ipc::{IpcError, accept_nonblocking, create_seqpacket_listener};
 use super::lock_order::{self, LockLevel, Tracked};
@@ -29,11 +45,12 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawF
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use passless_core::agent::protocol::PeerCred;
+use passless_core::metrics::SlotNumbers;
 use passless_core::slot::{self, FromSlot, PROTOCOL, Part, SlotFile, ToSlot, Volumes};
 
 use log::{debug, info, warn};
@@ -51,6 +68,13 @@ const MAX_CLOSING: usize = 4;
 const MAX_CLOSING_ALL: usize = 64;
 /// How often a thread looks whether it has to stop.
 const TICK: Duration = Duration::from_millis(200);
+/// How long a session waits for a slot that is about to be free.
+const WAIT_FOR_SLOT: Duration = Duration::from_secs(2);
+/// How often it looks.
+const LOOK: Duration = Duration::from_millis(20);
+/// How the answer to a session without a browser begins; the MCP server knows the reason by it.
+pub const NO_FREE_SLOT: &str = "no browser slot is free";
+pub const NO_SLOT_CONNECTED: &str = "no browser slot is connected";
 /// How much of a text from a slot goes to the log.
 const MAX_QUOTED: usize = 200;
 
@@ -79,6 +103,8 @@ struct Options {
     /// How long the end of a browser may take.
     stop_within: Duration,
     clean_within: Duration,
+    /// How long a launcher that is not starting or cleaning up may say nothing.
+    silent_within: Duration,
 }
 
 impl Options {
@@ -91,7 +117,13 @@ impl Options {
             own_uid,
             profile_uids,
             unknown_uid,
-            peer_uid: Box::new(|socket| Ok(PeerCred::from_fd(socket.as_raw_fd())?.uid)),
+            peer_uid: Box::new(|socket| {
+                #[cfg(test)]
+                if let Some(peer) = testing::peer() {
+                    return Ok(peer);
+                }
+                Ok(PeerCred::from_fd(socket.as_raw_fd())?.uid)
+            }),
             own_devices: Box::new(|| {
                 Ok(mounted_devices(&fs::read_to_string(
                     "/proc/self/mountinfo",
@@ -102,6 +134,7 @@ impl Options {
             start_within: Duration::from_secs(30),
             stop_within: Duration::from_secs(30),
             clean_within: Duration::from_secs(60),
+            silent_within: Duration::from_secs(10),
         }
     }
 }
@@ -112,6 +145,7 @@ pub struct SlotPool {
     /// The thread, and the lock on the socket's directory.
     accepting: Mutex<Option<(JoinHandle<()>, fs::File)>>,
     path: PathBuf,
+    since: Instant,
 }
 
 struct Shared {
@@ -151,6 +185,10 @@ struct Table {
     refused: BTreeMap<u32, String>,
     /// How many times a slot was taken.
     leases: u64,
+    /// How many slots were lost: their connections ended, and they had not said that they leave.
+    lost: u64,
+    /// How often there was no slot for a browser.
+    refusals: u64,
 }
 
 struct Entry {
@@ -158,6 +196,10 @@ struct Entry {
     state: State,
     /// Its volumes, by `st_dev`.
     devices: [u64; 3],
+    /// The size of `/browser` in bytes.
+    space: u64,
+    /// When it said something.
+    heard: Instant,
     /// Its container stops when the session is over.
     leaving: bool,
 }
@@ -183,9 +225,34 @@ struct Lease {
     running: Vec<Part>,
     /// `StopBrowser` was sent: by when the browser has to be gone.
     stopping: Option<Instant>,
-    exits: Sender<Exit>,
+    /// The browser has a limit that it was not over yet.
+    limited: bool,
+    events: Sender<SlotEvent>,
     /// `End` was sent: by when the slot has to be clean.
     ending: Option<Instant>,
+    left: Arc<OnceLock<Left>>,
+}
+
+/// How a session's use of a slot was over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// The launcher said that nothing is left of the session.
+    Clean,
+    /// The connection ended first. The launcher ends the session and cleans up before it connects again,
+    /// but this daemon does not know that.
+    Lost,
+    /// This daemon stops, and closed the connection.
+    Stopped,
+}
+
+/// Why there is no slot for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoSlot {
+    /// So many are connected, and all are in use.
+    InUse(usize),
+    NotConnected,
+    /// The session does not want one any more.
+    Cancelled,
 }
 
 /// The connection to a launcher.
@@ -278,6 +345,11 @@ impl SlotFd {
             closer: closer.clone(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(fd: OwnedFd) -> Self {
+        Self::new(fd, 0, &Arc::default())
+    }
 }
 
 impl AsFd for SlotFd {
@@ -301,6 +373,23 @@ impl Drop for SlotFd {
 }
 
 impl Table {
+    fn numbers(&self) -> SlotNumbers {
+        let mut numbers = SlotNumbers {
+            lost: self.lost,
+            refusals: self.refusals,
+            ..SlotNumbers::default()
+        };
+        for entry in self.slots.values() {
+            match &entry.state {
+                State::Greeting { .. } | State::Refused => {}
+                State::Free { .. } => numbers.free += 1,
+                State::Taken(lease) if lease.ending.is_some() => numbers.cleaning += 1,
+                State::Taken(_) => numbers.used += 1,
+            }
+        }
+        numbers
+    }
+
     /// Log why a user is refused, once for each reason.
     fn log_refusal(&mut self, uid: u32, why: &str) {
         if self.refused.get(&uid).is_some_and(|last| last == why) {
@@ -347,6 +436,14 @@ pub struct Exit {
     pub part: Part,
     pub code: Option<i32>,
     pub signal: Option<i32>,
+}
+
+/// What a slot says of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotEvent {
+    Exited(Exit),
+    /// The browser stored more than its limit.
+    OverLimit,
 }
 
 /// What the daemon has of a program that runs in a slot.
@@ -405,12 +502,65 @@ impl SlotPool {
             shared,
             accepting: Mutex::new(Some((accepting, dir))),
             path: path.to_path_buf(),
+            since: Instant::now(),
         })
     }
 
-    /// Take the slot that is free for the longest time. `None`: there is none. The receiver tells which
-    /// programs ended, and is disconnected when the slot is gone.
-    pub fn take(&self) -> Option<(Slot, Receiver<Exit>)> {
+    /// [`Self::take`], which waits up to [`WAIT_FOR_SLOT`] if one may be free in a moment.
+    pub fn wait_for_slot(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Slot, Receiver<SlotEvent>), NoSlot> {
+        let until = Instant::now() + WAIT_FOR_SLOT;
+        loop {
+            if cancelled() {
+                return Err(NoSlot::Cancelled);
+            }
+            if let Some(taken) = self.take() {
+                return Ok(taken);
+            }
+            let mut table = self.shared.table();
+            let now = Instant::now();
+            if now >= until || !self.may_soon_be_free(&table, now) {
+                table.refusals += 1;
+                return Err(match table.numbers() {
+                    SlotNumbers {
+                        free: 0,
+                        used: 0,
+                        cleaning: 0,
+                        ..
+                    } => NoSlot::NotConnected,
+                    numbers => NoSlot::InUse(numbers.connected() as usize),
+                });
+            }
+            drop(table);
+            thread::sleep(LOOK);
+        }
+    }
+
+    /// Whether a slot is being cleaned, or connects. After the start of a daemon all of them do.
+    fn may_soon_be_free(&self, table: &Table, now: Instant) -> bool {
+        let connects = |entry: &Entry| match &entry.state {
+            State::Greeting { .. } => true,
+            State::Taken(lease) => lease.ending.is_some() && !entry.leaving,
+            State::Refused | State::Free { .. } => false,
+        };
+        self.since.elapsed() < self.shared.options.quiet + WAIT_FOR_SLOT
+            || table
+                .barred
+                .values()
+                .any(|until| *until + WAIT_FOR_SLOT > now)
+            || table.slots.values().any(connects)
+    }
+
+    /// What the metrics say of the slots.
+    pub fn numbers(&self) -> SlotNumbers {
+        self.shared.table().numbers()
+    }
+
+    /// Take the slot that is free for the longest time. `None`: there is none. The receiver tells what
+    /// happens in it, and is disconnected when the slot is gone.
+    pub fn take(&self) -> Option<(Slot, Receiver<SlotEvent>)> {
         // The daemon may have mounted something since the slot connected.
         let mounted = match self.shared.mounted() {
             Ok(mounted) => mounted,
@@ -437,16 +587,20 @@ impl SlotPool {
                 _ => None,
             })
             .min_by_key(|(since, _)| *since)?;
-        let (exits, receiver) = mpsc::channel();
+        let (events, receiver) = mpsc::channel();
+        let left = Arc::new(OnceLock::new());
         entry.state = State::Taken(Lease {
             number,
             starting: None,
             running: Vec::new(),
             stopping: None,
-            exits,
+            limited: false,
+            events,
             ending: None,
+            left: left.clone(),
         });
         let link = entry.link.clone();
+        let space = entry.space;
         table.leases = number;
         drop(table);
         debug!("the browser slot of user {} is taken", link.uid);
@@ -454,6 +608,8 @@ impl SlotPool {
             shared: self.shared.clone(),
             link,
             number,
+            space,
+            left,
         };
         Some((slot, receiver))
     }
@@ -665,6 +821,8 @@ impl Shared {
                     until: Instant::now() + self.options.greet_within,
                 },
                 devices: [0; 3],
+                space: 0,
+                heard: Instant::now(),
                 leaving: false,
             },
         );
@@ -745,6 +903,7 @@ impl Shared {
         if let Some(entry) = table.slots.get_mut(&uid) {
             if result.is_ok() {
                 entry.devices = devices;
+                entry.space = volumes.browser.size;
                 entry.state = State::Free {
                     since: Instant::now(),
                 };
@@ -792,15 +951,25 @@ impl Shared {
     fn overdue(&self, uid: u32) -> Option<&'static str> {
         let table = self.table();
         let now = Instant::now();
-        match &table.slots.get(&uid)?.state {
-            State::Greeting { until, .. } if now >= *until => Some("it did not say hello in time"),
-            State::Taken(lease) if lease.ending.is_some_and(|until| now >= until) => {
-                Some("it did not clean up in time")
+        let entry = table.slots.get(&uid)?;
+        let silent = now.duration_since(entry.heard) >= self.options.silent_within;
+        match &entry.state {
+            State::Greeting { until, .. } => {
+                (now >= *until).then_some("it did not say hello in time")
             }
+            State::Taken(Lease {
+                ending: Some(until),
+                ..
+            }) => (now >= *until).then_some("it did not clean up in time"),
             State::Taken(lease) if lease.stopping.is_some_and(|until| now >= until) => {
                 Some("it did not end the browser in time")
             }
-            _ => None,
+            // `Slot::run` has a limit of its own.
+            State::Taken(lease) if lease.starting.is_some() => None,
+            State::Taken(_) | State::Free { .. } => {
+                silent.then_some("its launcher says nothing any more")
+            }
+            State::Refused => None,
         }
     }
 
@@ -818,6 +987,7 @@ impl Shared {
         let Some(entry) = table.slots.get_mut(&uid) else {
             return Err("it is not known any more".to_string());
         };
+        entry.heard = Instant::now();
         match (&mut entry.state, message) {
             (
                 State::Greeting { nonce, .. },
@@ -880,9 +1050,20 @@ impl Shared {
                 if part == Part::Browser {
                     lease.stopping = None;
                 }
-                let _ = lease.exits.send(Exit { part, code, signal });
+                lease.limited &= part != Part::Browser;
+                let _ = lease
+                    .events
+                    .send(SlotEvent::Exited(Exit { part, code, signal }));
                 Ok(())
             }
+            (State::Taken(lease), FromSlot::OverLimit)
+                if lease.limited && lease.running.contains(&Part::Browser) && fds.is_empty() =>
+            {
+                lease.limited = false;
+                let _ = lease.events.send(SlotEvent::OverLimit);
+                Ok(())
+            }
+            (State::Taken(_) | State::Free { .. }, FromSlot::Alive) if fds.is_empty() => Ok(()),
             (State::Free { .. } | State::Taken(_), FromSlot::Leaving)
                 if !entry.leaving && fds.is_empty() =>
             {
@@ -897,6 +1078,7 @@ impl Shared {
             (State::Taken(lease), FromSlot::Clean)
                 if lease.ending.is_some() && lease.starting.is_none() && fds.is_empty() =>
             {
+                let _ = lease.left.set(Left::Clean);
                 entry.state = State::Free {
                     since: Instant::now(),
                 };
@@ -923,6 +1105,18 @@ impl Shared {
             .insert(link.uid, Instant::now() + self.options.quiet);
         let entry = table.slots.remove(&link.uid);
         let stopping = table.stopping;
+        if let Some(entry) = &entry {
+            if let State::Taken(lease) = &entry.state {
+                let _ = lease.left.set(match stopping {
+                    true => Left::Stopped,
+                    false => Left::Lost,
+                });
+            }
+            let was_admitted = matches!(entry.state, State::Free { .. } | State::Taken(_));
+            if was_admitted && !entry.leaving && !stopping {
+                table.lost += 1;
+            }
+        }
         drop(table);
         let Some(entry) = entry.filter(|_| !stopping) else {
             return;
@@ -946,12 +1140,47 @@ pub struct Slot {
     shared: Arc<Shared>,
     link: Arc<Link>,
     number: u64,
+    space: u64,
+    left: Arc<OnceLock<Left>>,
+}
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Slot of user {}", self.link.uid)
+    }
 }
 
 impl Slot {
     /// The user that everything in the slot runs as.
     pub fn uid(&self) -> u32 {
         self.link.uid
+    }
+
+    /// The size of its `/browser` in bytes.
+    pub fn space(&self) -> u64 {
+        self.space
+    }
+
+    /// Whether the slot does nothing more for this session.
+    pub fn is_gone(&self) -> bool {
+        self.with_lease(|_| Ok(())).is_err()
+    }
+
+    /// How this use of the slot was over; `None` as long as it is not, or is being cleaned.
+    pub fn left(&self) -> Option<Left> {
+        self.left.get().copied()
+    }
+
+    /// Run the browser: [`Self::start`]. [`SlotEvent::OverLimit`] tells once that `/browser` holds more than
+    /// `limit` bytes.
+    pub fn start_browser(
+        &self,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        files: Vec<SlotFile>,
+        limit: u64,
+    ) -> Result<Running, String> {
+        self.run(Part::Browser, args, env, files, Some(limit))
     }
 
     /// Run `args` in the slot, with `env` and nothing else as its environment, once `files` are written
@@ -962,6 +1191,17 @@ impl Slot {
         args: Vec<String>,
         env: Vec<(String, String)>,
         files: Vec<SlotFile>,
+    ) -> Result<Running, String> {
+        self.run(part, args, env, files, None)
+    }
+
+    fn run(
+        &self,
+        part: Part,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        files: Vec<SlotFile>,
+        limit: Option<u64>,
     ) -> Result<Running, String> {
         let failed = |e: io::Error| format!("cannot make a pipe: {e}");
         // All pipes are made here: a slot that made one could change it for the daemon too.
@@ -979,6 +1219,7 @@ impl Slot {
             args,
             env,
             files,
+            limit,
         };
 
         let sending = self.sending();
@@ -988,6 +1229,9 @@ impl Slot {
                 return Err("the slot runs this program already".to_string());
             }
             lease.starting = Some((part, reply));
+            if part == Part::Browser {
+                lease.limited = limit.is_some();
+            }
             Ok(())
         })?;
         let fds: Vec<_> = theirs.iter().map(|fd| fd.as_fd()).collect();

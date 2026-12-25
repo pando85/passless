@@ -1,6 +1,6 @@
 //! What the daemon counts, asked for at its administrative socket when somebody reads the metrics.
 
-use passless_core::metrics::{DaemonMetrics, QUESTION, parse_answer};
+use passless_core::metrics::{DaemonMetrics, QUESTION, SlotNumbers, parse_answer};
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 /// How long a reader of the metrics waits for the daemon.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -20,6 +20,9 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const ANSWER_LIMIT: Duration = Duration::from_secs(90);
 /// How long an answer stands in for the next one.
 const SHELF_LIFE: Duration = ANSWER_LIMIT;
+
+/// How long after the start every browser slot should be connected.
+const SLOTS_CONNECT_WITHIN: Duration = Duration::from_secs(30);
 
 /// `MAX_MESSAGE_SIZE` of the protocol.
 const MAX_ANSWER: usize = 16_384;
@@ -67,6 +70,41 @@ impl Daemon {
         let (answered, metrics) = last.as_ref()?;
         (answered.elapsed() < SHELF_LIFE).then(|| metrics.clone())
     }
+
+    /// Once, after the start: warn if there are not as many browser slots as sessions. Says nothing if
+    /// browsers do not run in slots.
+    pub async fn check_slots(self: Arc<Self>, max_sessions: usize) {
+        for _ in 0..3 {
+            sleep(SLOTS_CONNECT_WITHIN).await;
+            if let Some(metrics) = self.metrics().await {
+                let misfit = metrics
+                    .browser_slots
+                    .and_then(|slots| slots_misfit(slots, max_sessions));
+                if let Some(misfit) = misfit {
+                    log::warn!("{misfit}");
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn slots_misfit(slots: SlotNumbers, max_sessions: usize) -> Option<String> {
+    let connected = slots.connected();
+    let sessions = max_sessions as u64;
+    let then = match connected.cmp(&sessions) {
+        std::cmp::Ordering::Equal => return None,
+        std::cmp::Ordering::Less => {
+            "some sessions get no browser. Add slots, look why one does not connect, or lower \
+             max_sessions"
+        }
+        std::cmp::Ordering::Greater => {
+            "some slots are never used. Remove them, or raise max_sessions"
+        }
+    };
+    Some(format!(
+        "{connected} browser slots are connected and max_sessions is {sessions}, so {then}"
+    ))
 }
 
 /// `None`: the daemon is there, but has too many connections to answer.
@@ -121,6 +159,19 @@ mod tests {
             browser_starts,
             ..DaemonMetrics::default()
         }
+    }
+
+    #[test]
+    fn there_should_be_a_slot_for_each_session() {
+        let slots = SlotNumbers {
+            free: 1,
+            used: 1,
+            cleaning: 1,
+            ..SlotNumbers::default()
+        };
+        assert_eq!(slots_misfit(slots, 3), None);
+        assert!(slots_misfit(slots, 4).unwrap().contains("get no browser"));
+        assert!(slots_misfit(slots, 2).unwrap().contains("never used"));
     }
 
     /// Until the question that is on its way has ended.

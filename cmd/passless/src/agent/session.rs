@@ -17,7 +17,7 @@
 //! malformed request) never reaches the budget.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -393,7 +393,7 @@ pub struct AgentSession {
     /// The UID the lease's browser (and so its `sign-proxy` relay) runs as. The sign transport
     /// admits a hello for this session only from a peer with this UID (`SO_PEERCRED`); unset means
     /// the daemon's own UID.
-    browser_uid: OnceLock<u32>,
+    browser_uid: AtomicU64,
     /// The external principal of the principal session this bearer serves (audit schema 7):
     /// every operation record of the bearer carries it.
     external_principal: OnceLock<ExternalPrincipal>,
@@ -420,6 +420,9 @@ impl std::fmt::Debug for AgentSession {
     }
 }
 
+/// No UID: those have 32 bits.
+const NO_USER: u64 = u64::MAX;
+
 impl AgentSession {
     pub fn new(binding: SessionBinding) -> Arc<Self> {
         let expires_at = Instant::now() + binding.ttl;
@@ -432,7 +435,7 @@ impl AgentSession {
             #[cfg(test)]
             expired_now: AtomicBool::new(false),
             grant_id: OnceLock::new(),
-            browser_uid: OnceLock::new(),
+            browser_uid: AtomicU64::new(NO_USER),
             external_principal: OnceLock::new(),
             revoked: AtomicBool::new(false),
             state: Mutex::new(SessionState::default()),
@@ -481,14 +484,16 @@ impl AgentSession {
         self.binding.revocation_epoch
     }
 
-    /// Record the UID the lease's browser runs as (once; a later call changes nothing).
+    /// Record the UID the lease's browser runs as, before it starts. Again only for a browser that
+    /// starts in another slot because the first one was lost.
     pub fn bind_browser_uid(&self, uid: u32) {
-        let _ = self.browser_uid.set(uid);
+        self.browser_uid.store(uid.into(), Ordering::SeqCst);
     }
 
     /// The UID the lease's browser runs as, if one was bound.
     pub fn browser_uid(&self) -> Option<u32> {
-        self.browser_uid.get().copied()
+        // `NO_USER` does not fit.
+        self.browser_uid.load(Ordering::SeqCst).try_into().ok()
     }
 
     /// Record the external principal of the principal session this bearer serves (once; a later

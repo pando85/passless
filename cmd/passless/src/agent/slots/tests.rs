@@ -44,6 +44,7 @@ fn options(peer: &Arc<AtomicU32>) -> Options {
         start_within: WAIT,
         stop_within: WAIT,
         clean_within: WAIT,
+        silent_within: 6 * WAIT,
     }
 }
 
@@ -111,7 +112,7 @@ impl Daemon {
     }
 }
 
-fn connect(path: &Path) -> io::Result<OwnedFd> {
+pub(crate) fn connect(path: &Path) -> io::Result<OwnedFd> {
     // SAFETY: a zeroed sockaddr_un is valid, and the path is checked to fit.
     unsafe {
         let mut address: libc::sockaddr_un = std::mem::zeroed();
@@ -132,16 +133,27 @@ fn connect(path: &Path) -> io::Result<OwnedFd> {
     }
 }
 
-struct Launcher(OwnedFd);
+pub(crate) struct Launcher(pub(crate) OwnedFd);
 
 impl Launcher {
-    fn say(&self, message: FromSlot, fds: &[&OwnedFd]) {
+    pub(crate) fn say(&self, message: FromSlot, fds: &[&OwnedFd]) {
         let fds: Vec<_> = fds.iter().map(|fd| fd.as_fd()).collect();
         // The daemon may have closed the connection after the message before.
         let _ = slot::send(self.0.as_fd(), &message, &fds);
     }
 
-    fn hear(&self) -> Option<(ToSlot, Vec<OwnedFd>)> {
+    /// Whether the daemon says something within `time`, or closes the connection.
+    pub(crate) fn is_spoken_to(&self, time: Duration) -> bool {
+        wait_readable(self.0.as_raw_fd(), time)
+    }
+
+    /// End the connection, whoever still holds it.
+    pub(crate) fn hang_up(&self) {
+        // SAFETY: a plain call on an owned descriptor.
+        unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+
+    pub(crate) fn hear(&self) -> Option<(ToSlot, Vec<OwnedFd>)> {
         assert!(wait_readable(self.0.as_raw_fd(), WAIT), "nothing comes");
         // What the daemon had not read when it closed is an error here.
         slot::recv(self.0.as_fd()).unwrap_or(None)
@@ -168,7 +180,7 @@ impl Launcher {
     }
 }
 
-fn hello(protocol: u32, version: &str, nonce: &str) -> FromSlot {
+pub(crate) fn hello(protocol: u32, version: &str, nonce: &str) -> FromSlot {
     // No two slots have the same volume.
     static DEVICES: AtomicU64 = AtomicU64::new(1000);
     let volume = || Volume {
@@ -210,6 +222,14 @@ fn listener(part: Part) -> OwnedFd {
             let dir = tempfile::tempdir().unwrap();
             UnixListener::bind(dir.path().join("sock")).unwrap().into()
         }
+    }
+}
+
+/// The exit that is the next event.
+fn exit_of(events: &Receiver<SlotEvent>) -> Exit {
+    match events.recv_timeout(WAIT) {
+        Ok(SlotEvent::Exited(exit)) => exit,
+        other => panic!("{other:?}"),
     }
 }
 
@@ -268,7 +288,7 @@ fn a_session_runs_its_programs_in_a_slot() {
         code: None,
         signal: Some(9),
     };
-    assert_eq!(exits.recv_timeout(WAIT), Ok(expected));
+    assert_eq!(exit_of(&exits), expected);
     // Nothing is sent for a browser that is gone.
     slot.stop_browser().unwrap();
     let (_browser, _pipes) = run(&slot, &launcher, Part::Browser);
@@ -901,6 +921,160 @@ fn a_slot_that_does_not_answer_is_lost() {
 }
 
 #[test]
+fn a_launcher_that_says_nothing_is_lost() {
+    let short = Duration::from_millis(500);
+    let daemon = daemon_with(|options| options.silent_within = short);
+    let free = daemon.slot(ALICE);
+    assert!(free.hear().is_none());
+    daemon.wait_until_gone(ALICE);
+
+    let launcher = daemon.slot(ALICE);
+    let (slot, events) = daemon.pool.take().unwrap();
+    let begin = Instant::now();
+    while begin.elapsed() < 3 * short {
+        launcher.say(FromSlot::Alive, &[]);
+        thread::sleep(short / 10);
+    }
+    assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(!slot.is_gone());
+    // It cannot say it while it starts a program or cleans up: these have limits of their own.
+    thread::scope(|scope| {
+        let running = scope.spawn(|| start(&slot, Part::Server));
+        launcher.hear().unwrap();
+        thread::sleep(2 * short);
+        let part = Part::Server;
+        launcher.say(FromSlot::Started { part }, &[&listener(part)]);
+        running.join().unwrap().unwrap();
+    });
+    assert!(launcher.hear().is_none());
+    assert_eq!(
+        events.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    daemon.wait_until_gone(ALICE);
+    assert_eq!(slot.left(), Some(Left::Lost));
+
+    let launcher = daemon.slot(ALICE);
+    let (slot, _events) = daemon.pool.take().unwrap();
+    slot.end();
+    launcher.hears(ToSlot::End);
+    thread::sleep(2 * short);
+    launcher.say(FromSlot::Clean, &[]);
+    daemon.wait_for(|_| slot.left() == Some(Left::Clean));
+    assert_eq!(daemon.pool.numbers().lost, 2);
+}
+
+#[test]
+fn only_a_browser_with_a_limit_is_over_it_and_once() {
+    let daemon = daemon();
+    let start_browser = |slot: &Slot, launcher: &Launcher| {
+        thread::scope(|scope| {
+            let args = vec!["/program".to_string()];
+            let running = scope.spawn(|| slot.start_browser(args, Vec::new(), Vec::new(), 7));
+            let (message, _pipes) = launcher.hear().unwrap();
+            assert!(matches!(message, ToSlot::Start { limit: Some(7), .. }));
+            let part = Part::Browser;
+            launcher.say(FromSlot::Started { part }, &[&listener(part)]);
+            running.join().unwrap().unwrap()
+        })
+    };
+    let launcher = daemon.slot(ALICE);
+    let (slot, events) = daemon.pool.take().unwrap();
+    assert_eq!(slot.space(), 1 << 20);
+    let (part, code, signal) = (Part::Browser, Some(1), None);
+    // Once for each start.
+    for _ in 0..2 {
+        let _running = start_browser(&slot, &launcher);
+        launcher.say(FromSlot::OverLimit, &[]);
+        assert_eq!(events.recv_timeout(WAIT), Ok(SlotEvent::OverLimit));
+        launcher.say(FromSlot::Exited { part, code, signal }, &[]);
+        exit_of(&events);
+    }
+    launcher.say(FromSlot::OverLimit, &[]);
+    assert!(launcher.hear().is_none());
+    daemon.wait_until_gone(ALICE);
+
+    let launcher = daemon.slot(ALICE);
+    let (slot, _events) = daemon.pool.take().unwrap();
+    let _running = run(&slot, &launcher, Part::Browser);
+    launcher.say(FromSlot::OverLimit, &[]);
+    assert!(launcher.hear().is_none());
+    daemon.wait_until_gone(ALICE);
+}
+
+#[test]
+fn a_session_waits_for_a_slot_that_is_about_to_be_free() {
+    let mut daemon = daemon();
+    let never = || false;
+    // Right after the start the slots connect.
+    let begin = Instant::now();
+    assert_eq!(
+        daemon.pool.wait_for_slot(&never).err(),
+        Some(NoSlot::NotConnected)
+    );
+    assert!(begin.elapsed() >= WAIT_FOR_SLOT);
+    assert_eq!(
+        daemon.pool.wait_for_slot(&|| true).err(),
+        Some(NoSlot::Cancelled)
+    );
+    daemon.pool.since -= Duration::from_secs(60);
+
+    let launcher = daemon.slot(ALICE);
+    let (slot, _events) = daemon.pool.wait_for_slot(&never).unwrap();
+    let begin = Instant::now();
+    assert_eq!(
+        daemon.pool.wait_for_slot(&never).err(),
+        Some(NoSlot::InUse(1))
+    );
+    assert!(begin.elapsed() < WAIT_FOR_SLOT / 2, "it waits for nothing");
+    thread::scope(|scope| {
+        slot.end();
+        launcher.hears(ToSlot::End);
+        assert_eq!(daemon.pool.numbers().cleaning, 1);
+        let next = scope.spawn(|| daemon.pool.wait_for_slot(&never));
+        thread::sleep(Duration::from_millis(200));
+        launcher.say(FromSlot::Clean, &[]);
+        assert_eq!(next.join().unwrap().unwrap().0.uid(), ALICE);
+    });
+    launcher.hears(ToSlot::End);
+    let numbers = daemon.pool.numbers();
+    assert_eq!((numbers.refusals, numbers.lost), (2, 0));
+}
+
+#[test]
+fn the_numbers_tell_how_many_slots_there_are() {
+    let daemon = daemon();
+    assert_eq!(daemon.pool.numbers(), SlotNumbers::default());
+    let alice = daemon.slot(ALICE);
+    let bob = daemon.slot(BOB);
+    let states = || {
+        let numbers = daemon.pool.numbers();
+        (numbers.free, numbers.used, numbers.cleaning)
+    };
+    assert_eq!(states(), (2, 0, 0));
+    let (slot, _events) = daemon.pool.take().unwrap();
+    assert_eq!((states(), slot.left()), ((1, 1, 0), None));
+    drop(slot);
+    assert_eq!(states(), (1, 0, 1));
+    // One that stops is not lost.
+    bob.say(FromSlot::Leaving, &[]);
+    daemon.wait_for(|table| table.slots[&BOB].leaving);
+    drop(bob);
+    daemon.wait_until_gone(BOB);
+    assert_eq!(daemon.pool.numbers().lost, 0);
+    drop(alice);
+    daemon.wait_until_gone(ALICE);
+    assert_eq!((states(), daemon.pool.numbers().lost), ((0, 0, 0), 1));
+    // Neither is one whose daemon stops.
+    let _alice = daemon.slot(ALICE);
+    let (slot, _events) = daemon.pool.take().unwrap();
+    daemon.pool.stop();
+    daemon.wait_until_gone(ALICE);
+    assert_eq!(slot.left(), Some(Left::Stopped));
+    assert_eq!(daemon.pool.numbers().lost, 1);
+}
+
+#[test]
 fn a_session_can_end_while_a_program_starts() {
     let daemon = daemon();
     let launcher = daemon.slot(ALICE);
@@ -1143,11 +1317,11 @@ fn the_real_launcher_is_a_slot() {
             .start(Part::Browser, sleep.to_vec(), Vec::new(), Vec::new())
             .unwrap();
         slot.stop_browser().unwrap();
-        let killed = exits.recv_timeout(WAIT).unwrap();
+        let killed = exit_of(&exits);
         assert_eq!((killed.part, killed.signal), (Part::Browser, Some(9)));
         drop(browser);
         fs::File::from(server.input).write_all(b"go\n").unwrap();
-        let ended = exits.recv_timeout(WAIT).unwrap();
+        let ended = exit_of(&exits);
         assert_eq!((ended.part, ended.code), (Part::Server, Some(3)));
     }
     daemon.wait_for(free);

@@ -11,7 +11,8 @@
 //!          ── Hello ─────────────────────────────────▶  the slot is free
 //!          ◀─ Start (server, then browser) + pipes ───
 //!          ── Started + one listening socket ────────▶
-//!          ── Exited ────────────────────────────────▶
+//!          ── Alive ─────────────────────────────────▶  every second, from Hello on
+//!          ── Exited, OverLimit ─────────────────────▶
 //!          ◀─ End ────────────────────────────────────
 //!          ── Clean ─────────────────────────────────▶  the slot is free again
 //! ```
@@ -23,6 +24,7 @@ use std::io::{self, ErrorKind};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,9 @@ pub const MAX_MESSAGE: usize = 128 * 1024;
 pub const MAX_FDS: usize = 3;
 /// `SCM_MAX_FD`: the kernel sends no message with more.
 const MOST_FDS: usize = 253;
+
+/// How often the launcher says `Alive`.
+pub const ALIVE_EVERY: Duration = Duration::from_secs(1);
 
 /// Where a slot keeps the files of the MCP server: its home and working directory.
 pub const SERVER_DIR: &str = "/browser/server";
@@ -101,12 +106,14 @@ pub enum ToSlot {
     /// The daemon does not take this launcher, and closes the connection.
     Refused { why: String },
     /// Run a program, once `files` are written. `args` starts with the program's path. The
-    /// environment is `env` and nothing else.
+    /// environment is `env` and nothing else. `limit`: how many bytes `/browser` may hold before the
+    /// launcher says `OverLimit`, below the size of the volume.
     Start {
         part: Part,
         args: Vec<String>,
         env: Vec<(String, String)>,
         files: Vec<SlotFile>,
+        limit: Option<u64>,
     },
     /// Kill the browser. The answer is `Exited`.
     StopBrowser,
@@ -174,6 +181,10 @@ pub enum FromSlot {
         code: Option<i32>,
         signal: Option<i32>,
     },
+    /// The browser's files take more than the limit that it was started with. Said once for each start.
+    OverLimit,
+    /// The launcher works. Said every [`ALIVE_EVERY`], unless it is starting or cleaning up.
+    Alive,
     /// The launcher was told to stop. It finishes its session if it has one, and must not get another.
     Leaving,
     /// Nothing is left of the session.
@@ -340,6 +351,7 @@ mod tests {
                 path: "worker.js".into(),
                 content,
             }],
+            limit: None,
         }
     }
 

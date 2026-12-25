@@ -54,6 +54,29 @@ pub struct DaemonMetrics {
     /// Audit records that standard output did not get; absent when they are not written there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_stdout_dropped: Option<u64>,
+    /// Absent if browsers do not run in slots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_slots: Option<SlotNumbers>,
+}
+
+/// The browser slots (docs/raa/slots.md). The first three are what is connected now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlotNumbers {
+    pub free: u64,
+    pub used: u64,
+    /// The session ended, and the slot is not empty yet.
+    pub cleaning: u64,
+    /// Slots whose connection ended and that had not said that they leave.
+    pub lost: u64,
+    /// Browsers that did not start because no slot was free.
+    pub refusals: u64,
+}
+
+impl SlotNumbers {
+    pub fn connected(&self) -> u64 {
+        self.free + self.used + self.cleaning
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

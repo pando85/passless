@@ -1025,7 +1025,10 @@ fn dispatch_browser(output: OutputFormat, action: &AdminBrowserAction) -> Result
                     OutputFormat::Plain => {
                         println!("lease_id: {}", info.lease_id);
                         println!("profile_id: {}", info.profile_id);
-                        println!("pid: {}", info.pid);
+                        match info.pid {
+                            0 => println!("runs in a browser slot"),
+                            pid => println!("pid: {pid}"),
+                        }
                         if let Some(ref url) = info.start_url {
                             println!("start_url: {}", url);
                         }

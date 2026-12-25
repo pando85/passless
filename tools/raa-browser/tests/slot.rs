@@ -18,13 +18,16 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use passless_core::slot::{
-    self, BROWSER_DIR, FromSlot, PROTOCOL, Part, SERVER_DIR, SIGN_SOCKET, SlotFile, ToSlot,
+    self, ALIVE_EVERY, BROWSER_DIR, FromSlot, PROTOCOL, Part, SERVER_DIR, SIGN_SOCKET, SlotFile,
+    ToSlot,
 };
 
 const MIB: u64 = 1024 * 1024;
 /// The memory limit that the container shows. The host's own control groups are none of the tests'.
 const MEMORY: u64 = 2048 * MIB;
 const SWAP: u64 = 5 * MIB;
+/// What a browser with a limit may store.
+const LIMIT: u64 = 4 * MIB;
 
 /// How much the container may swap: nothing if the host has none.
 fn swap() -> u64 {
@@ -131,12 +134,37 @@ impl Link {
         slot::send(self.0.as_fd(), message, &fds).unwrap();
     }
 
+    /// The next message, but not that it is alive.
     fn hear(&self) -> Option<(FromSlot, Vec<OwnedFd>)> {
-        assert!(
-            readable(self.0.as_raw_fd(), WAIT),
-            "the launcher says nothing"
-        );
-        slot::recv(self.0.as_fd()).unwrap()
+        let until = Instant::now() + WAIT;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            assert!(
+                readable(self.0.as_raw_fd(), left),
+                "the launcher says nothing"
+            );
+            match slot::recv(self.0.as_fd()).unwrap() {
+                Some((FromSlot::Alive, _)) => {}
+                message => return message,
+            }
+        }
+    }
+
+    /// Nothing comes for `time` but that it is alive. How often that came.
+    fn is_quiet(&self, time: Duration) -> u32 {
+        let until = Instant::now() + time;
+        let mut alive = 0;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if !readable(self.0.as_raw_fd(), left) {
+                return alive;
+            }
+            let message = slot::recv(self.0.as_fd())
+                .unwrap()
+                .map(|(message, _)| message);
+            assert_eq!(message, Some(FromSlot::Alive));
+            alive += 1;
+        }
     }
 
     fn hears(&self, expected: FromSlot) {
@@ -199,6 +227,7 @@ impl Link {
                 path: "deep/file".into(),
                 content: format!("for the {part:?}"),
             }],
+            limit: (role == "store").then_some(LIMIT),
         };
         match part {
             Part::Server => self.say(&message, &[&their_in, &their_out, &error]),
@@ -492,6 +521,28 @@ fn program() {
                     },
                     line => say(line.into()),
                 }
+            }
+        }
+        // Take space, in different ways.
+        "store" => {
+            say("up".into());
+            let mut open = Vec::new();
+            loop {
+                match hear().as_str() {
+                    "a little" => fs::write("little", vec![1; LIMIT as usize / 4]).unwrap(),
+                    "data" => fs::write("data", vec![1; 2 * LIMIT as usize]).unwrap(),
+                    "deleted" => {
+                        let mut file = fs::File::create("deleted").unwrap();
+                        fs::remove_file("deleted").unwrap();
+                        file.write_all(&vec![1; 2 * LIMIT as usize]).unwrap();
+                        open.push(file);
+                    }
+                    "empty files" => (0..2 * LIMIT / 1024).for_each(|n| {
+                        fs::write(format!("empty-{n}"), "").unwrap();
+                    }),
+                    _ => std::process::exit(7),
+                }
+                say("done".into());
             }
         }
         // Reach the daemon the way a real program does.
@@ -1223,6 +1274,44 @@ fn sigterm_ends_a_free_slot_whose_daemon_just_went() {
 
 #[test]
 #[ignore = "needs bubblewrap"]
+fn the_daemon_is_told_that_the_launcher_works() {
+    let (_dir, _daemon, _container, link) = slot();
+    let time = 3 * ALIVE_EVERY + ALIVE_EVERY / 2;
+    let expected = 2..=4;
+    assert!(expected.contains(&link.is_quiet(time)));
+    link.start(Part::Browser, "store").hears("up");
+    assert!(expected.contains(&link.is_quiet(time)));
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn a_browser_that_stores_too_much_is_reported_once() {
+    let (_dir, _daemon, _container, link) = slot();
+    for what in ["data", "deleted", "empty files"] {
+        // What the one before stored is gone.
+        let mut browser = link.start(Part::Browser, "store");
+        browser.hears("up");
+        browser.tell("a little");
+        browser.hears("done");
+        link.is_quiet(Duration::from_secs(1));
+        browser.tell(what);
+        link.hears(FromSlot::OverLimit);
+        browser.hears("done");
+        link.is_quiet(Duration::from_secs(1));
+        browser.tell("exit");
+        link.hears(exited(Part::Browser, Some(7), None));
+    }
+    // One without a limit.
+    let mut server = link.start(Part::Server, "echo");
+    server.hears("up");
+    let mut browser = link.start(Part::Browser, "echo");
+    browser.hears("up");
+    link.is_quiet(Duration::from_secs(1));
+    link.end();
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
 fn sigterm_lets_a_session_finish() {
     let (_dir, _daemon, mut container, link) = slot();
     let mut server = link.start(Part::Server, "echo");
@@ -1399,6 +1488,7 @@ fn output(link: &Link, args: &[&str]) -> String {
         args: args.iter().map(|arg| arg.to_string()).collect(),
         env: vec![("PATH".into(), "/usr/local/bin:/usr/bin".into())],
         files: Vec::new(),
+        limit: None,
     };
     link.say(&message, &[&their_in.into(), &their_out.into(), &error]);
     link.hears(FromSlot::Started { part: Part::Server });
@@ -1516,6 +1606,7 @@ fn a_program_that_does_not_start_is_reported() {
         args: vec!["/app/program".into()],
         env: Vec::new(),
         files: Vec::new(),
+        limit: None,
     };
     link.say(&message, &[&link.0]);
     assert!(matches!(
@@ -1680,6 +1771,7 @@ fn chromium_runs_in_a_slot() {
             .to_vec(),
             env: vec![("HOME".into(), BROWSER_DIR.into())],
             files: Vec::new(),
+            limit: None,
         };
         link.say(&message, &[&their_in.into(), &their_out.into()]);
         link.hears(FromSlot::Started {

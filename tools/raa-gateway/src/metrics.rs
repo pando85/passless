@@ -9,7 +9,7 @@ use crate::audit::{Audit, Event};
 use crate::daemon::Daemon;
 use crate::peer::forward::Forwards;
 
-use passless_core::metrics::{Calls, DaemonMetrics};
+use passless_core::metrics::{Calls, DaemonMetrics, SlotNumbers};
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Write};
@@ -277,6 +277,38 @@ fn write_daemon(out: &mut String, daemon: Option<DaemonMetrics>) -> fmt::Result 
             sample(out, name, &[], count)?;
         }
     }
+    match daemon.browser_slots {
+        Some(slots) => write_slots(out, slots),
+        None => Ok(()),
+    }
+}
+
+fn write_slots(out: &mut String, slots: SlotNumbers) -> fmt::Result {
+    let name = "passless_browser_slots";
+    describe(out, name, "gauge", "Connected browser slots, by state.")?;
+    // Always all of them, so that an alert can tell 0 from unknown.
+    for (state, count) in [
+        ("free", slots.free),
+        ("used", slots.used),
+        ("cleaning", slots.cleaning),
+    ] {
+        sample(out, name, &[("state", &state)], count)?;
+    }
+    for (name, help, count) in [
+        (
+            "passless_browser_slots_lost_total",
+            "Browser slots whose connection ended before they said that they leave.",
+            slots.lost,
+        ),
+        (
+            "passless_browser_slot_refusals_total",
+            "Browsers that did not start because no slot was free.",
+            slots.refusals,
+        ),
+    ] {
+        describe(out, name, "counter", help)?;
+        sample(out, name, &[], count)?;
+    }
     Ok(())
 }
 
@@ -450,6 +482,28 @@ mod tests {
             assert!(text.contains(expected), "{expected}\nin\n{text}");
         }
         assert!(!text.contains("audit_dropped"));
+        // Nor any slots, if browsers do not run in them.
+        assert!(!text.contains("slot"));
         assert!(render(None).ends_with("passless_up 0\n"));
+
+        let text = render(Some(DaemonMetrics {
+            browser_slots: Some(SlotNumbers {
+                free: 0,
+                used: 3,
+                cleaning: 1,
+                lost: 2,
+                refusals: 5,
+            }),
+            ..DaemonMetrics::default()
+        }));
+        for expected in [
+            "# TYPE passless_browser_slots gauge\npassless_browser_slots{state=\"free\"} 0\n",
+            "passless_browser_slots{state=\"used\"} 3\n",
+            "passless_browser_slots{state=\"cleaning\"} 1\n",
+            "\npassless_browser_slots_lost_total 2\n",
+            "\npassless_browser_slot_refusals_total 5\n",
+        ] {
+            assert!(text.contains(expected), "{expected}\nin\n{text}");
+        }
     }
 }

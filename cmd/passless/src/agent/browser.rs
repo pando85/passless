@@ -1,3 +1,7 @@
+mod slot;
+
+use self::slot::SlotBrowser;
+
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -38,6 +42,7 @@ use super::launcher::{
 };
 use super::profile_size::{OpenProfile, space_args, volume_is_full};
 use super::safe_fs::{Dir, chown_file};
+use super::slots::{Left, Slot};
 use super::transport::{BearerReadiness, ReadinessRegistry};
 
 const RUNTIME_DIR_MODE: u32 = 0o700;
@@ -547,6 +552,10 @@ pub enum LaunchError {
         volume: String,
         cause: String,
     },
+    /// The slot was gone before the browser ran. Another one may do.
+    SlotLost(String),
+    /// Browsers run in slots, and there is none for this one. The text tells when to try again.
+    NoSlot(String),
 }
 
 impl LaunchError {
@@ -650,6 +659,8 @@ impl fmt::Display for LaunchError {
                 "no space left for the browser's profile in {volume}, the volume of all browsers \
                  ({cause}). It needs agents.browser_profile_mib for each browser that runs"
             ),
+            LaunchError::SlotLost(why) => write!(f, "the browser slot was lost: {why}"),
+            LaunchError::NoSlot(why) => f.write_str(why),
             LaunchError::CdpPortInUse { port, holder } => write!(
                 f,
                 "browser_cdp_port {port} on 127.0.0.1 is already in use ({holder}); the managed \
@@ -678,6 +689,8 @@ pub enum CleanupSafety {
     Failed {
         reason: String,
     },
+    /// The slot was lost, or is not empty yet. No session gets it before it is.
+    SlotNotClean,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -875,13 +888,41 @@ impl BrowserLease {
     /// Cut the browser off and ask it to end, without waiting: [`stop_browsers`] does that.
     pub fn ask_to_end(&mut self) {
         self.close_cdp();
-        if !std::mem::replace(&mut self.asked_to_end, true)
-            && let Some(pid) = self.child.as_ref().map(Child::id)
-            && child_state(pid) != ChildState::Gone
-        {
-            // The browser leads its own process group.
-            signal_process_group(pid, libc::SIGTERM);
+        if std::mem::replace(&mut self.asked_to_end, true) {
+            return;
         }
+        match &mut self.process {
+            Some(BrowserProcess::Child(child)) => {
+                let pid = child.id();
+                if child_state(pid) != ChildState::Gone {
+                    // The browser leads its own process group.
+                    signal_process_group(pid, libc::SIGTERM);
+                }
+            }
+            Some(BrowserProcess::Slot(browser)) => browser.end(),
+            None => {}
+        }
+    }
+
+    /// The first process of a browser that runs next to the daemon.
+    pub fn child_pid(&self) -> Option<u32> {
+        match &self.process {
+            Some(BrowserProcess::Child(child)) => Some(child.id()),
+            _ => None,
+        }
+    }
+
+    /// The browser, if it runs in a slot.
+    fn in_slot(&self) -> Option<&SlotBrowser> {
+        match &self.process {
+            Some(BrowserProcess::Slot(browser)) => Some(browser),
+            _ => None,
+        }
+    }
+
+    /// The user of the slot that the browser runs in.
+    pub fn slot_user(&self) -> Option<u32> {
+        self.in_slot().map(SlotBrowser::user)
     }
 
     #[cfg(test)]
@@ -907,7 +948,8 @@ pub struct StopTimeouts {
 const RELAYS_END: Duration = Duration::from_millis(200);
 
 /// Wait until no client of a relay reaches a browser of `leases` any more. A browser whose relay
-/// does not end at once, because it is busy with a large message, is killed.
+/// does not end at once, because it is busy with a large message, is killed. One in a slot was killed
+/// when it was asked to end.
 pub fn wait_for_relays<'a>(leases: impl IntoIterator<Item = &'a mut BrowserLease>) {
     let until = Instant::now() + RELAYS_END;
     for lease in leases {
@@ -915,7 +957,7 @@ pub fn wait_for_relays<'a>(leases: impl IntoIterator<Item = &'a mut BrowserLease
             continue;
         };
         if !relay.wait(until)
-            && let Some(pid) = lease.child.as_ref().map(Child::id)
+            && let Some(pid) = lease.child_pid()
             && child_state(pid) != ChildState::Gone
         {
             log::warn!(
@@ -929,8 +971,8 @@ pub fn wait_for_relays<'a>(leases: impl IntoIterator<Item = &'a mut BrowserLease
 
 /// Ends the browsers of `leases`, all at once: SIGTERM, then SIGKILL for those that still run after
 /// `timeouts.sigterm`. A browser runs as long as a process of its group does: the first one (`bwrap`,
-/// or a script) can end before Chromium's own processes, of which some ignore SIGTERM. The caller
-/// took the leases out of the manager, or is their only user.
+/// or a script) can end before Chromium's own processes, of which some ignore SIGTERM. A slot is waited
+/// for until it is clean. The caller took the leases out of the manager, or is their only user.
 pub fn stop_browsers<'a>(
     leases: impl IntoIterator<Item = &'a mut BrowserLease>,
     timeouts: StopTimeouts,
@@ -938,12 +980,17 @@ pub fn stop_browsers<'a>(
     const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
     let start = Instant::now();
+    let mut slots: Vec<Arc<Slot>> = Vec::new();
     // `None`: no browser to stop, or it is reaped.
     let mut stops: Vec<(Option<u32>, TerminateResult)> = leases
         .into_iter()
         .map(|lease| {
             lease.ask_to_end();
-            let pid = lease.child.take().map(|child| child.id());
+            slots.extend(lease.in_slot().map(SlotBrowser::slot));
+            let pid = lease.child_pid();
+            if pid.is_some() {
+                lease.process = None;
+            }
             let pid = pid.filter(|pid| child_state(*pid) != ChildState::Gone);
             let result = TerminateResult {
                 exit_status: None,
@@ -988,12 +1035,21 @@ pub fn stop_browsers<'a>(
         }
         std::thread::sleep(POLL_INTERVAL);
     }
+    let deadline = start + timeouts.sigterm + timeouts.sigkill;
+    while Instant::now() < deadline && slots.iter().any(|slot| slot.left().is_none()) {
+        std::thread::sleep(POLL_INTERVAL);
+    }
     stops.into_iter().map(|(_, result)| result).collect()
 }
 
-/// Remove the directory of a lease whose browser ended.
+/// Remove the directory of a lease whose browser ended. A slot has cleaned up itself.
 pub fn clean_up_lease(lease: &BrowserLease) -> CleanupSafety {
-    let manifest = &lease.manifest;
+    let Some(manifest) = &lease.manifest else {
+        return match lease.in_slot().map(|browser| browser.slot().left()) {
+            Some(Some(Left::Clean | Left::Stopped)) => CleanupSafety::Clean,
+            _ => CleanupSafety::SlotNotClean,
+        };
+    };
     let profile_dir = &manifest.profile_dir;
     let runtime_dir = &manifest.runtime_dir;
     let expected_fp = &manifest.profile_fingerprint;
@@ -1079,15 +1135,51 @@ pub fn clean_up_lease(lease: &BrowserLease) -> CleanupSafety {
     }
 }
 
+/// What runs the browser of a lease.
+#[derive(Debug)]
+pub enum BrowserProcess {
+    Child(Child),
+    Slot(SlotBrowser),
+}
+
+/// How a browser ended by itself.
+struct BrowserExit {
+    code: Option<i32>,
+    text: String,
+}
+
+impl BrowserProcess {
+    /// How it ended, if it did by itself. A child is reaped then.
+    fn exit(&mut self) -> io::Result<Option<BrowserExit>> {
+        match self {
+            Self::Child(child) => Ok(try_reap(child)?.map(|status| BrowserExit {
+                code: status.code(),
+                text: status.to_string(),
+            })),
+            Self::Slot(browser) => Ok(browser.exit()),
+        }
+    }
+
+    /// Whether it runs, without reaping it.
+    fn is_running(&mut self) -> bool {
+        match self {
+            Self::Child(child) => child_state(child.id()) == ChildState::Running,
+            Self::Slot(browser) => browser.is_running(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct BrowserLease {
     pub id: BrowserLeaseId,
     pub profile_id: ProfileId,
     pub state: LeaseState,
-    pub manifest: BrowserManifest,
+    /// `None`: the browser runs in a slot, so the daemon has no process and no directory of it.
+    pub manifest: Option<BrowserManifest>,
     pub login_deadline: Instant,
     pub ttl_deadline: Instant,
-    pub child: Option<Child>,
+    /// `None` once it ended.
+    pub process: Option<BrowserProcess>,
     /// The browser got its SIGTERM.
     asked_to_end: bool,
     /// Of its bearers that were revoked, until their end is recorded.
@@ -1127,7 +1219,59 @@ pub struct BrowserLease {
     external_principal: Option<ExternalPrincipal>,
 }
 
+/// What a new lease is made of. `config` is the one that was asked for: its start URL waits until the
+/// extension of `agent_endpoint` attached, if there is one.
+struct LeaseParts<'a> {
+    id: BrowserLeaseId,
+    profile_id: ProfileId,
+    process: BrowserProcess,
+    manifest: Option<BrowserManifest>,
+    runtime_dir_handle: Option<Arc<Dir>>,
+    login_deadline: Instant,
+    cdp: Option<DaemonCdpEndpoints>,
+    cdp_endpoint: Option<String>,
+    agent_endpoint: Option<&'a AgentEndpointMetadata>,
+    config: &'a BrowserConfig,
+}
+
 impl BrowserLease {
+    fn new(parts: LeaseParts<'_>) -> Self {
+        let config = parts.config;
+        Self {
+            id: parts.id,
+            profile_id: parts.profile_id,
+            state: LeaseState::AuthenticationPending,
+            manifest: parts.manifest,
+            login_deadline: parts.login_deadline,
+            ttl_deadline: parts.login_deadline,
+            process: Some(parts.process),
+            asked_to_end: false,
+            revoked_grants: Vec::new(),
+            launching: true,
+            runtime_dir_handle: parts.runtime_dir_handle,
+            profile_limit: config.profile_limit,
+            cdp: parts.cdp,
+            cdp_buffer: VecDeque::new(),
+            cdp_read_buf: Vec::with_capacity(CDP_READ_BUF_SIZE),
+            cdp_skipping: false,
+            cdp_busy: false,
+            cdp_filter: ExtensionCdpFilter::new(AGENT_EXTENSION_ID),
+            relay: None,
+            ending_relay: None,
+            child_reaped: false,
+            cdp_endpoint: parts.cdp_endpoint,
+            start_url: config.start_url.clone(),
+            deferred_start_url: parts.agent_endpoint.and_then(|_| config.start_url.clone()),
+            interception: parts.agent_endpoint.map(|metadata| LeaseInterception {
+                bearer: metadata.bearer_token.clone(),
+                confirmed: false,
+                degraded_reported: false,
+                endpoint_file_owner: (config.target_uid, config.target_gid),
+            }),
+            external_principal: None,
+        }
+    }
+
     /// Close the browser's pipes, or end the relay that owns them.
     pub(super) fn close_cdp(&mut self) {
         self.cdp = None;
@@ -1448,6 +1592,7 @@ pub struct LeaseSnapshot {
     pub id: BrowserLeaseId,
     pub profile_id: ProfileId,
     pub state: LeaseState,
+    /// 0: the browser runs in a slot, where its PID says nothing here.
     #[allow(dead_code)]
     pub pid: u32,
     #[allow(dead_code)]
@@ -1464,6 +1609,7 @@ pub struct BrowserLauncher {
     sign_proxy_path: Option<PathBuf>,
     containment: ContainmentPolicy,
     launched: &'static Launched,
+    slots_only: bool,
 }
 
 pub struct BrowserProcessManager {
@@ -1480,6 +1626,8 @@ pub struct BrowserProcessManager {
     /// managers use `Auto`; the test constructors turn it off for their fake browsers.
     containment: ContainmentPolicy,
     launched: &'static Launched,
+    /// No browser may start next to the daemon.
+    slots_only: bool,
 }
 
 impl BrowserLauncher {
@@ -1493,6 +1641,11 @@ impl BrowserLauncher {
         agent_endpoint: Option<&AgentEndpointMetadata>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<BrowserLease, LaunchError> {
+        if self.slots_only {
+            return Err(LaunchError::NoSlot(
+                "browsers run in slots here, and never next to the daemon".to_string(),
+            ));
+        }
         config
             .hardening()
             .validate()
@@ -1632,14 +1785,16 @@ impl BrowserLauncher {
         // An intercepted browser starts on a blank page; its start URL is opened only once its
         // worker reported the WebAuthn proxy attached (`open_deferred_start_url`, defect B2):
         // a page loaded earlier could reach the native authenticator.
+        let requested = config;
         let deferred_config;
-        let (config, deferred_start_url) = if agent_endpoint.is_some() {
-            let mut spawn_config = config.clone();
-            let deferred = spawn_config.start_url.replace(BLANK_START_URL.to_string());
-            deferred_config = spawn_config;
-            (&deferred_config, deferred)
+        let config = if agent_endpoint.is_some() {
+            deferred_config = BrowserConfig {
+                start_url: Some(BLANK_START_URL.to_string()),
+                ..config.clone()
+            };
+            &deferred_config
         } else {
-            (config, None)
+            config
         };
 
         let is_port_mode = config.cdp_expose == CdpExposeMode::Port;
@@ -1810,43 +1965,18 @@ impl BrowserLauncher {
             (None, None)
         };
 
-        let lease = BrowserLease {
+        let lease = BrowserLease::new(LeaseParts {
             id: lease_id,
             profile_id,
-            state: LeaseState::AuthenticationPending,
-            manifest,
-            login_deadline,
-            ttl_deadline: login_deadline,
-            child: Some(child),
-            asked_to_end: false,
-            revoked_grants: Vec::new(),
-            launching: true,
+            process: BrowserProcess::Child(child),
+            manifest: Some(manifest),
             runtime_dir_handle: Some(Arc::new(lease_dir)),
-            profile_limit: config.profile_limit,
+            login_deadline,
             cdp: daemon_endpoints,
-            cdp_buffer: VecDeque::new(),
-            cdp_read_buf: Vec::with_capacity(CDP_READ_BUF_SIZE),
-            cdp_skipping: false,
-            cdp_busy: false,
-            cdp_filter: ExtensionCdpFilter::new(AGENT_EXTENSION_ID),
-            relay: None,
-            ending_relay: None,
-            child_reaped: false,
             cdp_endpoint: cdp_endpoint_url,
-            start_url: if agent_endpoint.is_some() {
-                deferred_start_url.clone()
-            } else {
-                config.start_url.clone()
-            },
-            deferred_start_url,
-            interception: agent_endpoint.map(|metadata| LeaseInterception {
-                bearer: metadata.bearer_token.clone(),
-                confirmed: false,
-                degraded_reported: false,
-                endpoint_file_owner: (config.target_uid, config.target_gid),
-            }),
-            external_principal: None,
-        };
+            agent_endpoint,
+            config: requested,
+        });
 
         if let Some(mut consumed) = consumed_pipes {
             consumed.daemon_to_browser_write = -1;
@@ -1873,6 +2003,7 @@ impl BrowserProcessManager {
             sign_proxy_path: Some(tests::test_sign_proxy_path()),
             containment: ContainmentPolicy::Off,
             launched: Launched::for_test(),
+            slots_only: false,
         }
     }
 
@@ -1888,6 +2019,7 @@ impl BrowserProcessManager {
             sign_proxy_path: Some(tests::test_sign_proxy_path()),
             containment: ContainmentPolicy::Off,
             launched: Launched::for_test(),
+            slots_only: false,
         }
     }
 
@@ -1907,6 +2039,7 @@ impl BrowserProcessManager {
             sign_proxy_path: Some(tests::test_sign_proxy_path()),
             containment: ContainmentPolicy::Off,
             launched: Launched::for_test(),
+            slots_only: false,
         }
     }
 
@@ -1921,6 +2054,7 @@ impl BrowserProcessManager {
             sign_proxy_path: None,
             containment: ContainmentPolicy::Auto,
             launched: &LAUNCHED,
+            slots_only: false,
         }
     }
 
@@ -1964,7 +2098,18 @@ impl BrowserProcessManager {
             sign_proxy_path: self.sign_proxy_path.clone(),
             containment: self.containment.clone(),
             launched: self.launched,
+            slots_only: self.slots_only,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_sign_proxy(&mut self, path: PathBuf) {
+        self.sign_proxy_path = Some(path);
+    }
+
+    /// From now on browsers start only in slots ([`BrowserLauncher::launch_in_slot`]).
+    pub fn use_slots_only(&mut self) {
+        self.slots_only = true;
     }
 
     /// Take over a browser that [`BrowserLauncher::launch`] started.
@@ -2066,7 +2211,7 @@ impl BrowserProcessManager {
         Ok(results.remove(0))
     }
 
-    /// The profiles of the browsers that run.
+    /// The profiles of the browsers that run next to the daemon.
     pub fn open_profiles(&self) -> Vec<OpenProfile> {
         self.leases
             .values()
@@ -2075,11 +2220,34 @@ impl BrowserProcessManager {
                 Some(OpenProfile {
                     lease_id: lease.id.clone(),
                     dir: lease.runtime_dir_handle.clone()?,
-                    pid: lease.child.as_ref()?.id(),
+                    pid: lease.child_pid()?,
                     limit: lease.profile_limit,
                 })
             })
             .collect()
+    }
+
+    /// The browsers in slots whose files take more than they may. Nobody closed them yet.
+    pub fn slots_over_limit(&mut self) -> Vec<BrowserLeaseId> {
+        self.leases
+            .values_mut()
+            .filter(|lease| !lease.state.is_terminal())
+            .filter_map(|lease| match &mut lease.process {
+                Some(BrowserProcess::Slot(browser)) => {
+                    browser.is_over_limit().then(|| lease.id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How long until the first browser is closed because its time is over.
+    pub fn next_expiry(&self) -> Option<Duration> {
+        let now = self.clock.now();
+        self.leases
+            .values()
+            .map(|lease| lease.ttl_deadline.saturating_duration_since(now))
+            .min()
     }
 
     /// How long [`stop_browsers`] gives a browser.
@@ -2264,8 +2432,8 @@ impl BrowserProcessManager {
         else {
             return Some("the browser was closed".to_string());
         };
-        match lease.child.as_mut().map(try_reap) {
-            Some(Ok(Some(status))) => Some(format!("the browser exited first ({status})")),
+        match lease.process.as_mut().map(BrowserProcess::exit) {
+            Some(Ok(Some(exit))) => Some(format!("the browser exited first ({})", exit.text)),
             _ => None,
         }
     }
@@ -2370,7 +2538,7 @@ impl BrowserProcessManager {
             id: lease.id.clone(),
             profile_id: lease.profile_id.clone(),
             state: lease.state,
-            pid: lease.manifest.pid,
+            pid: lease.manifest.as_ref().map_or(0, |manifest| manifest.pid),
             ttl_remaining_secs: remaining,
             start_url: lease.start_url.clone(),
         })
@@ -2392,7 +2560,7 @@ impl BrowserProcessManager {
     pub fn find_live_lease_for_profile(&mut self, profile_id: &ProfileId) -> Option<LeaseSnapshot> {
         let lease_ids: Vec<BrowserLeaseId> = self.leases.keys().cloned().collect();
         for id in lease_ids {
-            let lease = self.leases.get(&id)?;
+            let lease = self.leases.get_mut(&id)?;
             if &lease.profile_id == profile_id
                 && !lease.launching
                 && matches!(
@@ -2401,8 +2569,10 @@ impl BrowserProcessManager {
                 )
             {
                 // One that ended is left to `check_exits`.
-                if let Some(child) = &lease.child
-                    && child_state(child.id()) != ChildState::Running
+                if lease
+                    .process
+                    .as_mut()
+                    .is_some_and(|process| !process.is_running())
                 {
                     continue;
                 }
@@ -2653,37 +2823,22 @@ impl BrowserProcessManager {
                 continue;
             }
 
-            let child = match entry.child.as_mut() {
-                Some(c) => c,
-                None => continue,
+            let exit_code = match entry.process.as_mut().map(BrowserProcess::exit) {
+                None | Some(Ok(None)) => continue,
+                Some(Ok(Some(exit))) => exit.code,
+                Some(Err(_)) => None,
             };
-
-            match try_reap(child) {
-                Ok(Some(status)) => {
-                    let pid = entry.manifest.pid;
-                    let exit_code = status.code();
-                    entry.child_reaped = true;
-                    entry.child = None;
-                    entry.close_cdp();
-                    exited.push(BrowserExitInfo {
-                        lease_id: lease_id.clone(),
-                        pid,
-                        exit_code,
-                    });
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    let pid = entry.manifest.pid;
-                    entry.child_reaped = true;
-                    entry.child = None;
-                    entry.close_cdp();
-                    exited.push(BrowserExitInfo {
-                        lease_id: lease_id.clone(),
-                        pid,
-                        exit_code: None,
-                    });
-                }
+            entry.child_reaped = true;
+            // A slot has to be cleaned after this.
+            if matches!(entry.process, Some(BrowserProcess::Child(_))) {
+                entry.process = None;
             }
+            entry.close_cdp();
+            exited.push(BrowserExitInfo {
+                lease_id: lease_id.clone(),
+                pid: entry.manifest.as_ref().map_or(0, |manifest| manifest.pid),
+                exit_code,
+            });
         }
 
         for info in &exited {
@@ -3214,14 +3369,10 @@ pub(crate) fn installed_sign_proxy_path() -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(|dir| dir.join("sign-proxy")))
 }
 
-/// Writes the native messaging host manifest into the lease's profile (`--user-data-dir`), never
-/// into the user's own browser configuration: it admits only the committed extension ID and runs
-/// `sign_proxy_path`. Written through the pinned profile directory before the profile is handed to
-/// the browser user: `NativeMessagingHosts` (0755) and the manifest (0644) stay the daemon's.
-fn install_native_messaging_manifest_in(
-    profile: &Dir,
-    sign_proxy_path: &Path,
-) -> Result<(), LaunchError> {
+/// Where Chromium looks for hosts in its profile.
+const NATIVE_MESSAGING_DIR: &str = "NativeMessagingHosts";
+
+fn native_messaging_manifest(sign_proxy_path: &Path) -> Result<String, LaunchError> {
     let ext_id = compute_extension_id(&extension_manifest())?;
     let manifest = serde_json::json!({
         "name": NATIVE_MESSAGING_HOST_NAME,
@@ -3230,11 +3381,22 @@ fn install_native_messaging_manifest_in(
         "type": "stdio",
         "allowed_origins": [format!("chrome-extension://{}/", ext_id)]
     });
-    let contents = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+    serde_json::to_string_pretty(&manifest).map_err(|e| {
         LaunchError::ExtensionSetupFailed(format!("write native messaging manifest: {}", e))
-    })?;
+    })
+}
+
+/// Writes the native messaging host manifest into the lease's profile (`--user-data-dir`), never
+/// into the user's own browser configuration: it admits only the committed extension ID and runs
+/// `sign_proxy_path`. Written through the pinned profile directory before the profile is handed to
+/// the browser user: `NativeMessagingHosts` (0755) and the manifest (0644) stay the daemon's.
+fn install_native_messaging_manifest_in(
+    profile: &Dir,
+    sign_proxy_path: &Path,
+) -> Result<(), LaunchError> {
+    let contents = native_messaging_manifest(sign_proxy_path)?;
     let hosts = profile
-        .create_dir("NativeMessagingHosts", 0o755)
+        .create_dir(NATIVE_MESSAGING_DIR, 0o755)
         .map_err(|e| {
             LaunchError::ExtensionSetupFailed(format!("create native messaging dir: {}", e))
         })?;
@@ -3242,7 +3404,7 @@ fn install_native_messaging_manifest_in(
         .create_file(
             &format!("{}.json", NATIVE_MESSAGING_HOST_NAME),
             0o644,
-            &contents,
+            contents.as_bytes(),
         )
         .map_err(|e| {
             LaunchError::ExtensionSetupFailed(format!("create native messaging manifest: {}", e))
@@ -3324,7 +3486,28 @@ pub(crate) fn verify_extension_dir_in(
                 manifest_path.display()
             ))
         })?;
-    let manifest: serde_json::Value = match serde_json::from_slice(&manifest) {
+    let worker_path = label.join(EXTENSION_WORKER);
+    let worker = ext
+        .read_whole_file(
+            EXTENSION_WORKER,
+            &[daemon, worker_owner],
+            EXTENSION_WORKER_LIMIT,
+        )
+        .map_err(|e| {
+            fail(format!(
+                "extension script {} is missing, unreadable or not a regular file: {e}",
+                worker_path.display()
+            ))
+        })?;
+    verify_extension_files(&manifest, &worker, label)
+}
+
+/// The part of [`verify_extension_dir`] that looks at what is in the files.
+fn verify_extension_files(manifest: &[u8], worker: &[u8], label: &Path) -> Result<(), LaunchError> {
+    let fail = extension_check_failure;
+    let manifest_path = label.join("manifest.json");
+    let worker_path = label.join(EXTENSION_WORKER);
+    let manifest: serde_json::Value = match serde_json::from_slice(manifest) {
         Ok(v @ serde_json::Value::Object(_)) => v,
         _ => {
             return Err(fail(format!(
@@ -3375,26 +3558,13 @@ pub(crate) fn verify_extension_dir_in(
         ));
     }
 
-    let worker_path = label.join(EXTENSION_WORKER);
-    let worker = ext
-        .read_whole_file(
-            EXTENSION_WORKER,
-            &[daemon, worker_owner],
-            EXTENSION_WORKER_LIMIT,
-        )
-        .map_err(|e| {
-            fail(format!(
-                "extension script {} is missing, unreadable or not a regular file: {e}",
-                worker_path.display()
-            ))
-        })?;
     if worker.is_empty() {
         return Err(fail(format!(
             "extension script {} is empty",
             worker_path.display()
         )));
     }
-    let worker = String::from_utf8_lossy(&worker);
+    let worker = String::from_utf8_lossy(worker);
     if worker.contains(EXTENSION_PLACEHOLDER_PREFIX) {
         return Err(fail(format!(
             "extension script {} has an unreplaced {EXTENSION_PLACEHOLDER_PREFIX} placeholder",
@@ -3408,23 +3578,22 @@ pub(crate) fn build_browser_command(
     config: &BrowserConfig,
     profile_dir: &Path,
 ) -> Result<Command, LaunchError> {
-    build_browser_command_inner(config, profile_dir, true)
+    let command = browser_command(config, profile_dir)?;
+    // The managed browser is never launched without the interception extension.
+    verify_extension_dir(&extension_dir(profile_dir), config.target_uid)?;
+    Ok(command)
 }
 
-/// Test-only: builds the command without requiring the extension, for fake spawners and flag tests.
-#[cfg(test)]
-fn build_browser_command_unverified(
-    config: &BrowserConfig,
-    profile_dir: &Path,
-) -> Result<Command, LaunchError> {
-    build_browser_command_inner(config, profile_dir, false)
+/// The extension is next to the profile.
+fn extension_dir(profile_dir: &Path) -> PathBuf {
+    profile_dir
+        .parent()
+        .unwrap_or(profile_dir)
+        .join(AGENT_EXTENSION_DIR)
 }
 
-fn build_browser_command_inner(
-    config: &BrowserConfig,
-    profile_dir: &Path,
-    require_extension: bool,
-) -> Result<Command, LaunchError> {
+/// The browser's command line, for a caller that made sure of the extension itself.
+fn browser_command(config: &BrowserConfig, profile_dir: &Path) -> Result<Command, LaunchError> {
     for arg in &config.extra_args {
         if arg.starts_with("--remote-debugging-pipe")
             || arg.starts_with("--remote-debugging-port")
@@ -3453,14 +3622,10 @@ fn build_browser_command_inner(
     // The managed browser is never launched without the interception extension, and never with
     // `--disable-extensions`: without it WebAuthn requests would reach the human authenticator
     // (ADR 0014 §7, invariant 25).
-    let ext_dir = profile_dir
-        .parent()
-        .unwrap_or(profile_dir)
-        .join(AGENT_EXTENSION_DIR);
-    if require_extension {
-        verify_extension_dir(&ext_dir, config.target_uid)?;
-    }
-    cmd.arg(format!("--load-extension={}", ext_dir.display()));
+    cmd.arg(format!(
+        "--load-extension={}",
+        extension_dir(profile_dir).display()
+    ));
     cmd.arg("--disable-save-password-bubble");
     cmd.arg("--disable-client-side-phishing-detection");
     cmd.arg("--password-store=basic");
@@ -3588,7 +3753,7 @@ fn spawn_browser_unhardened(
     profile_dir: &Path,
     cdp: &CdpPipes,
 ) -> Result<Child, LaunchError> {
-    let mut cmd = build_browser_command_unverified(config, profile_dir)?;
+    let mut cmd = browser_command(config, profile_dir)?;
 
     let fd_read = cdp.browser_from_daemon_read;
     let fd_write = cdp.browser_to_daemon_write;
@@ -3725,6 +3890,15 @@ fn hide_devtools_active_port(profile: &Dir, profile_dir: &Path) {
     }
 }
 
+/// The preferences that let the extension run in incognito.
+fn incognito_preferences() -> Result<String, LaunchError> {
+    let extension_id = compute_extension_id(EXTENSION_MANIFEST_TEMPLATE)?;
+    let preferences = serde_json::json!({
+        "extensions": {"settings": {extension_id: {"incognito": true}}}
+    });
+    Ok(preferences.to_string())
+}
+
 /// Seeds the fresh profile so that the interception extension is allowed in incognito, before
 /// the browser's first launch (ADR 0014 section 4.2, plan D4 R13): `Default/Preferences` with
 /// `extensions.settings.<id>.incognito = true`, `<id>` being the ID that the manifest `key` fixes.
@@ -3746,11 +3920,7 @@ fn seed_incognito_access_in(
             "{what}: {e}; cannot seed incognito access for the passless agent extension"
         ))
     };
-    let extension_id = compute_extension_id(EXTENSION_MANIFEST_TEMPLATE)?;
-    let preferences = serde_json::json!({
-        "extensions": {"settings": {extension_id: {"incognito": true}}}
-    })
-    .to_string();
+    let preferences = incognito_preferences()?;
     let default = profile
         .create_dir("Default", RUNTIME_DIR_MODE)
         .map_err(|e| fail("create Default", e))?;
@@ -4087,10 +4257,12 @@ fn validate_loopback_ws_url(url: &str) -> Result<(), LaunchError> {
 /// exists only while the worker is attached (finding: it used to be written before the attach and
 /// left behind on degrade). Pipe-mode leases have no such file.
 fn sync_cdp_endpoint_file(lease: &BrowserLease, attached: bool) -> Result<(), LaunchError> {
-    let (Some(endpoint), Some(interception)) = (&lease.cdp_endpoint, &lease.interception) else {
+    let (Some(endpoint), Some(interception), Some(manifest)) =
+        (&lease.cdp_endpoint, &lease.interception, &lease.manifest)
+    else {
         return Ok(());
     };
-    let runtime_dir = &lease.manifest.runtime_dir;
+    let runtime_dir = &manifest.runtime_dir;
     let Some(dir) = &lease.runtime_dir_handle else {
         return Err(LaunchError::EndpointFileWriteFailed(
             runtime_dir.join("cdp-endpoint").display().to_string(),
@@ -4813,6 +4985,16 @@ mod tests {
 
     fn test_profile_id() -> ProfileId {
         ProfileId::new("test-profile").unwrap()
+    }
+
+    #[test]
+    fn with_slots_no_browser_starts_next_to_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = BrowserProcessManager::new(test_clock());
+        manager.use_slots_only();
+        let profile = ProfileId::new("test-profile").unwrap();
+        let error = manager.launch(&test_config(dir.path()), profile);
+        assert!(matches!(error, Err(LaunchError::NoSlot(_))), "{error:?}");
     }
 
     #[test]
@@ -5625,7 +5807,12 @@ mod tests {
         assert!(snap.pid > 0);
 
         let lease = &mgr.leases[&lease_id];
-        let manifest_path = lease.manifest.runtime_dir.join(MANIFEST_FILENAME);
+        let manifest_path = lease
+            .manifest
+            .as_ref()
+            .unwrap()
+            .runtime_dir
+            .join(MANIFEST_FILENAME);
         assert!(manifest_path.exists());
 
         let manifest_content = fs::read_to_string(&manifest_path).unwrap();
@@ -5755,7 +5942,12 @@ mod tests {
         let config = test_config(dir.path());
 
         let lease_id = mgr.launch(&config, test_profile_id()).unwrap();
-        let runtime_dir = mgr.leases[&lease_id].manifest.runtime_dir.clone();
+        let runtime_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .runtime_dir
+            .clone();
         assert!(runtime_dir.exists());
 
         mgr.terminate(&lease_id).unwrap();
@@ -5772,8 +5964,18 @@ mod tests {
         let config = test_config(dir.path());
 
         let lease_id = mgr.launch(&config, test_profile_id()).unwrap();
-        let profile_dir = mgr.leases[&lease_id].manifest.profile_dir.clone();
-        let runtime_dir = mgr.leases[&lease_id].manifest.runtime_dir.clone();
+        let profile_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .profile_dir
+            .clone();
+        let runtime_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .runtime_dir
+            .clone();
 
         mgr.terminate(&lease_id).unwrap();
 
@@ -5795,7 +5997,12 @@ mod tests {
         let config = test_config(dir.path());
 
         let lease_id = mgr.launch(&config, test_profile_id()).unwrap();
-        let profile_dir = mgr.leases[&lease_id].manifest.profile_dir.clone();
+        let profile_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .profile_dir
+            .clone();
 
         mgr.terminate(&lease_id).unwrap();
 
@@ -6410,7 +6617,7 @@ mod tests {
         config.extra_args = vec!["60".to_string()];
 
         let lease_id = mgr.launch(&config, test_profile_id()).unwrap();
-        let pid = mgr.leases[&lease_id].manifest.pid;
+        let pid = mgr.leases[&lease_id].manifest.as_ref().unwrap().pid;
 
         std::thread::sleep(Duration::from_millis(200));
 
@@ -6435,7 +6642,7 @@ mod tests {
         config.extra_args = vec!["60".to_string()];
 
         let lease_id = mgr.launch(&config, test_profile_id()).unwrap();
-        let pid = mgr.leases[&lease_id].manifest.pid;
+        let pid = mgr.leases[&lease_id].manifest.as_ref().unwrap().pid;
 
         // Give the process a moment to fully initialize
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -6578,7 +6785,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
 
         let entry = mgr.leases.get_mut(&lease_id).unwrap();
-        entry.manifest.process_identity.start_time_ticks = 999999999;
+        entry
+            .manifest
+            .as_mut()
+            .unwrap()
+            .process_identity
+            .start_time_ticks = 999999999;
 
         let safety = mgr.cleanup(&lease_id).unwrap();
         assert!(
@@ -6611,8 +6823,18 @@ mod tests {
         let config = test_config(dir.path());
 
         let lease_id = mgr.launch(&config, test_profile_id()).unwrap();
-        let runtime_dir = mgr.leases[&lease_id].manifest.runtime_dir.clone();
-        let profile_dir = mgr.leases[&lease_id].manifest.profile_dir.clone();
+        let runtime_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .runtime_dir
+            .clone();
+        let profile_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .profile_dir
+            .clone();
 
         mgr.terminate(&lease_id).unwrap();
 
@@ -6832,7 +7054,7 @@ mod tests {
         );
 
         // The browser (`/bin/true`) is gone too. For the expired lease that is no crash.
-        let pid = mgr.leases[&expired].child.as_ref().unwrap().id();
+        let pid = mgr.leases[&expired].child_pid().unwrap();
         while is_running(pid) {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -6957,7 +7179,13 @@ mod tests {
         fs::write(&config.executable, "#!/bin/sh\nexec sleep 60\n").unwrap();
         fs::set_permissions(&config.executable, fs::Permissions::from_mode(0o755)).unwrap();
         let lease_id = mgr.launch(&config, test_profile_id()).unwrap();
-        let manifest = &mut mgr.leases.get_mut(&lease_id).unwrap().manifest;
+        let manifest = mgr
+            .leases
+            .get_mut(&lease_id)
+            .unwrap()
+            .manifest
+            .as_mut()
+            .unwrap();
         manifest.process_identity.cgroup = "0::/user.slice/before.scope".to_string();
         let pid = manifest.pid;
         assert_eq!(child_state(pid), ChildState::Running);
@@ -7150,7 +7378,12 @@ mod tests {
 
         let snap = mgr.snapshot(&lease_id).unwrap();
         let lease = &mgr.leases[&lease_id];
-        let manifest_path = lease.manifest.runtime_dir.join(MANIFEST_FILENAME);
+        let manifest_path = lease
+            .manifest
+            .as_ref()
+            .unwrap()
+            .runtime_dir
+            .join(MANIFEST_FILENAME);
         assert!(manifest_path.exists());
 
         let manifest_content = fs::read_to_string(&manifest_path).unwrap();
@@ -7452,7 +7685,12 @@ mod tests {
         let config = test_config(dir.path());
 
         let lease_id = mgr.launch_pending(&config, test_profile_id()).unwrap();
-        let runtime_dir = mgr.leases[&lease_id].manifest.runtime_dir.clone();
+        let runtime_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .runtime_dir
+            .clone();
         assert!(runtime_dir.exists());
 
         mgr.revoke(&lease_id).unwrap();
@@ -9342,7 +9580,7 @@ mod tests {
             profile_limit: 512 << 20,
         };
 
-        let cmd = build_browser_command_unverified(&config, dir.path()).unwrap();
+        let cmd = browser_command(&config, dir.path()).unwrap();
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
@@ -9384,7 +9622,7 @@ mod tests {
             profile_limit: 512 << 20,
         };
 
-        let cmd = build_browser_command_unverified(&config, dir.path()).unwrap();
+        let cmd = browser_command(&config, dir.path()).unwrap();
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
@@ -9632,7 +9870,7 @@ mod tests {
             bind_parent_death: true,
             profile_limit: 512 << 20,
         };
-        assert!(build_browser_command_unverified(&config, dir.path()).is_ok());
+        assert!(browser_command(&config, dir.path()).is_ok());
     }
 
     #[test]
@@ -9968,7 +10206,7 @@ mod tests {
         let lease_id = mgr.launch_pending(&config, test_profile_id()).unwrap();
 
         let lease = &mgr.leases[&lease_id];
-        let runtime_dir = &lease.manifest.runtime_dir;
+        let runtime_dir = &lease.manifest.as_ref().unwrap().runtime_dir;
         assert!(
             !runtime_dir.join(AGENT_EXTENSION_DIR).exists(),
             "extension dir should not exist without agent endpoint"
@@ -9987,7 +10225,7 @@ mod tests {
             .unwrap();
 
         let lease = &mgr.leases[&lease_id];
-        let runtime_dir = &lease.manifest.runtime_dir;
+        let runtime_dir = &lease.manifest.as_ref().unwrap().runtime_dir;
         assert!(!runtime_dir.join(AGENT_EXTENSION_DIR).exists());
     }
 
@@ -10007,7 +10245,7 @@ mod tests {
             .unwrap();
 
         let lease = &mgr.leases[&lease_id];
-        let runtime_dir = &lease.manifest.runtime_dir;
+        let runtime_dir = &lease.manifest.as_ref().unwrap().runtime_dir;
         let ext_dir = runtime_dir.join(AGENT_EXTENSION_DIR);
         assert!(ext_dir.is_dir());
         assert!(ext_dir.join("manifest.json").exists());
@@ -10034,7 +10272,7 @@ mod tests {
             .unwrap();
 
         let lease = &mgr.leases[&lease_id];
-        let runtime_dir = &lease.manifest.runtime_dir;
+        let runtime_dir = &lease.manifest.as_ref().unwrap().runtime_dir;
         for entry in fs::read_dir(runtime_dir).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().to_string_lossy().to_string();
@@ -10062,7 +10300,7 @@ mod tests {
             .unwrap();
 
         let lease = &mgr.leases[&lease_id];
-        let profile_dir = &lease.manifest.profile_dir;
+        let profile_dir = &lease.manifest.as_ref().unwrap().profile_dir;
         let cmd = build_browser_command(&config, profile_dir).unwrap();
         let args: Vec<String> = cmd
             .get_args()
@@ -10085,7 +10323,7 @@ mod tests {
         let lease_id = mgr.launch_pending(&config, test_profile_id()).unwrap();
 
         let lease = &mgr.leases[&lease_id];
-        let profile_dir = &lease.manifest.profile_dir;
+        let profile_dir = &lease.manifest.as_ref().unwrap().profile_dir;
         let err = build_browser_command(&config, profile_dir).unwrap_err();
         assert!(matches!(err, LaunchError::ExtensionSetupFailed(_)));
     }
@@ -10165,7 +10403,12 @@ mod tests {
         let lease_id = mgr
             .launch_pending_with_agent_endpoint(&config, test_profile_id(), Some(&metadata))
             .unwrap();
-        let runtime_dir = mgr.leases[&lease_id].manifest.runtime_dir.clone();
+        let runtime_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .runtime_dir
+            .clone();
         let ext_dir = runtime_dir.join(AGENT_EXTENSION_DIR);
         let worker_path = ext_dir.join("worker.js");
         let worker_content = fs::read_to_string(&worker_path).unwrap();
@@ -10194,8 +10437,18 @@ mod tests {
         let lease_id = mgr
             .launch_pending_with_agent_endpoint(&config, test_profile_id(), Some(&metadata))
             .unwrap();
-        let _runtime_dir = mgr.leases[&lease_id].manifest.runtime_dir.clone();
-        let profile_dir = mgr.leases[&lease_id].manifest.profile_dir.clone();
+        let _runtime_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .runtime_dir
+            .clone();
+        let profile_dir = mgr.leases[&lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .profile_dir
+            .clone();
 
         mgr.terminate(&lease_id).unwrap();
 
@@ -10222,7 +10475,9 @@ mod tests {
                 let _ = fs::remove_dir_all(quarantine_path);
             }
             CleanupSafety::Failed { .. } => {}
-            CleanupSafety::Clean => panic!("expected quarantine or failure"),
+            CleanupSafety::Clean | CleanupSafety::SlotNotClean => {
+                panic!("expected quarantine or failure")
+            }
         }
     }
 
@@ -10587,7 +10842,14 @@ mod tests {
         let lease_id = mgr
             .launch_pending_with_agent_endpoint(&config, test_profile_id(), Some(&metadata))
             .unwrap();
-        assert!(mgr.leases[&lease_id].manifest.runtime_dir.is_dir());
+        assert!(
+            mgr.leases[&lease_id]
+                .manifest
+                .as_ref()
+                .unwrap()
+                .runtime_dir
+                .is_dir()
+        );
     }
 
     #[test]
@@ -10959,7 +11221,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.start_url = Some(START_URL.to_string());
-        let cmd = build_browser_command_unverified(&config, dir.path()).unwrap();
+        let cmd = browser_command(&config, dir.path()).unwrap();
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -11263,6 +11525,8 @@ mod tests {
         assert!(err.to_string().contains("incognito"), "{err}");
         let file = launch.mgr.leases[&launch.lease_id]
             .manifest
+            .as_ref()
+            .unwrap()
             .runtime_dir
             .join("cdp-endpoint");
         assert!(!file.exists(), "no endpoint for a worker without incognito");
@@ -11451,7 +11715,11 @@ mod tests {
     #[test]
     fn test_launch_seeds_incognito_access_for_the_extension() {
         let launch = intercepted_launch();
-        let profile_dir = &launch.mgr.leases[&launch.lease_id].manifest.profile_dir;
+        let profile_dir = &launch.mgr.leases[&launch.lease_id]
+            .manifest
+            .as_ref()
+            .unwrap()
+            .profile_dir;
         let preferences = profile_dir.join("Default").join("Preferences");
         let seeded: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&preferences).unwrap()).unwrap();
@@ -11539,7 +11807,7 @@ mod tests {
     fn test_lease_layout_keeps_daemon_written_directories_daemon_owned() {
         let launch = intercepted_launch();
         let lease = &launch.mgr.leases[&launch.lease_id];
-        let runtime_dir = &lease.manifest.runtime_dir;
+        let runtime_dir = &lease.manifest.as_ref().unwrap().runtime_dir;
         let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(runtime_dir), LEASE_DIR_MODE);
         assert_eq!(
@@ -11555,8 +11823,16 @@ mod tests {
             0o600
         );
         assert_eq!(mode(&runtime_dir.join(MANIFEST_FILENAME)), 0o600);
-        assert_eq!(mode(&lease.manifest.profile_dir), RUNTIME_DIR_MODE);
-        let hosts = lease.manifest.profile_dir.join("NativeMessagingHosts");
+        assert_eq!(
+            mode(&lease.manifest.as_ref().unwrap().profile_dir),
+            RUNTIME_DIR_MODE
+        );
+        let hosts = lease
+            .manifest
+            .as_ref()
+            .unwrap()
+            .profile_dir
+            .join("NativeMessagingHosts");
         assert_eq!(mode(&hosts), 0o755);
         assert_eq!(
             mode(&hosts.join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"))),
@@ -11581,6 +11857,8 @@ mod tests {
             .cdp_endpoint = Some(endpoint.to_string());
         let runtime_dir = launch.mgr.leases[&launch.lease_id]
             .manifest
+            .as_ref()
+            .unwrap()
             .runtime_dir
             .clone();
         let victim = launch._dir.path().join("victim");
@@ -11653,6 +11931,8 @@ mod tests {
             .cdp_endpoint = Some(endpoint.to_string());
         let file = launch.mgr.leases[&launch.lease_id]
             .manifest
+            .as_ref()
+            .unwrap()
             .runtime_dir
             .join("cdp-endpoint");
         assert!(!file.exists(), "not before the worker attached");

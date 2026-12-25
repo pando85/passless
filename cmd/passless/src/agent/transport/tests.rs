@@ -1,7 +1,8 @@
 //! Tests of the framed sign transport, the request parse and the response JSON.
 
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -19,8 +20,8 @@ use passless_core::config::SecurityConfig;
 use super::frame::{FrameError, MAX_FRAME_LEN, read_frame, write_frame};
 use super::webauthn::{self, Op, ParsedCeremony};
 use super::{
-    PeerUidSource, ReadinessRegistry, SignTransportServer, TransportOptions, build_version,
-    hold_result_from, wire_error_code,
+    BrowserSockets, MAX_BROWSER_CONNECTIONS, PeerUidSource, ReadinessRegistry, SignTransportServer,
+    TransportOptions, build_version, hold_result_from, wire_error_code,
 };
 
 use crate::agent::audit::AuditGate;
@@ -38,6 +39,7 @@ use crate::agent::sign::tests::sign_handler_tests::{
 use crate::agent::sign::{
     SignContext, SignContextRegistry, SignHandler, b64u_decode, b64u_encode, generate_bearer_token,
 };
+use crate::agent::slots::SlotFd;
 use crate::storage::CredentialStorage;
 
 use p256::ecdsa::signature::Verifier;
@@ -289,6 +291,7 @@ pub(crate) struct TestServer {
     pub sock: PathBuf,
     pub readiness: Arc<ReadinessRegistry>,
     pub limiter: Arc<RequestLimiter>,
+    browser_sockets: BrowserSockets,
     shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
     _dir: tempfile::TempDir,
@@ -336,11 +339,13 @@ impl TestServer {
         }
         let readiness = Arc::new(ReadinessRegistry::new());
         let limiter = RequestLimiter::new(limits);
+        let browser_sockets = server.browser_sockets();
         let handle = server.serve(registry, limiter.clone(), readiness.clone(), options);
         Self {
             sock,
             readiness,
             limiter,
+            browser_sockets,
             shutdown,
             handle: Some(handle),
             _dir: dir,
@@ -1848,6 +1853,93 @@ fn a_hello_from_the_same_uid_is_accepted_through_so_peercred() {
     let token = f.bearer_for_browser_uid(Some("lease"), Some(unsafe { libc::geteuid() }));
     let server = TestServer::start(f.registry.clone());
     server.connect().hello(&token);
+}
+
+#[test]
+fn the_socket_of_a_slot_is_for_its_own_browser() {
+    const SLOT: u32 = 70011;
+    let f = Fixture::new(true);
+    let server = TestServer::start_with_peer_uid(f.registry.clone(), Some(SLOT));
+    let own = f.bearer_for_browser_uid(Some("own"), Some(SLOT));
+    // The user alone must not be enough: say, the bearer of the slot's last session.
+    let foreign = f.bearer_for_browser_uid(Some("foreign"), Some(SLOT));
+    let other_user = f.bearer_for_browser_uid(Some("other"), Some(SLOT + 1));
+    let dir = tempfile::tempdir().unwrap();
+    let serve = |name: &str, bearer: &str| {
+        let path = dir.path().join(name);
+        let listener = SlotFd::for_test(UnixListener::bind(&path).unwrap().into());
+        let served = server.browser_sockets.serve(listener, bearer).unwrap();
+        (path, served)
+    };
+    let refused = |path: &Path, bearer: &str| {
+        let mut client = Client::connect(path);
+        assert_eq!(client.hello_with(bearer, true)["code"], "unauthorized");
+        assert!(client.closed());
+    };
+
+    let (path, served) = serve("own", &own);
+    refused(&path, &foreign);
+    let mut client = Client::connect(&path);
+    client.hello(&own);
+    client.request(1, "get", &get_body(b"in a slot"));
+    client.result();
+    assert_eq!(f.key_provider.sign_calls(), 1);
+    let (other_path, _other) = serve("other", &other_user);
+    refused(&other_path, &other_user);
+
+    // It has a few connections, and leaves the others alone.
+    let held: Vec<_> = (1..MAX_BROWSER_CONNECTIONS)
+        .map(|_| Client::connect(&path))
+        .collect();
+    let mut one_more = Client::connect(&path);
+    assert_eq!(one_more.next().unwrap()["code"], "busy");
+    server.connect().hello(&foreign);
+    drop(held);
+
+    // Nobody new, once the browser is gone.
+    drop(served);
+    let mut late = UnixStream::connect(&path);
+    if let Ok(late) = &mut late {
+        late.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        assert!(matches!(late.read(&mut [0]), Ok(0) | Err(_)));
+    }
+}
+
+#[test]
+fn a_slot_that_makes_accept_wait_does_not_stop_the_transport() {
+    let f = Fixture::new(false);
+    let server = TestServer::start(f.registry.clone());
+    let token = f.bearer(Some("lease"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let theirs = listener.try_clone().unwrap();
+    theirs.set_nonblocking(false).unwrap();
+    let listener = SlotFd::for_test(listener.into());
+    let served = server.browser_sockets.serve(listener, &token).unwrap();
+    // The slot takes connections itself, so that `poll` promises one that is gone.
+    let stop = Arc::new(AtomicBool::new(false));
+    let thief = thread::spawn({
+        let stop = stop.clone();
+        move || {
+            theirs.set_nonblocking(true).unwrap();
+            while !stop.load(Ordering::SeqCst) {
+                let _ = theirs.set_nonblocking(true);
+                let _ = theirs.accept();
+                let _ = theirs.set_nonblocking(false);
+            }
+        }
+    });
+    for _ in 0..50 {
+        let _ = UnixStream::connect(&path);
+    }
+    server.connect().hello(&token);
+    let begin = Instant::now();
+    drop(served);
+    assert!(begin.elapsed() < Duration::from_secs(1));
+    stop.store(true, Ordering::SeqCst);
+    // The listener is shut down, so `accept` returns.
+    thief.join().unwrap();
 }
 
 #[test]

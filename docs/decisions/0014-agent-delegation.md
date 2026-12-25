@@ -1172,6 +1172,10 @@ started. (Version 6 added the `headless` deny reason of an agents-only daemon.)
 *Amendment (schema version 10, CDP relay).* New kind `browser_cookies.read` (§4.3) with
 `principal_session_id_hash`, `profile_id`, `host` and `outcome` (`granted`, `refused` or `error`).
 
+*Amendment (schema version 11, browser slots; ADR 0015).* `browser_lease.launch` adds `slot_user`, the Unix
+user of the slot that the browser runs in, absent if it runs next to the daemon. `browser_lease.quarantine` adds the
+reason `slot_not_clean`.
+
 **Coalesced refusals** (final security review M2). Every record is fsynced, and a page can loop a
 refused request, so refusals are coalesced per `(session, RP ID, action, reason)` rather than
 written one for one. The first 16 of a key in a 60 second window are written in full, as above.

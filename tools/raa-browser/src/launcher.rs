@@ -21,7 +21,7 @@ use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use passless_core::slot::{self, FromSlot, PROTOCOL, Part, SlotFile, ToSlot};
+use passless_core::slot::{self, ALIVE_EVERY, FromSlot, PROTOCOL, Part, SlotFile, ToSlot};
 
 /// How long to wait before the next try to connect.
 const RETRY: Duration = Duration::from_secs(1);
@@ -29,6 +29,9 @@ const RETRY: Duration = Duration::from_secs(1);
 const START_WITHIN: Duration = Duration::from_secs(10);
 /// How long the daemon may take to read a message.
 const SEND_WITHIN: Duration = Duration::from_secs(10);
+/// How often to look how much the browser stored. The volume has a size, so nothing depends on seeing it
+/// at once.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 /// Limits of everything in the slot. The processes of one slot count together. The kernel counts
 /// threads, by user, over all containers of the host that have it.
@@ -67,6 +70,7 @@ pub fn run(socket: &Path) -> Result<(), String> {
         ended: Vec::new(),
         limits,
         leaving: false,
+        browser_limit: None,
     };
     slot.check_namespaces()?;
     let info = slot.volumes.info;
@@ -298,6 +302,8 @@ struct Slot {
     limits: Limits,
     /// It was told to stop during a session. There is no way back: it runs no other one.
     leaving: bool,
+    /// What `/browser` may hold, until it was over that once.
+    browser_limit: Option<u64>,
 }
 
 impl Slot {
@@ -315,8 +321,18 @@ impl Slot {
         };
         let mut greeted = false;
         let mut busy = false;
+        let mut alive = Instant::now();
         loop {
-            let ready = readable(&[self.signals.0.as_raw_fd(), daemon.as_raw_fd()], None);
+            let wait = match (greeted, self.browser_limit) {
+                (false, _) => None,
+                (true, None) => Some(ALIVE_EVERY.saturating_sub(alive.elapsed())),
+                (true, Some(_)) => Some(LOOK_EVERY),
+            };
+            let ready = readable(&[self.signals.0.as_raw_fd(), daemon.as_raw_fd()], wait);
+            if greeted && alive.elapsed() >= ALIVE_EVERY {
+                alive = Instant::now();
+                say(FromSlot::Alive, &[])?;
+            }
             while let Some(signal) = self.signals.take() {
                 match signal {
                     libc::SIGCHLD => self.ended.extend(processes::reap()),
@@ -336,6 +352,13 @@ impl Slot {
                         return Ok(End::Leave);
                     }
                 }
+            }
+            // Before `Exited`: a browser may end because there is no space left.
+            if let Some(limit) = self.browser_limit
+                && self.volumes.browser_used().is_ok_and(|used| used > limit)
+            {
+                self.browser_limit = None;
+                say(FromSlot::OverLimit, &[])?;
             }
             for message in self.exits() {
                 say(message, &[])?;
@@ -374,11 +397,17 @@ impl Slot {
                     args,
                     env,
                     files,
+                    limit,
                 } if greeted && self.pid(part).is_none() => {
                     busy = true;
                     match self.start(part, &args, &env, &files, fds) {
                         // Dropped right after: the daemon has the only copy.
-                        Ok(listener) => say(FromSlot::Started { part }, &[listener.as_fd()])?,
+                        Ok(listener) => {
+                            say(FromSlot::Started { part }, &[listener.as_fd()])?;
+                            if part == Part::Browser {
+                                self.browser_limit = limit;
+                            }
+                        }
                         Err(why) => {
                             log(format_args!("cannot start the {}: {why}", part_name(part)));
                             say(FromSlot::StartFailed { part, why }, &[])?;
@@ -416,6 +445,9 @@ impl Slot {
             for part in [Part::Server, Part::Browser] {
                 if *self.pid(part) == Some(ended.pid) {
                     *self.pid(part) = None;
+                    if part == Part::Browser {
+                        self.browser_limit = None;
+                    }
                     messages.push(FromSlot::Exited {
                         part,
                         code: ended.code,
@@ -433,6 +465,7 @@ impl Slot {
         self.ended.clear();
         self.server = None;
         self.browser = None;
+        self.browser_limit = None;
         let files = self.volumes.empty()?;
         if files >= MANY_FILES {
             log(format_args!("the session left {files} files"));

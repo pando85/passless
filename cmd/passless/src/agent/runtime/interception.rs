@@ -41,6 +41,7 @@ use log::{info, warn};
 
 use passless_core::agent::BrowserLeaseId;
 use passless_core::agent::protocol::{ErrorCode, ProtocolError, RecommendedAction};
+use passless_core::slot::SIGN_SOCKET;
 
 use super::AgentRuntime;
 use crate::agent::audit_events::{BrowserLeaseInterceptionBuilder, InterceptionAuditState};
@@ -76,6 +77,10 @@ impl AgentRuntime {
     /// daemon's UID, otherwise that UID's socket (`SignTransportServer::add_uid_socket`). An
     /// unavailable socket is a launch error with the reason.
     pub(super) fn sign_socket_for(&self, browser_uid: u32) -> Result<PathBuf, ProtocolError> {
+        if self.slots.is_some() {
+            // The slot's launcher makes it, and hands it over with the browser.
+            return Ok(PathBuf::from(SIGN_SOCKET));
+        }
         sign_socket_for(
             browser_uid,
             self.daemon_uid,

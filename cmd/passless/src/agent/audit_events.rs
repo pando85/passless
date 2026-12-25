@@ -50,9 +50,12 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 /// - 9: `browser_lease.revoke` gains the reason `profile_over_limit`.
 /// - 10 (ADR 0014 section 4.3, the CDP relay): new kind `browser_cookies.read`, written each time the
 ///   daemon is asked for the cookies of a site in a session's browser, before it answers.
+/// - 11 (browser slots): `browser_lease.launch` carries `slot_user`, the Unix user of the slot that the
+///   browser runs in, absent if it runs next to the daemon. `browser_lease.quarantine` gains the reason
+///   `slot_not_clean`: the slot was lost, or was not empty in time, and gets no session before it is.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 10;
+pub const AUDIT_SCHEMA_VERSION: u32 = 11;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -889,6 +892,7 @@ pub enum QuarantineReason {
     SymlinkEscape,
     PermissionDrift,
     ManifestTampered,
+    SlotNotClean,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1046,6 +1050,8 @@ pub struct BrowserLeaseLaunchMeta {
     profile_id: ProfileId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cdp_expose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slot_user: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2454,6 +2460,7 @@ pub struct BrowserLeaseLaunchBuilder {
     lease_id: BrowserLeaseId,
     profile_id: ProfileId,
     cdp_expose: Option<String>,
+    slot_user: Option<u32>,
 }
 
 impl BrowserLeaseLaunchBuilder {
@@ -2462,6 +2469,7 @@ impl BrowserLeaseLaunchBuilder {
             lease_id,
             profile_id,
             cdp_expose: None,
+            slot_user: None,
         }
     }
 
@@ -2470,10 +2478,16 @@ impl BrowserLeaseLaunchBuilder {
         self
     }
 
+    pub fn with_slot_user(mut self, user: Option<u32>) -> Self {
+        self.slot_user = user;
+        self
+    }
+
     pub fn build(self) -> AuditEvent {
         AuditEvent::new(AuditPayload::BrowserLeaseLaunch(BrowserLeaseLaunchMeta {
             lease_id: self.lease_id,
             profile_id: self.profile_id,
+            slot_user: self.slot_user,
             cdp_expose: self.cdp_expose,
         }))
     }
@@ -4296,9 +4310,8 @@ mod tests {
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
         assert_eq!(
-            AUDIT_SCHEMA_VERSION, 10,
-            "`browser_cookies.read` records who was given the cookies of a site (ADR 0014 section \
-             4.3)"
+            AUDIT_SCHEMA_VERSION, 11,
+            "a launch names the slot of its browser, and a slot can be in quarantine"
         );
     }
 

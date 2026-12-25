@@ -76,12 +76,13 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 10; readers accept every version
+Every record carries its schema version as `v`. This is version 11; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
 and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
 `headless` deny reason, version 7 `external_principal` and the `principal.launch` and
 `principal.exit` records, version 8 the `sync.*` records, version 9 the revocation reason
-`profile_over_limit`, version 10 `browser_cookies.read`.
+`profile_over_limit`, version 10 `browser_cookies.read`, version 11 `slot_user` and the quarantine reason
+`slot_not_clean`.
 
 ## External principal
 
@@ -206,6 +207,10 @@ either a record or part of a count. `suppressed` is null on every other record.
   session's state) or `error` (the browser did not answer). It holds no name or value of a cookie and no
   path. Cookies are handed out only after the record is written. In port mode the MCP wrapper reads them from the
   browser itself, so the daemon has no record of it.
+- Browsers in [slots](../raa/slots.md) (schema 11): `browser_lease.launch` has `slot_user`, the Unix user of the slot;
+  the field is absent if the browser runs next to the daemon. `browser_lease.quarantine` with the reason
+  `slot_not_clean` says that the daemon did not hear that the slot is empty. The daemon gives such a slot to nobody:
+  it can only come back as a new one, which its launcher has emptied.
 - Daemon: start, stop, degraded state and recovery, including the human backend kind.
 
 Request caps answered `busy` before a ceremony exists write no operation record.

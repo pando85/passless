@@ -44,6 +44,9 @@ The daemon's numbers, which the gateway asks for:
 | `passless_browser_starts_total` | | Browsers started |
 | `passless_browser_start_failures_total` | | Starts that failed: the browser did not run (the number above leaves it out), or was not ready in time |
 | `passless_browser_crashes_total` | | Browsers that exited by themselves |
+| `passless_browser_slots` | `state` | [Browser slots](slots.md) that are connected: `free`, `used` by a session, or `cleaning` after one. Always all three. This row and the next two are absent if browsers do not run in slots |
+| `passless_browser_slots_lost_total` | | Slots whose connection ended without notice: the container was killed, ran out of memory or does not answer. A slot that is stopped in the normal way does not count |
+| `passless_browser_slot_refusals_total` | | Browsers that did not start because no slot was free or connected |
 | `passless_audit_dropped_total` | | As above, for the daemon's audit |
 
 A daemon that is busy may answer late: after 2 seconds a reader gets its last

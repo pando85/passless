@@ -1195,6 +1195,7 @@ pub struct PrincipalLaunchedResponse {
 pub struct BrowserLaunchedResponse {
     pub lease_id: String,
     pub profile_id: String,
+    /// 0 if the browser runs in a slot, where it has no process here.
     pub pid: u32,
     pub start_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

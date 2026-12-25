@@ -12,13 +12,16 @@ decisions behind this are in the [V2 plan](../plans/raa-v2.md#v2-b-process-separ
 | Part | State |
 | --- | --- |
 | The launcher `raa-browser` and its protocol | This page |
-| The daemon's side: who may connect, and which slot is free | This page. No session uses it yet |
-| The browser in a slot, then the MCP server | Next |
+| The daemon's side: who may connect, and which slot is free | This page |
+| The browser in a slot | This page |
+| The MCP server in a slot | Next |
 | No network but a proxy that checks addresses | Before slots can be used |
 | Image, compose and chart | Last |
 
 - [What a slot is](#what-a-slot-is)
 - [A session in a slot](#a-session-in-a-slot)
+- [The browser](#the-browser)
+- [When there is no slot for a session](#when-there-is-no-slot-for-a-session)
 - [Which slot is free](#which-slot-is-free)
 - [Between the launcher and a program](#between-the-launcher-and-a-program)
 - [Nobody can pose as a launcher](#nobody-can-pose-as-a-launcher)
@@ -101,6 +104,7 @@ sequenceDiagram
 - **A program that asks to be traced** (`PTRACE_TRACEME`) gets the first process of its PID namespace as the tracer. It then only
   stops, and has not ended.
 - **No program has the launcher's log.** Its standard descriptors are the daemon's pipes, or `/dev/null` for the browser.
+- **`Alive`** comes from the launcher every second. It says that the launcher works, and nothing about the session.
 - **`StopBrowser`** ends only the browser, for a session whose browser is replaced. The MCP server and what it started go on.
 - **A message out of turn**, one that was cut or one with too many descriptors ends the connection, and with it the session.
 - **Killing reaches everything.** The launcher is PID 1 of its container, so one system call kills all other processes at once,
@@ -127,6 +131,97 @@ What a session could leave behind, and what happens to it:
 The messages are defined in `passless-core/src/slot.rs`, the launcher is in `tools/raa-browser`, and the daemon's side in
 `cmd/passless/src/agent/slots.rs`.
 
+## The browser
+
+With `agents.launcher_socket` set, every browser that an agent asks for runs in a slot. The daemon never starts one next to
+itself then, not even when no slot is there. Look at who talks to whom: the launcher only starts the browser, and the daemon
+then drives it through its own pipes.
+
+```mermaid
+sequenceDiagram
+    participant A as MCP server
+    participant D as passless daemon
+    participant L as raa-browser
+    participant B as Chromium and its extension
+
+    A->>D: ensure_browser
+    D->>D: take a slot, tie the session's bearer to the slot's user
+    D->>L: Start: files, command line, two pipes, limit
+    L->>B: start it
+    L->>D: Started, with the sign socket
+    B->>D: sign socket: hello with the bearer
+    Note over D,B: only now the session has a browser
+    D->>A: address of the CDP relay
+    A->>D: CDP
+    D->>B: what the filter lets through, by pipe
+    Note over D,B: the session ends
+    D->>D: cut the relay, revoke the bearer
+    D->>L: End
+    L->>D: Clean
+```
+
+- **It gets four files from the daemon**: the two of the extension that intercepts WebAuthn, the entry for its helper program, and the
+  settings of the profile. The extension holds the session's bearer. A browser that was taken over can read and change them, as it
+  can without slots, and gets no further than its own session with that.
+- **Of the daemon's environment it gets `PATH` and the language.** Its home is a directory in `/browser`.
+- **The sign socket of a slot takes one bearer from one user**: the bearer of the session in the slot, from the slot's user. The user
+  alone would not do, since the next session in the slot has the same one. It takes 8 connections at the most, so that no browser takes
+  those of the others.
+- **CDP, its filter, cookies for `passless_scrape` and the audit log are the same** as for a browser next to the daemon. The record of
+  the launch names the slot's user (`slot_user`).
+
+### How much it may store
+
+`agents.browser_profile_mib` holds in a slot too. The launcher counts, because the daemon cannot look into the volume: four times a second it asks the
+kernel how full `/browser` is. It does not walk through directories, so a session cannot slow it down. Over the
+limit it says `OverLimit` once, and the daemon ends the browser and tells the agent why.
+
+```mermaid
+flowchart LR
+    v[("/browser<br/>256 MiB")] -->|"statfs, 4 times a second"| l{"more than<br/>the limit?"}
+    l -->|"yes: OverLimit"| d["The daemon ends the browser,<br/>audit: profile_over_limit"]
+    l -->|"no"| v
+```
+
+A browser hangs when its disk is full and does not say so. So a sixteenth of the volume always stays free: with
+`browser_profile_mib` at 256 or more and a volume of 256 MiB, the limit is 240 MiB.
+
+### What does not go with slots
+
+The daemon does not start, and takes no changed configuration, with:
+
+| Setting | Why |
+| --- | --- |
+| `browser_cdp_expose = "port"` | The port would be in another container |
+| `browser_scope = "profile"` | A slot belongs to one session, and this shares a browser among several |
+
+A browser with a window (`headed`) is refused when an agent asks for it: a slot has no screen.
+
+## When there is no slot for a session
+
+```mermaid
+flowchart TB
+    a["A session asks for a browser"] --> f{"Is a slot free?"}
+    f -->|"yes"| s["Start it there"]
+    f -->|"no, but one is being cleaned,<br/>or the daemon just started"| w["Wait up to 2 s"] --> f2{"free now?"}
+    f2 -->|"yes"| s
+    f -->|"no"| b
+    f2 -->|"no"| b["busy: when to try again.<br/>Counted as a refusal"]
+    s --> l{"Slot lost<br/>while it starts?"}
+    l -->|"yes, the first time"| f
+    l -->|"yes, again"| e["Error"]
+    l -->|"no"| ok["The session has a browser"]
+```
+
+- **The agent is told when to ask again**: "no browser slot is free" comes with the minutes until the first browser is closed because its
+  time is over. It may be sooner, when a session closes its browser. "no browser slot is connected" is for the operator.
+- **A slot is lost** when its connection ends without `Leaving`, for example when its container is killed or runs out of memory, or when its
+  launcher says nothing for 10 seconds. The browser is recorded as crashed and the slot as not clean, and the
+  session gets a new browser in another slot when it next asks. No other session notices.
+- **There should be as many slots as `max_sessions` of the gateway.** With fewer, some sessions get no browser. The gateway counts them
+  30 seconds after it started, and logs a warning if the numbers differ.
+- **`passless_browser_slots`** and two counters show free, used and lost slots: see [metrics](metrics.md).
+
 ## Which slot is free
 
 The daemon keeps a table with one entry for each Unix user that is connected. Look at the way back from "in use" to "free":
@@ -148,12 +243,12 @@ stateDiagram-v2
     ending --> free: Clean
     greeting --> gone: refused, or 5 s pass
     free --> gone: the launcher stops, or the daemon mounted its volume
-    used --> gone: the session ends
+    used --> gone: the launcher ends, or is silent for 10 s
     ending --> gone: 60 s pass
     gone --> [*]
 ```
 
-- **The slot that is free the longest is taken first.** When none is free, the session is refused.
+- **The slot that is free the longest is taken first.** When none is free, see [above](#when-there-is-no-slot-for-a-session).
 - **No volume is shared.** `Hello` has the number of the file system of each volume. The daemon refuses a slot if it has one of them
   mounted itself, or if another slot has it. It looks again each time a session takes the slot.
 - **Each reason for a refusal is logged once**, though the launcher tries again every second.
@@ -282,6 +377,8 @@ All that a session can write to is memory with a hard size: a tmpfs for each of 
 | What happens | Then |
 | --- | --- |
 | The browser or the MCP server ends | The launcher tells the daemon |
+| The browser stores more than it may | The launcher tells the daemon, which ends the browser |
+| The launcher says nothing for 10 s | The daemon gives the slot up. If the launcher goes on, it finds the connection closed, kills the session and connects again |
 | `SIGTERM`, and the slot is free | It says `Leaving` and exits |
 | `SIGTERM` during a session | It says `Leaving`, the session goes on to its end, and the slot is not used again |
 | A second `SIGTERM`, or `SIGINT` | The session ends at once |

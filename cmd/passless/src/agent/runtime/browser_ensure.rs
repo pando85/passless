@@ -24,8 +24,8 @@ use crate::agent::audit_events::{
     BrowserCookiesReadBuilder, RevokeReason,
 };
 use crate::agent::browser::{
-    BrowserConfig, CdpError, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState, LeaseState,
-    await_interception,
+    BrowserConfig, CdpError, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState, LaunchError,
+    LeaseState, await_interception,
 };
 use crate::agent::capacity::descriptors_low;
 use crate::agent::cdp_owner::{check_client_process, check_client_user};
@@ -34,7 +34,9 @@ use crate::agent::cookies;
 use crate::agent::identity::ProcessIdentityDigest;
 use crate::agent::lock_order::{LockLevel, Tracked, lock};
 use crate::agent::profile_size::OVER_LIMIT;
+use crate::agent::session::AgentSession;
 use crate::agent::sign::BrowserLeaseActivation;
+use crate::agent::slots::{NO_FREE_SLOT, NO_SLOT_CONNECTED, NoSlot};
 use crate::storage::{CredentialFilter, CredentialStorage, for_each_readable, passed_over};
 
 const BROWSER_TTL: Duration = Duration::from_secs(3600);
@@ -145,6 +147,13 @@ impl AgentRuntime {
         let mode = profile_config.browser_cdp_expose.unwrap_or_default();
         gates::check_ensure_browser_mode(mode, direct_cdp, profile_config.browser_scope)?;
         self.report_browser_over_limit(profile, session_id)?;
+        if headed && self.slots.is_some() {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                "browsers run in slots here, which have no display: only headless ones work",
+                RecommendedAction::FixRequest,
+            ));
+        }
         let relayed = direct_cdp && mode == CdpExposeMode::Pipe;
         // The endpoint for this caller, of a lease that is in the bookkeeping.
         let endpoint_for_caller = |lease_id: &BrowserLeaseId, endpoint: Option<String>| {
@@ -317,7 +326,6 @@ impl AgentRuntime {
         // (ADR 0014 section 9).
         let session =
             self.new_bearer_session(profile_id, *process_digest.as_bytes(), profile_config);
-        session.bind_browser_uid(config.target_uid);
         session.bind_external_principal(external_principal);
         let registration_ctx =
             crate::agent::register::RegisterContext::new(profile_id.clone(), session.clone());
@@ -352,7 +360,7 @@ impl AgentRuntime {
             socket_path: sign_socket.to_string_lossy().into_owned(),
             bearer_token: bearer_token.clone(),
         };
-        let started = self.start_browser(&config, profile_id, external_principal, &metadata, &turn);
+        let started = self.start_browser(&config, profile_id, &session, &metadata, &turn);
         let lease_id = match started {
             Ok(id) => id,
             Err(e) => {
@@ -508,27 +516,72 @@ impl AgentRuntime {
         commit()
     }
 
-    /// Start a browser without any lock, audit it and hand it to the manager.
+    /// Start a browser without any lock, audit it and hand it to the manager. This alone decides where a
+    /// browser runs, and binds the bearer's `session` to its user before it starts.
     pub(super) fn start_browser(
         &self,
         config: &BrowserConfig,
         profile_id: &ProfileId,
-        external_principal: Option<&ExternalPrincipal>,
+        session: &AgentSession,
         metadata: &crate::agent::browser::AgentEndpointMetadata,
         turn: &LaunchTurn<'_>,
-    ) -> Result<BrowserLeaseId, crate::agent::browser::LaunchError> {
+    ) -> Result<BrowserLeaseId, LaunchError> {
         let launcher = self.manager().launcher();
-        let mut lease = launcher
-            .launch(config, profile_id.clone(), Some(metadata), &|| {
-                turn.is_cancelled() || self.shutdown.load(Ordering::Acquire)
-            })
-            .map_err(|e| e.or_no_space(&config.runtime_root))?;
+        let cancelled = || turn.is_cancelled() || self.shutdown.load(Ordering::Acquire);
+        let launched = match &self.slots {
+            Some(slots) => {
+                let start = || {
+                    let taken = slots
+                        .pool
+                        .wait_for_slot(&cancelled)
+                        .map_err(|why| no_slot(why, self.manager().next_expiry()))?;
+                    session.bind_browser_uid(taken.0.uid());
+                    launcher.launch_in_slot(
+                        taken,
+                        &slots.sockets,
+                        config,
+                        profile_id.clone(),
+                        metadata,
+                        &cancelled,
+                    )
+                };
+                match start() {
+                    Err(LaunchError::SlotLost(why)) => {
+                        log::warn!("profile '{profile_id}': {why}; trying another browser slot");
+                        start()
+                    }
+                    launched => launched,
+                }
+            }
+            None => {
+                session.bind_browser_uid(config.target_uid);
+                launcher
+                    .launch(config, profile_id.clone(), Some(metadata), &cancelled)
+                    .map_err(|e| e.or_no_space(&config.runtime_root))
+            }
+        };
+        let mut lease = launched?;
+        let external_principal = session.external_principal();
         lease.set_external_principal(external_principal);
-        self.audit_launch(&lease.id, profile_id, config, external_principal);
+        self.audit_launch(
+            &lease.id,
+            profile_id,
+            config,
+            lease.slot_user(),
+            external_principal,
+        );
         let lease_id = self.manager().adopt(lease);
         // Cancelled just before: the caller sees it at its next step, and closes the lease.
         turn.set_lease(&lease_id);
         Ok(lease_id)
+    }
+
+    /// `error` of a browser that did not get ready, as that of a full volume if it is one. A slot has its own.
+    pub(super) fn with_space(&self, error: LaunchError, config: &BrowserConfig) -> LaunchError {
+        match &self.slots {
+            Some(_) => error,
+            None => error.or_no_space(&config.runtime_root),
+        }
     }
 
     /// The state and the CDP channel of a lease that can still be used in `mode`.
@@ -724,7 +777,7 @@ impl AgentRuntime {
             INTERCEPTION_ATTACH_TIMEOUT,
         )
         .map_err(|e| {
-            let e = e.or_no_space(&config.runtime_root);
+            let e = self.with_space(e, config);
             log::warn!("browser launch for profile={profile_id} failed: {e}");
             ProtocolError::new(
                 ErrorCode::Internal,
@@ -930,6 +983,25 @@ pub(super) fn lease_cdp_access(
         browser_manager.lease_cdp_endpoint(lease_id).flatten(),
         browser_manager.lease_has_cdp_pipes(lease_id),
     )
+}
+
+/// Why a session gets no browser, and when it is worth asking again: `next_expiry` is how long the
+/// browser runs at most that ends first.
+fn no_slot(why: NoSlot, next_expiry: Option<Duration>) -> LaunchError {
+    LaunchError::NoSlot(match why {
+        NoSlot::Cancelled => return LaunchError::Cancelled,
+        NoSlot::NotConnected => format!(
+            "{NO_SLOT_CONNECTED}: the container of a slot may be starting, or it was refused, and the \
+             logs of both sides say why"
+        ),
+        NoSlot::InUse(count) => {
+            let minutes = next_expiry.map_or(1, |left| left.as_secs().div_ceil(60).max(1));
+            format!(
+                "{NO_FREE_SLOT}: all {count} are in use. One gets free when another session closes its \
+                 browser. Try again in {minutes} min"
+            )
+        }
+    })
 }
 
 fn session_ended() -> ProtocolError {

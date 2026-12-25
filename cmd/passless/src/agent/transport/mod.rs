@@ -32,12 +32,12 @@ pub(crate) mod tests;
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,7 @@ use super::capacity::{
 use super::lock_order::{self, LockLevel};
 use super::session::{MAX_CEREMONY_TIMEOUT, MIN_TRANSPORT_CEREMONY_TIMEOUT};
 use super::sign::{BearerEntry, SignContextRegistry, dom_exception_name};
+use super::slots::SlotFd;
 
 use crate::util::constant_time_eq;
 
@@ -101,6 +102,10 @@ pub(crate) fn transport_ceremony_deadline(timeout_ms: Option<u64>, received: Ins
         .clamp(MIN_TRANSPORT_CEREMONY_TIMEOUT, MAX_CEREMONY_TIMEOUT);
     received + timeout
 }
+
+/// How many connections the browser of one slot may have: its extension worker needs one, and a second
+/// one for a moment when it starts again.
+const MAX_BROWSER_CONNECTIONS: usize = 8;
 
 /// Timings of the transport. Tests shorten them.
 #[derive(Clone, Debug)]
@@ -190,6 +195,10 @@ pub type PeerUidSource = Arc<dyn Fn(&UnixStream) -> Option<u32> + Send + Sync>;
 
 /// The peer UID the kernel recorded when the peer connected.
 pub fn peer_uid_from_socket(stream: &UnixStream) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(peer) = super::slots::testing::peer() {
+        return Some(peer);
+    }
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -217,6 +226,101 @@ pub struct SignTransportServer {
     sign_dir: crate::agent::safe_fs::Dir,
     shutdown: Arc<AtomicBool>,
     peer_uid: PeerUidSource,
+    browser_sockets: BrowserSockets,
+}
+
+/// The sign sockets of the browsers that run in slots. Each slot has its own, which its launcher made and
+/// handed over, and browsers come and go while the transport serves.
+#[derive(Clone, Default)]
+pub struct BrowserSockets(Arc<OnceLock<Arc<Shared>>>);
+
+struct BrowserSocket {
+    listener: SlotFd,
+    /// The only one that is accepted here.
+    bearer: String,
+    closed: AtomicBool,
+    open_connections: AtomicUsize,
+    /// It was logged that somebody came with another one.
+    stranger_logged: AtomicBool,
+}
+
+/// Serves the socket of one browser as long as it exists.
+pub struct ServedSocket(Arc<BrowserSocket>);
+
+impl std::fmt::Debug for ServedSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServedSocket")
+    }
+}
+
+impl BrowserSockets {
+    /// Accept at `listener` the browser that has `bearer`. It has a thread of its own: the slot shares the
+    /// socket, so it can make `accept` wait whenever it likes.
+    pub fn serve(&self, listener: SlotFd, bearer: &str) -> std::io::Result<ServedSocket> {
+        let shared = self
+            .0
+            .get()
+            .cloned()
+            .ok_or_else(|| std::io::Error::other("the sign transport does not serve"))?;
+        let socket = Arc::new(BrowserSocket {
+            listener,
+            bearer: bearer.to_string(),
+            closed: AtomicBool::new(false),
+            open_connections: AtomicUsize::new(0),
+            stranger_logged: AtomicBool::new(false),
+        });
+        let served = ServedSocket(socket.clone());
+        thread::Builder::new()
+            .name("agent-sign-slot".to_string())
+            .spawn(move || {
+                while !socket.closed.load(Ordering::SeqCst) {
+                    match socket.accept() {
+                        Ok(Some(stream)) => shared.admit(stream, Some(socket.clone())),
+                        Ok(None) => {}
+                        Err(e) => {
+                            debug!("sign transport: the socket of a browser slot: {e}");
+                            // Such as no descriptor left.
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                }
+            })?;
+        Ok(served)
+    }
+}
+
+impl BrowserSocket {
+    fn accept(&self) -> std::io::Result<Option<UnixStream>> {
+        let mut poll = libc::pollfd {
+            fd: self.listener.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: a valid pollfd, and plain calls on an open descriptor. What `accept4` returns is new.
+        unsafe {
+            if libc::poll(&mut poll, 1, 200) != 1 {
+                return Ok(None);
+            }
+            match libc::accept4(
+                poll.fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            ) {
+                -1 => Err(std::io::Error::last_os_error()),
+                fd => Ok(Some(UnixStream::from(OwnedFd::from_raw_fd(fd)))),
+            }
+        }
+    }
+}
+
+impl Drop for ServedSocket {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::SeqCst);
+        // It may wait in `accept`.
+        // SAFETY: a plain call on an open descriptor.
+        unsafe { libc::shutdown(self.0.listener.as_fd().as_raw_fd(), libc::SHUT_RDWR) };
+    }
 }
 
 impl SignTransportServer {
@@ -242,7 +346,13 @@ impl SignTransportServer {
             socket_path,
             shutdown,
             peer_uid: Arc::new(peer_uid_from_socket),
+            browser_sockets: BrowserSockets::default(),
         })
+    }
+
+    /// Where to add the sockets of browsers that run in slots, also after [`Self::serve`].
+    pub fn browser_sockets(&self) -> BrowserSockets {
+        self.browser_sockets.clone()
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -336,6 +446,7 @@ impl SignTransportServer {
             next_connection: AtomicU64::new(1),
             open_connections: AtomicUsize::new(0),
         });
+        let _ = self.browser_sockets.0.set(shared.clone());
         thread::spawn(move || {
             for (listener, _) in &listeners {
                 listener.set_nonblocking(true).expect("set_nonblocking");
@@ -346,7 +457,7 @@ impl SignTransportServer {
                     match listener.accept() {
                         Ok((stream, _addr)) => {
                             idle = false;
-                            shared.admit(stream);
+                            shared.admit(stream, None);
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(e) => warn!("sign transport accept error: {}", e),
@@ -425,25 +536,42 @@ struct Shared {
 }
 
 impl Shared {
-    fn admit(self: &Arc<Self>, stream: UnixStream) {
+    /// `own`: the socket of a browser in a slot where it connected.
+    fn admit(self: &Arc<Self>, stream: UnixStream, own: Option<Arc<BrowserSocket>>) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_write_timeout(Some(self.options.write_timeout));
+        // One browser must not take the connections of all.
+        if let Some(own) = &own
+            && !try_increment(&own.open_connections, MAX_BROWSER_CONNECTIONS)
+        {
+            reject_connection(stream, "busy");
+            return;
+        }
+        let done = |own: &Option<Arc<BrowserSocket>>| {
+            if let Some(own) = own {
+                decrement(&own.open_connections);
+            }
+        };
         if descriptors_low()
             || !try_increment(&self.open_connections, self.limiter.max_connections())
         {
             self.limiter.note_overflow(BusyScope::Connections);
             reject_connection(stream, "busy");
+            done(&own);
             return;
         }
         let shared = self.clone();
+        let theirs = own.clone();
         let spawned = thread::Builder::new()
             .name("agent-sign-conn".to_string())
             .spawn(move || {
-                shared.serve_connection(stream);
+                shared.serve_connection(stream, theirs.as_deref());
                 decrement(&shared.open_connections);
+                done(&theirs);
             });
         if let Err(e) = spawned {
             decrement(&self.open_connections);
+            done(&own);
             warn!("sign transport: failed to spawn a connection thread: {}", e);
         }
     }
@@ -460,7 +588,7 @@ impl Shared {
     }
 
     /// The reader loop of one connection.
-    fn serve_connection(self: &Arc<Self>, stream: UnixStream) {
+    fn serve_connection(self: &Arc<Self>, stream: UnixStream, own: Option<&BrowserSocket>) {
         let (Ok(mut reader), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
             return;
         };
@@ -505,7 +633,7 @@ impl Shared {
             };
             let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
             let outcome = match (kind, peer.as_ref()) {
-                ("hello", None) => match self.first_hello(&connection, &frame, peer_uid) {
+                ("hello", None) => match self.first_hello(&connection, &frame, peer_uid, own) {
                     Ok(authenticated) => {
                         peer = Some(authenticated);
                         let _ = reader.set_read_timeout(Some(self.options.idle_read_timeout));
@@ -567,6 +695,7 @@ impl Shared {
         connection: &Arc<Connection>,
         frame: &Map<String, Value>,
         peer_uid: Option<u32>,
+        own: Option<&BrowserSocket>,
     ) -> Result<Peer, &'static str> {
         if frame.get("v").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
             return Err("protocol_version");
@@ -577,6 +706,17 @@ impl Shared {
             }
             _ => return Err("bad_request"),
         };
+        if let Some(own) =
+            own.filter(|own| !constant_time_eq(own.bearer.as_bytes(), bearer.as_bytes()))
+        {
+            if !own.stranger_logged.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "sign transport: hello refused, a browser slot (peer uid {peer_uid:?}) came \
+                     with a bearer that is not its own"
+                );
+            }
+            return Err("unauthorized");
+        }
         let state = hello_state(frame)?;
         let Some(entry) = self.registry.lookup_for_hello(&bearer) else {
             // A bearer revoked with its browser lease is refused like an unknown one, but the

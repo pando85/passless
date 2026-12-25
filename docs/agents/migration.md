@@ -107,6 +107,12 @@ tell your users:
   the cookies of a relayed browser. A reader that rejects unknown record kinds must accept it. See
   [Audit](audit.md#other-records).
 
+## Upgrading to browser slots
+
+- **The audit schema goes to version 11.** `browser_lease.launch` can have the field `slot_user`, and
+  `browser_lease.quarantine` the reason `slot_not_clean`. A reader that rejects unknown fields or reasons must accept
+  them. See [Audit](audit.md#other-records).
+
 ## From a plain Playwright MCP
 
 Before agent mode, an MCP client started its own browser (`npx @playwright/mcp`, `pnpm dlx

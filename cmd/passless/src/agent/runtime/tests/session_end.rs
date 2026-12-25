@@ -257,8 +257,6 @@ fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedI
 
 fn end_and_compare(case: &Case, dir: &std::path::Path) {
     let (runtime, ids) = runtime_with_a_session(dir);
-    let launcher_socket = dir.join("slots/launcher.sock");
-    assert!(launcher_socket.exists());
     let read = || super::super::super::audit::test_support::read_audit_events(&dir.join("audit"));
     let before = read().len();
     (case.end)(&runtime, &ids);
@@ -287,7 +285,6 @@ fn end_and_compare(case: &Case, dir: &std::path::Path) {
     }
     assert_eq!(records, expected, "{}", case.name);
     runtime.shutdown();
-    assert!(!launcher_socket.exists());
 }
 
 #[test]
@@ -300,6 +297,11 @@ fn a_group_has_a_name_or_a_number() {
 /// Run the test `name` again, with `case`, in a process of its own: a runtime has the runtime directory
 /// of its process. [`own_process`] tells it both. The error is its output.
 pub(super) fn in_own_process(name: &str, case: &str) -> Result<(), String> {
+    in_own_process_with(name, case, "")
+}
+
+/// [`in_own_process`] with more settings of `[agents]`, in which `{root}` is its directory.
+pub(super) fn in_own_process_with(name: &str, case: &str, agents: &str) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -316,7 +318,7 @@ pub(super) fn in_own_process(name: &str, case: &str) -> Result<(), String> {
 enabled = true
 audit_path = "{root}/audit"
 state_dir = "{root}/state"
-launcher_socket = "{root}/slots/launcher.sock"
+{more}
 
 [agents.profiles.one]
 mode = "same-user"
@@ -329,10 +331,11 @@ register = "deny"
 "#,
         root = root.display(),
         user = user.trim(),
+        more = agents.replace("{root}", &root.display().to_string()),
     );
     std::fs::write(root.join("config.toml"), config).unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--nocapture"])
+        .args([name, "--exact", "--nocapture", "--include-ignored"])
         .env(CHILD, case)
         .env("XDG_RUNTIME_DIR", &root)
         .output()

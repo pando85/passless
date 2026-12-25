@@ -336,6 +336,9 @@ policies and DNS over HTTPS were not looked at separately, since the namespace m
 ## How V2-B and V2-C are built
 
 Each PR leaves master usable; they are released together.
+Step 3.3 comes in four parts: launcher, daemon, browser in the slot, MCP server in the slot. With the first three, a slot
+still has the network of its container, and the MCP server still runs next to the daemon. So the last two are released only
+together and after 3.4, and until then the daemon logs that the setting is unfinished.
 
 | PR | What | Tests |
 |---|---|---|
