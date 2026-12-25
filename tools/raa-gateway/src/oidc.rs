@@ -1375,8 +1375,67 @@ mod tests {
                 .unwrap_err()
                 .contains("two issuers")
         );
+        // Only the first of them would ever be asked.
+        let mut twice = settings();
+        twice.name = "other".into();
+        let error = Oidc::new(vec![settings(), twice]).unwrap_err();
+        assert!(error.contains("is listed twice"), "{error}");
         assert!(check_url("http://127.0.0.1:1/x").is_ok());
         assert!(check_url("http://localhost.example/x").is_err());
+    }
+
+    /// Whoever answers in the provider's place must not choose the keys.
+    #[test]
+    fn keys_come_only_from_the_provider_that_is_configured() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let keys = format!("{issuer}/keys");
+        let answers = [
+            json!({ "issuer": "https://other.example", "jwks_uri": keys }),
+            json!({ "issuer": format!("{issuer}/"), "jwks_uri": keys }),
+            json!({ "issuer": issuer, "jwks_uri": "http://other.example/keys" }),
+            json!({ "issuer": issuer, "jwks_uri": keys }),
+            json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k",
+                "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+                "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0" }] }),
+        ];
+        let server = std::thread::spawn(move || {
+            answers.map(|answer| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let request = lines.next().unwrap().unwrap();
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                let body = answer.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                request.split(' ').nth(1).unwrap().to_string()
+            })
+        });
+        let settings: IssuerSettings = toml::from_str(&format!(
+            "name = \"idp\"\nissuer = \"{issuer}\"\naudiences = [\"raa\"]\n"
+        ))
+        .unwrap();
+        for expected in [
+            "is for issuer 'https://other.example'",
+            "is for issuer",
+            "http://other.example/keys must be an https URL",
+        ] {
+            let error = fetch_keys(&settings).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(fetch_keys(&settings).unwrap().keys.len(), 1);
+        let discovery = "/.well-known/openid-configuration";
+        assert_eq!(
+            server.join().unwrap(),
+            [discovery, discovery, discovery, discovery, "/keys"]
+        );
     }
 
     #[test]
