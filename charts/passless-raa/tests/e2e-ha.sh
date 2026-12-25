@@ -127,7 +127,7 @@ expect_in_log "$lost" "the time to drain is over: ending 2 sessions"
 expect_in_log "$lost" '"outcome":"gateway_shutdown"'
 [ "$took" -ge "$drain_timeout" ]
 # The pod was not killed: the daemon had the time to write the end of its audit.
-wait_for_line "$work/$lost.log" "daemon.stop" | cut -c1-200
+wait_for_line "$work/$lost.log" 'daemon\.stop' | cut -c1-200
 [ "$took" -lt $((drain_timeout + 45)) ]
 
 say "the daemon dies while its pod drains"
@@ -135,12 +135,14 @@ k rollout status deploy/passless-raa --timeout=2m >/dev/null
 lose_a_pod crash
 wait_for_line "$work/drive.log" "^kill it now" >/dev/null
 # shellcheck disable=SC2016 # expanded in the pod
-k exec "$lost" -c raa -- sh -c '
+stop_container "$lost" '
 	for process in /proc/[0-9]*; do
 		if tr "\0" " " <"$process/cmdline" | grep -q "^passless --agents-only"; then kill -9 "${process#/proc/}"; fi
 	done'
 until_lost
 expect_in_log "$lost" "the daemon exited; stopping the gateway at once"
+# It was killed: a daemon that ends in order writes that in its audit, as above.
+[ "$(grep -c 'daemon\.stop' "$work/$lost.log")" = 0 ]
 [ "$took" -lt $((drain_timeout - 10)) ]
 
 say "back to one pod without peers"
@@ -164,7 +166,7 @@ k get deploy passless-raa -o jsonpath='{.spec.strategy.type}{"\n"}'
 
 say "the same signal to a pod that Kubernetes is not stopping only starts its container again"
 left=$(pods name)
-k exec "$left" -c raa -- sh -c 'kill -INT 1'
+stop_container "$left" 'kill -INT 1'
 k wait --for=jsonpath='{.status.containerStatuses[0].restartCount}'=1 "pod/$left" --timeout=60s >/dev/null
 k wait --for=condition=Ready "pod/$left" --timeout=60s >/dev/null
 [ "$(pods name)" = "$left" ]

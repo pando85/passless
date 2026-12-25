@@ -68,6 +68,14 @@ expect_in_log() {
 	fi
 }
 
+# stop_container POD COMMAND: runs a shell command in the container that makes it stop. If it stops before the shell has
+# ended, the shell is killed with it (137). What follows has to show that the command did its work.
+stop_container() {
+	local result=0
+	k exec "$1" -c raa -- sh -c "$2" || result=$?
+	[ "$result" = 0 ] || [ "$result" = 137 ]
+}
+
 # work_during COMMAND...: an agent works through the Service while the command runs.
 work_during() {
 	local working
