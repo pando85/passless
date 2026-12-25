@@ -188,6 +188,7 @@ sequenceDiagram
 | What happens | The copy at the server |
 | --- | --- |
 | You delete the passkey through passless | Deleted. Without network or login: as soon as both are back |
+| You delete it while an earlier sending has no answer yet, for example after a lost connection | Deleted, and once more 90 seconds after the sending, as that can still arrive after the first deletion. A `passless sync now` or a logout waits for it |
 | You take its site off the list | Deleted after the restart. If that is more than half of your copies, only after you confirm it |
 | Its file is missing | Kept, until you confirm |
 | You delete a passkey that cannot be opened, for example because its file is damaged | Kept, until you confirm: it may be the last good one |

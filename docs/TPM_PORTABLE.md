@@ -329,7 +329,7 @@ flowchart TD
 
 #### After a migration with an older version
 
-v0.35.0 and older versions also migrated while Passless was running. A sign-in at that moment could
+v0.35.1 and older versions also migrated while Passless was running. A sign-in at that moment could
 write the old record again, and the command reported the passkey as migrated all the same. It is not
 lost: the old record still has its key. To check and repair it:
 
@@ -354,15 +354,12 @@ coexist on the same TPM.
 
 ### Agent-mode portable storage
 
-Agent TPM profiles accept a `portable = true` flag in the agent configuration. When enabled, the
-agent factory builds the portable storage adapter with `TpmCredentialKeyProvider` and portable PIN
-storage. The flag defaults to `false` (legacy device-local behavior). This is an acceptable
-breaking change because the agent configuration was unreleased at the time of introduction.
+An agent profile with a TPM store of its own can use portable keys too, with `portable = true` in its storage. The default is
+`false`: keys of this TPM only.
 
 ```toml
-[agent.profiles.my-tpm]
-backend-type = "tpm"
-tpm-portable = true
+[agents.profiles.my-agent.storage.tpm]
+portable = true
 ```
 
 ### On-disk layout

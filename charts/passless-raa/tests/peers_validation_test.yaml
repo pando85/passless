@@ -1,0 +1,54 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+suite: test refused values of pods that work together
+release: {name: passless-raa, namespace: raa}
+values: [values/peers.yaml]
+templates: [templates/configmap.yaml]
+tests:
+  - it: Refuses several pods that do not know each other
+    set: {peers.enabled: false}
+    asserts: [{failedTemplate: {errorPattern: "more than one replica needs peers.enabled"}}]
+  - it: Refuses passkeys on a volume
+    set: {vault.enabled: false}
+    asserts: [{failedTemplate: {errorPattern: "peers.enabled needs vault.enabled"}}]
+  - it: Refuses a password store
+    set: {vault.enabled: false, pass: {enabled: true, gitUrl: "git@git.example:me/store.git", existingSecret: store}}
+    asserts: [{failedTemplate: {errorPattern: "peers.enabled needs vault.enabled"}}]
+  - it: Refuses them also for one pod
+    set: {replicaCount: 1, vault.enabled: false}
+    asserts: [{failedTemplate: {errorPattern: "peers.enabled needs vault.enabled"}}]
+  - it: Refuses a volume that the pods would share
+    set: {persistence.enabled: true}
+    asserts: [{failedTemplate: {errorPattern: "needs persistence.enabled=false"}}]
+  - it: Refuses a ConfigMap that it cannot check
+    set: {existingConfigMap: mine}
+    asserts: [{failedTemplate: {errorPattern: "cannot be used with existingConfigMap"}}]
+  - it: Needs a certificate, and says for which name
+    set: {peers.tls.existingSecret: ""}
+    asserts: [{failedTemplate: {errorPattern: "peers.tls.existingSecret is required.* DNS name passless-raa-peers.raa.svc"}}]
+  - it: Refuses the certificate that clients see
+    set: {gateway.tls.existingSecret: raa-peers}
+    asserts: [{failedTemplate: {errorPattern: "from a CA of their own"}}]
+  - it: Needs a key for the session IDs
+    set: {peers.handleKey.existingSecret: ""}
+    asserts: [{failedTemplate: {errorPattern: "peers.handleKey.existingSecret is required"}}]
+  - it: Refuses the same key twice
+    set: {peers.handleKey.previousKey: handle-key}
+    asserts: [{failedTemplate: {errorPattern: "names the other key"}}]
+  - it: Refuses a second way to set what the grace period follows
+    set: {env: [{name: RAA_GATEWAY_DRAIN_TIMEOUT, value: "7200"}]}
+    asserts: [{failedTemplate: {errorPattern: "the chart sets RAA_GATEWAY_DRAIN_TIMEOUT itself"}}]
+  - it: Refuses a time to stop that it cannot see
+    set: {env: [{name: RAA_GATEWAY_SHUTDOWN_GRACE, valueFrom: {configMapKeyRef: {name: a, key: b}}}]}
+    asserts: [{failedTemplate: {errorPattern: "needs a value here and not valueFrom"}}]
+  - it: Says what is missing also without the maps
+    set: {peers.tls: null, peers.handleKey: null}
+    asserts: [{failedTemplate: {errorPattern: "peers.tls.existingSecret is required"}}]
+  - it: Refuses no pods
+    set: {replicaCount: 0}
+    asserts: [{failedTemplate: {errorPattern: "replicaCount"}}]
+  - it: Refuses to drain for longer than a day
+    set: {peers.drainTimeout: 86401}
+    asserts: [{failedTemplate: {errorPattern: "drainTimeout"}}]
+  - it: Refuses a budget that lets no node drain
+    set: {podDisruptionBudget.maxUnavailable: 0}
+    asserts: [{failedTemplate: {errorPattern: "maxUnavailable"}}]

@@ -1,0 +1,37 @@
+{{- if include "passless-raa.peers" . }}
+# How the pods find each other. Only those that are ready: one that starts or stops takes no new sessions, and the
+# session ID itself names the pod that has the session.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "passless-raa.peersName" . }}
+  labels:
+    {{- include "passless-raa.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  # The pod's own address, by which the others know it, may be of either family.
+  ipFamilyPolicy: PreferDualStack
+  selector:
+    {{- include "passless-raa.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: peers
+      port: 8443
+      targetPort: peers
+      protocol: TCP
+{{- if gt (include "passless-raa.replicas" . | int) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "passless-raa.fullname" . }}
+  labels:
+    {{- include "passless-raa.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ (.Values.podDisruptionBudget).maxUnavailable | default 1 }}
+  # Pods that are not ready have nothing to lose, and must not hold up a node drain.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "passless-raa.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- end }}

@@ -592,20 +592,16 @@ sequenceDiagram
   ([how to cut it at once](oidc.md#removing-a-user)).
 - **Kubernetes must wait for it:** `terminationGracePeriodSeconds` has to be 45 seconds more than `drain_timeout`, or it kills
   the pod and all sessions in it.
-- **With only one gateway nothing drains.** While it drained, nobody could sign in. It gives open requests 10 seconds and then
-  ends all sessions.
+- **A gateway without peers does not drain.** While it drained, nobody could sign in. It gives open requests 10 seconds and
+  then ends all sessions.
 - **If the passless daemon dies,** the gateway beside it ends all sessions at once, also during a drain: without the daemon no
   browser works.
 
 Exact order and times: [stopping](../../tools/raa-gateway/README.md#stopping).
 
-### Not there yet
-
-**The Helm chart runs exactly one pod** and does not set up the certificates and the key. An update replaces the pod, and
-there is no gateway in between, so it still interrupts the agents.
-
-Settings and exact behaviour: [raa-gateway](../../tools/raa-gateway/README.md#several-gateways). What is planned:
-[RAA V2](../plans/raa-v2.md).
+The [Helm chart](../../charts/passless-raa/README.md) sets this up with `peers`. How many pods to take, what users notice,
+and what to do when something is wrong: [high availability](high-availability.md). Settings and exact behaviour:
+[raa-gateway](../../tools/raa-gateway/README.md#several-gateways).
 
 ## TLS inside the cluster
 
@@ -668,6 +664,8 @@ host or the cluster can read all that the container can.
 | Private key of a passkey, opened | The daemon's memory, for one signature | Not. Kept out of swap and core dumps where the system allows it | The daemon |
 | Access tokens | In each request, and in memory while they are used | TLS up to the proxy, then plain HTTP to port 8080, unless that [has a certificate](#tls-inside-the-cluster) | The proxy, the MCP gateway, raa-gateway. For users with Vault also the daemon and Vault |
 | Key of the gateway's own certificate | A file, if [turned on](#tls-inside-the-cluster). With the chart from a Secret | Not | The gateway, and the container's user, who can pose as the gateway with it until the certificate ends |
+| Key of the certificate [between gateways](#several-gateways) | A file, if there are several. With the chart from a Secret | Not | The gateway, and the container's user, who can pose as a gateway to the others with it |
+| Key for the session IDs, with several gateways | The container's environment, from a Secret. The gateway wipes it after the start | Not | The gateway, and the container's user |
 | Static tokens | `/data/tokens.toml` | Only their SHA-256 is stored | Nobody can read the token itself |
 | Vault token | The daemon's memory, 15 minutes at most | Not | The daemon |
 | Cookies of websites | The browser's profile below `/run/passless`, in memory, until the session ends | Not | The browser and its MCP server. Firecrawl during a fetch. The agent has no tool to read them |
@@ -752,6 +750,8 @@ flowchart TB
 - **Write rules.** A user without any may sign in at every site where they have a passkey
   ([above](#a-sign-in-with-a-passkey)). That is the chart's default. Restrict it if a store also holds passkeys that are not
   for agents.
+- **Several pods** can do this together. An update then cuts no session that is in use, and a lost pod takes only its own
+  sessions with it: [high availability](high-availability.md).
 - **Users share the pod.** Each has their own profile, passkeys and browsers, but no process boundary between them. Share it
   only between people who trust each other.
 - **Without an MCP gateway**, agents can come through an ingress with static tokens or access tokens that they got
@@ -771,6 +771,7 @@ flowchart TB
    has `register: allow`, sign in again in a new session, and find both in the [audit](security.md#the-audit-trail).
 6. **Optional:** let users [send their own passkeys](sync-server.md), instead of registering new ones for agents.
 7. **Add the others,** and turn on [metrics](metrics.md) and the collection of the audit.
+8. **Several pods,** if you need them: [high availability](high-availability.md#from-one-pod-to-several).
 
 ## What an agent can and cannot get at
 

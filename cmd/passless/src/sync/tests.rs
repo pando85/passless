@@ -56,6 +56,11 @@ struct Server {
     down: bool,
     /// Do what is asked, but do not answer.
     mute: bool,
+    /// Nothing answers a sending, and the copy is stored later: a gateway goes on after the connection broke,
+    /// and another one gets the next request.
+    late: bool,
+    /// The copies that are still to be stored, with their names.
+    on_the_way: Vec<(String, String)>,
     refuse: Option<SyncError>,
     /// Answers nothing but this.
     stop: Option<Stop>,
@@ -197,6 +202,15 @@ impl Remote for Link {
     fn put(&mut self, id: &str, record: SyncRecordV1) -> Result<(), Failure> {
         let sealed_at = record.sealed_at();
         let name = record.into_credential(decode_id(id).unwrap()).user.name;
+        {
+            let mut server = self.server.lock().unwrap();
+            if server.late {
+                std::thread::sleep(server.slow);
+                let copy = (id.to_string(), name.unwrap());
+                server.on_the_way.push(copy);
+                return Err(Failure::Later(None));
+            }
+        }
         self.change("PUT", id, |server| {
             server.sealed_at = sealed_at;
             server.unmarked.remove(id);
@@ -340,8 +354,13 @@ impl Pc {
     /// Stop at once, and start again. Events that the thread did not take are lost.
     fn restart(&mut self) {
         let (backend, open, home) = (&self.backend, &self.open, &self.home);
+        // The engine starts with the real clock, which is behind the one of the test.
+        let behind = self.now.saturating_duration_since(Instant::now());
         (self.store, self.events, self.engine) =
             Self::start(backend, open, home, &self.config, &self.link);
+        for until in self.engine.late.values_mut() {
+            *until += behind;
+        }
     }
 
     fn list(&mut self, sites: &[&str]) {
@@ -507,6 +526,14 @@ impl World {
         self.server().copies.get(&key(id)).cloned()
     }
 
+    /// The copies that were on the way are stored now.
+    fn arrive(&self) {
+        let mut server = self.server();
+        let copies = std::mem::take(&mut server.on_the_way);
+        assert!(!copies.is_empty());
+        server.copies.extend(copies);
+    }
+
     /// The requests since the last call.
     fn log(&self) -> Vec<(usize, &'static str, String)> {
         let mut server = self.server();
@@ -610,6 +637,127 @@ fn a_deletion_after_a_lost_answer_deletes_the_copy() {
     assert!(pc.item(1).is_none());
 }
 
+/// A sending that found no answer can still arrive, after the deletion that followed it.
+#[test]
+fn a_copy_that_arrives_after_its_deletion_is_deleted_too() {
+    #[derive(Debug, PartialEq)]
+    enum Between {
+        Nothing,
+        RestartBeforeDeletion,
+        Restart,
+        /// The next sending worked.
+        Sent,
+        RestartAfterDeletion,
+    }
+    use Between::*;
+    for between in [
+        Nothing,
+        RestartBeforeDeletion,
+        Restart,
+        Sent,
+        RestartAfterDeletion,
+    ] {
+        let world = World::new();
+        let mut pc = world.pc(0);
+        world.server().late = true;
+        pc.write(&passkey(1, LISTED));
+        pc.run(Duration::from_secs(4));
+        assert_eq!(world.server().on_the_way.len(), 1);
+        world.server().late = false;
+        if between == Sent {
+            pc.run(Duration::from_secs(10));
+            assert_eq!(world.log(), [(0, "PUT", key(1))]);
+        }
+        if between == RestartBeforeDeletion {
+            pc.restart();
+        }
+        pc.delete(1);
+        pc.take_events();
+        if between == Restart {
+            pc.restart();
+        }
+        pc.run(Duration::from_secs(10));
+        // It does not wait for that.
+        assert_eq!(world.log(), [(0, "DELETE", key(1))], "{between:?}");
+        world.arrive();
+        if between == RestartAfterDeletion {
+            pc.restart();
+        }
+        pc.run(engine::LATE_COPY + Duration::from_secs(5));
+        assert!(world.copies().is_empty(), "{between:?}");
+        assert!(pc.item(1).is_none());
+        assert!(pc.engine.notices.is_empty(), "{:?}", pc.engine.notices);
+        world.log();
+        pc.run(DAY);
+        assert!(world.log().is_empty(), "it is over");
+    }
+}
+
+#[test]
+fn a_slow_sending_can_be_late_for_longer() {
+    let world = World::new();
+    let mut pc = world.pc(0);
+    let slow = Duration::from_millis(60);
+    {
+        let mut server = world.server();
+        (server.late, server.slow) = (true, slow);
+    }
+    pc.write(&passkey(1, LISTED));
+    pc.take_events();
+    for _ in 0..50 {
+        pc.now = pc.engine.due(pc.now).max(pc.now);
+        pc.engine.work(pc.now, CLOCK);
+        if !pc.engine.late.is_empty() {
+            break;
+        }
+    }
+    assert!(pc.engine.late[&key(1)] >= pc.now + slow + engine::LATE_COPY);
+}
+
+#[test]
+fn a_passkey_that_is_back_before_its_second_deletion_is_sent() {
+    let world = World::new();
+    let mut pc = world.pc(0);
+    world.server().late = true;
+    pc.write(&passkey(1, LISTED));
+    pc.run(Duration::from_secs(4));
+    world.server().late = false;
+    pc.delete(1);
+    pc.run(Duration::from_secs(10));
+    pc.write(&passkey(1, LISTED));
+    pc.run(DAY);
+    assert_eq!(world.log(), [(0, "DELETE", key(1)), (0, "PUT", key(1))]);
+    assert_eq!(pc.status(1), Some(Status::Sent));
+}
+
+#[test]
+fn a_logout_deletes_a_copy_that_arrives_late() {
+    let world = World::new();
+    let mut pc = world.synced(2);
+    world.server().late = true;
+    pc.rename(1, "bob");
+    pc.run(Duration::from_secs(4));
+    world.server().late = false;
+    let action = Action::Logout {
+        delete_copies: true,
+    };
+    pc.engine.take_request(
+        Request {
+            id: "1".to_string(),
+            action,
+        },
+        pc.now,
+    );
+    pc.run(Duration::from_secs(10));
+    assert!(world.copies().is_empty());
+    assert!(pc.engine.state.leaving);
+    world.arrive();
+    pc.run(engine::LATE_COPY + Duration::from_secs(5));
+    assert!(world.copies().is_empty());
+    assert_eq!(world.log().len(), 3, "each once, and the late one again");
+    assert!(!pc.engine.state.leaving);
+}
+
 #[test]
 fn a_change_taken_back_after_a_lost_answer_is_sent() {
     let world = World::new();
@@ -655,7 +803,8 @@ fn a_deletion_is_sent_although_the_list_lacks_the_copy() {
         (server.down, server.unlisted) = (false, [key(1)].into());
     }
     pc.run(MINUTE * 20);
-    assert_eq!(world.log(), [(0, "DELETE", key(1))]);
+    // Twice, as a sending could be on its way before the restart.
+    assert_eq!(world.log(), [1, 1].map(|id| (0, "DELETE", key(id))));
     assert_eq!(pc.item(1), None);
 
     // The same for a site that is taken off the list.
@@ -672,7 +821,7 @@ fn a_deletion_is_sent_although_the_list_lacks_the_copy() {
     assert_eq!(pc.item(4).unwrap().mark, Some(Mark::Deleted));
     world.server().unlisted = [key(4)].into();
     pc.run(DAY);
-    assert_eq!(world.log(), [(0, "DELETE", key(4))]);
+    assert_eq!(world.log(), [4, 4].map(|id| (0, "DELETE", key(id))));
 }
 
 /// The mark is older than the file: a crash during a restore, or a file from Git.
@@ -2054,9 +2203,11 @@ fn a_logout_leaves_the_copies_or_deletes_them_across_a_restart() {
     pc.write(&passkey(5, LISTED));
     pc.restart();
     pc.write(&passkey(6, LISTED));
-    pc.run(MINUTE);
-    // Of the new ones nothing was sent, so there is nothing to delete.
-    assert_eq!(world.log(), [(0, "DELETE", key(2)), (0, "DELETE", key(3))]);
+    pc.run(engine::LATE_COPY + Duration::from_secs(5));
+    // Of the new ones nothing was sent, so there is nothing to delete. The others could be on their way
+    // before the restart.
+    let deletions = [2, 3, 2, 3].map(|id| (0, "DELETE", key(id)));
+    assert_eq!(world.log(), deletions);
     assert_eq!(world.copies(), [key(4)].into());
     assert_eq!(pc.engine.notices, [Notice::NotDeleted(1)]);
     assert!(pc.link.pins.lock().unwrap().is_none());

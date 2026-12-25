@@ -185,10 +185,25 @@ networkPolicy:
           protocol: TCP
 ```
 
+## Space and memory for the browsers
+
+Each session is a browser. What websites store in it, and its cache, are in a volume in memory that all browsers of the pod share:
+
+| Value | Default | |
+| --- | --- | --- |
+| `gateway.maxSessions` | 8 | Browsers at the same time |
+| `passless.browserProfileMib` | 128 | MiB that each may take there. One that takes more is ended, and its agent is told why |
+| `runSize` | empty | Size of the volume. Empty: the limit above for each session, and for at least eight |
+| `resources.limits.memory` | none | For the whole pod, with this volume in it. We suggest 8Gi for eight sessions |
+
+If your agents use a site that keeps a lot offline, such as a map or a mail program, raise `browserProfileMib`. The volume then grows
+with it, unless `runSize` is set. [What the limit does, and what not](https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-space-of-a-browser),
+with a diagram.
+
 ## Exposing it
 
 The gateway speaks plain HTTP, unless it has a [certificate](#tls-inside-the-cluster). Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
-`ingress` or `httpRoute`. Its sessions are long-lived: set the proxy's read timeout [above the longest call](../../docs/raa/clients.md#behind-agentgateway), such as 5 minutes.
+`ingress` or `httpRoute`. Its sessions are long-lived: set the proxy's read timeout [above the longest call](https://github.com/pando85/passless/blob/master/docs/raa/clients.md#behind-agentgateway), such as 5 minutes.
 
 With static tokens, also set `gateway.trustedProxies` to the proxy's addresses. Otherwise the gateway sees all
 clients as one, and one client's wrong tokens make all of them wait.
@@ -226,6 +241,29 @@ gateway:
 - The Secret must exist before the pod starts. Metrics stay plain HTTP.
 - With `existingConfigMap` too, turn it on with this value and not in `gateway.toml`: the probes and the Service follow it.
 
+## Several pods, and updates that cut no session
+
+By default there is one pod, and an update ends its sessions. With `peers`, pods work together: a new one starts first, and
+the old one lets its sessions finish, for up to 10 minutes. It needs `oidc` with passkeys in Vault, a certificate for
+the DNS name `<name>-peers.<namespace>.svc`, and a random key:
+
+```yaml
+replicaCount: 2                           # 1 is enough if only updates matter
+peers:
+  enabled: true
+  tls: {existingSecret: raa-peers}        # tls.crt, tls.key, ca.crt
+  handleKey: {existingSecret: raa-handles}  # handle-key, from `openssl rand -base64 32`
+persistence: {enabled: false}
+audit: {stdout: true}
+networkPolicy: {enabled: true}
+```
+
+**If the release runs already,** upgrade with `replicaCount: 1` first, and raise it in a second upgrade: otherwise agents
+get 404 again and again until all pods are ready.
+
+[High availability](https://github.com/pando85/passless/blob/master/docs/raa/high-availability.md) has the certificate,
+the sizes (**an update needs room for twice the pods**), what users notice, and troubleshooting.
+
 ## Security
 
 - **Chromium's sandbox** needs a user namespace, which the `RuntimeDefault` seccomp profile forbids. The
@@ -257,8 +295,6 @@ gateway:
   and need no token; with the network policy, `metricsFrom` says who reads them (nobody, if only `from` is set)
   ([details](https://github.com/pando85/passless/blob/master/docs/raa/metrics.md)).
 
-There is always one pod: it holds the browser sessions, which end when it is replaced.
-
 The pod is ready once its daemon answers and it has fetched the identity provider's keys. If it stays unready
 (`helm install --wait` times out), its log says what is missing: with `oidc` and no static token, usually a
 provider it cannot reach. A later outage of the provider, or of Vault, does not make it unready.
@@ -279,7 +315,8 @@ cosign verify ghcr.io/pando85/helm-charts/passless-raa:<version> \
 ## Upgrading
 
 The chart and the image have the same version. If you set `image.tag`, change it with the chart: an image up to
-0.32 has no `/readyz`, so with this chart its pod never becomes ready. Read the
+0.32 has no `/readyz`, so with this chart its pod never becomes ready, and with `peers` one that is older than the
+chart may end all sessions at each update instead of draining. Read the
 [release notes](https://github.com/pando85/passless/releases) first.
 
 ```bash
@@ -287,8 +324,11 @@ helm upgrade passless-raa oci://ghcr.io/pando85/helm-charts/passless-raa -n pass
 ```
 
 To rotate the encryption key, add the new one to the Secret, point `encryption.key` to it and
-`encryption.previousKey` to the old one, and upgrade. Keep the old one: a passkey that is still under a removed key
-cannot be opened, until you set that key again. The other passkeys work.
+`encryption.previousKey` to the old one, and upgrade. With `peers` this takes
+[two steps](https://github.com/pando85/passless/blob/master/docs/raa/high-availability.md#changes-in-two-steps).
+Keep the old key until every passkey has been encrypted again:
+[how to see that](https://github.com/pando85/passless/blob/master/docs/raa/vault.md#changing-the-encryption-key).
+A passkey that is still under a removed key cannot be opened, until you set that key again. The other passkeys work.
 
 ## Uninstallation
 

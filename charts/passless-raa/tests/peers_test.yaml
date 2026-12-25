@@ -1,0 +1,186 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/helm-unittest/helm-unittest/main/schema/helm-testsuite.json
+suite: test pods that work together
+release: {name: passless-raa, namespace: raa}
+values: [values/peers.yaml]
+templates: [templates/deployment.yaml, templates/configmap.yaml, templates/peers.yaml, templates/networkpolicy.yaml, templates/service.yaml]
+tests:
+  - it: Starts a new pod before an old one stops
+    template: templates/deployment.yaml
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+      - equal: {path: spec.strategy, value: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}}
+  - it: Gives one pod the same
+    template: templates/deployment.yaml
+    set: {replicaCount: 1}
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: spec.strategy.type, value: RollingUpdate}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 645}
+      # As with several, or else a change of replicaCount would replace the pods.
+      - exists: {path: spec.template.spec.topologySpreadConstraints}
+  - it: Changes nothing without peers
+    templates: [templates/deployment.yaml, templates/peers.yaml, templates/networkpolicy.yaml]
+    set: {replicaCount: 1, peers.enabled: false}
+    asserts:
+      - template: templates/deployment.yaml
+        equal: {path: spec.strategy, value: {type: Recreate}}
+      - template: templates/deployment.yaml
+        equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 45}
+      - template: templates/deployment.yaml
+        notExists: {path: spec.template.spec.topologySpreadConstraints}
+      - template: templates/deployment.yaml
+        notContains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_PEER_ADDRESS}, any: true}
+      - template: templates/deployment.yaml
+        notContains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_HANDLE_KEY}, any: true}
+      - template: templates/deployment.yaml
+        lengthEqual: {path: 'spec.template.spec.containers[0].ports', count: 1}
+      - template: templates/deployment.yaml
+        notContains: {path: spec.template.spec.volumes, content: {name: peers}, any: true}
+      - template: templates/peers.yaml
+        hasDocuments: {count: 0}
+      - template: templates/networkpolicy.yaml
+        lengthEqual: {path: spec.ingress, count: 1}
+      - template: templates/networkpolicy.yaml
+        lengthEqual: {path: spec.egress, count: 2}
+  - it: Takes the values of a release that did not have the option
+    template: templates/deployment.yaml
+    set: {replicaCount: null, peers: null, podDisruptionBudget: null}
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: spec.strategy.type, value: Recreate}
+  - it: Tells each pod its address, the name of all and their files
+    template: templates/deployment.yaml
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_PEER_ADDRESS, valueFrom: {fieldRef: {fieldPath: status.podIP}}}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_PEER_SERVICE, value: passless-raa-peers.raa.svc}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_PEER_CERT, value: /etc/raa-gateway-peers/tls.crt}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_PEER_KEY, value: /etc/raa-gateway-peers/tls.key}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_PEER_CA, value: /etc/raa-gateway-peers/ca.crt}}
+      # Without a subPath, which would not follow a renewal.
+      - contains: {path: 'spec.template.spec.containers[0].volumeMounts', content: {name: peers, mountPath: /etc/raa-gateway-peers, readOnly: true}}
+      - contains: {path: spec.template.spec.volumes, content: {name: peers, secret: {secretName: raa-peers, defaultMode: 0440}}}
+      - contains: {path: 'spec.template.spec.containers[0].ports', content: {name: peers, containerPort: 8443, protocol: TCP}}
+  - it: Reads the key of the session IDs from the Secret only
+    template: templates/deployment.yaml
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_HANDLE_KEY, valueFrom: {secretKeyRef: {name: raa-handles, key: handle-key}}}}
+      - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_HANDLE_PREVIOUS_KEY}, any: true}
+  - it: Accepts a second key while it is changed
+    template: templates/deployment.yaml
+    set: {peers.handleKey.previousKey: handle-key-2}
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_HANDLE_PREVIOUS_KEY, valueFrom: {secretKeyRef: {name: raa-handles, key: handle-key-2}}}}
+  - it: Kills a pod only after its sessions had their time
+    template: templates/deployment.yaml
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_DRAIN_TIMEOUT, value: "600"}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_DRAIN_IDLE, value: "300"}}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 645}
+  - it: Follows another time to drain
+    template: templates/deployment.yaml
+    set: {peers.drainTimeout: 86400}
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_DRAIN_TIMEOUT, value: "86400"}}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 86445}
+  - it: Adds what a longer shutdown_grace takes
+    template: templates/deployment.yaml
+    set: {env: [{name: RAA_GATEWAY_SHUTDOWN_GRACE, value: "20"}]}
+    asserts:
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 675}
+  - it: Does not take away for a shorter one, nor for a short grace period
+    template: templates/deployment.yaml
+    set: {terminationGracePeriodSeconds: 10, env: [{name: RAA_GATEWAY_SHUTDOWN_GRACE, value: "2"}]}
+    asserts:
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 645}
+  - it: Adds the time to drain to a longer grace period
+    template: templates/deployment.yaml
+    set: {terminationGracePeriodSeconds: 90, peers.drainTimeout: 0}
+    asserts:
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 90}
+  - it: Has its defaults also with the values of a chart without them
+    template: templates/deployment.yaml
+    set: {peers.drainTimeout: null, peers.drainIdle: null, peers.handleKey.key: null, peers.handleKey.previousKey: null}
+    asserts:
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 645}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_DRAIN_TIMEOUT, value: "600"}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_DRAIN_IDLE, value: "300"}}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: RAA_GATEWAY_HANDLE_KEY, valueFrom: {secretKeyRef: {name: raa-handles, key: handle-key}}}
+  - it: Can end all sessions at once
+    template: templates/deployment.yaml
+    set: {peers.drainTimeout: 0}
+    asserts:
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 45}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_DRAIN_TIMEOUT, value: "0"}}
+  - it: Spreads the pods of one version over the nodes
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints
+          value:
+            - topologyKey: kubernetes.io/hostname
+              maxSkew: 1
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector: {matchLabels: {app.kubernetes.io/name: passless-raa, app.kubernetes.io/instance: passless-raa, app.kubernetes.io/component: gateway}}
+              matchLabelKeys: [pod-template-hash]
+  - it: Spreads them as asked
+    template: templates/deployment.yaml
+    set: {topologySpreadConstraints: [{topologyKey: zone, maxSkew: 1, whenUnsatisfiable: DoNotSchedule}]}
+    asserts:
+      - equal: {path: spec.template.spec.topologySpreadConstraints, value: [{topologyKey: zone, maxSkew: 1, whenUnsatisfiable: DoNotSchedule}]}
+  - it: Lists the pods that are ready, of either address family
+    template: templates/peers.yaml
+    documentIndex: 0
+    asserts:
+      - isKind: {of: Service}
+      - equal: {path: metadata.name, value: passless-raa-peers}
+      - equal: {path: spec.clusterIP, value: None}
+      - equal: {path: spec.ipFamilyPolicy, value: PreferDualStack}
+      - notExists: {path: spec.publishNotReadyAddresses}
+      - equal: {path: spec.ports, value: [{name: peers, port: 8443, targetPort: peers, protocol: TCP}]}
+  - it: Has the name of that Service everywhere, also a long one
+    templates: [templates/peers.yaml, templates/deployment.yaml]
+    set: {fullnameOverride: a-name-that-is-as-long-as-a-name-can-be-in-kubernetes-abcdefghi, replicaCount: 1}
+    asserts:
+      - template: templates/peers.yaml
+        equal: {path: metadata.name, value: a-name-that-is-as-long-as-a-name-can-be-in-kubernetes-abc-peers}
+      - template: templates/deployment.yaml
+        contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_PEER_SERVICE, value: a-name-that-is-as-long-as-a-name-can-be-in-kubernetes-abc-peers.raa.svc}}
+  - it: Lets a node drain stop one pod at a time
+    template: templates/peers.yaml
+    documentIndex: 1
+    asserts:
+      - isKind: {of: PodDisruptionBudget}
+      - equal: {path: spec.maxUnavailable, value: 1}
+      - equal: {path: spec.unhealthyPodEvictionPolicy, value: AlwaysAllow}
+      - equal: {path: spec.selector.matchLabels, value: {app.kubernetes.io/name: passless-raa, app.kubernetes.io/instance: passless-raa, app.kubernetes.io/component: gateway}}
+  - it: Lets it stop more if asked
+    template: templates/peers.yaml
+    documentIndex: 1
+    set: {podDisruptionBudget.maxUnavailable: 50%}
+    asserts:
+      - equal: {path: spec.maxUnavailable, value: 50%}
+  - it: Does not hold up a node drain for the only pod
+    template: templates/peers.yaml
+    set: {replicaCount: 1}
+    asserts: [{hasDocuments: {count: 1}}]
+  - it: Lets only the pods of the release reach each other
+    template: templates/networkpolicy.yaml
+    asserts:
+      - lengthEqual: {path: spec.ingress, count: 2}
+      - equal: {path: 'spec.ingress[0].ports', value: [{port: http, protocol: TCP}]}
+      - equal:
+          path: spec.ingress[1]
+          value:
+            ports: [{port: peers, protocol: TCP}]
+            from: [{podSelector: {matchLabels: {app.kubernetes.io/name: passless-raa, app.kubernetes.io/instance: passless-raa, app.kubernetes.io/component: gateway}}}]
+      - equal:
+          path: spec.egress[0]
+          value:
+            to: [{podSelector: {matchLabels: {app.kubernetes.io/name: passless-raa, app.kubernetes.io/instance: passless-raa, app.kubernetes.io/component: gateway}}}]
+            ports: [{port: 8443, protocol: TCP}]
+  - it: Keeps the pods' port out of the Service that agents reach
+    template: templates/service.yaml
+    asserts:
+      - lengthEqual: {path: spec.ports, count: 1}
