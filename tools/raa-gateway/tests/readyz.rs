@@ -14,7 +14,7 @@ use raa_gateway::drain::Drain;
 use raa_gateway::handle::Handles;
 use raa_gateway::navigation::LOOKUPS;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
-use raa_gateway::server::{ServeConfig, serve};
+use raa_gateway::server::{REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::TokenFile;
 use socket2::{Domain, SockAddr, Socket, Type};
@@ -167,6 +167,8 @@ impl Gateway {
             server: McpServer::Playwright,
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
+            replace_after: REPLACE_AFTER,
+            start_limit: START_LIMIT,
             max_sessions: 1,
             connections: Limits::new(64),
             lookups: LOOKUPS,

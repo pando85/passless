@@ -60,6 +60,27 @@ impl McpServer {
         }
     }
 
+    /// Whether a call of `tool` changes nothing in the browser, so that it can be repeated.
+    pub fn is_read_only(self, tool: &str) -> bool {
+        let tools: &[&str] = match self {
+            Self::Playwright => &[
+                "browser_snapshot",
+                "browser_take_screenshot",
+                "browser_wait_for",
+                "passless_list_accounts",
+                "passless_scrape",
+            ],
+            Self::ChromeDevtools => &["list_pages", "take_screenshot", "take_snapshot", "wait_for"],
+        };
+        tools.contains(&tool)
+    }
+
+    /// Whether `tool` answers in JSON and leaves the browser alone. Its result stays as it is.
+    pub fn answers_in_json(self, tool: &str) -> bool {
+        self == Self::Playwright
+            && matches!(tool, "passless_list_accounts" | "passless_request_access")
+    }
+
     /// Arguments refused on allowed tools: `(tool, argument)`.
     pub fn denied_arguments(self) -> &'static [(&'static str, &'static str)] {
         match self {
@@ -457,6 +478,17 @@ pub fn shorten(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_tools_are_allowed_ones() {
+        for server in McpServer::ALL {
+            let tools = server.default_tools().iter();
+            let read_only = tools.filter(|tool| server.is_read_only(tool)).count();
+            assert_eq!(read_only, 4);
+        }
+        assert!(!McpServer::Playwright.is_read_only("browser_click"));
+        assert!(!McpServer::ChromeDevtools.is_read_only("browser_snapshot"));
+    }
 
     fn tools_list() -> Value {
         json!({

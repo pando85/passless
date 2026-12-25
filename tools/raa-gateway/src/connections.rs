@@ -65,6 +65,9 @@ const REQUEST_FILES: usize = 2;
 const PATIENCE: Duration = Duration::from_millis(250);
 /// How long the requests under way when the gateway stops may still take to arrive.
 const LAST_REQUESTS: Duration = Duration::from_secs(1);
+/// What a connection reads at once, about: a head that is much larger gets 431. A large body fills it, and it stays
+/// until the answer.
+pub const BUFFER: usize = 64 * 1024;
 /// What still comes of a request that is answered is read up to here: the largest one that is accepted.
 const MAX_THROWN_AWAY: usize = 4 * 1024 * 1024;
 
@@ -529,6 +532,7 @@ async fn serve_request(
     let served = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(head)
+        .max_buf_size(BUFFER)
         .keep_alive(false)
         .serve_connection(TokioIo::new(stream), service)
         .await;

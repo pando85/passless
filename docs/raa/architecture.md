@@ -15,6 +15,7 @@ To set RAA up, start with the [overview of the guides](README.md). RAA is **expe
 - [A sign-in with a passkey](#a-sign-in-with-a-passkey)
 - [Reading a signed-in page with Firecrawl](#reading-a-signed-in-page-with-firecrawl)
 - [The end of a session](#the-end-of-a-session)
+- [How an agent names its browser](#how-an-agent-names-its-browser)
 - [Several gateways](#several-gateways)
 - [TLS inside the cluster](#tls-inside-the-cluster)
 - [Where the data is](#where-the-data-is)
@@ -403,15 +404,109 @@ sequenceDiagram
   was idle for longest.
 - **The next request** for an ended session gets 404, and the client starts a new one, with an empty browser. The agent
   must sign in again. [Which clients do that by themselves](clients.md#when-a-session-ends-under-a-running-client).
+  The first browser result in every new session says so, since the client does not tell the agent.
+- **Newer clients have no sessions.** Their agents open browsers and name them: [next section](#how-an-agent-names-its-browser).
 - **The daemon's limit is another one.** After `max_session_ttl` it closes the browser too, but the MCP session goes on: the
   next browser tool call gets a new, empty browser.
 - **A cookie outlives the session** if somebody copied it, because the site does not know that the browser is gone.
+
+## How an agent names its browser
+
+MCP has two kinds of revisions, and clients choose. Up to 2025-11-25, the client opens a session with `initialize`,
+and names it in a header of each request: one session, one browser. Since 2026-07-28 there are no sessions, and each request
+stands for itself. raa-gateway serves both at `/mcp`. The diagram shows how it tells them apart. Look at the last
+row: behind the gateway everything is the same, so rules, limits and audit are too.
+
+```mermaid
+flowchart TD
+    R["request at /mcp<br/>origin and token are checked"] --> I{"initialize?"}
+    I -- yes --> Old["older revisions:<br/>the client opens a session"]
+    I -- no --> V{"header or _meta says<br/>2026-07-28 or later?"}
+    V -- no --> Head["older revisions:<br/>Mcp-Session-Id names the session"]
+    V -- yes --> C{"header and body<br/>say the same?"}
+    C -- no --> E["400"]
+    C -- yes --> New["2026-07-28:<br/>the argument 'browser' names the session"]
+    Old --> S["session: one MCP browser server, one browser"]
+    Head --> S
+    New --> S
+```
+
+Without sessions, the agent itself opens a browser and names it in every call. The gateway adds what is needed for that:
+a tool, `passless_open_browser`, and a required argument, `browser`, for all other tools. Look at the two calls
+at the end: the one for a browser that is gone gets an answer that the agent can read, and act on.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant C as MCP client
+    participant G as raa-gateway
+    participant W as MCP browser server
+
+    C->>G: server/discover
+    G-->>C: 2026-07-28 and older, tools
+    C->>G: tools/list
+    opt the first time since the gateway started
+        G->>W: start one, read its tools, end it
+    end
+    G-->>C: passless_open_browser, and the tools with 'browser'
+    A->>G: passless_open_browser
+    G->>W: start one, initialize
+    G-->>A: the handle of the browser
+    A->>G: browser_navigate, browser = handle
+    G->>G: is it this user's browser? Is the tool allowed?
+    G->>W: browser_navigate, without 'browser'
+    W-->>G: result
+    G-->>A: result
+    Note over G,W: idle for 15 minutes: the browser ends
+    A->>G: browser_click, browser = handle
+    G-->>A: tool error: it has ended, open another one
+```
+
+- **The handle is a name, not a credential.** It is in the agent's conversation, and may be in a page. Every call also
+  needs the user's token, and another user's handle is answered like one that never existed.
+- **Without a handle nothing is guessed**, even if the user has only one browser: two agents of a user would click in
+  each other's pages.
+- **Several agents** of one user each open their own browser. If one gives its handle to another, their calls take turns.
+- **At the limit** (`max_sessions_per_token`) a new browser takes the place of one that nobody used for 5 minutes, the
+  longest idle first. If there is none, the agent is told so. It decides when to open a browser, so it must not end what
+  another agent works with. The replacement above, at any idle time, is only between sessions of the older revisions.
+- **A browser cannot be closed by the agent.** It ends after `idle_timeout`, as the tool's description says.
+- **A call that the user cancels** is dropped if it still waits for its turn. One that has started is completed.
+- **A call whose answer is lost** may be sent again by the client: this revision demands it. The gateway sees that the client
+  was gone when the call ended, and refuses the repetition, as the diagram below shows.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant C as MCP client
+    participant P as Proxy
+    participant G as raa-gateway
+    participant W as MCP browser server
+
+    A->>C: click
+    C->>P: click
+    P->>G: click
+    G->>W: click
+    P--xC: the proxy gives up
+    W-->>G: done
+    G->>G: nobody waits for this: remember the call
+    C->>P: the same click again
+    P->>G: the same click again
+    G-->>A: tool error: it was carried out, look at the page
+    A->>G: browser_snapshot
+```
+
+  It remembers such a call as a hash, until the agent was told or has gone on: another call that comes more than 10 seconds later
+  means that. Calls that only look, such as `browser_snapshot`, are carried out again. If the proxy goes on waiting after the client has left, the gateway cannot see that.
+
+Exact behaviour: [raa-gateway](../../tools/raa-gateway/README.md#clients-without-sessions).
 
 ## Several gateways
 
 Every session lives in one container, with its browser. raa-gateway can work with others behind one address, so that a
 second one takes new sessions when the first is gone. In the diagram, the proxy sends a request to a gateway that
 does not have the session. Look at the hop between the two: the session ID names the owner, and the owner checks the token again.
+In calls of clients without sessions, the argument `browser` takes the place of the session ID.
 
 ```mermaid
 sequenceDiagram
@@ -429,7 +524,7 @@ sequenceDiagram
         G2-->>G1: result
         G1-->>A: result
     else the owner cannot be reached
-        G1-->>A: 404, the client starts a new session
+        G1-->>A: 404, the client starts a new session<br/>(without sessions: tool error, the agent opens a browser)
     else it breaks off during the call
         G1-->>A: result unknown, not sent again
     end
@@ -488,6 +583,8 @@ sequenceDiagram
 - **An agent that takes longer, or pauses** for `drain_idle` (5 minutes) between two calls, loses its browser, as with any
   [end of a session](#the-end-of-a-session): it gets a new one, and must sign in again. Longer times avoid that, but every
   update may then take as long.
+- **For [clients without sessions](#how-an-agent-names-its-browser)** the same holds: the handle of a browser names the old
+  pod. Once the browser has ended, the agent is told to open a new one.
 - **During the drain both pods run,** each with browsers of its own. The cluster needs the memory for both.
 - **The old pod keeps its configuration.** A user who was removed in the update keeps their session until the old pod is gone
   ([how to cut it at once](oidc.md#removing-a-user)).

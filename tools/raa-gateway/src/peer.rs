@@ -91,6 +91,8 @@ const KEEPALIVE: [Duration; 3] = [
 
 /// For [`Peers::reach`].
 pub const DEFAULT_REACH: Duration = Duration::from_secs(15);
+/// As [`crate::connections::BUFFER`], for the head of a client and what the peer that sends it on adds.
+pub const BUFFER: usize = crate::connections::BUFFER + 8 * 1024;
 /// No certificate is followed further than this: 100 years.
 const MAX_VALIDITY: u64 = 100 * 365 * 24 * 60 * 60;
 
@@ -442,6 +444,7 @@ async fn serve_connection(
     let served = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(RECEIVE_LIMIT)
+        .max_buf_size(BUFFER)
         .keep_alive(false)
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
         .await;

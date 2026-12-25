@@ -188,7 +188,7 @@ networkPolicy:
 ## Exposing it
 
 The gateway speaks plain HTTP, unless it has a [certificate](#tls-inside-the-cluster). Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
-`ingress` or `httpRoute`. Its sessions are long-lived: raise the proxy's read timeout above a minute.
+`ingress` or `httpRoute`. Its sessions are long-lived: set the proxy's read timeout [above the longest call](../../docs/raa/clients.md#behind-agentgateway), such as 5 minutes.
 
 With static tokens, also set `gateway.trustedProxies` to the proxy's addresses. Otherwise the gateway sees all
 clients as one, and one client's wrong tokens make all of them wait.

@@ -33,7 +33,7 @@ idle_timeout = 900
 
 # Live sessions per token, or per user with OIDC: an agent and its subagents can each have one. Over it,
 # a new session replaces the one idle the longest. Each session is one browser; the profile's
-# max_concurrent_sessions (passless config) applies too.
+# max_concurrent_sessions (passless config) must be at least one higher.
 max_sessions_per_token = 4
 
 # Live sessions of all tokens together (over it: 503). Each is a Chromium of a few hundred MB in
