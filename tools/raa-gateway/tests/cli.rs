@@ -1,5 +1,9 @@
 //! Tests of the `raa-gateway` executable itself (the HTTP behaviour is in `gateway.rs`).
 
+mod common;
+
+use common::write_script;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -473,18 +477,15 @@ fn serve_refuses_a_missing_or_weak_handle_key() {
 /// environment of the gateway and its wrappers.
 #[test]
 fn handles_and_their_key_do_not_leak() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
-    std::fs::write(
-        path("passless"),
+    write_script(
+        &path("passless"),
         "#!/bin/sh\nenv > \"${0%/*}/env-$2\"\n[ \"$2\" = mcp ] || exit 1\nread -r line\n\
          echo 'not JSON'\n\
          echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}'\n\
          read -r line\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(path("passless"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let created = gateway()
         .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
         .arg(path("tokens.toml"))
@@ -821,18 +822,15 @@ fn sync_settings_survive_print_config_and_serve_warns_of_a_shared_store() {
 /// connects.
 #[test]
 fn token_create_warns_about_an_unknown_profile() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let passless = dir.path().join("passless");
-    std::fs::write(
+    write_script(
         &passless,
         "#!/bin/sh\n[ \"$*\" = 'agent-admin profile list' ] || exit 1\n\
          echo '{\"version\":1,\"status\":\"ok\",\"data\":{\"total\":2,\"profiles\":[\
          {\"profile_id\":\"alice\",\"enabled\":true,\"mode\":\"same-user\"},\
          {\"profile_id\":\"old\",\"enabled\":false,\"mode\":\"same-user\"}]}}'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&passless, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let create = |profile: &str, passless: &std::path::Path| {
         let output = Command::new(BIN)
             .args([
