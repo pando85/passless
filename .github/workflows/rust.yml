@@ -57,6 +57,32 @@ jobs:
       - name: Run cargo clippy
         run: cargo clippy --all-features -- --deny warnings
 
+  msrv:
+    name: Oldest supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Update apt
+        run: sudo apt update
+
+      - name: Install udev and tss2 for TPM support
+        run: sudo apt-get install -y libudev-dev libtss2-dev
+
+      - name: Install the toolchain of rust-version in Cargo.toml
+        shell: bash
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          rustup override set "$version"
+
+      - name: Check what `make install` builds
+        run: cargo check --locked -p passless-rs --features agent,sync
+
+      - name: Check all crates with all features
+        run: cargo check --locked --workspace --all-features
+
   agent-validation:
     name: Agent validation (deterministic)
     runs-on: ubuntu-26.04
@@ -505,7 +531,7 @@ jobs:
   # (Renovate keeps the digests and the version comments current).
   raa-image-build:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [fmt, clippy, agent-validation, agent-e2e, agent-fuzz, build, raa-image, raa-image-arm64]
+    needs: [fmt, clippy, msrv, agent-validation, agent-e2e, agent-fuzz, build, raa-image, raa-image-arm64]
     strategy:
       fail-fast: true
       matrix:

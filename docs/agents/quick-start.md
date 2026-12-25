@@ -36,7 +36,7 @@ touching the keyboard. About five minutes. Everything below is for the user daem
 - A passkey for the site, already stored in Passless: see below.
 
 ```bash
-cargo install --path cmd/passless --features agent   # passless and sign-proxy
+cargo install --locked --path cmd/passless --features agent   # passless and sign-proxy
 ```
 
 `cargo install` puts `passless` and `sign-proxy` in `~/.cargo/bin`; keep them in the same directory.
