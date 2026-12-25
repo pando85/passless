@@ -107,14 +107,14 @@ cargo run -- --backend-type pass
 cargo run -- --backend-type local --local-path /tmp/passless
 cargo run -- --backend-type tpm --tpm-tcti "device:/dev/tpmrm0"
 
-# With swtpm (software TPM for testing)
-cargo run -- --backend-type tpm --tpm-tcti "swtpm:path=$HOME/.local/run/swtpm-sock"
+# With swtpm (software TPM for testing), over TCP: a Unix socket (`swtpm:path=...`) does not work
+cargo run -- --backend-type tpm --tpm-tcti "swtpm:host=localhost,port=2321"
 ```
 
 **TPM Backend Setup:**
-For detailed TPM and swtpm setup instructions, see:
-- `docs/TPM_SETUP.md` - Comprehensive TPM setup guide
-- `docs/SWTPM_QUICK_START.md` - Quick swtpm reference
+For TPM and swtpm setup instructions, see:
+- `docs/TPM_PORTABLE.md` - Portable TPM backend, and swtpm for testing
+- `docs/TPM_DEVICE_BOUND.md` - Device-bound keys in the TPM
 
 ## Architecture
 
@@ -170,7 +170,7 @@ For detailed TPM and swtpm setup instructions, see:
 - `SecurityConfig`: Memory locking, core dump prevention
 - CLI args merged with TOML config (CLI takes precedence)
 - Default config location: `~/.config/passless/config.toml`
-- TPM-specific config: TCTI string (e.g., `device:/dev/tpmrm0`, `swtpm:path=/path/to/socket`)
+- TPM-specific config: TCTI string (e.g., `device:/dev/tpmrm0`, `swtpm:host=localhost,port=2321`)
 
 **Security Hardening** (`src/config.rs:74-113`):
 - `mlockall()`: Locks all memory to prevent swapping credentials to disk
@@ -256,7 +256,7 @@ Configuration can be set via environment variables:
 - `PASSLESS_PASS_PATH`: Relative path in password store (default: "fido2")
 - `PASSLESS_PASS_GPG_BACKEND`: "gpgme" or "gnupg-bin"
 - `PASSLESS_TPM_PATH`: TPM storage directory
-- `PASSLESS_TPM_TCTI`: TPM TCTI configuration (e.g., "device:/dev/tpmrm0", "swtpm:path=/path/to/socket")
+- `PASSLESS_TPM_TCTI`: TPM TCTI configuration (e.g., "device:/dev/tpmrm0", "swtpm:host=localhost,port=2321")
 - `PASSLESS_USE_MLOCK`: Enable memory locking (default: true)
 - `PASSLESS_DISABLE_CORE_DUMPS`: Disable core dumps (default: true)
 - `PASSLESS_NO_NEW_PRIVS`: Set no new privileges (default: true)
