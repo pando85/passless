@@ -139,12 +139,13 @@ name resolves to may be:
 
 Any spelling counts (numeric, hex or short IPv4, IPv4 inside IPv6, trailing dots, case, user info). A name
 that does not resolve passes; one without an answer after 6 seconds is refused. An error that took a second or
-longer is no answer: the resolver may have given up.
-Refused calls get -32602 and an audit `refusal` with outcome `url_refused`. At most 8 questions for each user and 64 in
-all are on their way to the resolver; a URL above that is refused with outcome `lookup_limit`, and can be tried again a few
-seconds later. The check sees only the URL in the call. A redirect, what a page requests by itself, a name that resolves
-differently for the browser, and IPv6 addresses that the resolver did not get (possible with a very short `timeout` in
-`resolv.conf`) are not caught: block those with the browser policy and a firewall or `NetworkPolicy`.
+longer is no answer: the resolver may have given up. A name with IPv4 addresses needs an answer about IPv6 too, at least
+that it has none, and the other way round; without one it is refused. Names in `/etc/hosts` need only what is there.
+Refused calls get -32602 and an audit `refusal` with outcome `url_refused`. At most 16 questions for each user and 128
+in all are on their way to the resolver; a URL above that is refused with outcome `lookup_limit`, and can be tried again a few
+seconds later. The check sees only the URL in the call. A redirect, what a page requests by itself, and a name that
+resolves differently for the browser are not caught: block those with the browser policy and a firewall or
+`NetworkPolicy`.
 
 ## Sessions
 

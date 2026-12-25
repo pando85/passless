@@ -3,9 +3,11 @@
 
 use crate::share::Full;
 
+use std::ffi::{CStr, CString};
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::ptr;
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
@@ -17,6 +19,13 @@ pub const RETRY: Duration = Duration::from_secs(2);
 /// (`timeout` in resolv.conf).
 const GIVES_UP: Duration = Duration::from_secs(1);
 
+/// The two kinds of addresses, which are two questions to a DNS server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    V4,
+    V6,
+}
+
 /// Why a name has no addresses.
 #[derive(Debug)]
 pub enum LookupError {
@@ -24,6 +33,8 @@ pub enum LookupError {
     Answer(io::Error),
     /// There was no answer in time.
     Late,
+    /// There are addresses, but no answer whether there are some of this kind too.
+    Without(Family),
     /// Too many lookups are on their way.
     Full,
 }
@@ -33,6 +44,8 @@ impl fmt::Display for LookupError {
         match self {
             Self::Answer(e) => e.fmt(f),
             Self::Late => f.write_str("no answer in time"),
+            Self::Without(Family::V4) => f.write_str("no answer about IPv4 addresses"),
+            Self::Without(Family::V6) => f.write_str("no answer about IPv6 addresses"),
             Self::Full => f.write_str("too many lookups at once"),
         }
     }
@@ -45,8 +58,20 @@ struct Times {
     limit: Duration,
 }
 
+impl Times {
+    fn new(limit: Duration) -> Self {
+        Self {
+            retry: RETRY,
+            gives_up: GIVES_UP,
+            limit,
+        }
+    }
+}
+
 /// The addresses of `name`, if they are known within `limit`. Each question takes a `place`, and has it until its
 /// thread is free again, also when nobody waits for the answer any more.
+///
+/// If the resolver gets an answer about one kind of addresses only, these are all: see [`all_addresses`].
 pub async fn addresses<P: Send + 'static>(
     name: &str,
     limit: Duration,
@@ -57,12 +82,176 @@ pub async fn addresses<P: Send + 'static>(
         let found = (name.as_str(), 0).to_socket_addrs()?;
         Ok(found.map(|address| address.ip()).collect())
     };
-    let times = Times {
-        retry: RETRY,
-        gives_up: GIVES_UP,
-        limit,
+    first_answer(resolve, place, Times::new(limit)).await
+}
+
+/// Like [`addresses`], but with a question for each kind of addresses. If the name has addresses of one kind, there must
+/// be an answer about the other kind too, also if it is that there are none.
+///
+/// The resolver may try several names, one for each `search` domain of resolv.conf, and its answer does not say which
+/// of them had an error or no address. So the name that it found is asked about the other kind once more, and only
+/// this answer counts.
+pub async fn all_addresses<P: Send + 'static>(
+    name: &str,
+    limit: Duration,
+    place: impl Fn() -> Result<P, Full>,
+) -> Result<Vec<IpAddr>, LookupError> {
+    let hosts = tokio::fs::read("/etc/hosts").await.unwrap_or_default();
+    if is_listed(&String::from_utf8_lossy(&hosts), name) {
+        // The resolver takes what is there, of one kind or both, and asks no DNS server: there may be none that knows
+        // the name.
+        return addresses(name, limit, place).await;
+    }
+    let started = Instant::now();
+    let ask = |name: String, family| {
+        let left = limit.saturating_sub(started.elapsed());
+        first_answer(move || resolve(&name, family), &place, Times::new(left))
     };
-    first_answer(resolve, place, times).await
+    let (v4, v6) = found(
+        ask(name.to_string(), Family::V4),
+        ask(name.to_string(), Family::V6),
+        limit / 2,
+    )
+    .await;
+    let (v4, v6) = match (v4, v6) {
+        (Err(LookupError::Full), _) | (_, Err(LookupError::Full)) => return Err(LookupError::Full),
+        (Err(v4), Err(LookupError::Answer(_))) => return Err(v4),
+        (Err(_), Err(v6)) => return Err(v6),
+        (v4, v6) => (v4.ok(), v6.ok()),
+    };
+    // What is missing about the name that was found with addresses of the other kind.
+    let missing = async |has: &Option<Found>, other: &Option<Found>, family| match has {
+        // Every resolver says it, so this is only to be sure.
+        Some(has) if has.name.is_empty() => Err(LookupError::Without(family)),
+        Some(has) if !other.as_ref().is_some_and(|other| other.name == has.name) => {
+            // With the final dot, no search domain is tried.
+            match ask(format!("{}.", has.name.trim_end_matches('.')), family).await {
+                Ok(found) => Ok(found.addresses),
+                Err(LookupError::Answer(e)) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+                Err(LookupError::Full) => Err(LookupError::Full),
+                Err(_) => Err(LookupError::Without(family)),
+            }
+        }
+        _ => Ok(vec![]),
+    };
+    let (more_v6, more_v4) =
+        tokio::join!(missing(&v4, &v6, Family::V6), missing(&v6, &v4, Family::V4));
+    let found = [v4, v6].into_iter().flatten();
+    let mut all: Vec<_> = found.flat_map(|found| found.addresses).collect();
+    all.extend(more_v6?);
+    all.extend(more_v4?);
+    Ok(all)
+}
+
+/// The answers about both kinds. As soon as there are addresses of one kind, the other one has to come within `rest`
+/// of the start, so that there is time left to ask about the name that was found.
+async fn found(
+    v4: impl Future<Output = Result<Found, LookupError>>,
+    v6: impl Future<Output = Result<Found, LookupError>>,
+    rest: Duration,
+) -> (Result<Found, LookupError>, Result<Found, LookupError>) {
+    let until = tokio::time::Instant::now() + rest;
+    tokio::pin!(v4, v6);
+    let late = |_| Err(LookupError::Late);
+    tokio::select! {
+        v4 = &mut v4 => {
+            let v6 = match v4 {
+                Ok(_) => tokio::time::timeout_at(until, v6).await.unwrap_or_else(late),
+                Err(_) => v6.await,
+            };
+            (v4, v6)
+        }
+        v6 = &mut v6 => {
+            let v4 = match v6 {
+                Ok(_) => tokio::time::timeout_at(until, v4).await.unwrap_or_else(late),
+                Err(_) => v4.await,
+            };
+            (v4, v6)
+        }
+    }
+}
+
+/// Whether the text of a hosts file has `name`.
+fn is_listed(hosts: &str, name: &str) -> bool {
+    hosts.lines().any(|line| {
+        let entry = line.split('#').next().unwrap_or_default();
+        let mut names = entry.split_whitespace().skip(1);
+        names.any(|listed| listed.eq_ignore_ascii_case(name))
+    })
+}
+
+/// What the resolver found.
+#[derive(Debug)]
+struct Found {
+    /// The name that has the addresses: with its `search` domain, and after all aliases.
+    name: String,
+    addresses: Vec<IpAddr>,
+}
+
+/// Ask the system's resolver for the addresses of one kind. The error is of the kind [`io::ErrorKind::NotFound`] only
+/// if this is the answer: there is no such name, or it has no address of this kind.
+fn resolve(name: &str, family: Family) -> io::Result<Found> {
+    let name = CString::new(name)?;
+    // SAFETY: all zeros is a valid addrinfo, without pointers.
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_family = match family {
+        Family::V4 => libc::AF_INET,
+        Family::V6 => libc::AF_INET6,
+    };
+    // Otherwise each address comes once for each type.
+    hints.ai_socktype = libc::SOCK_STREAM;
+    hints.ai_flags = libc::AI_CANONNAME;
+    let mut list = ptr::null_mut();
+    // SAFETY: the name ends with a zero, and the other pointers are valid during the call.
+    match unsafe { libc::getaddrinfo(name.as_ptr(), ptr::null(), &hints, &mut list) } {
+        0 => {}
+        libc::EAI_SYSTEM => return Err(io::Error::last_os_error()),
+        libc::EAI_MEMORY => return Err(io::Error::from_raw_os_error(libc::ENOMEM)),
+        code => {
+            let kind = match code {
+                libc::EAI_NONAME | libc::EAI_NODATA => io::ErrorKind::NotFound,
+                _ => io::ErrorKind::Other,
+            };
+            // SAFETY: it returns a static text for each code.
+            let text = unsafe { CStr::from_ptr(libc::gai_strerror(code)) };
+            return Err(io::Error::new(kind, text.to_string_lossy()));
+        }
+    }
+    let mut found = Found {
+        name: String::new(),
+        addresses: Vec::new(),
+    };
+    let mut next = list;
+    // SAFETY: the list is valid until it is freed below, and `ai_family` says what an address is.
+    while let Some(entry) = unsafe { next.as_ref() } {
+        // Only the first entry has it.
+        if !entry.ai_canonname.is_null() {
+            // SAFETY: it is a text of the list.
+            let name = unsafe { CStr::from_ptr(entry.ai_canonname) };
+            found.name = name.to_string_lossy().to_ascii_lowercase();
+        }
+        match entry.ai_family {
+            libc::AF_INET => {
+                let address =
+                    unsafe { ptr::read_unaligned(entry.ai_addr.cast::<libc::sockaddr_in>()) };
+                found
+                    .addresses
+                    .push(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)).into());
+            }
+            libc::AF_INET6 => {
+                let address =
+                    unsafe { ptr::read_unaligned(entry.ai_addr.cast::<libc::sockaddr_in6>()) };
+                found
+                    .addresses
+                    .push(Ipv6Addr::from(address.sin6_addr.s6_addr).into());
+            }
+            _ => {}
+        }
+        next = entry.ai_next;
+    }
+    // SAFETY: it came from getaddrinfo, and nothing refers to it any more.
+    unsafe { libc::freeaddrinfo(list) };
+    Ok(found)
 }
 
 /// The first answer of `resolve`, which is asked again after each `retry`. Not an answer is an error that took
@@ -149,6 +338,47 @@ mod tests {
         };
         let answer = first_answer(resolve, || Ok(()), TIMES).await;
         (answer, started.elapsed(), asked.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn one_kind_does_not_wait_for_the_other_until_the_end() {
+        let after = |millis: u64, found: bool| async move {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            let (name, addresses) = (String::new(), Vec::new());
+            let found = found.then_some(Found { name, addresses });
+            found.ok_or_else(|| LookupError::Answer(no_such_name()))
+        };
+        for (first, second, is_late) in [
+            ((0, true), (200, true), false),
+            ((50, true), (1500, true), true),
+        ] {
+            let (one, other) = (|| after(first.0, first.1), || after(second.0, second.1));
+            let (_, v6) = found(one(), other(), 5 * SHORT).await;
+            assert_eq!(matches!(v6, Err(LookupError::Late)), is_late);
+            let (v4, _) = found(other(), one(), 5 * SHORT).await;
+            assert_eq!(matches!(v4, Err(LookupError::Late)), is_late);
+        }
+        // Without an address of the one kind there is no other question.
+        let (_, v6) = found(after(0, false), after(700, true), 5 * SHORT).await;
+        assert!(v6.is_ok());
+        let (v4, _) = found(after(700, true), after(0, false), 5 * SHORT).await;
+        assert!(v4.is_ok());
+    }
+
+    #[test]
+    fn finds_names_in_a_hosts_file() {
+        let hosts = "127.0.0.1 localhost\n10.0.0.1\tWiki.example  wiki # old.example\n#1.1.1.1 off.example\n";
+        for (name, listed) in [
+            ("localhost", true),
+            ("wiki.example", true),
+            ("wiki", true),
+            ("old.example", false),
+            ("off.example", false),
+            ("10.0.0.1", false),
+            ("example", false),
+        ] {
+            assert_eq!(is_listed(hosts, name), listed, "{name}");
+        }
     }
 
     #[tokio::test]
