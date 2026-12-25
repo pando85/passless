@@ -7,7 +7,8 @@
 #
 # Lines that begin with TIME are what docs/raa/high-availability.md says about how long things take.
 # Needs jq besides what e2e-ha.sh needs, and 6 GB of memory. RAA_RELEASE is the version that part `release` starts from.
-# Part `builds` goes from RAA_IMAGE to RAA_NEXT_IMAGE, by default the same one: RELEASE.md says what to compare.
+# Part `builds` goes from RAA_IMAGE to RAA_NEXT_IMAGE, by default the same one: RELEASE.md says what to compare. A released
+# image starts with the chart of its release.
 # shellcheck disable=SC2329 # the parts and what they do meanwhile are called by a name in a variable
 # shellcheck source=SCRIPTDIR/ha.sh
 source "$(dirname "$0")/ha.sh"
@@ -350,6 +351,7 @@ part_bystander() {
 # Three pods, two agents in one session each. All pods are replaced twice within one drain, the first time by another
 # image. A user comes, and another goes.
 part_builds() {
+	local new_chart=$chart
 	users_listed=(alice bob)
 	drain_timeout=300 drain_idle=60
 	if [ "$next_image" = "$image" ]; then
@@ -359,7 +361,13 @@ part_builds() {
 	fi
 	cluster 3
 	[ -z "${extra_image:-}" ] || kind load docker-image --name "$cluster" --quiet "$extra_image"
+	# A daemon refuses settings that it does not know, so an older one needs the chart that belongs to it.
+	if [[ $image == ghcr.io/pando85/passless-raa:* ]]; then
+		helm pull oci://ghcr.io/pando85/helm-charts/passless-raa --version "${image##*:}" --untar --untardir "$work/released" >/dev/null 2>&1
+		chart=$work/released/passless-raa
+	fi
 	start 3
+	chart=$new_chart
 	gate known carol 403
 	twice() {
 		local first
