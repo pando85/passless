@@ -5,6 +5,61 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.35.0](https://github.com/pando85/passless/tree/v0.35.0) - 2026-12-25
+
+The one-way sync is new: your own Passless can send copies of chosen passkeys to a server, for your agents there. It is experimental, and off until you set it up.
+
+### Before you upgrade
+
+- **Helm chart:** upgrade with your values file (`--values`) or with `--reset-then-reuse-values` (Helm 3.14 or later). `--reuse-values` fails, since the old values lack the new ones ([#801](https://github.com/pando85/passless/pull/801)).
+- **Helm chart, DNS:** the pod now asks a DNS server again after 1 second, not after 5. With one DNS server, a lookup gives up after about 4 seconds, not 10. If your DNS is slower than that, change `dnsConfig` ([#805](https://github.com/pando85/passless/pull/805)).
+- **Helm chart, memory:** all eight browsers that the chart allows can now run, where six did. If you limit the pod's memory, check the limit: eight sessions take about 4 GiB after two large sites in each, and 6.5 GiB after eight. The example in `values.yaml` is now 8 GiB ([#806](https://github.com/pando85/passless/pull/806)).
+- **`raa-gateway` with `[sync]`** (`sync.enabled` in the Helm chart): `/mcp` then refuses static tokens whose profile belongs to one of the users in `users_of`, also to one who never syncs. Without `[sync]`, nothing changes for them ([#794](https://github.com/pando85/passless/pull/794)).
+- **Going back to 0.34.0 after you used the sync:** run `passless sync logout --delete-copies` first. See [Limits](https://github.com/pando85/passless/blob/v0.35.0/docs/raa/sync.md#limits).
+
+### Added
+
+- Send the passkeys of the sites in `[sync]` from your own `local` or `pass` store to a server, for your agents there. Each new, renamed or deleted passkey goes out in the background, and nothing comes back. See [Sync](https://github.com/pando85/passless/blob/v0.35.0/docs/raa/sync.md) (#796) ([6b22388](https://github.com/pando85/passless/commit/6b223883d25dd28557fb0034b3105d79d81d3352)) (#797) ([4bcd0a4](https://github.com/pando85/passless/commit/4bcd0a4bcddc7aa128ed1dea0e433782c1f75314))
+- Set the sync up and look after it with `passless sync login`, `status`, `now`, `resend` and `logout`. You log in at your identity provider in the browser, or with `--no-browser` from another machine. When that login ends, its page opens once by itself. `open_login_page = false` in `[sync]` turns that off (#797) ([4bcd0a4](https://github.com/pando85/passless/commit/4bcd0a4bcddc7aa128ed1dea0e433782c1f75314))
+- Take users' passkeys into the store of their agents, in Vault or in an encrypted `local` store. Each passkey is sealed to a key of the server, and no request returns one. `[agents.vault.sync]` names the role for it in Vault (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+- Take these passkeys over HTTP in raa-gateway, at `/sync/v1`, with `[sync]` in its configuration. They need an access token of their own, which does not open `/mcp`. The metric `raa_gateway_sync_requests_total` counts the requests (#794) ([617a754](https://github.com/pando85/passless/commit/617a754a970ddc45cbe6a65db25007ef3b4143b0))
+- Turn the sync on in the Helm chart, with `sync` and `vault.sync` (#801) ([f662d98](https://github.com/pando85/passless/commit/f662d9838f316025cff02e34299bf25c1a53bc68))
+
+### Changed
+
+- The Helm chart sets `dnsConfig` for the pod: a lost DNS question is repeated after 1 second, and the full name of a service is found without trying the search domains first. `dnsConfig: {options: []}` gives the cluster's own settings back (#805) ([38b00ef](https://github.com/pando85/passless/commit/38b00ef549f28b0b5bef528825cf0e508fa05d4c))
+- The Helm chart refuses a `shmSize` such as `256m`, which means megabytes to Docker, but less than one byte to Kubernetes. Write `256Mi` (#806) ([619727c](https://github.com/pando85/passless/commit/619727c147cb86bca2aa12a889f2123b1ce9db52))
+- raa-gateway checks a site's IPv4 and IPv6 addresses each by their own answer. A site whose DNS server has addresses of one kind, but fails or stays silent for the other, is refused: the server has to say that there are none (#803) ([2957f49](https://github.com/pando85/passless/commit/2957f4999bf2d3059a6d7750a02de76ecacc37ad))
+- raa-gateway limits its lookups of sites, to 16 at a time for each user and 128 in all, and refuses a name whose lookup fails only after a second or longer (#799) ([e5311ad](https://github.com/pando85/passless/commit/e5311adfb81d77cb5c49208364e616d21a8c84b5)) (#803) ([2957f49](https://github.com/pando85/passless/commit/2957f4999bf2d3059a6d7750a02de76ecacc37ad))
+- The audit has schema version 8, with `sync.put`, `sync.delete` and `sync.refused`, and the daemon's protocol is 1.6 (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+- The log no longer shows the subject of a Vault user or the full ID of a passkey (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+- The daemon waits at most one second for open admin requests when it stops (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+
+### Fixed
+
+- One lost DNS packet no longer makes a sign-in with a passkey in Vault fail: the daemon asks for Vault's name again after 2 seconds (#798) ([ce80d20](https://github.com/pando85/passless/commit/ce80d206094df71deaad698c28e52c49b61c3f1e))
+- One lost DNS packet no longer makes raa-gateway refuse to open a site, nor fail to reach the other gateways or fetch the keys of an identity provider: it asks again after 2 seconds (#799) ([e5311ad](https://github.com/pando85/passless/commit/e5311adfb81d77cb5c49208364e616d21a8c84b5))
+- Give the browsers of the Helm chart room for their profiles: `/run/passless` has 128 MiB for each of `gateway.maxSessions`, and at least 1 GiB, or the size in `runSize`. It had 16 MiB, so the seventh browser did not start (#806) ([619727c](https://github.com/pando85/passless/commit/619727c147cb86bca2aa12a889f2123b1ce9db52))
+- A sign-in no longer fails if the account name of the passkey changes in Vault at the same moment (#793) ([b72226b](https://github.com/pando85/passless/commit/b72226b7b100772bfc68baff292736e963c4827f))
+- Show markup in desktop notifications as text. The name of a site or an account could contain a link or other formatting (#797) ([4bcd0a4](https://github.com/pando85/passless/commit/4bcd0a4bcddc7aa128ed1dea0e433782c1f75314))
+
+### Documentation
+
+- Explain the sync, with diagrams, to [users](https://github.com/pando85/passless/blob/v0.35.0/docs/raa/sync.md) and to [operators](https://github.com/pando85/passless/blob/v0.35.0/docs/raa/sync-server.md): what is sent, deleted and encrypted where, what a compromised server means, and the settings for Kanidm, Keycloak, authentik and Entra ID (#801) ([f662d98](https://github.com/pando85/passless/commit/f662d9838f316025cff02e34299bf25c1a53bc68))
+- Say in the TPM guides that swtpm is reached over TCP, since a socket path is ignored (#795) ([11c72f1](https://github.com/pando85/passless/commit/11c72f18bba6a6c06a67cbb92b3d18e1949931ec))
+
+### Build
+
+- deps: Update Rust crate httpdate to v1.0.4 (#800) ([a946f72](https://github.com/pando85/passless/commit/a946f72cfa0a58a5dae126063700d3de53d54c9e))
+
+### Ci
+
+- deps: Update softprops/action-gh-release action to v3.1.1 (#804) ([1ba4561](https://github.com/pando85/passless/commit/1ba45618107f35682eaf1d8b683e1c2f3cb1434e))
+
+### Testing
+
+- Send a synced passkey with the time it was created (#802) ([97eb3f9](https://github.com/pando85/passless/commit/97eb3f9c72b94e8c5b1c6119eb549ef59b7570aa))
+
 ## [v0.34.0](https://github.com/pando85/passless/tree/v0.34.0) - 2026-12-24
 
 ### Breaking changes
