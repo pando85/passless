@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 997" role="img" aria-labelledby="title desc">
+  <title id="title">A sign-in with a result</title>
+  <desc id="desc">The agent calls passless_sign_in with a site and a URL, through the gateway. passless agent mcp tells the passless daemon to keep the results for this site from now on. If the rules refuse the site, the daemon records policy.deny in the audit and answers policy_denied with the reason, and no page is opened. Otherwise passless agent mcp opens the page in the browser and drops the page's text. The page asks the daemon for a passkey as always, with rules, audit and signature. passless agent mcp asks the daemon for the result until there is one or time is up. The agent gets the state, the reason and a fixed text.</desc>
+  <!-- Made from sign-in-result.seq by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #eef1f5; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #a3acb9; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #12151a; }
+    .head-note { font-size: 14px; fill: #12151a; opacity: .75; text-anchor: end; }
+    .card { fill: #1b2028; stroke: #3a424e; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #8892a0; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .shell { fill: #12161c; stroke: #eef1f5; stroke-width: 2.5; }
+    .bar { fill: #eef1f5; }
+    .bar-icon { fill: none; stroke: #12151a; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #eef1f5; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #eef1f5; }
+    .origin { fill: #8892a0; }
+    .life { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .wire { fill: none; stroke: #8892a0; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #eef1f5; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #2a313c; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #143d26; } .yes-t { fill: #6fe09a; }
+    .no { fill: #4c1f1c; } .no-t { fill: #ff9c94; }
+  </style>
+  <rect class="shell" x="305.1" y="12" width="689.9" height="937" rx="18"/>
+  <path class="bar" d="M305.1 62v-32a18 18 0 0 1 18-18h653.9a18 18 0 0 1 18 18v32z"/>
+  <path class="life" d="M891 186V948"/>
+  <path class="life" d="M633.5 805V948"/>
+  <path class="life" d="M633.5 726V785"/>
+  <path class="life" d="M633.5 340V699"/>
+  <path class="life" d="M633.5 269V313"/>
+  <path class="life" d="M633.5 186V249"/>
+  <path class="life" d="M409.1 726V948"/>
+  <path class="life" d="M409.1 492V699"/>
+  <path class="life" d="M409.1 340V465"/>
+  <path class="life" d="M409.1 186V313"/>
+  <path class="life" d="M93 186V948"/>
+  <rect class="group" x="391.1" y="690" width="517.9" height="146" rx="12"/>
+  <path class="life" d="M371.3 456H985"/>
+  <rect class="group" x="371.3" y="304" width="613.7" height="554" rx="12"/>
+  <rect class="card" x="5" y="80" width="176" height="106" rx="12"/>
+  <g class="icon" transform="translate(93 112)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t m" x="93" y="162">Agent</text>
+  <rect class="card" x="321.1" y="80" width="176" height="106" rx="12"/>
+  <g class="icon" transform="translate(409.1 112)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-9-5l5 5-5 5M1 6h8"/></g>
+  <text class="t m" x="409.1" y="152">passless</text>
+  <text class="t m" x="409.1" y="172">agent mcp</text>
+  <rect class="card" x="545.5" y="80" width="176" height="106" rx="12"/>
+  <g class="icon" transform="translate(633.5 112)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-16-5h32"/></g>
+  <text class="t m" x="633.5" y="152">MCP server,</text>
+  <text class="t m" x="633.5" y="172">browser</text>
+  <rect class="card" x="803" y="80" width="176" height="106" rx="12"/>
+  <g class="icon" transform="translate(891 112)"><circle cx="-11" cy="0" r="7"/><path d="M-4 0h20M9 0v7M16 0v5"/></g>
+  <text class="t m" x="891" y="162">passless daemon</text>
+  <text class="l m" x="199.1" y="218">passless_sign_in(site, url)</text>
+  <circle class="origin" cx="93" cy="230" r="3.5"/>
+  <path class="wire" d="M101 230H405.1"/>
+  <path class="wire" d="M398.1 223l7 7 -7 7"/>
+  <text class="l m" x="650.1" y="264">from now on, keep the results for this site</text>
+  <circle class="origin" cx="409.1" cy="276" r="3.5"/>
+  <path class="wire" d="M417.1 276H887"/>
+  <path class="wire" d="M880 269l7 7 -7 7"/>
+  <rect class="card" x="813.1" y="356" width="155.7" height="34" rx="9"/>
+  <text class="l m" x="891" y="378">audit: policy.deny</text>
+  <text class="l m" x="762.2" y="420">policy_denied, reason</text>
+  <circle class="origin" cx="891" cy="432" r="3.5"/>
+  <path class="wire dash" d="M883 432H413.1"/>
+  <path class="wire" d="M420.1 425l-7 7 7 7"/>
+  <text class="l m" x="521.3" y="520">open the page</text>
+  <circle class="origin" cx="409.1" cy="532" r="3.5"/>
+  <path class="wire" d="M417.1 532H629.5"/>
+  <path class="wire" d="M622.5 525l7 7 -7 7"/>
+  <text class="l m" x="521.3" y="566">text of the page,</text>
+  <text class="l m" x="521.3" y="585">not passed on</text>
+  <circle class="origin" cx="633.5" cy="597" r="3.5"/>
+  <path class="wire dash" d="M625.5 597H413.1"/>
+  <path class="wire" d="M420.1 590l-7 7 7 7"/>
+  <text class="l m" x="762.2" y="631">passkey request:</text>
+  <text class="l m" x="762.2" y="650">rules, audit, signature</text>
+  <circle class="origin" cx="633.5" cy="662" r="3.5"/>
+  <path class="wire" d="M641.5 662H887"/>
+  <path class="wire" d="M880 655l7 7 -7 7"/>
+  <text class="l m" x="521.3" y="754">a result for this site?</text>
+  <circle class="origin" cx="409.1" cy="766" r="3.5"/>
+  <path class="wire" d="M417.1 766H887"/>
+  <path class="wire" d="M880 759l7 7 -7 7"/>
+  <text class="l m" x="650.1" y="800">none yet, or what the daemon did</text>
+  <circle class="origin" cx="891" cy="812" r="3.5"/>
+  <path class="wire dash" d="M883 812H413.1"/>
+  <path class="wire" d="M420.1 805l-7 7 7 7"/>
+  <rect class="note" x="403.1" y="701" width="72.1" height="24" rx="12"/>
+  <text class="chip" x="439.1" y="718">repeat</text>
+  <text class="s" x="485.2" y="718">until there is a result, or time is up</text>
+  <rect class="note" x="383.3" y="315" width="67.3" height="24" rx="12"/>
+  <text class="chip" x="416.9" y="332">either</text>
+  <rect class="no" x="460.6" y="315" width="214.9" height="24" rx="12"/>
+  <text class="chip no-t" x="568" y="332">the rules refuse the site</text>
+  <rect class="note" x="383.3" y="467" width="36.5" height="24" rx="12"/>
+  <text class="chip" x="401.5" y="484">or</text>
+  <rect class="yes" x="429.8" y="467" width="164.3" height="24" rx="12"/>
+  <text class="chip yes-t" x="511.9" y="484">the rules let it try</text>
+  <text class="l m" x="199.1" y="890">state, reason</text>
+  <text class="l m" x="199.1" y="909">and a fixed text</text>
+  <circle class="origin" cx="409.1" cy="921" r="3.5"/>
+  <path class="wire dash" d="M401.1 921H97"/>
+  <path class="wire" d="M104 914l-7 7 7 7"/>
+  <g class="bar-icon" transform="translate(343.1 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="367.1" y="44">RAA container</text>
+  <path class="wire" d="M14 979h34"/>
+  <path class="wire" d="M43 972l7 7 -7 7"/>
+  <text class="s" x="60" y="984">request</text>
+  <path class="wire dash" d="M142 979h34"/>
+  <path class="wire" d="M171 972l7 7 -7 7"/>
+  <text class="s" x="188" y="984">answer</text>
+</svg>

@@ -1,0 +1,21 @@
+title: The agent asks where it may sign in
+desc: The agent calls passless_list_sites. raa-gateway checks the token, the session and that the tool is on its list,
+desc: and passes the call to passless agent mcp. That asks the passless daemon for the sites of its session's profile. The
+desc: daemon looks at the rules in force and at what a person approved, and answers with sites, not_allowed and
+desc: other_sites. The agent gets them with a sentence that explains them. The browser has no part in it.
+
+participant A as Agent [agent]
+box RAA container
+  participant G as raa-gateway [gateway]
+  participant W as passless agent mcp [tools]
+  participant D as passless daemon [key]
+end
+
+A->>G: passless_list_sites
+G->>G: token, session, is the tool on the list?
+G->>W: the call
+W->>D: the sites of my session's profile?
+D->>D: rules in force, and what a person approved
+D-->>W: sites, not_allowed, other_sites
+W-->>G: the same, with a sentence that explains it
+G-->>A: tool result

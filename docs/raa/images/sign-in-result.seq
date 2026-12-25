@@ -1,0 +1,30 @@
+title: A sign-in with a result
+desc: The agent calls passless_sign_in with a site and a URL, through the gateway. passless agent mcp tells the passless
+desc: daemon to keep the results for this site from now on. If the rules refuse the site, the daemon records policy.deny
+desc: in the audit and answers policy_denied with the reason, and no page is opened. Otherwise passless agent mcp opens
+desc: the page in the browser and drops the page's text. The page asks the daemon for a passkey as always, with rules,
+desc: audit and signature. passless agent mcp asks the daemon for the result until there is one or time is up. The agent
+desc: gets the state, the reason and a fixed text.
+
+participant A as Agent [agent]
+box RAA container
+  participant W as passless agent mcp [tools]
+  participant B as MCP server, browser [browser]
+  participant D as passless daemon [key]
+end
+
+A->>W: passless_sign_in(site, url)
+W->>D: from now on, keep the results for this site
+alt the rules refuse the site {no}
+  D->>D: audit: policy.deny
+  D-->>W: policy_denied, reason
+else the rules let it try {yes}
+  W->>B: open the page
+  B-->>W: text of the page, not passed on
+  B->>D: passkey request: rules, audit, signature
+  loop until there is a result, or time is up
+    W->>D: a result for this site?
+    D-->>W: none yet, or what the daemon did
+  end
+end
+W-->>A: state, reason and a fixed text
