@@ -243,8 +243,10 @@ struct Gateway {
 /// answer in `.answer`.
 const FAKE_SYNC: &str = r#"if [ "$1 $2" = "agent-admin sync" ]; then
     input=$(cat)
+    # First: a test removes the file when it sees the request.
+    slow=$(cat "$0.slow" 2>/dev/null)
     printf '%s\n%s\n' "$*" "$input" >> "$0.sync"
-    [ ! -e "$0.slow" ] || sleep "$(cat "$0.slow")"
+    sleep "${slow:-0}"
     cat "$0.answer"
     echo "no answer" >&2
     ! grep -q error "$0.answer"

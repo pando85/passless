@@ -1,6 +1,8 @@
 //! What this machine knows about the copies of its passkeys: `items.json`. It holds no key, no name of
 //! an account and no counter.
 
+use super::remote::Stop;
+
 use crate::storage::{Credential, Stamp};
 use crate::util::{atomic_write_in_dir, create_secure_dir_all, remove_interrupted_writes};
 
@@ -15,6 +17,9 @@ use zeroize::Zeroizing;
 
 const VERSION: u32 = 1;
 const ITEMS: &str = "items.json";
+/// Deletions are remembered for half a year, in seconds: a backup of the server is hardly older.
+const KEEP_DELETIONS: u64 = 180 * 24 * 3600;
+const MAX_DELETIONS: usize = 512;
 
 /// Where the copy of a passkey stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +34,8 @@ pub enum Status {
     Gone,
     /// Its site is off the list, so its copy is deleted.
     Withdrawn,
-    /// Missing here, or most sites are off the list: to be deleted if the user confirms it.
+    /// Missing here, deleted here before, or most sites are off the list: to be deleted if the user
+    /// confirms it.
     Held,
 }
 
@@ -85,6 +91,15 @@ impl Item {
     }
 }
 
+/// A passkey that was deleted here, and at the server too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deletion {
+    pub rp: String,
+    /// In unix seconds.
+    pub at: u64,
+}
+
 /// The records by credential ID in base64url.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,7 +109,74 @@ pub struct State {
     /// deleted: it may be the wrong server, or one that lost its data.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub lost: BTreeSet<String>,
+    /// The user logs out: the copies are deleted, and nothing is sent any more.
+    #[serde(default)]
+    pub leaving: bool,
     pub items: BTreeMap<String, Item>,
+    /// The server that answered may have been one without its data, and the copies come back with it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deleted: BTreeMap<String, Deletion>,
+
+    // For `passless sync status`.
+    #[serde(default)]
+    pub destination: Option<Destination>,
+    #[serde(default)]
+    pub stopped: Option<Stop>,
+    /// When the server answered last, in unix seconds.
+    #[serde(default)]
+    pub last_success: Option<u64>,
+    /// How far our clock is ahead of the server's, in seconds.
+    #[serde(default)]
+    pub ahead: Option<i64>,
+    /// So many copies at the server are not known here, and so many did not come through the sync.
+    #[serde(default)]
+    pub unknown: usize,
+    #[serde(default)]
+    pub not_synced: usize,
+}
+
+/// Where the passkeys go. The user is told when it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Destination {
+    pub server: String,
+    /// The fingerprint of the server's key.
+    pub key: String,
+    pub sites: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl Destination {
+    /// Whether passkeys can go where they did not go `before`.
+    pub fn is_more_than(&self, before: Option<&Self>) -> bool {
+        before.is_none_or(|before| {
+            self.server != before.server
+                || self.key != before.key
+                || self.sites.iter().any(|site| !before.sites.contains(site))
+                || before
+                    .exclude
+                    .iter()
+                    .any(|site| !self.exclude.contains(site))
+        })
+    }
+}
+
+impl State {
+    /// Remember the deletion of `id`, and forget the oldest one if there are too many.
+    pub fn remember_deletion(&mut self, id: &str, rp: String, now: u64) {
+        self.deleted
+            .insert(id.to_string(), Deletion { rp, at: now });
+        let oldest = self.deleted.iter().min_by_key(|(_, deletion)| deletion.at);
+        if self.deleted.len() > MAX_DELETIONS
+            && let Some(oldest) = oldest.map(|(id, _)| id.clone())
+        {
+            self.deleted.remove(&oldest);
+        }
+    }
+
+    pub fn forget_old_deletions(&mut self, now: u64) {
+        self.deleted
+            .retain(|_, deletion| now.saturating_sub(deletion.at) < KEEP_DELETIONS);
+    }
 }
 
 impl Default for State {
@@ -102,7 +184,15 @@ impl Default for State {
         Self {
             v: VERSION,
             lost: BTreeSet::new(),
+            leaving: false,
             items: BTreeMap::new(),
+            deleted: BTreeMap::new(),
+            destination: None,
+            stopped: None,
+            last_success: None,
+            ahead: None,
+            unknown: 0,
+            not_synced: 0,
         }
     }
 }
@@ -122,17 +212,10 @@ impl StateFile {
     /// Open the state in `dir`. A state that cannot be read is an error: with an empty one, passkeys
     /// that were deleted elsewhere would come back.
     pub fn open(dir: PathBuf) -> Result<(Self, State), String> {
-        let error = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.join(ITEMS).display());
-        create_secure_dir_all(&dir).map_err(|e| error(&e))?;
-        remove_interrupted_writes(&dir).map_err(|e| error(&e))?;
-        let mut state = match std::fs::read(dir.join(ITEMS)) {
-            Ok(bytes) => serde_json::from_slice::<State>(&bytes).map_err(|e| error(&e))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-            Err(e) => return Err(error(&e)),
-        };
-        if state.v != VERSION {
-            return Err(error(&format!("version {} is not known", state.v)));
-        }
+        let error = |e: std::io::Error| format!("{}: {e}", dir.display());
+        create_secure_dir_all(&dir).map_err(error)?;
+        remove_interrupted_writes(&dir).map_err(error)?;
+        let mut state = Self::read(&dir)?;
         // The server or the configuration may be another one now.
         for item in state.items.values_mut() {
             if matches!(item.status, Status::Refused(_)) {
@@ -142,8 +225,28 @@ impl StateFile {
         Ok((Self(dir), state))
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.0
+    /// The state in `dir` as it is.
+    pub fn read(dir: &Path) -> Result<State, String> {
+        let error = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.join(ITEMS).display());
+        let state = match std::fs::read(dir.join(ITEMS)) {
+            Ok(bytes) => serde_json::from_slice::<State>(&bytes).map_err(|e| error(&e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(error(&e)),
+        };
+        if state.v != VERSION {
+            return Err(error(&format!("version {} is not known", state.v)));
+        }
+        Ok(state)
+    }
+
+    pub fn remove(&self) -> Result<(), String> {
+        let path = self.0.join(ITEMS);
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {e}", path.display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// After a crash the file is the old or the new one.

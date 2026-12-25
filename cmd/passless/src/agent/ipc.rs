@@ -2562,6 +2562,13 @@ mod tests {
         drop(admin);
         drop(profile);
         std::mem::forget(runtime_dir);
+        // A process that another test starts has a copy of the listeners until it runs its program.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let is_live =
+            |(path, kind): (PathBuf, _)| matches!(probe_listener(&path, kind), Probe::Live);
+        while probe_targets(base).into_iter().any(is_live) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

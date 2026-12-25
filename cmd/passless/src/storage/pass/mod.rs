@@ -23,9 +23,11 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 use core::fmt;
 use log::{debug, error, info, warn};
@@ -299,8 +301,12 @@ impl PassStorageAdapter {
             .and_then(|policy| self.decryption_affinity.get(policy))
             .cloned();
 
-        let first =
-            decrypt_with_gnupg_binary(binary, &try_secret_key(preferred.as_deref()), ciphertext);
+        let first = decrypt_with_gnupg_binary(
+            binary,
+            &try_secret_key(preferred.as_deref()),
+            ciphertext,
+            None,
+        );
         let output = match first {
             Ok(output) => output,
             Err(error) if preferred.is_some() => {
@@ -311,7 +317,7 @@ impl PassStorageAdapter {
                 if let Some(policy) = &policy {
                     self.decryption_affinity.remove(policy);
                 }
-                decrypt_with_gnupg_binary(binary, &[], ciphertext)?
+                decrypt_with_gnupg_binary(binary, &[], ciphertext, None)?
             }
             Err(error) => return Err(error),
         };
@@ -927,32 +933,15 @@ fn decrypt_with_gnupg_binary(
     binary: &Path,
     options: &[&str],
     ciphertext: &[u8],
+    limit: Option<Duration>,
 ) -> Result<GpgDecryptOutput> {
     let mut command = Command::new(binary);
     command
         .args(["--quiet", "--status-fd", "2"])
         .args(options)
-        .arg("--decrypt")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = command.spawn().map_err(|error| {
-        Error::Storage(format!("Failed to invoke GPG for decryption: {}", error))
-    })?;
-    {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::Storage("Failed to open GPG stdin for decryption".to_string()))?;
-        stdin.write_all(ciphertext).map_err(|error| {
-            Error::Storage(format!("Failed to write ciphertext to GPG: {}", error))
-        })?;
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|error| Error::Storage(format!("Failed to wait for GPG decryption: {}", error)))?;
+        .arg("--decrypt");
+    let output = output_of(&mut command, ciphertext, limit)
+        .map_err(|error| Error::Storage(format!("Failed to run GPG for decryption: {error}")))?;
     let status = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         debug!("GPG decryption failed: {}", status.trim());
@@ -984,26 +973,55 @@ fn parse_gpg_decryption_key(status: &str) -> Option<String> {
 fn extract_gpg_key_ids(path: &Path) -> Result<Vec<String>> {
     let arguments = ["--batch", "--no-tty", "--list-packets", "--verbose"].map(OsStr::new);
     let arguments = [&arguments[..], &[path.as_os_str()]].concat();
-    let packets = run_gpg(Path::new("gpg"), &arguments, &[])
+    let packets = run_gpg(Path::new("gpg"), &arguments, &[], None)
         .map_err(|e| Error::Storage(format!("{}: {e}", path.display())))?;
     Ok(parse_recipient_key_ids(&packets))
 }
 
-/// The output of `gpg`, which gets `input`.
-fn run_gpg(binary: &Path, arguments: &[&OsStr], input: &[u8]) -> Result<String> {
-    let error = |e: std::io::Error| Error::Storage(format!("Failed to run gpg: {e}"));
-    let mut child = Command::new(binary)
-        .args(arguments)
+/// What `command` writes for `input`. After `limit` it is killed, with all that it started.
+fn output_of(
+    command: &mut Command,
+    input: &[u8],
+    limit: Option<Duration>,
+) -> std::io::Result<Output> {
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(error)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // It may not read all of it: its status tells.
-        let _ = stdin.write_all(input);
+        .stderr(Stdio::piped());
+    if limit.is_some() {
+        command.process_group(0);
     }
-    let output = child.wait_with_output().map_err(error)?;
+    let mut child = command.spawn()?;
+    let group = child.id() as libc::pid_t;
+    std::thread::scope(|scope| {
+        let (done, is_done) = channel::<()>();
+        if let Some(limit) = limit {
+            scope.spawn(move || {
+                if is_done.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                    // SAFETY: a call without memory.
+                    unsafe { libc::killpg(group, libc::SIGKILL) };
+                }
+            });
+        }
+        if let Some(mut stdin) = child.stdin.take() {
+            // It may not read all of it: its status tells.
+            let _ = stdin.write_all(input);
+        }
+        let output = child.wait_with_output();
+        drop(done);
+        output
+    })
+}
+
+/// The output of `gpg`, which gets `input`.
+fn run_gpg(
+    binary: &Path,
+    arguments: &[&OsStr],
+    input: &[u8],
+    limit: Option<Duration>,
+) -> Result<String> {
+    let output = output_of(Command::new(binary).args(arguments), input, limit)
+        .map_err(|e| Error::Storage(format!("Failed to run gpg: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Storage(format!("gpg failed: {}", stderr.trim())));
