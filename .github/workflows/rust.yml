@@ -183,6 +183,9 @@ jobs:
       - name: Run agent E2E (CI subset)
         run: make test-agent-e2e
 
+      - name: Run agent E2E in pipe mode (selection)
+        run: make test-agent-e2e-pipe
+
       - name: Show AppArmor denials
         if: failure()
         run: |

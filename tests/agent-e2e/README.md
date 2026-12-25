@@ -8,6 +8,7 @@ Everything runs in a hermetic environment (temp `HOME`/`XDG_*`/`PASSLESS_*`, pri
 
 ```bash
 make test-agent-e2e        # CI subset (scenarios tagged ci: true), Playwright Chromium, headless
+make test-agent-e2e-pipe   # a few of them in pipe mode, most through the CDP relay
 make test-agent-e2e-full   # all scenarios, all browsers, headless and headed (Xvfb)
 tests/agent-e2e/run.sh E2E-01 E2E-06     # selected scenarios
 ```
@@ -43,8 +44,8 @@ Failure artifacts (daemon log, audit, config, RP state) are kept in `target/agen
 ## Attach modes (port and pipe)
 
 ADR 0014 section 4.3 makes `browser_cdp_expose = "pipe"` the default and the hardened mode: the browser has no CDP endpoint,
-every command goes through `passless agent browser-control` and the daemon's CDP filter, and the MCP adapters and other
-`direct_cdp` clients refuse the profile. The matrix therefore has a third axis next to browser and headless/headed.
+and every command goes through the daemon's CDP filter, from `passless agent browser-control` or from an MCP server through the
+relay. The matrix therefore has a third axis next to browser and headless/headed.
 
 - A scenario declares the modes it supports: `exposeModes: ['port', 'pipe']` (default `['port']`). It runs once per
   (browser, headless, supported mode). `AGENT_E2E_EXPOSE=port|pipe|all` picks the modes of a run; `pipe` runs only the scenarios
@@ -68,6 +69,9 @@ every command goes through `passless agent browser-control` and the daemon's CDP
   stop the extension worker (hidden in pipe mode), inherently need a port.
 - `relay: true` marks a scenario where an MCP server drives the browser: E2E-34, 35, 36, 55, 57, 65, 68 to 72, 75, 77 to 81, 90, 91. In pipe mode
   it goes through the daemon's relay, with `browser_scope = "session"`.
+- CI runs its subset in port mode, and then `make test-agent-e2e-pipe`, about a minute of scenarios in pipe mode: E2E-53 (the relay
+  itself), E2E-34 (a sign-in through Playwright MCP), E2E-70 (one through the gateway), E2E-81 (the daemon reads the cookies for
+  `passless_scrape`), E2E-91 (a relayed browser over its profile limit), and E2E-09 and 43, which need the human device.
 
 ## Prerequisites
 
