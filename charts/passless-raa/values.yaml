@@ -14,13 +14,40 @@ image:
 
 imagePullSecrets: []
 
+## More than one needs `peers`
+replicaCount: 1
+
+## Pods that work together: each passes on the requests for another one's sessions, and one that stops lets its own
+## finish while the others take the new ones. Then an update cuts no session that is in use, also with one replica.
+## Needs `vault.enabled`, and no `persistence`. Size the nodes for twice the pods during an update.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/high-availability.md
+peers:
+  enabled: false
+  ## Secret with `tls.crt`, `tls.key` and `ca.crt`, the same for all pods. The certificate needs the DNS name
+  ## <name>-peers.<namespace>.svc. Make the CA for this release alone: whoever has a certificate of it is taken for
+  ## one of these pods. Renewed files are used without a restart.
+  tls:
+    existingSecret: ""
+  ## The key that signs the session IDs:
+  ##   kubectl create secret generic raa-handles --from-literal=handle-key="$(openssl rand -base64 32)"
+  handleKey:
+    existingSecret: ""
+    key: handle-key
+    ## Key in the same Secret of the other key, while changing it. Also in two steps, as with `encryption`
+    previousKey: ""
+  ## Seconds that the sessions of a pod may go on when it stops. 0: they end at once
+  drainTimeout: 600
+  ## Seconds without a request after which a session counts as finished then
+  drainIdle: 300
+
 ## The key that encrypts the passkeys, on the volume and in Vault. Required, except with `pass.enabled`.
 ## Without it the passkeys are lost: keep a copy outside the cluster.
 ##   kubectl create secret generic passless-raa --from-literal=encryption-key="$(openssl rand -base64 32)"
 encryption:
   existingSecret: ""
   key: encryption-key
-  ## Key in the same Secret of the previous encryption key, while rotating
+  ## Key in the same Secret of the previous encryption key, while rotating. With `peers`, first name the new key here,
+  ## and swap the two in a second upgrade: see "Changes in two steps" in the guide on high availability.
   previousKey: ""
 
 ## People (or agents) who may connect. Each gets their own browser profile and passkeys.
@@ -262,7 +289,7 @@ metrics:
 
 ## Volume for /data: the encrypted passkeys, the access tokens of users without a subject, and the audit
 ## logs. With `vault.enabled` the passkeys are in Vault, so it is optional: without it, tokens and audit logs
-## are lost with the pod. With `pass.enabled` too: the store is cloned again on each start.
+## are lost with the pod. With `pass.enabled` too: the store is cloned again on each start. Not with `peers`.
 persistence:
   enabled: true
   existingClaim: ""
@@ -428,13 +455,19 @@ podAnnotations: {}
 podLabels: {}
 deploymentAnnotations: {}
 revisionHistoryLimit: 3
-## Sessions end on a stop: give the browsers time to exit (tools/raa-gateway/README.md, "Stopping")
+## Sessions end on a stop: give the browsers time to exit (tools/raa-gateway/README.md, "Stopping"). With `peers`, the
+## chart adds `peers.drainTimeout`, and takes no less than what the gateway needs.
 terminationGracePeriodSeconds: 45
+## Pods that a node drain may stop at the same time, with more than one replica
+podDisruptionBudget:
+  maxUnavailable: 1
 priorityClassName: ""
 runtimeClassName: ""
 nodeSelector: {}
 tolerations: []
 affinity: {}
+## Empty: with more than one replica, on different nodes where possible
+topologySpreadConstraints: []
 ## How the pod looks up names, as in a pod's `dnsConfig`. The system's resolver repeats a lost question after 5 seconds,
 ## about as long as a request may take; here after 1. With `ndots` 4 the full name of a service
 ## (vault.vault.svc.cluster.local, with the usual cluster domain) is found without trying the search domains first. Keep it
@@ -452,7 +485,8 @@ startupProbe:
   timeoutSeconds: 2
   ## The first start with `pass` clones the store
   failureThreshold: 90
-## On /readyz: the daemon answers and the keys of one identity provider were fetched once
+## On /readyz: the daemon answers and the keys of one identity provider were fetched once and, with
+## `peers`, a new pod has had an answer from each of the others, or has tried for 15 seconds
 readinessProbe:
   periodSeconds: 10
   timeoutSeconds: 2

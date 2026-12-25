@@ -36,6 +36,30 @@ every passkey that the user sends. Write `rules` before they do.
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if include "passless-raa.peers" . }}
+{{- $before := lookup "apps/v1" "Deployment" .Release.Namespace $name }}
+{{- if and (gt (int .Values.replicaCount) 1) (eq (dig "spec" "strategy" "type" "" $before) "Recreate") }}
+
+WARNING: this changes from one pod without peers to {{ .Values.replicaCount }} pods in one step. Until all of them are ready, the old
+pod gets requests too, and agents may lose their sessions again and again (404). Next time, upgrade with replicaCount=1
+first, and raise it in a second upgrade.
+{{- end }}
+
+The pods work together over port 8443. Their certificate needs the DNS name
+  {{ include "passless-raa.peersHost" . }}
+An update leaves the old pods running until their sessions have ended, up to {{ include "passless-raa.drainTimeout" . }} seconds. Before the
+second step of a change in two steps, and to end a removed user's access at once, see
+  https://github.com/pando85/passless/blob/master/docs/raa/high-availability.md
+{{- if not .Values.audit.stdout }}
+
+The audit is lost with each pod: set audit.stdout=true and collect the pods' output.
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+
+Everything in the cluster can connect to port 8443 and keep it busy, although not get past its certificate. With
+networkPolicy.enabled=true only the pods of this release can.
+{{- end }}
+{{- end }}
 {{- if eq .Values.seccomp.type "Unconfined" }}
 
 The container runs without a seccomp profile. For a stricter setup, set seccomp.type=Localhost (see values.yaml).

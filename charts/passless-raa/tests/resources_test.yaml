@@ -31,7 +31,7 @@ tests:
       - template: templates/tests/health.yaml
         matchRegex: {path: 'spec.containers[0].command[2]', pattern: "'https://passless-raa:8080'"}
   - it: Creates none of the optional resources by default
-    templates: [templates/ingress.yaml, templates/httproute.yaml, templates/networkpolicy.yaml, templates/seccomp-installer.yaml, templates/metrics.yaml]
+    templates: [templates/ingress.yaml, templates/httproute.yaml, templates/networkpolicy.yaml, templates/seccomp-installer.yaml, templates/metrics.yaml, templates/peers.yaml]
     asserts: [{hasDocuments: {count: 0}}]
   - it: Routes an Ingress to the service
     template: templates/ingress.yaml
