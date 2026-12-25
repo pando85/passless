@@ -12,11 +12,10 @@ const { toolText } = require('../lib/adapters');
 //   more sites  the same at three sites at once, two of them in frames, takes the profile over the limit: the daemon ends that browser and removes it
 //   told        alice's agent reads why, and its next call gets a new browser
 //   bob         his browser is the same process, on the same page, all the time
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses.
 const MIB = 1024 * 1024;
 const person = () => ({ mode: 'same-user', rules: ['rp-a.test', 'rp-b.test', 'rp-c.test'].map(rp => ({ rp, authenticate: 'allow', register: 'deny' })) });
 
-scenario({ id: 'E2E-91', title: 'a browser whose websites store too much is ended alone, and its agent is told why', ci: true, timeoutMs: 240000 }, async ctx => {
+scenario({ id: 'E2E-91', exposeModes: ['port', 'pipe'], relay: true, title: 'a browser whose websites store too much is ended alone, and its agent is told why', ci: true, timeoutMs: 240000 }, async ctx => {
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' }, b: { host: 'rp-b.test' }, c: { host: 'rp-c.test' } },
     profiles: { alice: person(), bob: person() },

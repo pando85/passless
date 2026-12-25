@@ -5703,6 +5703,7 @@ mod tests {
 
     use crate::storage::tests::{BOTH_ORDERS, Damaged};
 
+    mod over_limit;
     mod session_end;
 
     /// A storage that only reports a credential count.
@@ -6946,6 +6947,33 @@ register = "deny"
         assert!(!shared.contains_key(&profile_id));
     }
 
+    /// A browser that is `/bin/sleep`.
+    fn sleeping_browser(dir: &std::path::Path) -> BrowserConfig {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = dir.join("runtime-root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        BrowserConfig {
+            executable: PathBuf::from("/bin/sleep"),
+            start_url: None,
+            extra_args: vec!["60".to_string()],
+            runtime_root: root,
+            ttl: Duration::from_secs(300),
+            login_timeout: Duration::from_secs(300),
+            rp_ids: vec!["example.com".to_string()],
+            start_url_rules: Vec::new(),
+            target_uid: unsafe { libc::getuid() },
+            target_gid: unsafe { libc::getgid() },
+            daemon_uid: 0,
+            daemon_gid: 0,
+            cdp_expose: CdpExposeMode::default(),
+            cdp_port: 9222,
+            bind_parent_death: true,
+            profile_limit: 512 << 20,
+        }
+    }
+
     /// A lease of `profile` running `/bin/sleep`, known only to the browser manager.
     fn launch_sleeping_lease(
         dir: &std::path::Path,
@@ -6964,29 +6992,7 @@ register = "deny"
         BrowserLeaseId,
         Arc<super::super::browser::MockClock>,
     ) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = dir.join("runtime-root");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let config = BrowserConfig {
-            executable: PathBuf::from("/bin/sleep"),
-            start_url: None,
-            extra_args: vec!["60".to_string()],
-            runtime_root: root,
-            ttl: Duration::from_secs(300),
-            login_timeout: Duration::from_secs(300),
-            rp_ids: vec!["example.com".to_string()],
-            start_url_rules: Vec::new(),
-            target_uid: unsafe { libc::getuid() },
-            target_gid: unsafe { libc::getgid() },
-            daemon_uid: 0,
-            daemon_gid: 0,
-            cdp_expose: CdpExposeMode::default(),
-            cdp_port: 9222,
-            bind_parent_death: true,
-            profile_limit: 512 << 20,
-        };
+        let config = sleeping_browser(dir);
         let clock = Arc::new(super::super::browser::MockClock::new());
         let mut manager = BrowserProcessManager::with_spawner(
             clock.clone(),

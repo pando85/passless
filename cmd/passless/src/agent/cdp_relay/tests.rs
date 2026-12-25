@@ -10,11 +10,11 @@ use tungstenite::client::IntoClientRequest;
 const EXTENSION: &str = "lfbahamapdlbimlffmhiomfdemnjhjkc";
 const WAIT: Duration = Duration::from_secs(10);
 
-type Log = Arc<Mutex<Vec<Value>>>;
+pub(crate) type Log = Arc<Mutex<Vec<Value>>>;
 
 /// A browser behind two pipes that answers what the relay and its clients need. Commands are kept
 /// in `seen`; `Test.big` answers with `params.size` bytes.
-fn fake_browser(from_daemon: File, mut to_daemon: File, seen: Log) {
+pub(crate) fn fake_browser(from_daemon: File, mut to_daemon: File, seen: Log) {
     std::thread::spawn(move || {
         let mut reader = io::BufReader::new(from_daemon);
         let mut sessions = 0;
@@ -163,7 +163,7 @@ fn start() -> Setup {
     )
 }
 
-type TestClient = WebSocket<TcpStream>;
+pub(crate) type TestClient = WebSocket<TcpStream>;
 
 fn address(endpoint: &str) -> String {
     let url = url::Url::parse(endpoint).unwrap();
@@ -171,7 +171,7 @@ fn address(endpoint: &str) -> String {
 }
 
 /// Connect to `endpoint`, or the status and the text of the refusal.
-fn connect(endpoint: &str, origin: Option<&str>) -> Result<TestClient, (u16, String)> {
+pub(crate) fn connect(endpoint: &str, origin: Option<&str>) -> Result<TestClient, (u16, String)> {
     let stream = TcpStream::connect(address(endpoint)).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut request = endpoint.into_client_request().unwrap();
@@ -193,7 +193,7 @@ fn connect(endpoint: &str, origin: Option<&str>) -> Result<TestClient, (u16, Str
     }
 }
 
-fn call(client: &mut TestClient, id: u64, method: &str, params: Value) -> Value {
+pub(crate) fn call(client: &mut TestClient, id: u64, method: &str, params: Value) -> Value {
     let request = json!({"id": id, "method": method, "params": params});
     client.send(Message::text(request.to_string())).unwrap();
     read(client)
