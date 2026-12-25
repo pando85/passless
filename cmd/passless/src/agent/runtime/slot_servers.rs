@@ -84,7 +84,16 @@ impl AgentRuntime {
         let profile_id = owner.0.clone();
         let server = SlotServer::serve(number, owner, place, listener, UnixStream::from(link))
             .map_err(|e| internal(&format!("cannot serve the MCP server: {e}")))?;
-        slots.servers().push((session_id.clone(), server));
+        {
+            let mut servers = slots.servers();
+            // Another request may have started one meanwhile.
+            if servers.iter().any(|(id, _)| id == session_id) {
+                drop(servers);
+                server.end();
+                return Err(conflict("the session has an MCP server already"));
+            }
+            servers.push((session_id.clone(), server));
+        }
         log::info!(
             "session {session_id} for profile {profile_id}: its MCP server runs in the browser slot of \
              user {uid}"
