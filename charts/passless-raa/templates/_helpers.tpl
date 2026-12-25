@@ -72,6 +72,30 @@ app.kubernetes.io/version: {{ include "passless-raa.version" . | splitList "@" |
 {{- $rules | toJson -}}
 {{- end }}
 
+{{/* Issuers that give tokens to everyone with an account there, and the claims that say whose a token is. The same as in
+raa-gateway's src/public_issuer.rs. */}}
+{{- define "passless-raa.publicIssuers" -}}
+https://token.actions.githubusercontent.com: [repository_id, repository_owner_id, repository, repository_owner, sub]
+https://gitlab.com: [job_project_id, job_namespace_id, project_id, namespace_id, job_project_path, job_namespace_path, project_path, namespace_path, sub]
+https://accounts.google.com: [sub, hd, /google/compute_engine/project_id]
+https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0: [sub, oid]
+https://app.terraform.io: [terraform_organization_id, terraform_project_id, terraform_workspace_id, terraform_organization_name, terraform_full_workspace, sub]
+https://app.eu.terraform.io: [terraform_organization_id, terraform_project_id, terraform_workspace_id, terraform_organization_name, terraform_full_workspace, sub]
+https://agent.buildkite.com: [pipeline_id, organization_id, organization_slug, sub]
+{{- end -}}
+
+{{/* What a `sub` begins with, up to its first colon, where its format can be configured. */}}
+{{- define "passless-raa.publicSubjects" -}}
+https://token.actions.githubusercontent.com: [repo, repository, repository_id, repository_owner, repository_owner_id]
+{{- end -}}
+
+{{/* A pattern for the `sub` of tokens of the issuer `.` that say whose they are. */}}
+{{- define "passless-raa.ownedSubject" -}}
+{{- with get (include "passless-raa.publicSubjects" . | fromYaml) (regexReplaceAll "/+$" . "") -}}
+^({{ join "|" . }}):
+{{- end -}}
+{{- end -}}
+
 {{/* A list of claim rules as [[oidc.rules]] of the issuer before it. */}}
 {{- define "passless-raa.claimRulesConfig" -}}
 {{- range . }}
@@ -244,15 +268,26 @@ Seconds until the pod is killed. With peers: the time to drain, and then at leas
 {{- end -}}
 {{- $issuerNames = append $issuerNames .name -}}
 {{- $issuerUrls = append $issuerUrls .issuer -}}
-{{- if eq (trimSuffix "/" .issuer) "https://token.actions.githubusercontent.com" -}}
 {{- $name := .name -}}
+{{- $issuer := regexReplaceAll "/+$" .issuer "" -}}
+{{- $ownedSubject := include "passless-raa.ownedSubject" .issuer -}}
+{{- $owner := get (include "passless-raa.publicIssuers" $ | fromYaml) $issuer -}}
+{{- if $owner -}}
 {{- range $rule := .rules -}}
 {{- $owned := false -}}
-{{- range list "sub" "repository_id" "repository_owner_id" "repository" "repository_owner" -}}
-{{- if or (hasKey $rule.claims .) (hasKey $rule.claims (printf "/%s" .)) -}}{{- $owned = true -}}{{- end -}}
+{{- range $claim, $values := $rule.claims -}}
+{{- if or (has $claim $owner) (and (regexMatch "^/[^/]" $claim) (has (trimPrefix "/" $claim) $owner)) -}}
+{{- $strangers := false -}}
+{{- if has $claim (list "sub" "/sub") -}}
+{{- range ternary $values (list $values) (kindIs "slice" $values) -}}
+{{- if not (regexMatch $ownedSubject .) -}}{{- $strangers = true -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $strangers -}}{{- $owned = true -}}{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if not $owned -}}
-{{- fail (printf "%s: a rule lets in the workflows of everyone on GitHub: it needs repository_id, or another claim that names the owner" $name) -}}
+{{- fail (printf "%s: everyone can get tokens of %s, so a rule must say whose they are: it needs one of the claims %s%s" $name $issuer (join ", " $owner) (ternary (printf " (that matches %s)" $ownedSubject) "" (ne $ownedSubject ""))) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -324,6 +359,10 @@ Seconds until the pod is killed. With peers: the time to drain, and then at leas
 {{- if has .subject $subjects -}}{{- fail (printf "users: the subject of %q is listed twice" .name) -}}{{- end -}}
 {{- if has .subject ($v.oidc.blocked | default list) -}}{{- fail (printf "users: %q is also in oidc.blocked: remove one of the two" .name) -}}{{- end -}}
 {{- $subjects = append $subjects .subject -}}
+{{- $ownedSubject := include "passless-raa.ownedSubject" $v.oidc.issuer -}}
+{{- if not (regexMatch $ownedSubject .subject) -}}
+{{- fail (printf "users: the subject of %q does not say whose the token is, and everyone can get tokens of %s: it must match %s, or use oidc.rules" .name $v.oidc.issuer $ownedSubject) -}}
+{{- end -}}
 {{- else if $v.vault.enabled -}}
 {{- fail (printf "users: %q needs a subject: with vault.enabled, their access token opens their store" .name) -}}
 {{- end -}}

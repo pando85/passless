@@ -81,7 +81,7 @@ pub struct TokenFile {
 }
 
 /// Who authenticated a request, as the server keeps it. A session belongs to an equal principal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct Principal {
     /// A static token's ID, or `oidc:<issuer name>:<subject>` (a token ID has no `:`).
     pub token_id: String,
@@ -89,6 +89,25 @@ pub struct Principal {
     /// The token's own server, if it names one.
     pub server: Option<McpServer>,
     pub credential: Credential,
+    /// The number of the claim rule that chose the profile, for the log.
+    pub rule: Option<usize>,
+}
+
+/// Without the rule: if a new token matches another one with the same profile, the user keeps their session.
+impl PartialEq for Principal {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            token_id,
+            profile,
+            server,
+            credential,
+            rule: _,
+        } = self;
+        *token_id == other.token_id
+            && *profile == other.profile
+            && *server == other.server
+            && *credential == other.credential
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +121,13 @@ pub enum Credential {
 }
 
 impl Principal {
+    /// Which rule chose the profile, as an addition to it in a log line.
+    pub fn chosen_by(&self) -> String {
+        self.rule
+            .map(|number| format!(" by rule {number}"))
+            .unwrap_or_default()
+    }
+
     /// Whether this user's access token opens their passkey store.
     pub fn unlocks_store(&self) -> bool {
         matches!(self.credential, Credential::Oidc { unlock_store: true })
@@ -249,6 +275,7 @@ impl TokenFile {
             credential: Credential::Token {
                 sha256: entry.sha256.clone(),
             },
+            rule: None,
         })
     }
 
@@ -369,6 +396,36 @@ mod tests {
         assert!(file.verify(&first).is_none());
         assert!(file.revoked(&old));
         assert_ne!(file.verify(&second).unwrap(), old);
+    }
+
+    #[test]
+    fn a_principal_is_equal_whatever_rule_chose_its_profile() {
+        let one = Principal {
+            token_id: "oidc:idp:dave".into(),
+            profile: "team".into(),
+            server: None,
+            credential: Credential::Oidc {
+                unlock_store: false,
+            },
+            rule: Some(1),
+        };
+        let with = |change: fn(&mut Principal)| {
+            let mut other = one.clone();
+            change(&mut other);
+            other
+        };
+        assert_eq!(with(|p| p.rule = Some(2)), one);
+        assert_ne!(with(|p| p.token_id = "oidc:idp:erin".into()), one);
+        assert_ne!(with(|p| p.profile = "guests".into()), one);
+        assert_ne!(with(|p| p.server = Some(McpServer::ChromeDevtools)), one);
+        let unlocks = Credential::Oidc { unlock_store: true };
+        assert_ne!(
+            Principal {
+                credential: unlocks,
+                ..one.clone()
+            },
+            one
+        );
     }
 
     #[test]

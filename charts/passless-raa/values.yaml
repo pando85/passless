@@ -122,8 +122,9 @@ oidc:
   #   rules: []
 
 ## Workloads that connect with a token of their platform, beside the users above: pods with a service account token, or
-## the jobs of a CI. Each issuer accepts only tokens for this server alone, and its rules are as `oidc.rules`. Not
-## with `vault.enabled`.
+## the jobs of a CI. Each issuer accepts only tokens for this server alone, and its rules are as `oidc.rules`. For an issuer
+## that everyone can use, such as GitHub or gitlab.com, each rule must name the owner: by `repository_id`, or by
+## `job_project_id` and `pipeline_source`. Not with `vault.enabled`.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/oidc.md#workloads
 workloadIdentity: []
 # - name: cluster              # in the audit logs

@@ -144,7 +144,32 @@ tests:
   - it: Refuses a rule for everyone on GitHub
     set:
       workloadIdentity: [{name: github, issuer: "https://token.actions.githubusercontent.com", audience: raa, rules: [{name: agents, claims: {ref: refs/heads/main}, shared: true}]}]
-    asserts: [{failedTemplate: {errorPattern: "github: a rule lets in the workflows of everyone"}}]
+    asserts: [{failedTemplate: {errorPattern: "github: everyone can get tokens of https://token.actions.githubusercontent.com, .*: it needs one of the claims repository_id, "}}]
+  - it: Refuses a rule for everyone on gitlab.com
+    set:
+      workloadIdentity: [{name: gitlab, issuer: "https://gitlab.com/", audience: raa, rules: [{name: agents, claims: {project_id: "1"}, shared: true}, {name: agents, claims: {ref: main}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "gitlab: everyone can get tokens of https://gitlab.com, .* project_id"}}]
+  - it: Refuses a rule for GitHub with a subject that does not begin with its owner
+    set:
+      workloadIdentity: [{name: github, issuer: "https://token.actions.githubusercontent.com//", audience: raa, rules: [{name: agents, claims: {sub: ["repo:a/b:ref:refs/heads/main", "environment:production"]}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "github: everyone can get tokens of https://token.actions.githubusercontent.com, .*, sub .that matches ..repo.repository"}}]
+  - it: Refuses such a subject also as a JSON Pointer
+    set:
+      workloadIdentity: [{name: github, issuer: "https://token.actions.githubusercontent.com", audience: raa, rules: [{name: agents, claims: {/sub: "job_workflow_ref:a/b/.github/workflows/x.yml@refs/heads/main"}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "github: everyone can get tokens of"}}]
+  - it: Accepts subjects at GitHub that begin with their repository, and any other beside the owner
+    set:
+      workloadIdentity: [{name: github, issuer: "https://token.actions.githubusercontent.com", audience: raa, blocked: ["environment:x"], rules: [{name: agents, claims: {sub: ["repo:a/b:ref:refs/heads/main", "repository_owner_id:65"]}, shared: true}, {name: agents, claims: {sub: "environment:production", repository_owner: a}, shared: true}]}]
+    asserts: [{notFailedTemplate: {}}]
+  - it: Refuses a user at GitHub whose subject does not begin with its owner
+    set:
+      oidc: {enabled: true, issuer: "https://token.actions.githubusercontent.com", audiences: [mcp], requiredScopes: [s]}
+      users: [{name: alice, subject: "repo:a/b:environment:x"}, {name: bob, subject: "environment:x"}]
+    asserts: [{failedTemplate: {errorPattern: "the subject of .bob. does not say whose the token is"}}]
+  - it: Refuses a claim that is written as if it named the owner
+    set:
+      workloadIdentity: [{name: google, issuer: "https://accounts.google.com", audience: raa, rules: [{name: agents, claims: {//google/compute_engine/project_id: a}, shared: true}]}]
+    asserts: [{failedTemplate: {errorPattern: "google: everyone can get tokens of"}}]
   - it: Refuses a user who is also blocked
     set:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], blocked: [a]}

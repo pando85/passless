@@ -378,6 +378,7 @@ mod tests {
             profile: "alice".into(),
             server: None,
             credential: crate::token::Credential::Oidc { unlock_store: true },
+            rule: None,
         }
     }
 

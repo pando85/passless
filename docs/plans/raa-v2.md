@@ -84,8 +84,8 @@ server = "chrome-devtools"         # optional, as for a user
   ambiguous: `kubernetes.io` is a name. The pointer goes through objects, not to a position in a list, whose order
   means nothing.
 - **Only claims that the user cannot change:** groups, roles, scopes. Not `email`, `preferred_username` or other parts
-  of an account's own profile. With a public issuer, such as GitHub's, anyone can get a token for any audience: the
-  rule itself must name the owner.
+  of an account's own profile, of which the log warns. With a public issuer, such as GitHub's, anyone can get a token
+  for any audience: the rule itself must name the owner, or the gateway does not start.
 - **Nothing is allowed by omission.** A claim that is missing or of another type does not match, and without a match
   the answer is 403, `unassigned_subject`, as today. There are no negative rules, since a missing claim would pass
   them: exceptions go by subject, which every token has (`blocked`). That is an outcome of its own,
@@ -115,6 +115,7 @@ server = "chrome-devtools"         # optional, as for a user
 | Entra ID | `roles`. `groups` holds object IDs, and is missing for people in more than 200 groups, who are then refused | Its documentation |
 | Kubernetes | `/kubernetes.io/namespace`; for one service account, its subject in `[[oidc.users]]` | Its documentation |
 | GitHub Actions | `repository_id` and `ref`. Not `repository`, a name that others can take once it is free, nor `sub`, whose format can be changed | Its documentation |
+| GitLab | `job_project_id`, `ref` and `pipeline_source`. Not `user_login` or `user_email`, which users can change | Its documentation |
 
 ## V2-B. Process separation
 
