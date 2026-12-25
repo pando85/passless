@@ -69,19 +69,61 @@ of a series that begins with it, so these are there at once: those of `raa_gatew
 `raa_gateway_session_starts_total`, `error` of `passless_ceremonies_total`, and, after the first request to Vault, `refused`
 and `unavailable` of `passless_vault_requests_total`. All start at zero with the process.
 
-Worth an alert:
+## Alerts and a dashboard
 
-```promql
-# No room for more sessions
-raa_gateway_sessions >= raa_gateway_sessions_limit
-# Sessions do not start
-sum by (outcome) (rate(raa_gateway_session_starts_total{outcome!="ok"}[10m])) > 0
-# Somebody tries tokens
-rate(raa_gateway_auth_backoffs_total{outcome="blocked"}[10m]) > 0
-# The log collector misses audit records
-increase(raa_gateway_audit_dropped_total[1h]) > 0 or increase(passless_audit_dropped_total[1h]) > 0
-# Vault fails
-sum by (result) (rate(passless_vault_requests_total{result=~"refused|unavailable"}[10m])) > 0
-# Sign-ins fail for a reason of passless
-rate(passless_ceremonies_total{result="error"}[10m]) > 0
+Both are in the Helm chart, and both are off by default:
+
+```yaml
+metrics:
+  enabled: true
+  serviceMonitor: {enabled: true, labels: {release: kube-prometheus-stack}}
+  prometheusRule: {enabled: true, labels: {release: kube-prometheus-stack}}
+  dashboard: {enabled: true}
 ```
+
+In the diagram, look at what the chart brings and what must be there already: the Prometheus operator, and a Grafana that loads
+dashboards from ConfigMaps, as that of `kube-prometheus-stack` does.
+
+```mermaid
+flowchart LR
+    subgraph chart["From the chart"]
+        sm["ServiceMonitor"]
+        rule["PrometheusRule<br>16 alerts"]
+        cm["ConfigMap<br>dashboard"]
+        svc["Service :9090<br>all pods"]
+    end
+    subgraph yours["Yours"]
+        prom["Prometheus"]
+        am["Alertmanager"]
+        graf["Grafana"]
+    end
+    sm -->|"where to read"| prom
+    svc -->|"numbers"| prom
+    rule -->|"when to tell"| prom
+    prom -->|"alerts"| am
+    prom -->|"queries"| graf
+    cm -->|"found by its label"| graf
+```
+
+Like the metrics, neither names a user or a site: the audit does.
+
+| Alert | It tells you |
+| --- | --- |
+| `PasslessRaaDown` (critical) | No pod answers |
+| `PasslessPodDown` | One pod has not answered for 10 minutes. Others may still work |
+| `PasslessDaemonDown` (critical) | A gateway has no daemon: agents in that pod cannot sign in |
+| `PasslessAuditStopped` (critical) | A daemon could not write its audit, and signs nothing until it is restarted. Its log says why |
+| `PasslessAuditDiskFull` (critical) | The disk was full, and the daemon deleted its oldest audit file for a new record. After two in 24 hours it stops: make room now |
+| `PasslessAuditDeleted` | The oldest audit records went, because the audit had its full size. They are lost if you do not collect the logs, and somebody may have caused it to hide something: [whose they were](security.md#the-audit-trail) |
+| `PasslessAuditIncomplete` | Records could not be written to the gateway's file, or your log collector misses some |
+| `PasslessRaaFull` | No room for more sessions for 10 minutes |
+| `PasslessSessionsFail`, `PasslessSignInsFail`, `PasslessVaultFails` | More than three sessions, sign-ins or requests to Vault failed |
+| `PasslessProfileVolumeFull` | The volume with the browsers' profiles is more than 90 % full |
+| `PasslessBrowsersDoNotStart` | More than three browsers of a pod did not start within 15 minutes |
+| `PasslessBrowsersCrash` | More than five browsers of a pod crashed in an hour, often for lack of memory |
+| `PasslessTokensTried` | A client sent so many wrong tokens that it has to wait |
+| `PasslessPodsLoseRequests` | Pods do not reach each other |
+
+**Without the operator,** give Prometheus [the file with the alerts](../../charts/passless-raa/files/alerts.yaml) as a rule file, and
+name the job that reads the metrics `passless-raa-metrics`. The [dashboard](../../charts/passless-raa/files/dashboard.json) can be
+imported in Grafana. It expects the labels `namespace`, `job` and `pod`, which you then have to add in Prometheus.

@@ -573,3 +573,8 @@ users_of = {{ toJson $v.oidc.name }}
 {{ . | trim }}
 {{- end }}
 {{- end }}
+
+{{/* The Service with the metrics, which is also Prometheus' name for the job. */}}
+{{- define "passless-raa.metricsName" -}}
+{{- printf "%s-metrics" (include "passless-raa.fullname" . | trunc 55 | trimSuffix "-") -}}
+{{- end -}}

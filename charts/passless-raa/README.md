@@ -295,6 +295,8 @@ the sizes (**an update needs room for twice the pods**), what users notice, and 
 - **Metrics** for Prometheus: `metrics.enabled`, and `metrics.serviceMonitor` for its operator. They name nobody
   and need no token; with the network policy, `metricsFrom` says who reads them (nobody, if only `from` is set)
   ([details](https://github.com/pando85/passless/blob/master/docs/raa/metrics.md)).
+- **Alerts and a Grafana dashboard:** `metrics.prometheusRule` and `metrics.dashboard`
+  ([what they show](https://github.com/pando85/passless/blob/master/docs/raa/metrics.md#alerts-and-a-dashboard)).
 
 The pod is ready once its daemon answers and it has fetched the identity provider's keys. If it stays unready
 (`helm install --wait` times out), its log says what is missing: with `oidc` and no static token, usually a

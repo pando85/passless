@@ -865,6 +865,47 @@
               "pattern": "^([0-9]+(ms|s|m|h))*$"
             }
           }
+        },
+        "prometheusRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Create a PrometheusRule with alerts for the Prometheus operator."
+            },
+            "labels": {
+              "type": "object",
+              "description": "Labels by which Prometheus finds it.",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "dashboard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Create a ConfigMap with a Grafana dashboard."
+            },
+            "labels": {
+              "type": "object",
+              "description": "Labels by which Grafana's sidecar finds it.",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "annotations": {
+              "type": "object",
+              "description": "Annotations of the ConfigMap, for example its folder in Grafana.",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
         }
       }
     },

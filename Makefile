@@ -100,6 +100,10 @@ chart-lint:	## lint and unit test the Helm chart (requires helm with the unittes
 	diff contrib/raa/seccomp.json charts/passless-raa/files/seccomp.json
 	helm unittest charts/passless-raa
 
+.PHONY: chart-alerts
+chart-alerts:	## test the alerts and the dashboard of the Helm chart (requires helm, jq and docker)
+	charts/passless-raa/tests/alerts.sh
+
 .PHONY: chart-e2e
 chart-e2e:	## install the Helm chart in throwaway kind clusters and sign in through it, with one user, several, workloads, and several pods
 	charts/passless-raa/tests/e2e.sh

@@ -290,6 +290,19 @@ metrics:
     # release: kube-prometheus-stack
     ## How often to scrape, e.g. 30s. Empty: as your Prometheus does by default
     interval: ""
+  ## Alerts for the Prometheus operator: files/alerts.yaml. They expect the ServiceMonitor above
+  prometheusRule:
+    enabled: false
+    ## Labels by which your Prometheus finds them
+    labels: {}
+    # release: kube-prometheus-stack
+  ## A Grafana dashboard in a ConfigMap: files/dashboard.json. No label in it names users or sites
+  dashboard:
+    enabled: false
+    ## Labels by which the sidecar of Grafana's chart finds it
+    labels: {grafana_dashboard: "1"}
+    annotations: {}
+    # grafana_folder: Agents
 
 ## Volume for /data: the encrypted passkeys, the access tokens of users without a subject, and the audit
 ## logs. With `vault.enabled` the passkeys are in Vault, so it is optional: without it, tokens and audit logs
