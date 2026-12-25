@@ -68,17 +68,29 @@ impl McpServer {
                 "browser_take_screenshot",
                 "browser_wait_for",
                 "passless_list_accounts",
+                "passless_list_sites",
                 "passless_scrape",
             ],
-            Self::ChromeDevtools => &["list_pages", "take_screenshot", "take_snapshot", "wait_for"],
+            Self::ChromeDevtools => &[
+                "list_pages",
+                "passless_list_sites",
+                "take_screenshot",
+                "take_snapshot",
+                "wait_for",
+            ],
         };
         tools.contains(&tool)
     }
 
     /// Whether `tool` answers in JSON and leaves the browser alone. Its result stays as it is.
     pub fn answers_in_json(self, tool: &str) -> bool {
-        self == Self::Playwright
-            && matches!(tool, "passless_list_accounts" | "passless_request_access")
+        match self {
+            Self::Playwright => matches!(
+                tool,
+                "passless_list_accounts" | "passless_list_sites" | "passless_request_access"
+            ),
+            Self::ChromeDevtools => tool == "passless_list_sites",
+        }
     }
 
     /// Arguments refused on allowed tools: `(tool, argument)`.
@@ -105,7 +117,8 @@ impl fmt::Display for McpServer {
 }
 
 /// Default Playwright MCP allowlist: tools that neither run arbitrary code nor expose raw CDP,
-/// plus the Passless access tool and the signed-in scrape (listed only when configured).
+/// plus the Passless access tool and the signed-in scrape (listed only when configured) and the list
+/// of the sites where the profile may sign in.
 pub const PLAYWRIGHT_TOOLS: &[&str] = &[
     "browser_navigate",
     "browser_navigate_back",
@@ -122,12 +135,17 @@ pub const PLAYWRIGHT_TOOLS: &[&str] = &[
     "browser_handle_dialog",
     "browser_close",
     "browser_resize",
+    "passless_list_sites",
     "passless_request_access",
     "passless_scrape",
 ];
 
+/// The tools that a wrapper has with `--with-site-tools`.
+const SITE_TOOLS: &[&str] = &["passless_list_sites"];
+
 /// Default chrome-devtools-mcp allowlist (tool names of chrome-devtools-mcp 1.12): navigation,
-/// page management, snapshots, input, waiting and screenshots.
+/// page management, snapshots, input, waiting and screenshots; and the list of the sites where the
+/// profile may sign in.
 ///
 /// Left out: script evaluation (`evaluate_script`); network and console inspection, which shows
 /// request headers, cookies and page data (`list_network_requests`, `get_network_request`,
@@ -153,6 +171,7 @@ pub const CHROME_DEVTOOLS_TOOLS: &[&str] = &[
     "press_key",
     "handle_dialog",
     "resize_page",
+    "passless_list_sites",
 ];
 
 /// chrome-devtools-mcp arguments refused even on allowed tools: `navigate_page.initScript` runs a
@@ -275,6 +294,11 @@ impl Allowlist {
 
     pub fn allows(&self, tool: &str) -> bool {
         self.tools.contains(tool)
+    }
+
+    /// Whether it allows a tool that the wrapper has only with `--with-site-tools`.
+    pub fn has_site_tools(&self) -> bool {
+        SITE_TOOLS.iter().any(|tool| self.allows(tool))
     }
 
     pub fn tools(&self) -> impl Iterator<Item = &str> {
@@ -484,7 +508,7 @@ mod tests {
         for server in McpServer::ALL {
             let tools = server.default_tools().iter();
             let read_only = tools.filter(|tool| server.is_read_only(tool)).count();
-            assert_eq!(read_only, 4);
+            assert_eq!(read_only, 5);
         }
         assert!(!McpServer::Playwright.is_read_only("browser_click"));
         assert!(!McpServer::ChromeDevtools.is_read_only("browser_snapshot"));

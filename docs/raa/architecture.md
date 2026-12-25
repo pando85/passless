@@ -244,6 +244,37 @@ the page asks the browser. In the diagram, look at the daemon: it decides, write
 A new passkey is made in the same way, if the rule also allows `register`. The order of the checks in detail is in the
 [agent security model](../agents/security.md#the-signing-path).
 
+## Where may I sign in?
+
+An agent can ask before it tries, with `passless_list_sites`. In the diagram, look at who answers: the daemon, from the
+rules that also decide about a sign-in. The browser has no part in it.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant G as raa-gateway
+    participant W as passless agent mcp
+    participant D as passless daemon
+
+    A->>G: passless_list_sites
+    G->>G: token, session, tool on the allowlist?
+    G->>W: the call
+    W->>D: sites of my session's profile?
+    D->>D: rules in force, and what a person approved
+    D-->>W: sites, not_allowed, other_sites
+    W-->>G: the same, with a sentence that explains it
+    G-->>A: tool result
+```
+
+- **It says what the rules allow, not where there is a passkey.** Otherwise a profile with a `*` rule would show an agent at
+  which sites its user has accounts.
+- **It is about the session's own profile.** The call has no argument that could name another one.
+- `other_sites` says what `*` means for all sites that are not listed. For a user of the Helm chart without rules it is
+  `allowed`: every site works where they have a passkey.
+- A `request` rule counts as `not_allowed` in the container, where nobody can be asked.
+
+[The answer in detail](../agents/browser-tools.md#where-the-agent-may-sign-in).
+
 ## Reading a signed-in page with Firecrawl
 
 A browser is a slow way to read many pages. With [Firecrawl](firecrawl.md) the agent gets one more tool,

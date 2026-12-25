@@ -112,16 +112,19 @@ command line; a name without `SERVER:` belongs to the default server.
 
 ## Servers and allowlists
 
-- `playwright`: navigation, snapshots, input, tabs, dialogs, screenshots,
+- `playwright`: navigation, snapshots, input, tabs, dialogs, screenshots, `passless_list_sites`,
   `passless_request_access` and `passless_scrape` (listed when `[agents.firecrawl]` is configured:
   [reading pages with Firecrawl](../../docs/raa/firecrawl.md)). Not `browser_evaluate`, `browser_run_code`, file upload, network or
   console inspection. Arguments that name a file on the gateway host (`filename` of
   `browser_take_screenshot`, `browser_snapshot` and the other tools that save or load a file,
   `paths` of `browser_file_upload` and `browser_drop`) are refused and hidden from the tool
   schemas, whatever the allowlist.
+- Both have `passless_list_sites`, which says [where the agent may sign in](../../docs/agents/browser-tools.md#where-the-agent-may-sign-in).
+  If you set `[allowlist]`, add it there to have it. A session gets the tool through `--with-site-tools`, which `passless` needs to
+  know: upgrade it together with the gateway.
 - `chrome-devtools`: `list_pages`, `new_page`, `select_page`, `close_page`, `navigate_page`,
   `wait_for`, `take_snapshot`, `take_screenshot`, `click`, `hover`, `drag`, `fill`, `fill_form`,
-  `type_text`, `press_key`, `handle_dialog`, `resize_page`. Left out: `evaluate_script` (arbitrary
+  `type_text`, `press_key`, `handle_dialog`, `resize_page`, `passless_list_sites`. Left out: `evaluate_script` (arbitrary
   script), network and console tools (they show request headers, cookies and page data),
   `upload_file` (reads files on the gateway host), performance traces, heap snapshots,
   screencasts and Lighthouse (page internals, files written on the host), CSS inspection, and
@@ -169,8 +172,8 @@ someone else gets the same 404. In the
 audit log, `session_id` is the handle; the log shows its first 8 characters.
 
 The first tool result in a session that a client opened has one more text at its end, which says that the session is new and that
-an earlier page may be gone: clients that replace an ended session do not tell the agent. `passless_request_access` and
-`passless_list_accounts` answer in JSON and do not use the browser: after them, the next call gets it.
+an earlier page may be gone: clients that replace an ended session do not tell the agent. `passless_request_access`,
+`passless_list_accounts` and `passless_list_sites` answer in JSON and do not use the browser: after them, the next call gets it.
 
 A Playwright MCP snapshot taken after an action is written to a file and answered with a link; the
 gateway puts the content (up to 4 MiB) in the response instead. Not for profiles whose MCP server
@@ -205,7 +208,7 @@ request follows the new ones if its `MCP-Protocol-Version` is 2026-07-28 or late
 - A call whose client was gone when it ended is not carried out a second time: repetitions with the same tool and arguments get a
   result with `isError` that says so (audit `refusal`, outcome `repeated`). After one such answer, or another call that came
   more than 10 seconds later, the same call is carried out again: then the agent means it. Except for
-  `browser_snapshot`, `browser_take_screenshot`, `browser_wait_for`, `passless_list_accounts`, `passless_scrape`, and with chrome-devtools
+  `browser_snapshot`, `browser_take_screenshot`, `browser_wait_for`, `passless_list_accounts`, `passless_scrape`, `passless_list_sites`, and with chrome-devtools
   `list_pages`, `take_snapshot`, `take_screenshot` and `wait_for`. The gateway notices only that
   its own connection has ended: not an answer that breaks off after it was sent, nor a client that has left a proxy which goes on
   waiting.

@@ -1,12 +1,12 @@
 //! The opt-in stdio relay of `passless agent mcp playwright --with-access-tool` (ADR 0014
-//! amendment section 6).
+//! amendment section 6), and of `--with-site-tools` for both MCP servers.
 //!
-//! Without the flag the Playwright MCP server inherits the client's stdio and none of this runs.
+//! Without a flag the MCP server inherits the client's stdio and none of this runs.
 //! With it, the wrapper sits between the MCP client and the server and forwards newline-delimited
 //! JSON-RPC in both directions **byte for byte**, except for two things:
 //!
 //! - the response that answers a client `tools/list` request without a `cursor`: the relay appends
-//!   [`TOOL_NAME`] and [`LIST_TOOL_NAME`] to `result.tools` (later pages are untouched, so
+//!   its tools ([`Tools`]) to `result.tools` (later pages are untouched, so
 //!   pagination still works);
 //! - a client `tools/call` whose `params.name` is one of those: answered by the relay with the
 //!   client's own `id` and never forwarded.
@@ -29,6 +29,7 @@
 //! for the human.
 
 use super::firecrawl::{SCRAPE_TOOL_NAME, scrape_tool_definition};
+use super::site_tools::SiteTools;
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -96,12 +97,14 @@ pub struct Tools {
     pub access: Option<Arc<dyn AccessTool>>,
     /// [`SCRAPE_TOOL_NAME`] (`[agents.firecrawl]`).
     pub scrape: Option<Arc<dyn ScrapeTool>>,
+    /// The tools of `--with-site-tools`.
+    pub sites: Option<Arc<SiteTools>>,
 }
 
 impl Tools {
     /// `None` when there is nothing to add: the server then keeps the client's stdio.
     pub fn any(self) -> Option<Self> {
-        (self.access.is_some() || self.scrape.is_some()).then_some(self)
+        (self.access.is_some() || self.scrape.is_some() || self.sites.is_some()).then_some(self)
     }
 
     /// Whether the relay answers calls to `name`.
@@ -109,7 +112,7 @@ impl Tools {
         match name {
             TOOL_NAME | LIST_TOOL_NAME => self.access.is_some(),
             SCRAPE_TOOL_NAME => self.scrape.is_some(),
-            _ => false,
+            name => self.sites.is_some() && SiteTools::has(name),
         }
     }
 
@@ -120,6 +123,9 @@ impl Tools {
         }
         if self.scrape.is_some() {
             out.push(scrape_tool_definition());
+        }
+        if self.sites.is_some() {
+            out.extend(SiteTools::definitions());
         }
         out
     }
@@ -302,6 +308,12 @@ pub enum ClientLine {
     AnswerList { id: Value, arguments: Value },
     /// Answer a [`SCRAPE_TOOL_NAME`] call here, likewise.
     AnswerScrape { id: Value, arguments: Value },
+    /// Answer a call of one of the [`SiteTools`] here, likewise.
+    AnswerSites {
+        id: Value,
+        name: String,
+        arguments: Value,
+    },
     /// A notification for the tool (it cannot be answered): drop it.
     Drop,
 }
@@ -373,6 +385,11 @@ impl Relay {
                 match name {
                     LIST_TOOL_NAME => ClientLine::AnswerList { id, arguments },
                     SCRAPE_TOOL_NAME => ClientLine::AnswerScrape { id, arguments },
+                    name if SiteTools::has(name) => ClientLine::AnswerSites {
+                        id,
+                        name: name.to_string(),
+                        arguments,
+                    },
                     _ => ClientLine::Answer { id, arguments },
                 }
             }
@@ -476,10 +493,22 @@ impl Relay {
         let Some(tool) = &self.tools.scrape else {
             return tool_response(id, Ok("not available".to_string()), true);
         };
+        self.answer_text(id, || tool.scrape(arguments))
+    }
+
+    /// The JSON-RPC response to a call of one of the [`SiteTools`], as one line without its newline.
+    pub fn answer_sites(&self, id: &Value, name: &str, arguments: &Value) -> Vec<u8> {
+        let Some(tools) = &self.tools.sites else {
+            return tool_response(id, Ok("not available".to_string()), true);
+        };
+        self.answer_text(id, || tools.call(name, arguments))
+    }
+
+    fn answer_text(&self, id: &Value, call: impl FnOnce() -> Result<String, String>) -> Vec<u8> {
         let outcome = if self.in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT_CALLS {
             Err("too many calls are running through this MCP server; try again in a moment".into())
         } else {
-            tool.scrape(arguments)
+            call()
         };
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         match outcome {
@@ -734,6 +763,18 @@ where
                         });
                         Ok(())
                     }
+                    ClientLine::AnswerSites {
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        let relay = Arc::clone(&relay);
+                        let out = Arc::clone(&out);
+                        std::thread::spawn(move || {
+                            let _ = out.send(&relay.answer_sites(&id, &name, &arguments));
+                        });
+                        Ok(())
+                    }
                     ClientLine::AnswerScrape { id, arguments } => {
                         let relay = Arc::clone(&relay);
                         let out = Arc::clone(&out);
@@ -807,7 +848,11 @@ pub fn spawn_relayed(command: &mut Command, tools: Tools) -> std::io::Result<(Ch
 
 #[cfg(test)]
 mod tests {
+    use super::super::site_tools::{AsksDaemon, LIST_SITES};
     use super::*;
+
+    use passless_core::agent::protocol::{SiteAccess, SiteList};
+    use passless_core::agent::{PrincipalRequest, PrincipalResponse};
 
     use passless_core::agent::CredentialRef;
     use passless_core::agent::protocol::PrincipalCredentialSummary;
@@ -881,7 +926,20 @@ mod tests {
     fn access(tool: Arc<dyn AccessTool>) -> Tools {
         Tools {
             access: Some(tool),
-            scrape: None,
+            ..Tools::default()
+        }
+    }
+
+    struct NoDaemon;
+
+    impl AsksDaemon for NoDaemon {
+        fn ask(&self, _request: PrincipalRequest) -> Result<PrincipalResponse, ProtocolError> {
+            Ok(PrincipalResponse::Sites(SiteList {
+                sites: Vec::new(),
+                not_allowed: Vec::new(),
+                other_sites: SiteAccess::Allowed,
+                more_exist: false,
+            }))
         }
     }
 
@@ -919,8 +977,8 @@ mod tests {
         };
         assert!(Tools::default().any().is_none());
         let scraping = Relay::new(Tools {
-            access: None,
             scrape: Some(Arc::new(FakeScrape)),
+            ..Tools::default()
         });
         assert_eq!(names(&scraping), ["own", SCRAPE_TOOL_NAME]);
         assert_eq!(
@@ -940,6 +998,33 @@ mod tests {
         let refused: Value =
             serde_json::from_slice(&scraping.answer_scrape(&id, &json!({}))).unwrap();
         assert_eq!(refused["result"]["isError"], true);
+
+        let sites = Relay::new(Tools {
+            sites: Some(Arc::new(SiteTools::new(NoDaemon))),
+            ..Tools::default()
+        });
+        assert_eq!(names(&sites), ["own", LIST_SITES]);
+        assert_eq!(
+            scraping.classify_client_line(&call(LIST_SITES)),
+            ClientLine::Forward
+        );
+        let ClientLine::AnswerSites {
+            id,
+            name,
+            arguments,
+        } = sites.classify_client_line(&call(LIST_SITES))
+        else {
+            panic!("the relay answers the site tools");
+        };
+        let refused: Value =
+            serde_json::from_slice(&sites.answer_sites(&id, &name, &arguments)).unwrap();
+        assert_eq!(refused["result"]["isError"], true, "it takes no arguments");
+        let answer: Value =
+            serde_json::from_slice(&sites.answer_sites(&id, &name, &json!({}))).unwrap();
+        assert_eq!(answer["result"]["isError"], false);
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let text: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(text["other_sites"], "allowed");
 
         let asking = relay(FakeTool::approving());
         assert_eq!(names(&asking), ["own", TOOL_NAME, LIST_TOOL_NAME]);

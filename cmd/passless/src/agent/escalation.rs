@@ -2072,6 +2072,11 @@ impl EscalationService {
         }
     }
 
+    /// Whether there is no person to ask, so that every `request` is refused.
+    pub fn is_headless(&self) -> bool {
+        self.prompter.headless()
+    }
+
     /// An agents-only daemon has no human to ask (ADR 0015): the first check of every admission,
     /// before the cooldown, the grant store and the prompter's bus check.
     fn refuse_headless(&self) -> Result<(), EscalationRefusal> {

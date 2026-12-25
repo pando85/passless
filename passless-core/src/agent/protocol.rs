@@ -24,7 +24,8 @@ const MAX_START_URL_LEN: usize = 2048;
 /// Minor 6: `AdminRequest::Sync` and `SyncKey`.
 /// Minor 7: `BrowserCookies`, and `EnsureBrowser { direct_cdp }` for a pipe-mode profile, which
 /// earlier daemons refuse.
-pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 7 };
+/// Minor 8: `Sites`.
+pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 8 };
 
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_USER_NAME_LEN: usize = 256;
@@ -697,6 +698,43 @@ pub enum PrincipalRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
     },
+    /// The sites at which this session's profile may sign in with a passkey, from the policy in force
+    /// and the rules that a person granted.
+    Sites,
+}
+
+/// Whether a profile may sign in at a site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteAccess {
+    Allowed,
+    /// Each sign-in, or the first one, waits for a person to approve it.
+    AsksAPerson,
+    NotAllowed,
+}
+
+/// A site at which a profile may sign in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    /// Its RP ID.
+    pub site: String,
+    pub sign_in: SiteAccess,
+}
+
+/// The answer to `PrincipalRequest::Sites`. It says what the rules allow, not where there is a
+/// passkey.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteList {
+    /// The sites with a rule of their own, or that a person approved for the profile.
+    pub sites: Vec<Site>,
+    /// The sites whose rule refuses sign-ins.
+    pub not_allowed: Vec<String>,
+    /// What holds for every site that is in neither list.
+    pub other_sites: SiteAccess,
+    /// The lists were cut: the profile has more rules than an answer holds.
+    pub more_exist: bool,
 }
 
 /// The state a `RequestAccess` call reports (ADR 0014 amendment section 2.3). Every value is a
@@ -797,6 +835,7 @@ pub enum PrincipalResponse {
     },
     SignAssertionResult(SignAssertionResponse),
     AccessRequest(AccessRequestStatus),
+    Sites(SiteList),
 }
 
 /// One cookie of a [`PrincipalResponse::BrowserCookies`]. Its value signs in as the user: it is not
@@ -1749,6 +1788,7 @@ impl Validate for PrincipalRequest {
             | Self::Authority
             | Self::Instructions
             | Self::Doctor
+            | Self::Sites
             | Self::BrowserStatus => {}
             Self::ListCredentials { rp_id, .. } => {
                 if let Some(rp_id) = rp_id {
@@ -3667,6 +3707,26 @@ mod tests {
         assert!(json.contains("cdp_endpoint"));
         let decoded: BrowserLaunchedResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn the_list_of_sites_round_trips() {
+        let json = serde_json::to_string(&PrincipalRequest::Sites).unwrap();
+        assert_eq!(json, r#""sites""#);
+        assert!(PrincipalRequest::Sites.validate().is_ok());
+        let response = PrincipalResponse::Sites(SiteList {
+            sites: vec![Site {
+                site: "example.org".into(),
+                sign_in: SiteAccess::AsksAPerson,
+            }],
+            not_allowed: vec!["bank.example".into()],
+            other_sites: SiteAccess::NotAllowed,
+            more_exist: false,
+        });
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(json.contains(r#""sign_in":"asks_a_person""#), "{json}");
+        let decoded: PrincipalResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, response);
     }
 
     #[test]

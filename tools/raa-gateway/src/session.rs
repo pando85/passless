@@ -8,7 +8,7 @@
 //! Each wrapper runs in a fresh private directory (mode 0700, removed when the session ends) with
 //! an environment reduced to [`WRAPPER_ENV`] and the operator's `pass_env` names.
 
-use crate::allowlist::{McpServer, error_response};
+use crate::allowlist::{Allowlist, McpServer, error_response};
 use crate::files::restore_limit;
 use crate::handle::Handle;
 use crate::share::{Full, Share};
@@ -112,12 +112,16 @@ impl Wrapper {
         vars.into_iter().filter(|(name, _)| passed(name)).collect()
     }
 
-    pub fn args(&self, server: McpServer, profile: &str) -> Vec<String> {
+    /// The wrapper's arguments. It gets the site tools if `allowlist` lets a client use one.
+    pub fn args(&self, server: McpServer, profile: &str, allowlist: &Allowlist) -> Vec<String> {
         let mut args = ["agent", "mcp", server.as_str(), "--profile", profile]
             .map(String::from)
             .to_vec();
         if self.with_access_tool && server == McpServer::Playwright {
             args.push("--with-access-tool".to_string());
+        }
+        if allowlist.has_site_tools() {
+            args.push("--with-site-tools".to_string());
         }
         args
     }
@@ -251,6 +255,7 @@ impl Session {
         server: McpServer,
         purpose: Purpose,
         wrapper: &Wrapper,
+        allowlist: &Allowlist,
         max_line: usize,
     ) -> std::io::Result<Self> {
         let workdir = tempfile::Builder::new()
@@ -259,7 +264,7 @@ impl Session {
             .tempdir()?;
         let mut command = Command::new(&wrapper.program);
         command
-            .args(wrapper.args(server, &principal.profile))
+            .args(wrapper.args(server, &principal.profile, allowlist))
             .current_dir(workdir.path())
             .env_clear()
             .envs(wrapper.environment(std::env::vars_os()))
@@ -734,12 +739,13 @@ mod tests {
             with_access_tool: false,
             pass_env: Vec::new(),
         };
+        let none = Allowlist::new([]);
         assert_eq!(
-            wrapper.args(McpServer::Playwright, "remote"),
+            wrapper.args(McpServer::Playwright, "remote", &none),
             ["agent", "mcp", "playwright", "--profile", "remote"]
         );
         assert_eq!(
-            wrapper.args(McpServer::ChromeDevtools, "remote"),
+            wrapper.args(McpServer::ChromeDevtools, "remote", &none),
             ["agent", "mcp", "chrome-devtools", "--profile", "remote"]
         );
         let wrapper = Wrapper {
@@ -748,16 +754,20 @@ mod tests {
         };
         assert_eq!(
             wrapper
-                .args(McpServer::Playwright, "remote")
+                .args(McpServer::Playwright, "remote", &none)
                 .last()
                 .map(String::as_str),
             Some("--with-access-tool")
         );
         // `agent mcp chrome-devtools` has no access tool option.
         assert_eq!(
-            wrapper.args(McpServer::ChromeDevtools, "remote"),
+            wrapper.args(McpServer::ChromeDevtools, "remote", &none),
             ["agent", "mcp", "chrome-devtools", "--profile", "remote"]
         );
+        for server in McpServer::ALL {
+            let args = wrapper.args(server, "remote", &Allowlist::for_server(server, None));
+            assert_eq!(args.last().map(String::as_str), Some("--with-site-tools"));
+        }
     }
 
     #[test]

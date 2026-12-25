@@ -1954,6 +1954,9 @@ pub enum AgentCommand {
         /// Put `--with-access-tool` in the printed Playwright entry (see `agent mcp playwright --help`)
         #[arg(long, requires = "print_config")]
         with_access_tool: bool,
+        /// Put `--with-site-tools` in the printed entry (see `agent mcp playwright --help`)
+        #[arg(long, requires = "print_config")]
+        with_site_tools: bool,
         #[command(subcommand)]
         adapter: Option<McpAdapter>,
     },
@@ -2078,6 +2081,10 @@ pub enum McpAdapter {
         /// the audit log only and is never shown to the human.
         #[arg(long)]
         with_access_tool: bool,
+        /// Also expose `passless_list_sites`, which tells the agent at which sites the profile may
+        /// sign in (opt-in)
+        #[arg(long)]
+        with_site_tools: bool,
         /// The remote identity behind this session, as `<scheme>:<value>` (such as
         /// `token:laptop`): the daemon records it on every audit record of the session. Set by a
         /// gateway that serves remote agents; the flag wins over the environment variable
@@ -2109,6 +2116,10 @@ pub enum McpAdapter {
         /// Open this URL once interception is attached
         #[arg(long, value_name = "URL")]
         url: Option<String>,
+        /// Also expose `passless_list_sites`, which tells the agent at which sites the profile may
+        /// sign in (opt-in)
+        #[arg(long)]
+        with_site_tools: bool,
         /// The remote identity behind this session, as `<scheme>:<value>` (such as
         /// `token:laptop`): the daemon records it on every audit record of the session. Set by a
         /// gateway that serves remote agents; the flag wins over the environment variable
@@ -2706,6 +2717,40 @@ mod tests {
             })
         ));
         assert!(Args::try_parse_from(["passless", "agent", "mcp", "--with-access-tool"]).is_err());
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn both_mcp_servers_take_the_site_tools() {
+        for server in ["playwright", "chrome-devtools"] {
+            for flag in [true, false] {
+                let mut args = vec!["passless", "agent", "mcp", server];
+                args.extend(flag.then_some("--with-site-tools"));
+                let args = Args::try_parse_from(args).unwrap();
+                let Some(Commands::Agent {
+                    action:
+                        AgentCommand::Mcp {
+                            adapter:
+                                Some(
+                                    McpAdapter::Playwright {
+                                        with_site_tools, ..
+                                    }
+                                    | McpAdapter::ChromeDevtools {
+                                        with_site_tools, ..
+                                    },
+                                ),
+                            ..
+                        },
+                    ..
+                }) = args.command
+                else {
+                    panic!("{server} is an adapter");
+                };
+                assert_eq!(with_site_tools, flag);
+            }
+        }
+        let print = ["passless", "agent", "mcp", "--with-site-tools"];
+        assert!(Args::try_parse_from(print).is_err());
     }
 
     #[cfg(feature = "agent")]

@@ -1431,13 +1431,15 @@ impl Gateway {
             self.close_store(user).await;
             return Err(NotOpened::Store);
         }
+        let server = self.server_of(user);
         // Spawned without the sessions lock: other sessions are served meanwhile.
         let spawned = Session::spawn(
             self.config.handles.issue(user),
             user.clone(),
-            self.server_of(user),
+            server,
             purpose,
             &self.config.wrapper,
+            self.config.allowlists.get(server),
             self.config.max_line,
         );
         match spawned {
