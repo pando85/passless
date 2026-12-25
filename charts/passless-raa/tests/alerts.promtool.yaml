@@ -1,0 +1,184 @@
+# Unit tests of files/alerts.yaml for `promtool test rules`: tests/alerts.sh runs them on what the chart renders for the
+# release passless-raa in the namespace raa.
+rule_files: [rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: all is well, with a pod that starts again and lets its counters begin at zero
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x130}
+      - {series: 'passless_up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x130}
+      - {series: 'passless_audit_works{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x130}
+      - {series: 'passless_audit_deleted_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="limit"}', values: 0x130}
+      - {series: 'passless_audit_deleted_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="disk_full"}', values: 0x130}
+      - {series: 'passless_browser_start_failures_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0 1 2 3x127}
+      - {series: 'raa_gateway_audit_deleted_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x130}
+      - {series: 'raa_gateway_audit_failures_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x130}
+      - {series: 'raa_gateway_sessions{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 7x130}
+      - {series: 'raa_gateway_sessions_limit{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 8x130}
+      - {series: 'raa_gateway_draining_seconds{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x130}
+      - {series: 'raa_gateway_session_starts_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="ok"}', values: 0+5x60 0+5x70}
+      - {series: 'raa_gateway_session_starts_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="error"}', values: 1x130}
+      - {series: 'raa_gateway_auth_backoffs_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="blocked"}', values: 3x60 0x70}
+      - {series: 'passless_ceremonies_total{job="passless-raa-metrics", namespace="raa", pod="a", action="authenticate", result="denied"}', values: 0+5x130}
+      - {series: 'passless_vault_requests_total{job="passless-raa-metrics", namespace="raa", pod="a", operation="write", result="conflict"}', values: 0+5x130}
+      - {series: 'passless_profile_volume_used_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 89x130}
+      - {series: 'passless_profile_volume_size_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 100x130}
+      - {series: 'passless_browser_crashes_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0 1 2 3x127}
+      - {series: 'raa_gateway_forwards_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="answered"}', values: 0+9x130}
+      # A node was lost for a minute.
+      - {series: 'raa_gateway_forwards_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="lost"}', values: 0x25 20x104}
+      # Another release is no concern of these alerts.
+      - {series: 'passless_audit_works{job="other-metrics", namespace="raa", pod="x"}', values: 0x130}
+      - {series: 'passless_audit_works{job="passless-raa-metrics", namespace="other", pod="x"}', values: 0x130}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 27m, exp_samples: []}
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 30m, exp_samples: []}
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 35m, exp_samples: []}
+      - {expr: 'count(ALERTS)', eval_time: 70m, exp_samples: []}
+      - {expr: 'count(ALERTS)', eval_time: 130m, exp_samples: []}
+
+  - name: no pod answers
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1 0x20}
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 1 1 1 0x20}
+    promql_expr_test: &names
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 4m, exp_samples: []}
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 9m, exp_samples: [{labels: '{alertname="PasslessRaaDown"}', value: 1}]}
+      # So that two releases are two alerts.
+      - expr: count by (namespace, job) (ALERTS{alertstate="firing"})
+        eval_time: 9m
+        exp_samples: [{labels: '{namespace="raa", job="passless-raa-metrics"}', value: 1}]
+
+  - name: the release is gone
+    interval: 1m
+    input_series: [{series: other, values: 1x20}]
+    promql_expr_test: *names
+
+  - name: one of two pods is down
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x60}
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 1x10 0x50}
+      - {series: 'passless_up{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 1x10 stale}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 19m, exp_samples: []}
+      - expr: count by (alertname, pod) (ALERTS{alertstate="firing"})
+        eval_time: 22m
+        exp_samples: [{labels: '{alertname="PasslessPodDown", pod="b"}', value: 1}]
+
+  - name: a daemon that does not answer, and one that lost its audit
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x20}
+      - {series: 'passless_up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1 0x20}
+      - {series: 'passless_up{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 1x20}
+      - {series: 'passless_audit_works{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 1 1 0x20}
+    promql_expr_test:
+      - expr: count by (alertname, pod, severity) (ALERTS{alertstate="firing"})
+        eval_time: 2m
+        exp_samples: [{labels: '{alertname="PasslessAuditStopped", pod="b", severity="critical"}', value: 1}]
+      - expr: count by (alertname, pod, severity) (ALERTS{alertstate="firing"})
+        eval_time: 7m
+        exp_samples:
+          - {labels: '{alertname="PasslessAuditStopped", pod="b", severity="critical"}', value: 1}
+          - {labels: '{alertname="PasslessDaemonDown", pod="a", severity="critical"}', value: 1}
+
+  - name: audit records are deleted once, by the gateway of one pod and the daemon of the other
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x90}
+      - {series: 'raa_gateway_audit_deleted_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x9 5000x80}
+      - {series: 'passless_audit_deleted_total{job="passless-raa-metrics", namespace="raa", pod="b", reason="limit"}', values: 0x9 300x80}
+      - {series: 'passless_audit_deleted_total{job="passless-raa-metrics", namespace="raa", pod="c", reason="disk_full"}', values: 0x9 300x80}
+    alert_rule_test:
+      - {alertname: PasslessAuditDeleted, eval_time: 9m, exp_alerts: []}
+      - alertname: PasslessAuditDeleted
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: raa, job: passless-raa-metrics, pod: a}
+            exp_annotations:
+              summary: Audit records are being deleted in a
+              description: &deleted >-
+                The audit reached the size that it may have, and the oldest records went. If you do not collect the logs, they
+                are lost. The new record audit.delete or audit_deleted says whose records they were: many of one user in a short
+                time can be an attempt to hide something.
+          - exp_labels: {severity: warning, namespace: raa, job: passless-raa-metrics, pod: b}
+            exp_annotations: {summary: Audit records are being deleted in b, description: *deleted}
+      - {alertname: PasslessAuditDeleted, eval_time: 80m, exp_alerts: []}
+      - alertname: PasslessAuditDiskFull
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: raa, job: passless-raa-metrics, pod: c}
+            exp_annotations:
+              summary: The disk with the audit of c is full
+              description: >-
+                The daemon had to delete its oldest audit file to write a new record. It does that twice in 24 hours at most, and
+                then signs nothing until it is restarted. Something fills the volume of /data: make room now.
+
+  - name: audit records that the file or standard output did not take
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x20}
+      - {series: 'raa_gateway_audit_failures_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0 0 1x18}
+      - {series: 'raa_gateway_audit_dropped_total{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 0 0 1x18}
+      - {series: 'passless_audit_dropped_total{job="passless-raa-metrics", namespace="raa", pod="c"}', values: 0 0 1x18}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples: [{labels: '{alertname="PasslessAuditIncomplete"}', value: 3}]
+
+  - name: every pod that does not drain is full
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x40}
+      - {series: 'raa_gateway_sessions{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 8x40}
+      - {series: 'raa_gateway_sessions_limit{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 8x40}
+      - {series: 'raa_gateway_draining_seconds{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x40}
+      # Half empty until it drains
+      - {series: 'raa_gateway_sessions{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 4x40}
+      - {series: 'raa_gateway_sessions_limit{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 8x40}
+      - {series: 'raa_gateway_draining_seconds{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 0x15 60+60x20}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 15m, exp_samples: []}
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 24m, exp_samples: []}
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 30m, exp_samples: [{labels: '{alertname="PasslessRaaFull"}', value: 1}]}
+
+  - name: sessions, sign-ins and Vault fail in both pods together more than three times
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x40}
+      - {series: 'raa_gateway_session_starts_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="unlock_failed"}', values: 0x9 2x30}
+      - {series: 'raa_gateway_session_starts_total{job="passless-raa-metrics", namespace="raa", pod="b", outcome="unlock_failed"}', values: 0x9 2x30}
+      - {series: 'passless_ceremonies_total{job="passless-raa-metrics", namespace="raa", pod="a", action="register", result="error"}', values: 0x9 2x30}
+      - {series: 'passless_ceremonies_total{job="passless-raa-metrics", namespace="raa", pod="b", action="authenticate", result="error"}', values: 0x9 2x30}
+      - {series: 'passless_vault_requests_total{job="passless-raa-metrics", namespace="raa", pod="a", operation="read", result="unavailable"}', values: 0x9 1+1x30}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 9m, exp_samples: []}
+      - expr: count by (alertname, outcome, result) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples:
+          - {labels: '{alertname="PasslessSessionsFail", outcome="unlock_failed"}', value: 1}
+          - {labels: '{alertname="PasslessSignInsFail"}', value: 1}
+          - {labels: '{alertname="PasslessVaultFails", result="unavailable"}', value: 1}
+
+  - name: a full volume, browsers that crash, wrong tokens, and pods that do not reach each other
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x40}
+      - {series: 'passless_profile_volume_used_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 95x40}
+      - {series: 'passless_profile_volume_size_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 100x40}
+      - {series: 'passless_browser_crashes_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x9 7x30}
+      - {series: 'passless_browser_start_failures_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x9 5x30}
+      - {series: 'raa_gateway_auth_backoffs_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="blocked"}', values: 0x9 1x30}
+      - {series: 'raa_gateway_forwards_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="lost"}', values: 0x9 2+2x30}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 22m
+        exp_samples:
+          - {labels: '{alertname="PasslessProfileVolumeFull"}', value: 1}
+          - {labels: '{alertname="PasslessBrowsersDoNotStart"}', value: 1}
+          - {labels: '{alertname="PasslessBrowsersCrash"}', value: 1}
+          - {labels: '{alertname="PasslessTokensTried"}', value: 1}
+          - {labels: '{alertname="PasslessPodsLoseRequests"}', value: 1}

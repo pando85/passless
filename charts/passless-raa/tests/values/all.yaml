@@ -30,6 +30,8 @@ audit: {stdout: true}
 metrics:
   enabled: true
   serviceMonitor: {enabled: true, labels: {release: prometheus}, interval: 1m}
+  prometheusRule: {enabled: true, labels: {release: prometheus}}
+  dashboard: {enabled: true, annotations: {grafana_folder: Agents}}
 seccomp:
   type: Localhost
   installer: {enabled: true}

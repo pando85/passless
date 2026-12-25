@@ -1,5 +1,5 @@
 {{- if .Values.metrics.enabled }}
-{{- $name := printf "%s-metrics" (include "passless-raa.fullname" . | trunc 55 | trimSuffix "-") }}
+{{- $name := include "passless-raa.metricsName" . }}
 apiVersion: v1
 kind: Service
 metadata:
