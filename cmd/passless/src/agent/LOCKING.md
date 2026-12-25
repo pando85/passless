@@ -334,7 +334,9 @@ happens under the lifecycle lock (10), and the order of the table above is uncha
   the filter and takes no lock of this table but the audit gate's, for a refused request (rule 5).
   The manager talks to it through atomics, an eventfd and a mutex for its deadline, under which nothing
   else happens, and never waits for it. `cut_off` ends it before a record is written, and with nothing
-  held it waits up to 200 ms for that (`wait_for_relays`). `BrowserCookies` (`handle_browser_cookies`)
+  held it waits up to 200 ms for that (`wait_for_relays`). Before it starts, `serve_cdp_relay` writes
+  `browser_lease.relay` with the session's slot (5) and `lifecycle_lock` (10) held, but not `browser_manager`:
+  a slow disk must not keep the browsers of others from being ended. `BrowserCookies` (`handle_browser_cookies`)
   takes `agent_config`, `active_browser` and `browser_manager` one after the other, then
   `browser_manager` once more to see whether the interception is attached, and waits for the browser's
   answer (at most `COOKIES_TIMEOUT`, 5 s) holding nothing. Then it looks whether the session is still

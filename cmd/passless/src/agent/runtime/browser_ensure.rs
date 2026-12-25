@@ -21,7 +21,7 @@ use super::{
 use crate::agent::audit::AuditGate;
 use crate::agent::audit_events::{
     BrowserControlOutcome, BrowserControlRequestBuilder, BrowserCookiesOutcome,
-    BrowserCookiesReadBuilder, RevokeReason,
+    BrowserCookiesReadBuilder, BrowserLeaseRelayBuilder, RevokeReason,
 };
 use crate::agent::browser::{
     BrowserConfig, CdpError, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState, LeaseState,
@@ -152,8 +152,14 @@ impl AgentRuntime {
                 if !relayed {
                     return Ok(endpoint);
                 }
-                self.serve_cdp_relay(lease_id, profile_id, external_principal, client_roots)
-                    .map(Some)
+                self.serve_cdp_relay(
+                    lease_id,
+                    profile_id,
+                    session_id,
+                    external_principal,
+                    client_roots,
+                )
+                .map(Some)
             })
         };
 
@@ -545,13 +551,15 @@ impl AgentRuntime {
         Some((state, lease_cdp_access(&manager, lease_id, mode)?))
     }
 
-    /// The endpoint of the lease's CDP relay, which is started on the first call. Refused requests
-    /// are audited like those of `browser-control`, up to [`MAX_AUDITED_REFUSALS`] per relay. Called
-    /// in [`Self::while_wanted`], so whoever ends the session finds the lease with its relay.
-    fn serve_cdp_relay(
+    /// The endpoint of the lease's CDP relay, which is started on the first call, once that is on the
+    /// record. Refused requests are audited like those of `browser-control`, up to
+    /// [`MAX_AUDITED_REFUSALS`] per relay. Called in [`Self::while_wanted`], so whoever ends the session
+    /// finds the lease with its relay, and one session starts one at a time.
+    pub(super) fn serve_cdp_relay(
         &self,
         lease_id: &BrowserLeaseId,
         profile_id: &ProfileId,
+        session_id: &PrincipalSessionId,
         external_principal: Option<&ExternalPrincipal>,
         client_roots: &[u32],
     ) -> Result<String, ProtocolError> {
@@ -591,11 +599,22 @@ impl AgentRuntime {
                 limits: Limits::default(),
             }
         };
-        let mut manager = self.manager();
-        if !manager.lease_is_relayed(lease_id) {
+        let is_new = {
+            let manager = self.manager();
+            manager.lease_is_open(lease_id) && !manager.lease_is_relayed(lease_id)
+        };
+        if is_new {
             check_descriptors()?;
+            // Without the manager: a slow disk must not keep it from ending browsers.
+            audit_relay(
+                &self.audit_gate,
+                lease_id,
+                profile_id,
+                session_id,
+                external_principal,
+            )?;
         }
-        manager
+        self.manager()
             .serve_cdp_relay(lease_id, options)
             .map_err(|e| match e {
                 CdpError::Busy => ProtocolError::new(
@@ -1034,6 +1053,26 @@ fn audit_cookies(
     }
 }
 
+/// Record that an MCP server of the session gets the browser. Without the record it does not.
+fn audit_relay(
+    audit_gate: &AuditGate,
+    lease_id: &BrowserLeaseId,
+    profile_id: &ProfileId,
+    session_id: &PrincipalSessionId,
+    external_principal: Option<&ExternalPrincipal>,
+) -> Result<(), ProtocolError> {
+    let record = BrowserLeaseRelayBuilder::new(lease_id.clone(), profile_id.clone(), session_id)
+        .build()
+        .attributed_to(external_principal);
+    audit_gate.record(record).map(drop).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            format!("audit record for the browser's relay failed: {e}"),
+            RecommendedAction::Abort,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,6 +1171,10 @@ mod tests {
         .unwrap();
         let error = audit_cookies(&broken, &session, None, &profile, url, granted(), || Ok(()))
             .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+        // Nor is there a relay.
+        let lease = BrowserLeaseId::new();
+        let error = audit_relay(&broken, &lease, &profile, &session, None).unwrap_err();
         assert_eq!(error.code, ErrorCode::Internal);
     }
 }

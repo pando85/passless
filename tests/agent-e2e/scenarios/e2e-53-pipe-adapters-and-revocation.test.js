@@ -103,6 +103,8 @@ scenario({
   const audit = auditEvents(await stack.daemon.audit());
   const launches = audit.filter(e => e.kind === 'browser_lease.launch');
   assert.deepEqual(launches.map(e => [e.profile_id, e.cdp_expose]), [['agent', 'pipe'], ['agent', 'pipe']], 'the refused callers started no lease');
+  const leases = kind => audit.filter(e => e.kind === kind).map(e => e.lease_id).sort();
+  assert.deepEqual(leases('browser_lease.relay'), leases('browser_lease.launch'), 'each MCP server that got a browser is on record, once');
   assert.ok(audit.some(e => e.cdp_method === 'Target.attachToBrowserTarget' && e.outcome === 'denied'), 'the refused command is audited');
   assert.ok(!JSON.stringify(audit).includes(new URL(endpoint).pathname), "the relay's secret is not in the audit log");
 });
