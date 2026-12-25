@@ -1655,8 +1655,18 @@ mod dbus_tests {
             let names = offered(&double);
             assert_eq!(names.len(), expected.len(), "{names:?}");
             // Only notify-osd has such a button.
-            let body = double.wait_for("Notify")["body"].to_string();
+            let body = double.wait_for("Notify")["body"].clone();
+            let body = body.as_str().unwrap();
             assert!(!body.contains("OK does not"), "{body}");
+            // Without buttons, the prompt says what a click does before all else.
+            let hint = "A click means Accept. To refuse, close this message.\n\n";
+            let is_click = expected == ["default"];
+            assert_eq!(
+                body.starts_with(hint),
+                is_click,
+                "{server}, {question}: {body}"
+            );
+            assert_eq!(body.contains("A click means"), is_click, "{body}");
             for (name, expected) in names.iter().zip(expected) {
                 let random = name.strip_prefix(expected).expect(name);
                 let length = if *expected == "default" { 0 } else { 32 };

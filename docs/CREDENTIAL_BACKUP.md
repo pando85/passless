@@ -5,7 +5,7 @@ Passless uses the word "backup" for two related but distinct things:
 1. **Backup eligibility** — the WebAuthn `BE`/`BS` credential state.
 2. **Encrypted backup and restore** — Passless vendor commands that export one software credential as an opaque encrypted bundle and restore it later.
 
-The encrypted export path is disabled by default and never sends plaintext credential key material to the client process.
+The encrypted export path is disabled by default, asks you before every export, and never sends plaintext credential key material to the client process.
 
 ## Backup eligibility (BE / BS)
 
@@ -52,7 +52,7 @@ The [sync to a remote agent server](raa/sync.md#the-signature-counter) also copi
 
 ## Security model
 
-Backup/restore uses Passless vendor CTAP commands (`0x43` and `0x44`) and the normal credential-management PIN/UV authorization path. The CLI additionally requires an explicit acknowledgement flag for export and restore.
+Backup/restore uses Passless vendor CTAP commands (`0x43` and `0x44`) and the normal credential-management PIN/UV authorization path. Before an export, Passless also [asks you on the desktop](#the-question-before-an-export). The CLI additionally requires an explicit acknowledgement flag for export and restore.
 
 The important boundary is the running authenticator:
 
@@ -66,7 +66,7 @@ The important boundary is the running authenticator:
 - credentials whose key was generated in a TPM (portable or device-bound) are rejected. The legacy TPM
   mode only seals software keys, so its credentials can be exported.
 
-A successful export is two-phase. Passless first prepares the encrypted bundle. The client writes it with mode `0600`, fsyncs it, atomically renames it into place and fsyncs the parent directory. Only then does the client send a commit token back to the authenticator. The source credential changes from `BE=1, BS=0` to `BE=1, BS=1` only after that commit succeeds.
+A successful export is two-phase. Passless first prepares the encrypted bundle. The client writes it with mode `0600`, fsyncs it, atomically renames it into place and fsyncs the parent directory. Only then does the client send a commit token back to the authenticator. For one minute after your yes, the token of this copy is enough for that; later the client asks for the PIN or a click again. The source credential changes from `BE=1, BS=0` to `BE=1, BS=1` only after that commit succeeds.
 
 ## Wrapping keys
 
@@ -125,9 +125,41 @@ Requirements:
 - `enable_credential_backup = true`;
 - the credential is software-backed and already backup eligible;
 - the selected wrapping-key file exists and passes ownership/permission checks;
-- user verification or PIN authorization succeeds.
+- user verification or PIN authorization succeeds;
+- you accept [the question](#the-question-before-an-export).
 
 Passless refuses to overwrite an existing output file.
+
+### The question before an export
+
+Before a copy leaves Passless, it asks on the desktop, also when you typed the PIN and whatever the settings. The question
+names the site, the account and the backup key. Any program on the computer can start an export, and Passless can't tell
+which one did: if it was not you, choose **Deny** or close the message.
+
+```mermaid
+flowchart TD
+    A[passless client backup] --> B[PIN, or a click if there is none]
+    B --> C{Can Passless ask<br/>on the desktop?}
+    C -->|yes| D{Your answer}
+    D -->|Accept| E[The encrypted copy is saved]
+    D -->|Deny, closed or no answer| F[Nothing is exported]
+    C -->|"no: automatic mode"| G{Is a PIN set?}
+    G -->|yes| E
+    G -->|no| F
+    C -->|"no: no notifications"| F
+```
+
+### Without a desktop
+
+Over SSH or on a server, nobody can be asked, and the export is refused. If you want exports there, set a
+[PIN](PIN.md) and start Passless with `PASSLESS_INTERACTION_MODE=automatic`. The PIN then takes the place of the question.
+Without a PIN, the export is refused there.
+
+**Set the PIN before you start this mode.** In it, any program that can reach the security key can set the first PIN without
+asking you, and then export.
+
+That mode [answers the other questions too](NOTIFICATIONS.md#without-a-desktop-automatic-approval). If you need it only for a
+backup, start Passless without it afterwards.
 
 ## Restore a credential
 

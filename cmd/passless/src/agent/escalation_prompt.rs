@@ -60,7 +60,9 @@
 //! prompt and `allow_session` only for an account confirmation.
 //!
 //! This file is also compiled into `agent-prompt-probe` through `#[path]`, so it depends only on
-//! `std` and external crates.
+//! `prompt_text`, `std` and external crates.
+
+use crate::prompt_text::sanitize_line;
 
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
@@ -402,48 +404,6 @@ pub struct PromptFields {
 
 /// Bytes of an account name a sign-in prompt shows.
 pub const MAX_PROMPT_ACCOUNT_BYTES: usize = 64;
-
-fn is_bidi_or_zero_width_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
-}
-
-/// One bounded visual line: no line breaks, no control, Bidi or zero-width characters, and no
-/// markup characters (servers with `body-markup` would interpret them).
-pub(crate) fn sanitize_line(input: &str, max_bytes: usize) -> String {
-    let mut out = String::with_capacity(input.len().min(max_bytes));
-    let mut previous_was_space = false;
-    for original in input.chars() {
-        let ch = if matches!(original, '\n' | '\r' | '\t') {
-            ' '
-        } else if original.is_control()
-            || is_bidi_or_zero_width_control(original)
-            || matches!(original, '<' | '>' | '&')
-        {
-            continue;
-        } else {
-            original
-        };
-        let is_space = ch.is_whitespace();
-        if is_space && previous_was_space {
-            continue;
-        }
-        let rendered = if is_space { ' ' } else { ch };
-        if out.len() + rendered.len_utf8() > max_bytes {
-            break;
-        }
-        out.push(rendered);
-        previous_was_space = is_space;
-    }
-    out.trim().to_string()
-}
 
 /// An agent's note as the audit keeps it (ADR 0014 amendment section 2.3): the prompt's line
 /// rules (one line; no control, Bidi, zero-width or markup characters), cut at a character

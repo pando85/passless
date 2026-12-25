@@ -67,9 +67,7 @@ use crate::agent::escalation::{
     AccountChoice, EscalationRefusal, EscalationRequest, PRE_REQUEST_PENDING_LIMIT,
     PreRequestParams, PreRequestState, StoreCounter, WaiterSession,
 };
-use crate::agent::escalation_prompt::{
-    MAX_PROMPT_ACCOUNT_BYTES, sanitize_agent_note, sanitize_line,
-};
+use crate::agent::escalation_prompt::{MAX_PROMPT_ACCOUNT_BYTES, sanitize_agent_note};
 use crate::agent::granted_rules::{PermittingRule, RequestSource};
 use crate::agent::refusal_ledger::{Admission, RefusalKey, RefusalLedger, SummaryTemplate};
 use crate::agent::register::StorageCounter;
@@ -78,6 +76,7 @@ use crate::agent::sign::{
     CandidateSource, PermittedAccount, PermittedAccounts, cannot_open, permitted_accounts,
     store_unavailable,
 };
+use crate::prompt_text::sanitize_line;
 
 /// Per principal session bookkeeping of pre-requests: the refusal ledgers (ADR 0014 sections 9
 /// and 12, review M2: refusals are coalesced per session) and the parked calls. Plain

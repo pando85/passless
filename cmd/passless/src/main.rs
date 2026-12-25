@@ -9,6 +9,7 @@ mod instance_lock;
 mod logging;
 mod notification;
 mod pin_storage;
+mod prompt_text;
 mod storage;
 #[cfg(feature = "sync")]
 mod sync;

@@ -183,7 +183,8 @@ struct Question {
 }
 
 impl Question {
-    /// Show `notification` on `server` with the labels for yes and, where it has buttons, for no.
+    /// Show `notification` on `server` with the labels for yes and, where it has buttons, for no. The text
+    /// says how to answer if that is not plain from the buttons, so the question itself names none.
     fn show(
         server: Server,
         notification: &mut Notification,
@@ -193,6 +194,11 @@ impl Question {
     ) -> Result<Self, String> {
         let actions = Actions::new(answers)?;
         notification.action(&actions.yes, yes);
+        if answers == Answers::Click && no.is_some() {
+            // First, as the server can cut a long text.
+            let hint = format!("A click means {yes}. To refuse, close this message.\n\n");
+            notification.body.insert_str(0, &hint);
+        }
         if let (Some(action), Some(label)) = (&actions.no, no) {
             notification.action(action, label);
             // It adds OK and Cancel to every dialog.

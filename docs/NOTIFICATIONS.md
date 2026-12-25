@@ -18,8 +18,8 @@ This is about the prompts for your own passkeys. For the prompts of agents see
 | Dunst, verification and other questions | Accept in its menu, such as `dunstctl context` | Deny there, or close it |
 | mako and quickshell | **A click on the notification** | Close it, in mako by default with a right click |
 
-With mako and quickshell there is no button to read first, so look at the text before you click. What a click does in
-quickshell depends on your own shell configuration.
+With mako and quickshell there is no button to read first, so each prompt begins with "A click means Accept. To refuse,
+close this message." Look at the text before you click. What a click does in quickshell depends on your own shell configuration.
 
 Passless takes an answer only from the notification server that shows the prompt. If that server ends or another one
 takes its place while a prompt is open, the request is refused, and you can start it again.
@@ -230,7 +230,9 @@ Environment=PASSLESS_INTERACTION_MODE=automatic
 - It changes only the confirmation of passkey operations. Yes/no questions, such as those for setting up a store or
   choosing a key, stay interactive. If a [PIN](PIN.md) is required, it is still required. Setting the
   first PIN needs no answer in this mode.
-- It never lowers the [protection level](CRED_PROTECT.md#authorization-and-consent) of a passkey.
+- Without a PIN, it lowers no [protection level](CRED_PROTECT.md#authorization-and-consent) and
+  [exports](CREDENTIAL_BACKUP.md#without-a-desktop) no passkey. Set the PIN before you start this mode: in it, any program
+  that can reach the security key can set the first one, and then do both.
 - Agents don't need it: their [rules](agents/rules.md) decide, and they may even
   [refuse to start](agents/containment.md#automatic-interaction-mode) with it. For a server, see
   [remote agent access](raa/README.md).

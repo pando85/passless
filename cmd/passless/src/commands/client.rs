@@ -1565,6 +1565,129 @@ fn vendor_response_payload<'a>(response: &'a [u8], operation: &str) -> Result<&'
     )))
 }
 
+/// Why Passless did not hand out a copy.
+fn export_failure(error: &soft_fido2::Error) -> passless_core::Error {
+    use soft_fido2::StatusCode;
+
+    let is = |status: StatusCode| matches!(error, soft_fido2::Error::CtapError(code) if *code == status as u8);
+    let reason = if is(StatusCode::OperationDenied) {
+        "the question on the desktop was refused, closed or not answered in time".to_string()
+    } else if is(StatusCode::NotAllowed) {
+        "Passless could not ask you on the desktop. Without a desktop, an export needs a PIN and \
+         PASSLESS_INTERACTION_MODE=automatic: \
+         https://github.com/pando85/passless/blob/master/docs/CREDENTIAL_BACKUP.md#without-a-desktop"
+            .to_string()
+    } else {
+        format!("{error:?}")
+    };
+    passless_core::Error::Other(format!(
+        "Credential backup failed: {reason}. Nothing was exported"
+    ))
+}
+
+/// Whether Passless wants a commit to be authorized: it was not told in time, or it is an older version.
+fn commit_needs_authorization(error: &soft_fido2::Error) -> bool {
+    use soft_fido2::StatusCode;
+
+    let statuses = [StatusCode::PuatRequired, StatusCode::MissingParameter];
+    matches!(error, soft_fido2::Error::CtapError(code) if statuses.iter().any(|status| *status as u8 == *code))
+}
+
+/// The authenticator that exports a passkey.
+trait Exporter {
+    /// A status other than success is an error, and the response is only the CBOR map after it.
+    fn send(&mut self, request: &[u8]) -> std::result::Result<Vec<u8>, soft_fido2::Error>;
+    fn authorize(&mut self, auth_data: &[u8]) -> Result<(u8, Vec<u8>)>;
+}
+
+struct ExportDevice {
+    transport: Transport,
+    output: OutputFormat,
+}
+
+impl Exporter for ExportDevice {
+    fn send(&mut self, request: &[u8]) -> std::result::Result<Vec<u8>, soft_fido2::Error> {
+        // Every keepalive starts this time anew, so it is not a limit for the user's answer.
+        self.transport
+            .send_ctap_command(CMD_PASSLESS_BACKUP, request, 30_000)
+    }
+
+    fn authorize(&mut self, auth_data: &[u8]) -> Result<(u8, Vec<u8>)> {
+        vendor_pin_uv_auth(&mut self.transport, self.output, auth_data)
+    }
+}
+
+/// Write an encrypted copy of a passkey to `output_file`, and tell Passless that it is saved.
+fn export_to_file(
+    device: &mut impl Exporter,
+    credential_id: &[u8],
+    recipient: &str,
+    output_file: &Path,
+) -> Result<()> {
+    let (protocol, auth_param) =
+        device.authorize(&backup_prepare_auth_data(credential_id, recipient))?;
+    let request = soft_fido2_ctap::cbor::MapBuilder::new()
+        .insert(1, BACKUP_PREPARE_SUBCOMMAND)
+        .and_then(|builder| builder.insert_bytes(2, credential_id))
+        .and_then(|builder| builder.insert(3, recipient))
+        .and_then(|builder| builder.insert(4, protocol))
+        .and_then(|builder| builder.insert_bytes(5, &auth_param))
+        .and_then(|builder| builder.build())
+        .map_err(|_| passless_core::Error::Other("Failed to encode backup request".to_string()))?;
+    let response = device
+        .send(&request)
+        .map_err(|error| export_failure(&error))?;
+    let payload = vendor_response_payload(&response, "Credential backup prepare")?;
+    let parser = soft_fido2_ctap::cbor::MapParser::from_bytes(payload).map_err(|status| {
+        passless_core::Error::Other(format!("Invalid backup response: {:?}", status))
+    })?;
+    let bundle = parser.get_bytes(1).map_err(|status| {
+        passless_core::Error::Other(format!("Backup response omitted bundle: {:?}", status))
+    })?;
+    let token = parser.get_bytes(2).map_err(|status| {
+        passless_core::Error::Other(format!("Backup response omitted token: {:?}", status))
+    })?;
+    atomic_write_backup(output_file, &bundle)?;
+
+    let not_told = |reason: String| {
+        passless_core::Error::Other(format!(
+            "Backup was written to {}, but authenticator finalization failed: {reason}",
+            output_file.display()
+        ))
+    };
+    let mut answer = device.send(&backup_commit_request(credential_id, &token, None)?);
+    if answer.as_ref().is_err_and(commit_needs_authorization) {
+        let authorization = device
+            .authorize(&backup_commit_auth_data(credential_id, &token))
+            .map_err(|error| not_told(error.to_string()))?;
+        let request = backup_commit_request(credential_id, &token, Some(authorization))?;
+        answer = device.send(&request);
+    }
+    let response = answer.map_err(|error| not_told(format!("{error:?}")))?;
+    vendor_response_payload(&response, "Credential backup commit")?;
+    Ok(())
+}
+
+/// Tells Passless that the copy with `token` is saved.
+pub(crate) fn backup_commit_request(
+    credential_id: &[u8],
+    token: &[u8],
+    authorization: Option<(u8, Vec<u8>)>,
+) -> Result<Vec<u8>> {
+    let mut request = soft_fido2_ctap::cbor::MapBuilder::new()
+        .insert(1, BACKUP_COMMIT_SUBCOMMAND)
+        .and_then(|builder| builder.insert_bytes(2, credential_id))
+        .and_then(|builder| builder.insert_bytes(3, token));
+    if let Some((protocol, param)) = authorization {
+        request = request
+            .and_then(|builder| builder.insert(4, protocol))
+            .and_then(|builder| builder.insert_bytes(5, &param));
+    }
+    request
+        .and_then(|builder| builder.build())
+        .map_err(|_| passless_core::Error::Other("Failed to encode backup commit".to_string()))
+}
+
 fn atomic_write_backup(path: &Path, data: &[u8]) -> Result<()> {
     if path.exists() {
         return Err(passless_core::Error::Other(format!(
@@ -1650,56 +1773,13 @@ pub fn credential_backup(
     let credential_id = hex::decode(credential_id_hex).map_err(|error| {
         passless_core::Error::Other(format!("Invalid credential ID hex: {:?}", error))
     })?;
-    let mut transport = open_authenticator(device)?;
-
-    let prepare_auth_data = backup_prepare_auth_data(&credential_id, recipient);
-    let (protocol, auth_param) = vendor_pin_uv_auth(&mut transport, output, &prepare_auth_data)?;
-    let request = soft_fido2_ctap::cbor::MapBuilder::new()
-        .insert(1, BACKUP_PREPARE_SUBCOMMAND)
-        .and_then(|builder| builder.insert_bytes(2, &credential_id))
-        .and_then(|builder| builder.insert(3, recipient))
-        .and_then(|builder| builder.insert(4, protocol))
-        .and_then(|builder| builder.insert_bytes(5, &auth_param))
-        .and_then(|builder| builder.build())
-        .map_err(|_| passless_core::Error::Other("Failed to encode backup request".to_string()))?;
-    let response = transport
-        .send_ctap_command(CMD_PASSLESS_BACKUP, &request, 30_000)
-        .map_err(|error| {
-            passless_core::Error::Other(format!("Credential backup failed: {:?}", error))
-        })?;
-    let payload = vendor_response_payload(&response, "Credential backup prepare")?;
-    let parser = soft_fido2_ctap::cbor::MapParser::from_bytes(payload).map_err(|status| {
-        passless_core::Error::Other(format!("Invalid backup response: {:?}", status))
-    })?;
-    let bundle = parser.get_bytes(1).map_err(|status| {
-        passless_core::Error::Other(format!("Backup response omitted bundle: {:?}", status))
-    })?;
-    let token = parser.get_bytes(2).map_err(|status| {
-        passless_core::Error::Other(format!("Backup response omitted token: {:?}", status))
-    })?;
-    atomic_write_backup(output_file, &bundle)?;
-
-    let commit_auth_data = backup_commit_auth_data(&credential_id, &token);
-    let (protocol, auth_param) = vendor_pin_uv_auth(&mut transport, output, &commit_auth_data)?;
-    let commit_request = soft_fido2_ctap::cbor::MapBuilder::new()
-        .insert(1, BACKUP_COMMIT_SUBCOMMAND)
-        .and_then(|builder| builder.insert_bytes(2, &credential_id))
-        .and_then(|builder| builder.insert_bytes(3, &token))
-        .and_then(|builder| builder.insert(4, protocol))
-        .and_then(|builder| builder.insert_bytes(5, &auth_param))
-        .and_then(|builder| builder.build())
-        .map_err(|_| passless_core::Error::Other("Failed to encode backup commit".to_string()))?;
-    let commit_response = transport
-        .send_ctap_command(CMD_PASSLESS_BACKUP, &commit_request, 30_000)
-        .map_err(|error| {
-            passless_core::Error::Other(format!(
-                "Backup was written to {}, but authenticator finalization failed: {:?}",
-                output_file.display(),
-                error
-            ))
-        })?;
-    vendor_response_payload(&commit_response, "Credential backup commit")?;
-    transport.close();
+    let transport = open_authenticator(device)?;
+    if output == OutputFormat::Plain {
+        println!("Passless may ask on the desktop before it exports a passkey. Answer there.");
+    }
+    let mut device = ExportDevice { transport, output };
+    export_to_file(&mut device, &credential_id, recipient, output_file)?;
+    device.transport.close();
 
     match output {
         OutputFormat::Plain => println!(
@@ -3229,6 +3309,96 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn a_refused_export_says_why_and_what_helps() {
+        use soft_fido2::StatusCode;
+
+        let text = |status: StatusCode| {
+            export_failure(&soft_fido2::Error::CtapError(status as u8)).to_string()
+        };
+        let refused = text(StatusCode::OperationDenied);
+        assert!(refused.contains("refused, closed or not answered in time"));
+        let nobody = text(StatusCode::NotAllowed);
+        assert!(nobody.contains("needs a PIN and PASSLESS_INTERACTION_MODE=automatic"));
+        assert!(nobody.contains("CREDENTIAL_BACKUP.md#without-a-desktop"));
+        assert!(text(StatusCode::NoCredentials).contains("CtapError(46)"));
+        for text in [refused, nobody] {
+            assert!(text.contains("Nothing was exported"), "{text}");
+        }
+        let docs = include_str!("../../../../docs/CREDENTIAL_BACKUP.md");
+        assert!(docs.contains("\n### Without a desktop\n"));
+    }
+
+    /// Answers as the transport does: a status other than success is an error.
+    struct FakeExporter {
+        answers: std::collections::VecDeque<std::result::Result<Vec<u8>, soft_fido2::Error>>,
+        /// Whether each request had an authorization.
+        requests: Vec<bool>,
+        authorizations: usize,
+    }
+
+    impl Exporter for FakeExporter {
+        fn send(&mut self, request: &[u8]) -> std::result::Result<Vec<u8>, soft_fido2::Error> {
+            let parser = soft_fido2_ctap::cbor::MapParser::from_bytes(request).unwrap();
+            self.requests.push(parser.get_bytes(5).is_ok());
+            self.answers.pop_front().expect("one request too many")
+        }
+
+        fn authorize(&mut self, _: &[u8]) -> Result<(u8, Vec<u8>)> {
+            self.authorizations += 1;
+            Ok((2, vec![0; 32]))
+        }
+    }
+
+    /// The commit goes without an authorization first. A daemon that was not told within a minute, or an
+    /// older one, wants it.
+    #[test]
+    fn an_export_is_finished_with_new_and_old_daemons() {
+        use soft_fido2::StatusCode;
+
+        let refuse = |status: StatusCode| Err(soft_fido2::Error::CtapError(status as u8));
+        let copy = || {
+            let map = soft_fido2_ctap::cbor::MapBuilder::new()
+                .insert_bytes(1, b"the copy")
+                .and_then(|map| map.insert_bytes(2, &[7; 32]))
+                .and_then(|map| map.build());
+            Ok(map.unwrap())
+        };
+        let done = || Ok(vec![0xa0]);
+        let export = |answers: Vec<_>| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("copy");
+            let mut device = FakeExporter {
+                answers: answers.into(),
+                requests: Vec::new(),
+                authorizations: 0,
+            };
+            let result = export_to_file(&mut device, &[1; 32], "home-backup", &file);
+            assert!(device.answers.is_empty(), "a request is missing");
+            let is_written = std::fs::read(&file).is_ok_and(|copy| copy == b"the copy");
+            let error = result.err().map(|error| error.to_string());
+            (error, is_written, device.requests, device.authorizations)
+        };
+
+        assert_eq!(
+            export(vec![copy(), done()]),
+            (None, true, vec![true, false], 1)
+        );
+        for status in [StatusCode::PuatRequired, StatusCode::MissingParameter] {
+            assert_eq!(
+                export(vec![copy(), refuse(status), done()]),
+                (None, true, vec![true, false, true], 2)
+            );
+        }
+        let (error, is_written, requests, _) =
+            export(vec![copy(), refuse(StatusCode::IntegrityFailure)]);
+        assert!(error.unwrap().contains("Backup was written to"));
+        assert_eq!((is_written, requests.len()), (true, 2));
+        let (error, is_written, requests, _) = export(vec![refuse(StatusCode::OperationDenied)]);
+        assert!(error.unwrap().contains("refused, closed or not answered"));
+        assert_eq!((is_written, requests.len()), (false, 1));
     }
 
     #[test]
