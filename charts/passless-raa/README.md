@@ -202,16 +202,16 @@ For example with cert-manager and a CA of your own:
 ```yaml
 apiVersion: cert-manager.io/v1
 kind: Certificate
-metadata: {name: raa-tls, namespace: raa}
+metadata: {name: raa-internal-tls, namespace: raa}
 spec:
-  secretName: raa-tls
+  secretName: raa-internal-tls    # not the one of the ingress, which is for its public name
   dnsNames: [passless-raa.raa.svc, passless-raa.raa.svc.cluster.local]
   issuerRef: {name: internal-ca, kind: ClusterIssuer}
 ```
 
 ```yaml
 gateway:
-  tls: {existingSecret: raa-tls}    # with tls.crt and tls.key
+  tls: {existingSecret: raa-internal-tls}    # with tls.crt and tls.key
 ```
 
 - The Service's port then speaks **only HTTPS**, and its name is `https` instead of `http`. Clients in the cluster use

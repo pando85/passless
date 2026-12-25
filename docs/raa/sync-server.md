@@ -275,8 +275,8 @@ A network policy knows no paths. The ingress controller can reach all of port 80
 
 **Behind the ingress** the requests go to the pod in plain HTTP, unless you change that. The passkeys in them are sealed, the tokens
 are not, and whoever records them and later gets the server's encryption key can open the passkeys. If nothing else
-encrypts this hop, give raa-gateway a certificate with `gateway.tls`, and tell the ingress to speak HTTPS to it and to check it:
-[how](../../charts/passless-raa/README.md#tls-inside-the-cluster).
+encrypts this hop, give raa-gateway a certificate with `gateway.tls`. Its port then speaks only HTTPS, so tell both the ingress and
+the MCP gateway to use that and to check the certificate: [how](../../charts/passless-raa/README.md#tls-inside-the-cluster).
 
 **Check it from outside:**
 
