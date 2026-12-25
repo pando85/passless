@@ -33,11 +33,20 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Self {
-        Self::start_with_descriptors(None)
+        Self::start_with(None, "")
+    }
+
+    /// With settings for `[agents]`.
+    fn start_with_settings(settings: &str) -> Self {
+        Self::start_with(None, settings)
     }
 
     /// `limit`: the daemon's `RLIMIT_NOFILE`.
-    fn start_with_descriptors(limit: Option<libc::rlim_t>) -> Self {
+    fn start_with_descriptors(limit: libc::rlim_t) -> Self {
+        Self::start_with(Some(limit), "")
+    }
+
+    fn start_with(limit: Option<libc::rlim_t>, settings: &str) -> Self {
         let dir = TempDir::new().unwrap();
         for name in ["run", "home", "fido2"] {
             DirBuilder::new()
@@ -80,6 +89,7 @@ audit_path = "{root}/audit"
 state_dir = "{root}/state"
 browser_path = "{root}/browser"
 browser_profile_mib = 64
+{settings}
 "#
         );
         let profile = |name: &str| {
@@ -698,6 +708,31 @@ fn a_policy_reload_closes_all_browsers_of_the_changed_profiles_together() {
     assert!(kept.iter().all(runs), "{kept:?} of {:?}", daemon.browsers());
 }
 
+/// The thread that follows the file and the command know of each other.
+#[test]
+fn a_file_that_is_put_back_after_a_reload_by_command_is_applied_again() {
+    let daemon = Daemon::start_with_settings("reload_on_change = true");
+    let path = daemon.dir.path().join("config.toml");
+    let policy = |d: &Daemon| {
+        let shown = d.admin_ok(&["policy", "show", "many"]);
+        let digest = shown.lines().find(|line| line.contains("digest"));
+        digest.expect(&shown).to_string()
+    };
+    let first = std::fs::read_to_string(&path).unwrap();
+    let second = first.replace("profiles.many]\n", "profiles.many]\nmax_operations = 3\n");
+    let before = policy(&daemon);
+    std::fs::write(&path, &second).unwrap();
+    daemon.wait_for("the change", |d| policy(d) != before);
+    std::fs::write(&path, &first).unwrap();
+    daemon.wait_for("the first file", |d| policy(d) == before);
+
+    std::fs::write(&path, &second).unwrap();
+    daemon.admin_ok(&["policy", "reload", "many"]);
+    assert_ne!(policy(&daemon), before);
+    std::fs::write(&path, &first).unwrap();
+    daemon.wait_for("the first file again", |d| policy(d) == before);
+}
+
 /// Its agents get no other browser either, also not after `profile enable`.
 #[test]
 fn a_profile_that_a_reload_removes_ends_at_once_and_stays_out() {
@@ -913,7 +948,7 @@ fn a_disabled_profile_gets_no_browser() {
 
 #[test]
 fn sessions_leave_descriptors_for_the_administrative_socket() {
-    let mut daemon = Daemon::start_with_descriptors(Some(160));
+    let mut daemon = Daemon::start_with_descriptors(160);
     let mut refused = false;
     for _ in 0..160 {
         let mut run = daemon
