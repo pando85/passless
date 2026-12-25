@@ -909,6 +909,20 @@ behind an MCP gateway:
 - Rotate the encryption key, and renew the peer certificate, during use.
 - From V1 to this release, with its expected interruption. From then on, every release with pods of both.
 
+`make chart-ha-gate` does this, each part on a kind cluster of its own: [RELEASE.md](../../RELEASE.md#several-pods) has
+the parts and what runs in CI, and [the measured times](../raa/high-availability.md#measured-times) are from it.
+Only `proxy` has the MCP gateway in front, and only `owner`, `bystander`, `builds` and `release` have three pods; the
+others have the one or two that they need. A daemon is killed in `charts/passless-raa/tests/e2e-ha.sh`, while its pod drains.
+
+Open: on 2026-12-24 one sign-in failed while the encryption key was changed, probably on a pod that drained. The cause is
+not known: what the website said and the log of the pod were not kept, as they are now. It did not happen again in 36
+changes with about 1,900 sign-ins.
+
+With several gateways, a passkey that a user deleted could come back at the server: if the connection broke while it was
+sent, one gateway could store it after another had deleted it. Since #828 passless sends such a deletion once more, 90
+seconds after the sending ended. Tests of the sync engine with a simulated server show this. The gate sends and deletes a
+passkey with a client of its own; `passless sync` itself has not run against several pods.
+
 The rest:
 
 - E2E: a pod's service-account token maps to the right profile; wrong audience, expired, unknown

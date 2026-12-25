@@ -35,13 +35,14 @@ async function draining(address) {
 }
 
 async function signIn(agent) {
-  if (!await agent.signsIn()) throw new Error('the sign-in failed');
+  const result = await agent.press('Sign in with a passkey', agent.account);
+  if (result !== `Signed in as ${agent.account}`) throw new Error(`${agent.name}'s sign-in on ${owner(agent)}: ${result}`);
 }
 
 /** One look at the page, which has to be as the last sign-in left it: the same browser. */
 async function look(agent) {
   const page = await agent.call('browser_snapshot');
-  if (!page.includes('Signed in as alice')) throw new Error(`not signed in any more: ${page}`);
+  if (!page.includes(`Signed in as ${agent.account}`)) throw new Error(`not signed in any more: ${page}`);
 }
 
 /** A tool call that is under way when the session is cut off. Resolves to its answer, and when that came. */
@@ -169,8 +170,15 @@ const steps = {
   },
 };
 
-const [step, ...args] = process.argv.slice(2);
-steps[step](...args.map(arg => /^\d+$/.test(arg) ? Number(arg) : arg)).catch(err => {
-  console.error(`[${((Date.now() - started) / 1000).toFixed(1)} s] FAIL: ${err.stack || err}`);
-  process.exit(1);
-});
+/** Run the step that the command line names. */
+function run(steps) {
+  const [step, ...args] = process.argv.slice(2);
+  steps[step](...args.map(arg => /^\d+$/.test(arg) ? Number(arg) : arg)).catch(err => {
+    console.error(`[${((Date.now() - started) / 1000).toFixed(1)} s] FAIL: ${err.stack || err}`);
+    process.exit(1);
+  });
+}
+
+module.exports = { at, check, hang, log, look, owner, run, signIn, sleep };
+
+if (require.main === module) run(steps);

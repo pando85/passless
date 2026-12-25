@@ -173,7 +173,7 @@ gantt
 
 ### Measured times
 
-From the [gate for releases](../../RELEASE.md), in [kind](https://kind.sigs.k8s.io) with Kubernetes' default
+From the [gate for releases](../../RELEASE.md#several-pods), in [kind](https://kind.sigs.k8s.io) with Kubernetes' default
 settings, two or three pods on nodes of their own, the images already on the nodes, and agents that sign in with real
 browsers. Your cluster may need longer to start a pod.
 
@@ -190,7 +190,7 @@ browsers. Your cluster may need longer to start a pod.
 | **Vault was sealed for a minute** | A sign-in failed after 1 second, a new session with 502 at once. In open sessions no other call failed. The pods could be replaced meanwhile, in 6 to 12 seconds. 2 seconds after Vault was back, the same session could sign in again, and after 7 seconds another user had signed in in a new one |
 | **The identity provider was gone for a minute** | Sessions and sign-ins went on. A pod that started meanwhile did not become ready, so the update waited; it was complete 7 to 36 seconds after the provider was back |
 | **The Secret with the pods' certificate was changed** | The pods used the new files after 6 to 77 seconds. No sign-in failed |
-| **A new passkey** | A pod with an open store of the user saw it after 36 to 57 seconds, also one that the [sync](sync.md) had sent |
+| **A new passkey** | A pod with an open store of the user saw it after 36 to 58 seconds, also one that the [sync](sync.md) had sent |
 
 ## What Vault must offer
 
