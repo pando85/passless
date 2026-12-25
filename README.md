@@ -64,7 +64,7 @@ Users should choose the solution that best fits their own security and practical
   - TPM 2.0 (Experimental), including a [portable TPM backend](docs/TPM_PORTABLE.md)
     with TPM-resident non-exportable keys syncable across devices via a recovery seed, and
     [device-bound keys](docs/TPM_DEVICE_BOUND.md) that never leave one TPM
-  - Local filesystem (testing only)
+  - Local filesystem, as plaintext files unless you [set an encryption key](docs/ENCRYPTED_LOCAL_STORE.md)
 - Security hardening (memory locking, core dump prevention)
 - Credential management via CTAP commands
 - Encrypted credential [backup and restore](docs/CREDENTIAL_BACKUP.md) (software credentials)

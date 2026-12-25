@@ -5,6 +5,10 @@
 //! newline-delimited JSON-RPC on stdio. (libtest prints a header line to stdout first; the gateway
 //! drops it like any non JSON-RPC line.)
 
+mod common;
+
+use common::write_script;
+
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -289,16 +293,14 @@ fi
 fn write_fake_wrapper(dir: &Path) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let script = dir.join("fake-passless");
-    std::fs::write(
+    write_script(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\n{FAKE_SYNC}[ ! -e \"$0.slow-start\" ] || sleep 1\n[ ! -e \"$0.mute\" ] || {{ head -n 1 >/dev/null; exec sleep 60; }}\n[ ! -e \"$0.no-start\" ] || {{ read -r _; echo '{NOT_STARTED}'; exec sleep 60; }}\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
              --exact --nocapture --quiet --test-threads=1\n",
             exe.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     script
 }
 
@@ -1531,7 +1533,7 @@ async fn handles_protocol_versions_like_an_http_client() {
             &["MCP-Protocol-Version: 2025-06-18"],
         )
         .await;
-    assert_eq!(init.status, 200);
+    assert_eq!(init.status, 200, "{}", init.text());
     assert_eq!(init.json()["result"]["protocolVersion"], "2025-06-18");
     let session = init.header("mcp-session-id").unwrap().to_string();
     let with = |version: &'static str| [version];

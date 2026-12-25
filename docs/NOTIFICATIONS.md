@@ -80,6 +80,40 @@ Action: sign in with a passkey as bob
 "Allow this session" lasts until the agent's session ends; nothing is saved.
 ```
 
+## A passkey that cannot be opened
+
+When a sign-in or a registration fails because a passkey of the site cannot be opened, or because the
+passkey store cannot be read, a notification tells the site and the reason. The answer to the browser ends
+the request for every security key. If you confirmed the request in Passless already, or entered your
+PIN for it, the answer is given at once. Otherwise Passless waits until you close the notification, so
+that you can use another key:
+
+```mermaid
+sequenceDiagram
+  actor U as You
+  participant B as Browser
+  participant P as Passless
+  participant K as Another security key
+  B->>P: sign in
+  B->>K: sign in
+  P->>U: notification: which site, why, and what to do
+  alt you use the other key
+    U->>K: touch
+    K-->>B: signed in
+    B->>P: cancel
+    P->>U: the notification goes away
+  else you close the notification, or its time is over
+    P-->>B: refused, which ends the request
+  end
+```
+
+The time is `notification_timeout`, 30 seconds by default. Without a notification server, or with
+`PASSLESS_INTERACTION_MODE=automatic`, Passless answers at once. The silent questions that browsers and
+`ssh-keygen` ask before the real request show nothing and never wait.
+
+While the notification is open, sign-ins of agents with a [same-user profile](agents/same-user.md#latency)
+wait, as they do during every other prompt of your authenticator.
+
 ## Credential folders that cannot be written
 
 Passless doesn't save into a folder that is not safe from other users:

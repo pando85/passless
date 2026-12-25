@@ -1272,6 +1272,15 @@ impl CredentialStorage for PassStorageAdapter {
                 credential_count: credential_ids.len(),
             })
             .collect();
+        result.extend(
+            self.unlisted_sites()
+                .into_iter()
+                .map(|id| RelyingPartyMetadata {
+                    id,
+                    name: None,
+                    credential_count: 0,
+                }),
+        );
         result.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(result)
     }

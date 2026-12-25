@@ -648,7 +648,7 @@ impl SyncConfig {
 /// Note: Cannot derive Clone/Debug because it has #[clap_serde] fields
 #[derive(ClapSerde, Serialize, Deserialize, Debug, ConfigDoc)]
 pub struct AppConfig {
-    /// Storage backend type: pass, tpm (experimental), or local (for testing)
+    /// Storage backend type: pass, tpm (experimental), or local (plaintext files unless an encryption key is set)
     #[arg(short = 't', long = "backend-type", env = "PASSLESS_BACKEND_TYPE")]
     #[serde(default)]
     #[default("pass".to_string())]

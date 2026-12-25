@@ -220,7 +220,6 @@ const MAX_UNREADABLE: usize = 10_000;
 /// Any other error ends it at once: a store that does not answer is not one without credentials, and is
 /// not asked again for each of them. It is also an error, at the end, if there can be more that the store
 /// cannot list ([`CredentialStorage::unlisted_sites`]).
-#[cfg_attr(not(feature = "agent"), allow(dead_code))]
 pub fn for_each_readable<S: CredentialStorage + ?Sized>(
     storage: &mut S,
     filter: CredentialFilter,
@@ -244,7 +243,6 @@ pub fn for_each_readable<S: CredentialStorage + ?Sized>(
 }
 
 /// Whether [`CredentialStorage::unlisted_sites`] has `rp_id`.
-#[cfg_attr(not(feature = "agent"), allow(dead_code))]
 pub fn is_unlisted<S: CredentialStorage + ?Sized>(storage: &mut S, rp_id: &str) -> bool {
     let unlisted = storage.unlisted_sites();
     unlisted.iter().any(|site| site.eq_ignore_ascii_case(rp_id))
@@ -275,7 +273,6 @@ fn walk<S: CredentialStorage + ?Sized>(
 
 /// `(RP ID, credential ID)` of what [`for_each_readable`] passed over: all that the store has, without the
 /// credentials it could read. `None` if the store cannot tell.
-#[cfg_attr(not(feature = "agent"), allow(dead_code))]
 pub fn passed_over<S: CredentialStorage + ?Sized>(
     storage: &S,
     read: &HashSet<Vec<u8>>,
@@ -381,6 +378,25 @@ pub trait SyncReader: Send {
     }
 }
 
+/// See [`CredentialStorage::other_copies`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OtherCopies {
+    /// The sync sends the credentials of the site to a server.
+    pub is_synced: bool,
+    pub git: GitCopies,
+}
+
+/// What Git does with a credential that is deleted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GitCopies {
+    #[default]
+    None,
+    /// The deletion is committed on this computer.
+    History,
+    /// It is also pushed, and the other clones delete the file.
+    Pushed,
+}
+
 /// Trait defining the storage interface for credentials
 ///
 /// Any storage backend must implement this trait.
@@ -421,27 +437,30 @@ pub trait CredentialStorage: Send + Sync {
     /// Delete a credential by ID
     fn delete(&mut self, id: &[u8]) -> Result<()>;
 
-    /// Enumerate relying parties.
+    /// Return relying-party metadata for credential management.
     ///
-    /// Backends with an index should override this method so discovery does not
-    /// require loading or decrypting every credential. The compatibility default
-    /// preserves the historical behavior for backends without metadata indexes.
+    /// Backends that can list credential paths should override this method so
+    /// enumerating relying parties does not decrypt every credential. The default
+    /// reads every credential, and counts those that cannot be opened from the index. A site of
+    /// [`Self::unlisted_sites`] is there without a credential.
     fn list_relying_parties(&mut self) -> Result<Vec<RelyingPartyMetadata>> {
-        let mut credentials = Vec::new();
-        if let Ok(first) = self.read_first(CredentialFilter::None) {
-            credentials.push(first);
-            while let Ok(credential) = self.read_next() {
-                credentials.push(credential);
-            }
-        }
-
+        self.unlisted_sites();
         let mut by_rp: std::collections::HashMap<String, (Option<String>, usize)> =
             std::collections::HashMap::new();
-        for credential in credentials {
-            let entry = by_rp
-                .entry(credential.rp.id.clone())
-                .or_insert((credential.rp.name.clone(), 0));
-            entry.1 += 1;
+        let mut read = HashSet::new();
+        let (unreadable, _) = walk(self, CredentialFilter::None, |credential| {
+            let soft_fido2::Credential { id, rp, .. } = credential;
+            by_rp.entry(rp.id).or_insert((rp.name, 0)).1 += 1;
+            read.insert(id);
+            ControlFlow::Continue(())
+        })?;
+        if unreadable > 0 {
+            for (rp_id, _) in passed_over(self, &read).into_iter().flatten() {
+                by_rp.entry(rp_id).or_default().1 += 1;
+            }
+        }
+        for site in self.unlisted_sites() {
+            by_rp.entry(site).or_default();
         }
 
         let mut result: Vec<_> = by_rp
@@ -480,6 +499,17 @@ pub trait CredentialStorage: Send + Sync {
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         None
+    }
+
+    /// Delete a credential that cannot be opened, only here. The sync sees a file that is missing, and asks
+    /// before it deletes the copy at the server, which may be the only good one.
+    fn delete_unopened(&mut self, id: &[u8]) -> Result<()> {
+        self.delete(id)
+    }
+
+    /// What happens to the other copies of a credential of this site when it is deleted here.
+    fn other_copies(&self, _rp_id: &str) -> OtherCopies {
+        OtherCopies::default()
     }
 
     /// The sites whose credentials the store cannot list now, because it may not open their directory for
@@ -633,6 +663,14 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
         (**self).indexed_credentials()
     }
 
+    fn delete_unopened(&mut self, id: &[u8]) -> Result<()> {
+        (**self).delete_unopened(id)
+    }
+
+    fn other_copies(&self, rp_id: &str) -> OtherCopies {
+        (**self).other_copies(rp_id)
+    }
+
     fn unlisted_sites(&mut self) -> Vec<String> {
         (**self).unlisted_sites()
     }
@@ -717,6 +755,7 @@ pub(crate) mod tests {
         pub(crate) answers: usize,
         pub(crate) reads: Arc<AtomicUsize>,
         pub(crate) unlisted: Vec<String>,
+        pub(crate) copies: OtherCopies,
         /// Cannot be listed from the next read on, as after a refresh of the index.
         pub(crate) closing: Vec<String>,
         left: VecDeque<soft_fido2::Credential>,
@@ -731,6 +770,7 @@ pub(crate) mod tests {
                 reads: Arc::default(),
                 unlisted: Vec::new(),
                 closing: Vec::new(),
+                copies: OtherCopies::default(),
                 left: VecDeque::new(),
             }
         }
@@ -797,10 +837,15 @@ pub(crate) mod tests {
         fn unlisted_sites(&mut self) -> Vec<String> {
             self.unlisted.clone()
         }
+        fn other_copies(&self, rp_id: &str) -> OtherCopies {
+            match self.stored.iter().any(|stored| stored.rp.id == rp_id) {
+                true => self.copies,
+                false => OtherCopies::default(),
+            }
+        }
     }
 
     /// Two credentials: the one that cannot be opened is read first, or last.
-    #[allow(dead_code)] // The library has no agents.
     pub(crate) const BOTH_ORDERS: [&[u8]; 2] = [&[1, 2], &[2, 1]];
 
     #[test]
@@ -856,6 +901,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sites_are_listed_with_what_cannot_be_opened() {
+        for ids in BOTH_ORDERS {
+            let mut store = Damaged::with(ids, &[1]);
+            let mut other = local::tests::credential(3);
+            other.rp.id = "only-unreadable.example".into();
+            store.stored.push(other);
+            store.unreadable.insert(vec![3; 4]);
+            let sites = store.list_relying_parties().unwrap();
+            let sites: Vec<_> = sites
+                .iter()
+                .map(|site| (site.id.as_str(), site.credential_count))
+                .collect();
+            assert_eq!(sites, [("example.com", 2), ("only-unreadable.example", 1)]);
+        }
+        let mut store = Damaged::with(&[1, 2], &[]);
+        store.answers = 1;
+        assert!(store.list_relying_parties().is_err());
+    }
+
+    #[test]
     fn a_site_that_cannot_be_listed_is_not_one_without_credentials() {
         let mut store = Damaged::with(&[1, 2], &[]);
         store.unlisted = vec!["closed.example".into()];
@@ -876,6 +941,9 @@ pub(crate) mod tests {
             ControlFlow::Break(())
         })
         .unwrap();
+        let sites = store.list_relying_parties().unwrap();
+        let sites: Vec<_> = sites.iter().map(|site| site.id.as_str()).collect();
+        assert_eq!(sites, ["closed.example", "example.com"]);
     }
 
     #[test]
