@@ -1757,7 +1757,7 @@ fn a_container_that_is_not_fit_never_connects() {
                 extra: words("--tmpfs /cache"),
                 ..Options::default()
             },
-            "/cache can be written to",
+            "/cache can be written to, so a session could leave something there for the next one: it is a mount",
         ),
         (
             Options {
