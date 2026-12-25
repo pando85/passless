@@ -29,7 +29,7 @@ use soft_fido2::{
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -239,6 +239,8 @@ fn is_uv_blocked_response(response: &[u8]) -> bool {
 const CMD_MAKE_CREDENTIAL: u8 = 0x01;
 /// authenticatorClientPIN.
 const CMD_CLIENT_PIN: u8 = 0x06;
+/// authenticatorReset.
+const CMD_RESET: u8 = 0x07;
 
 const STORE_BLOCKED_TITLE: &str = "Passless can't save to the password store";
 
@@ -635,16 +637,16 @@ fn insecure_dirs_startup_message(insecure: &[(PathBuf, u32)]) -> Option<(String,
 #[derive(Clone)]
 struct Asking {
     prompts: PromptHandle,
-    /// Whether the request being handled is a registration. soft-fido2 tells its callbacks only a text
-    /// for the user, which is not made to decide by.
-    registering: Arc<AtomicBool>,
+    /// The command of the request being handled. soft-fido2 tells its callbacks only a text for the
+    /// user, which is not made to decide by.
+    command: Arc<AtomicU8>,
 }
 
 impl Asking {
     fn new(prompts: PromptHandle) -> Self {
         Self {
             prompts,
-            registering: Arc::default(),
+            command: Arc::default(),
         }
     }
 }
@@ -804,31 +806,21 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             }
         }
 
-        let is_registration = self.asking.registering.load(Ordering::Relaxed);
-
-        let should_verify = if is_registration {
-            self.security_config.user_verification_registration
-        } else {
-            self.security_config.user_verification_authentication
+        let should_verify = match self.asking.command.load(Ordering::Relaxed) {
+            CMD_MAKE_CREDENTIAL => self.security_config.user_verification_registration,
+            // It deletes every passkey.
+            CMD_RESET => true,
+            _ => self.security_config.user_verification_authentication,
         };
 
         let storage = lock_shared_storage(&self.storage);
 
-        if storage.disable_user_verification() && !is_registration && !should_verify {
-            debug!("User verification handled by backend (e.g., GPG): {}", info);
-            return Ok(UpResult::Accepted);
-        }
-
         if !should_verify {
-            debug!(
-                "User verification disabled for {}: {}",
-                if is_registration {
-                    "registration"
-                } else {
-                    "authentication"
-                },
-                info
-            );
+            if storage.disable_user_verification() {
+                debug!("User verification handled by backend (e.g., GPG): {}", info);
+            } else {
+                debug!("User verification disabled in the configuration: {}", info);
+            }
             return Ok(UpResult::Accepted);
         }
 
@@ -2146,10 +2138,8 @@ impl<
 
     /// Process a CTAP request and generate a response
     pub fn handle(&mut self, request: &[u8], response_buffer: &mut Vec<u8>) -> Result<()> {
-        let registering = request.first() == Some(&CMD_MAKE_CREDENTIAL);
-        self.asking
-            .registering
-            .store(registering, Ordering::Relaxed);
+        let command = request.first().copied().unwrap_or_default();
+        self.asking.command.store(command, Ordering::Relaxed);
         let result = self.handle_request(request, response_buffer);
         // soft-fido2 reports a CTAP error as a one-byte status response, not as an `Err`, so
         // inspect what is actually answered, whichever handler answered it.
@@ -5657,116 +5647,296 @@ cat > "$output"
         assert_eq!(stored_level(&service, &credential.id), Some(1));
     }
 
-    /// `user_verification_registration` decides about registrations and
-    /// `user_verification_authentication` about sign-ins, and neither about the other.
-    #[test]
-    fn each_verification_setting_decides_about_its_own_operation() {
+    /// What `always_uv`, `user_verification_registration` and `user_verification_authentication`
+    /// change, and what they must not.
+    mod verification_settings {
+        use super::*;
+
         use crate::credential_protection::test_support::test_credential;
 
         use ciborium::{Value, cbor};
 
-        const RP_ID: &str = "example.com";
+        /// The name of a site makes no difference.
+        const SITES: [&str; 2] = ["example.com", "registration.example"];
         const HASH: [u8; 32] = [0x5a; 32];
 
-        /// The request, with the pinUvAuthParam of `token` at key `auth_key` if there is one.
-        fn request(
-            command: u8,
-            mut params: Vec<(i64, Value)>,
-            token: Option<[u8; 32]>,
-            auth_key: i64,
-        ) -> Vec<u8> {
-            if let Some(token) = token {
-                let param = platform::authenticate(&token, &HASH);
-                params.push((auth_key, Value::Bytes(param)));
-                params.push((auth_key + 1, Value::from(2)));
-            }
-            let params = params.into_iter().map(|(k, v)| (Value::from(k), v));
-            let mut request = vec![command];
-            ciborium::into_writer(&Value::Map(params.collect()), &mut request).unwrap();
-            request
+        #[derive(Clone, Copy, Debug)]
+        struct Settings {
+            registration: bool,
+            sign_in: bool,
+            always_uv: bool,
+            pin: bool,
         }
 
-        let passkey = test_credential(1, RP_ID, Some(1));
-        let hash = || Value::Bytes(HASH.to_vec());
-        let id = || Value::Bytes(passkey.id.clone());
-        let registration = vec![
-            (1, hash()),
-            (2, cbor!({ "id" => RP_ID }).unwrap()),
-            (3, cbor!({ "id" => id(), "name" => "user" }).unwrap()),
-            (4, cbor!([{ "alg" => -7, "type" => "public-key" }]).unwrap()),
-        ];
-        let sign_in = vec![
-            (1, Value::from(RP_ID)),
-            (2, hash()),
-            (
-                3,
-                cbor!([{ "id" => id(), "type" => "public-key" }]).unwrap(),
-            ),
-        ];
+        impl Settings {
+            fn all() -> impl Iterator<Item = Self> {
+                (0..16u8).map(|case| {
+                    let [registration, sign_in, always_uv, pin] =
+                        [1, 2, 4, 8].map(|bit| case & bit != 0);
+                    Self {
+                        registration,
+                        sign_in,
+                        always_uv,
+                        pin,
+                    }
+                })
+            }
+        }
 
-        let mut wrong = Vec::new();
-        for case in 0..64u8 {
-            let [
-                registering,
-                on_registration,
-                on_sign_in,
-                always_uv,
-                with_pin,
-                with_token,
-            ] = [1, 2, 4, 8, 16, 32].map(|bit| case & bit != 0);
-            let (mut service, _dir) = cred_protect_service_with(
-                std::slice::from_ref(&passkey),
-                with_pin,
-                SecurityConfig {
-                    always_uv,
-                    user_verification_registration: on_registration,
-                    user_verification_authentication: on_sign_in,
-                    ..Default::default()
-                },
-                PinConfig::default(),
-            );
-            let (prompts, log) = ScriptedPrompts::new(Ok(NotificationResult::Accepted));
-            service.set_prompts(prompts);
-            let operations = [(0x01, &registration, 0x01, 8), (0x02, &sign_in, 0x02, 6)];
-            let (command, params, permission, auth_key) = operations[usize::from(!registering)];
-            // The other operation before it must not matter.
-            let (other, other_params, _, key) = operations[usize::from(registering)];
-            let other = request(other, other_params.clone(), None, key);
-            service.handle(&other, &mut Vec::new()).expect("handle");
-            *log.lock().unwrap() = PromptLog::default();
+        struct Human {
+            service: AuthenticatorService<LocalStorageAdapter, TestPinStorage>,
+            log: Arc<Mutex<PromptLog>>,
+            pin: bool,
+            _dir: tempfile::TempDir,
+        }
 
-            let token = with_token.then(|| {
-                let way = if with_pin {
+        impl Human {
+            fn new(passkey: &Credential, settings: Settings) -> Self {
+                let (service, dir) = cred_protect_service_with(
+                    std::slice::from_ref(passkey),
+                    settings.pin,
+                    SecurityConfig {
+                        always_uv: settings.always_uv,
+                        user_verification_registration: settings.registration,
+                        user_verification_authentication: settings.sign_in,
+                        enable_credential_backup: true,
+                        ..Default::default()
+                    },
+                    PinConfig::default(),
+                );
+                let (prompts, log) = ScriptedPrompts::new(Ok(NotificationResult::Accepted));
+                service.set_prompts(prompts);
+                Self {
+                    service,
+                    log,
+                    pin: settings.pin,
+                    _dir: dir,
+                }
+            }
+
+            fn send(&mut self, request: &[u8]) -> u8 {
+                let mut response = Vec::new();
+                self.service.handle(request, &mut response).expect("handle");
+                response[0]
+            }
+
+            /// With the PIN if there is one, else with a click.
+            fn token(&mut self, permission: u8, rp_id: Option<&str>) -> [u8; 32] {
+                let way = if self.pin {
                     platform::Way::Pin(platform::PIN)
                 } else {
                     platform::Way::BuiltInUv
                 };
-                platform::token(&mut service, 2, way, permission, Some(RP_ID)).expect("token")
-            });
-            let request = request(command, params.clone(), token, auth_key);
-            let mut response = Vec::new();
-            service.handle(&request, &mut response).expect("handle");
-
-            let log = log.lock().unwrap();
-            let seen = (response[0] == 0x00, log.presences, log.verifications);
-            let expected = match (with_token, always_uv, with_pin) {
-                // The user was verified for the token, by the PIN or by a click.
-                (true, _, _) => (true, 0, usize::from(!with_pin)),
-                (false, true, true) => (false, 0, 0),
-                (false, true, false) => (true, 0, 1),
-                // Presence only: the setting of the operation decides.
-                (false, false, _) if registering => (true, usize::from(on_registration), 0),
-                (false, false, _) => (true, usize::from(on_sign_in), 0),
-            };
-            if seen == expected {
-                continue;
+                platform::token(&mut self.service, 2, way, permission, rp_id).expect("token")
             }
-            wrong.push(format!(
-                "registering={registering} registration={on_registration} sign_in={on_sign_in} \
-                 always_uv={always_uv} pin={with_pin} token={with_token}: {seen:?}, expected {expected:?}"
-            ));
+
+            /// Presence and verification prompts since the last call.
+            fn asked(&self) -> (usize, usize) {
+                let log = std::mem::take(&mut *self.log.lock().unwrap());
+                (log.presences, log.verifications + log.lowerings.len())
+            }
+
+            fn has(&self, passkey: &Credential) -> bool {
+                stored(&self.service).contains(&passkey.id)
+            }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        fn stored(
+            service: &AuthenticatorService<LocalStorageAdapter, TestPinStorage>,
+        ) -> Vec<Vec<u8>> {
+            let storage = lock_shared_storage(&service.storage);
+            let all = storage.indexed_credentials().expect("index");
+            all.into_iter().map(|(_, id)| id).collect()
+        }
+
+        fn command(code: u8, params: Vec<(i64, Value)>) -> Vec<u8> {
+            let params = params.into_iter().map(|(k, v)| (Value::from(k), v));
+            let mut request = vec![code];
+            ciborium::into_writer(&Value::Map(params.collect()), &mut request).unwrap();
+            request
+        }
+
+        /// `params` with the pinUvAuthParam of `token` over `data` at key `at`, and its protocol.
+        fn authorized_by(
+            token: &[u8; 32],
+            data: &[u8],
+            [param_at, protocol_at]: [i64; 2],
+            mut params: Vec<(i64, Value)>,
+        ) -> Vec<(i64, Value)> {
+            let param = platform::authenticate(token, data);
+            params.push((param_at, Value::Bytes(param)));
+            params.push((protocol_at, Value::from(2)));
+            params.sort_by_key(|(key, _)| *key);
+            params
+        }
+
+        fn descriptor(passkey: &Credential) -> Value {
+            let id = Value::Bytes(passkey.id.clone());
+            cbor!({ "id" => id, "type" => "public-key" }).unwrap()
+        }
+
+        fn registration(site: &str) -> Vec<(i64, Value)> {
+            let user = Value::Bytes(vec![0x42; 16]);
+            vec![
+                (1, Value::Bytes(HASH.to_vec())),
+                (2, cbor!({ "id" => site }).unwrap()),
+                (3, cbor!({ "id" => user, "name" => "user" }).unwrap()),
+                (4, cbor!([{ "alg" => -7, "type" => "public-key" }]).unwrap()),
+            ]
+        }
+
+        fn sign_in(site: &str, passkey: &Credential) -> Vec<(i64, Value)> {
+            vec![
+                (1, Value::from(site)),
+                (2, Value::Bytes(HASH.to_vec())),
+                (3, Value::Array(vec![descriptor(passkey)])),
+            ]
+        }
+
+        /// Where a site asks for presence only, each setting decides about its own operation and not
+        /// about the other. (A registration of a discoverable passkey always needs verification.)
+        #[test]
+        fn each_setting_decides_about_its_own_operation() {
+            let mut wrong = Vec::new();
+            for (site, settings) in SITES
+                .into_iter()
+                .flat_map(|site| Settings::all().map(move |settings| (site, settings)))
+            {
+                let passkey = test_credential(1, site, Some(1));
+                for (registering, with_token) in
+                    [(true, false), (true, true), (false, false), (false, true)]
+                {
+                    let mut human = Human::new(&passkey, settings);
+                    let operations = [
+                        (0x01, registration(site), [8, 9]),
+                        (0x02, sign_in(site, &passkey), [6, 7]),
+                    ];
+                    // The other operation before it must not matter.
+                    let (code, params, _) = operations[usize::from(registering)].clone();
+                    human.send(&command(code, params));
+                    human.asked();
+
+                    let (code, mut params, keys) = operations[usize::from(!registering)].clone();
+                    if with_token {
+                        let token = human.token(code, Some(site));
+                        params = authorized_by(&token, &HASH, keys, params);
+                    }
+                    let succeeded = human.send(&command(code, params)) == 0x00;
+                    let own_setting = if registering {
+                        settings.registration
+                    } else {
+                        settings.sign_in
+                    };
+                    let expected = match (with_token, settings.always_uv, settings.pin) {
+                        // The user was verified for the token, by the PIN or by a click.
+                        (true, _, pin) => (true, (0, usize::from(!pin))),
+                        (false, true, true) => (false, (0, 0)),
+                        (false, true, false) => (true, (0, 1)),
+                        (false, false, _) => (true, (usize::from(own_setting), 0)),
+                    };
+                    let seen = (succeeded, human.asked());
+                    if seen != expected {
+                        wrong.push(format!(
+                            "{site} registering={registering} token={with_token} {settings:?}: \
+                             {seen:?}, expected {expected:?}"
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        #[test]
+        fn a_reset_always_asks() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let mut wrong = Vec::new();
+            for settings in Settings::all() {
+                let mut human = Human::new(&passkey, settings);
+                assert_eq!(human.send(&[CMD_RESET]), 0x00, "{settings:?}");
+                assert!(!human.has(&passkey), "{settings:?}");
+                if human.asked() != (1, 0) {
+                    wrong.push(settings);
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:?}");
+        }
+
+        /// Without a token, whatever the settings: no passkey is listed, changed, deleted or exported.
+        #[test]
+        fn managing_passkeys_needs_a_token() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let id = || Value::Bytes(passkey.id.clone());
+            let user = cbor!({ "id" => id(), "name" => "other" }).unwrap();
+            let one = Value::Map(vec![(Value::from(2), descriptor(&passkey))]);
+            let renamed = Value::Map(vec![
+                (Value::from(2), descriptor(&passkey)),
+                (Value::from(3), user),
+            ]);
+            let recipient = Value::from("0123456789ABCDEF0123456789ABCDEF01234567");
+            let bundle = Value::Bytes(vec![1]);
+            let requests = [
+                ("count", 0x0a, vec![(1, Value::from(1))]),
+                ("list", 0x0a, vec![(1, Value::from(2))]),
+                ("delete", 0x0a, vec![(1, Value::from(6)), (2, one.clone())]),
+                ("rename", 0x0a, vec![(1, Value::from(7)), (2, renamed)]),
+                ("large blobs", 0x0c, vec![(1, Value::from(1024))]),
+                ("settings", 0x0d, vec![(1, Value::from(2))]),
+                ("Yubikey", 0x41, vec![(1, Value::from(6)), (2, one)]),
+                (
+                    "export",
+                    CMD_PASSLESS_BACKUP,
+                    vec![(1, Value::from(1)), (2, id()), (3, recipient)],
+                ),
+                ("restore", CMD_PASSLESS_RESTORE, vec![(1, bundle)]),
+            ];
+            for settings in Settings::all() {
+                let mut human = Human::new(&passkey, settings);
+                for (name, code, params) in &requests {
+                    let status = human.send(&command(*code, params.clone()));
+                    assert_ne!(status, 0x00, "{name}, {settings:?}");
+                }
+                let ids = ids_of(&[&passkey]);
+                let lowered = send_set_cred_protect(&mut human.service, &ids, 1, None);
+                assert_ne!(lowered[0], 0x00, "{settings:?}");
+                assert_eq!(stored_level(&human.service, &passkey.id), Some(3));
+                assert_eq!(human.asked(), (0, 0), "{settings:?}");
+            }
+        }
+
+        /// A token that can manage passkeys takes the PIN, or a click where there is none.
+        #[test]
+        fn a_token_to_manage_passkeys_always_asks() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let ids = ids_of(&[&passkey]);
+            for settings in Settings::all() {
+                let clicks = usize::from(!settings.pin);
+                let mut human = Human::new(&passkey, settings);
+                if settings.pin {
+                    let way = platform::Way::BuiltInUv;
+                    platform::token(&mut human.service, 2, way, CM_PERMISSION, None)
+                        .expect_err("a click is not enough with a PIN");
+                }
+                let token = human.token(CM_PERMISSION, None);
+                assert_eq!(human.asked(), (0, clicks), "{settings:?}");
+
+                // Lowering the protection asks once more where one click got the token.
+                let auth = authorized(&token, &ids, 1);
+                let lowered = send_set_cred_protect(&mut human.service, &ids, 1, auth);
+                assert_eq!(lowered[0], 0x00, "{settings:?}");
+                assert_eq!(human.asked(), (0, clicks), "{settings:?}");
+
+                let token = human.token(CM_PERMISSION, None);
+                human.asked();
+                let one = Value::Map(vec![(Value::from(2), descriptor(&passkey))]);
+                let mut data = vec![0x06];
+                ciborium::into_writer(&one, &mut data).unwrap();
+                let params = vec![(1, Value::from(6)), (2, one)];
+                let params = authorized_by(&token, &data, [4, 3], params);
+                assert_eq!(human.send(&command(0x0a, params)), 0x00, "{settings:?}");
+                assert_eq!(human.asked(), (0, 0), "{settings:?}");
+                assert!(!human.has(&passkey), "{settings:?}");
+            }
+        }
     }
 
     /// What a closed or timed-out prompt, an explicit denial and a policy denial cost: only
