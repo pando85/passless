@@ -49,6 +49,17 @@ groups:
           description: >-
             The daemon had to delete its oldest audit file to write a new record. It does that twice in 24 hours at most, and
             then signs nothing until it is restarted. Something fills the volume of /data: make room now.
+      - alert: PasslessConfigRefused
+        expr: |-
+          passless_config_applied{job="passless-raa-metrics"} == 0
+            unless on (namespace, job, pod) raa_gateway_draining_seconds > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.pod }} does not use its new configuration"
+          description: >-
+            The daemon refused the changed file, or cannot read it, so nothing of it applies: the rules from before are still
+            in force, also for users who are no longer in it. The log of the pod has the reason and names these users.
       - alert: PasslessAuditDeleted
         expr: |-
           sum by (namespace, job, pod) (increase(passless_audit_deleted_total{job="passless-raa-metrics", reason="limit"}[1h])) > 0

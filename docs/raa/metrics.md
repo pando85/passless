@@ -51,6 +51,8 @@ The daemon's numbers, which the gateway asks for:
 | `passless_browser_memory_bytes` | | The memory of all of them, without what their processes share: less than Kubernetes counts for the container, but only of the browsers |
 | `passless_profile_volume_used_bytes`, `passless_profile_volume_size_bytes` | | The volume with the browsers' profiles, `/run/passless` in the container. If profiles are on several, the fullest one |
 | `passless_audit_works` | | 0: a record could not be written. The daemon then signs nothing until it is restarted |
+| `passless_config_applied` | | 0: the daemon refused its [changed configuration file](../agents/configuration.md#policy-reload), or cannot read it. The rules from before stay in force. 1 says nothing about settings outside `[agents]`, which count at the next start. Only with `reload_on_change` |
+| `passless_removed_profiles_with_access` | | Profiles that such a refused file no longer has: their agents keep their access until the daemon restarts. The daemon's log names them. In the Helm chart, the pods are being replaced in this case |
 | `passless_audit_size_bytes` | | What the files of the daemon's audit take |
 | `passless_audit_deleted_total` | `reason` | Records that were deleted with the oldest file. `limit`: the audit had [the size that it may have](../agents/audit.md#deleting-old-records). `disk_full`: something else took the space |
 | `passless_audit_dropped_total` | | As above, for the daemon's audit |
@@ -88,7 +90,7 @@ dashboards from ConfigMaps, as that of `kube-prometheus-stack` does.
 flowchart LR
     subgraph chart["From the chart"]
         sm["ServiceMonitor"]
-        rule["PrometheusRule<br>16 alerts"]
+        rule["PrometheusRule<br>17 alerts"]
         cm["ConfigMap<br>dashboard"]
         svc["Service :9090<br>all pods"]
     end
@@ -114,6 +116,7 @@ Like the metrics, neither names a user or a site: the audit does.
 | `PasslessDaemonDown` (critical) | A gateway has no daemon: agents in that pod cannot sign in |
 | `PasslessAuditStopped` (critical) | A daemon could not write its audit, and signs nothing until it is restarted. Its log says why |
 | `PasslessAuditDiskFull` (critical) | The disk was full, and the daemon deleted its oldest audit file for a new record. After two in 24 hours it stops: make room now |
+| `PasslessConfigRefused` | A pod does not use its new rules, because they are wrong or it cannot read them. Those from before stay in force |
 | `PasslessAuditDeleted` | The oldest audit records went, because the audit had its full size. They are lost if you do not collect the logs, and somebody may have caused it to hide something: [whose they were](security.md#the-audit-trail) |
 | `PasslessAuditIncomplete` | Records could not be written to the gateway's file, or your log collector misses some |
 | `PasslessRaaFull` | No room for more sessions for 10 minutes |

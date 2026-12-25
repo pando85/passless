@@ -20,6 +20,13 @@ tests:
       - matchRegex: {path: 'data["config.toml"]', pattern: 'max_session_ttl = 3600\n'}
       - matchRegex: {path: 'data["config.toml"]', pattern: 'browser_profile_mib = 128\n'}
       - notMatchRegex: {path: 'data["gateway.toml"]', pattern: 'oidc'}
+  - it: Lets the daemon follow a change of the rules, unless each change shall replace the pods
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents\]\n[^\[]*\nreload_on_change = true\nrestart_id = "[0-9a-f]{64}"\n'}
+  - it: Leaves the changes to new pods
+    set: {passless.reloadRules: false}
+    asserts:
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: 'reload_on_change|restart_id'}
   - it: Maps the users of an identity provider, with their passkeys in Vault
     values: [values/all.yaml]
     asserts:

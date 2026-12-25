@@ -385,8 +385,30 @@ Limit of the daemon's audit log in MiB; 0: none. Not `default`, which takes 0 fo
 {{- end -}}
 
 {{/*
+What the pod must start again for: both files, but the first one without the rules for sites if the daemon follows these
+by itself.
+*/}}
+{{- define "passless-raa.restartConfig" -}}
+{{- $v := .Values -}}
+{{- if .Values.passless.reloadRules -}}
+{{- $v = deepCopy .Values -}}
+{{- $_ := set $v "rules" list -}}
+{{- $entries := concat ($v.users | default list) ($v.oidc.rules | default list) -}}
+{{- range $v.workloadIdentity -}}{{- $entries = concat $entries (.rules | default list) -}}{{- end -}}
+{{- range $entries -}}{{- $_ := unset . "rules" -}}{{- end -}}
+{{- end -}}
+{{- $context := dict "Values" $v "Chart" .Chart "Release" .Release "Template" .Template -}}
+{{- include "passless-raa.config" $context }}
+{{ include "passless-raa.gatewayConfig" $context }}
+{{- end }}
+{{- define "passless-raa.restartId" -}}
+{{ include "passless-raa.restartConfig" . | sha256sum }}
+{{- end }}
+
+{{/*
 config.toml. A JSON string or array of strings is valid TOML. `toToml` is not used: it writes the
-integers of the values as floats, which Passless refuses.
+integers of the values as floats, which Passless refuses. With `restartId`, a pod that a change replaces
+applies nothing of it while it still runs.
 */}}
 {{- define "passless-raa.config" -}}
 {{- $v := .Values -}}
@@ -413,6 +435,12 @@ path = "/data/fido2"
 enabled = true
 audit_path = "/data/agent-audit"
 audit_max_mib = {{ include "passless-raa.auditMaxMib" . }}
+{{- if $v.passless.reloadRules }}
+reload_on_change = true
+{{- with .restartId }}
+restart_id = {{ toJson . }}
+{{- end }}
+{{- end }}
 state_dir = "/data/agent-state"
 browser_path = "/usr/local/bin/chromium"
 browser_profile_mib = {{ int ($v.passless.browserProfileMib | default 128) }}

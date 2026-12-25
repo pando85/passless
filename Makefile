@@ -99,6 +99,7 @@ chart-lint:	## lint and unit test the Helm chart (requires helm with the unittes
 	helm lint charts/passless-raa -f charts/passless-raa/tests/values/all.yaml
 	diff contrib/raa/seccomp.json charts/passless-raa/files/seccomp.json
 	helm unittest charts/passless-raa
+	charts/passless-raa/tests/restarts.sh
 
 .PHONY: chart-alerts
 chart-alerts:	## test the alerts and the dashboard of the Helm chart (requires helm, jq and docker)

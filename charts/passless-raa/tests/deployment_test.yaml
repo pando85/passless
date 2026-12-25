@@ -26,6 +26,15 @@ tests:
       - equal: {path: 'spec.template.spec.containers[0].livenessProbe.httpGet.path', value: /healthz}
       - equal: {path: 'spec.template.spec.containers[0].readinessProbe.httpGet.path', value: /readyz}
       - exists: {path: 'spec.template.metadata.annotations["checksum/config"]'}
+  - it: Mounts the configuration so that a change arrives
+    template: templates/deployment.yaml
+    asserts:
+      # Without a subPath, which would not follow it.
+      - contains: {path: 'spec.template.spec.containers[0].volumeMounts', content: {name: config, mountPath: /etc/passless, readOnly: true}}
+      - contains: {path: 'spec.template.spec.containers[0].volumeMounts', content: {name: gateway-config, mountPath: /etc/raa-gateway, readOnly: true}}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: gateway-config, configMap: {name: passless-raa, items: [{key: gateway.toml, path: config.toml}]}}
   - it: Reads the encryption key from the Secret
     template: templates/deployment.yaml
     asserts:
@@ -90,7 +99,7 @@ tests:
     set: {persistence.existingClaim: old, existingConfigMap: mine}
     asserts:
       - contains: {path: spec.template.spec.volumes, content: {name: data, persistentVolumeClaim: {claimName: old}}}
-      - contains: {path: spec.template.spec.volumes, content: {name: config, configMap: {name: mine}}}
+      - contains: {path: spec.template.spec.volumes, content: {name: config, configMap: {name: mine, items: [{key: config.toml, path: config.toml}]}}}
   - it: Has room for the profiles of all browsers, in memory
     template: templates/deployment.yaml
     asserts:

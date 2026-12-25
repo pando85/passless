@@ -65,6 +65,13 @@ pub struct DaemonMetrics {
     /// Audit records that standard output did not get; absent when they are not written there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_stdout_dropped: Option<u64>,
+    /// Whether the configuration file is in force, or was refused or cannot be read; absent without
+    /// `agents.reload_on_change`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_applied: Option<bool>,
+    /// Profiles that a refused file no longer has, and whose agents still have access; absent as above.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_with_access: Option<u64>,
 }
 
 /// The browsers that run now.
@@ -352,7 +359,7 @@ mod tests {
         let metrics = Metrics::default();
         metrics.ceremony(CeremonyAction::Authenticate, OperationResult::Success);
         let sent = metrics.snapshot();
-        let answer = AdminResponseFrame::ok(1, AdminResponse::Metrics(sent.clone()));
+        let answer = AdminResponseFrame::ok(1, AdminResponse::Metrics(Box::new(sent.clone())));
         assert_eq!(parse_answer(&frame(answer)).unwrap(), sent);
         let refused = ProtocolError::new(
             ErrorCode::MalformedMessage,

@@ -400,7 +400,7 @@ failed for a while, as Kubernetes then waits that long between two attempts.
 
 ## Removing a user at once
 
-Old pods keep the users and rules that they started with. A user whom you remove can go on in open sessions for up to
+A pod that is being stopped keeps the users and rules that it has. A user whom you remove can go on in open sessions for up to
 `drainTimeout`, and until the last old pod starts to drain, they can also open new ones there. To end that at once,
 upgrade, and then tell the old pods to stop without draining any longer:
 

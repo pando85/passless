@@ -9,6 +9,7 @@ tests:
       - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x130}
       - {series: 'passless_up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x130}
       - {series: 'passless_audit_works{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x130}
+      - {series: 'passless_config_applied{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x130}
       - {series: 'passless_audit_deleted_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="limit"}', values: 0x130}
       - {series: 'passless_audit_deleted_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="disk_full"}', values: 0x130}
       - {series: 'passless_browser_start_failures_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0 1 2 3x127}
@@ -84,6 +85,20 @@ tests:
         exp_samples:
           - {labels: '{alertname="PasslessAuditStopped", pod="b", severity="critical"}', value: 1}
           - {labels: '{alertname="PasslessDaemonDown", pod="a", severity="critical"}', value: 1}
+
+  - name: a changed file is refused by a pod that goes on, one that drains and one that drained before
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x20}
+      - {series: 'passless_config_applied{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1 1 0x18}
+      - {series: 'raa_gateway_draining_seconds{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x20}
+      - {series: 'passless_config_applied{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 1 1 0x18}
+      - {series: 'raa_gateway_draining_seconds{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 0 0 0 60+60x17}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 6m, exp_samples: []}
+      - expr: count by (alertname, pod) (ALERTS{alertstate="firing"})
+        eval_time: 8m
+        exp_samples: [{labels: '{alertname="PasslessConfigRefused", pod="a"}', value: 1}]
 
   - name: audit records are deleted once, by the gateway of one pod and the daemon of the other
     interval: 1m

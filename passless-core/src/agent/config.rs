@@ -1553,6 +1553,11 @@ pub struct AgentConfig {
     #[serde(default)]
     pub reload_on_change: bool,
 
+    /// Any text. A file with another one, or without it, applies only with a restart. For a tool that
+    /// writes this file together with other settings, which the daemon does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_id: Option<String>,
+
     /// Profile IDs for which the operator explicitly accepts same-user catch-all RP authority.
     #[serde(default)]
     pub acknowledge_global_same_user: Vec<String>,
@@ -1813,6 +1818,7 @@ impl Default for AgentConfig {
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             firecrawl: None,
             vault: None,
         }
@@ -2124,6 +2130,10 @@ impl AgentConfig {
             if let Some(field) = changed {
                 return Some(format!("agent profile '{}': {} changed", name, field));
             }
+        }
+        // Last: another reason says more.
+        if self.restart_id != next.restart_id {
+            return Some("agents.restart_id changed".to_string());
         }
         None
     }
@@ -2883,6 +2893,7 @@ mod tests {
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -2965,6 +2976,7 @@ product_id = 22136
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3174,6 +3186,7 @@ verbose = false
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3237,6 +3250,7 @@ verbose = false
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3290,6 +3304,7 @@ product_id = 2
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3316,6 +3331,7 @@ product_id = 2
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3374,6 +3390,7 @@ product_id = 2
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3566,6 +3583,7 @@ backend_type = "local"
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3639,6 +3657,7 @@ backend_type = "local"
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3704,6 +3723,7 @@ backend_type = "local"
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4099,6 +4119,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4223,6 +4244,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4284,6 +4306,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
             reload_on_change: false,
+            restart_id: None,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -6154,6 +6177,15 @@ register = "request"
             current.reload_incompatibility(&next).as_deref(),
             Some("agents.state_dir changed")
         );
+        let mut next = current.clone();
+        next.restart_id = Some("1".to_string());
+        for (current, next) in [(&current, &next), (&next, &current)] {
+            assert_eq!(
+                current.reload_incompatibility(next).as_deref(),
+                Some("agents.restart_id changed")
+            );
+        }
+        assert_eq!(next.reload_incompatibility(&next), None);
         let mut next = current.clone();
         next.escalation_cooldown = 60;
         next.escalation_timeout = Some(300);
