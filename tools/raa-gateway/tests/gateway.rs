@@ -679,7 +679,10 @@ async fn bridges_a_session_and_enforces_the_allowlist() {
     })
     .await;
     let (session, _, info) = gateway.initialize(&gateway.alice).await;
-    assert_eq!(info["argv"], "agent mcp playwright --profile remote");
+    assert_eq!(
+        info["argv"],
+        "agent mcp playwright --profile remote --with-site-tools"
+    );
     // The interface contract with the wrapper: the external principal arrives in the environment.
     assert_eq!(info["principal"], "token:alice");
 
@@ -919,7 +922,7 @@ async fn passes_the_access_tool_flag() {
     let (_, _, info) = gateway.initialize(&gateway.bob).await;
     assert_eq!(
         info["argv"],
-        "agent mcp playwright --profile other --with-access-tool"
+        "agent mcp playwright --profile other --with-access-tool --with-site-tools"
     );
     gateway.stop().await;
 }
@@ -1237,13 +1240,16 @@ async fn selects_the_server_per_token_and_globally() {
     .await;
     // A token naming chrome-devtools; the access tool option is Playwright's only.
     let (_, _, info) = gateway.initialize(&gateway.carol).await;
-    assert_eq!(info["argv"], "agent mcp chrome-devtools --profile remote");
+    assert_eq!(
+        info["argv"],
+        "agent mcp chrome-devtools --profile remote --with-site-tools"
+    );
     assert_eq!(info["principal"], "token:carol");
     // Other tokens get the gateway's default.
     let (_, _, info) = gateway.initialize(&gateway.alice).await;
     assert_eq!(
         info["argv"],
-        "agent mcp playwright --profile remote --with-access-tool"
+        "agent mcp playwright --profile remote --with-access-tool --with-site-tools"
     );
     let starts: Vec<_> = gateway
         .audit_lines()
@@ -1266,7 +1272,10 @@ async fn selects_the_server_per_token_and_globally() {
     })
     .await;
     let (_, _, info) = gateway.initialize(&gateway.bob).await;
-    assert_eq!(info["argv"], "agent mcp chrome-devtools --profile other");
+    assert_eq!(
+        info["argv"],
+        "agent mcp chrome-devtools --profile other --with-site-tools"
+    );
     assert_eq!(info["principal"], "token:bob");
     gateway.stop().await;
 }
@@ -2011,10 +2020,16 @@ async fn access_tokens_select_the_users_profile_and_keep_the_session() {
     })
     .await;
     let (alice, _, info) = gateway.initialize(&idp.token("alice-id", json!({}))).await;
-    assert_eq!(info["argv"], "agent mcp playwright --profile alice");
+    assert_eq!(
+        info["argv"],
+        "agent mcp playwright --profile alice --with-site-tools"
+    );
     assert_eq!(info["principal"], "oidc:idp:alice-id");
     let (bob, _, info) = gateway.initialize(&idp.token("bob-id", json!({}))).await;
-    assert_eq!(info["argv"], "agent mcp playwright --profile bob");
+    assert_eq!(
+        info["argv"],
+        "agent mcp playwright --profile bob --with-site-tools"
+    );
 
     // A refreshed token continues the session; another user's does not reach it.
     let refreshed = idp.token("alice-id", json!({}));
@@ -2271,7 +2286,7 @@ async fn workloads_connect_with_the_tokens_of_their_platform() {
         assert_eq!(info["principal"], principal);
         assert_eq!(
             info["argv"],
-            format!("agent mcp playwright --profile {profile}")
+            format!("agent mcp playwright --profile {profile} --with-site-tools")
         );
     }
     for (token, status, outcome) in [
@@ -2411,13 +2426,22 @@ async fn claim_rules_share_a_profile_but_not_a_session() {
     };
 
     let (dave, _, info) = gateway.initialize(&token("dave-id", &["x", "staff"])).await;
-    assert_eq!(info["argv"], "agent mcp playwright --profile team");
+    assert_eq!(
+        info["argv"],
+        "agent mcp playwright --profile team --with-site-tools"
+    );
     assert_eq!(info["principal"], "oidc:idp:dave-id");
     let (erin, _, info) = gateway.initialize(&token("erin-id", &["ops"])).await;
-    assert_eq!(info["argv"], "agent mcp playwright --profile team");
+    assert_eq!(
+        info["argv"],
+        "agent mcp playwright --profile team --with-site-tools"
+    );
     assert_eq!(info["principal"], "oidc:idp:erin-id");
     let (_, _, info) = gateway.initialize(&token("alice-id", &["staff"])).await;
-    assert_eq!(info["argv"], "agent mcp playwright --profile alice");
+    assert_eq!(
+        info["argv"],
+        "agent mcp playwright --profile alice --with-site-tools"
+    );
 
     // One profile, but each has their own sessions. Another role of the same rule changes nothing, nor does another
     // rule with the same profile.
@@ -2487,7 +2511,10 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
     };
     let token = idp.token("alice-id", json!({}));
     let (first, _, info) = gateway.initialize(&token).await;
-    assert_eq!(info["argv"], "agent mcp playwright --profile alice");
+    assert_eq!(
+        info["argv"],
+        "agent mcp playwright --profile alice --with-site-tools"
+    );
     let (second, _, _) = gateway.initialize(&token).await;
     gateway
         .post(Some(&token), Some(&first), &tools_list(2))
@@ -3388,13 +3415,13 @@ async fn an_edited_token_does_not_reach_its_old_session() {
             &gateway.bob,
             "profile = \"other\"",
             "profile = \"edited\"",
-            "agent mcp playwright --profile edited",
+            "agent mcp playwright --profile edited --with-site-tools",
         ),
         (
             &gateway.carol,
             "server = \"chrome-devtools\"",
             "server = \"playwright\"",
-            "agent mcp playwright --profile remote",
+            "agent mcp playwright --profile remote --with-site-tools",
         ),
     ] {
         let (session, pid, _) = gateway.initialize(token).await;

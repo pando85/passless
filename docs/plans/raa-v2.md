@@ -363,7 +363,8 @@ socket: a check that cannot fail proves nothing.
 
 ## V2-D. Gateway tools and sessions
 
-- **`list_sites`**: the RP IDs the principal's profile may sign in to, from the daemon's policy.
+- **`passless_list_sites`** (done): the sites where the principal's profile may sign in, from the rules in force and what a
+  person approved, and what holds for all others under `*`.
 - **`sign_in(site)`**: navigates and runs the passkey ceremony, then returns `signed_in`,
   `policy_denied` (with the reason the daemon audited) or `failed`. Today an agent sees a policy
   denial only as a failed WebAuthn call in the page.

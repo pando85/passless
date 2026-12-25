@@ -33,6 +33,9 @@ and the buttons **Register once** and **Deny**. Approval covers that one registr
 may sign in at that site with the passkey you just created; at a site the operator did not list, it is
 the only passkey you will use there.
 
+If your tools include `passless_list_sites`, it says at which sites you may sign in: `allowed`, or
+`asks_a_person` when the user has to approve it. It does not say where the user has an account.
+
 ## Asking before you navigate
 
 When you know a site will need a passkey sign-in (or to create one), you can ask the user first instead

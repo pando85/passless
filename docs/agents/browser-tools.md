@@ -63,6 +63,8 @@ inside the session, as that user, and exits with the daemon or when the session 
 - `--with-access-tool` adds the `passless_request_access` and `passless_list_accounts` tools
   ([below](#asking-before-navigating)).
   `--print-config` prints it in the entry only when you pass it too.
+- `--with-site-tools` adds the `passless_list_sites` tool ([below](#where-the-agent-may-sign-in)); also with
+  chrome-devtools-mcp and `--print-config`.
 - The adapter hands the bootstrap bearer to Playwright MCP through an environment variable, never an
   argument.
 
@@ -247,10 +249,34 @@ JSON-RPC passes in both directions unchanged, except that the first page of `too
 tools and a `tools/call` for either is answered by the wrapper. The relay holds no capability or bearer and
 asks the daemon through the same principal session that serves discovery. Without the flag nothing
 changes: the server inherits the stdio, and `tools/list` and every other message are as before.
-chrome-devtools-mcp has no such tool; an agent using it, or any agent with a shell, runs
+chrome-devtools-mcp has neither of these tools; an agent using it, or any agent with a shell, runs
 `passless agent request-access` instead (this works in [pipe mode](#pipe-mode) too, from inside the
 agent's principal session). While a call waits for you, the wrapper's other requests to the daemon
 (starting or restarting the browser) wait behind it.
+
+### Where the agent may sign in
+
+With `--with-site-tools`, `agent mcp playwright` and `agent mcp chrome-devtools` get the tool `passless_list_sites`. The
+[MCP gateway](../../tools/raa-gateway/README.md) starts its sessions with it. It takes no arguments and answers with one text item:
+
+```json
+{
+  "sites": [{ "site": "github.com", "sign_in": "allowed" }, { "site": "linear.app", "sign_in": "asks_a_person" }],
+  "not_allowed": ["bank.example"],
+  "other_sites": "asks_a_person",
+  "more_exist": false,
+  "note": "You may also sign in at every other site except those in not_allowed, if a person approves it. ..."
+}
+```
+
+- The answer comes from the rules in force and what you approved. `allowed`: a sign-in asks nobody.
+  `asks_a_person`: it waits for your answer to a prompt. In an agents-only daemon there is nobody to ask, so a site with a
+  `request` rule is `not_allowed`, unless a person approved it before.
+- `other_sites` says what the `*` rule means for all other sites; without one it is `not_allowed`. `localhost` is never part of `*`.
+- It says what the rules allow, not where you have a passkey or an account. It names the sites of the caller's own profile
+  only.
+- A long list is cut, the sites in `not_allowed` first. Then `more_exist` is `true` and the note says that a site that is
+  missing may have a rule too.
 
 ### Reading signed-in pages
 

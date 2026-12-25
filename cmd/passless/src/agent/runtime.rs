@@ -65,6 +65,7 @@ mod gates;
 mod interception;
 mod launches;
 mod pre_request;
+mod sites;
 
 /// Connections of all principal sockets handled at once; the administrative socket has its own
 /// ([`ADMIN_CONNECTIONS`]). A request can keep one as long as it waits (a browser launch, an
@@ -5514,6 +5515,9 @@ impl PrincipalHandler for AgentRuntime {
                     },
                 )
             }
+            PrincipalRequest::Sites => Ok(PrincipalResponse::Sites(
+                self.sites_of(&profile_id, profile),
+            )),
         }
     }
 }
@@ -5728,6 +5732,7 @@ mod tests {
 
     mod over_limit;
     mod session_end;
+    mod sites;
     mod stopped_browser;
 
     /// A storage that only reports a credential count.

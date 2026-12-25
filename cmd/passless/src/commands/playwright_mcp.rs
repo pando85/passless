@@ -15,6 +15,7 @@ use crate::agent::client::{ClientError, PrincipalClient, resolve_runtime_base};
 
 use super::firecrawl::{SignedInBrowser, SignedInScrape};
 use super::mcp_relay::{AccessCall, AccessTool, AccountsResult, ScrapeTool, ToolResult, Tools};
+use super::site_tools::{AsksDaemon, SiteTools};
 
 /// How often the adapters check that the browser they were given is still there.
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -32,7 +33,7 @@ pub fn try_run_as_principal(
 ) -> Result<Option<()>> {
     let base = resolve_runtime_base().map_err(client_error)?;
     match PrincipalClient::connect_launched(&base, profile) {
-        Ok(_) => run_as_principal(profile, url, command, false).map(Some),
+        Ok(_) => run_as_principal(profile, url, command, false, false).map(Some),
         Err(ClientError::NoControlFd) => Ok(None),
         Err(e) => Err(client_error(e)),
     }
@@ -43,6 +44,7 @@ pub(super) fn run_as_principal(
     url: Option<&str>,
     command: &[PathBuf],
     with_access_tool: bool,
+    with_site_tools: bool,
 ) -> Result<()> {
     let executable = check_command(command)?;
     let token = bootstrap_token()?;
@@ -70,6 +72,7 @@ pub(super) fn run_as_principal(
             },
         )
         .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
+        sites: with_site_tools.then(|| SessionTool::for_sites(profile)),
     };
     let result = supervise_watching(
         child_command,
@@ -83,8 +86,35 @@ pub(super) fn run_as_principal(
 }
 
 /// The relay's tools through the principal session this process runs in.
-struct SessionTool {
+pub(super) struct SessionTool {
     profile: String,
+}
+
+impl SessionTool {
+    pub(super) fn for_sites(profile: &str) -> Arc<SiteTools> {
+        Arc::new(SiteTools::new(Self {
+            profile: profile.to_string(),
+        }))
+    }
+}
+
+impl AsksDaemon for SessionTool {
+    fn ask(
+        &self,
+        request: PrincipalRequest,
+    ) -> std::result::Result<PrincipalResponse, ProtocolError> {
+        let answer = resolve_runtime_base()
+            .and_then(|base| PrincipalClient::connect_launched(&base, &self.profile))
+            .and_then(|mut client| client.request(request));
+        answer.map_err(|error| match error {
+            ClientError::Protocol(error) => error,
+            error => ProtocolError::new(
+                ErrorCode::Internal,
+                error.to_string(),
+                RecommendedAction::Retry,
+            ),
+        })
+    }
 }
 
 impl SignedInBrowser for SessionTool {

@@ -103,13 +103,17 @@ pub fn dispatch(profile: Option<&str>, output: OutputFormat, action: &AgentComma
             print_config,
             server,
             with_access_tool,
+            with_site_tools,
             adapter,
         } => super::agent_browser::dispatch_mcp(
             profile,
             output,
             *print_config,
             *server,
-            *with_access_tool,
+            super::agent_browser::ToolFlags {
+                access: *with_access_tool,
+                sites: *with_site_tools,
+            },
             adapter.as_ref(),
         ),
         AgentCommand::RequestAccess {

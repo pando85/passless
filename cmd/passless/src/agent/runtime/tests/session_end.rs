@@ -146,6 +146,13 @@ const CASES: &[Case] = &[
 
 /// A runtime with the configuration that [`in_own_process`] wrote to `dir`.
 pub(super) fn start_runtime(dir: &std::path::Path) -> (Arc<AgentRuntime>, AgentConfig) {
+    start_runtime_with(dir, true)
+}
+
+pub(super) fn start_runtime_with(
+    dir: &std::path::Path,
+    agents_only: bool,
+) -> (Arc<AgentRuntime>, AgentConfig) {
     let source = AgentConfigSource {
         path: dir.join("config.toml"),
         human_state_path: None,
@@ -162,7 +169,7 @@ pub(super) fn start_runtime(dir: &std::path::Path) -> (Arc<AgentRuntime>, AgentC
         Arc::new(AtomicBool::new(false)),
         Some(source),
         false,
-        true,
+        agents_only,
         false,
     )
     .unwrap();

@@ -20,6 +20,9 @@ use serde::Serialize;
 use crate::agent::cdp_relay::is_relay_endpoint;
 use crate::agent::client::{ClientError, PrincipalClient, resolve_runtime_base};
 
+use super::mcp_relay::Tools;
+use super::playwright_mcp::SessionTool;
+
 /// How long `--wait` waits for the browser to be intercepting.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_POLL: Duration = Duration::from_millis(250);
@@ -430,13 +433,22 @@ fn npx_command(npx: &Path, package: &str, args: &[String]) -> Vec<PathBuf> {
     command
 }
 
+/// Which of the tools that the wrapper answers itself are asked for on the command line.
+#[derive(Clone, Copy, Default)]
+pub struct ToolFlags {
+    /// `--with-access-tool`.
+    pub access: bool,
+    /// `--with-site-tools`.
+    pub sites: bool,
+}
+
 /// The MCP clients' server name, and the arguments `passless` is started with. The name is the one
 /// the browser MCP servers' own documentation uses and `agent mcp install` writes, so the tools
 /// stay `mcp__playwright__*` (Claude Code) whichever way the entry got there.
 fn entry_parts(
     profile: &str,
     adapter: McpAdapterKind,
-    with_access_tool: bool,
+    tools: ToolFlags,
 ) -> (&'static str, Vec<String>) {
     let (name, adapter_name) = match adapter {
         McpAdapterKind::Playwright => ("playwright", "playwright"),
@@ -446,14 +458,18 @@ fn entry_parts(
         .map(String::from)
         .to_vec();
     // Only the Playwright adapter has the tool (ADR 0014 amendment section 6).
-    if with_access_tool && adapter == McpAdapterKind::Playwright {
+    if tools.access && adapter == McpAdapterKind::Playwright {
         args.push(WITH_ACCESS_TOOL_FLAG.to_string());
+    }
+    if tools.sites {
+        args.push(WITH_SITE_TOOLS_FLAG.to_string());
     }
     (name, args)
 }
 
 /// The `agent mcp playwright` flag that exposes the `passless_request_access` tool.
 pub(super) const WITH_ACCESS_TOOL_FLAG: &str = "--with-access-tool";
+const WITH_SITE_TOOLS_FLAG: &str = "--with-site-tools";
 
 /// The configuration a client reads, with one passless MCP server entry (formats checked against
 /// each client's documentation, P10b):
@@ -469,10 +485,10 @@ pub fn render_client_config(
     profile: &str,
     adapter: McpAdapterKind,
     command: &str,
-    with_access_tool: bool,
+    tools: ToolFlags,
 ) -> serde_json::Value {
     use serde_json::json;
-    let (name, args) = entry_parts(profile, adapter, with_access_tool);
+    let (name, args) = entry_parts(profile, adapter, tools);
     let stdio = json!({ "type": "stdio", "command": command, "args": args });
     match target {
         McpConfigTarget::ClaudeCode | McpConfigTarget::Cursor => {
@@ -526,7 +542,7 @@ fn print_config(
     profile: Option<&str>,
     target: McpConfigTarget,
     adapter: McpAdapterKind,
-    with_access_tool: bool,
+    tools: ToolFlags,
 ) -> Result<()> {
     // The entry names its profile explicitly, so it keeps working when more are added later.
     let profile = &resolve_profile(profile)?;
@@ -536,13 +552,13 @@ fn print_config(
         eprintln!("warning: {warning}");
     }
     let command = mcp_entry_command(std::env::current_exe());
-    let config = render_client_config(target, profile, adapter, &command, with_access_tool);
+    let config = render_client_config(target, profile, adapter, &command, tools);
     println!(
         "{}",
         serde_json::to_string_pretty(&config).map_err(|e| Error::Other(e.to_string()))?
     );
     if target == McpConfigTarget::ClaudeCode {
-        let (name, _) = entry_parts(profile, adapter, with_access_tool);
+        let (name, _) = entry_parts(profile, adapter, tools);
         let entry = &config["mcpServers"][name];
         eprintln!(
             "# or, without editing a file (every project of this Claude Code account):\n\
@@ -562,30 +578,37 @@ pub fn dispatch_mcp(
     output: OutputFormat,
     print: Option<McpConfigTarget>,
     server: McpAdapterKind,
-    with_access_tool: bool,
+    tools: ToolFlags,
     adapter: Option<&McpAdapter>,
 ) -> Result<()> {
     if let Some(target) = print {
-        return print_config(profile, target, server, with_access_tool);
+        return print_config(profile, target, server, tools);
     }
     // `agent mcp playwright --profile P --print-config <client>`: the adapter names the entry.
     match adapter {
         Some(McpAdapter::Playwright {
             print_config: Some(target),
             with_access_tool,
+            with_site_tools,
             ..
         }) => {
-            return print_config(
-                profile,
-                *target,
-                McpAdapterKind::Playwright,
-                *with_access_tool,
-            );
+            let tools = ToolFlags {
+                access: *with_access_tool,
+                sites: *with_site_tools,
+            };
+            return print_config(profile, *target, McpAdapterKind::Playwright, tools);
         }
         Some(McpAdapter::ChromeDevtools {
             print_config: Some(target),
+            with_site_tools,
             ..
-        }) => return print_config(profile, *target, McpAdapterKind::ChromeDevtools, false),
+        }) => {
+            let tools = ToolFlags {
+                access: false,
+                sites: *with_site_tools,
+            };
+            return print_config(profile, *target, McpAdapterKind::ChromeDevtools, tools);
+        }
         _ => {}
     }
     if let Some(McpAdapter::Install {
@@ -618,43 +641,48 @@ pub fn dispatch_mcp(
         ));
     };
     let profile = &resolve_profile(profile)?;
-    let (kind, package, npx, url, extra, with_access_tool, external_principal) = match adapter {
-        McpAdapter::Playwright {
-            package,
-            npx,
-            url,
-            extra,
-            with_access_tool,
-            external_principal,
-            ..
-        } => (
-            McpAdapterKind::Playwright,
-            package,
-            npx,
-            url,
-            extra,
-            *with_access_tool,
-            external_principal.as_ref(),
-        ),
-        McpAdapter::ChromeDevtools {
-            package,
-            npx,
-            url,
-            extra,
-            external_principal,
-            ..
-        } => (
-            McpAdapterKind::ChromeDevtools,
-            package,
-            npx,
-            url,
-            extra,
-            false,
-            external_principal.as_ref(),
-        ),
-        McpAdapter::Install { .. } => unreachable!("handled above"),
-    };
-    let adapter_name = entry_parts(profile, kind, false).1[2].clone();
+    let (kind, package, npx, url, extra, with_access_tool, with_site_tools, external_principal) =
+        match adapter {
+            McpAdapter::Playwright {
+                package,
+                npx,
+                url,
+                extra,
+                with_access_tool,
+                with_site_tools,
+                external_principal,
+                ..
+            } => (
+                McpAdapterKind::Playwright,
+                package,
+                npx,
+                url,
+                extra,
+                *with_access_tool,
+                *with_site_tools,
+                external_principal.as_ref(),
+            ),
+            McpAdapter::ChromeDevtools {
+                package,
+                npx,
+                url,
+                extra,
+                with_site_tools,
+                external_principal,
+                ..
+            } => (
+                McpAdapterKind::ChromeDevtools,
+                package,
+                npx,
+                url,
+                extra,
+                false,
+                *with_site_tools,
+                external_principal.as_ref(),
+            ),
+            McpAdapter::Install { .. } => unreachable!("handled above"),
+        };
+    let adapter_name = entry_parts(profile, kind, ToolFlags::default()).1[2].clone();
     if !in_principal_session(profile)? {
         // Resolve npx here: the principal session runs with the daemon's environment, whose PATH
         // need not have it.
@@ -669,6 +697,7 @@ pub fn dispatch_mcp(
                 url.as_deref(),
                 &command,
                 with_access_tool,
+                with_site_tools,
                 external_principal,
             )? {
                 return Ok(());
@@ -692,6 +721,9 @@ pub fn dispatch_mcp(
         if with_access_tool {
             args.push(WITH_ACCESS_TOOL_FLAG.to_string());
         }
+        if with_site_tools {
+            args.push(WITH_SITE_TOOLS_FLAG.to_string());
+        }
         if !extra.is_empty() {
             args.push("--".to_string());
             args.extend(extra.iter().cloned());
@@ -710,10 +742,22 @@ pub fn dispatch_mcp(
                 url.as_deref(),
                 &command,
                 with_access_tool,
+                with_site_tools,
             )
         }
         McpAdapterKind::ChromeDevtools => {
-            run_chrome_devtools(profile, url.as_deref(), &npx, package.as_deref(), extra)
+            let tools = Tools {
+                sites: with_site_tools.then(|| SessionTool::for_sites(profile)),
+                ..Tools::default()
+            };
+            run_chrome_devtools(
+                profile,
+                url.as_deref(),
+                &npx,
+                package.as_deref(),
+                extra,
+                tools,
+            )
         }
     }
 }
@@ -733,6 +777,7 @@ fn run_chrome_devtools(
     npx: &Path,
     package: Option<&str>,
     extra: &[String],
+    tools: Tools,
 ) -> Result<()> {
     let status = wait_intercepting(
         profile,
@@ -774,7 +819,7 @@ fn run_chrome_devtools(
             misses = if alive { 0 } else { misses + 1 };
             misses < 2
         },
-        None,
+        tools.any(),
     )
 }
 
@@ -1105,7 +1150,7 @@ mod tests {
             "coding",
             Playwright,
             "passless",
-            false,
+            ToolFlags::default(),
         );
         let entry = &claude["mcpServers"]["playwright"];
         assert_eq!(entry["type"], "stdio");
@@ -1118,7 +1163,7 @@ mod tests {
             "coding",
             Playwright,
             "passless",
-            false,
+            ToolFlags::default(),
         );
         assert_eq!(cursor, claude);
 
@@ -1128,7 +1173,7 @@ mod tests {
             "coding",
             Playwright,
             "passless",
-            false,
+            ToolFlags::default(),
         );
         assert!(vscode.get("mcpServers").is_none());
         assert_eq!(vscode["servers"]["playwright"]["type"], "stdio");
@@ -1143,7 +1188,7 @@ mod tests {
             "coding",
             Playwright,
             "passless",
-            false,
+            ToolFlags::default(),
         );
         let entry = &opencode["mcp"]["servers"]["playwright"];
         assert_eq!(entry["type"], "local");
@@ -1165,7 +1210,7 @@ mod tests {
             "coding",
             ChromeDevtools,
             "passless",
-            false,
+            ToolFlags::default(),
         );
         assert_eq!(
             devtools["mcpServers"]["chrome-devtools"]["args"][2],
@@ -1205,7 +1250,19 @@ mod tests {
     #[test]
     fn the_access_tool_flag_is_printed_only_when_asked_and_only_for_playwright() {
         use McpAdapterKind::{ChromeDevtools, Playwright};
-        let args = |adapter, flag| entry_parts("coding", adapter, flag).1;
+        let access = |access| ToolFlags {
+            access,
+            sites: false,
+        };
+        let args = |adapter, flag| entry_parts("coding", adapter, access(flag)).1;
+        for adapter in [Playwright, ChromeDevtools] {
+            let sites = ToolFlags {
+                access: false,
+                sites: true,
+            };
+            let args = entry_parts("coding", adapter, sites).1;
+            assert_eq!(args.last().unwrap(), "--with-site-tools");
+        }
         assert_eq!(
             args(Playwright, true),
             [
@@ -1228,8 +1285,8 @@ mod tests {
             McpConfigTarget::Vscode,
             McpConfigTarget::Opencode,
         ] {
-            let on = render_client_config(target, "coding", Playwright, "passless", true);
-            let off = render_client_config(target, "coding", Playwright, "passless", false);
+            let on = render_client_config(target, "coding", Playwright, "passless", access(true));
+            let off = render_client_config(target, "coding", Playwright, "passless", access(false));
             assert!(on.to_string().contains("--with-access-tool"), "{on}");
             assert!(!off.to_string().contains("--with-access-tool"), "{off}");
         }
@@ -1238,11 +1295,11 @@ mod tests {
     #[test]
     fn the_entries_are_named_like_install_names_them() {
         assert_eq!(
-            entry_parts("p", McpAdapterKind::Playwright, false).0,
+            entry_parts("p", McpAdapterKind::Playwright, ToolFlags::default()).0,
             "playwright"
         );
         assert_eq!(
-            entry_parts("p", McpAdapterKind::ChromeDevtools, false).0,
+            entry_parts("p", McpAdapterKind::ChromeDevtools, ToolFlags::default()).0,
             "chrome-devtools"
         );
     }
@@ -1266,7 +1323,7 @@ mod tests {
             "coding",
             Playwright,
             &command,
-            false,
+            ToolFlags::default(),
         );
         assert_eq!(claude["mcpServers"]["playwright"]["command"], canonical);
         let opencode = render_client_config(
@@ -1274,7 +1331,7 @@ mod tests {
             "coding",
             Playwright,
             &command,
-            false,
+            ToolFlags::default(),
         );
         assert_eq!(
             opencode["mcp"]["servers"]["playwright"]["command"][0],
