@@ -354,15 +354,12 @@ coexist on the same TPM.
 
 ### Agent-mode portable storage
 
-Agent TPM profiles accept a `portable = true` flag in the agent configuration. When enabled, the
-agent factory builds the portable storage adapter with `TpmCredentialKeyProvider` and portable PIN
-storage. The flag defaults to `false` (legacy device-local behavior). This is an acceptable
-breaking change because the agent configuration was unreleased at the time of introduction.
+An agent profile with a TPM store of its own can use portable keys too, with `portable = true` in its storage. The default is
+`false`: keys of this TPM only.
 
 ```toml
-[agent.profiles.my-tpm]
-backend-type = "tpm"
-tpm-portable = true
+[agents.profiles.my-agent.storage.tpm]
+portable = true
 ```
 
 ### On-disk layout

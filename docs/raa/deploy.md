@@ -156,6 +156,8 @@ docker compose up -d
   [verify the signature](../../contrib/raa/README.md#image) if you want to.
 - Compare your copies of the compose files, `Caddyfile`, `seccomp.json`, `config.toml` and
   `gateway.toml` with the new release's: the Caddy digest and the seccomp profile change there.
+- **From 0.35.1 or older:** add `browser_profile_mib = 128` to `[agents]` in your `config.toml`. Without it each browser may
+  take 512 MiB of `/run/passless`, which is in memory ([the space of a browser](security.md#the-space-of-a-browser)).
 - Live MCP sessions end on restart. A client's next request on its old session gets 404, and it
   must initialize a new one.
 
