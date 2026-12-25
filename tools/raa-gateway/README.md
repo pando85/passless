@@ -17,7 +17,7 @@ raa-gateway token create --tokens tokens.toml --id agent1 --profile remote
 # A token that runs chrome-devtools-mcp instead of the gateway's default server
 raa-gateway token create --tokens tokens.toml --id agent2 --profile remote --server chrome-devtools
 
-# Serve on 127.0.0.1:8080; put a TLS reverse proxy in front of it
+# Serve on 127.0.0.1:8080; put a TLS reverse proxy in front of it, or see "HTTPS"
 raa-gateway serve --tokens tokens.toml --audit-log audit.jsonl
 
 # Revoke: takes effect immediately, live sessions of the token end
@@ -42,7 +42,7 @@ MCP client configuration:
 
 Every `serve` option can be set in a TOML file (`--config FILE` or `RAA_GATEWAY_CONFIG`), in an
 `RAA_GATEWAY_*` environment variable, or as a flag. Precedence, per option: flag, then
-environment, then file, then default. Relative `tokens` and `audit_log` paths in the file are
+environment, then file, then default. Relative paths of files in it are
 relative to the file. `raa-gateway serve --print-config` prints the resolved settings, defaults
 included, and exits; `serve --help` lists the flags and their variables.
 
@@ -52,6 +52,8 @@ audit_log = "/var/log/raa-gateway/audit.jsonl"
 audit_max_bytes = 52428800       # 50 MiB; 0: never rotated (see below)
 audit_stdout = false             # true: to standard output too, for a log collector
 listen = "127.0.0.1:8080"
+# tls_cert = "tls.crt"           # HTTPS on `listen` instead of plain HTTP (see "HTTPS")
+# tls_key = "tls.key"
 metrics_listen = "127.0.0.1:9090"  # Prometheus metrics at /metrics, without a token; none by default
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900
@@ -334,6 +336,25 @@ Idle or slow connections do not keep others from the gateway, nor use up the fil
   `/mcp`: when the others are taken, those get 503 with `Retry-After`, and `/healthz`, `/readyz` and the OAuth metadata
   still answer.
 - There is no share per client address: behind a proxy or an MCP gateway all clients have the same.
+
+## HTTPS
+
+With `tls_cert` (`--tls-cert`, `RAA_GATEWAY_TLS_CERT`) and `tls_key`, two PEM files, `listen` speaks HTTPS and nothing else.
+It is for connections that nothing else encrypts, such as those inside a cluster:
+[when to use it](../../docs/raa/architecture.md#tls-inside-the-cluster). Towards the Internet, keep a proxy in front, which
+also gets the certificates.
+
+- **The certificate** comes first in its file, then those between it and its CA. The gateway does not start with one that has
+  expired, is not valid yet, or is for another key. It does not know which CA its clients trust, nor under which name they come:
+  that name must be in the certificate.
+- **A new certificate needs no restart.** The gateway looks at the files every 10 seconds and uses what changed for the next
+  connection; sessions and open requests go on. If it cannot use the new files, it logs why and keeps the previous certificate.
+- **Its end** is in the log from a week before (or the last third of its time, if that is shorter), once a day, and as
+  an error once it has expired.
+- TLS 1.2 and 1.3, HTTP/1.1. The gateway asks clients for no certificate: they still show their token.
+- A handshake has 10 seconds, and counts as waiting for a request ([Connections](#connections)). The log has at most one
+  failed handshake a minute.
+- `metrics_listen` stays plain HTTP, and the [port of the peers](#several-gateways) has certificates of its own.
 
 ## Stopping
 

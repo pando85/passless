@@ -9,7 +9,7 @@ use crate::storage::credential::Credential;
 use crate::storage::envelope::{
     DAEMON_STORE, KeyRing, OpenError, Record, StoreCipher, is_envelope,
 };
-use crate::storage::index::{CredentialPathInfo, load_credential_paths};
+use crate::storage::index::{CredentialIndexes, CredentialPathInfo, load_credential_paths};
 use crate::util::{atomic_write_in_dir, remove_interrupted_writes};
 
 use passless_core::config::{AppConfig, Args, BackendConfig};
@@ -113,6 +113,7 @@ fn encrypt(store: &Store, keys: &Arc<KeyRing>, dry_run: bool) -> Result<Outcome>
     let cipher = StoreCipher::new(keys.clone(), &store.name);
     let mut outcome = Outcome::default();
     let indexes = load_credential_paths(&store.credentials, "bin")
+        .and_then(CredentialIndexes::all_listed)
         .map_err(|e| Error::Storage(e.to_string()))?;
     let mut paths = indexes.resolve_filter(&CredentialFilter::None, &store.credentials);
     paths.sort();

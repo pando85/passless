@@ -2,12 +2,12 @@
 # End-to-end test of the chart with workload identity, in a throwaway kind cluster: pods connect with the
 # service account token that their cluster gives them, and no user, secret or identity provider besides.
 #
-#   agent's pod --projected token--> Service --> raa-gateway --> the profile of its namespace
+#   agent's pod --HTTPS, projected token--> Service --> raa-gateway --> the profile of its namespace
 #
 # A pod registers and signs in with the passkey of its namespace's profile, another service account gets the
 # profile of its own, and the audit names both. Refused are: a service account of another namespace, one
 # that is blocked, the token for the cluster's API, one for another service, one for both, an expired one, and those of
-# another issuer or key.
+# another issuer or key. The gateway speaks HTTPS, and uses a renewed certificate without a restart.
 #
 # Needs docker, kind, kubectl, helm, node (>= 20) and openssl, and the images of lib.sh.
 #   charts/passless-raa/tests/e2e-workload.sh
@@ -16,7 +16,8 @@ source "$(dirname "$0")/lib.sh"
 
 # The issuer of kind and kubeadm.
 issuer=https://kubernetes.default.svc.cluster.local
-url=http://passless-raa.$ns.svc.cluster.local:8080/mcp
+host=passless-raa.$ns.svc.cluster.local
+url=https://$host:8080/mcp
 
 say "cluster and images"
 create_cluster
@@ -31,7 +32,15 @@ kubectl create clusterrolebinding raa-issuer-discovery --clusterrole=system:serv
 	--group=system:unauthenticated >/dev/null
 api=$(kubectl get endpointslices kubernetes -o jsonpath='{.endpoints[0].addresses[0]}')
 
+# certificate FILE: a new one for the gateway, FILE.pem and FILE.key.
+certificate() {
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=raa \
+		-addext "subjectAltName=DNS:$host" -keyout "$1.key" -out "$1.pem" 2>/dev/null
+}
+
 say "install for the namespace agents, and its service account release"
+certificate "$work/raa"
+k create secret tls raa-tls --cert "$work/raa.pem" --key "$work/raa.key" >/dev/null
 k create secret generic raa-key --from-literal=encryption-key="$(openssl rand -base64 32)" >/dev/null
 cat >"$work/values.yaml" <<EOT
 image: {repository: "${image%:*}", tag: "${image##*:}", pullPolicy: Never}
@@ -52,14 +61,16 @@ workloadIdentity:
         rules: [{rpId: $rp, authenticate: allow, register: allow}]
 caBundle: {configMap: kube-root-ca.crt}
 audit: {stdout: true}
-gateway: {allowPrivate: [$rp]}
+gateway: {allowPrivate: [$rp], tls: {existingSecret: raa-tls}}
 # The test certificate is trusted for this browser only, by key pin.
 passless:
   browserCommand: [/usr/local/bin/chromium, --headless=new, --ignore-certificate-errors-spki-list=$spki]
 resources: {requests: {cpu: 100m, memory: 512Mi}, limits: {memory: 2Gi}}
 networkPolicy:
   enabled: true
-  from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agents}}}]
+  from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agents}}
+    - podSelector: {}    # helm test
   extraEgress:
     - to: [{podSelector: {matchLabels: {app: rp}}}]
     - to: [{ipBlock: {cidr: $api/32}}]
@@ -72,7 +83,8 @@ kubectl -n agents create serviceaccount claude >/dev/null
 kubectl -n agents create serviceaccount release >/dev/null
 kubectl -n agents create serviceaccount old >/dev/null
 kubectl -n strangers create serviceaccount claude >/dev/null
-kubectl -n agents create configmap agent --from-file="$smoke/drive.js" --from-file="$work/cert.pem" >/dev/null
+kubectl -n agents create configmap agent --from-file="$smoke/drive.js" --from-file="$work/cert.pem" \
+	--from-file="$work/raa.pem" >/dev/null
 kubectl -n agents apply -f - >/dev/null <<EOT
 apiVersion: v1
 kind: Pod
@@ -85,6 +97,7 @@ spec:
       command: [sleep, infinity]
       env:
         - {name: RAA_URL, value: "$url"}
+        - {name: NODE_EXTRA_CA_CERTS, value: /app/raa.pem}
         - {name: RP_ORIGIN, value: "https://$rp"}
         - {name: RP_STATE_URL, value: "https://$rp/api/state"}
         - {name: RP_CA, value: /app/cert.pem}
@@ -178,5 +191,29 @@ audited daemon | node -e '
 	assert.deepEqual(names("release"), [account("release")]);
 	const signed = events.filter(e => e.kind === "operation.terminal" && e.result === "success").map(e => e.action);
 	assert.deepEqual(signed, ["register", "authenticate"]);'
+
+say "a renewed certificate is used without a restart"
+certificate "$work/renewed"
+k create secret tls raa-tls --cert "$work/renewed.pem" --key "$work/renewed.key" --dry-run=client -o yaml |
+	k replace -f - >/dev/null
+# The kubelet looks at a pod's Secrets once a minute, or when the pod changes.
+k annotate pod -l app.kubernetes.io/name=passless-raa e2e=renewed >/dev/null
+expected=$(openssl x509 -in "$work/renewed.pem" -noout -fingerprint -sha256 | cut -d= -f2)
+for _ in $(seq 1 60); do
+	shown=$(kubectl -n agents exec agent -- node -e '
+		const socket = require("tls").connect({ host: process.argv[1], port: 8080, rejectUnauthorized: false }, () => {
+			console.log(socket.getPeerCertificate().fingerprint256);
+			socket.destroy();
+		});' "$host")
+	if [ "$shown" = "$expected" ]; then break; fi
+	sleep 2
+done
+[ "$shown" = "$expected" ]
+restarts=$(k get pods -l app.kubernetes.io/name=passless-raa -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}')
+echo "restarts: $restarts"
+[ "$restarts" = 0 ]
+
+say "helm test"
+helm test passless-raa -n "$ns" --timeout 60s >/dev/null
 
 say "PASS"

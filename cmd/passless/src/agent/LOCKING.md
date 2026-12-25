@@ -323,9 +323,8 @@ happens under the lifecycle lock (10), and the order of the table above is uncha
   user-presence prompt. Agent ceremonies of same-user profiles queue behind it (rule 4 keeps the
   reverse from happening).
 - A same-user sign holds the human operation lock (and storage) while it reads the target RP's
-  credentials (`SignHandler::sign_fresh`: one `ByRp` read, then a `ByRp` read per candidate in
-  `resolve_credential`, as the RP ID is normalized the way the storage indexes key it; review
-  M-f). Credentials of other RPs are never read or decrypted. With the `pass` backend that still
+  credentials (`SignHandler::sign_fresh`: one `ByRp` read, as the RP ID is normalized the way the
+  storage indexes key it; review M-f). Credentials of other RPs are never read or decrypted. With the `pass` backend that still
   decrypts each of the RP's own credentials (a GPG operation each), so an RP with many credentials
   makes the section longer and a human CTAP command queues behind it (final review M4). Pinning
   `credential_refs` does not skip the `ByRp` read of the RP. `RegisterHandler::register_fresh`

@@ -103,6 +103,12 @@ spec:
             - name: RAA_GATEWAY_METRICS_LISTEN
               value: 0.0.0.0:9090
             {{- end }}
+            {{- if (.Values.gateway.tls).existingSecret }}
+            - name: RAA_GATEWAY_TLS_CERT
+              value: /etc/raa-gateway-tls/tls.crt
+            - name: RAA_GATEWAY_TLS_KEY
+              value: /etc/raa-gateway-tls/tls.key
+            {{- end }}
             {{- if .Values.caBundle.configMap }}
             - name: SSL_CERT_FILE
               value: /etc/passless-ca/{{ .Values.caBundle.key }}
@@ -131,7 +137,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           ports:
-            - name: http
+            - name: {{ include "passless-raa.scheme" . }}
               containerPort: 8080
               protocol: TCP
             {{- if .Values.metrics.enabled }}
@@ -142,17 +148,20 @@ spec:
           startupProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: {{ include "passless-raa.scheme" . }}
+              scheme: {{ include "passless-raa.scheme" . | upper }}
             {{- toYaml .Values.startupProbe | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /readyz
-              port: http
+              port: {{ include "passless-raa.scheme" . }}
+              scheme: {{ include "passless-raa.scheme" . | upper }}
             {{- toYaml .Values.readinessProbe | nindent 12 }}
           livenessProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: {{ include "passless-raa.scheme" . }}
+              scheme: {{ include "passless-raa.scheme" . | upper }}
             {{- toYaml .Values.livenessProbe | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
@@ -173,6 +182,12 @@ spec:
               mountPath: /tmp
             - name: shm
               mountPath: /dev/shm
+            {{- if (.Values.gateway.tls).existingSecret }}
+            # The whole directory: a file with a subPath would not follow a renewal.
+            - name: tls
+              mountPath: /etc/raa-gateway-tls
+              readOnly: true
+            {{- end }}
             {{- if .Values.caBundle.configMap }}
             - name: ca
               mountPath: /etc/passless-ca
@@ -207,6 +222,12 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: {{ .Values.shmSize }}
+        {{- with (.Values.gateway.tls).existingSecret }}
+        - name: tls
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0440
+        {{- end }}
         {{- if .Values.caBundle.configMap }}
         - name: ca
           configMap:

@@ -54,7 +54,8 @@ provider, see [OIDC](oidc.md).
 
 With the [Helm chart](../../charts/passless-raa/README.md), an agent in a pod uses the `Service`, without TLS:
 `http://passless-raa.<namespace>.svc:8080/mcp`. Keep its token in a Secret of its namespace. If the chart's
-network policy limits who may connect (`networkPolicy.from`), list that namespace.
+network policy limits who may connect (`networkPolicy.from`), list that namespace. To encrypt this hop, give the gateway
+[a certificate](architecture.md#tls-inside-the-cluster).
 
 ## Other MCP clients
 

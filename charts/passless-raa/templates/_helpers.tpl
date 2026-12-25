@@ -355,6 +355,11 @@ register = {{ .register | default "deny" | toJson }}
 {{- end }}
 {{- end }}
 
+{{/* What the gateway's port speaks, which is also the port's name: some proxies go by that. */}}
+{{- define "passless-raa.scheme" -}}
+{{ ternary "https" "http" (not (empty (.Values.gateway.tls).existingSecret)) }}
+{{- end }}
+
 {{/* gateway.toml. The top-level keys come before the tables. */}}
 {{- define "passless-raa.gatewayConfig" -}}
 {{- $v := .Values -}}

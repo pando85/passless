@@ -667,6 +667,16 @@
           },
           "description": "Addresses or networks of the reverse proxies whose X-Forwarded-For is believed."
         },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Secret with tls.crt and tls.key, to speak HTTPS on the Service's port."
+            }
+          }
+        },
         "allowPrivate": {
           "type": "array",
           "items": {

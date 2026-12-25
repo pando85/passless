@@ -294,6 +294,7 @@ impl Group {
                 reload: Duration::from_millis(50),
                 forwards: forwards.clone(),
             }),
+            tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: McpServer::Playwright,
             idle_timeout: Duration::from_secs(600),

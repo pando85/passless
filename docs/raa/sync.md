@@ -274,7 +274,7 @@ Follow one passkey on its way. Only two places have it in the clear: your comput
 | --- | --- | --- |
 | Your store | As before: GPG, or the [encrypted store](../ENCRYPTED_LOCAL_STORE.md) | You |
 | On the way, up to the proxy | TLS, and sealed for the daemon's key | Nobody between |
-| Proxy, plain HTTP behind it, raa-gateway | Sealed for the daemon's key | None of them needs to. But raa-gateway runs in the same container as the key |
+| Proxy, the way behind it, raa-gateway | Sealed for the daemon's key. Behind the proxy also TLS, if the [operator turned it on](sync-server.md#4-the-route) | None of them needs to. But raa-gateway runs in the same container as the key |
 | The daemon, for a moment | Not | The daemon |
 | Vault, or the volume | AES-256-GCM with the server's `PASSLESS_ENCRYPTION_KEY` | The daemon |
 
@@ -311,7 +311,7 @@ new ones.
 | Your sync token | See which sites have passkeys in your store there, add passkeys of their own accounts, delete the copies that came through the sync, and keep your own sync waiting | Read or replace a passkey, delete one that an agent registered, or use `/mcp` |
 | Your sync token, and access to Vault | Also read the encrypted copies, and damage them | Decrypt them. The operator [limits who reaches Vault](sync-server.md#2-vault) |
 | The proxy | Use your sync token until it expires. Hold back a deletion and tell you that it was done. Send a passkey once more, within 10 minutes | Open a sealed passkey, as long as the server's encryption key stays secret |
-| A recording of the traffic behind the proxy, and later the server's encryption key, even a retired one | Open every passkey in it. Replace them at the sites | |
+| A recording of the traffic behind the proxy, if that is plain HTTP, and later the server's encryption key, even a retired one | Open every passkey in it. Replace them at the sites | |
 | The proxy, during your **first** login | Give you a false key, and read what you send | Do so if you compare the fingerprint |
 | Control of an agent | What its rules allow | Reach the sync, which has no tool and needs another token |
 | A program that runs as you on your computer | Turn the sync to a server of their own, and get each passkey as you use it, **even if your GPG key is on a smartcard that needs a touch** | Do it unseen: passless tells you about a new server, a new key or a longer list, unless the program replaces passless itself |

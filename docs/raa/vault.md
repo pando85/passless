@@ -146,3 +146,7 @@ makes a new one, with the same folder. The sites that their browser is already s
 To rotate the encryption key, set the new one and keep the old one in
 `PASSLESS_ENCRYPTION_PREVIOUS_KEY`: old passkeys stay readable and are encrypted again when next written.
 Remove the old key only when none is left under it.
+
+A passkey that is still under a removed key cannot be used: its owner's sign-ins with it fail and say that it
+cannot be opened, and the log names its site. Their other passkeys work, also those for the same site. Set the old
+key again to get it back.

@@ -16,6 +16,7 @@ To set RAA up, start with the [overview of the guides](README.md). RAA is **expe
 - [Reading a signed-in page with Firecrawl](#reading-a-signed-in-page-with-firecrawl)
 - [The end of a session](#the-end-of-a-session)
 - [Several gateways](#several-gateways)
+- [TLS inside the cluster](#tls-inside-the-cluster)
 - [Where the data is](#where-the-data-is)
 - [Deployment shapes](#deployment-shapes), with the [order to set up several users](#set-up-several-users-in-this-order)
 - [What an agent can and cannot get at](#what-an-agent-can-and-cannot-get-at)
@@ -90,6 +91,8 @@ container. [What that exposes](security.md#what-the-shared-user-exposes) is the 
 | 9090: `/metrics` (off by default) | raa-gateway | Prometheus | Plain HTTP without a token: [never publish it](metrics.md) |
 | 8443: `/peer/v1/mcp` (off by default) | raa-gateway | [Other gateways](#several-gateways) | TLS 1.3 with certificates on both sides |
 | Random, on 127.0.0.1 | Chromium's DevTools | The MCP browser server | Only inside the container, [closed to web pages](security.md#the-browsers-own-endpoints) |
+
+Port 8080 speaks HTTPS instead, if you give it [a certificate](#tls-inside-the-cluster).
 
 The daemon has no network port. The container has no security key device, so it cannot sign for a browser outside it.
 
@@ -256,7 +259,7 @@ sequenceDiagram
     I-->>P: access token with the scope of the sync
     P->>P: seal the passkey for the daemon's key
     P->>X: PUT /sync/v1/passkeys/ID
-    X->>G: the same, plain HTTP
+    X->>G: the same, HTTP or HTTPS
     G->>G: check the token → user → profile, theirs alone
     G->>D: token, sealed passkey
     D->>D: open the seal, check the passkey
@@ -455,6 +458,50 @@ sequenceDiagram
 Settings and exact behaviour: [raa-gateway](../../tools/raa-gateway/README.md#several-gateways). What is planned:
 [RAA V2](../plans/raa-v2.md).
 
+## TLS inside the cluster
+
+Every request has a token in it, and an answer can have a page behind a login. From the agent to the proxy or MCP gateway
+that is HTTPS. Look at the last hop: it is plain HTTP by default, and can cross the network between two nodes.
+
+```mermaid
+flowchart LR
+    agent["Agent outside"]
+    inside["Agent in a pod"]
+    cm["cert-manager"]
+    subgraph cluster["Kubernetes cluster"]
+        front["Ingress or MCP gateway"]
+        pod["raa-gateway :8080"]
+        secret[("Secret: tls.crt, tls.key")]
+    end
+
+    agent -->|"HTTPS, always"| front
+    front ==>|"HTTP, or HTTPS with a certificate"| pod
+    inside ==>|"HTTP, or HTTPS with a certificate"| pod
+    cm -->|"renews"| secret
+    secret -->|"mounted, read again when it changes"| pod
+```
+
+Something else may protect the last hop already:
+
+| Your cluster | What to do |
+| --- | --- |
+| A service mesh with mutual TLS, or a network plugin that encrypts between nodes (WireGuard in Cilium or Calico) | Nothing: it covers this hop too |
+| One node, or a network that you trust like the machines on it | Nothing, as with [compose](#one-user-one-container), where the hop never leaves the host |
+| None of these | Give raa-gateway a certificate: `tls_cert` and `tls_key`, in the chart `gateway.tls` |
+
+It does not replace the ingress. That one has the public name, gets a certificate for it from a public authority, and
+serves other things at the same address. raa-gateway only reads two files. With them, the ingress or MCP gateway makes a
+second TLS connection to the pod, and must be told to: [how](../../charts/passless-raa/README.md#tls-inside-the-cluster).
+
+- **What it protects:** tokens and pages, against whoever can read the network. A client that checks the certificate also knows
+  that it talks to raa-gateway. It says nothing about the client: that is what the token is for.
+- **With the [sync](#passkeys-that-users-send) it matters more.** The passkeys in it are sealed, but whoever records this hop and later
+  gets the server's encryption key can open them. A recording of TLS stays closed, even to somebody who gets both keys later.
+- **What it does not:** the ingress or MCP gateway still sees everything, as it ends the first connection.
+- **A renewed certificate needs no restart,** so no session ends for it. raa-gateway looks at the files every 10 seconds
+  ([details](../../tools/raa-gateway/README.md#https)).
+- **Between several gateways** there is always TLS, with [other certificates](#several-gateways).
+
 ## Where the data is
 
 "The container's user" is any process in the container, including code that breaks out of the browser. Whoever controls the
@@ -466,11 +513,12 @@ host or the cluster can read all that the container can.
 | Passkeys, `pass` | A git clone on the volume, and its remote | GPG, for the recipients in `.gpg-id` | The owners of these GPG keys. **The container's own key is on the same volume**, see the next row |
 | GPG key and SSH deploy key, `pass` | The same volume, `/data/gnupg` and `/data/ssh` | The GPG key with its passphrase, if you gave it one. The SSH key not | Whoever has the volume or its backup: without a passphrase on the GPG key, they can open the passkeys |
 | Passkeys, Vault | One secret for each, `<prefix>/<user>/<site>:<credential ID>` | As with `local`, before they are sent | The daemon while the user's store is open. Vault's operators see users and sites |
-| Passkeys on their way from a [user's computer](sync.md#what-is-encrypted-where) | In each request | Sealed for the daemon with HPKE, inside TLS up to the proxy | The daemon. Whoever has the encryption key and a recording of the requests |
+| Passkeys on their way from a [user's computer](sync.md#what-is-encrypted-where) | In each request | Sealed for the daemon with HPKE, inside TLS up to the proxy, and [behind it if you turn that on](#tls-inside-the-cluster) | The daemon. Whoever has the encryption key and a recording of the requests |
 | Login of the sync | The user's computer, `~/.local/state/passless/sync/` | Not. Mode 0600 | The user's programs |
 | Encryption key | The container's environment, from a Secret or `.env` | Not | The daemon, and the container's user |
 | Private key of a passkey, opened | The daemon's memory, for one signature | Not. Kept out of swap and core dumps where the system allows it | The daemon |
-| Access tokens | In each request, and in memory while they are used | TLS up to the proxy, then plain HTTP to port 8080 | The proxy, the MCP gateway, raa-gateway. For users with Vault also the daemon and Vault |
+| Access tokens | In each request, and in memory while they are used | TLS up to the proxy, then plain HTTP to port 8080, unless that [has a certificate](#tls-inside-the-cluster) | The proxy, the MCP gateway, raa-gateway. For users with Vault also the daemon and Vault |
+| Key of the gateway's own certificate | A file, if [turned on](#tls-inside-the-cluster). With the chart from a Secret | Not | The gateway, and the container's user, who can pose as the gateway with it until the certificate ends |
 | Static tokens | `/data/tokens.toml` | Only their SHA-256 is stored | Nobody can read the token itself |
 | Vault token | The daemon's memory, 15 minutes at most | Not | The daemon |
 | Cookies of websites | The browser's profile below `/run/passless`, in memory, until the session ends | Not | The browser and its MCP server. Firecrawl during a fetch. The agent has no tool to read them |

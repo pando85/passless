@@ -23,8 +23,11 @@
 
 use crate::storage::credential::Credential;
 use crate::storage::envelope::{KeyRing, Record, StoreCipher};
+use crate::storage::lookup::Lookups;
 use crate::storage::rp_id::validate_rp_id_for_storage;
-use crate::storage::{CredentialFilter, CredentialStorage, following_counter, is_same_passkey};
+use crate::storage::{
+    CANNOT_OPEN, CredentialFilter, CredentialStorage, following_counter, is_same_passkey,
+};
 use crate::util::bytes_to_hex;
 
 use passless_core::agent::config::VaultConfig;
@@ -43,6 +46,8 @@ use log::{debug, error, warn};
 use rand::Rng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use ureq::Agent;
+use ureq::unversioned::transport::DefaultConnector;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -52,9 +57,6 @@ pub const UNLOCK_TTL: Duration = Duration::from_secs(15 * 60);
 /// a revocation at once; with `constant_signature_counter` nothing is written.
 pub const LIST_TTL: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long one lookup of Vault's name may take before it is asked again. Every request looks it up, and
-/// the system's resolver waits 5 seconds, all of [`REQUEST_TIMEOUT`], before it repeats a lost question.
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long storing a signature counter may take. The daemon holds its operation lock and its key-use
 /// gate meanwhile, and a revocation waits for them: with [`REVOKE_TIMEOUT`], 10 seconds at most.
 const COUNTER_TIMEOUT: Duration = Duration::from_secs(8);
@@ -80,6 +82,8 @@ pub enum VaultError {
     Unavailable(String),
     /// The answer to a write was lost: it may have been carried out.
     Unconfirmed(String),
+    /// Vault has the secret, but it is damaged, or encrypted with another key.
+    CannotOpen(String),
     Invalid(String),
 }
 
@@ -97,7 +101,7 @@ impl fmt::Display for VaultError {
                     "Vault did not say whether it stored the change: {reason}"
                 )
             }
-            Self::Invalid(reason) => f.write_str(reason),
+            Self::CannotOpen(reason) | Self::Invalid(reason) => f.write_str(reason),
         }
     }
 }
@@ -300,14 +304,14 @@ impl VaultStorage {
         let plaintext = session
             .cipher
             .open(record, &envelope.bytes)
-            .map_err(|e| VaultError::Invalid(format!("a passkey of {rp_id}: {e}")))?;
+            .map_err(|e| VaultError::CannotOpen(format!("a passkey of {rp_id}: {e}")))?;
         Credential::from_bytes(&plaintext)
             .map(|credential| Stored {
                 credential: credential.to_soft_fido2(),
                 synced: credential.synced,
                 version: envelope.version,
             })
-            .map_err(|_| VaultError::Invalid("the stored credential is malformed".to_string()))
+            .map_err(|_| VaultError::CannotOpen(format!("a passkey of {rp_id} is malformed")))
     }
 
     fn store(&mut self, credential: &soft_fido2::Credential) -> Result<()> {
@@ -559,7 +563,10 @@ fn reported(e: VaultError) -> soft_fido2::Error {
         VaultError::NotFound => soft_fido2::Error::DoesNotExist,
         e => {
             error!("Vault store: {e}");
-            soft_fido2::Error::Other
+            match e {
+                VaultError::CannotOpen(_) => CANNOT_OPEN,
+                _ => soft_fido2::Error::Other,
+            }
         }
     }
 }
@@ -726,7 +733,7 @@ fn subject(user_token: &str, claim: &str) -> Result<String> {
 }
 
 struct Client {
-    agent: ureq::Agent,
+    agent: Agent,
     base: Url,
     config: VaultConfig,
     /// When the requests of the present operation must have ended, if it has a limit.
@@ -741,7 +748,7 @@ impl Client {
         config.validate()?;
         let base = Url::parse(&config.address)
             .map_err(|e| passless_core::Error::Config(format!("vault address: {e}")))?;
-        let agent = ureq::Agent::config_builder()
+        let agent_config = Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
             // A redirect would carry the token to another host.
             .max_redirects(0)
@@ -752,10 +759,9 @@ impl Client {
                     .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                     .build(),
             )
-            .build()
-            .into();
+            .build();
         Ok(Self {
-            agent,
+            agent: Agent::with_parts(agent_config, DefaultConnector::default(), Lookups::shared()),
             base,
             config,
             deadline: None,
@@ -850,7 +856,7 @@ impl Client {
             Err(VaultError::Unavailable(_) | VaultError::Unconfirmed(_)) => {
                 VaultResult::Unavailable
             }
-            Err(VaultError::Invalid(_)) => VaultResult::Invalid,
+            Err(VaultError::CannotOpen(_) | VaultError::Invalid(_)) => VaultResult::Invalid,
         };
         self.metrics.vault(operation, result, started.elapsed());
         answer
@@ -882,23 +888,12 @@ impl Client {
             .body(body.as_str())
             .map_err(|e| VaultError::Invalid(e.to_string()))?;
         let unavailable = |e: ureq::Error| VaultError::Unavailable(e.to_string());
-        let deadline = Instant::now() + timeout;
-        let mut response = loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let request = self
-                .agent
-                .configure_request(request.clone())
-                .timeout_global(Some(left))
-                .timeout_resolve(Some(LOOKUP_TIMEOUT))
-                .build();
-            match self.agent.run(request) {
-                // Nothing was sent yet, so this is safe for a write too.
-                Err(ureq::Error::Timeout(ureq::Timeout::Resolve)) => {
-                    debug!("the lookup of Vault's name got no answer: asking again");
-                }
-                result => break result.map_err(unavailable)?,
-            }
-        };
+        let request = self
+            .agent
+            .configure_request(request)
+            .timeout_global(Some(timeout))
+            .build();
+        let mut response = self.agent.run(request).map_err(unavailable)?;
         let status = response.status().as_u16();
         let text = Zeroizing::new(response.body_mut().read_to_string().map_err(unavailable)?);
         let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -969,8 +964,12 @@ impl Client {
             Err(VaultError::NotFound) => return Ok(Vec::new()),
             result => result?,
         };
-        let keys = response["data"]["keys"].as_array().into_iter().flatten();
+        // An empty folder is a 404. Anything else, like a page of a proxy, is not "no passkeys".
+        let keys = response["data"]["keys"]
+            .as_array()
+            .ok_or_else(|| VaultError::Unavailable("the answer is not a list".to_string()))?;
         Ok(keys
+            .iter()
             .filter_map(Value::as_str)
             .filter_map(|name| {
                 let parsed = parse_secret_name(name);
@@ -986,16 +985,20 @@ impl Client {
         let url = self.secret("data", subject, Some(name))?;
         let response = self.call(VaultOperation::Read, "GET", &url, Some(token), None)?;
         let data = &response["data"];
+        // Without it the answer is not of the secret: a proxy can answer 200 with a page of its own.
+        let version = data["metadata"]["version"]
+            .as_u64()
+            .ok_or_else(|| VaultError::Unavailable("the answer is not a secret".to_string()))?;
         let bytes = data["data"]["envelope"]
             .as_str()
             .and_then(|text| STANDARD.decode(text).ok())
             .ok_or_else(|| {
                 let site = name.rsplit_once(':').map_or("", |(site, _)| site);
-                VaultError::Invalid(format!("a passkey of {site}: not a passless envelope"))
+                VaultError::CannotOpen(format!("a passkey of {site}: not a passless envelope"))
             })?;
         Ok(CachedEnvelope {
             bytes,
-            version: data["metadata"]["version"].as_u64().unwrap_or(0),
+            version,
             read_at: Instant::now(),
         })
     }
@@ -1042,11 +1045,9 @@ pub mod tests {
 
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener};
     use std::sync::Mutex;
-
-    use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-    use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+    use std::sync::atomic::AtomicUsize;
 
     /// Enough of Vault: JWT login, a KV store with check-and-set, and tokens that open only their
     /// subject's folder.
@@ -1072,6 +1073,8 @@ pub mod tests {
         pub before_write: Option<Interference>,
         /// Refuse so many writes, as if the token had just been revoked.
         pub refuse_writes: usize,
+        /// Answer everything that is read with this.
+        pub page: Option<Value>,
     }
 
     type Secrets = HashMap<String, (u64, Value)>;
@@ -1154,6 +1157,9 @@ pub mod tests {
             self.requests.push(format!("{method} {path}"));
             if self.down {
                 return (503, json!({ "errors": ["Vault is sealed"] }));
+            }
+            if let (Some(page), "GET") = (&self.page, method) {
+                return (200, page.clone());
             }
             if path == "auth/jwt/login" {
                 let token = subject(body["jwt"].as_str().unwrap(), "sub").unwrap();
@@ -1349,7 +1355,7 @@ pub mod tests {
         }
         let mut bob = super::tests::store(&config);
         assert_eq!(bob.unlock(&jwt("bob")), Ok(1));
-        assert!(matches!(bob.load(&[1; 4]), Err(VaultError::Invalid(_))));
+        assert!(matches!(bob.load(&[1; 4]), Err(VaultError::CannotOpen(_))));
     }
 
     #[test]
@@ -1385,6 +1391,114 @@ pub mod tests {
         due(&mut store);
         assert!(matches!(store.load(&[2; 4]), Err(VaultError::Refused(_))));
         assert!(store.envelopes.is_empty() && store.session.is_none());
+    }
+
+    fn of_site(store: &mut VaultStorage) -> (Vec<u8>, soft_fido2::Result<usize>) {
+        let mut found = Vec::new();
+        let site = CredentialFilter::ByRp("example.com".into());
+        let unreadable = crate::storage::for_each_readable(store, site, |credential| {
+            found.push(credential.id[0]);
+            std::ops::ControlFlow::Continue(())
+        });
+        (found, unreadable)
+    }
+
+    /// One that is still under a key that was removed, and one that is no envelope.
+    #[test]
+    fn a_passkey_that_cannot_be_opened_does_not_hide_the_others() {
+        let (vault, config) = FakeVault::start();
+        let mut old = VaultStorage::new(config.clone(), keyring(9, None), Arc::default()).unwrap();
+        old.unlock(&jwt("alice")).unwrap();
+        let mut store = store(&config);
+        store.unlock(&jwt("alice")).unwrap();
+        store.store(&credential(2)).unwrap();
+        // Vault's list is read in the order of the IDs.
+        for bad in [1, 3] {
+            old.store(&credential(bad)).unwrap();
+            let name = format!("alice/example.com:{}", format!("{bad:02x}").repeat(4));
+            for damaged in [false, true] {
+                if damaged {
+                    let mut vault = vault.lock().unwrap();
+                    vault.secrets.get_mut(&name).unwrap().1 = json!({ "note": "by hand" });
+                }
+                store.lock();
+                store.unlock(&jwt("alice")).unwrap();
+                let (found, unreadable) = of_site(&mut store);
+                assert_eq!((found, unreadable.unwrap()), (vec![2], 1));
+                let mut store: Box<dyn CredentialStorage> = Box::new(super::tests::store(&config));
+                store.unlock(&jwt("alice")).unwrap();
+                assert_eq!(store.read(&[bad; 4]).unwrap_err(), CANNOT_OPEN);
+                assert_eq!(store.read(&[2; 4]).unwrap().id, [2; 4]);
+            }
+            vault.lock().unwrap().secrets.remove(&name);
+        }
+    }
+
+    #[test]
+    fn a_vault_that_does_not_work_is_not_one_without_passkeys() {
+        let (vault, config) = FakeVault::start();
+        let opened = || {
+            let mut store = store(&config);
+            store.unlock(&jwt("alice")).unwrap();
+            store
+        };
+        let mut writer = opened();
+        for id in 1..=4 {
+            writer.store(&credential(id)).unwrap();
+        }
+        // Sealed: one question, whatever number of passkeys there is.
+        let mut store = opened();
+        vault.lock().unwrap().down = true;
+        requests(&vault);
+        let (found, result) = of_site(&mut store);
+        assert_eq!(
+            (found, result.unwrap_err()),
+            (vec![], soft_fido2::Error::Other)
+        );
+        assert!(requests(&vault).len() <= 1);
+        assert_eq!(
+            CredentialStorage::read(&mut store, &[1; 4]).unwrap_err(),
+            soft_fido2::Error::Other
+        );
+        vault.lock().unwrap().down = false;
+
+        // The token was revoked, or its policy does not let it read.
+        let mut store = opened();
+        vault.lock().unwrap().tokens.clear();
+        assert_eq!(of_site(&mut store).1.unwrap_err(), soft_fido2::Error::Other);
+
+        // No answer.
+        let mut store = opened();
+        vault.lock().unwrap().silent = true;
+        let start = Instant::now();
+        assert_eq!(of_site(&mut store).1.unwrap_err(), soft_fido2::Error::Other);
+        assert!(
+            start.elapsed() < REQUEST_TIMEOUT * 2,
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A proxy answers with a page of its own, and status 200.
+    #[test]
+    fn an_answer_that_is_not_from_vault_is_not_one_without_passkeys() {
+        let (vault, config) = FakeVault::start();
+        let mut store = store(&config);
+        store.unlock(&jwt("alice")).unwrap();
+        store.store(&credential(1)).unwrap();
+        store.lock();
+        store.unlock(&jwt("alice")).unwrap();
+        for page in [Value::Null, json!({ "data": {} })] {
+            vault.lock().unwrap().page = Some(page);
+            store.listed_at = Instant::now().checked_sub(LIST_TTL).unwrap();
+            let (found, result) = of_site(&mut store);
+            assert_eq!(
+                (found, result.unwrap_err()),
+                (vec![], soft_fido2::Error::Other)
+            );
+            let error = store.load(&[1; 4]).unwrap_err();
+            assert!(matches!(error, VaultError::Unavailable(_)), "{error}");
+        }
     }
 
     #[test]
@@ -1661,47 +1775,33 @@ pub mod tests {
         assert_eq!(requests(&vault).len(), 7, "a read before each new try");
     }
 
-    /// DNS that loses the first `lost` questions, as a resolver sees it: no answer until the time is up.
-    #[derive(Debug)]
-    struct LossyDns {
-        lost: Mutex<usize>,
-        resolver: DefaultResolver,
-    }
-
-    impl Resolver for LossyDns {
-        fn resolve(
-            &self,
-            uri: &ureq::http::Uri,
-            config: &ureq::config::Config,
-            timeout: NextTimeout,
-        ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
-            let mut lost = self.lost.lock().unwrap();
-            if *lost > 0 {
-                *lost -= 1;
-                std::thread::sleep(*timeout.after);
-                return Err(ureq::Error::Timeout(timeout.reason));
-            }
-            self.resolver.resolve(uri, config, timeout)
-        }
-    }
-
     #[test]
     fn a_sign_in_survives_a_lost_dns_question() {
         let (vault, [mut store, _]) = two_daemons();
+        let address: SocketAddr = store.client.base.socket_addrs(|| None).unwrap()[0];
+        let used = format!("{:?}", store.client.agent);
+        assert!(used.contains("resolver: Lookups"), "{used}");
+        store.client.base.set_host(Some("vault.test")).unwrap();
+        // Of the lookups that start now the first `lost` get no answer until the resolver gives up.
         let lose = |store: &mut VaultStorage, lost| {
-            store.client.agent = ureq::Agent::with_parts(
-                store.client.agent.config().clone(),
-                DefaultConnector::default(),
-                LossyDns {
-                    lost: Mutex::new(lost),
-                    resolver: DefaultResolver::default(),
-                },
-            );
+            let asked = AtomicUsize::new(0);
+            let lookups = Lookups::with(move |name| {
+                assert!(name.starts_with("vault.test:"), "{name}");
+                if asked.fetch_add(1, Ordering::Relaxed) < lost {
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+                Ok(vec![address])
+            });
+            let config = store.client.agent.config().clone();
+            store.client.agent = Agent::with_parts(config, DefaultConnector::default(), lookups);
         };
+        lose(&mut store, 0);
         let read = store.load(&[1; 4]).unwrap();
         requests(&vault);
         lose(&mut store, 1);
+        let start = Instant::now();
         assert_eq!(store.next_counter(&read, 0).unwrap(), 1);
+        assert!(start.elapsed() < Duration::from_millis(1900));
         let sent = requests(&vault);
         assert_eq!(sent.len(), 1, "written once: {sent:?}");
         assert!(sent[0].starts_with("PATCH "), "{sent:?}");

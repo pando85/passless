@@ -54,8 +54,8 @@ use passless_core::agent::protocol::{
     RecommendedAction,
 };
 use passless_core::agent::{
-    AgentMode, BrowserScope, ExternalPrincipal, PreRequestAction, PrincipalSessionId, ProfileId,
-    RuleAction, RuleIdentity,
+    AgentMode, BrowserScope, CredentialRef, ExternalPrincipal, PreRequestAction,
+    PrincipalSessionId, ProfileId, RuleAction, RuleIdentity,
 };
 
 use super::{AgentRuntime, ProfileRuntime};
@@ -74,7 +74,10 @@ use crate::agent::granted_rules::{PermittingRule, RequestSource};
 use crate::agent::refusal_ledger::{Admission, RefusalKey, RefusalLedger, SummaryTemplate};
 use crate::agent::register::StorageCounter;
 use crate::agent::session::CeremonyAction;
-use crate::agent::sign::{CandidateSource, PermittedAccount, permitted_accounts};
+use crate::agent::sign::{
+    CandidateSource, PermittedAccount, PermittedAccounts, cannot_open, permitted_accounts,
+    store_unavailable,
+};
 
 /// Per principal session bookkeeping of pre-requests: the refusal ledgers (ADR 0014 sections 9
 /// and 12, review M2: refusals are coalesced per session) and the parked calls. Plain
@@ -293,6 +296,25 @@ pub(crate) fn account_label(accounts: &[PermittedAccount], account: &PermittedAc
     } else {
         format!("{name} ({prefix})")
     }
+}
+
+/// No account is `wanted`, but `unreadable` may be it.
+fn unreadable_account(unreadable: &[CredentialRef], wanted: &str, rp_id: &str) -> ProtocolError {
+    let is_wanted =
+        |unreadable: &CredentialRef| unreadable.to_string().eq_ignore_ascii_case(wanted);
+    if unreadable.iter().any(is_wanted) {
+        return cannot_open(rp_id);
+    }
+    ProtocolError::new(
+        ErrorCode::BadRequest,
+        format!(
+            "request_access: no passkey for {rp_id} that can be opened has that user name or \
+             credential reference, but {} cannot be opened: damaged, or encrypted with a key that \
+             this daemon does not have",
+            unreadable.len()
+        ),
+        RecommendedAction::FixRequest,
+    )
 }
 
 fn account_error(miss: AccountMiss, rp_id: &str) -> ProtocolError {
@@ -846,24 +868,44 @@ impl AgentRuntime {
         matched: &passless_core::agent::MatchedRule,
         wanted: &str,
     ) -> Result<AccountChoice, ProtocolError> {
-        let accounts = self.permitted_accounts_for(profile_id, profile, rp_id, matched);
+        let refuse = |reason, error| {
+            self.audit_pre_request_refusal(
+                profile_id,
+                profile,
+                requester,
+                &GrantAction::Authenticate,
+                rp_id,
+                Some(&matched.rule),
+                reason,
+            );
+            Err(error)
+        };
+        let permitted = self.permitted_accounts_for(profile_id, profile, rp_id, matched);
+        let Ok(PermittedAccounts {
+            accounts,
+            unreadable,
+        }) = permitted
+        else {
+            return refuse(
+                PolicyDenyReason::CredentialUnavailable,
+                store_unavailable(rp_id),
+            );
+        };
         match resolve_account(&accounts, wanted) {
             Ok(account) => Ok(AccountChoice {
                 credential_ref: account.credential_ref.clone(),
                 label: account_label(&accounts, account),
             }),
-            Err(miss) => {
-                self.audit_pre_request_refusal(
-                    profile_id,
-                    profile,
-                    requester,
-                    &GrantAction::Authenticate,
-                    rp_id,
-                    Some(&matched.rule),
-                    PolicyDenyReason::CredentialNotMatch,
-                );
-                Err(account_error(miss, rp_id))
-            }
+            // Its user name is not known, so a name that no other passkey has may be the one of a
+            // passkey that cannot be opened.
+            Err(AccountMiss::None) if !unreadable.is_empty() => refuse(
+                PolicyDenyReason::CredentialUnavailable,
+                unreadable_account(&unreadable, wanted, rp_id),
+            ),
+            Err(miss) => refuse(
+                PolicyDenyReason::CredentialNotMatch,
+                account_error(miss, rp_id),
+            ),
         }
     }
 
@@ -876,11 +918,11 @@ impl AgentRuntime {
         profile: &ProfileRuntime,
         rp_id: &str,
         matched: &passless_core::agent::MatchedRule,
-    ) -> Vec<PermittedAccount> {
+    ) -> soft_fido2::Result<PermittedAccounts> {
         let Some(source) =
             CandidateSource::for_match(&self.policy_runtime, profile_id, rp_id, matched)
         else {
-            return Vec::new();
+            return Ok(PermittedAccounts::default());
         };
         let _operation = crate::agent::lock_order::lock(
             &profile.backend.operation_lock,
@@ -1000,7 +1042,15 @@ impl AgentRuntime {
                 RecommendedAction::Abort,
             ));
         }
-        let accounts = self.permitted_accounts_for(profile_id, profile, rp_id, &matched);
+        let PermittedAccounts {
+            accounts,
+            unreadable,
+        } = self
+            .permitted_accounts_for(profile_id, profile, rp_id, &matched)
+            .map_err(|_| store_unavailable(rp_id))?;
+        if accounts.is_empty() && !unreadable.is_empty() {
+            return Err(cannot_open(rp_id));
+        }
         // The user name as the prompt shows it: two accounts that would look the same carry the
         // start of their reference, so the agent never sees two identical names.
         let credentials: Vec<PrincipalCredentialSummary> = accounts
