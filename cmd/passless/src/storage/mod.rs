@@ -6,6 +6,8 @@ pub mod credential;
 pub mod envelope;
 pub mod index;
 pub mod local;
+#[cfg(feature = "agent")]
+mod lookup;
 pub mod pass;
 mod pass_refresh;
 pub mod rp_id;
