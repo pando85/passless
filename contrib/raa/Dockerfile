@@ -16,7 +16,7 @@ ARG NODE_IMAGE=node:26-bookworm-slim@sha256:7aca44a7e957ff8170d0ea1fcfdc4c5828cd
 # The Debian release of NODE_IMAGE: the runtime takes only the `node` binary from NODE_IMAGE.
 ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-# --- Rust: passless (with agent support), sign-proxy and raa-gateway --------------------------
+# --- Rust: passless (with agent support), sign-proxy, raa-gateway and raa-browser --------------
 FROM ${RUST_IMAGE} AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libudev-dev pkg-config \
@@ -30,8 +30,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked \
         -p passless-rs --features passless-rs/agent --bin passless --bin sign-proxy \
         -p raa-gateway --bin raa-gateway \
+        -p raa-browser --bin raa-browser \
     && mkdir -p /out \
-    && cp target/release/passless target/release/sign-proxy target/release/raa-gateway /out/
+    && cp target/release/passless target/release/sign-proxy target/release/raa-gateway \
+        target/release/raa-browser /out/
 
 # --- Node: the pinned MCP servers -------------------------------------------------------------
 FROM ${NODE_IMAGE} AS node-deps
@@ -100,7 +102,8 @@ COPY --chmod=0644 contrib/raa/gateway.toml /etc/raa-gateway/config.toml
 # and Chromium would skip them).
 COPY --chmod=0644 contrib/raa/chromium-policy.json /etc/opt/chrome_for_testing/policies/managed/passless-raa.json
 COPY --chmod=0644 contrib/raa/chromium-policy.json /etc/chromium/policies/managed/passless-raa.json
-COPY --from=build /out/passless /out/sign-proxy /out/raa-gateway /usr/local/bin/
+# raa-browser runs in the containers of browser slots, which are in development (docs/raa/slots.md).
+COPY --from=build /out/passless /out/sign-proxy /out/raa-gateway /out/raa-browser /usr/local/bin/
 
 # XDG_RUNTIME_DIR holds the daemon's sockets and the browser runtime root. The gateway's settings
 # are in RAA_GATEWAY_CONFIG (gateway.toml), except the token file: `raa-gateway token` reads only

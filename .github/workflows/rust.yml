@@ -460,6 +460,12 @@ jobs:
           SMOKE_CDP_EXPOSE: pipe
         run: contrib/raa/smoke.sh
 
+      - name: Smoke test (browsers and MCP servers in slots)
+        env:
+          SMOKE_SKIP_BUILD: 1
+          SMOKE_SLOTS: 2
+        run: contrib/raa/smoke.sh
+
       - name: Smoke test (pass backend over git and SSH)
         env:
           SMOKE_SKIP_BUILD: 1

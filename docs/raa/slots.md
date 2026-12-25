@@ -1,8 +1,8 @@
 # Browser slots
 
 **In development, not for use yet.** By default no session runs in a slot. With the setting `agents.launcher_socket` the
-browsers of sessions do. Their MCP servers still run next to the daemon, and nothing limits a browser's network yet. The
-launcher is in the repository, but not in the image. This page is for people who work on RAA or review it. What there is
+browsers of sessions and their MCP servers do, but nothing limits a browser's network yet. The launcher is in the image, and
+compose and the chart do not start it. This page is for people who work on RAA or review it. What there is
 today, and its limits, is in the [architecture](architecture.md) and in [security](security.md).
 
 Today the browsers, the gateway and the daemon are processes of one container with one user. A page that takes over its
@@ -14,12 +14,13 @@ decisions behind this are in the [V2 plan](../plans/raa-v2.md#v2-b-process-separ
 | The launcher `raa-browser` and its protocol | This page |
 | The daemon's side: who may connect, and which slot is free | This page |
 | The browser in a slot | This page |
-| The MCP server in a slot | Next |
+| The MCP server in a slot | This page |
 | No network but a proxy that checks addresses | Before slots can be used |
-| Image, compose and chart | Last |
+| Compose and chart | Last |
 
 - [What a slot is](#what-a-slot-is)
 - [A session in a slot](#a-session-in-a-slot)
+- [The MCP server](#the-mcp-server)
 - [The browser](#the-browser)
 - [When there is no slot for a session](#when-there-is-no-slot-for-a-session)
 - [Which slot is free](#which-slot-is-free)
@@ -131,6 +132,80 @@ What a session could leave behind, and what happens to it:
 The messages are defined in `passless-core/src/slot.rs`, the launcher is in `tools/raa-browser`, and the daemon's side in
 `cmd/passless/src/agent/slots.rs`.
 
+## The MCP server
+
+The MCP server reads what pages send, so it runs in the slot of its browser. `passless agent mcp`, which the gateway starts for
+each session, stays next to the daemon as its *wrapper*. Look at the three ways between the two sides: the server has no
+other one, since its network has only a loopback.
+
+```mermaid
+flowchart LR
+    gw["raa-gateway"] ---|"stdio"| w
+    subgraph raa["RAA container"]
+        w["Wrapper<br/>passless agent mcp"]
+        d["passless daemon"]
+        w ---|"link: which browser?<br/>snapshots"| d
+    end
+    subgraph slot["Slot"]
+        subgraph ns["Network of its own"]
+            m["MCP server"] -->|"127.0.0.1:9222"| p["port"]
+        end
+        f[("/browser/server")]
+        l["raa-browser"]
+        m --- f
+        l -->|"copies a snapshot"| f
+    end
+    w ---|"1. three pipes: stdin, stdout, stderr"| m
+    p ---|"2. a socket that the daemon got"| d
+    l ---|"3. launcher socket"| d
+```
+
+The browser starts when the server first asks for it, as without slots:
+
+```mermaid
+sequenceDiagram
+    participant W as Wrapper
+    participant D as passless daemon
+    participant S as MCP server in the slot
+    participant B as Chromium
+
+    W->>D: StartServer: command, environment, three pipes, one end of the link
+    D->>D: take a slot
+    D->>S: start it, through the launcher
+    W->>S: initialize, tools/list
+    W->>S: tools/call browser_navigate
+    S->>D: GET /json/version at port 9222
+    D->>W: link: which browser?
+    W->>D: ensure_browser, in its session
+    D->>B: start it in the same slot
+    D->>S: address of the relay, with a new secret path
+    S->>D: CDP
+    D->>B: what the filter lets through
+    S->>W: result, with a link to a snapshot file
+    W->>D: link: read that snapshot
+    D->>W: its content, which the launcher copied
+```
+
+- **The slot belongs to the MCP session, not to the browser.** A session keeps its slot when its browser is closed, when it crashed, and when
+  the daemon's own session reached `max_session_ttl` and the wrapper got a new one (`BindServer`). The next browser starts in the
+  same slot. Only a session of the same profile and the same user can take a server over.
+- **When the wrapper ends, the slot does.** The link closes, even if the wrapper was killed, and the daemon ends the browser and the slot. When
+  the server ends, or the slot is lost, the wrapper ends too, and the client starts a new session.
+- **A restart of the daemon ends all MCP sessions**, unlike without slots: the launcher ends every program when its connection does.
+- **The server never has the client's own stdio.** The wrapper makes three pipes, and the daemon refuses anything else: a slot could change
+  a terminal or a file for everybody who has it. Of what the server writes to stderr, the first MiB is passed on.
+- **Of the wrapper's environment it gets** `PATH`, the language, the time zone, and what is meant for it: `PLAYWRIGHT_MCP_*` but not what says
+  which browser to use, and `CHROME_DEVTOOLS_MCP_*`.
+- **The port needs no password.** Nobody but the server and what it started is in that network. It has no secret that would give it
+  more: every message passes the same CDP filter, and the relay serves one client at a time.
+- **Snapshots** are files in the slot, and the client gets their content. The gateway cannot open them, so the launcher copies the file
+  into memory that the daemon made. It takes only names of the form `.playwright-mcp/page-<stamp>.yml`, follows no link, and copies 4 MiB at
+  the most. The wrapper puts the content in the place of the link.
+- **chrome-devtools-mcp runs the same way.** Without slots it needs a browser before it starts; here it gets one with its first call.
+- **`passless agent run`** starts the program that somebody gives it next to the daemon, as before, and also an MCP server that is started inside.
+
+The daemon's side is in `cmd/passless/src/agent/slot_server.rs`, the wrapper's in `cmd/passless/src/commands/mcp_slot.rs`.
+
 ## The browser
 
 With `agents.launcher_socket` set, every browser that an agent asks for runs in a slot. The daemon never starts one next to
@@ -144,8 +219,8 @@ sequenceDiagram
     participant L as raa-browser
     participant B as Chromium and its extension
 
-    A->>D: ensure_browser
-    D->>D: take a slot, tie the session's bearer to the slot's user
+    A->>D: ask for a browser, see above
+    D->>D: tie the session's bearer to the user of the slot
     D->>L: Start: files, command line, two pipes, limit
     L->>B: start it
     L->>D: Started, with the sign socket
@@ -154,11 +229,13 @@ sequenceDiagram
     D->>A: address of the CDP relay
     A->>D: CDP
     D->>B: what the filter lets through, by pipe
-    Note over D,B: the session ends
+    Note over D,B: the browser is closed
     D->>D: cut the relay, revoke the bearer
-    D->>L: End
-    L->>D: Clean
+    D->>L: StopBrowser
+    L->>D: Exited
 ```
+
+A browser without an MCP server in a slot, such as one for `passless agent run`, takes a slot of its own and ends it.
 
 - **It gets four files from the daemon**: the two of the extension that intercepts WebAuthn, the entry for its helper program, and the
   settings of the profile. The extension holds the session's bearer. A browser that was taken over can read and change them, as it
@@ -201,7 +278,7 @@ A browser with a window (`headed`) is refused when an agent asks for it: a slot 
 
 ```mermaid
 flowchart TB
-    a["A session asks for a browser"] --> f{"Is a slot free?"}
+    a["A session starts its MCP server"] --> f{"Is a slot free?"}
     f -->|"yes"| s["Start it there"]
     f -->|"no, but one is being cleaned,<br/>or the daemon just started"| w["Wait up to 2 s"] --> f2{"free now?"}
     f2 -->|"yes"| s
@@ -210,15 +287,18 @@ flowchart TB
     s --> l{"Slot lost<br/>while it starts?"}
     l -->|"yes, the first time"| f
     l -->|"yes, again"| e["Error"]
-    l -->|"no"| ok["The session has a browser"]
+    l -->|"no"| ok["The session has a slot"]
 ```
 
-- **The agent is told when to ask again**: "no browser slot is free" comes with the minutes until the first browser is closed because its
+- **The gateway refuses the session** as if it was over `max_sessions`: with status 503, or `pod_full` for another gateway to try. The wrapper tells
+  it with exit code 75.
+
+- **An agent that asks without the gateway is told when to ask again**: "no browser slot is free" comes with the minutes until the first browser is closed because its
   time is over. It may be sooner, when a session closes its browser. "no browser slot is connected" is for the operator.
 - **A slot is lost** when its connection ends without `Leaving`, for example when its container is killed or runs out of memory, or when its
-  launcher says nothing for 10 seconds. The browser is recorded as crashed and the slot as not clean, and the
-  session gets a new browser in another slot when it next asks. No other session notices.
-- **There should be as many slots as `max_sessions` of the gateway.** With fewer, some sessions get no browser. The gateway counts them
+  launcher says nothing for 10 seconds. The browser is recorded as crashed and the slot as not clean, and the MCP session
+  ends with its server. No other session notices.
+- **There should be as many slots as `max_sessions` of the gateway.** With fewer, some sessions are refused. The gateway counts them
   30 seconds after it started, and logs a warning if the numbers differ.
 - **`passless_browser_slots`** and two counters show free, used and lost slots: see [metrics](metrics.md).
 
@@ -376,7 +456,9 @@ All that a session can write to is memory with a hard size: a tmpfs for each of 
 
 | What happens | Then |
 | --- | --- |
-| The browser or the MCP server ends | The launcher tells the daemon |
+| The browser ends | The launcher tells the daemon. The next call gets a new browser in the same slot |
+| The MCP server ends | The launcher tells the daemon, which ends the browser and the slot. The wrapper ends |
+| The wrapper ends or is killed | The daemon ends the browser and the slot |
 | The browser stores more than it may | The launcher tells the daemon, which ends the browser |
 | The launcher says nothing for 10 s | The daemon gives the slot up. If the launcher goes on, it finds the connection closed, kills the session and connects again |
 | `SIGTERM`, and the slot is free | It says `Leaving` and exits |

@@ -8,18 +8,23 @@
 #   contrib/raa/smoke.sh
 # SMOKE_SKIP_BUILD=1 reuses the images; SMOKE_KEEP=1 keeps containers for inspection.
 # SMOKE_CDP_EXPOSE=pipe runs it with the daemon's CDP relay instead of the browser's DevTools port.
+# SMOKE_SLOTS=2 runs the browsers and MCP servers in that many slots (docs/raa/slots.md), which needs the relay.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 image=${RAA_IMAGE:-passless-raa:smoke}
 rp_image=${RAA_RP_IMAGE:-passless-raa-smoke-rp:smoke}
-expose=${SMOKE_CDP_EXPOSE:-port}
+slots=${SMOKE_SLOTS:-0}
+expose=${SMOKE_CDP_EXPOSE:-$([ "$slots" = 0 ] && echo port || echo pipe)}
 rp_id="rp-a.test"
 run_id=raa-smoke-$$
 net=$run_id
 raa=$run_id-raa
 rp=$run_id-rp
+launch=$run_id-launch
+slot_names=()
+for i in $(seq 1 "$slots"); do slot_names+=("$run_id-slot$i"); done
 work=$(mktemp -d "${TMPDIR:-/tmp}/raa-smoke.XXXXXX")
 
 say() { printf '\n== %s\n' "$*"; }
@@ -29,11 +34,16 @@ cleanup() {
 	if [ "$status" != 0 ]; then
 		echo "--- container log ($raa) ---" >&2
 		docker logs "$raa" 2>&1 | tail -n 80 >&2 || true
+		for slot in "${slot_names[@]}"; do
+			echo "--- container log ($slot) ---" >&2
+			docker logs "$slot" 2>&1 | tail -n 40 >&2 || true
+		done
 		echo "--- gateway audit ---" >&2
 		docker exec "$raa" cat /data/gateway-audit.jsonl 2>/dev/null | tail -n 20 >&2 || true
 	fi
 	if [ "${SMOKE_KEEP:-0}" != 1 ]; then
-		docker rm -f -v "$raa" "$rp" >/dev/null 2>&1 || true
+		docker rm -f -v "$raa" "$rp" "${slot_names[@]}" >/dev/null 2>&1 || true
+		docker volume rm "$launch" >/dev/null 2>&1 || true
 		docker network rm "$net" >/dev/null 2>&1 || true
 		rm -rf "$work"
 	fi
@@ -61,6 +71,8 @@ tls_json=$(AGENT_E2E_TLS_DIR=$tls node -e '
 spki=$(node -p 'JSON.parse(process.argv[1]).spki' "$tls_json")
 
 say "daemon configuration: allow $rp_id (authenticate and register)"
+slot_setting=
+[ "$slots" = 0 ] || slot_setting='launcher_socket = "/run/launch/slots/launcher.sock"'
 cat >"$work/config.toml" <<EOF
 backend_type = "local"
 agents_only = true
@@ -73,6 +85,7 @@ enabled = true
 audit_path = "/data/agent-audit"
 state_dir = "/data/agent-state"
 acknowledge_same_user_registration = ["remote"]
+$slot_setting
 
 [agents.profiles.remote]
 mode = "same-user"
@@ -95,6 +108,14 @@ docker network create "$net" >/dev/null
 docker run -d --name "$rp" --network "$net" --network-alias "$rp_id" \
 	-v "$tls:/tls:ro" -p 127.0.0.1::443 \
 	"$rp_image" "$rp_id" /tls/leaf.key /tls/chain.pem >/dev/null
+run_options=()
+if [ "$slots" != 0 ]; then
+	# The socket's directory belongs to the daemon's user, below one that only root can write to.
+	docker volume create "$launch" >/dev/null
+	docker run --rm --network none --user 0 --entrypoint install -v "$launch:/launch" "$image" \
+		-d -o 10001 -g 10001 -m 0700 /launch/slots
+	run_options+=(-v "$launch:/run/launch")
+fi
 start_ms=$(date +%s%3N)
 # The run flags of README.md.
 docker run -d --name "$raa" --network "$net" \
@@ -105,9 +126,21 @@ docker run -d --name "$raa" --network "$net" \
 	-e PASSLESS_ENCRYPTION_KEY="$(openssl rand -base64 32)" -e RAA_GATEWAY_ALLOW_PRIVATE="$rp_id" \
 	-e PASSLESS_AUDIT_STDOUT=true -e RAA_GATEWAY_AUDIT_STDOUT=true -e POD_NAME=smoke-pod \
 	-e RAA_GATEWAY_METRICS_LISTEN=127.0.0.1:9090 \
-	"$image" >/dev/null
+	"${run_options[@]}" "$image" >/dev/null
 gateway_port=$(docker port "$raa" 8080/tcp | head -n1 | sed 's/.*://')
 rp_port=$(docker port "$rp" 443/tcp | head -n1 | sed 's/.*://')
+
+uid=10010
+for slot in "${slot_names[@]}"; do
+	uid=$((uid + 1))
+	# The flags that a slot needs, see docs/raa/slots.md. The group is that of the launcher socket.
+	docker run -d --name "$slot" --network "$net" --user "$uid:$uid" --group-add 10001 --entrypoint raa-browser \
+		--security-opt seccomp="$here/seccomp.json" --security-opt no-new-privileges --cap-drop ALL \
+		--read-only --memory 2g --memory-swap 2g --shm-size 128m \
+		--tmpfs /browser:size=256m,mode=1777 --tmpfs /tmp:size=64m,mode=1777 \
+		--mount "type=volume,src=$launch,dst=/run/launch,volume-subpath=slots,readonly" \
+		"$image" /run/launch/launcher.sock >/dev/null
+done
 
 for _ in $(seq 1 100); do
 	if curl -fsS "http://127.0.0.1:$gateway_port/readyz" >/dev/null 2>&1 \
@@ -118,6 +151,18 @@ for _ in $(seq 1 100); do
 done
 echo "container ready in $(($(date +%s%3N) - start_ms)) ms"
 docker logs "$raa" 2>&1 | grep -E 'Agents-only daemon is running|listening on|WARN|ERROR' || true
+free_slots() {
+	docker exec "$raa" node -e 'fetch("http://127.0.0.1:9090/metrics").then(r => r.text())
+		.then(t => console.log(/^passless_browser_slots\{state="free"\} (\d+)/m.exec(t)?.[1] ?? "none"))'
+}
+if [ "$slots" != 0 ]; then
+	for _ in $(seq 1 100); do
+		[ "$(free_slots)" != "$slots" ] || break
+		sleep 0.2
+	done
+	[ "$(free_slots)" = "$slots" ] || { echo "not all $slots slots connected" >&2; exit 1; }
+	echo "$slots browser slots are connected"
+fi
 if docker exec "$raa" sh -c 'ls /dev/uhid /dev/hidraw* 2>/dev/null'; then
 	echo "unexpected: UHID or hidraw device nodes in the container" >&2
 	exit 1
@@ -137,13 +182,19 @@ RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" \
 	RP_STATE_URL="https://127.0.0.1:$rp_port/api/state" \
 	node "$here/smoke/drive.js"
 
+if [ "$slots" != 0 ]; then
+	say "one session in each slot"
+	RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_CONTAINER="$raa" \
+		RAA_SLOTS="${slot_names[*]}" RP_ORIGIN="https://$rp_id" node "$here/smoke/slots.js"
+fi
+
 # The browser's own endpoints and the container's files stay out of reach (Chromium policy).
 say "escape attempts through the gateway (Playwright)"
-RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_CONTAINER="$raa" RAA_CDP_EXPOSE="$expose" \
+RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_CONTAINER="$raa" RAA_CDP_EXPOSE="$expose" RAA_SLOTS="${slot_names[*]}" \
 	RP_ORIGIN="https://$rp_id" node "$here/smoke/escape.js"
 say "escape attempts through the gateway (chrome-devtools)"
 devtools_token=$(docker exec "$raa" raa-gateway token create --id smoke-devtools --profile remote --server chrome-devtools)
-RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$devtools_token" RAA_CONTAINER="$raa" RAA_CDP_EXPOSE="$expose" \
+RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$devtools_token" RAA_CONTAINER="$raa" RAA_CDP_EXPOSE="$expose" RAA_SLOTS="${slot_names[*]}" \
 	RP_ORIGIN="https://$rp_id" node "$here/smoke/escape.js"
 
 say "audit"
@@ -156,6 +207,11 @@ grep -v _bucket <<<"$metrics"
 grep -qE '^raa_gateway_session_starts_total\{outcome="ok"\} [1-9]' <<<"$metrics"
 grep -qE '^passless_ceremonies_total\{action="authenticate",result="success"\} [1-9]' <<<"$metrics"
 grep -qE '^passless_browser_starts_total [1-9]' <<<"$metrics"
+if [ "$slots" != 0 ]; then
+	# Every session is over, and each slot was cleaned and never lost.
+	[ "$(free_slots)" = "$slots" ]
+	grep -q '^passless_browser_slots_lost_total 0$' <<<"$metrics"
+fi
 if grep -E "smoke|remote|$rp_id" <<<"$metrics"; then
 	echo "unexpected: a metric names a token, profile or site" >&2
 	exit 1
