@@ -23,6 +23,7 @@
 
 use crate::storage::credential::Credential;
 use crate::storage::envelope::{KeyRing, Record, StoreCipher};
+use crate::storage::lookup::Lookups;
 use crate::storage::rp_id::validate_rp_id_for_storage;
 use crate::storage::{
     CANNOT_OPEN, CredentialFilter, CredentialStorage, following_counter, is_same_passkey,
@@ -45,6 +46,8 @@ use log::{debug, error, warn};
 use rand::Rng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use ureq::Agent;
+use ureq::unversioned::transport::DefaultConnector;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -54,9 +57,6 @@ pub const UNLOCK_TTL: Duration = Duration::from_secs(15 * 60);
 /// a revocation at once; with `constant_signature_counter` nothing is written.
 pub const LIST_TTL: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long one lookup of Vault's name may take before it is asked again. Every request looks it up, and
-/// the system's resolver waits 5 seconds, all of [`REQUEST_TIMEOUT`], before it repeats a lost question.
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long storing a signature counter may take. The daemon holds its operation lock and its key-use
 /// gate meanwhile, and a revocation waits for them: with [`REVOKE_TIMEOUT`], 10 seconds at most.
 const COUNTER_TIMEOUT: Duration = Duration::from_secs(8);
@@ -733,7 +733,7 @@ fn subject(user_token: &str, claim: &str) -> Result<String> {
 }
 
 struct Client {
-    agent: ureq::Agent,
+    agent: Agent,
     base: Url,
     config: VaultConfig,
     /// When the requests of the present operation must have ended, if it has a limit.
@@ -748,7 +748,7 @@ impl Client {
         config.validate()?;
         let base = Url::parse(&config.address)
             .map_err(|e| passless_core::Error::Config(format!("vault address: {e}")))?;
-        let agent = ureq::Agent::config_builder()
+        let agent_config = Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
             // A redirect would carry the token to another host.
             .max_redirects(0)
@@ -759,10 +759,9 @@ impl Client {
                     .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                     .build(),
             )
-            .build()
-            .into();
+            .build();
         Ok(Self {
-            agent,
+            agent: Agent::with_parts(agent_config, DefaultConnector::default(), Lookups::shared()),
             base,
             config,
             deadline: None,
@@ -889,23 +888,12 @@ impl Client {
             .body(body.as_str())
             .map_err(|e| VaultError::Invalid(e.to_string()))?;
         let unavailable = |e: ureq::Error| VaultError::Unavailable(e.to_string());
-        let deadline = Instant::now() + timeout;
-        let mut response = loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let request = self
-                .agent
-                .configure_request(request.clone())
-                .timeout_global(Some(left))
-                .timeout_resolve(Some(LOOKUP_TIMEOUT))
-                .build();
-            match self.agent.run(request) {
-                // Nothing was sent yet, so this is safe for a write too.
-                Err(ureq::Error::Timeout(ureq::Timeout::Resolve)) => {
-                    debug!("the lookup of Vault's name got no answer: asking again");
-                }
-                result => break result.map_err(unavailable)?,
-            }
-        };
+        let request = self
+            .agent
+            .configure_request(request)
+            .timeout_global(Some(timeout))
+            .build();
+        let mut response = self.agent.run(request).map_err(unavailable)?;
         let status = response.status().as_u16();
         let text = Zeroizing::new(response.body_mut().read_to_string().map_err(unavailable)?);
         let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -1057,11 +1045,9 @@ pub mod tests {
 
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener};
     use std::sync::Mutex;
-
-    use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-    use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+    use std::sync::atomic::AtomicUsize;
 
     /// Enough of Vault: JWT login, a KV store with check-and-set, and tokens that open only their
     /// subject's folder.
@@ -1789,47 +1775,33 @@ pub mod tests {
         assert_eq!(requests(&vault).len(), 7, "a read before each new try");
     }
 
-    /// DNS that loses the first `lost` questions, as a resolver sees it: no answer until the time is up.
-    #[derive(Debug)]
-    struct LossyDns {
-        lost: Mutex<usize>,
-        resolver: DefaultResolver,
-    }
-
-    impl Resolver for LossyDns {
-        fn resolve(
-            &self,
-            uri: &ureq::http::Uri,
-            config: &ureq::config::Config,
-            timeout: NextTimeout,
-        ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
-            let mut lost = self.lost.lock().unwrap();
-            if *lost > 0 {
-                *lost -= 1;
-                std::thread::sleep(*timeout.after);
-                return Err(ureq::Error::Timeout(timeout.reason));
-            }
-            self.resolver.resolve(uri, config, timeout)
-        }
-    }
-
     #[test]
     fn a_sign_in_survives_a_lost_dns_question() {
         let (vault, [mut store, _]) = two_daemons();
+        let address: SocketAddr = store.client.base.socket_addrs(|| None).unwrap()[0];
+        let used = format!("{:?}", store.client.agent);
+        assert!(used.contains("resolver: Lookups"), "{used}");
+        store.client.base.set_host(Some("vault.test")).unwrap();
+        // Of the lookups that start now the first `lost` get no answer until the resolver gives up.
         let lose = |store: &mut VaultStorage, lost| {
-            store.client.agent = ureq::Agent::with_parts(
-                store.client.agent.config().clone(),
-                DefaultConnector::default(),
-                LossyDns {
-                    lost: Mutex::new(lost),
-                    resolver: DefaultResolver::default(),
-                },
-            );
+            let asked = AtomicUsize::new(0);
+            let lookups = Lookups::with(move |name| {
+                assert!(name.starts_with("vault.test:"), "{name}");
+                if asked.fetch_add(1, Ordering::Relaxed) < lost {
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+                Ok(vec![address])
+            });
+            let config = store.client.agent.config().clone();
+            store.client.agent = Agent::with_parts(config, DefaultConnector::default(), lookups);
         };
+        lose(&mut store, 0);
         let read = store.load(&[1; 4]).unwrap();
         requests(&vault);
         lose(&mut store, 1);
+        let start = Instant::now();
         assert_eq!(store.next_counter(&read, 0).unwrap(), 1);
+        assert!(start.elapsed() < Duration::from_millis(1900));
         let sent = requests(&vault);
         assert_eq!(sent.len(), 1, "written once: {sent:?}");
         assert!(sent[0].starts_with("PATCH "), "{sent:?}");
