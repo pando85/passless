@@ -123,6 +123,8 @@ impl Metrics {
             Event::Refusal => REFUSALS,
             Event::AuthFailure => AUTH_FAILURES,
             Event::AuthBackoff => AUTH_BACKOFFS,
+            // Not an event of a client.
+            Event::AuditDeleted => return,
         };
         *lock(&self.events)
             .entry((family.name, outcome))

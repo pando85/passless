@@ -232,8 +232,9 @@ need 20 GB, and room for 40 GB during an update.
   large sites and for full volumes.
 - **Nodes:** the chart spreads the pods over the nodes where it can (`topologySpreadConstraints`). If it cannot, it puts
   two on one node rather than none. A node drain stops one pod at a time (`podDisruptionBudget.maxUnavailable`).
-- **Disk:** `/data` is on the node's own disk. The gateway's audit takes up to 200 MB of it, the daemon's grows until
-  the pod is replaced.
+- **Disk:** `/data` is on the node's own disk. The gateway's audit takes up to 200 MB of it and the daemon's up to 512 MB
+  (`audit.daemonMaxMib`); then each deletes its oldest records. Both end with the pod: to keep them, collect the lines
+  that the pod writes to its log ([how](security.md#the-audit-on-standard-output)).
 - **No autoscaling yet.** `replicaCount` can be changed at any time, and a pod that is removed drains. But a
   `HorizontalPodAutoscaler` does not know which pod has sessions, and is not tested.
 

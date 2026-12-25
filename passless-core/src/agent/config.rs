@@ -76,6 +76,9 @@ const DEFAULT_BROWSER_PROFILE_MIB: u32 = 512;
 /// sites.
 const BROWSER_PROFILE_MIB: std::ops::RangeInclusive<u32> = 64..=65_536;
 
+/// Smallest and largest `agents.audit_max_mib` besides 0.
+const AUDIT_MAX_MIB: std::ops::RangeInclusive<u32> = 16..=1_048_576;
+
 fn default_browser_profile_mib() -> u32 {
     DEFAULT_BROWSER_PROFILE_MIB
 }
@@ -1540,6 +1543,11 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_path: Option<PathBuf>,
 
+    /// MiB that the audit records in `audit_path` may take. Then the oldest are deleted, and a record
+    /// says which. 0: no limit, and none is ever deleted. Read when the daemon starts.
+    #[serde(default)]
+    pub audit_max_mib: u32,
+
     /// Profile IDs for which the operator explicitly accepts same-user catch-all RP authority.
     #[serde(default)]
     pub acknowledge_global_same_user: Vec<String>,
@@ -1798,6 +1806,7 @@ impl Default for AgentConfig {
             allow_automatic_human_path: false,
             browser_path: None,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             firecrawl: None,
             vault: None,
         }
@@ -2058,6 +2067,9 @@ impl AgentConfig {
         if self.audit_path != next.audit_path {
             return Some("agents.audit_path changed".to_string());
         }
+        if self.audit_max_mib != next.audit_max_mib {
+            return Some("agents.audit_max_mib changed".to_string());
+        }
         if self.limits != next.limits {
             return Some("agents.limits changed".to_string());
         }
@@ -2114,6 +2126,13 @@ impl AgentConfig {
                 "agents.browser_profile_mib must be between {} and {}",
                 BROWSER_PROFILE_MIB.start(),
                 BROWSER_PROFILE_MIB.end()
+            )));
+        }
+        if self.audit_max_mib != 0 && !AUDIT_MAX_MIB.contains(&self.audit_max_mib) {
+            return Err(Error::Config(format!(
+                "agents.audit_max_mib must be 0 (no limit) or between {} and {}",
+                AUDIT_MAX_MIB.start(),
+                AUDIT_MAX_MIB.end()
             )));
         }
         if let Some(firecrawl) = &self.firecrawl {
@@ -2840,6 +2859,7 @@ mod tests {
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -2920,6 +2940,7 @@ product_id = 22136
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3127,6 +3148,7 @@ verbose = false
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3188,6 +3210,7 @@ verbose = false
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3239,6 +3262,7 @@ product_id = 2
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3263,6 +3287,7 @@ product_id = 2
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3319,6 +3344,7 @@ product_id = 2
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3509,6 +3535,7 @@ backend_type = "local"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3580,6 +3607,7 @@ backend_type = "local"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3643,6 +3671,7 @@ backend_type = "local"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4036,6 +4065,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4158,6 +4188,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4217,6 +4248,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            audit_max_mib: 0,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -5949,6 +5981,26 @@ register = "request"
         ] {
             config.browser_profile_mib = mib;
             assert_eq!(config.validate(None).is_ok(), valid, "{mib}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_the_audit_is_bounded_only_on_request() {
+        let mut config: AgentConfig =
+            toml::from_str("enabled = true\naudit_path = \"/var/log/passless-agent\"\n").unwrap();
+        assert_eq!(config.audit_max_mib, 0);
+        let before = config.clone();
+        for (mib, valid) in [
+            (0, true),
+            (1, false),
+            (15, false),
+            (16, true),
+            (1_048_576, true),
+            (1_048_577, false),
+        ] {
+            config.audit_max_mib = mib;
+            assert_eq!(config.validate(None).is_ok(), valid, "{mib}");
+            assert_eq!(before.reload_incompatibility(&config).is_some(), mib != 0);
         }
     }
 

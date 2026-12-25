@@ -1425,8 +1425,12 @@ impl AgentRuntime {
         } else {
             None
         };
+        let audit_max_bytes = match agent_config.audit_max_mib {
+            0 => None,
+            mib => Some(u64::from(mib) << 20),
+        };
         let audit_gate = Arc::new(
-            AuditGate::open_with_stdout(audit_path, stdout)
+            AuditGate::open_with(audit_path, stdout, audit_max_bytes)
                 .map_err(|e| RuntimeError::Audit(format!("failed to open audit gate: {}", e)))?,
         );
 
@@ -4678,6 +4682,7 @@ impl AgentRuntime {
                 entry_count: seq,
                 latest_entry_at: if seq > 0 { Some(seq) } else { None },
                 stdout_dropped: self.audit_gate.stdout_dropped(),
+                deleted: self.audit_gate.deleted_records(),
             },
         ))
     }
@@ -4691,13 +4696,16 @@ impl AgentRuntime {
                     integrity_ok: true,
                 },
             )),
-            Err(_) => Ok(AdminResponse::AuditVerified(
-                passless_core::agent::AuditVerifyResponse {
-                    verified: false,
-                    entries_checked: 0,
-                    integrity_ok: false,
-                },
-            )),
+            Err(e) => {
+                log::error!("the agent audit does not verify: {e}");
+                Ok(AdminResponse::AuditVerified(
+                    passless_core::agent::AuditVerifyResponse {
+                        verified: false,
+                        entries_checked: 0,
+                        integrity_ok: false,
+                    },
+                ))
+            }
         }
     }
 

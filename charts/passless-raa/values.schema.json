@@ -820,6 +820,19 @@
             }
           ],
           "description": "Bytes after which the gateway's audit log is rotated; 0: never."
+        },
+        "daemonMaxMib": {
+          "type": "integer",
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "minimum": 16,
+              "maximum": 1048576
+            }
+          ],
+          "description": "MiB that the daemon's audit log may take before its oldest records are deleted; 0: no limit."
         }
       }
     },
@@ -953,6 +966,11 @@
     "containerSecurityContext": {
       "type": "object",
       "description": "Security context of the containers."
+    },
+    "dataSize": {
+      "type": "string",
+      "description": "Size of /data without persistence. Empty: no limit.",
+      "pattern": "^([0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?)?$"
     },
     "shmSize": {
       "type": "string",

@@ -19,6 +19,8 @@ path = "/data/fido2"
 [agents]
 enabled = true
 audit_path = "/data/agent-audit"
+# MiB that its records may take. Then the oldest are deleted, and a record says which. 0: no limit.
+audit_max_mib = 512
 state_dir = "/data/agent-state"
 # Playwright's Chromium (Chrome for Testing), installed in the image. Headless by default.
 browser_path = "/usr/local/bin/chromium"

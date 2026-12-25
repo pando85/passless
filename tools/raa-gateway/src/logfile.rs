@@ -1,6 +1,7 @@
 //! A log file that is rotated by size: `audit.jsonl` becomes `audit.jsonl.1`, which becomes
 //! `audit.jsonl.2`, and so on; the oldest of [`KEEP`] is replaced.
 //!
+//! - Before a file is replaced, a line about it is written, so that nothing goes silently.
 //! - Each line is one append to a file. Another process may append to the same file and rotate it: the
 //!   one that holds the file's lock rotates, the others find that the path has another file and go on
 //!   there.
@@ -64,12 +65,21 @@ impl LogFile {
         self.max_bytes = max_bytes;
     }
 
-    /// Append `line`, which ends with a newline.
-    pub fn append(&mut self, line: &[u8]) -> Result<()> {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append `line`, which ends with a newline. If the oldest file has to go for it, first append
+    /// what `farewell` says about that file.
+    pub fn append(
+        &mut self,
+        line: &[u8],
+        farewell: &mut dyn FnMut(&Path) -> Vec<u8>,
+    ) -> Result<()> {
         if self.max_bytes > 0
             && self.regular
             && self.retry_at.is_none_or(|at| Instant::now() >= at)
-            && let Err(e) = self.make_room(line.len() as u64)
+            && let Err(e) = self.make_room(line.len() as u64, farewell)
         {
             log::error!(
                 "cannot rotate {}, which goes on growing: {e}",
@@ -77,6 +87,10 @@ impl LogFile {
             );
             self.retry_at = Some(Instant::now() + RETRY);
         }
+        self.write_line(line)
+    }
+
+    fn write_line(&mut self, line: &[u8]) -> Result<()> {
         let before = self.file.metadata()?.len();
         let result = if self.torn {
             self.file.write_all(&[b"\n", line].concat())
@@ -88,7 +102,7 @@ impl LogFile {
         result
     }
 
-    fn make_room(&mut self, line: u64) -> Result<()> {
+    fn make_room(&mut self, line: u64, farewell: &mut dyn FnMut(&Path) -> Vec<u8>) -> Result<()> {
         if !self.is_current()? {
             return self.reopen();
         }
@@ -96,10 +110,10 @@ impl LogFile {
         if size == 0 || size + line <= self.max_bytes {
             return Ok(());
         }
-        self.rotate()
+        self.rotate(farewell)
     }
 
-    fn rotate(&mut self) -> Result<()> {
+    fn rotate(&mut self, farewell: &mut dyn FnMut(&Path) -> Vec<u8>) -> Result<()> {
         match self.file.try_lock() {
             Ok(()) => self.locked_since = None,
             // Another process rotates it now, or one that this one is starting still shares the lock.
@@ -113,15 +127,35 @@ impl LogFile {
             }
             Err(TryLockError::Error(e)) => return Err(e),
         }
+        // What could not be written into the file that is rotated.
+        let mut unsaid = None;
         // It may have been rotated just before the lock.
         let rotated = self.is_current().and_then(|current| match current {
-            true => shift(&self.path),
+            true => {
+                // In the file that is rotated now, which gets a little larger than the limit.
+                if let Some(oldest) = replaced(&self.path) {
+                    let line = farewell(&oldest);
+                    unsaid = self.write_line(&line).is_err().then_some(line);
+                }
+                shift(&self.path)
+            }
             false => Ok(()),
         });
         // Closing the old file unlocks it.
         rotated.and_then(|()| self.reopen()).inspect_err(|_| {
             let _ = self.file.unlock();
-        })
+        })?;
+        // On a full disk there is space now.
+        if let Some(line) = unsaid
+            && let Err(e) = self.write_line(&line)
+        {
+            log::error!(
+                "lines of {} were deleted, and the line about it could not be written: {e}: {}",
+                self.path.display(),
+                String::from_utf8_lossy(&line)
+            );
+        }
+        Ok(())
     }
 
     /// Whether the path still has the file in use.
@@ -194,12 +228,32 @@ fn numbered(path: &Path, number: usize) -> PathBuf {
     name.into()
 }
 
-/// Free `path`. Oldest first, so that an interruption loses nothing.
-fn shift(path: &Path) -> Result<()> {
+/// The number that the next rotation fills.
+fn next_number(path: &Path) -> usize {
     let mut free = 1;
     while free < KEEP && numbered(path, free).symlink_metadata().is_ok() {
         free += 1;
     }
+    free
+}
+
+/// The file that the next rotation replaces.
+fn replaced(path: &Path) -> Option<PathBuf> {
+    let oldest = numbered(path, next_number(path));
+    oldest
+        .symlink_metadata()
+        .is_ok_and(|found| found.is_file())
+        .then_some(oldest)
+}
+
+/// The file in use and the rotated ones, newest first.
+pub fn files(path: &Path) -> impl Iterator<Item = PathBuf> {
+    (0..=KEEP).map(|number| numbered(path, number))
+}
+
+/// Free `path`. Oldest first, so that an interruption loses nothing.
+fn shift(path: &Path) -> Result<()> {
+    let free = next_number(path);
     for number in (0..free).rev() {
         std::fs::rename(numbered(path, number), numbered(path, number + 1))?;
     }
@@ -212,6 +266,10 @@ mod tests {
 
     use std::sync::Mutex;
 
+    fn silent(_: &Path) -> Vec<u8> {
+        Vec::new()
+    }
+
     fn read(path: &Path, number: usize) -> String {
         std::fs::read_to_string(numbered(path, number)).unwrap_or_default()
     }
@@ -222,7 +280,8 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let mut log = LogFile::open(&path, 10).unwrap();
         for n in 0..11 {
-            log.append(format!("{n:03}\n").as_bytes()).unwrap();
+            log.append(format!("{n:03}\n").as_bytes(), &mut silent)
+                .unwrap();
         }
         // Two lines of four bytes fit in ten.
         assert_eq!(read(&path, 0), "010\n");
@@ -236,10 +295,35 @@ mod tests {
         }
 
         // A line that does not fit in any file has one of its own.
-        log.append(b"longer than ten bytes\n").unwrap();
-        log.append(b"011\n").unwrap();
+        log.append(b"longer than ten bytes\n", &mut silent).unwrap();
+        log.append(b"011\n", &mut silent).unwrap();
         assert_eq!(read(&path, 1), "longer than ten bytes\n");
         assert_eq!(read(&path, 0), "011\n");
+    }
+
+    #[test]
+    fn a_line_says_which_file_goes_before_it_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = LogFile::open(&path, 4).unwrap();
+        let mut asked = Vec::new();
+        for n in 0..6 {
+            log.append(format!("{n:03}\n").as_bytes(), &mut |oldest| {
+                let content = std::fs::read_to_string(oldest).unwrap();
+                asked.push((oldest.to_path_buf(), content.clone()));
+                format!("bye {content}").into_bytes()
+            })
+            .unwrap();
+        }
+        let oldest = numbered(&path, KEEP);
+        assert_eq!(
+            asked,
+            [(oldest.clone(), "000\n".into()), (oldest, "001\n".into())]
+        );
+        assert_eq!(read(&path, 0), "005\n");
+        assert_eq!(read(&path, 1), "004\nbye 001\n");
+        assert_eq!(read(&path, 2), "003\nbye 000\n");
+        assert_eq!(read(&path, 3), "002\n");
     }
 
     #[test]
@@ -247,7 +331,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         for _ in 0..3 {
-            LogFile::open(&path, 8).unwrap().append(b"abc\n").unwrap();
+            LogFile::open(&path, 8)
+                .unwrap()
+                .append(b"abc\n", &mut silent)
+                .unwrap();
         }
         assert_eq!(
             (read(&path, 0), read(&path, 1)),
@@ -255,7 +342,7 @@ mod tests {
         );
         let mut log = LogFile::open(&path, 0).unwrap();
         for _ in 0..10 {
-            log.append(b"abc\n").unwrap();
+            log.append(b"abc\n", &mut silent).unwrap();
         }
         assert_eq!(read(&path, 0).len(), 11 * 4);
     }
@@ -276,7 +363,10 @@ mod tests {
                 scope.spawn(move || {
                     for line in 0..LINES {
                         let line = format!("{writer:03}{line:04}\n");
-                        log.lock().unwrap().append(line.as_bytes()).unwrap();
+                        log.lock()
+                            .unwrap()
+                            .append(line.as_bytes(), &mut silent)
+                            .unwrap();
                     }
                 });
             }
@@ -296,14 +386,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         let [mut one, mut other] = [(); 2].map(|()| LogFile::open(&path, 4).unwrap());
-        one.append(b"abc\n").unwrap();
-        one.append(b"def\n").unwrap();
+        one.append(b"abc\n", &mut silent).unwrap();
+        one.append(b"def\n", &mut silent).unwrap();
         // A process that another test starts just now shares the lock of the file that `one` has closed, until its
         // exec.
         other.file.lock().unwrap();
         other.file.unlock().unwrap();
         // It found the file full just before that.
-        other.rotate().unwrap();
+        other.rotate(&mut silent).unwrap();
         assert_eq!(
             (read(&path, 0), read(&path, 1)),
             ("def\n".into(), "abc\n".into())
@@ -328,7 +418,7 @@ mod tests {
                 std::fs::write(numbered(&path, *number), format!("old {number}\n")).unwrap();
             }
             let mut log = LogFile::open(&path, 6).unwrap();
-            log.append(b"new\n").unwrap();
+            log.append(b"new\n", &mut silent).unwrap();
             assert_eq!(read(&path, 0), "new\n", "{files:?}");
             let kept: String = (1..=KEEP).map(|number| read(&path, number)).collect();
             let expected: String = files.iter().map(|n| format!("old {n}\n")).collect();
@@ -346,17 +436,17 @@ mod tests {
         }
         let mut log = LogFile::open(&path, 8).unwrap();
         for _ in 0..5 {
-            log.append(b"abc\n").unwrap();
+            log.append(b"abc\n", &mut silent).unwrap();
         }
         assert_eq!(read(&path, 0).len(), 5 * 4);
         File::open(&path).unwrap().try_lock().expect("unlocked");
         for number in 1..=KEEP {
             std::fs::remove_dir_all(numbered(&path, number)).unwrap();
         }
-        log.append(b"abc\n").unwrap();
+        log.append(b"abc\n", &mut silent).unwrap();
         assert_eq!(read(&path, 0).len(), 6 * 4, "not tried again at once");
         log.retry_at = Some(Instant::now());
-        log.append(b"abc\n").unwrap();
+        log.append(b"abc\n", &mut silent).unwrap();
         assert_eq!((read(&path, 0).len(), read(&path, 1).len()), (4, 6 * 4));
     }
 
@@ -366,8 +456,8 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         std::fs::write(&path, "abc\nto").unwrap();
         let mut log = LogFile::open(&path, 100).unwrap();
-        log.append(b"def\n").unwrap();
-        log.append(b"ghi\n").unwrap();
+        log.append(b"def\n", &mut silent).unwrap();
+        log.append(b"ghi\n", &mut silent).unwrap();
         assert_eq!(read(&path, 0), "abc\nto\ndef\nghi\n");
     }
 
@@ -379,18 +469,18 @@ mod tests {
         let other = File::open(&path).unwrap();
         other.lock().unwrap();
         for _ in 0..3 {
-            log.append(b"abc\n").unwrap();
+            log.append(b"abc\n", &mut silent).unwrap();
         }
         assert!(log.retry_at.is_none(), "it may be a rotation");
         log.locked_since = Some(Instant::now() - LOCK_PATIENCE);
-        log.append(b"abc\n").unwrap();
+        log.append(b"abc\n", &mut silent).unwrap();
         assert!(log.retry_at.is_some());
         assert_eq!(read(&path, 0).len(), 4 * 4);
 
         // Not only closed: a process that another test starts just now shares the lock until its exec.
         other.unlock().unwrap();
         log.retry_at = None;
-        log.append(b"abc\n").unwrap();
+        log.append(b"abc\n", &mut silent).unwrap();
         assert_eq!((read(&path, 0).len(), read(&path, 1).len()), (4, 4 * 4));
     }
 
@@ -415,7 +505,7 @@ mod tests {
             std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
             std::fs::rename(&path, &old).unwrap();
             put();
-            log.append(b"abc\n").unwrap();
+            log.append(b"abc\n", &mut silent).unwrap();
             assert_eq!(std::fs::read_to_string(&old).unwrap(), "abc\n");
             // A reader lets the pipe be opened.
             if !path.is_symlink() {
@@ -428,7 +518,7 @@ mod tests {
             }
             std::fs::remove_file(&path).unwrap();
             log.retry_at = None;
-            log.append(b"def\n").unwrap();
+            log.append(b"def\n", &mut silent).unwrap();
             assert_eq!(read(&path, 0), "def\n");
             std::fs::remove_file(&path).unwrap();
         }
@@ -441,7 +531,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         let mut log = LogFile::open(&path, 4).unwrap();
-        log.append(b"abc\n").unwrap();
+        log.append(b"abc\n", &mut silent).unwrap();
         std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
         // Another group of this user, if there is one.
         let mut groups = [0; 64];
@@ -451,7 +541,7 @@ mod tests {
         let groups = &groups[..usize::try_from(count).unwrap_or(0)];
         let group = *groups.iter().find(|group| **group != own).unwrap_or(&own);
         std::os::unix::fs::chown(&path, None, Some(group)).unwrap();
-        log.append(b"abc\n").unwrap();
+        log.append(b"abc\n", &mut silent).unwrap();
         for number in 0..=1 {
             let file = numbered(&path, number).metadata().unwrap();
             assert_eq!((file.mode() & 0o777, file.gid()), (0o640, group));
@@ -464,13 +554,13 @@ mod tests {
         let path = dir.path().join("audit.jsonl");
         let mut log = LogFile::open(&path, 100).unwrap();
         std::fs::remove_file(&path).unwrap();
-        log.append(b"abc\n").unwrap();
+        log.append(b"abc\n", &mut silent).unwrap();
         assert_eq!(read(&path, 0), "abc\n");
 
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let mut log = LogFile::open(&link, 4).unwrap();
-        log.append(b"def\n").unwrap();
+        log.append(b"def\n", &mut silent).unwrap();
         assert!(link.is_symlink());
         assert_eq!(read(&path, 0), "abc\ndef\n");
     }

@@ -1106,6 +1106,9 @@ fn dispatch_audit(output: OutputFormat, action: &AdminAuditAction) -> Result<()>
                         if let Some(dropped) = status.stdout_dropped {
                             println!("stdout_dropped: {dropped}");
                         }
+                        if status.deleted > 0 {
+                            println!("deleted: {}", status.deleted);
+                        }
                         Ok(())
                     }
                 },

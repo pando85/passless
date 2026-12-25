@@ -50,9 +50,14 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 /// - 9: `browser_lease.revoke` gains the reason `profile_over_limit`.
 /// - 10 (ADR 0014 section 4.3, the CDP relay): new kind `browser_cookies.read`, written each time the
 ///   daemon is asked for the cookies of a site in a session's browser, before it answers.
+/// - 12: `audit.delete`, for each file of old records that `agents.audit_max_mib` or a full disk made
+///   the daemon delete.
+///
+/// A version is never used for two things, but versions may be released in another order than their
+/// numbers: 11 is taken by work that is not released yet. Nothing compares versions.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 10;
+pub const AUDIT_SCHEMA_VERSION: u32 = 12;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -426,6 +431,14 @@ impl AuditEvent {
             .collect()
     }
 
+    /// What an `audit.delete` record says, if this is one.
+    pub fn audit_delete(&self) -> Option<&AuditDeleteMeta> {
+        match &self.payload {
+            AuditPayload::AuditDelete(meta) => Some(meta),
+            _ => None,
+        }
+    }
+
     /// The request ID of an operation reservation (`policy.allow`), if this is one.
     pub fn reservation_request_id(&self) -> Option<&str> {
         match &self.payload {
@@ -472,6 +485,8 @@ pub enum AuditPayload {
     ConfigReload(ConfigReloadMeta),
     #[serde(rename = "daemon.recover")]
     DaemonRecover(DaemonRecoverMeta),
+    #[serde(rename = "audit.delete")]
+    AuditDelete(AuditDeleteMeta),
 
     #[serde(rename = "profile.create")]
     ProfileCreate(ProfileCreateMeta),
@@ -691,6 +706,7 @@ impl AuditPayload {
             Self::DaemonStop(_) => "daemon.stop",
             Self::ConfigReload(_) => "daemon.config_reload",
             Self::DaemonRecover(_) => "daemon.recover",
+            Self::AuditDelete(_) => "audit.delete",
             Self::ProfileCreate(_) => "profile.create",
             Self::ProfileDestroy(_) => "profile.destroy",
             Self::ProfileFail(_) => "profile.fail",
@@ -970,6 +986,69 @@ pub struct DaemonRecoverMeta {
     truncated_size: u64,
     anchor_segment: u64,
     anchor_sequence: u64,
+}
+
+/// Why old audit records were deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditDeleteReason {
+    /// The log had reached `agents.audit_max_mib`.
+    Limit,
+    /// There was no space left for a new record.
+    DiskFull,
+}
+
+/// How many deleted records are about a profile and an external principal, as far as they name them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedOf {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_principal: Option<String>,
+    pub records: u64,
+}
+
+/// Everything that was deleted so far, the file of the record included. Each `audit.delete` record
+/// takes it over from the one before, which may itself be deleted later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedInAll {
+    /// When the first file was deleted.
+    pub since_ms: u64,
+    /// As in [`AuditDeleteMeta`]. Who is listed once stays, so that no later flood removes them.
+    pub profiles: Vec<DeletedOf>,
+    pub other_records: u64,
+}
+
+/// The oldest file of the audit log, which the daemon deletes right after it has written this record.
+/// The records that follow the deleted ones verify against `last_hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditDeleteMeta {
+    pub reason: AuditDeleteReason,
+    /// The number in the name of the file.
+    pub segment: u64,
+    pub first_sequence: u64,
+    pub last_sequence: u64,
+    pub first_time_ms: u64,
+    pub last_time_ms: u64,
+    /// Of the last deleted record.
+    pub last_hash: String,
+    /// The name of the chain, which is taken from its first record.
+    pub chain: String,
+    /// Whose the records are, most first, at most [`Self::MAX_PROFILES`].
+    pub profiles: Vec<DeletedOf>,
+    /// The records that name nobody, or somebody who is not listed.
+    pub other_records: u64,
+    pub in_all: DeletedInAll,
+}
+
+impl AuditDeleteMeta {
+    pub const MAX_PROFILES: usize = 100;
+    /// Of one list as JSON: names can be long, and a record has at most 64 KiB.
+    pub const MAX_LIST_BYTES: usize = 24 * 1024;
+
+    pub fn into_event(self) -> AuditEvent {
+        AuditEvent::new(AuditPayload::AuditDelete(self))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4026,6 +4105,28 @@ mod tests {
             DaemonStopBuilder::new(StopReason::GracefulShutdown, 3600).build(),
             ConfigReloadBuilder::new(1, 3).build(),
             DaemonRecoverBuilder::new(RecoveryReason::IncompleteTailTruncated, 0, 0, 0).build(),
+            AuditDeleteMeta {
+                reason: AuditDeleteReason::Limit,
+                segment: 3,
+                first_sequence: 30,
+                last_sequence: 41,
+                first_time_ms: 1,
+                last_time_ms: 2,
+                last_hash: "ab".repeat(32),
+                chain: "cd".repeat(8),
+                profiles: vec![DeletedOf {
+                    profile_id: Some(pid.to_string()),
+                    external_principal: Some("token:laptop".to_string()),
+                    records: 11,
+                }],
+                other_records: 1,
+                in_all: DeletedInAll {
+                    since_ms: 1,
+                    profiles: Vec::new(),
+                    other_records: 41,
+                },
+            }
+            .into_event(),
             ProfileCreateBuilder::new(pid.clone()).build(),
             ProfileDestroyBuilder::new(pid.clone()).build(),
             ProfileFailBuilder::new(pid.clone(), FailReason::InternalError).build(),
@@ -4295,11 +4396,7 @@ mod tests {
 
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
-        assert_eq!(
-            AUDIT_SCHEMA_VERSION, 10,
-            "`browser_cookies.read` records who was given the cookies of a site (ADR 0014 section \
-             4.3)"
-        );
+        assert_eq!(AUDIT_SCHEMA_VERSION, 12, "`audit.delete`");
     }
 
     fn external() -> ExternalPrincipal {
@@ -4778,12 +4875,12 @@ mod tests {
     #[test]
     fn test_all_event_kinds_constructible() {
         let events = all_test_events();
-        assert_eq!(events.len(), 69);
+        assert_eq!(events.len(), 70);
         let mut kinds = HashSet::new();
         for event in &events {
             kinds.insert(event.kind_name().to_string());
         }
-        assert_eq!(kinds.len(), 69, "duplicate kind names detected");
+        assert_eq!(kinds.len(), 70, "duplicate kind names detected");
     }
 
     #[test]
@@ -4968,6 +5065,7 @@ mod tests {
             "daemon.stop",
             "daemon.config_reload",
             "daemon.recover",
+            "audit.delete",
             "profile.create",
             "profile.destroy",
             "profile.fail",

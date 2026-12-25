@@ -17,6 +17,10 @@ exactly one terminal record. A terminal write failure puts agent support into a 
 state until an administrator repairs it; your own authenticator stays available. After a crash, the
 next start closes open reservations from the newest two segments (`failure_class = abandoned`).
 
+The log goes on in a new file (a segment, `audit-<number>.log`) every 64 MiB. Without a limit none is ever
+deleted: watch the free space, because a full disk stops agent operations. With `agents.audit_max_mib`,
+[old records are deleted](#deleting-old-records).
+
 ```bash
 passless agent-admin audit status
 passless agent-admin audit verify
@@ -24,10 +28,68 @@ passless agent-admin audit export --format json   # or csv
 passless agent-admin audit verify-lines [FILE]... # lines that a log collector took: see below
 ```
 
-`verify` checks chain integrity across rotations. `export` prints a JSON envelope with the entry
-count and the `path` of the export, `<audit_path>/audit-export-<unix time>.jsonl` (`.csv` for
+`status` says how many records were written since the log began (`entry_count`) and, if some are no longer in the
+files, how many (`deleted`). `verify` checks chain integrity across rotations. `export` prints a JSON
+envelope with the entry count and the `path` of the export, `<audit_path>/audit-export-<unix time>.jsonl` (`.csv` for
 `--format csv`); the entries are in that file, one JSON object per line. Exports hold no secrets, but
 RP IDs, denials and timing are still sensitive account metadata.
+
+### Deleting old records
+
+`agents.audit_max_mib` limits what the files take together. Each is then at most an eighth of the limit (and at
+most 64 MiB), and the oldest goes when the next one might not fit any more. The daemon first writes what it is going
+to delete, as a record in the same chain:
+
+```mermaid
+sequenceDiagram
+    participant D as passless daemon
+    participant N as Newest file
+    participant O as Oldest file
+    D->>N: a record, for example policy.allow
+    Note over D: The files might get larger than the limit
+    D->>O: read and verify it: which records, of which profiles, from when
+    D->>N: audit.delete, on disk
+    D->>O: delete
+    Note over N,O: The next file must follow from the last_hash in audit.delete
+```
+
+| Field of `audit.delete` | Meaning |
+|---|---|
+| `reason` | `limit`, or `disk_full`: there was no space for a record |
+| `segment` | The number in the name of the deleted file |
+| `first_sequence`, `last_sequence`, `first_time_ms`, `last_time_ms` | Which records, and from when |
+| `profiles` | How many of them are of which `profile_id` and [`external_principal`](#external-principal), most first, at most 100. So whoever flooded the log is named, also among users who share a profile |
+| `other_records` | Those of others, and those that name nobody |
+| `in_all` | `profiles` and `other_records` for all records deleted so far, since `since_ms`. Who is listed there stays. With more than 100 names, those who came later are only counted in `other_records` |
+| `last_hash`, `chain` | The hash of the last deleted record, and the name of the chain |
+
+- **Nothing goes silently.** `verify`, `export` and the start of the daemon accept a log that begins later only if a
+  record in it says that the file before was deleted and the hashes fit. A file that is missing for another reason is
+  still an error. If the daemon ends between the record and the deletion, the next start deletes the file.
+- **The deleted records are gone.** A user who makes many records can push out the older ones, their own and those of
+  others, and in time also the first `audit.delete` records. The newest one still says in `in_all` how many were deleted of
+  whom, but not what they did. Until there are limits for each user, only records that are [collected elsewhere](#collected-lines) are safe
+  from that. `verify-lines` accepts collected records that the files no longer have.
+- **On a full disk** the daemon deletes the oldest file even below the limit and tries again. It keeps 256 KiB for
+  the record about that, in `audit.reserve`. It never deletes the newest two files. If one deletion does not help, it
+  deletes no more, and agent operations stop, as without a limit. Something else then takes the space, or a snapshot
+  of the file system (btrfs, ZFS, LVM) still holds the deleted file.
+- **An old file that cannot be deleted** is tried again after each record and at each start, and the log takes more than
+  its limit until then. The daemon's log has the error.
+- **An old file that is damaged** is not deleted, since nobody could say what was in it. Agent operations stop, and the
+  daemon does not start again, as after any damage: see below.
+- **Exports are not counted.** They stay in the directory until you delete them.
+- **An older version does not start with a shortened log** (0.36.0 and before: `sequence gap: expected 0`). To
+  go back to one, remove `audit_max_mib` from the configuration, which it does not know, and move the audit
+  directory away first. Keep it: the daemon then begins a new chain.
+
+### When the daemon refuses its log
+
+At its start the daemon verifies the whole log. If a record is damaged or missing, or the log ends before the last record
+that the daemon had confirmed (`audit.anchor`), it does not start, and its log says why. That also happens with a volume
+that was restored from a copy made while the daemon was running, because the files in it are of different moments. Look
+first whether somebody changed the files. Then stop the daemon and move the audit directory away: the next start begins a
+new chain. Keep the old directory: the records in its files are JSON between binary data, which `strings` shows.
 
 ### Collected lines
 
@@ -76,12 +138,13 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 10; readers accept every version
+Every record carries its schema version as `v`. This is version 12; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
 and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
 `headless` deny reason, version 7 `external_principal` and the `principal.launch` and
 `principal.exit` records, version 8 the `sync.*` records, version 9 the revocation reason
-`profile_over_limit`, version 10 `browser_cookies.read`.
+`profile_over_limit`, version 10 `browser_cookies.read`, version 12 [`audit.delete`](#deleting-old-records). Version 11 is not in
+use yet.
 
 ## External principal
 
@@ -207,6 +270,7 @@ either a record or part of a count. `suppressed` is null on every other record.
   path. Cookies are handed out only after the record is written. In port mode the MCP wrapper reads them from the
   browser itself, so the daemon has no record of it.
 - Daemon: start, stop, degraded state and recovery, including the human backend kind.
+- Deleted records (schema 12): [`audit.delete`](#deleting-old-records).
 
 Request caps answered `busy` before a ceremony exists write no operation record.
 
@@ -220,7 +284,8 @@ may hold cookies and session state.
 
 The local hash chain is not an external trust anchor. Other users cannot write the files, and the chain
 shows damage and careless edits, but root, and any program that runs as the daemon's user, can rewrite
-local history. A deleted rotated file cannot be reconstructed. A WebAuthn audit shows authentication, not
+local history. A deleted rotated file cannot be reconstructed. The same holds for
+`audit.delete`: whoever can write the directory can forge one. A WebAuthn audit shows authentication, not
 what the agent did inside the site afterwards.
 
 ## What to look for

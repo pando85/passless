@@ -524,7 +524,7 @@ mod tests {
 
     fn gate(dir: &Path, pod: &str, output: impl Write + Send + 'static) -> AuditGate {
         let stdout = AuditStdout::with_output("daemon", pod.to_string(), output, 20_000).unwrap();
-        AuditGate::open_with_stdout(dir, Some(stdout)).unwrap()
+        AuditGate::open_with(dir, Some(stdout), None).unwrap()
     }
 
     /// What a daemon that writes `records` start records and stops leaves on its standard output.

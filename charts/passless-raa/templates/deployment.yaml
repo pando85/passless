@@ -257,6 +257,9 @@ spec:
           {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
             claimName: {{ default (include "passless-raa.fullname" .) .Values.persistence.existingClaim }}
+          {{- else if .Values.dataSize }}
+          emptyDir:
+            sizeLimit: {{ .Values.dataSize }}
           {{- else }}
           emptyDir: {}
           {{- end }}

@@ -231,17 +231,16 @@ fi
 daemon=$!
 unset "${daemon_keys[@]}"
 
-# The gateway needs the daemon from its first session on, so it only listens once the daemon answers.
-ready=0
-for _ in $(seq 1 100); do
-	if passless agent-admin profile list >/dev/null 2>&1; then
-		ready=1
-		break
-	fi
-	kill -0 "$daemon" 2>/dev/null || break
+# The gateway needs the daemon from its first session on, so it only listens once the daemon answers. That
+# takes long if it has many audit records to verify, or to delete because of a new limit.
+trap 'kill -TERM "$daemon"; wait "$daemon"; exit 143' TERM INT
+looks=0
+until passless agent-admin profile list >/dev/null 2>&1; do
+	kill -0 "$daemon" 2>/dev/null || die "the passless daemon did not start: see the messages above"
+	looks=$((looks + 1))
+	[ "$looks" != 100 ] || echo "raa: still waiting for the passless daemon, which may be reading its audit" >&2
 	sleep 0.1
 done
-[ "$ready" = 1 ] || die "the passless daemon did not start: see the messages above"
 
 (export "${gateway_keys[@]}" && exec raa-gateway serve --passless /usr/local/bin/passless) &
 gateway=$!

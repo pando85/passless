@@ -285,8 +285,9 @@ the sizes (**an update needs room for twice the pods**), what users notice, and 
   the store also has passkeys that are not for agents, as your own password store does.
 
 - **The audit** is in files on the volume. The gateway's takes up to 200 MiB (`audit.gatewayMaxBytes`), more for a
-  while if it was larger before an upgrade; then the oldest lines are deleted, and one busy user can push out
-  those of the others. The daemon's is never deleted. A full volume stops every sign-in: watch its free space.
+  while if it was larger before an upgrade; the daemon's up to 512 MiB (`audit.daemonMaxMib`). Then the oldest
+  records are deleted, and a new one says which and whose. One busy user can still push out those of the others.
+  A full volume stops every sign-in: watch its free space.
   `audit.stdout: true` also writes both to the pod's standard output for your log collector, which you want to
   keep every line, and without `persistence`. It names users and the sites they sign in to, so it is off by default
   ([details](https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-audit-on-standard-output)).
@@ -322,6 +323,11 @@ chart may end all sessions at each update instead of draining. Read the
 ```bash
 helm upgrade passless-raa oci://ghcr.io/pando85/helm-charts/passless-raa -n passless-raa --values values.yaml
 ```
+
+**To 0.37.0:** the daemon's audit log gets a limit of 512 MiB. If yours is larger, its oldest records are deleted at the
+first start: copy them first if you want to keep them, or set `audit.daemonMaxMib: 0`. 0.36.0 and older do not start with
+a log whose oldest records were deleted: before `helm rollback`,
+[move it away](https://github.com/pando85/passless/blob/master/docs/agents/audit.md#deleting-old-records).
 
 To rotate the encryption key, add the new one to the Secret, point `encryption.key` to it and
 `encryption.previousKey` to the old one, and upgrade. With `peers` this takes
