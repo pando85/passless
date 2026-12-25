@@ -315,7 +315,7 @@ V1-N ─▶ V1-O ─────────────────────
 
 V1-A to V1-F are implemented and merged (#677). V1-K to V1-N too: #713 (K), #714 (L),
 #715 (M), #717 and #718 (N). V1-H is merged (#723), and so are V1-I (#729, #737) and V1-J (#754). ADR 0015 is
-accepted for this scope with 0.33.0. V1-O comes in a later release.
+accepted for this scope with 0.33.0. V1-O is merged with #793, #794, #796, #797 and #801, for 0.35.0.
 V1-G gate results so far:
 
 | Check | Result |
@@ -336,9 +336,8 @@ V1-G gate results so far:
 | Kanidm, agentgateway and Vault (`contrib/raa/smoke-oidc.sh`) | pass with the published 0.31.0 image: two users sign in through the MCP gateway, neither can use the other's passkeys or session |
 | Claude Code 2.1.357, opencode 2.6.6 | pass: tool calls, passkey sign-in, and a new session after theirs ended ([results](../raa/clients.md#when-a-session-ends-under-a-running-client)) |
 
-Not in 0.34.0:
+Not in 0.35.0:
 
-- V1-O, the one-way sync: a later release.
 - Cursor in the manual client matrix.
 
 Known V1 limitations: the browser runs as the daemon's UID; the gateway checks only the URL of a navigation call, so a redirect, or a name that resolves differently for the browser, gets past it; `pass` concurrency races documented in `contrib/raa/README.md`.
