@@ -14,7 +14,7 @@ To change the PIN you need the old one, and no click.
 
 **Without a desktop** there is no notification, and Passless refuses to set a PIN. Start it with
 `PASSLESS_INTERACTION_MODE=automatic`, set the PIN, and restart it without that variable. In that mode
-Passless [answers these questions itself](../README.md#headless-automatic-interaction). Unless you run it that
+Passless [answers these questions itself](NOTIFICATIONS.md#without-a-desktop-automatic-approval). Unless you run it that
 way on purpose, use it only for this moment.
 
 ## What it does and what it does not
@@ -51,11 +51,13 @@ With `always_uv = false`, two settings in `[security]` can turn off the click, w
 Each setting is for its own operation only. Any program that can reach the security key can then do the same without your knowledge.
 
 No setting turns off the question for the rest: to list, rename, delete or export passkeys and to lower their
-[protection level](CRED_PROTECT.md) you type the PIN, or click if there is none. A reset, which deletes all
-passkeys and the PIN, always needs a click, also with a PIN.
+[protection level](CRED_PROTECT.md) you type the PIN, or click if there is none. An
+[export](CREDENTIAL_BACKUP.md#the-question-before-an-export) and a reset, which deletes all passkeys and the PIN,
+always need a click too, also with a PIN.
 
 With `PASSLESS_INTERACTION_MODE=automatic`, Passless answers its own questions, so nobody is asked, not even
-before a reset. Only lowering the protection level without a PIN is refused there.
+before a reset. Without a PIN, lowering the protection level and exports are refused there. Set the PIN before you start
+that mode: in it, any program that can reach the security key can set the first one without asking you.
 
 Whatever the settings, a program can ask for a signature that says "nobody was present" (`up=false`), without
 a click. Websites refuse it as a sign-in. Browsers use it to find out whether you have a passkey for a site.

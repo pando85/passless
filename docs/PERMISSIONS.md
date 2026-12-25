@@ -472,8 +472,8 @@ Look for these log messages:
 A UV retry is spent only when somebody refuses: clicking **Deny** on the verification
 notification. Ignoring, dismissing or timing out the notification, or an action from an unrelated
 dialog, does not: the request is refused with `CTAP2_ERR_USER_ACTION_TIMEOUT` and the retries stay
-as they were. Servers without a Deny button (notify-osd 1.0, mako 0.0.0 and quickshell use
-default-action mode) can therefore never spend a retry.
+as they were. mako and quickshell have no Deny button, so there a
+retry is never spent.
 
 Refusing by policy does not count either. A synchronized password store can bring in a PIN during a
 request. passless may then refuse built-in UV for that request, which spends no retry. From the next

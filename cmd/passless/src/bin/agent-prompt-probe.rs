@@ -12,6 +12,9 @@
 #[path = "../agent/escalation_prompt.rs"]
 #[allow(dead_code, unused_imports)]
 mod escalation_prompt;
+#[path = "../prompt_text.rs"]
+#[allow(dead_code)]
+mod prompt_text;
 
 use std::io::{BufRead, BufReader, Write};
 use std::process;

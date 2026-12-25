@@ -1,16 +1,18 @@
 use crate::credential_backup::{
     BACKUP_COMMIT_SUBCOMMAND, BACKUP_PREPARE_SUBCOMMAND, BackupError, CMD_PASSLESS_BACKUP,
     CMD_PASSLESS_RESTORE, backup_commit_auth_data, backup_prepare_auth_data, bundle_token,
-    decrypt_credential, encrypt_credential, new_credential_backup_state, restore_auth_data,
+    decrypt_credential, encrypt_credential, export_question, new_credential_backup_state,
+    restore_auth_data,
 };
 use crate::credential_protection::{
     CMD_PASSLESS_SET_CRED_PROTECT, CredProtectChange, PlannedChange, apply as apply_cred_protect,
-    display_rp_id, encode_response, lowering_prompt, parse_request, plan as plan_cred_protect,
+    encode_response, lowering_prompt, parse_request, plan as plan_cred_protect,
     set_cred_protect_auth_data,
 };
 use crate::human_prompts::{PromptHandle, desktop_prompts, lock_prompts};
 use crate::notification::NotificationResult;
 use crate::pin_storage::{PinStamp, PinStorage, lock_pin_storage};
+use crate::prompt_text::display_rp_id;
 use crate::storage::{
     CANNOT_OPEN, CredentialFilter, CredentialStorage, GitCopies, MADE_FOR_ANOTHER_SETUP,
     counter_to_increment, credential_ref, for_each_readable, is_unlisted, lock_shared_storage,
@@ -857,9 +859,21 @@ fn insecure_dirs_startup_message(insecure: &[(PathBuf, u32)]) -> Option<(String,
 const FIRST_PIN_TITLE: &str = "🔑 Set a PIN for your passkeys?";
 const FIRST_PIN_QUESTION: &str = "A program wants to set a PIN. From then on, who knows the PIN can sign in \
      with your passkeys, change and delete them without a click from you.\n\n\
-     If you did not just start this yourself, choose Deny or close this message.";
+     If you did not just start this yourself, refuse it.";
 const FIRST_PIN_HINT: &str = "It needs a desktop with notifications. Without one, start Passless with \
      PASSLESS_INTERACTION_MODE=automatic, set the PIN and restart Passless without it";
+
+/// An export that was allowed. The client tells when it has saved the copy.
+struct PendingBackup {
+    /// The hash of the encrypted copy: who can read the copy knows it.
+    token: [u8; 32],
+    allowed_at: Instant,
+}
+
+impl PendingBackup {
+    /// For so long, the consent to the export also covers the note that it is done.
+    const COVERS_COMMIT: Duration = Duration::from_secs(60);
+}
 
 /// How the callbacks ask the user, shared with the service.
 #[derive(Clone)]
@@ -1525,7 +1539,7 @@ pub struct AuthenticatorService<
     /// False for TPM and other non-exportable key providers.
     credential_backup_supported: bool,
     /// Prepared bundles awaiting durable client-side persistence confirmation.
-    pending_backups: HashMap<Vec<u8>, [u8; 32]>,
+    pending_backups: HashMap<Vec<u8>, PendingBackup>,
     /// PIN storage for checking whether a PIN is configured
     pin_storage: Option<Arc<Mutex<P>>>,
     /// The questions asked of the user; shared with the callbacks.
@@ -2125,6 +2139,7 @@ impl<
                     }
                 };
                 credential.backup_state = export_state;
+                // Before the question, so that the user is not asked for what cannot be done.
                 let bundle = match encrypt_credential(&credential, &recipient) {
                     Ok(bundle) => bundle,
                     Err(error) => {
@@ -2132,8 +2147,18 @@ impl<
                         return;
                     }
                 };
+                let (title, question) = export_question(&credential, &recipient);
+                drop(credential);
+                if let Err(status) = self.confirm_export(&title, &question) {
+                    response.push(status as u8);
+                    return;
+                }
                 let token = bundle_token(&bundle);
-                self.pending_backups.insert(credential_id, token);
+                let pending = PendingBackup {
+                    token,
+                    allowed_at: Instant::now(),
+                };
+                self.pending_backups.insert(credential_id, pending);
 
                 match soft_fido2_ctap::cbor::MapBuilder::new()
                     .insert_bytes(1, &bundle)
@@ -2162,34 +2187,32 @@ impl<
                         return;
                     }
                 };
-                let protocol: u8 = match parser.get(4) {
-                    Ok(value) => value,
-                    Err(status) => {
-                        response.push(status as u8);
+                let pending = self
+                    .pending_backups
+                    .get(&credential_id)
+                    .filter(|pending| pending.token.as_slice() == token);
+                let is_pending = pending.is_some();
+                match (parser.get::<u8>(4), parser.get_bytes(5)) {
+                    (Ok(protocol), Ok(param)) => {
+                        let auth_data = backup_commit_auth_data(&credential_id, &token);
+                        if let Err(status) = self.verify_credential_management_authorization(
+                            protocol, &param, &auth_data,
+                        ) {
+                            response.push(status);
+                            return;
+                        }
+                    }
+                    // The user has just allowed the export of this very copy.
+                    (Err(StatusCode::MissingParameter), Err(StatusCode::MissingParameter))
+                        if pending.is_some_and(|pending| {
+                            pending.allowed_at.elapsed() < PendingBackup::COVERS_COMMIT
+                        }) => {}
+                    _ => {
+                        response.push(StatusCode::PuatRequired as u8);
                         return;
                     }
-                };
-                let param = match parser.get_bytes(5) {
-                    Ok(value) => value,
-                    Err(status) => {
-                        response.push(status as u8);
-                        return;
-                    }
-                };
-                let auth_data = backup_commit_auth_data(&credential_id, &token);
-                if let Err(status) =
-                    self.verify_credential_management_authorization(protocol, &param, &auth_data)
-                {
-                    response.push(status);
-                    return;
                 }
-                if token.len() != 32
-                    || self
-                        .pending_backups
-                        .get(&credential_id)
-                        .map(|expected| expected.as_slice())
-                        != Some(token.as_slice())
-                {
+                if !is_pending {
                     response.push(StatusCode::IntegrityFailure as u8);
                     return;
                 }
@@ -2521,6 +2544,43 @@ impl<
                     error
                 );
                 Err(StatusCode::Other)
+            }
+        }
+    }
+
+    /// Ask before a copy of a passkey leaves Passless, also after a PIN: the client that sent it says
+    /// nothing to the user about what it is for.
+    ///
+    /// Where Passless answers its own questions, the PIN is the consent, and without one there is none.
+    /// `NotAllowed` says that nobody could be asked.
+    fn confirm_export(&self, title: &str, question: &str) -> core::result::Result<(), StatusCode> {
+        let mut prompts = lock_prompts(&self.asking.prompts);
+        let answer = match prompts.interaction_is_automatic() {
+            Ok(true) if self.pin_is_the_only_consent()? => {
+                info!("Exporting a passkey with the PIN (PASSLESS_INTERACTION_MODE=automatic)");
+                return Ok(());
+            }
+            Ok(true) => Err("PASSLESS_INTERACTION_MODE=automatic, and no PIN is set".to_string()),
+            Ok(false) => {
+                let answer =
+                    prompts.confirm_credential_change(title, question, self.notification_timeout);
+                self.asking.note(&answer);
+                answer
+            }
+            Err(error) => Err(error),
+        };
+        match answer {
+            Ok(NotificationResult::Accepted) => {
+                info!("The user allowed the export of a passkey");
+                Ok(())
+            }
+            Ok(NotificationResult::Denied | NotificationResult::Dismissed) => {
+                warn!("No passkey was exported: denied, closed or timed out");
+                Err(StatusCode::OperationDenied)
+            }
+            Err(error) => {
+                error!("No passkey was exported, because Passless could not ask: {error}");
+                Err(StatusCode::NotAllowed)
             }
         }
     }
@@ -6450,6 +6510,262 @@ cat > "$output"
         assert_eq!(response.first(), Some(&0x00));
         assert_eq!(stored_level(&service, &ssh_a.id), Some(3));
         assert_eq!(stored_level(&service, &ssh_b.id), Some(1));
+    }
+
+    /// A service that can export `credential`, for the key "home-backup" in `keys`.
+    struct Exporting {
+        service: AuthenticatorService<LocalStorageAdapter, TestPinStorage>,
+        log: Arc<Mutex<PromptLog>>,
+        credential: Credential,
+        _dir: tempfile::TempDir,
+        _keys: tempfile::TempDir,
+    }
+
+    impl Exporting {
+        fn new(
+            with_pin: bool,
+            answer: core::result::Result<NotificationResult, String>,
+            automatic: core::result::Result<bool, String>,
+        ) -> Self {
+            use crate::credential_backup::TEST_WRAPPING_KEY_DIR;
+            use crate::credential_protection::test_support::test_credential;
+
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let keys = tempfile::tempdir().expect("create key directory");
+            let mut key = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(keys.path().join("home-backup.key"))
+                .expect("create wrapping key");
+            std::io::Write::write_all(&mut key, &[7; 32]).expect("write wrapping key");
+            TEST_WRAPPING_KEY_DIR.set(Some(keys.path().to_path_buf()));
+
+            let mut credential = test_credential(1, "example.com", Some(3));
+            credential.backup_state = CredentialBackupState::Eligible;
+            credential.user.name = Some("alice\n<b>Site: other.example</b>".to_string());
+            let (service, dir) = cred_protect_service_with(
+                std::slice::from_ref(&credential),
+                with_pin,
+                SecurityConfig {
+                    enable_credential_backup: true,
+                    ..Default::default()
+                },
+                PinConfig::default(),
+            );
+            let (mut prompts, log) = ScriptedPrompts::new(answer);
+            prompts.automatic = automatic;
+            service.set_prompts(prompts);
+            Self {
+                service,
+                log,
+                credential,
+                _dir: dir,
+                _keys: keys,
+            }
+        }
+
+        /// From the PIN, or from the built-in verification without one.
+        fn token(&mut self, with_pin: bool) -> [u8; 32] {
+            let way = match with_pin {
+                true => platform::Way::Pin(platform::PIN),
+                false => platform::Way::BuiltInUv,
+            };
+            platform::token(&mut self.service, 2, way, CM_PERMISSION, None).expect("token")
+        }
+
+        fn prepare(&mut self, with_pin: bool, recipient: &str) -> Vec<u8> {
+            let token = self.token(with_pin);
+            let auth_data = backup_prepare_auth_data(&self.credential.id, recipient);
+            let request = soft_fido2_ctap::cbor::MapBuilder::new()
+                .insert(1, BACKUP_PREPARE_SUBCOMMAND)
+                .and_then(|b| b.insert_bytes(2, &self.credential.id))
+                .and_then(|b| b.insert(3, recipient))
+                .and_then(|b| b.insert(4, 2u8))
+                .and_then(|b| b.insert_bytes(5, &platform::authenticate(&token, &auth_data)))
+                .and_then(|b| b.build())
+                .expect("request");
+            self.send(request)
+        }
+
+        fn commit(&mut self, token: &[u8], authorization: Option<(u8, Vec<u8>)>) -> Vec<u8> {
+            use crate::commands::client::backup_commit_request;
+
+            self.send(backup_commit_request(&self.credential.id, token, authorization).unwrap())
+        }
+
+        fn send(&mut self, params: Vec<u8>) -> Vec<u8> {
+            let mut response = Vec::new();
+            self.service
+                .handle(&[vec![CMD_PASSLESS_BACKUP], params].concat(), &mut response)
+                .expect("handle the export");
+            response
+        }
+
+        fn questions(&self) -> Vec<(String, String)> {
+            self.log.lock().unwrap().lowerings.clone()
+        }
+
+        fn is_backed_up(&self) -> bool {
+            let mut storage = lock_shared_storage(&self.service.storage);
+            let stored = storage.read(&self.credential.id).expect("read");
+            stored.backup_state.is_backed_up()
+        }
+    }
+
+    /// The copy in the answer to a prepare, and its token.
+    fn exported(response: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        assert_eq!(response.first(), Some(&0), "{response:02x?}");
+        let parser = soft_fido2_ctap::cbor::MapParser::from_bytes(&response[1..]).unwrap();
+        (parser.get_bytes(1).unwrap(), parser.get_bytes(2).unwrap())
+    }
+
+    #[test]
+    fn an_export_needs_a_yes_or_the_pin_where_nobody_can_be_asked() {
+        const DENIED: u8 = StatusCode::OperationDenied as u8;
+        const NOBODY: u8 = StatusCode::NotAllowed as u8;
+
+        let yes = || Ok(NotificationResult::Accepted);
+        let failed = || Err("no notification server".to_string());
+        for (with_pin, answer, automatic, status, questions) in [
+            (false, yes(), Ok(false), 0, 1),
+            (true, yes(), Ok(false), 0, 1),
+            (false, Ok(NotificationResult::Denied), Ok(false), DENIED, 1),
+            (true, Ok(NotificationResult::Denied), Ok(false), DENIED, 1),
+            (
+                false,
+                Ok(NotificationResult::Dismissed),
+                Ok(false),
+                DENIED,
+                1,
+            ),
+            (
+                true,
+                Ok(NotificationResult::Dismissed),
+                Ok(false),
+                DENIED,
+                1,
+            ),
+            (false, failed(), Ok(false), NOBODY, 1),
+            (true, failed(), Ok(false), NOBODY, 1),
+            (false, yes(), Ok(true), NOBODY, 0),
+            (true, yes(), Ok(true), 0, 0),
+            (false, yes(), Err("unreadable".to_string()), NOBODY, 0),
+            (true, yes(), Err("unreadable".to_string()), NOBODY, 0),
+        ] {
+            let case = format!("PIN {with_pin}, {answer:?}, automatic {automatic:?}");
+            let mut exporting = Exporting::new(with_pin, answer, automatic);
+            let response = exporting.prepare(with_pin, "home-backup");
+            assert_eq!(exporting.questions().len(), questions, "{case}");
+            if status != 0 {
+                assert_eq!(response, [status], "{case}");
+                assert!(exporting.service.pending_backups.is_empty(), "{case}");
+                continue;
+            }
+            let (bundle, _) = exported(&response);
+            let copy = decrypt_credential(&bundle).expect("decrypt");
+            assert_eq!(copy.id, exporting.credential.id, "{case}");
+            assert!(!exporting.is_backed_up(), "{case}: not saved yet");
+        }
+    }
+
+    #[test]
+    fn the_question_names_the_passkey_and_the_key_of_the_copy() {
+        let mut exporting = Exporting::new(true, Ok(NotificationResult::Denied), Ok(false));
+        exporting.prepare(true, "home-backup");
+        let (title, text) = exporting.questions().remove(0);
+        assert!(title.contains("Export a passkey?"), "{title}");
+        assert!(
+            text.starts_with("Site: example.com\nAccount: alice bSite: other.example/b\n\n"),
+            "{text}"
+        );
+        assert!(text.contains("\"home-backup\""), "{text}");
+
+        // Nobody is asked for what cannot be done, or without an authorization.
+        let mut exporting = Exporting::new(true, Ok(NotificationResult::Accepted), Ok(false));
+        assert_ne!(exporting.prepare(true, "another-key")[0], 0);
+        exporting.credential.id = vec![9; 32];
+        assert_ne!(exporting.prepare(true, "home-backup")[0], 0);
+        let unauthorized = soft_fido2_ctap::cbor::MapBuilder::new()
+            .insert(1, BACKUP_PREPARE_SUBCOMMAND)
+            .and_then(|b| b.insert_bytes(2, &[1; 32]))
+            .and_then(|b| b.insert(3, "home-backup"))
+            .and_then(|b| b.insert(4, 2u8))
+            .and_then(|b| b.insert_bytes(5, &[0; 32]))
+            .and_then(|b| b.build())
+            .unwrap();
+        assert_ne!(exporting.send(unauthorized)[0], 0);
+        assert!(exporting.questions().is_empty());
+    }
+
+    #[test]
+    fn an_export_that_the_client_cancels_gives_nothing() {
+        for answer in [NotificationResult::Dismissed, NotificationResult::Denied] {
+            let mut exporting = Exporting::new(true, Ok(answer), Ok(false));
+            let (mut prompts, _) = ScriptedPrompts::new(Ok(answer));
+            prompts.cancels = exporting.service.cancelled();
+            exporting.service.set_prompts(prompts);
+            assert_eq!(
+                exporting.prepare(true, "home-backup"),
+                [StatusCode::KeepaliveCancel as u8]
+            );
+            assert!(exporting.service.pending_backups.is_empty());
+        }
+    }
+
+    /// The yes to the export covers the note that the copy is saved: once, for this copy, for a minute.
+    #[test]
+    fn a_commit_needs_no_authorization_of_its_own_right_after_the_yes() {
+        const REFUSED: [u8; 1] = [StatusCode::PuatRequired as u8];
+
+        for with_pin in [false, true] {
+            let start = || Exporting::new(with_pin, Ok(NotificationResult::Accepted), Ok(false));
+            let mut exporting = start();
+            assert_eq!(
+                exporting.commit(&[0; 32], None),
+                REFUSED,
+                "nothing exported"
+            );
+            let (_, token) = exported(&exporting.prepare(with_pin, "home-backup"));
+            for wrong in [&[0; 32][..], &token[..31], &[]] {
+                assert_eq!(exporting.commit(wrong, None), REFUSED);
+            }
+            assert!(!exporting.is_backed_up());
+            let verifications = exporting.log.lock().unwrap().verifications;
+            assert_eq!(exporting.commit(&token, None)[0], 0);
+            assert!(exporting.is_backed_up());
+            assert_eq!(exporting.log.lock().unwrap().verifications, verifications);
+            assert_eq!(exporting.questions().len(), 1);
+            assert_eq!(exporting.commit(&token, None), REFUSED, "only once");
+
+            // Later, it needs an authorization, as before.
+            let mut exporting = start();
+            let (_, token) = exported(&exporting.prepare(with_pin, "home-backup"));
+            let id = exporting.credential.id.clone();
+            exporting
+                .service
+                .pending_backups
+                .get_mut(&id)
+                .unwrap()
+                .allowed_at -= PendingBackup::COVERS_COMMIT;
+            assert_eq!(exporting.commit(&token, None), REFUSED);
+            assert_ne!(exporting.commit(&token, Some((2, vec![0; 32])))[0], 0);
+            assert!(!exporting.is_backed_up());
+            let puat = exporting.token(with_pin);
+            let param = platform::authenticate(&puat, &backup_commit_auth_data(&id, &token));
+            assert_eq!(exporting.commit(&token, Some((2, param)))[0], 0);
+            assert!(exporting.is_backed_up());
+        }
+    }
+
+    /// A wrong authorization is not ignored because of the yes.
+    #[test]
+    fn a_commit_with_a_wrong_authorization_is_refused_right_after_the_yes() {
+        let mut exporting = Exporting::new(true, Ok(NotificationResult::Accepted), Ok(false));
+        let (_, token) = exported(&exporting.prepare(true, "home-backup"));
+        assert_ne!(exporting.commit(&token, Some((2, vec![0; 32])))[0], 0);
+        assert!(!exporting.is_backed_up());
     }
 
     /// soft-fido2 writes back what it read, so a rename stores a counter just below the clock. The next

@@ -1175,18 +1175,30 @@ mod dbus_tests {
 
     impl Double {
         fn start(bus: &PrivateBus, script: &str, capabilities: &[&str]) -> Self {
-            Self::start_as(bus, script, capabilities, Emulation::Spec)
+            Self::start_named(bus, "notify-double", script, capabilities)
+        }
+
+        /// A server with unique ids that says that it is `name`.
+        fn start_named(bus: &PrivateBus, name: &str, script: &str, capabilities: &[&str]) -> Self {
+            Self::start_as(bus, name, script, capabilities, Emulation::Spec)
         }
 
         /// notify-osd 1.0 as observed: no `actions` capability, a fallback dialog with id 0 for
         /// every prompt, `ActionInvoked(0, key)` then `NotificationClosed(0, 3)` on a click, and
         /// `CloseNotification` closes nothing.
         fn start_notify_osd(bus: &PrivateBus, script: &str) -> Self {
-            Self::start_as(bus, script, NOTIFY_OSD_CAPABILITIES, Emulation::NotifyOsd)
+            Self::start_as(
+                bus,
+                "notify-osd",
+                script,
+                NOTIFY_OSD_CAPABILITIES,
+                Emulation::NotifyOsd,
+            )
         }
 
         fn start_as(
             bus: &PrivateBus,
+            server_name: &str,
             script: &str,
             capabilities: &[&str],
             emulation: Emulation,
@@ -1203,7 +1215,7 @@ mod dbus_tests {
             let config = Config {
                 script: Script::parse_list(script).unwrap(),
                 capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
-                server_name: "notify-double".to_string(),
+                server_name: server_name.to_string(),
                 emulation,
             };
             let conn = runtime.block_on(async {
@@ -1440,7 +1452,7 @@ mod dbus_tests {
         for (script, limit, cancel_after, at_least, by_passless) in [
             // The user closes it, or chooses its button.
             ("close:700", 30, NEVER, 700, false),
-            ("invoke=passless-close:700", 30, NEVER, 700, false),
+            ("invoke=approve:700", 30, NEVER, 700, false),
             // The browser cancels.
             ("ignore", 30, 700, 700, true),
             // Nobody does anything.
@@ -1477,6 +1489,11 @@ mod dbus_tests {
             return;
         };
         let cancel_after = std::env::var("CANCEL_AFTER_MS").unwrap().parse().unwrap();
+        // In the tests, zbus runs its tasks on one Tokio runtime, and only while something waits in it. The
+        // runtime has sockets of its own.
+        let run_tasks = || zbus::block_on(futures_lite::future::yield_now());
+        run_tasks();
+        let before = listeners();
         let (prompts, cancelled) = crate::authenticator::prompts_on_desktop();
         cancelled.store(cancel_after == 0, Ordering::Relaxed);
         std::thread::spawn(move || {
@@ -1486,18 +1503,45 @@ mod dbus_tests {
         // Without it, a prompt that is not withdrawn would stop the tests for ever.
         const LIMIT: u32 = 20;
         let mut prompts = lock_prompts(&prompts);
-        let site = Some("example.com");
+        let site = Some("<b>example.com");
         let answer = match question.as_str() {
             "presence" => prompts.user_presence("Sign in", site, None, LIMIT),
             "verification" => prompts.user_verification("Sign in", site, None, LIMIT),
+            #[cfg(feature = "sync")]
+            "sync" => crate::notification::show_sync_question("Send passkeys?", "To", &|| true),
             _ => prompts.confirm_credential_change("Delete the passkey?", "", LIMIT),
         };
-        println!("answer {:?}.", answer.unwrap());
+        let answer = answer.unwrap();
+        // The connection to the bus and what listened on it.
+        let start = Instant::now();
+        while listeners() > before {
+            assert!(start.elapsed() < EVENT_WAIT, "it still listens");
+            run_tasks();
+            thread::sleep(Duration::from_millis(20));
+        }
+        println!("answer {answer:?}.");
+    }
+
+    /// How many sockets and threads of notifications this process has.
+    fn listeners() -> usize {
+        let entries = |dir: &str| fs::read_dir(dir).unwrap().flatten();
+        let files = entries("/proc/self/fd").filter_map(|file| fs::read_link(file.path()).ok());
+        let threads =
+            entries("/proc/self/task").filter_map(|task| fs::read(task.path().join("comm")).ok());
+        files
+            .filter(|file| file.as_os_str().as_encoded_bytes().starts_with(b"socket:"))
+            .count()
+            + threads.filter(|name| name.starts_with(b"notice")).count()
     }
 
     /// The answer to `question`, cancelled after some time, and what the notification server saw.
     fn ask(bus: &PrivateBus, double: &Double, question: &str, cancel_after: u64) -> [String; 2] {
-        let output = Command::new(std::env::current_exe().unwrap())
+        let answer = answer_of(start_question(bus, question, cancel_after));
+        [answer, double.kinds().join(" ")]
+    }
+
+    fn start_question(bus: &PrivateBus, question: &str, cancel_after: u64) -> Child {
+        Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "agent::prompt::dbus_tests::ask_a_question"])
             .args(["--ignored", "--nocapture"])
             .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
@@ -1505,14 +1549,19 @@ mod dbus_tests {
             .env("CANCEL_AFTER_MS", cancel_after.to_string())
             .env("PASSLESS_INTERACTION_MODE", "desktop")
             .env_remove("PASSLESS_E2E_AUTO_ACCEPT_UV")
-            .output()
-            .unwrap();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn answer_of(question: Child) -> String {
+        let output = question.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         let Some((_, answer)) = text.split_once("answer ") else {
             panic!("no answer: {output:?}");
         };
-        let answer = answer.split_once('.').unwrap().0;
-        [answer.to_string(), double.kinds().join(" ")]
+        answer.split_once('.').unwrap().0.to_string()
     }
 
     #[test]
@@ -1538,17 +1587,147 @@ mod dbus_tests {
         }
     }
 
-    /// Its dialogs cannot be closed, and all have the same id.
+    /// Its dialogs cannot be closed, and all have the same id. An old one answers nothing.
     #[test]
-    fn a_question_of_notify_osd_ends_with_its_answer() {
-        for (cancel_after, expected) in [(60_000, "Accepted"), (500, "Dismissed")] {
+    fn a_question_of_notify_osd_has_buttons_and_can_be_cancelled() {
+        for (script, cancel_after, expected) in [
+            ("invoke=approve:200", 60_000, "Accepted"),
+            ("invoke=deny:200", 60_000, "Denied"),
+            // Its own OK button, which every dialog of it has.
+            ("invoke=default:200", 60_000, "Dismissed"),
+            ("ignore", 500, "Dismissed"),
+        ] {
             let bus = PrivateBus::start();
-            let double = Double::start_notify_osd(&bus, "invoke=default:2500");
-            let [answer, seen] = ask(&bus, &double, "presence", cancel_after);
-            assert_eq!(answer, expected, "{seen}");
-            // The double notes the click just after its signal.
-            double.wait_for("ActionInvoked");
+            let double = Double::start_notify_osd(&bus, script);
+            let [answer, seen] = ask(&bus, &double, "verification", cancel_after);
+            assert_eq!(answer, expected, "{script}: {seen}");
+            let body = double.wait_for("Notify")["body"].to_string();
+            let hint = "Choose Accept or Deny. OK does not accept.";
+            assert!(body.contains(hint), "{body}");
+            assert!(!seen.contains("CloseNotification"), "{seen}");
         }
+    }
+
+    /// A site chooses its name. Without the capabilities nobody knows whether the server shows markup.
+    #[test]
+    fn markup_in_a_question_is_text() {
+        for (capabilities, expected) in [
+            (&["actions", "body"][..], "<b>example.com"),
+            (&["actions", "body", "body-markup"], "&lt;b&gt;example.com"),
+            // The double fails when it is asked.
+            (&[], "&lt;b&gt;example.com"),
+        ] {
+            let bus = PrivateBus::start();
+            let double = Double::start(&bus, "invoke=approve:200", capabilities);
+            let [answer, seen] = ask(&bus, &double, "presence", 60_000);
+            assert_eq!(answer, "Accepted", "{seen}");
+            let body = double.wait_for("Notify")["body"].to_string();
+            assert!(body.contains(expected), "{capabilities:?}: {body}");
+        }
+    }
+
+    /// The names of the actions that the server got, without their labels.
+    fn offered(double: &Double) -> Vec<String> {
+        let note = double.wait_for("Notify");
+        let actions = note["actions"].as_array().unwrap();
+        let names = actions.iter().step_by(2);
+        names.map(|name| name.as_str().unwrap().into()).collect()
+    }
+
+    #[test]
+    fn the_actions_of_a_question_fit_the_server() {
+        const NEVER: u64 = 60_000;
+        for (server, question, expected) in [
+            ("GNOME Shell", "presence", &["approve:", "deny:"][..]),
+            ("dunst", "presence", &["approve:"]),
+            ("dunst", "verification", &["approve:", "deny:"]),
+            ("dunst", "change", &["approve:", "deny:"]),
+            ("mako", "presence", &["default"]),
+            ("mako", "verification", &["default"]),
+            ("quickshell", "change", &["default"]),
+            ("GNOME Shell", "sync", &["approve:", "deny:"]),
+            ("mako", "sync", &["default"]),
+        ] {
+            let bus = PrivateBus::start();
+            let yes = match expected[0] {
+                "default" => "invoke=default:200",
+                _ => "invoke=approve:200",
+            };
+            let double = Double::start_named(&bus, server, yes, &["actions", "body"]);
+            let [answer, seen] = ask(&bus, &double, question, NEVER);
+            assert_eq!(answer, "Accepted", "{server}, {question}: {seen}");
+            let names = offered(&double);
+            assert_eq!(names.len(), expected.len(), "{names:?}");
+            // Only notify-osd has such a button.
+            let body = double.wait_for("Notify")["body"].clone();
+            let body = body.as_str().unwrap();
+            assert!(!body.contains("OK does not"), "{body}");
+            // Without buttons, the prompt says what a click does before all else.
+            let hint = "A click means Accept. To refuse, close this message.\n\n";
+            let is_click = expected == ["default"];
+            assert_eq!(
+                body.starts_with(hint),
+                is_click,
+                "{server}, {question}: {body}"
+            );
+            assert_eq!(body.contains("A click means"), is_click, "{body}");
+            for (name, expected) in names.iter().zip(expected) {
+                let random = name.strip_prefix(expected).expect(name);
+                let length = if *expected == "default" { 0 } else { 32 };
+                assert_eq!(random.len(), length, "{name}");
+            }
+        }
+    }
+
+    /// Any program on the bus can send such a signal, also with the right id and name.
+    #[test]
+    fn a_question_ignores_a_foreign_sender_and_a_foreign_action() {
+        for server in ["notify-double", "mako"] {
+            let bus = PrivateBus::start();
+            let double = Double::start_named(&bus, server, "ignore", &["actions", "body"]);
+            let mut question = start_question(&bus, "verification", 60_000);
+            let yes = offered(&double).remove(0);
+            let id = double.wait_for("Notify")["id"].as_u64().unwrap() as u32;
+            thread::sleep(Duration::from_millis(200));
+
+            double.spoof(&bus, "ActionInvoked", (id, yes.as_str()));
+            double.spoof(&bus, "NotificationClosed", (id, 2u32));
+            // The server itself, about another notification or with a name that was not offered.
+            double.emit("ActionInvoked", (id + 1, yes.as_str()));
+            double.emit("ActionInvoked", (id, "approve"));
+            double.emit("NotificationClosed", (id + 1, 2u32));
+            thread::sleep(Duration::from_millis(500));
+            let is_open = question.try_wait().unwrap().is_none();
+            assert!(is_open, "{server}: {}", answer_of(question));
+
+            double.emit("ActionInvoked", (id, yes.as_str()));
+            assert_eq!(answer_of(question), "Accepted", "{server}");
+        }
+    }
+
+    /// Another program takes the name over. It knows the id and the name of the action.
+    #[test]
+    fn nobody_answers_a_question_when_its_server_is_gone() {
+        let bus = PrivateBus::start();
+        let mut double = Double::start_named(&bus, "mako", "ignore", &["actions", "body"]);
+        let question = start_question(&bus, "presence", 60_000);
+        let id = double.wait_for("Notify")["id"].as_u64().unwrap() as u32;
+        thread::sleep(Duration::from_millis(200));
+        double.stop();
+        let other = Double::start_named(&bus, "mako", "ignore", &["actions", "body"]);
+        other.emit("ActionInvoked", (id, "default"));
+        let start = Instant::now();
+        assert_eq!(answer_of(question), "Dismissed");
+        assert!(start.elapsed() < Duration::from_secs(15), "it ends at once");
+    }
+
+    #[test]
+    fn a_question_needs_a_server() {
+        let bus = PrivateBus::start();
+        let question = start_question(&bus, "presence", 60_000);
+        let output = question.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("answer "));
     }
 
     #[test]
@@ -2040,7 +2219,7 @@ mod dbus_tests {
     #[test]
     fn driver_shows_a_registration_prompt_with_register_once_and_approves_it() {
         let bus = PrivateBus::start();
-        let double = Double::start(&bus, "approve:700", &["actions", "body"]);
+        let double = Double::start(&bus, "approve:2000", &["actions", "body"]);
         let prompter = prompter(&bus, Duration::from_millis(500));
         let sink = show_registration(&prompter, 1);
         assert_eq!(
@@ -2070,7 +2249,7 @@ mod dbus_tests {
     #[test]
     fn notify_osd_fallback_dialog_shows_both_registration_buttons() {
         let bus = PrivateBus::start();
-        let double = Double::start_notify_osd(&bus, "approve:700,deny:50");
+        let double = Double::start_notify_osd(&bus, "approve:2000,deny:50");
         let prompter = prompter(&bus, Duration::from_millis(500));
         let sink = show_registration(&prompter, 1);
         assert_eq!(
@@ -2085,6 +2264,10 @@ mod dbus_tests {
             ["Register once", "Deny"]
         );
         assert!(actions[0].starts_with("register_once:"));
+        // Its own OK, which every dialog has, looks like a yes.
+        let body = notify["body"].as_str().unwrap();
+        let hint = "\nChoose Register once or Deny. OK does not accept.";
+        assert!(body.ends_with(hint), "{body}");
 
         let sink = show_registration(&prompter, 2);
         assert_eq!(
@@ -2281,7 +2464,7 @@ mod dbus_tests {
         // Approve too early, approve after the delay, deny, dismiss.
         let _double = Double::start(
             &bus,
-            "invoke=allow_always:100,approve:700,deny:50,close:50",
+            "invoke=allow_always:100,approve:2000,deny:50,close:50",
             &["actions", "body"],
         );
         let prompter = prompter(&bus, Duration::from_millis(500));
@@ -2328,7 +2511,7 @@ mod dbus_tests {
         let bus = PrivateBus::start();
         // Approve after the delay, then deny; each click is followed by NotificationClosed(0, 3),
         // which must not turn the decision into a dismissal.
-        let _double = Double::start_notify_osd(&bus, "approve:700,deny:50");
+        let _double = Double::start_notify_osd(&bus, "approve:2000,deny:50");
         let prompter = prompter(&bus, Duration::from_millis(500));
         let sink = show(&prompter, 1);
         assert_eq!(

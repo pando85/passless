@@ -172,8 +172,9 @@ Common causes:
   passkey.
 - **No notification**: `request` is denied at once when no notification server with action support is
   running on the user's bus (`doctor --agents` fails `notification_bus` when a rule uses `request`, and
-  only warns otherwise). Run a supported one (dunst, a mako that does not report version `0.0.0`, a
-  desktop shell that advertises `actions`; mako 0.0.0 and quickshell are rejected) or use `allow`.
+  only warns otherwise). Run a supported one (dunst, or a
+  desktop shell that advertises `actions`) or use `allow`. With mako and quickshell, `request` rules
+  [do not work](../NOTIFICATIONS.md#agents-with-mako-or-quickshell).
   notify-osd (Ubuntu) works: it shows the prompt as a dialog with "Allow always" and "Deny" buttons
   ("Register once" and "Deny" for a registration).
   See [which servers are supported](../NOTIFICATIONS.md#supported-notification-servers).

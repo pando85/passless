@@ -154,11 +154,18 @@ async fn run_step(
 
 #[interface(name = "org.freedesktop.Notifications")]
 impl NotificationDouble {
-    async fn get_capabilities(&self, #[zbus(header)] header: Header<'_>) -> Vec<String> {
+    /// Fails without capabilities, as no real server has none.
+    async fn get_capabilities(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<Vec<String>> {
         self.shared.log(&Event::GetCapabilities {
             sender: sender_of(&header),
         });
-        self.shared.config.capabilities.clone()
+        match self.shared.config.capabilities.clone() {
+            none if none.is_empty() => Err(zbus::fdo::Error::Failed("no capabilities".into())),
+            some => Ok(some),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -307,7 +314,12 @@ impl NotificationDouble {
             Emulation::Spec => (
                 self.shared.config.server_name.clone(),
                 "passless".to_string(),
-                env!("CARGO_PKG_VERSION").to_string(),
+                // These two never tell their version.
+                match self.shared.config.server_name.as_str() {
+                    "mako" => "0.0.0".to_string(),
+                    "quickshell" => String::new(),
+                    _ => env!("CARGO_PKG_VERSION").to_string(),
+                },
                 "1.2".to_string(),
             ),
             Emulation::NotifyOsd => {

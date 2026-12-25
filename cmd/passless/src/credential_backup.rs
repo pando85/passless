@@ -5,6 +5,7 @@
 //! Wrapping keys are resolved by identifier from authenticator-local storage; key
 //! bytes never cross the CTAP/client IPC boundary.
 
+use crate::prompt_text::{display_rp_id, sanitize_line};
 #[cfg(feature = "tpm")]
 use crate::storage::tpm::portable::provider::DEVICE_BOUND_PROVIDER_ID;
 
@@ -261,6 +262,30 @@ impl soft_fido2::CredentialKeyProvider for DeviceBoundTestProvider {
     }
 }
 
+/// Title and text of the question before a copy of `credential` leaves Passless for the wrapping key
+/// `recipient`, which must be valid.
+pub fn export_question(credential: &Credential, recipient: &str) -> (String, String) {
+    const MAX_ACCOUNT_BYTES: usize = 64;
+
+    let user = &credential.user;
+    let account = [&user.name, &user.display_name]
+        .into_iter()
+        .flatten()
+        .map(|name| sanitize_line(name, MAX_ACCOUNT_BYTES))
+        .find(|name| !name.is_empty())
+        .map(|name| format!("\nAccount: {name}"))
+        .unwrap_or_default();
+    let body = format!(
+        "Site: {}{account}\n\n\
+         An encrypted copy of this passkey leaves Passless, for the backup key \"{recipient}\". Who has \
+         the copy and that key can sign in as you.\n\n\
+         A program on this computer asks for it. Passless can't tell which one. If you did not just \
+         start this yourself, refuse it.",
+        display_rp_id(&credential.rp.id)
+    );
+    ("🔑 Export a passkey?".to_string(), body)
+}
+
 pub fn encrypt_credential(
     credential: &Credential,
     recipient: &str,
@@ -398,7 +423,18 @@ fn authenticated_metadata(recipient: &str) -> Result<Vec<u8>, BackupError> {
     .map_err(|_| BackupError::InvalidBundle)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The directory of the wrapping keys in the tests of this thread.
+    pub(crate) static TEST_WRAPPING_KEY_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn wrapping_key_dir() -> Result<PathBuf, BackupError> {
+    #[cfg(test)]
+    if let Some(path) = TEST_WRAPPING_KEY_DIR.with_borrow(Clone::clone) {
+        return Ok(path);
+    }
     if let Some(path) = std::env::var_os(WRAPPING_KEY_DIR_ENV) {
         if path.is_empty() {
             return Err(BackupError::CryptoUnavailable);

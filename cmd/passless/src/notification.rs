@@ -3,12 +3,16 @@
 //! This module provides desktop notification support with compatibility for
 //! different notification servers (notify-osd, mako, Dunst, etc.).
 
-use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
+mod server;
+
+use server::{Server, Shown};
+
 use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
-use notify_rust::{Notification, NotificationHandle, Timeout, Urgency};
+use notify_rust::{Notification, Timeout, Urgency};
+use rand::RngCore;
+use rand::rngs::OsRng;
 
 const INTERACTION_MODE_ENV: &str = "PASSLESS_INTERACTION_MODE";
 
@@ -17,8 +21,7 @@ const INTERACTION_MODE_ENV: &str = "PASSLESS_INTERACTION_MODE";
 pub enum NotificationResult {
     /// User approved the operation
     Accepted,
-    /// User explicitly refused the operation (clicked Deny) or answered with an action the
-    /// prompt never offered
+    /// User explicitly refused the operation (clicked Deny)
     Denied,
     /// The notification was closed without an answer: the user dismissed it, or it timed out.
     /// The operation is still refused, but nobody refused it, so it must not be counted as a
@@ -39,7 +42,7 @@ pub enum YesNoResult {
 enum PromptKind {
     UserPresence,
     UserVerification,
-    /// A dedicated consent prompt for lowering credential protection. Never auto-approved.
+    /// A dedicated consent prompt. Its function says what happens without a user.
     CredentialProtection,
     YesNo,
     /// Tells something, and its button approves nothing.
@@ -96,12 +99,11 @@ pub fn interaction_mode_is_automatic() -> Result<bool, String> {
 }
 
 /// Every notification starts here. Its body can hold names that a site, a server or a file chose.
-fn new_notification(summary: &str, body: &str) -> Notification {
-    let capabilities = notify_rust::get_capabilities().ok();
+fn new_notification(summary: &str, body: &str, capabilities: Option<&[String]>) -> Notification {
     let mut notification = Notification::new();
     notification
         .summary(summary)
-        .body(&body_text(body, capabilities.as_deref()));
+        .body(&body_text(body, capabilities));
     notification
 }
 
@@ -116,85 +118,122 @@ fn body_text(body: &str, capabilities: Option<&[String]>) -> String {
         .replace('>', "&gt;")
 }
 
+/// How the user can answer on a notification server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NotificationActionMode {
-    Explicit,
-    Default,
-    DunstDefault,
+enum Answers {
+    /// By a button for each answer.
+    Buttons,
+    /// By the one action, which means yes. Closing the notification is the other answer.
+    OneAction,
+    /// As before, but the server calls an action by a click only if its name is `default`.
+    Click,
 }
 
-impl NotificationActionMode {
-    fn uses_default_action(self) -> bool {
-        matches!(self, Self::Default | Self::DunstDefault)
-    }
-}
-
-/// Determine how actions should be exposed for a notification server.
+/// mako and quickshell show no buttons of their own, and a click calls the action `default`.
 ///
-/// Legacy compatibility servers use a default action for all prompt types.
-/// Dunst gets that behavior only for CTAP user presence: its actions are
-/// supported but normally invoked through Dunst's interaction model instead
-/// of visible buttons. User verification deliberately keeps explicit actions
-/// so the UP compatibility path cannot silently weaken UV semantics.
-///
-/// notify-osd cannot close a dialog, and all of them have the id 0. So the button of an old notice there
-/// must have another action than a prompt, which it would approve.
-fn action_mode_for_server(
-    server_name: &str,
-    server_version: &str,
-    prompt_kind: PromptKind,
-) -> NotificationActionMode {
-    let server_name = server_name.to_lowercase();
-
-    match (server_name.as_str(), server_version) {
-        ("notify-osd", _) if prompt_kind == PromptKind::Notice => NotificationActionMode::Explicit,
-        ("notify-osd", "1.0") | ("mako", "0.0.0") | ("quickshell", "") => {
-            NotificationActionMode::Default
-        }
+/// Dunst supports actions, but shows no buttons: one action is called by a click, several are in a menu. For
+/// CTAP user presence a click is enough. User verification keeps both actions, so that it is not weaker there.
+fn answers_of_server(name: &str, version: &str, prompt_kind: PromptKind) -> Answers {
+    match (name.to_lowercase().as_str(), version) {
+        ("mako", "0.0.0") | ("quickshell", "") => Answers::Click,
         ("dunst", _) if matches!(prompt_kind, PromptKind::UserPresence | PromptKind::Notice) => {
-            NotificationActionMode::DunstDefault
+            Answers::OneAction
         }
-        _ => NotificationActionMode::Explicit,
+        _ => Answers::Buttons,
     }
 }
 
-fn notification_action_mode(prompt_kind: PromptKind) -> NotificationActionMode {
-    notify_rust::get_server_information()
-        .map(|server| {
-            let mode = action_mode_for_server(&server.name, &server.version, prompt_kind);
-            debug!(
-                "Notification server: {} (version: {})",
-                server.name, server.version
-            );
+/// The names of the actions of one notification. No other notification has them, also not an old one that
+/// is still shown, except for [`Answers::Click`].
+#[derive(Debug)]
+struct Actions {
+    yes: String,
+    no: Option<String>,
+}
 
-            match mode {
-                NotificationActionMode::Default => {
-                    info!("Detected {} - using default action mode", server.name);
-                }
-                NotificationActionMode::DunstDefault => {
-                    info!("Detected Dunst - using UP-specific default action mode");
-                }
-                NotificationActionMode::Explicit => {}
+impl Actions {
+    fn new(answers: Answers) -> Result<Self, String> {
+        let mut bytes = [0; 16];
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|e| format!("No random name for an action: {e}"))?;
+        let random = hex::encode(bytes);
+        let yes = match answers {
+            Answers::Click => "default".to_string(),
+            Answers::Buttons | Answers::OneAction => format!("approve:{random}"),
+        };
+        let no = (answers == Answers::Buttons).then(|| format!("deny:{random}"));
+        Ok(Self { yes, no })
+    }
+
+    /// `None` is a notification that was closed, or whose server is gone.
+    fn answer(&self, chosen: Option<&str>) -> NotificationResult {
+        match chosen {
+            Some(action) if action == self.yes => NotificationResult::Accepted,
+            Some(action) if Some(action) == self.no.as_deref() => NotificationResult::Denied,
+            _ => NotificationResult::Dismissed,
+        }
+    }
+}
+
+/// A notification that waits for an answer.
+struct Question {
+    shown: Shown,
+    actions: Actions,
+}
+
+impl Question {
+    /// Show `notification` on `server` with the labels for yes and, where it has buttons, for no. The text
+    /// says how to answer if that is not plain from the buttons, so the question itself names none.
+    fn show(
+        server: Server,
+        notification: &mut Notification,
+        urgency: Option<Urgency>,
+        answers: Answers,
+        (yes, no): (&str, Option<&str>),
+    ) -> Result<Self, String> {
+        let actions = Actions::new(answers)?;
+        notification.action(&actions.yes, yes);
+        if answers == Answers::Click && no.is_some() {
+            // First, as the server can cut a long text.
+            let hint = format!("A click means {yes}. To refuse, close this message.\n\n");
+            notification.body.insert_str(0, &hint);
+        }
+        if let (Some(action), Some(label)) = (&actions.no, no) {
+            notification.action(action, label);
+            // It adds OK and Cancel to every dialog.
+            if server.name.eq_ignore_ascii_case("notify-osd") {
+                let hint = format!("\n\nChoose {yes} or {label}. OK does not accept.");
+                notification.body.push_str(&hint);
             }
-
-            mode
-        })
-        .unwrap_or_else(|e| {
-            warn!("Failed to get notification server info: {}", e);
-            NotificationActionMode::Explicit
-        })
-}
-
-fn action_is_accepted(
-    action: &str,
-    affirmative_action: &str,
-    action_mode: NotificationActionMode,
-) -> bool {
-    if action == affirmative_action {
-        return true;
+        }
+        let shown = server.show(notification, urgency)?;
+        Ok(Self { shown, actions })
     }
 
-    action == "default" && action_mode.uses_default_action()
+    /// It is closed when `is_wanted` does not hold any more, which is asked every `look_again`.
+    fn wait(
+        self,
+        look_again: Duration,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<NotificationResult, String> {
+        let Self { shown, actions } = self;
+        let names = [Some(actions.yes.clone()), actions.no.clone()];
+        let names = names.into_iter().flatten().collect();
+        let chosen = shown.wait_while(names, look_again, is_wanted)?;
+        Ok(actions.answer(chosen.as_deref()))
+    }
+}
+
+/// The server that shows notifications now, and how it can answer one of `prompt_kind`.
+fn find_server(prompt_kind: PromptKind) -> Result<(Server, Answers), String> {
+    let server = Server::find()?;
+    let answers = answers_of_server(&server.name, &server.version, prompt_kind);
+    debug!(
+        "Notification server: {} (version: {}), answers: {answers:?}",
+        server.name, server.version
+    );
+    Ok((server, answers))
 }
 
 fn show_confirmation_notification(
@@ -239,60 +278,9 @@ fn show_confirmation_notification(
     show_prompt(summary, message, timeout_seconds, is_wanted, prompt_kind)
 }
 
-/// Name `notify-rust` gives the action reported when a notification is closed without an answer
-/// (dismissed by the user or timed out).
-const CLOSED_ACTION: &str = "__closed";
-
-/// The action of our own Deny button.
-const DENY_ACTION: &str = "deny";
-
-/// Classify the action a notification reported. Only our own affirmative action approves and
-/// only our own explicit `deny` action is a denial that may count against a retry budget.
-///
-/// Everything else refuses without counting as a refusal: a close (dismissed or timed out), and
-/// any action the prompt never offered. The listener has no sender filter, and notify-osd gives
-/// every fallback dialog id 0, so the action of an unrelated dialog (for example an agent
-/// escalation's `deny:<nonce>`) can reach this prompt. It must not approve and must not spend a
-/// retry.
-fn answer_from_action(
-    action: &str,
-    affirmative_action: &str,
-    action_mode: NotificationActionMode,
-) -> NotificationResult {
-    if action_is_accepted(action, affirmative_action, action_mode) {
-        NotificationResult::Accepted
-    } else if action == DENY_ACTION && !action_mode.uses_default_action() {
-        NotificationResult::Denied
-    } else {
-        if action != CLOSED_ACTION {
-            debug!(
-                "Unrecognised action '{}' - refusing without a denial",
-                action
-            );
-        }
-        NotificationResult::Dismissed
-    }
-}
-
-/// Classify what the notification reported, if anything. No report at all, which is what a
-/// notification stream that ends without an action (for example a D-Bus error) leaves behind,
-/// fails closed as a close: refused, never approved.
-fn answer_from_reported_action(
-    reported: Option<&str>,
-    affirmative_action: &str,
-    action_mode: NotificationActionMode,
-) -> NotificationResult {
-    answer_from_action(
-        reported.unwrap_or(CLOSED_ACTION),
-        affirmative_action,
-        action_mode,
-    )
-}
-
-/// Show `message` under `summary` with Accept and Deny actions and wait for the answer.
-/// Clicking Deny denies. Closing the notification, letting it time out or receiving an action
-/// the prompt never offered is `Dismissed`: the operation is refused, but nobody refused it. So is a
-/// prompt that is not wanted any more, which is closed.
+/// Show `message` under `summary` with Accept and Deny and wait for the answer. Closing the notification or
+/// letting it time out is `Dismissed`: the operation is refused, but nobody refused it. So is a prompt that
+/// is not wanted any more, which is closed, and one whose server is gone.
 fn show_prompt(
     summary: &str,
     mut message: String,
@@ -303,9 +291,9 @@ fn show_prompt(
     if !is_wanted() {
         return Ok(NotificationResult::Dismissed);
     }
-    let action_mode = notification_action_mode(prompt_kind);
+    let (server, answers) = find_server(prompt_kind)?;
 
-    if action_mode == NotificationActionMode::DunstDefault {
+    if answers == Answers::OneAction {
         message.push_str(
             "\n\nDunst: confirm by invoking this notification's action \
              (middle-click by default). Closing the notification refuses the request.",
@@ -314,34 +302,19 @@ fn show_prompt(
 
     info!("Showing {} notification", summary);
 
-    let mut notification = new_notification(summary, &message);
+    let mut notification = new_notification(summary, &message, server.capabilities.as_deref());
     notification
         .icon("security-high")
-        .timeout(Timeout::Milliseconds(timeout_seconds * 1000))
-        .urgency(Urgency::Critical);
+        .timeout(Timeout::Milliseconds(timeout_seconds * 1000));
+    let labels = ("Accept", Some("Deny"));
+    let urgency = Some(Urgency::Critical);
+    let question = Question::show(server, &mut notification, urgency, answers, labels)?;
 
-    if action_mode.uses_default_action() {
-        notification.action("default", "");
-    } else {
-        notification.action("approve", "Accept");
-        notification.action("deny", "Deny");
-    }
-
-    let handle = notification
-        .show()
-        .map_err(|e| format!("Failed to show notification: {}", e))?;
-
-    // notify-osd gives each dialog the id 0 and cannot close it. It would stay and could answer the next
-    // prompt, so there this one goes on until its answer.
-    let can_be_closed = handle.id() != 0;
-    let goes_on = || !can_be_closed || is_wanted();
-    let reported = wait_while(handle, CANCEL_LOOK_AGAIN, &goes_on)?;
+    let answer = question.wait(CANCEL_LOOK_AGAIN, is_wanted)?;
     if !is_wanted() {
         info!("Notification withdrawn: the request was cancelled");
         return Ok(NotificationResult::Dismissed);
     }
-
-    let answer = answer_from_reported_action(reported.as_deref(), "approve", action_mode);
     match answer {
         NotificationResult::Accepted => info!("Notification accepted"),
         NotificationResult::Denied => info!("Notification denied"),
@@ -435,53 +408,24 @@ pub fn show_verification_notification(
 pub fn show_yes_no_notification(title: &str, question: &str) -> Result<YesNoResult, String> {
     info!("Showing yes/no notification: {}", title);
 
-    let action_mode = notification_action_mode(PromptKind::YesNo);
+    let (server, answers) = find_server(PromptKind::YesNo)?;
+    let mut notification = new_notification(title, question, server.capabilities.as_deref());
+    notification.icon("dialog-question").timeout(Timeout::Never);
+    let labels = ("Yes", Some("No"));
+    let urgency = Some(Urgency::Critical);
+    let question = Question::show(server, &mut notification, urgency, answers, labels)?;
 
-    let action_result = Arc::new(Mutex::new(None));
-    let action_result_clone = action_result.clone();
-
-    let mut notification = new_notification(title, question);
-    notification
-        .icon("dialog-question")
-        .timeout(Timeout::Never)
-        .urgency(Urgency::Critical);
-
-    if action_mode.uses_default_action() {
-        notification.action("default", "");
-    } else {
-        notification.action("yes", "Yes");
-        notification.action("no", "No");
-    }
-
-    let handle = notification
-        .show()
-        .map_err(|e| format!("Failed to show notification: {}", e))?;
-
-    handle.wait_for_action(|action| {
-        debug!("User action received: {}", action);
-        let mut result = action_result_clone
-            .lock()
-            .expect("Failed to lock action result");
-        *result = Some(action.to_string());
-    });
-
-    let action = action_result
-        .lock()
-        .expect("Failed to lock action result")
-        .clone()
-        .unwrap_or_else(|| CLOSED_ACTION.to_string());
-
-    if action_is_accepted(&action, "yes", action_mode) {
+    if question.wait(YES_NO_LOOK_AGAIN, &|| true)? == NotificationResult::Accepted {
         info!("User answered yes");
         Ok(YesNoResult::Accepted)
     } else {
-        if action != "no" && action != CLOSED_ACTION {
-            debug!("Unknown action '{}' - treating as no", action);
-        }
         info!("User answered no or closed notification");
         Ok(YesNoResult::Denied)
     }
 }
+
+/// It never ends by itself, so this is only how often its thread wakes up.
+const YES_NO_LOOK_AGAIN: Duration = Duration::from_secs(60);
 
 /// The label of an action, and whether it still makes sense.
 #[cfg(feature = "sync")]
@@ -491,30 +435,40 @@ pub type SyncAction<'a> = (&'a str, &'a dyn Fn() -> bool);
 /// return whether the user chose the action. It is closed when the action makes no sense any more.
 #[cfg(feature = "sync")]
 pub fn show_sync_notification(text: &str, action: Option<SyncAction<'_>>) -> Result<bool, String> {
-    const ACTION: &str = "passless-sync-login";
     const LOOK_AGAIN: Duration = Duration::from_secs(5);
-    let mut notification = new_notification("Passkey sync", text);
+    let (server, answers) = find_server(PromptKind::Notice)?;
+    let mut notification = new_notification("Passkey sync", text, server.capabilities.as_deref());
     notification
         .icon("dialog-information")
         .timeout(Timeout::Never);
-    let waits = action.map(|(label, makes_sense)| {
-        let mode = notification_action_mode(PromptKind::Notice);
-        let key = if mode.uses_default_action() {
-            "default"
-        } else {
-            ACTION
-        };
-        notification.action(key, label);
-        (mode, makes_sense)
-    });
-    let handle = notification
-        .show()
-        .map_err(|e| format!("Failed to show notification: {e}"))?;
-    let Some((mode, makes_sense)) = waits else {
-        return Ok(false);
+    let Some((label, makes_sense)) = action else {
+        return server.show(&notification, None).map(|_| false);
     };
-    let action = wait_while(handle, LOOK_AGAIN, makes_sense)?;
-    Ok(action.is_some_and(|action| action_is_accepted(&action, ACTION, mode)))
+    let question = Question::show(server, &mut notification, None, answers, (label, None))?;
+    let answer = question.wait(LOOK_AGAIN, makes_sense)?;
+    Ok(answer == NotificationResult::Accepted)
+}
+
+/// Ask whether passkeys may be sent somewhere, with Accept and Deny. It has no time limit, as nothing waits
+/// for it but the sync. It is closed when `is_wanted` does not hold any more.
+#[cfg(feature = "sync")]
+pub fn show_sync_question(
+    title: &str,
+    question: &str,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<NotificationResult, String> {
+    const LOOK_AGAIN: Duration = Duration::from_secs(2);
+    if configured_interaction_mode()? == InteractionMode::Automatic {
+        warn!("{INTERACTION_MODE_ENV}=automatic: sending passkeys without asking");
+        return Ok(NotificationResult::Accepted);
+    }
+    let (server, answers) = find_server(PromptKind::CredentialProtection)?;
+    let mut notification = new_notification(title, question, server.capabilities.as_deref());
+    notification.icon("security-high").timeout(Timeout::Never);
+    let labels = ("Accept", Some("Deny"));
+    let urgency = Some(Urgency::Critical);
+    let question = Question::show(server, &mut notification, urgency, answers, labels)?;
+    question.wait(LOOK_AGAIN, is_wanted)
 }
 
 /// Tell why a request fails, and wait until the user closes that, for `timeout_seconds` at most and while
@@ -525,78 +479,21 @@ pub fn show_refusal_notification(
     timeout_seconds: u32,
     is_wanted: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    const ACTION: &str = "passless-close";
-    let mode = notification_action_mode(PromptKind::Notice);
-    let key = if mode.uses_default_action() {
-        "default"
-    } else {
-        ACTION
-    };
-    let handle = new_notification(title, reason)
+    let (server, answers) = find_server(PromptKind::Notice)?;
+    let mut notification = new_notification(title, reason, server.capabilities.as_deref());
+    notification
         .icon("dialog-error")
-        .timeout(Timeout::Milliseconds(timeout_seconds.saturating_mul(1000)))
-        .urgency(Urgency::Critical)
-        .action(key, "Close")
-        .show()
-        .map_err(|e| format!("Failed to show notification: {e}"))?;
+        .timeout(Timeout::Milliseconds(timeout_seconds.saturating_mul(1000)));
+    let urgency = Some(Urgency::Critical);
+    let question = Question::show(server, &mut notification, urgency, answers, ("Close", None))?;
     let start = Instant::now();
     let limit = Duration::from_secs(timeout_seconds.into());
     let goes_on = || (limit.is_zero() || start.elapsed() < limit) && is_wanted();
-    wait_while(handle, CANCEL_LOOK_AGAIN, &goes_on).map(drop)
+    question.wait(CANCEL_LOOK_AGAIN, &goes_on).map(drop)
 }
 
 /// How often a notification looks whether its request was cancelled.
 const CANCEL_LOOK_AGAIN: Duration = Duration::from_millis(100);
-
-/// Wait until a notification is closed, and return the action that it reported, if any. It is closed when
-/// it makes no sense any more, which is asked every `look_again`.
-fn wait_while(
-    handle: NotificationHandle,
-    look_again: Duration,
-    makes_sense: &dyn Fn() -> bool,
-) -> Result<Option<String>, String> {
-    let id = handle.id();
-    let (sender, answer) = channel();
-    // A thread of its own: a notification server that restarts never says that it is closed.
-    std::thread::Builder::new()
-        .name("notice".to_string())
-        .spawn(move || {
-            handle.wait_for_action(|action| {
-                debug!("User action received: {action}");
-                let _ = sender.send(action.to_string());
-            });
-        })
-        .map_err(|e| e.to_string())?;
-    loop {
-        match answer.recv_timeout(look_again) {
-            Ok(action) => return Ok(Some(action)),
-            Err(RecvTimeoutError::Timeout) if makes_sense() => {}
-            Err(RecvTimeoutError::Timeout) => {
-                if let Err(e) = zbus::block_on(close_notification(id)) {
-                    debug!("Failed to close a notification: {e}");
-                }
-                return Ok(None);
-            }
-            Err(RecvTimeoutError::Disconnected) => return Ok(None),
-        }
-    }
-}
-
-async fn close_notification(id: u32) -> zbus::Result<()> {
-    zbus::connection::Builder::session()
-        .method_timeout(Duration::from_secs(5))
-        .build()
-        .await?
-        .call_method(
-            Some("org.freedesktop.Notifications"),
-            "/org/freedesktop/Notifications",
-            Some("org.freedesktop.Notifications"),
-            "CloseNotification",
-            &id,
-        )
-        .await
-        .map(drop)
-}
 
 /// Show an informational notification (no user response needed)
 ///
@@ -611,7 +508,8 @@ async fn close_notification(id: u32) -> zbus::Result<()> {
 pub fn show_info_notification(title: &str, message: &str) -> Result<(), String> {
     info!("Showing info notification: {}", title);
 
-    new_notification(title, message)
+    let capabilities = notify_rust::get_capabilities().ok();
+    new_notification(title, message, capabilities.as_deref())
         .icon("dialog-information")
         .timeout(Timeout::Milliseconds(5000))
         .show()
@@ -633,7 +531,8 @@ pub fn show_info_notification(title: &str, message: &str) -> Result<(), String> 
 pub fn show_error_notification(title: &str, error_message: &str) -> Result<(), String> {
     warn!("Showing error notification: {}", title);
 
-    new_notification(title, error_message)
+    let capabilities = notify_rust::get_capabilities().ok();
+    new_notification(title, error_message, capabilities.as_deref())
         .icon("dialog-error")
         .timeout(Timeout::Milliseconds(8000))
         .show()
@@ -666,67 +565,25 @@ mod tests {
     }
 
     #[test]
-    fn test_only_our_own_deny_action_is_a_denial() {
-        let mode = NotificationActionMode::Explicit;
-        let answer = |action: &str| answer_from_action(action, "approve", mode);
-
-        assert_eq!(answer("approve"), NotificationResult::Accepted);
-        assert_eq!(answer("deny"), NotificationResult::Denied);
-        // Dismissed by the user or timed out: neither accepted nor denied.
-        assert_eq!(answer("__closed"), NotificationResult::Dismissed);
-        // Actions the prompt never offered (for example another dialog's, which notify-osd
-        // reports under the same id 0) refuse but cost nothing, and never approve.
-        for foreign in [
-            "whatever",
-            "",
-            "deny:0123abcd",
-            "approve:0123abcd",
-            "default",
-            "yes",
-        ] {
-            assert_eq!(
-                answer(foreign),
-                NotificationResult::Dismissed,
-                "{foreign:?}"
-            );
+    fn only_the_actions_of_a_notification_answer_it() {
+        let all = [Answers::Buttons, Answers::OneAction, Answers::Click];
+        for answers in all {
+            let actions = Actions::new(answers).unwrap();
+            let other = Actions::new(Answers::Buttons).unwrap();
+            let answer = |action: &str| actions.answer(Some(action));
+            assert_eq!(answer(&actions.yes), NotificationResult::Accepted);
+            assert_eq!(actions.no.is_some(), answers == Answers::Buttons);
+            if let Some(no) = &actions.no {
+                assert_eq!(answer(no), NotificationResult::Denied);
+            }
+            // A plain name, one of another notification, or none.
+            for foreign in ["approve", "deny", "", "yes", &other.yes, &other.no.unwrap()] {
+                assert_eq!(answer(foreign), NotificationResult::Dismissed, "{foreign}");
+            }
+            assert_eq!(actions.answer(None), NotificationResult::Dismissed);
+            let is_default = answer("default") == NotificationResult::Accepted;
+            assert_eq!(is_default, answers == Answers::Click);
         }
-    }
-
-    #[test]
-    fn test_a_missing_action_fails_closed_as_a_close() {
-        for mode in [
-            NotificationActionMode::Explicit,
-            NotificationActionMode::Default,
-            NotificationActionMode::DunstDefault,
-        ] {
-            assert_eq!(
-                answer_from_reported_action(None, "approve", mode),
-                NotificationResult::Dismissed,
-                "{mode:?}"
-            );
-            assert_eq!(
-                answer_from_reported_action(Some("deny"), "approve", mode),
-                if mode.uses_default_action() {
-                    NotificationResult::Dismissed
-                } else {
-                    NotificationResult::Denied
-                },
-                "{mode:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_dunst_default_action_accepts_and_close_is_dismissed() {
-        let mode = NotificationActionMode::DunstDefault;
-        assert_eq!(
-            answer_from_action("default", "approve", mode),
-            NotificationResult::Accepted
-        );
-        assert_eq!(
-            answer_from_action("__closed", "approve", mode),
-            NotificationResult::Dismissed
-        );
     }
 
     #[test]
@@ -762,106 +619,26 @@ mod tests {
     }
 
     #[test]
-    fn test_dunst_default_action_is_up_only() {
-        assert_eq!(
-            action_mode_for_server("dunst", "1.13.0", PromptKind::UserPresence),
-            NotificationActionMode::DunstDefault
-        );
-        assert_eq!(
-            action_mode_for_server("Dunst", "1.13.0", PromptKind::UserPresence),
-            NotificationActionMode::DunstDefault
-        );
-        assert_eq!(
-            action_mode_for_server("dunst", "1.13.0", PromptKind::UserVerification),
-            NotificationActionMode::Explicit
-        );
-        assert_eq!(
-            action_mode_for_server("dunst", "1.13.0", PromptKind::YesNo),
-            NotificationActionMode::Explicit
-        );
-        assert_eq!(
-            action_mode_for_server("dunst", "1.13.0", PromptKind::CredentialProtection),
-            NotificationActionMode::Explicit,
-            "the lowering consent needs the explicit Accept action"
-        );
-    }
-
-    #[test]
-    fn test_legacy_default_action_servers_are_preserved() {
-        for (name, version) in [("notify-osd", "1.0"), ("mako", "0.0.0"), ("quickshell", "")] {
-            for prompt_kind in [
-                PromptKind::UserPresence,
-                PromptKind::UserVerification,
-                PromptKind::CredentialProtection,
-                PromptKind::YesNo,
-            ] {
-                assert_eq!(
-                    action_mode_for_server(name, version, prompt_kind),
-                    NotificationActionMode::Default
-                );
-            }
-        }
-    }
-
-    /// An old notice of notify-osd stays, and its click must not count as "default" for a newer prompt.
-    #[test]
-    fn the_button_of_a_notice_approves_no_prompt() {
-        let mode = |name: &str, version: &str| {
-            action_mode_for_server(name, version, PromptKind::Notice).uses_default_action()
-        };
-        assert!(!mode("notify-osd", "1.0"));
-        for (name, version) in [("mako", "0.0.0"), ("quickshell", ""), ("dunst", "1.13.0")] {
-            assert!(mode(name, version), "{name}");
-        }
-        for mode in [
-            NotificationActionMode::Default,
-            NotificationActionMode::Explicit,
+    fn a_click_is_enough_only_where_there_are_no_buttons() {
+        use PromptKind::*;
+        for kind in [
+            UserPresence,
+            UserVerification,
+            CredentialProtection,
+            YesNo,
+            Notice,
         ] {
-            for action in ["passless-close", "passless-sync-login"] {
-                assert!(!action_is_accepted(action, "approve", mode));
-            }
+            let answers = |name: &str, version: &str| answers_of_server(name, version, kind);
+            assert_eq!(answers("mako", "0.0.0"), Answers::Click);
+            assert_eq!(answers("quickshell", ""), Answers::Click);
+            assert_eq!(answers("notify-osd", "1.0"), Answers::Buttons);
+            assert_eq!(answers("gnome-shell", "47"), Answers::Buttons);
+            assert_eq!(answers("", ""), Answers::Buttons);
+            let dunst = match kind {
+                UserPresence | Notice => Answers::OneAction,
+                _ => Answers::Buttons,
+            };
+            assert_eq!(answers("Dunst", "1.13.0"), dunst, "{kind:?}");
         }
-    }
-
-    #[test]
-    fn test_unknown_servers_use_explicit_actions() {
-        assert_eq!(
-            action_mode_for_server("gnome-shell", "47", PromptKind::UserPresence),
-            NotificationActionMode::Explicit
-        );
-    }
-
-    #[test]
-    fn test_default_action_acceptance_is_mode_specific() {
-        assert!(action_is_accepted(
-            "default",
-            "approve",
-            NotificationActionMode::DunstDefault
-        ));
-        assert!(action_is_accepted(
-            "default",
-            "approve",
-            NotificationActionMode::Default
-        ));
-        assert!(!action_is_accepted(
-            "default",
-            "approve",
-            NotificationActionMode::Explicit
-        ));
-        assert!(action_is_accepted(
-            "approve",
-            "approve",
-            NotificationActionMode::Explicit
-        ));
-        assert!(!action_is_accepted(
-            "deny",
-            "approve",
-            NotificationActionMode::DunstDefault
-        ));
-        assert!(!action_is_accepted(
-            "__closed",
-            "approve",
-            NotificationActionMode::DunstDefault
-        ));
     }
 }

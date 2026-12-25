@@ -60,7 +60,9 @@
 //! prompt and `allow_session` only for an account confirmation.
 //!
 //! This file is also compiled into `agent-prompt-probe` through `#[path]`, so it depends only on
-//! `std` and external crates.
+//! `prompt_text`, `std` and external crates.
+
+use crate::prompt_text::sanitize_line;
 
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
@@ -403,48 +405,6 @@ pub struct PromptFields {
 /// Bytes of an account name a sign-in prompt shows.
 pub const MAX_PROMPT_ACCOUNT_BYTES: usize = 64;
 
-fn is_bidi_or_zero_width_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
-}
-
-/// One bounded visual line: no line breaks, no control, Bidi or zero-width characters, and no
-/// markup characters (servers with `body-markup` would interpret them).
-pub(crate) fn sanitize_line(input: &str, max_bytes: usize) -> String {
-    let mut out = String::with_capacity(input.len().min(max_bytes));
-    let mut previous_was_space = false;
-    for original in input.chars() {
-        let ch = if matches!(original, '\n' | '\r' | '\t') {
-            ' '
-        } else if original.is_control()
-            || is_bidi_or_zero_width_control(original)
-            || matches!(original, '<' | '>' | '&')
-        {
-            continue;
-        } else {
-            original
-        };
-        let is_space = ch.is_whitespace();
-        if is_space && previous_was_space {
-            continue;
-        }
-        let rendered = if is_space { ' ' } else { ch };
-        if out.len() + rendered.len_utf8() > max_bytes {
-            break;
-        }
-        out.push(rendered);
-        previous_was_space = is_space;
-    }
-    out.trim().to_string()
-}
-
 /// An agent's note as the audit keeps it (ADR 0014 amendment section 2.3): the prompt's line
 /// rules (one line; no control, Bidi, zero-width or markup characters), cut at a character
 /// boundary to [`passless_core::agent::protocol::MAX_ACCESS_NOTE_BYTES`]; `None` when nothing is
@@ -553,8 +513,8 @@ pub fn render_prompt(fields: &PromptFields) -> Result<(String, String), String> 
         }
         PromptVerb::Register => return Ok(render_registration(fields, &rp_id, &origin)),
     };
-    // A pre-request adds one daemon-derived line (amendment section 5.3): seven in all, which
-    // still fits notify-osd's fallback dialog.
+    // A pre-request adds one daemon-derived line (amendment section 5.3): seven in all. On
+    // notify-osd the hint about its OK button follows them.
     let requested_by = if fields.requested_in_advance {
         format!("Requested by: {REQUESTED_IN_ADVANCE}\n")
     } else {
@@ -797,6 +757,12 @@ async fn capability_gate(
     }
 }
 
+/// notify-osd adds OK and Cancel to every dialog, and its OK would look like a yes.
+fn fallback_dialog_hint(actions: &[(String, String)]) -> String {
+    let labels: Vec<&str> = actions.iter().map(|(_, label)| label.as_str()).collect();
+    format!("\nChoose {}. OK does not accept.", labels.join(" or "))
+}
+
 async fn subscribe(conn: &Connection, owner: &str) -> zbus::Result<(MessageStream, MessageStream)> {
     let max_queued = NonZeroUsize::new(MAX_QUEUED_SIGNALS);
     let notifications = MatchRule::builder()
@@ -964,6 +930,10 @@ async fn run_prompt<W: Write>(inbox: &Inbox, output: &mut W, bus_address: Option
         };
         actions.extend([wire, label.as_str()]);
     }
+    let mut body = request.body.clone();
+    if support == ServerSupport::FallbackDialog {
+        body.push_str(&fallback_dialog_hint(&request.actions));
+    }
     let mut hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
     hints.insert("urgency", zbus::Variant::U8(URGENCY_CRITICAL));
     let id = match call(
@@ -977,7 +947,7 @@ async fn run_prompt<W: Write>(inbox: &Inbox, output: &mut W, bus_address: Option
             0u32,
             APP_ICON,
             request.summary.as_str(),
-            request.body.as_str(),
+            body.as_str(),
             actions,
             hints,
             0i32,
@@ -1160,7 +1130,7 @@ mod tests {
             body.lines().nth(2),
             Some("Action: sign in with a passkey as bob@example.org")
         );
-        // Still seven lines: notify-osd's fallback dialog has room for them.
+        // Still seven lines.
         assert_eq!(body.lines().count(), 7);
 
         // A hostile user name (the RP wrote it at registration) stays on its line, bounded.
@@ -1241,7 +1211,6 @@ mod tests {
              Approving allows this one registration, then lets the agent sign in here without asking.\n\
              Requested by: a page now, principal user alice"
         );
-        // notify-osd's fallback dialog has room for seven lines.
         assert!(body.lines().count() <= 7);
         assert!(!body.contains("Allow always"));
     }

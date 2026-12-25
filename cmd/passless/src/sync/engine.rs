@@ -85,7 +85,11 @@ impl Stop {
     /// When to try again without a new login.
     fn retry(&self) -> Option<Duration> {
         match self {
-            Self::NotLoggedIn | Self::LoginLost | Self::OtherServer | Self::Provider { .. } => None,
+            Self::NotLoggedIn
+            | Self::WaitsForYes { .. }
+            | Self::LoginLost
+            | Self::OtherServer
+            | Self::Provider { .. } => None,
             Self::Off | Self::Clock { .. } | Self::Unauthorized => Some(LONGEST_RETRY),
             _ => Some(STOP_RETRY),
         }
@@ -234,8 +238,12 @@ impl Engine {
             let asleep = time_asleep();
             self.wake(asleep.saturating_sub(slept), Instant::now());
             slept = asleep;
+            desk.set_question(self.question());
             for notice in self.notices.drain(..) {
                 desk.tell(notice);
+            }
+            if let Some(to) = desk.take_yes() {
+                self.allow(to, Instant::now());
             }
             let now = Instant::now();
             let wait = self.due(now).saturating_duration_since(now).min(POLL);
@@ -257,7 +265,7 @@ impl Engine {
                         self.work(now, unix_seconds());
                     }
                 }
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => return desk.set_question(None),
             }
             if let Some(answer) = self.progress(Instant::now())
                 && files.answer().as_ref() != Some(&answer)
@@ -293,14 +301,47 @@ impl Engine {
             key: pins.key.id.clone(),
             sites: self.config.sites.clone(),
             exclude: self.config.exclude.clone(),
+            login: Some(self.sites.login_hosts()),
         };
-        if self.state.destination.as_ref() != Some(&destination) {
-            if destination.is_more_than(self.state.destination.as_ref()) {
-                self.notices.push(Notice::Destination(destination.clone()));
+        if destination.is_more_than(self.state.destination.as_ref()) {
+            // A logout only deletes.
+            if !self.state.leaving {
+                self.stop(Stop::WaitsForYes { to: destination }, now);
             }
+            return;
+        }
+        self.use_destination(destination);
+    }
+
+    /// The journal tells at each start where the passkeys go.
+    fn use_destination(&mut self, destination: Destination) {
+        info!("Sync: sends passkeys of {destination}");
+        if self.state.destination.as_ref() != Some(&destination) {
             self.state.destination = Some(destination);
             self.unsaved = true;
         }
+    }
+
+    /// What the user is asked, until they say yes.
+    pub(super) fn question(&self) -> Option<&Destination> {
+        match &self.stopped {
+            Some((Stop::WaitsForYes { to }, _)) => Some(to),
+            _ => None,
+        }
+    }
+
+    /// The user said yes to `to`. It counts only if that is still the question.
+    pub(super) fn allow(&mut self, to: Destination, now: Instant) {
+        if self.question() != Some(&to) {
+            return;
+        }
+        self.stopped = None;
+        self.told_stop = None;
+        self.state.stopped = None;
+        self.unsaved = true;
+        self.use_destination(to);
+        self.try_now(now);
+        self.save();
     }
 
     /// The machine was asleep for so long, which [`Instant`] does not count.
@@ -354,9 +395,16 @@ impl Engine {
             _ => {}
         }
         self.told_stop = Some((why.clone(), now + REMIND));
-        self.notices.push(Notice::Stopped {
-            why: why.clone(),
-            deletions,
+        self.notices.push(match why {
+            Stop::WaitsForYes { to } => Notice::Question {
+                to: to.clone(),
+                before: self.state.destination.clone(),
+                deletions,
+            },
+            why => Notice::Stopped {
+                why: why.clone(),
+                deletions,
+            },
         });
     }
 
@@ -371,21 +419,28 @@ impl Engine {
             ..Answer::default()
         };
         let mut card = false;
-        // Only a login helps against these.
-        let needs_login = match &self.stopped {
+        // Only a login or a yes helps against these.
+        let needs_user = match &self.stopped {
             Some((why @ (Stop::NotLoggedIn | Stop::LoginLost | Stop::OtherServer), _)) => {
                 Some(why.to_string())
             }
+            Some((why @ Stop::WaitsForYes { .. }, _)) => Some(why.to_string()),
             _ => None,
         };
-        let result = match (request.action, needs_login) {
+        let result = match (request.action, needs_user) {
             (Action::Hello { read }, _) => {
                 answer.hello = Some(self.hello(read, now));
                 answer.done = true;
                 Ok(())
             }
             (Action::Logout { delete_copies }, _) => self.log_out(delete_copies, now),
-            (Action::Now { .. } | Action::Resend { .. }, Some(why)) => Err(why),
+            (Action::Now { .. } | Action::Resend { .. }, Some(why)) => {
+                if self.question().is_some() {
+                    self.told_stop = None;
+                    self.remind(now);
+                }
+                Err(why)
+            }
             (Action::Now { confirmed }, None) => {
                 card = true;
                 self.confirm(&confirmed, now);
@@ -516,8 +571,11 @@ impl Engine {
         if !delete_copies {
             return self.finish_logout(now);
         }
+        // The copies are where they were allowed to go.
+        let is_known = |to: &Destination| to.is_at(self.state.destination.as_ref());
         if let Some((why, retry)) = &self.stopped
             && (retry.is_none() || matches!(why, Stop::OtherStore | Stop::KeyChanged))
+            && !self.question().is_some_and(is_known)
         {
             return Err(format!("the copies cannot be deleted: {why}"));
         }

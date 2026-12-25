@@ -311,7 +311,9 @@ fn login(no_browser: bool) -> std::result::Result<(), String> {
         return Ok(());
     }
     println!(
-        "Logged in. passless sends in the background: `passless sync status` shows how far it is."
+        "Logged in. If the server, its key or a site is new, passless now asks you on the desktop, and sends \
+         nothing\nbefore you accept. Then it sends in the background: `passless sync status` shows how far \
+         it is."
     );
     if hello.locked.is_some() {
         println!(
@@ -647,7 +649,12 @@ fn show(
     }
     match (&state.stopped, pins) {
         (_, None) => println!("Login:         {}", Stop::NotLoggedIn),
-        (Some(why), _) => println!("Stopped:       {why}"),
+        (Some(why), _) => {
+            println!("Stopped:       {why}");
+            if let Stop::WaitsForYes { to } = why {
+                println!("  Not sent yet: passkeys of {to}");
+            }
+        }
         (None, Some(_)) if !has_token => println!("Login:         {}", Stop::NotLoggedIn),
         (None, Some(_)) => println!("Login:         yes"),
     }

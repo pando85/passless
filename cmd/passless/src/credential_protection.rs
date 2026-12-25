@@ -61,6 +61,7 @@
 //! rollback itself can fail, and on `pass` the Git commit of the operation may already exist.
 //! After any error, check the result with `passless client list`.
 
+use crate::prompt_text::display_rp_id;
 use crate::storage::{CredentialStorage, credential_ref, unreadable_status};
 use crate::util::bytes_to_hex;
 
@@ -273,27 +274,6 @@ pub fn plan<S: CredentialStorage + ?Sized>(
         }
     }
     Ok(planned)
-}
-
-/// Keep what is shown to the user plain: RP IDs come from relying parties, so anything outside a
-/// conservative set (control characters, markup) is replaced and the length is capped.
-pub fn display_rp_id(rp_id: &str) -> String {
-    const MAX_CHARS: usize = 64;
-    let mut shown: String = rp_id
-        .chars()
-        .take(MAX_CHARS)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_' | '/' | '@' | '+') {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect();
-    if rp_id.chars().count() > MAX_CHARS {
-        shown.push_str("...");
-    }
-    shown
 }
 
 fn level_effect(level: u8) -> &'static str {
