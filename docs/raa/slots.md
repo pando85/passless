@@ -1,0 +1,235 @@
+# Browser slots
+
+**In development: no session runs in a slot yet**, and there is no setting that changes this. The launcher is in the
+repository, but not in the image. This page is for people who work on RAA or review it. What there is today, and its
+limits, is in the [architecture](architecture.md) and in [security](security.md).
+
+Today the browsers, the gateway and the daemon are processes of one container with one user. A page that takes over its
+browser, sandbox included, has everything in that container. With slots it has its own session and nothing else. The
+decisions behind this are in the [V2 plan](../plans/raa-v2.md#v2-b-process-separation).
+
+| Part | State |
+| --- | --- |
+| The launcher `raa-browser` and its protocol | This page |
+| The daemon's side of the protocol | Next |
+| The browser in a slot, then the MCP server | After that |
+| No network but a proxy that checks addresses | Before slots can be used |
+| Image, compose and chart | Last |
+
+- [What a slot is](#what-a-slot-is)
+- [A session in a slot](#a-session-in-a-slot)
+- [Between the launcher and a program](#between-the-launcher-and-a-program)
+- [Nobody can pose as a launcher](#nobody-can-pose-as-a-launcher)
+- [What a browser can fill up](#what-a-browser-can-fill-up)
+- [What ends when](#what-ends-when)
+- [Why a slot does not connect](#why-a-slot-does-not-connect)
+
+## What a slot is
+
+A slot is a container of its own with a Unix user of its own. It runs one session at a time, for any user. Look at the
+arrows that cross the border: the daemon made every pipe itself, and the two sockets are handed to it, so there is no
+port or path that slots share. Only the launcher uses the socket on the left.
+
+```mermaid
+flowchart LR
+    subgraph raa["RAA container, user 10001"]
+        daemon["passless daemon<br/>rules, passkeys, CDP filter"]
+    end
+    subgraph slot["Slot 1, user 10011"]
+        launcher["raa-browser<br/>PID 1"]
+        subgraph s["Session: namespaces of its own for each program"]
+            mcp["MCP server"]
+            chromium["Chromium"]
+        end
+        vol[("Memory volumes with a size<br/>/browser, /tmp, /dev/shm")]
+    end
+    subgraph slot2["Slot 2, user 10012"]
+        other["another user's session"]
+    end
+
+    launcher ---|"launcher socket"| daemon
+    launcher -->|"starts, kills, empties"| s
+    chromium ---|"pipes: CDP"| daemon
+    chromium ---|"sign socket"| daemon
+    mcp ---|"relay socket"| daemon
+    s --- vol
+```
+
+| Between | Kept apart by |
+| --- | --- |
+| A session and the passkeys, keys and tokens | The slot's container: it has no volume or secret of the daemon |
+| Two sessions at the same time | Two containers with two users: files, processes, memory limit |
+| A session and the next one in the slot | The launcher kills everything and empties all that a session can write to |
+| A session and its launcher | A user and a PID namespace, and another process group: the session cannot look into the launcher, and cannot name it to stop it or to change its limits |
+| The MCP server and the browser of a session | The same two namespaces. They share the volumes |
+
+## A session in a slot
+
+The two sides talk in messages of at most 128 KiB over one connection that stays open for the launcher's whole life. Look
+at `Clean`: before it, the daemon gives the slot to nobody.
+
+```mermaid
+sequenceDiagram
+    participant D as passless daemon
+    participant L as raa-browser
+    participant P as Programs of the session
+
+    L->>L: check the container, empty the volumes
+    L->>D: connect
+    D->>L: Challenge
+    L->>D: Hello: version, limits of memory and swap, volumes with size and number
+    Note over D,L: the slot is free
+    D->>L: Start MCP server, with its pipes
+    L->>P: start it
+    L->>D: Started, with one listening socket
+    D->>L: Start browser, with its files and pipes
+    L->>P: start it
+    L->>D: Started, with one listening socket
+    Note over D,P: the session goes on, without the launcher
+    D->>L: End
+    L->>P: kill all
+    L->>L: empty the volumes and message queues
+    L->>D: Clean
+    Note over D,L: the slot is free again
+```
+
+- **`Exited`** says that a program ended, with its exit code. If a signal ended it, that is 128 and the signal's number, as in
+  a shell. A program can also exit with such a code by itself, so the daemon decides nothing by it. All that the program
+  started ends with it: the kernel ends the whole PID namespace.
+- **A program that asks to be traced** (`PTRACE_TRACEME`) gets the first process of its PID namespace as the tracer. It then only
+  stops, and has not ended.
+- **No program has the launcher's log.** Its standard descriptors are the daemon's pipes, or `/dev/null` for the browser.
+- **`StopBrowser`** ends only the browser, for a session whose browser is replaced. The MCP server and what it started go on.
+- **A message out of turn**, one that was cut or one with too many descriptors ends the connection, and with it the session.
+- **Killing reaches everything.** The launcher is PID 1 of its container, so one system call kills all other processes at once,
+  detached ones and those that start new ones all the time too.
+- **No program can make the launcher wait longer than its deadline.** Each step has one, and the launcher ends programs with `SIGKILL` only,
+  which they cannot refuse or stop.
+- **If killing or emptying fails**, the launcher exits. The container then starts again. Kubernetes keeps the volumes when it
+  does, so the launcher also empties them before it connects.
+
+What a session could leave behind, and what happens to it:
+
+| Place | At the end of a session |
+| --- | --- |
+| `/browser`, `/tmp`, `/dev/shm` | Emptied, and their own mode and times are set again |
+| Extended attributes and access rules, also of those three directories | The filter refuses to set them |
+| Message queues of the slot's user | Removed |
+| `/dev/termination-log`, a file on the node's disk | Emptied, whatever its mode is |
+| Swap on the host's disk | Not cleared: see [below](#what-a-browser-can-fill-up) |
+| Kernel keyrings: the launcher's own is shared with what it starts | The filter refuses all calls to them |
+| System V memory, semaphores and queues, abstract sockets | Gone with the session's namespaces. The browser's abstract sockets go with its processes, as long as it has the container's network |
+| The flags `nodump` and `noatime` of a volume's directory | Stay, if the slot's user owns the directory. They are two bits |
+| Every other place | Not writable: the launcher checks the list of mounts, and does not connect if one is |
+
+The messages are defined in `passless-core/src/slot.rs`, and the launcher is in `tools/raa-browser`.
+
+## Between the launcher and a program
+
+The launcher starts itself again as a small helper, which prepares everything and starts the program. Look at the order: when
+the program begins, it can no longer change any of the steps before.
+
+```mermaid
+flowchart TB
+    a["Helper starts: only the program's pipes,<br/>and an environment from the daemon"]
+    b["Session and process group of its own, no terminal,<br/>signals as a program expects them"]
+    b2["User namespace that knows one user,<br/>PID namespace"]
+    c["IPC namespace; for the MCP server<br/>a network with only a loopback"]
+    d["Open the listening socket, hand it to the daemon,<br/>close the own copy"]
+    e["First process of the PID namespace:<br/>seccomp filter, for good"]
+    f["The program, with no capability"]
+    a --> b --> b2 --> c --> d --> e -->|"starts, and waits for its end"| f
+```
+
+The filter refuses:
+
+| What | Why |
+| --- | --- |
+| Sockets that are not Unix, IP or netlink | VM sockets (`AF_VSOCK`) ignore network namespaces and reach the host |
+| Unix sockets of type `SOCK_SEQPACKET` | The launcher socket has this type, see below |
+| io_uring | It makes sockets without the call that the filter looks at |
+| Kernel keyrings, extended attributes | They would outlive the session |
+| 32-bit system calls | Their numbers mean something else |
+
+It works together with the container's own seccomp profile, and also where there is none (`Unconfined`).
+
+Until the proxy exists, the browser still has the network of its container. That is why slots cannot be used before.
+
+## Nobody can pose as a launcher
+
+The browser has the same Unix user as its launcher and can see the launcher socket. If it could connect there, it could offer
+itself as a free slot and get the next user's session. The daemon alone cannot tell the two apart: the user is the same,
+and the kernel shows no process ID across containers.
+
+So the browser is kept from making the connection at all. The kernel connects a Unix socket only to one of the same type. The
+launcher socket has the type `SOCK_SEQPACKET`, and no process of a session can make a socket of that type.
+
+```mermaid
+flowchart TB
+    l["Launcher"] -->|"socket(SEQPACKET)"| ok["made"] -->|"connect"| s["launcher socket"]
+    b["Browser, MCP server,<br/>all they start"] -->|"socket(SEQPACKET)"| no["refused by the filter"]
+    b -->|"socket(STREAM), connect"| type["refused by the kernel:<br/>wrong type"]
+    b -->|"end of a socketpair, connect"| pair["refused by the kernel:<br/>it is connected already"]
+```
+
+- **It does not depend on time.** It also holds while the launcher is stopped or slow, and while the daemon starts again.
+- **It needs no privilege**, so it works in a pod of the `restricted` standard, with the profile of the chart and without one.
+- **If the launcher is killed**, the kernel kills everything else in the container, since it was PID 1. In the moment between, the
+  filter still holds.
+- **Beside it**, the daemon takes one connection for each user, and none right after it started or lost one. The launcher
+  has to answer its challenge.
+
+## What a browser can fill up
+
+All that a session can write to is memory with a hard size: a tmpfs for each of `/browser` (profile and downloads), `/tmp` and
+`/dev/shm`. When one is full, the browser gets "no space left on device", and nobody else notices.
+
+- **The size has to be set.** Without one the launcher does not connect. Kubernetes sets it from `sizeLimit` of an `emptyDir` with
+  `medium: Memory`. A disk volume does not do: there `sizeLimit` ends the whole pod, some time after it was passed.
+- **A memory limit has to be set for the container.** Without one the launcher does not connect. The size of a volume counts the
+  contents of files, not the files: an empty one takes about 1 KiB of the kernel's memory. Only the container's limit
+  covers them, and the kernel ends a program of the slot when it is passed.
+- **Turn swap off**, on the host or for the slot's container (`memswap_limit` equal to `mem_limit` in compose). The memory limit does
+  not count swap, and what is swapped out, such as cookies, gets to the host's disk. Kubernetes gives a pod no swap unless the node
+  is set up for it. The launcher logs a warning if its container may swap and the host has any, and tells the daemon.
+- **Profile data counts as the slot's memory.** The limit has to cover the volumes and the browser. The launcher logs both.
+- **The number of files** can be limited with Docker's `nr_inodes=` beside `size=`. Kubernetes has nothing like it. The
+  launcher logs when a session left 100,000 files or more.
+- **`/dev/shm` always needs a volume of its own in Kubernetes.** Without one, all containers of a pod share theirs, RAA's
+  included. The launcher sees that another slot uses it, but not that RAA's container does. So it tells the
+  daemon the number of each volume's file system, and the daemon has to refuse a slot that has one of its own. Neither sees a
+  third container that shares it, such as a sidecar.
+- **One file is no larger than the largest volume.** Kubernetes puts a file of the node's disk into each container that everybody
+  may write to (`/dev/termination-log`), and this limits it.
+- **4,096 processes and threads.** The kernel counts them for the Unix user, over all containers of a host.
+
+## What ends when
+
+| What happens | Then |
+| --- | --- |
+| The browser or the MCP server ends | The launcher tells the daemon |
+| `SIGTERM`, and the slot is free | The launcher exits |
+| `SIGTERM` during a session | It says `Leaving`, the session goes on to its end, and the slot is not used again |
+| A second `SIGTERM`, or `SIGINT` | The session ends at once |
+| A program signals the launcher | It cannot: there is no process ID for the launcher in its PID namespace. Signals to stop also count only when they come from outside of the container |
+| The daemon goes away | The launcher kills the session, empties the volumes and connects again, every second until it works. After a `SIGTERM` it exits instead |
+| The launcher ends in any other way | The kernel kills the session, the container starts again |
+
+## Why a slot does not connect
+
+The launcher tries out what a session needs before it connects, and says in the container's log what is missing:
+
+| It says | What to do |
+| --- | --- |
+| `... has no size limit`, `is not a memory volume`, `is a part of a volume` | Give each of the three paths a tmpfs of its own with a size |
+| `... is used by another slot` | Two slots share a volume: give each its own |
+| `WARNING: the container may swap` | It connects all the same. Turn swap off, see [above](#what-a-browser-can-fill-up) |
+| `... can be written to` | Make the root of the container read-only, and mount nothing else that the slot's user can write to |
+| `the container has no memory limit` | Set one that covers the volumes and the browser |
+| `cannot read the memory limit` | The host needs control groups of version 2 |
+| `user namespaces are refused` | Use the seccomp profile `contrib/raa/seccomp.json`, and allow them on the host |
+| `kernel.apparmor_restrict_unprivileged_userns=0` | Ubuntu lets programs make user namespaces and not use them. Set this on the host |
+| `this has to be the first process of a container` | Run it without an init and without a shared process namespace |
+| `this must not run in a terminal` | Remove `tty: true`. A session could open the terminal and stop its output, and the launcher would wait forever with its next line for the log |
+| `this must not run as root` | Give each slot a user of its own |
+| `the browser could open /dev/hidraw...` or `/dev/bus/usb/...` | Do not give security keys to the container: a browser could sign with them past the rules |

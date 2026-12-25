@@ -4,6 +4,8 @@ pub mod audit_stdout;
 pub mod config;
 pub mod error;
 pub mod metrics;
+#[cfg(feature = "slot")]
+pub mod slot;
 #[cfg(feature = "sync")]
 pub mod sync;
 

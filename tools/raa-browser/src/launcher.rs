@@ -1,0 +1,671 @@
+//! The launcher's life: check the container, connect, run sessions one after the other.
+//!
+//! One thread does everything and waits in `poll` for the daemon and for signals. The connection
+//! stays open for the launcher's whole life. If the daemon closes it, everything of the session ends
+//! before the launcher connects again.
+//!
+//! It waits for no process of a session without a deadline, and ends them with SIGKILL alone. Only the
+//! launcher reaps its children, so a PID stays that of the same process until then.
+
+use crate::container::{self, Limits};
+use crate::processes::{self, Ended};
+use crate::sandbox::{self, Report, part_name};
+use crate::volumes::Volumes;
+
+use std::fs;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use passless_core::slot::{self, FromSlot, PROTOCOL, Part, SlotFile, ToSlot};
+
+/// How long to wait before the next try to connect.
+const RETRY: Duration = Duration::from_secs(1);
+/// How long a program may take to run.
+const START_WITHIN: Duration = Duration::from_secs(10);
+/// How long the daemon may take to read a message.
+const SEND_WITHIN: Duration = Duration::from_secs(10);
+
+/// Limits of everything in the slot. The processes of one slot count together. The kernel counts
+/// threads, by user, over all containers of the host that have it.
+const MAX_PROCESSES: u64 = 4096;
+const MAX_OPEN_FILES: u64 = 8192;
+
+/// No session needs so many files: more are worth a line in the log.
+const MANY_FILES: u64 = 100_000;
+
+fn log(text: impl std::fmt::Display) {
+    eprintln!("raa-browser: {text}");
+}
+
+pub fn run(socket: &Path) -> Result<(), String> {
+    close_inherited().map_err(|e| format!("cannot close what it inherited: {e}"))?;
+    let limits = container::check()?;
+    // Before anything that may take long: a signal that comes meanwhile waits here.
+    let signals = Signals::new().map_err(|e| format!("cannot receive signals: {e}"))?;
+    // Only root may look into this process, and only root owns its files in /proc. Their owner may raise the
+    // OOM score of a process or lower the priority of its scheduler group.
+    // SAFETY: a plain call.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
+        return Err(format!(
+            "cannot protect the launcher: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let volumes = Volumes::open()?;
+    set_limits(&volumes).map_err(|e| format!("cannot set the limits of the slot: {e}"))?;
+
+    let mut slot = Slot {
+        volumes,
+        signals,
+        server: None,
+        browser: None,
+        ended: Vec::new(),
+        limits,
+        leaving: false,
+    };
+    slot.check_namespaces()?;
+    let info = slot.volumes.info;
+    log(format_args!(
+        "the slot works; it has {} MiB of memory, of which /browser can take {} MiB, /tmp {} MiB and \
+         /dev/shm {} MiB",
+        limits.memory >> 20,
+        info.browser.size >> 20,
+        info.tmp.size >> 20,
+        info.shm.size >> 20
+    ));
+    if limits.swap != Some(0) {
+        log(
+            "WARNING: the container may swap, so what a session has in memory can get to the disk of the \
+             host: turn swap off, on the host or for this container",
+        );
+    }
+    if slot.volumes.total() >= limits.memory {
+        log(
+            "the volumes alone can take all of the memory, and nothing is left for the browser then",
+        );
+    }
+
+    let mut last = String::new();
+    loop {
+        let why = match connect(socket) {
+            Ok(connection) => {
+                let end = slot.serve(connection.as_fd());
+                // Whatever happened, nothing runs any more when the connection closes.
+                slot.clean()?;
+                match end {
+                    End::Lost(why) if !slot.leaving => why,
+                    _ => return Ok(()),
+                }
+            }
+            Err(e) => format!("cannot connect to {}: {e}", socket.display()),
+        };
+        if why != last {
+            log(format_args!("{why}; trying again every second"));
+            last = why;
+        }
+        if slot.signals.wait(RETRY) {
+            return Ok(());
+        }
+    }
+}
+
+/// Close all but the standard descriptors. Whatever starts the container can leave others open by mistake,
+/// and every program of a session would have them.
+fn close_inherited() -> io::Result<()> {
+    let mut fds: Vec<RawFd> = Vec::new();
+    for entry in fs::read_dir("/proc/self/fd")? {
+        fds.extend(
+            entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<RawFd>().ok()),
+        );
+    }
+    for fd in fds.into_iter().filter(|fd| *fd > libc::STDERR_FILENO) {
+        // SAFETY: nothing in this process owns one yet. That of the directory is closed already.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
+}
+
+fn set_limits(volumes: &Volumes) -> io::Result<()> {
+    for (limit, most) in [
+        (libc::RLIMIT_NPROC, MAX_PROCESSES),
+        (libc::RLIMIT_NOFILE, MAX_OPEN_FILES),
+        (libc::RLIMIT_CORE, 0),
+        // The volumes have a size, but Kubernetes also puts a file of the node's disk into each
+        // container that everybody may write to (/dev/termination-log).
+        (libc::RLIMIT_FSIZE, volumes.largest()),
+    ] {
+        // SAFETY: plain calls with a valid pointer.
+        unsafe {
+            let mut current: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(limit, &mut current) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let most = current.rlim_max.min(most);
+            let wanted = libc::rlimit {
+                rlim_cur: most,
+                rlim_max: most,
+            };
+            if libc::setrlimit(limit, &wanted) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn connect(path: &Path) -> io::Result<OwnedFd> {
+    // SAFETY: a zeroed sockaddr_un is valid; the path is checked to fit with its terminator.
+    unsafe {
+        let mut address: libc::sockaddr_un = std::mem::zeroed();
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.len() >= address.sun_path.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the path is too long",
+            ));
+        }
+        for (to, from) in address.sun_path.iter_mut().zip(bytes) {
+            *to = *from as libc::c_char;
+        }
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let socket = OwnedFd::from_raw_fd(fd);
+        let within = libc::timeval {
+            tv_sec: SEND_WITHIN.as_secs() as _,
+            tv_usec: 0,
+        };
+        let len = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        if libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const within).cast(),
+            size_of::<libc::timeval>() as libc::socklen_t,
+        ) != 0
+            || libc::connect(fd, (&raw const address).cast(), len) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(socket)
+    }
+}
+
+/// SIGTERM, SIGINT and SIGCHLD as a descriptor.
+struct Signals(OwnedFd);
+
+impl Signals {
+    fn new() -> io::Result<Self> {
+        // SAFETY: plain calls on a set that is initialized first.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGCHLD] {
+                libc::sigaddset(&mut set, signal);
+            }
+            if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(OwnedFd::from_raw_fd(fd)))
+        }
+    }
+
+    /// The next signal that waits. One to stop counts only from outside of the container, whose
+    /// processes have no PID here: the browser has the launcher's user, so it can send them too.
+    fn take(&self) -> Option<i32> {
+        loop {
+            // SAFETY: a zeroed signalfd_siginfo is valid, and the buffer is as large as the read.
+            let (read, info) = unsafe {
+                let mut info: libc::signalfd_siginfo = std::mem::zeroed();
+                let size = size_of::<libc::signalfd_siginfo>();
+                let read = libc::read(self.0.as_raw_fd(), (&raw mut info).cast(), size);
+                (read == size as isize, info)
+            };
+            if !read {
+                return None;
+            }
+            let signal = info.ssi_signo as i32;
+            if signal == libc::SIGCHLD || info.ssi_pid == 0 {
+                return Some(signal);
+            }
+        }
+    }
+
+    /// Wait for `time`. `true`: the launcher was told to stop.
+    fn wait(&self, time: Duration) -> bool {
+        let until = Instant::now() + time;
+        loop {
+            while let Some(signal) = self.take() {
+                if signal != libc::SIGCHLD {
+                    return true;
+                }
+                processes::reap();
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            readable(&[self.0.as_raw_fd()], Some(left));
+        }
+    }
+}
+
+/// Wait until one of `fds` can be read (or was closed); which ones.
+fn readable(fds: &[RawFd], time: Option<Duration>) -> Vec<bool> {
+    let mut polled: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|fd| libc::pollfd {
+            fd: *fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let time = time.map_or(-1, |time| time.as_millis().max(1) as libc::c_int);
+    // SAFETY: the pointer and the length are those of the vector.
+    let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, time) };
+    polled.iter().map(|p| ready > 0 && p.revents != 0).collect()
+}
+
+/// Why the launcher is done with a connection.
+enum End {
+    /// It was told to stop, and no session is left.
+    Leave,
+    Lost(String),
+}
+
+struct Slot {
+    volumes: Volumes,
+    signals: Signals,
+    /// The PIDs of what runs.
+    server: Option<i32>,
+    browser: Option<i32>,
+    /// Children that ended and are not dealt with yet.
+    ended: Vec<Ended>,
+    limits: Limits,
+    /// It was told to stop during a session. There is no way back: it runs no other one.
+    leaving: bool,
+}
+
+impl Slot {
+    /// Talk to the daemon until the connection or the launcher ends. The caller cleans up.
+    fn serve(&mut self, daemon: std::os::fd::BorrowedFd) -> End {
+        match self.talk(daemon) {
+            Ok(end) => end,
+            Err(why) => End::Lost(why),
+        }
+    }
+
+    fn talk(&mut self, daemon: std::os::fd::BorrowedFd) -> Result<End, String> {
+        let say = |message: FromSlot, fds: &[std::os::fd::BorrowedFd]| {
+            slot::send(daemon, &message, fds).map_err(|e| format!("cannot answer the daemon: {e}"))
+        };
+        let mut greeted = false;
+        let mut busy = false;
+        loop {
+            let ready = readable(&[self.signals.0.as_raw_fd(), daemon.as_raw_fd()], None);
+            while let Some(signal) = self.signals.take() {
+                match signal {
+                    libc::SIGCHLD => self.ended.extend(processes::reap()),
+                    // The first SIGTERM lets the session go on, as raa-gateway does.
+                    libc::SIGTERM if busy && !self.leaving => {
+                        self.leaving = true;
+                        log("stopping when the session is over");
+                        say(FromSlot::Leaving, &[])?;
+                    }
+                    _ => return Ok(End::Leave),
+                }
+            }
+            for message in self.exits() {
+                say(message, &[])?;
+            }
+            if !ready[1] {
+                continue;
+            }
+            let Some((message, fds)) =
+                slot::recv(daemon).map_err(|e| format!("cannot understand the daemon: {e}"))?
+            else {
+                return Err("the daemon closed the connection".to_string());
+            };
+            match message {
+                ToSlot::Challenge { protocol, nonce } if !greeted => {
+                    greeted = true;
+                    if protocol != PROTOCOL {
+                        log(format_args!(
+                            "the daemon speaks version {protocol} of the protocol, not {PROTOCOL}"
+                        ));
+                    }
+                    let hello = FromSlot::Hello {
+                        protocol: PROTOCOL,
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        nonce,
+                        volumes: self.volumes.info,
+                        memory: self.limits.memory,
+                        swap: self.limits.swap,
+                    };
+                    say(hello, &[])?;
+                }
+                ToSlot::Refused { why } => {
+                    return Err(format!("the daemon refused this slot: {why}"));
+                }
+                ToSlot::Start {
+                    part,
+                    args,
+                    env,
+                    files,
+                } if greeted && self.pid(part).is_none() => {
+                    busy = true;
+                    match self.start(part, &args, &env, &files, fds) {
+                        // Dropped right after: the daemon has the only copy.
+                        Ok(listener) => say(FromSlot::Started { part }, &[listener.as_fd()])?,
+                        Err(why) => {
+                            log(format_args!("cannot start the {}: {why}", part_name(part)));
+                            say(FromSlot::StartFailed { part, why }, &[])?;
+                        }
+                    }
+                }
+                // `Exited` follows, or was on its way already.
+                ToSlot::StopBrowser if busy => {
+                    processes::kill_children_but(self.server, &mut self.ended)?;
+                }
+                ToSlot::End if greeted => {
+                    self.clean()?;
+                    busy = false;
+                    say(FromSlot::Clean, &[])?;
+                    if self.leaving {
+                        return Ok(End::Leave);
+                    }
+                }
+                other => return Err(format!("the daemon sent {other:?} out of turn")),
+            }
+        }
+    }
+
+    fn pid(&mut self, part: Part) -> &mut Option<i32> {
+        match part {
+            Part::Server => &mut self.server,
+            Part::Browser => &mut self.browser,
+        }
+    }
+
+    /// What to say about the programs that ended. All that they started has ended with them.
+    fn exits(&mut self) -> Vec<FromSlot> {
+        let mut messages = Vec::new();
+        for ended in std::mem::take(&mut self.ended) {
+            for part in [Part::Server, Part::Browser] {
+                if *self.pid(part) == Some(ended.pid) {
+                    *self.pid(part) = None;
+                    messages.push(FromSlot::Exited {
+                        part,
+                        code: ended.code,
+                        signal: ended.signal,
+                    });
+                }
+            }
+        }
+        messages
+    }
+
+    /// End everything and empty the volumes.
+    fn clean(&mut self) -> Result<(), String> {
+        processes::kill_all(&mut self.ended)?;
+        self.ended.clear();
+        self.server = None;
+        self.browser = None;
+        let files = self.volumes.empty()?;
+        if files >= MANY_FILES {
+            log(format_args!("the session left {files} files"));
+        }
+        Ok(())
+    }
+
+    /// Run a program in namespaces of its own. Returns its listening socket.
+    fn start(
+        &mut self,
+        part: Part,
+        args: &[String],
+        env: &[(String, String)],
+        files: &[SlotFile],
+        fds: Vec<OwnedFd>,
+    ) -> Result<OwnedFd, String> {
+        if fds.len() != part.pipes() {
+            return Err(format!("{} pipes came with it", fds.len()));
+        }
+        if !args.first().is_some_and(|program| program.starts_with('/')) {
+            return Err("the program is not an absolute path".to_string());
+        }
+        prepare_dir(part.dir()).map_err(|e| format!("cannot empty its directory: {e}"))?;
+        for file in files {
+            write_file(part.dir(), file).map_err(|e| format!("cannot write {}: {e}", file.path))?;
+        }
+
+        let failed = |e: io::Error| format!("cannot start a process: {e}");
+        let (ours, theirs) = slot::socketpair().map_err(failed)?;
+        let mut command = Command::new("/proc/self/exe");
+        command
+            .args([sandbox::INNER, part_name(part)])
+            .args(args)
+            .env_clear()
+            .envs(env.iter().map(|(name, value)| (name, value)))
+            .current_dir(part.dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Copies far above the numbers that the program finds them at.
+        let first = match part {
+            Part::Server => 0,
+            Part::Browser => 3,
+        };
+        let mut moves = Vec::new();
+        for (fd, to) in fds.iter().zip(first..).chain([(&theirs, sandbox::CHANNEL)]) {
+            moves.push((dup_high(fd).map_err(failed)?, to));
+        }
+        // SAFETY: dup2 is async-signal-safe, and nothing here allocates.
+        unsafe {
+            command.pre_exec(move || {
+                for (from, to) in &moves {
+                    if libc::dup2(from.as_raw_fd(), *to) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        // Not `spawn`, which waits for the new process without a limit.
+        // SAFETY: this process has one thread, so the new one can do anything.
+        match unsafe { libc::fork() } {
+            -1 => return Err(failed(io::Error::last_os_error())),
+            0 => {
+                // The closed channel tells the launcher that it does not run.
+                let _ = command.exec();
+                // SAFETY: a plain call.
+                unsafe { libc::_exit(1) }
+            }
+            _ => {}
+        }
+        // `command` holds copies of the pipes and of the channel.
+        drop((command, fds, theirs));
+        match self.await_start(&ours) {
+            Ok((listener, pid)) => {
+                *self.pid(part) = Some(pid);
+                Ok(listener)
+            }
+            Err(why) => {
+                // How far it came is not known: end every child that is not a part of the session.
+                let other = self.server.or(self.browser);
+                processes::kill_children_but(other, &mut self.ended)?;
+                Err(why)
+            }
+        }
+    }
+
+    /// The listening socket and the PID, once the program runs.
+    fn await_start(&self, channel: &OwnedFd) -> Result<(OwnedFd, i32), String> {
+        let deadline = Instant::now() + START_WITHIN;
+        let mut started = None;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("it did not start in time".to_string());
+            }
+            if !readable(&[channel.as_raw_fd()], Some(left))[0] {
+                continue;
+            }
+            let report = slot::recv::<Report>(channel.as_fd())
+                .map_err(|e| format!("cannot read its state: {e}"))?;
+            match report {
+                Some((Report::Listening { pid }, mut fds))
+                    if started.is_none() && fds.len() == 1 =>
+                {
+                    started = fds.pop().map(|listener| (listener, pid));
+                }
+                Some((Report::Failed(why), _)) => return Err(why),
+                // Closed by exec.
+                None => return started.ok_or("it ended before it ran".to_string()),
+                Some(_) => return Err("its report is wrong".to_string()),
+            }
+        }
+    }
+
+    /// Start something the way a session does, which then does what Chromium's sandbox does.
+    fn check_namespaces(&mut self) -> Result<(), String> {
+        let null = || {
+            fs::File::open("/dev/null")
+                .map(OwnedFd::from)
+                .map_err(|e| format!("cannot open /dev/null: {e}"))
+        };
+        let errors = io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| format!("cannot copy a descriptor: {e}"))?;
+        let args = ["/proc/self/exe".to_string(), sandbox::NESTED.to_string()];
+        self.start(
+            Part::Server,
+            &args,
+            &[],
+            &[],
+            vec![null()?, null()?, errors],
+        )?;
+        let deadline = Instant::now() + START_WITHIN;
+        let result = loop {
+            self.ended.extend(processes::reap());
+            let server = self.server;
+            if let Some(ended) = self.ended.iter().find(|ended| Some(ended.pid) == server) {
+                break match ended.code {
+                    Some(0) => Ok(()),
+                    _ => Err("no browser can run in this container: see above".to_string()),
+                };
+            }
+            if Instant::now() >= deadline {
+                break Err("the check of the namespaces did not end".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        self.clean()?;
+        result
+    }
+}
+
+fn dup_high(fd: &OwnedFd) -> io::Result<OwnedFd> {
+    // SAFETY: a plain call on an owned descriptor; the result is new.
+    unsafe {
+        let copy = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64);
+        if copy < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(copy))
+    }
+}
+
+/// An empty directory at `dir`. For the browser, the MCP server of the same session may run already
+/// and interfere. It could do the same without this, and only to its own session.
+fn prepare_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {
+            crate::volumes::empty_dir(dir, Instant::now() + START_WITHIN).map(drop)
+        }
+        Ok(_) => {
+            fs::remove_file(dir)?;
+            make_dir(dir)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => make_dir(dir),
+        Err(e) => Err(e),
+    }
+}
+
+fn make_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+/// Write a new file below `dir`, and the directories to it.
+fn write_file(dir: &Path, file: &SlotFile) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = Path::new(&file.path);
+    if path.as_os_str().is_empty()
+        || !path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a path below its directory",
+        ));
+    }
+    let mut parent = dir.to_path_buf();
+    for component in path.parent().into_iter().flat_map(Path::components) {
+        parent.push(component);
+        match make_dir(&parent) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            result => result?,
+        }
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join(path))?
+        .write_all(file.content.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_written_below_their_directory_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let file = |path: &str| SlotFile {
+            path: path.to_string(),
+            content: "x".to_string(),
+        };
+        write_file(&root, &file("a")).unwrap();
+        write_file(&root, &file("b/c/d")).unwrap();
+        write_file(&root, &file("b/c/e")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("b/c/d")).unwrap(), "x");
+        // What a session put in the way is not opened: that could wait forever.
+        let pipe = std::ffi::CString::new(root.join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: the string outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        for path in ["", "/x", "../x", "b/../../x", "a", "a/b", "pipe"] {
+            assert!(write_file(&root, &file(path)).is_err(), "{path}");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

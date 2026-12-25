@@ -1,0 +1,276 @@
+//! Between the launcher and the program of a session: this executable again, in three processes.
+//!
+//! 1. The helper leaves the launcher's session and process group, makes the namespaces, opens the
+//!    program's listening socket and hands it up. It ends as soon as the next one is there, which then
+//!    is a child of the launcher.
+//! 2. The first process of the new PID namespace waits for the program and ends with its exit code. The
+//!    kernel then ends all that the program started. From inside the namespace nobody can name a
+//!    process outside of it: not to stop it, and not to change its limits or its priority.
+//! 3. The program.
+
+use crate::seccomp;
+
+use std::ffi::OsString;
+use std::io;
+use std::net::TcpListener;
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitCode};
+
+use passless_core::slot::{self, Part, SIGN_SOCKET};
+use serde::{Deserialize, Serialize};
+
+/// `raa-browser inner server|browser PROGRAM [ARG...]`
+pub const INNER: &str = "inner";
+/// `raa-browser nested`: what Chromium's own sandbox does, for the check at the start.
+pub const NESTED: &str = "nested";
+/// Where [`inner`] finds its socket to the launcher.
+pub const CHANNEL: RawFd = 5;
+
+pub fn part_name(part: Part) -> &'static str {
+    match part {
+        Part::Server => "server",
+        Part::Browser => "browser",
+    }
+}
+
+/// What the helper tells the launcher. After `Listening` the launcher sees the channel close when the
+/// program runs.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Report {
+    /// Brings the listening socket. `pid` is the first process of the program's PID namespace, as the
+    /// launcher sees it.
+    Listening {
+        pid: i32,
+    },
+    Failed(String),
+}
+
+pub fn inner(part: &str, program: &[OsString]) -> ExitCode {
+    // SAFETY: the launcher put its socket there, and nothing else in this process owns it.
+    let channel = unsafe {
+        if libc::fcntl(CHANNEL, libc::F_SETFD, libc::FD_CLOEXEC) != 0 {
+            eprintln!("raa-browser: `{INNER}` is only for the launcher itself");
+            return ExitCode::from(2);
+        }
+        OwnedFd::from_raw_fd(CHANNEL)
+    };
+    match start_program(part, program, channel.as_fd()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            let _ = slot::send(channel.as_fd(), &Report::Failed(why), &[]);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start_program(part: &str, program: &[OsString], channel: BorrowedFd) -> Result<(), String> {
+    leave_launcher()?;
+    enter_user_namespace()?;
+    // For the children of this process.
+    unshare(libc::CLONE_NEWPID)?;
+    let failed = |what: &str, e: io::Error| format!("{what}: {e}");
+    let listener: OwnedFd = if part == part_name(Part::Server) {
+        unshare(libc::CLONE_NEWIPC | libc::CLONE_NEWNET)?;
+        loopback_up()?;
+        TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| failed("cannot listen for the relay", e))?
+            .into()
+    } else {
+        // No network namespace yet: the browser needs the slot's proxy for that.
+        unshare(libc::CLONE_NEWIPC)?;
+        UnixListener::bind(SIGN_SOCKET)
+            .map_err(|e| failed("cannot listen for the sign transport", e))?
+            .into()
+    };
+    // SAFETY: this process has one thread.
+    match unsafe { libc::fork() } {
+        -1 => Err(failed("cannot start a process", io::Error::last_os_error())),
+        0 => {
+            // The daemon gets the only copy.
+            drop(listener);
+            let why = match run_program(program) {
+                Ok(code) => exit(code),
+                Err(why) => why,
+            };
+            let _ = slot::send(channel, &Report::Failed(why), &[]);
+            exit(1)
+        }
+        pid => slot::send(channel, &Report::Listening { pid }, &[listener.as_fd()])
+            .map_err(|e| failed("cannot hand over the socket", e)),
+    }
+}
+
+/// Take over nothing of the launcher that a program could use against it, or that would confuse one.
+fn leave_launcher() -> Result<(), String> {
+    // A session of its own, with its own process group, scheduler group and no terminal. The program
+    // reaches these without a number, so the PID namespace does not protect the launcher's.
+    // SAFETY: a plain call.
+    if unsafe { libc::setsid() } == -1 {
+        return Err(format!(
+            "cannot make a session: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: plain calls with a valid pointer. There is no handler that anything here needs.
+    unsafe {
+        for signal in 1..=libc::SIGRTMAX() {
+            // Fails for those that cannot be changed.
+            libc::signal(signal, libc::SIG_DFL);
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        if libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()) != 0 {
+            return Err(format!(
+                "cannot unblock signals: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Run the program as the first process of a PID namespace. Returns its exit code: 128 and the number of
+/// the signal, if one ended it.
+fn run_program(program: &[OsString]) -> Result<i32, String> {
+    let failed = |what: &str| format!("{what}: {}", io::Error::last_os_error());
+    seccomp::install().map_err(|e| format!("cannot install the seccomp filter: {e}"))?;
+    // The program must not trace this process, which has the channel for a moment more. A program that is
+    // executed starts without this mark.
+    // SAFETY: a plain call.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
+        return Err(failed("cannot protect a process"));
+    }
+    // SAFETY: this process has one thread.
+    let child = match unsafe { libc::fork() } {
+        -1 => return Err(failed("cannot start a process")),
+        0 => {
+            let error = Command::new(&program[0]).args(&program[1..]).exec();
+            return Err(format!("cannot run {}: {error}", program[0].display()));
+        }
+        child => child,
+    };
+    // The program has them. A pipe ends only when nobody has it, and the launcher waits for the end of
+    // the channel.
+    for fd in 0..=CHANNEL {
+        // SAFETY: nothing here uses them any more. All others were closed when this program began.
+        unsafe { libc::close(fd) };
+    }
+    loop {
+        let mut status = 0;
+        // SAFETY: a plain call with a valid pointer. What the program left behind is reaped too.
+        match unsafe { libc::waitpid(-1, &mut status, 0) } {
+            pid if pid != child => {}
+            // It made this process its tracer, and stopped.
+            _ if libc::WIFSTOPPED(status) => {}
+            _ if libc::WIFSIGNALED(status) => return Ok(128 + libc::WTERMSIG(status)),
+            _ => return Ok(libc::WEXITSTATUS(status)),
+        }
+    }
+}
+
+/// End this process at once, without what the launcher's executable does at its end.
+fn exit(code: i32) -> ! {
+    // SAFETY: a plain call.
+    unsafe { libc::_exit(code) }
+}
+
+pub fn nested() -> ExitCode {
+    let check = || {
+        // SAFETY: a plain call.
+        if unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0) } != -1 {
+            return Err("the seccomp filter does not work on this host".to_string());
+        }
+        enter_user_namespace()?;
+        unshare(libc::CLONE_NEWPID | libc::CLONE_NEWNET)?;
+        // SAFETY: a plain call with a constant string.
+        if unsafe { libc::chroot(c"/".as_ptr()) } != 0 {
+            return Err(format!(
+                "chroot in a user namespace is refused ({}); {SECCOMP_HINT}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    };
+    match check() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            let why: String = why;
+            eprintln!("raa-browser: a browser would not be safe here: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const SECCOMP_HINT: &str = "the container needs the seccomp profile that comes with passless \
+     (contrib/raa/seccomp.json)";
+
+/// A user namespace that knows this user alone.
+fn enter_user_namespace() -> Result<(), String> {
+    // SAFETY: plain getters.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    // SAFETY: a plain call; this process has one thread.
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+        let error = io::Error::last_os_error();
+        let hint = match error.raw_os_error() {
+            Some(libc::ENOSPC | libc::EUSERS) => {
+                "raise user.max_user_namespaces on the host".to_string()
+            }
+            _ => format!(
+                "{SECCOMP_HINT}, and the host has to allow them (kernel.unprivileged_userns_clone=1 \
+                 where that setting exists)"
+            ),
+        };
+        return Err(format!("user namespaces are refused ({error}); {hint}"));
+    }
+    for (file, content) in [
+        ("setgroups", "deny".to_string()),
+        ("uid_map", format!("{uid} {uid} 1")),
+        ("gid_map", format!("{gid} {gid} 1")),
+    ] {
+        std::fs::write(format!("/proc/self/{file}"), content)
+            .map_err(|e| format!("cannot write {file} of a user namespace: {e}"))?;
+    }
+    Ok(())
+}
+
+fn unshare(namespaces: libc::c_int) -> Result<(), String> {
+    // SAFETY: a plain call.
+    if unsafe { libc::unshare(namespaces) } != 0 {
+        return Err(unusable(
+            "cannot make namespaces",
+            io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+/// Ubuntu lets a program make a user namespace, and then refuses what it is good for.
+fn unusable(what: &str, error: io::Error) -> String {
+    format!(
+        "{what} in a user namespace ({error}); on hosts with AppArmor, such as Ubuntu, set \
+         kernel.apparmor_restrict_unprivileged_userns=0. Otherwise {SECCOMP_HINT}"
+    )
+}
+
+fn loopback_up() -> Result<(), String> {
+    // SAFETY: a zeroed ifreq is valid, its name is terminated, and both outlive the calls.
+    let up = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(unusable("cannot open a socket", io::Error::last_os_error()));
+        }
+        let socket = OwnedFd::from_raw_fd(fd);
+        let mut request: libc::ifreq = std::mem::zeroed();
+        request.ifr_name[0] = b'l' as libc::c_char;
+        request.ifr_name[1] = b'o' as libc::c_char;
+        request.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
+        let result = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &request);
+        let error = io::Error::last_os_error();
+        drop(socket);
+        if result == 0 { Ok(()) } else { Err(error) }
+    };
+    up.map_err(|e| unusable("cannot start the loopback interface", e))
+}

@@ -169,16 +169,20 @@ All drop every capability and run with `no-new-privileges` and a read-only root.
 ### The launcher
 
 A small Rust program (`raa-browser`), PID 1 of the slot. It has no configuration but the socket's path, and opens
-no port: it connects to the daemon and waits for work.
+no port: it connects to the daemon and waits for work. [Browser slots](../raa/slots.md) describes it as built.
 
 - **Before it connects**, it tries what a session needs: the namespaces, with their loopback interface up (some hosts
   allow the namespace but nothing in it). If that fails it says which host setting is missing and exits. There is no
-  mode without the namespaces. It also empties the volumes, which survive a restart of the container.
+  mode without the namespaces. It also empties the volumes, which survive a restart of the container, and refuses a
+  volume that is not a tmpfs with a size of its own: that is the hard limit on what a browser can fill up.
 - **One connection, for the launcher's whole life.** The daemon refuses a second one from the same UID
   (`SO_PEERCRED`) while the first is open, and for a second after it closed unexpectedly. The browser has the same UID:
   if the connection closed at the end of each session, a browser that was taken over could connect before it is
   killed, pose as a free slot and get the next user's session. The daemon also refuses its own UID, and 65534, which
   is how it sees a container of another user namespace.
+- **No process of a session can connect there at all.** One connection alone leaves a gap while the daemon starts
+  again. So the launcher socket is of the type `SOCK_SEQPACKET`, and the session's seccomp filter refuses to make
+  sockets of that type, which the kernel requires on both sides.
 - **Start.** The daemon sends the command line, the files (extension with the session's bearer, native messaging
   manifest, preferences) and its ends of the pipes. The launcher creates the namespaces, and in them three listening
   sockets: the proxy's, and the relay's and the sign transport's, which it passes to the daemon. The daemon accepts on
@@ -195,8 +199,8 @@ no port: it connects to the daemon and waits for work.
   on until its session ends or the daemon is gone. Otherwise [draining](#v2-f3-upgrades-without-cutting-sessions)
   would end every session at its start.
 - **Limits.** It sets a limit on the processes of its UID, since Kubernetes only limits them per pod, and a small
-  seccomp filter: no sockets but Unix, IP and netlink. VM sockets ignore network namespaces, and the chart's
-  `Unconfined` allows them.
+  seccomp filter: no sockets but Unix, IP and netlink, and no io_uring, which makes sockets past the filter. VM
+  sockets ignore network namespaces, and the chart's `Unconfined` allows them.
 
 ### What the daemon accepts from a slot
 
