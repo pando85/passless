@@ -643,7 +643,7 @@ fn a_server_belongs_to_one_user() {
     let wrapper = Wrapper::start(&agent).unwrap();
     let other = Agent::new(&runtime);
     let sessions = &runtime.managed_sessions[&other.profile];
-    let label = ExternalPrincipal::new("raa-token", "somebody").unwrap();
+    let label = ExternalPrincipal::new("raa-token:somebody").unwrap();
     for session in sessions.lock().unwrap().iter_mut() {
         if session.session_id == other.session {
             session.external_principal = Some(label.clone());

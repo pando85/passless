@@ -2690,19 +2690,20 @@ mod tests {
     /// refused for good with a message that says what to do; so is a foreign Unix user.
     #[test]
     fn a_holder_of_another_protocol_is_refused_cleanly() {
-        assert_eq!(check_hello((HOLDER_PROTOCOL, 5, 6), (5, 6)), Ok(()));
-        let Err(LaunchError::Refused { message, fatal }) = check_hello((1, 5, 6), (5, 6)) else {
+        assert_eq!(check_hello((HOLDER_PROTOCOL, 5, 6), Some((5, 6))), Ok(()));
+        let Err(LaunchError::Refused { message, fatal }) = check_hello((1, 5, 6), Some((5, 6)))
+        else {
             panic!("a protocol 1 holder is refused");
         };
         assert!(fatal);
         assert!(message.contains("holder protocol 1"), "{message}");
         assert!(message.contains("restart the MCP server"), "{message}");
         assert!(matches!(
-            check_hello((HOLDER_PROTOCOL + 1, 5, 6), (5, 6)),
+            check_hello((HOLDER_PROTOCOL + 1, 5, 6), Some((5, 6))),
             Err(LaunchError::Refused { fatal: true, .. })
         ));
         assert_eq!(
-            check_hello((HOLDER_PROTOCOL, 7, 8), (5, 6)),
+            check_hello((HOLDER_PROTOCOL, 7, 8), Some((5, 6))),
             Err(LaunchError::ForeignUser { uid: 7, gid: 8 })
         );
         // A hello of the old protocol is read as one: the wrapper learns the version, whatever

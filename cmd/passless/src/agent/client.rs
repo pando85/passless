@@ -458,7 +458,7 @@ impl AdminClient {
         match fds {
             [] => SeqpacketCodec::send_msg(self.fd.as_raw_fd(), &frame)?,
             fds => SeqpacketCodec::send_msg_with_fds(self.fd.as_raw_fd(), &frame, fds)?,
-        }
+        };
 
         let response: ResponseFrame = SeqpacketCodec::recv_msg(self.fd.as_raw_fd())?;
         validate_response_frame(&response, Role::Admin, seq)?;

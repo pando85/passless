@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use passless_core::agent::ProfileId;
 use passless_core::agent::protocol::{
-    AdminRequest, AdminRequestFrame, AdminResponse, AdminResponseFrame, CodecError, ErrorCode,
-    PeerCred, PrincipalRequest, PrincipalResponse, PrincipalResponseFrame, PrincipalWaitResponse,
+    AdminRequest, AdminResponse, AdminResponseFrame, CodecError, ErrorCode, PeerCred,
+    PrincipalRequest, PrincipalResponse, PrincipalResponseFrame, PrincipalWaitResponse,
     ProtocolError, ProtocolVersion, RecommendedAction, RequestFrame, ResponseFrame, Role,
     SeqpacketCodec, Validate,
 };
