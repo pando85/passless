@@ -2244,6 +2244,21 @@ impl BrowserProcessManager {
             .is_some_and(|lease| lease.relay.is_some())
     }
 
+    /// Whether [`Self::serve_cdp_relay`] would start a relay now, rather than give the one that runs or fail.
+    /// `Busy` while a `browser-control` call uses the pipes.
+    pub fn would_start_relay(&self, lease_id: &BrowserLeaseId) -> Result<bool, CdpError> {
+        let now = self.clock.now();
+        match self.leases.get(lease_id) {
+            Some(lease) if lease.is_open(now) && lease.relay.is_none() => {
+                if lease.cdp_busy {
+                    return Err(CdpError::Busy);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// The daemon's own way to a relayed browser, `None` when the lease has no running relay.
     pub fn relay_channel(&self, lease_id: &BrowserLeaseId) -> Option<DaemonChannel> {
         let now = self.clock.now();

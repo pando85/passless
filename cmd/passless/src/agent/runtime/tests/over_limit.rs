@@ -125,6 +125,17 @@ fn a_browser_that_an_mcp_server_gets_is_on_the_record_once() {
         records.into_iter().filter(relay).collect::<Vec<_>>()
     };
     assert!(relays().is_empty());
+    // While `browser-control` uses the pipes there is no relay, and trying adds no record.
+    let request = r#"{"id":1,"method":"Browser.getVersion"}"#;
+    let timeout = Duration::from_secs(10);
+    let call = runtime.manager().cdp_begin(&lease, request, timeout, true);
+    let _call = call.unwrap();
+    for _ in 0..2 {
+        assert_eq!(serve(&lease).unwrap_err().code, ErrorCode::Conflict);
+    }
+    assert!(relays().is_empty());
+    runtime.manager().cdp_end(&lease);
+
     let endpoint = serve(&lease).unwrap();
     assert_eq!(serve(&lease).unwrap(), endpoint);
     let records = relays();

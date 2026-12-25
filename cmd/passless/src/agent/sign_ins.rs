@@ -82,18 +82,15 @@ struct Awaited {
     since: u64,
     /// The newest one and its number, until it was reported.
     newest: Option<(u64, Progress)>,
-    /// Whether one for another RP ID began, and that RP ID if it is related.
+    /// Whether one for another RP ID began, and that RP ID if it is a domain above this one.
     other: Option<Option<String>>,
 }
 
-/// Whether one is a domain above the other. Such a name is safe to pass on: a page of a stranger cannot
-/// choose it.
-fn related(a: &str, b: &str) -> bool {
-    let below = |sub: &str, domain: &str| {
-        let rest = sub.strip_suffix(domain);
-        rest.is_some_and(|rest| rest.ends_with('.'))
-    };
-    below(a, b) || below(b, a)
+/// Whether `rp_id` is a domain above `site`. Only such a name is passed on: it is part of the one that the agent
+/// gave, while the owner of a page anywhere else, also below the site, chooses its name.
+fn is_above(rp_id: &str, site: &str) -> bool {
+    let rest = site.strip_suffix(rp_id);
+    rest.is_some_and(|rest| rest.ends_with('.'))
 }
 
 #[derive(Default)]
@@ -163,7 +160,7 @@ impl SignIns {
     }
 
     /// Whether `session` had a ceremony for another RP ID while it waited for this site, since the last result
-    /// for it: `Some` with that RP ID if one is a domain above the other, else with `None`.
+    /// for it: `Some` with that RP ID if it is a domain above this one, else with `None`.
     pub fn other_site(&self, session: &PrincipalSessionId, rp_id: &str) -> Option<Option<String>> {
         self.lock().awaited(session, rp_id)?.other.clone()
     }
@@ -174,7 +171,7 @@ impl SignIns {
         let number = entries.number();
         let sites = entries.sites.get_mut(session)?;
         for (site, awaited) in sites.iter_mut().filter(|(site, _)| *site != rp_id) {
-            if related(site, rp_id) {
+            if is_above(rp_id, site) {
                 awaited.other = Some(Some(rp_id.to_string()));
             } else if awaited.other.is_none() {
                 awaited.other = Some(None);
@@ -261,9 +258,17 @@ mod tests {
     }
 
     #[test]
-    fn a_ceremony_for_another_rp_id_is_noted_and_named_only_if_related() {
+    fn a_ceremony_for_another_rp_id_is_noted_and_named_only_if_above() {
         let (sign_ins, session) = sign_ins();
         let other = || sign_ins.other_site(&session, "www.rp.test");
+        // Whoever has a page below a site chooses its name.
+        let not_named = [
+            "evil.test",
+            "xwww.rp.test",
+            "p.test",
+            "login.rp.test",
+            "a.www.rp.test",
+        ];
         let begin = |rp_id: &str| assert!(sign_ins.begin(&session, rp_id).is_none(), "{rp_id}");
         begin(SITE);
         assert_eq!(other(), None, "nobody waits");
@@ -271,16 +276,15 @@ mod tests {
         assert_eq!(other(), None, "it was earlier");
         assert!(sign_ins.begin(&PrincipalSessionId::new(), SITE).is_none());
         assert_eq!(other(), None, "it is of another session");
-        for unrelated in ["evil.test", "xwww.rp.test", "p.test", "login.rp.test"] {
-            begin(unrelated);
-            assert_eq!(other(), Some(None), "{unrelated}");
+        for rp_id in not_named {
+            begin(rp_id);
+            assert_eq!(other(), Some(None), "{rp_id}");
         }
-        for name in [SITE, "a.www.rp.test"] {
-            begin(name);
-            assert_eq!(other(), Some(Some(name.to_string())));
+        begin(SITE);
+        for rp_id in not_named {
+            assert_eq!(other(), Some(Some(SITE.to_string())), "{rp_id}");
+            begin(rp_id);
         }
-        begin("evil.test");
-        assert_eq!(other(), Some(Some("a.www.rp.test".to_string())));
 
         // It is no result, and hides none.
         assert_eq!(sign_ins.take(&session, "www.rp.test"), Some(None));
