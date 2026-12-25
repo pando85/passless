@@ -42,7 +42,7 @@ use signal_hook::low_level::emulate_default_handler;
 #[cfg(feature = "tpm")]
 use storage::TpmStorageAdapter;
 use storage::{CredentialStorage, LocalStorageAdapter, PassStorageAdapter};
-use worker::{UhidEndpoint, WorkerConfig, WorkerOutcome};
+use worker::{UhidEndpoint, WorkerConfig, WorkerHooks, WorkerOutcome};
 
 shadow!(build);
 
@@ -367,6 +367,10 @@ fn run_with_service_inner<
 
     let service_ref = service.storage.clone();
     let pin_ref = service.pin_storage_handle();
+    let hooks = WorkerHooks {
+        cancelled: service.cancelled(),
+        ..WorkerHooks::noop()
+    };
 
     let handler = match operation_lock {
         Some(lock) => ServiceHandler::with_operation_lock(service, lock),
@@ -377,7 +381,7 @@ fn run_with_service_inner<
 
     let config = WorkerConfig::default();
 
-    let handle = worker::spawn(
+    let handle = worker::spawn_with_hooks(
         endpoint,
         ctaphid,
         config,
@@ -388,6 +392,7 @@ fn run_with_service_inner<
                 pin_storage::lock_pin_storage(pin).cleanup_cache();
             }
         }),
+        hooks,
     );
 
     while !shutdown.load(Ordering::Relaxed) {

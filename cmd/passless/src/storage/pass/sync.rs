@@ -6,6 +6,9 @@
 //! and push when the outer operation ends.
 
 use super::availability::{Availability, AvailabilityPolicy};
+
+use crate::storage::GitCopies;
+
 use git2::Repository;
 use log::{debug, info, warn};
 use passless_core::error::Error;
@@ -211,6 +214,25 @@ impl PassGitSync {
     #[cfg(feature = "sync")]
     pub fn policy(&self) -> AvailabilityPolicy {
         self.policy
+    }
+
+    /// What a deletion does to the file elsewhere.
+    pub fn copies(&self) -> GitCopies {
+        let state = self.lock_state();
+        let repository = match state.enabled {
+            true => Repository::open(&state.store_path).ok(),
+            false => None,
+        };
+        let Some(repository) = repository else {
+            return GitCopies::None;
+        };
+        let has_remote = repository
+            .remotes()
+            .is_ok_and(|remotes| !remotes.is_empty());
+        match state.auto_push && has_remote {
+            true => GitCopies::Pushed,
+            false => GitCopies::History,
+        }
     }
 
     pub fn is_managed(&self) -> bool {
@@ -800,6 +822,12 @@ mod tests {
 
         fs::write(store_path.join("credential.gpg"), b"test encrypted bytes").unwrap();
         let sync = PassGitSync::new(store_path.clone(), true, false);
+        assert_eq!(sync.copies(), GitCopies::History);
+        let copies = |enabled| PassGitSync::new(store_path.clone(), enabled, true).copies();
+        assert_eq!(copies(true), GitCopies::Pushed);
+        assert_eq!(copies(false), GitCopies::None);
+        let no_repository = PassGitSync::new(temp.path().join("none"), true, true);
+        assert_eq!(no_repository.copies(), GitCopies::None);
         sync.begin_operation();
         sync.mark_dirty("Update credential");
         sync.end_operation();
