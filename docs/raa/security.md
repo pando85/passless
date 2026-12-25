@@ -214,8 +214,9 @@ token can push out all older records, their own and those of others. The newest 
 deleted of whom, since the first one, but the records are gone. Turn on [standard output](#the-audit-on-standard-output) and collect it elsewhere to keep them.
 
 **When the volume is full**, nothing is signed any more. The daemon first deletes its oldest file, also below its limit,
-and tries again. Still, watch the free space: both logs together can take 712 MiB. In Kubernetes without a volume of
-its own, `/data` is on the node's disk, and **both audit logs end with the pod**: collect them elsewhere then.
+and tries again, but only twice in 24 hours. Once it has stopped, make room and restart it. So watch the free space: both
+logs together can take 712 MiB. In Kubernetes without a volume of its own, `/data` is on the node's disk, and **both audit
+logs end with the pod**: collect them elsewhere then.
 
 **Users of one pod share its disk, memory and CPU.** A full disk of the node shows as `DiskPressure` on the node and as pods
 with the status `Evicted`, and the sessions of those pods are lost. Share a pod only between people who trust each other.

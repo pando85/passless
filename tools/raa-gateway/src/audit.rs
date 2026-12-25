@@ -393,6 +393,7 @@ impl Audit {
         };
         if let Err(e) = result {
             log::error!("cannot write the audit log: {e}");
+            self.metrics.audit_failed();
         }
         drop(sink);
         self.write_stdout(record);
@@ -420,6 +421,8 @@ impl Audit {
                     ..Deleted::default()
                 }
             });
+        // A file that could not be read had one at least.
+        self.metrics.audit_deleted(deleted.lines.unwrap_or(1));
         let line = |deleted| Record {
             time: rfc3339(SystemTime::now()),
             event: Event::AuditDeleted,

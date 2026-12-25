@@ -100,6 +100,8 @@ k run metrics --image="$rp_image" --image-pull-policy=Never --restart=Never --at
 	node -e 'fetch("http://passless-raa-metrics:9090/metrics").then(r => r.text()).then(t => console.log(t))' | tee "$work/metrics.log" | grep -v '_bucket'
 grep -q '^raa_gateway_session_starts_total{outcome="ok"} [1-9]' "$work/metrics.log"
 grep -q '^passless_up 1' "$work/metrics.log"
+grep -q '^passless_audit_works 1' "$work/metrics.log"
+grep -q '^passless_profile_volume_size_bytes [1-9]' "$work/metrics.log"
 
 say "the browser's network cannot reach the cluster's API"
 # shellcheck disable=SC2016 # JavaScript

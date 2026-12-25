@@ -5,7 +5,7 @@ use super::*;
 use crate::agent::audit_events::{BackendKind, DaemonStartBuilder, ProfileCreateBuilder};
 use crate::agent::audit_lines::{CollectedLines, LinesReport};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use passless_core::agent::{ExternalPrincipal, ProfileId};
@@ -157,6 +157,7 @@ fn the_log_keeps_to_its_limit_and_says_what_went() {
     let dir = temp.path().join("audit");
     let output = Output::default();
     let mut gate = output.open(&dir);
+    let mut deleted_before = 0;
     for at in 0..240 {
         // `noisy` writes three of four, and one in ten names no profile.
         let event = match at % 10 {
@@ -170,6 +171,7 @@ fn the_log_keeps_to_its_limit_and_says_what_went() {
             // It goes on after a restart, in the same chain.
             drop(gate);
             gate = output.open(&dir);
+            deleted_before = gate.deleted_records();
         }
     }
     gate.flush_stdout();
@@ -225,6 +227,15 @@ fn the_log_keeps_to_its_limit_and_says_what_went() {
     assert!(deleted > 5, "{deleted}");
     assert_eq!(first_file(&dir), deleted);
     assert_eq!(gate.deleted_records(), next - 1);
+    let counted = gate.metrics().snapshot().audit_deleted;
+    let expected = BTreeMap::from([(AuditDeleteReason::Limit, next - 1 - deleted_before)]);
+    assert_eq!(counted, expected);
+    let files = std::fs::read_dir(&dir).unwrap().flatten();
+    let size = files
+        .filter(|file| file.file_name().to_str().unwrap().ends_with(".log"))
+        .map(|file| file.metadata().unwrap().len())
+        .sum();
+    assert_eq!(gate.status(), metrics::Audit { works: true, size });
 
     // What is left verifies and can be exported, now and after a restart.
     let left = gate.current_sequence() - gate.deleted_records();
@@ -386,7 +397,7 @@ fn a_full_disk_costs_the_oldest_records_before_it_stops_the_daemon() {
         };
         let gate = open((6 * 2048 + more) as u64, None);
         let mut written = 0;
-        while first_file(&dir) < 3 {
+        while first_file(&dir) < 2 {
             gate.record(profile_event("somebody")).unwrap();
             written += 1;
         }
@@ -397,21 +408,24 @@ fn a_full_disk_costs_the_oldest_records_before_it_stops_the_daemon() {
                 .iter()
                 .all(|d| d.reason == AuditDeleteReason::DiskFull)
         );
-        assert_eq!(gate.current_sequence(), written + 3);
+        assert_eq!(gate.current_sequence(), written + 2);
         drop(gate);
 
         // Something else takes the space, and then nothing is signed.
         let gate = open(u64::MAX, Some((1300 + more / 7) as u64));
-        let before = files(&dir).len();
+        // A day later.
+        gate.disk_full_at.lock().unwrap().clear();
+        let before = first_file(&dir);
         let error = loop {
             if let Err(e) = gate.record(profile_event("somebody")) {
                 break e;
             }
         };
-        assert!(gate.is_circuit_broken());
+        assert!(gate.is_circuit_broken() && !gate.status().works);
         failed_at.insert(matches!(error, AuditError::DurableUnacknowledged(_)));
-        let left = files(&dir).len();
-        assert!(left >= 2 && left < before, "{left} of {before}");
+        let cost = first_file(&dir) - before;
+        assert!((1..=DISK_FULL_DELETIONS as u64).contains(&cost), "{cost}");
+        assert!(files(&dir).len() >= 2);
         gate.verify_all().unwrap();
         drop(gate);
 
@@ -489,7 +503,7 @@ fn a_record_that_waited_for_one_that_failed_is_refused() {
         let writing = gate.append_lock.lock().unwrap();
         let waiting = scope.spawn(|| gate.record(start_event()));
         std::thread::sleep(Duration::from_millis(200));
-        gate.break_circuit();
+        gate.break_circuit(&AuditError::Io("a failure".into()));
         drop(writing);
         let result = waiting.join().unwrap();
         assert!(matches!(result, Err(AuditError::CircuitBroken(_))));
@@ -698,6 +712,60 @@ fn a_full_disk_costs_one_file_if_that_frees_nothing() {
     }
 }
 
+/// Whatever fills it gets some space back each time, and fills it again.
+#[test]
+fn a_disk_that_fills_again_and_again_costs_a_few_files_a_day() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("audit");
+    let gate = open(&dir, None).unwrap();
+    gate.record(start_event()).unwrap();
+    let frame = size(&dir) as usize - HEADER_SIZE;
+    drop(gate);
+    let open_small = |faults: Box<dyn FaultInjector + Sync>| {
+        let mut settings = Settings::new(None, Some(1 << 40));
+        settings.max_segment_size = 4096;
+        settings.faults = faults;
+        AuditGate::open_internal(&dir, settings).unwrap()
+    };
+    let gate = open_small(Box::new(NeverFail));
+    while files(&dir).len() < 12 {
+        gate.record(start_event()).unwrap();
+    }
+    drop(gate);
+    // Each time as after a restart: one record finds no space, then there is some again.
+    let full = || {
+        let can_delete = true;
+        let gate = open_small(Box::new(NoRoomFor { frame, can_delete }));
+        let error = gate.record(start_event()).unwrap_err().to_string();
+        drop(gate);
+        let gate = open_small(Box::new(NeverFail));
+        gate.record(start_event()).unwrap();
+        gate.verify_all().unwrap();
+        error
+    };
+    let most = DISK_FULL_DELETIONS as u64;
+    for gone in 1..=most {
+        full();
+        assert_eq!(first_file(&dir), gone);
+    }
+    for _ in 0..3 {
+        let error = full();
+        assert!(error.contains("within a day"), "{error}");
+        assert_eq!(first_file(&dir), most);
+    }
+
+    // A day later, one for each that is long ago; and a clock that was set back is no way around it.
+    let can_delete = true;
+    let gate = open_small(Box::new(NoRoomFor { frame, can_delete }));
+    gate.disk_full_at.lock().unwrap()[0] -= DISK_FULL_PERIOD_MS;
+    assert!(!gate.disk_was_full_too_often().unwrap());
+    gate.record(start_event()).unwrap_err();
+    assert_eq!(first_file(&dir), most + 1);
+    assert!(gate.disk_was_full_too_often().unwrap());
+    gate.disk_full_at.lock().unwrap()[0] = u64::MAX;
+    assert!(gate.disk_was_full_too_often().unwrap());
+}
+
 #[test]
 fn the_record_about_a_deletion_always_fits() {
     let temp = TempDir::new().unwrap();
@@ -872,7 +940,7 @@ fn a_disk_that_is_really_full() {
         AuditGate::open_internal(&dir, settings).unwrap()
     };
     let gate = open();
-    while first_file(&dir) < 5 {
+    while first_file(&dir) < 2 {
         gate.record(start_event()).unwrap();
     }
     assert!(

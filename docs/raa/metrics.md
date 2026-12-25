@@ -28,6 +28,8 @@ user, site, tool, token or session. The [audit](security.md#the-audit-trail) doe
 | `raa_gateway_http_responses_total` | `code` | Every answer at `/mcp`, also to clients that did not wait for it. 404: a session that has ended, or was another pod's. With [several gateways](../../tools/raa-gateway/README.md#several-gateways) it counts where the client asked, and the rest of the table where the session is. A call whose client had gone (`given_up` below) counts as 502 there, although the other gateway may finish it with 200 |
 | `raa_gateway_forwards_total` | `outcome` | Requests sent on to other gateways. `answered`, `refused` (with a reason that the other one gave), `not_sent` (it cannot be reached), `busy` (the user has too many on their way), `overloaded` (this gateway has), `lost` (it broke off, or took too long), `too_large` (its answer), `given_up` (the client had gone). Only with several gateways |
 | `raa_gateway_sync_requests_total` | `outcome` | [Passkeys from the users' own passless](../../tools/raa-gateway/README.md#passkeys-from-the-users-own-passless): requests that the daemon was asked for. `ok`, `created`, `updated`, `unchanged`, `deleted`, or the name of the error. Those refused before that are in the two rows for refusals |
+| `raa_gateway_audit_deleted_total` | | Records that were deleted with the oldest file of the gateway's audit (`audit_max_bytes`). Only a [log collector](security.md#the-audit-on-standard-output) still has them |
+| `raa_gateway_audit_failures_total` | | Records that could not be written to its file, for example because the disk is full. Requests go on |
 | `raa_gateway_audit_dropped_total` | | Audit records that [standard output](security.md#the-audit-on-standard-output) did not take. Only with `audit_stdout` |
 
 The daemon's numbers, which the gateway asks for:
@@ -35,7 +37,7 @@ The daemon's numbers, which the gateway asks for:
 | Metric | Labels | |
 | --- | --- | --- |
 | `passless_up` | | 0: no daemon gives its numbers, and the rest of this table is missing |
-| `passless_ceremonies_total` | `action`, `result` | `authenticate` or `register`. `success`, `replay_served` (the same request twice), `denied` by policy, `aborted` by the browser, `revoked`, `timeout`, `busy` (a limit), `error` |
+| `passless_ceremonies_total` | `action`, `result` | `authenticate` or `register`. `success`, `replay_served` (the same request twice), `denied` by policy, `aborted` by the browser, `revoked`, `timeout`, `busy` (a limit), `error`. Not counted once `passless_audit_works` is 0: the daemon then refuses all |
 | `passless_storage_operations_total` | `operation`, `result` | What ceremonies did in the credential storage: `find` the passkeys that a sign-in may use (`ok` also if there are none), `read` the one it uses, `count` (store its next signature counter), `create`. `ok` or `error` |
 | `passless_storage_operations_seconds_total` | `operation` | The time that took: divide by the number for the average |
 | `passless_vault_requests_total` | `operation`, `result` | Requests to Vault: `login`, `revoke` (the token), `list`, `read`, `write`, `delete`. `ok`, `not_found` (also a user without passkeys), `refused`, `conflict` (somebody else wrote first), `unavailable`, `invalid` |
@@ -44,6 +46,13 @@ The daemon's numbers, which the gateway asks for:
 | `passless_browser_starts_total` | | Browsers started |
 | `passless_browser_start_failures_total` | | Starts that failed: the browser did not run (the number above leaves it out), or was not ready in time |
 | `passless_browser_crashes_total` | | Browsers that exited by themselves |
+| `passless_browsers_over_limit_total` | | Browsers that were ended because their profile took more than `browser_profile_mib` |
+| `passless_browsers` | | Browsers that run now |
+| `passless_browser_memory_bytes` | | The memory of all of them, without what their processes share: less than Kubernetes counts for the container, but only of the browsers |
+| `passless_profile_volume_used_bytes`, `passless_profile_volume_size_bytes` | | The volume with the browsers' profiles, `/run/passless` in the container. If profiles are on several, the fullest one |
+| `passless_audit_works` | | 0: a record could not be written. The daemon then signs nothing until it is restarted |
+| `passless_audit_size_bytes` | | What the files of the daemon's audit take |
+| `passless_audit_deleted_total` | `reason` | Records that were deleted with the oldest file. `limit`: the audit had [the size that it may have](../agents/audit.md#deleting-old-records). `disk_full`: something else took the space |
 | `passless_audit_dropped_total` | | As above, for the daemon's audit |
 
 A daemon that is busy may answer late: after 2 seconds a reader gets its last
@@ -51,11 +60,14 @@ numbers instead, if they are less than 90 seconds old. Otherwise `passless_up` i
 daemon are absent.
 
 The gateway and the daemon may be of different versions, as during an update: a number that the gateway does not
-know is left out, and one that the daemon does not know is 0. A `result`, `operation` or `action` that the gateway
+know is left out, and a count that the daemon does not know is 0. A `result`, `operation` or `action` that the gateway
 does not know makes `passless_up` 0, and so does a daemon from before these metrics.
 
-A series with a label appears the first time that it counts something, those of `raa_gateway_forwards_total` at once. All
-start at zero with the process.
+A series with a label appears the first time that it counts something. Prometheus' `increase` does not see the first step
+of a series that begins with it, so these are there at once: those of `raa_gateway_forwards_total` and
+`passless_audit_deleted_total`, `blocked` of `raa_gateway_auth_backoffs_total`, the failures of
+`raa_gateway_session_starts_total`, `error` of `passless_ceremonies_total`, and, after the first request to Vault, `refused`
+and `unavailable` of `passless_vault_requests_total`. All start at zero with the process.
 
 Worth an alert:
 
