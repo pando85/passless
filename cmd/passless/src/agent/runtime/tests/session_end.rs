@@ -93,10 +93,10 @@ const CASES: &[Case] = &[
             runtime.handle_reload_policy(&ids.profile).unwrap();
         },
         records: &[
-            ("admin.policy_recompile", None),
             ("pre_approval.expired", Some("policy_reload")),
             ("browser_lease.revoke", Some("policy_reload")),
             ("browser_lease.cleanup", None),
+            ("admin.policy_recompile", None),
         ],
         // The runtime loop drops outdated pre-approvals too, and may come first.
         anywhere: Some("pre_approval.expired"),
@@ -155,9 +155,9 @@ pub(super) fn start_runtime_with(
 ) -> (Arc<AgentRuntime>, AgentConfig) {
     let source = AgentConfigSource {
         path: dir.join("config.toml"),
-        human_state_path: None,
+        args: no_args,
     };
-    let config = source.load().unwrap();
+    let config = source.parse(&source.read().unwrap()).unwrap();
     let runtime = AgentRuntime::start(
         Arc::new(Mutex::new(Box::new(CountOnlyStorage(0)))),
         Arc::new(Mutex::new(Box::new(()))),

@@ -20,6 +20,7 @@ audit_path = "/home/alice/.local/state/passless/agent-audit"
 | `enabled` | Master switch (default `false`). |
 | `audit_path` | Required when enabled. Owner-only directory for audit records; must not overlap any storage root. The top-level `audit_stdout = true` also writes them to standard output ([Audit](audit.md#collected-lines)). |
 | `audit_max_mib` | MiB that the audit records may take: 16 to 1048576. Then [the oldest are deleted](audit.md#deleting-old-records), and a record says which. Default 0: no limit, nothing is ever deleted. Restart-only. |
+| `reload_on_change` | Apply a change of the configuration file without the command ([Policy reload](#policy-reload)). Default `false`. Restart-only. |
 | `browser_path` | Browser binary for profiles that set no `browser_command`. Unset, Passless detects one ([Containment](containment.md#supported-browsers)). |
 | `browser_profile_mib` | MiB that the profile of each managed browser may take, with its cache and what websites store in it: 64 to 65536, default 512. See [The space of a browser](#the-space-of-a-browser). A policy reload applies it to new browsers. |
 | `notify_user` | The user whose session bus receives escalation prompts. A root daemon needs it for `request` rules and it must differ from every `principal_user` and `browser_user`; a non-root daemon may only name its own user. Restart-only. |
@@ -254,9 +255,10 @@ startup, and `config check` says so.
 
 `passless agent-admin policy reload <profile>` re-reads and validates the config file the daemon started from.
 
+- Only `[agents]` is applied. The rest of the file counts at the next start, but it has to be valid too.
 - An **invalid** file is rejected and the current policy stays in force.
-- A change that needs a restart (`enabled`, `audit_path`, `audit_max_mib`, `limits`, `notify_user`, `state_dir`,
-  `firecrawl`, `vault`, a new profile, or a profile's `mode`, `principal_user`, `browser_user`, `storage`,
+- A change that needs a restart (`enabled`, `audit_path`, `audit_max_mib`, `reload_on_change`, `limits`, `notify_user`,
+  `state_dir`, `firecrawl`, `vault`, a new profile, or a profile's `mode`, `principal_user`, `browser_user`, `storage`,
   `browser_scope` or `max_concurrent_sessions`) is rejected the same way, and **nothing of the file applies**. If a
   profile is missing in such a file, its agents keep their access until the restart; the error and the log name these
   profiles.
@@ -286,7 +288,13 @@ flowchart TB
     each -- "gone" --> out["its agents and browsers end;<br/>no new ones until a restart"]
 ```
 
-The log of the daemon names the changed profiles.
+The log of the daemon names the changed profiles, and the audit has an `admin.policy_recompile` record for each.
+
+With `reload_on_change = true`, the daemon reads the file every five seconds and does all this by itself when its content
+changed and was the same twice, so that a file still being written does not count. To be sure, write a new file and
+rename it to the old name. A file that it refuses is in the log once, as an error, and the old policy stays. Whoever may
+write the file then decides the rules at once, also without the right to restart the daemon: give nobody else access to
+it.
 
 ## Pre-flight
 

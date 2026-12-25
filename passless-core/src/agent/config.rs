@@ -1548,6 +1548,11 @@ pub struct AgentConfig {
     #[serde(default)]
     pub audit_max_mib: u32,
 
+    /// Apply a change of the configuration file by itself, as `policy reload` does. Read when the
+    /// daemon starts.
+    #[serde(default)]
+    pub reload_on_change: bool,
+
     /// Profile IDs for which the operator explicitly accepts same-user catch-all RP authority.
     #[serde(default)]
     pub acknowledge_global_same_user: Vec<String>,
@@ -1807,6 +1812,7 @@ impl Default for AgentConfig {
             browser_path: None,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             firecrawl: None,
             vault: None,
         }
@@ -2069,6 +2075,9 @@ impl AgentConfig {
         }
         if self.audit_max_mib != next.audit_max_mib {
             return Some("agents.audit_max_mib changed".to_string());
+        }
+        if self.reload_on_change != next.reload_on_change {
+            return Some("agents.reload_on_change changed".to_string());
         }
         if self.limits != next.limits {
             return Some("agents.limits changed".to_string());
@@ -2873,6 +2882,7 @@ mod tests {
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -2954,6 +2964,7 @@ product_id = 22136
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3162,6 +3173,7 @@ verbose = false
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3224,6 +3236,7 @@ verbose = false
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3276,6 +3289,7 @@ product_id = 2
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3301,6 +3315,7 @@ product_id = 2
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3358,6 +3373,7 @@ product_id = 2
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3549,6 +3565,7 @@ backend_type = "local"
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3621,6 +3638,7 @@ backend_type = "local"
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3685,6 +3703,7 @@ backend_type = "local"
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4079,6 +4098,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4202,6 +4222,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4262,6 +4283,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             audit_max_mib: 0,
+            reload_on_change: false,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
