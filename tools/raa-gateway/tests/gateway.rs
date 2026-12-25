@@ -2562,12 +2562,30 @@ async fn refuses_access_tokens_not_meant_for_it() {
             .unwrap(),
     )
     .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Clocks may differ by half a minute.
+    let just_expired = idp.token("alice-id", json!({ "exp": now - 1 }));
+    gateway.initialize(&just_expired).await;
     let cases = [
         (
             idp.token("alice-id", json!({ "exp": 1_000_000 })),
             401,
             "expired_token",
         ),
+        (
+            idp.token("alice-id", json!({ "exp": now - 40 })),
+            401,
+            "expired_token",
+        ),
+        (
+            idp.token("alice-id", json!({ "nbf": now + 300 })),
+            401,
+            "token_not_yet_valid",
+        ),
+        (idp.token("Alice-ID", json!({})), 403, "unassigned_subject"),
         (
             idp.token("alice-id", json!({ "exp": null })),
             401,
