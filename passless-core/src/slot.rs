@@ -157,12 +157,15 @@ pub enum FromSlot {
         volumes: Volumes,
         /// The memory limit of the container in bytes. The volumes count towards it.
         memory: u64,
+        /// How much it may swap out on top, in bytes. `None`: no limit.
+        swap: Option<u64>,
     },
     /// The program runs. Brings one listening socket.
     Started { part: Part },
     /// The program does not run.
     StartFailed { part: Part, why: String },
-    /// The program ended with this exit code: 128 and the number of the signal, if one ended it. `signal`
+    /// The program ended with this exit code: 128 and the number of the signal, if one ended it. A program
+    /// can also exit with such a code itself, so nothing may depend on it. `signal`
     /// is set when the launcher killed it.
     Exited {
         part: Part,

@@ -1,7 +1,8 @@
 //! Between the launcher and the program of a session: this executable again, in three processes.
 //!
-//! 1. The helper makes the namespaces, opens the program's listening socket and hands it up. It ends as
-//!    soon as the next one is there, which then is a child of the launcher.
+//! 1. The helper leaves the launcher's session and process group, makes the namespaces, opens the
+//!    program's listening socket and hands it up. It ends as soon as the next one is there, which then
+//!    is a child of the launcher.
 //! 2. The first process of the new PID namespace waits for the program and ends with its exit code. The
 //!    kernel then ends all that the program started. From inside the namespace nobody can name a
 //!    process outside of it: not to stop it, and not to change its limits or its priority.
@@ -66,6 +67,7 @@ pub fn inner(part: &str, program: &[OsString]) -> ExitCode {
 }
 
 fn start_program(part: &str, program: &[OsString], channel: BorrowedFd) -> Result<(), String> {
+    leave_launcher()?;
     enter_user_namespace()?;
     // For the children of this process.
     unshare(libc::CLONE_NEWPID)?;
@@ -101,6 +103,35 @@ fn start_program(part: &str, program: &[OsString], channel: BorrowedFd) -> Resul
     }
 }
 
+/// Take over nothing of the launcher that a program could use against it, or that would confuse one.
+fn leave_launcher() -> Result<(), String> {
+    // A session of its own, with its own process group, scheduler group and no terminal. The program
+    // reaches these without a number, so the PID namespace does not protect the launcher's.
+    // SAFETY: a plain call.
+    if unsafe { libc::setsid() } == -1 {
+        return Err(format!(
+            "cannot make a session: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: plain calls with a valid pointer. There is no handler that anything here needs.
+    unsafe {
+        for signal in 1..=libc::SIGRTMAX() {
+            // Fails for those that cannot be changed.
+            libc::signal(signal, libc::SIG_DFL);
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        if libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()) != 0 {
+            return Err(format!(
+                "cannot unblock signals: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Run the program as the first process of a PID namespace. Returns its exit code: 128 and the number of
 /// the signal, if one ended it.
 fn run_program(program: &[OsString]) -> Result<i32, String> {
@@ -132,6 +163,8 @@ fn run_program(program: &[OsString]) -> Result<i32, String> {
         // SAFETY: a plain call with a valid pointer. What the program left behind is reaped too.
         match unsafe { libc::waitpid(-1, &mut status, 0) } {
             pid if pid != child => {}
+            // It made this process its tracer, and stopped.
+            _ if libc::WIFSTOPPED(status) => {}
             _ if libc::WIFSIGNALED(status) => return Ok(128 + libc::WTERMSIG(status)),
             _ => return Ok(libc::WEXITSTATUS(status)),
         }

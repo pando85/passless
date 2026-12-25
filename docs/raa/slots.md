@@ -59,7 +59,7 @@ flowchart LR
 | A session and the passkeys, keys and tokens | The slot's container: it has no volume or secret of the daemon |
 | Two sessions at the same time | Two containers with two users: files, processes, memory limit |
 | A session and the next one in the slot | The launcher kills everything and empties all that a session can write to |
-| A session and its launcher | A user and a PID namespace: the session cannot look into the launcher, and cannot name it to stop it or to change its limits |
+| A session and its launcher | A user and a PID namespace, and another process group: the session cannot look into the launcher, and cannot name it to stop it or to change its limits |
 | The MCP server and the browser of a session | The same two namespaces. They share the volumes |
 
 ## A session in a slot
@@ -76,7 +76,7 @@ sequenceDiagram
     L->>L: check the container, empty the volumes
     L->>D: connect
     D->>L: Challenge
-    L->>D: Hello: version, memory limit, volumes with size and number
+    L->>D: Hello: version, limits of memory and swap, volumes with size and number
     Note over D,L: the slot is free
     D->>L: Start MCP server, with its pipes
     L->>P: start it
@@ -93,12 +93,15 @@ sequenceDiagram
 ```
 
 - **`Exited`** says that a program ended, with its exit code. If a signal ended it, that is 128 and the signal's number, as in
-  a shell. All that the program started ends with it: the kernel ends the whole PID namespace.
+  a shell. A program can also exit with such a code by itself, so the daemon decides nothing by it. All that the program
+  started ends with it: the kernel ends the whole PID namespace.
+- **A program that asks to be traced** (`PTRACE_TRACEME`) gets the first process of its PID namespace as the tracer. It then only
+  stops, and has not ended.
 - **`StopBrowser`** ends only the browser, for a session whose browser is replaced. The MCP server and what it started go on.
 - **A message out of turn**, one that was cut or one with too many descriptors ends the connection, and with it the session.
 - **Killing reaches everything.** The launcher is PID 1 of its container, so one system call kills all other processes at once,
   detached ones and those that start new ones all the time too.
-- **No program can make the launcher wait.** Each step has a deadline, and the launcher ends programs with `SIGKILL` only,
+- **No program can make the launcher wait longer than its deadline.** Each step has one, and the launcher ends programs with `SIGKILL` only,
   which they cannot refuse or stop.
 - **If killing or emptying fails**, the launcher exits. The container then starts again. Kubernetes keeps the volumes when it
   does, so the launcher also empties them before it connects.
@@ -110,9 +113,11 @@ What a session could leave behind, and what happens to it:
 | `/browser`, `/tmp`, `/dev/shm` | Emptied, and their own mode and times are set again |
 | Extended attributes and access rules, also of those three directories | The filter refuses to set them |
 | Message queues of the slot's user | Removed |
-| `/dev/termination-log`, a file on the node's disk | Emptied |
+| `/dev/termination-log`, a file on the node's disk | Emptied, whatever its mode is |
+| Swap on the host's disk | Not cleared: see [below](#what-a-browser-can-fill-up) |
 | Kernel keyrings: the launcher's own is shared with what it starts | The filter refuses all calls to them |
 | System V memory, semaphores and queues, abstract sockets | Gone with the session's namespaces. The browser's abstract sockets go with its processes, as long as it has the container's network |
+| The flags `nodump` and `noatime` of a volume's directory | Stay, if the slot's user owns the directory. They are two bits |
 | Every other place | Not writable: the launcher checks the list of mounts, and does not connect if one is |
 
 The messages are defined in `passless-core/src/slot.rs`, and the launcher is in `tools/raa-browser`.
@@ -125,12 +130,13 @@ the program begins, it can no longer change any of the steps before.
 ```mermaid
 flowchart TB
     a["Helper starts: only the program's pipes,<br/>and an environment from the daemon"]
-    b["User namespace that knows one user,<br/>PID namespace"]
+    b["Session and process group of its own, no terminal,<br/>signals as a program expects them"]
+    b2["User namespace that knows one user,<br/>PID namespace"]
     c["IPC namespace; for the MCP server<br/>a network with only a loopback"]
     d["Open the listening socket, hand it to the daemon,<br/>close the own copy"]
     e["First process of the PID namespace:<br/>seccomp filter, for good"]
     f["The program, with no capability"]
-    a --> b --> c --> d --> e -->|"starts, and waits for its end"| f
+    a --> b --> b2 --> c --> d --> e -->|"starts, and waits for its end"| f
 ```
 
 The filter refuses:
@@ -181,12 +187,16 @@ All that a session can write to is memory with a hard size: a tmpfs for each of 
 - **A memory limit has to be set for the container.** Without one the launcher does not connect. The size of a volume counts the
   contents of files, not the files: an empty one takes about 1 KiB of the kernel's memory. Only the container's limit
   covers them, and the kernel ends a program of the slot when it is passed.
+- **Turn swap off**, on the host or for the slot's container (`memswap_limit` equal to `mem_limit` in compose). The memory limit does
+  not count swap, and what is swapped out, such as cookies, gets to the host's disk. Kubernetes gives a pod no swap unless the node
+  is set up for it. The launcher logs a warning if its container may swap, and tells the daemon.
 - **Profile data counts as the slot's memory.** The limit has to cover the volumes and the browser. The launcher logs both.
 - **The number of files** can be limited with Docker's `nr_inodes=` beside `size=`. Kubernetes has nothing like it. The
   launcher logs when a session left 100,000 files or more.
 - **`/dev/shm` always needs a volume of its own in Kubernetes.** Without one, all containers of a pod share theirs, RAA's
   included. The launcher sees that another slot uses it, but not that RAA's container does. So it tells the
-  daemon the number of each volume's file system, and the daemon has to refuse a slot that has one of its own.
+  daemon the number of each volume's file system, and the daemon has to refuse a slot that has one of its own. Neither sees a
+  third container that shares it, such as a sidecar.
 - **One file is no larger than the largest volume.** Kubernetes puts a file of the node's disk into each container that everybody
   may write to (`/dev/termination-log`), and this limits it.
 - **4,096 processes and threads.** The kernel counts them for the Unix user, over all containers of a host.
@@ -211,6 +221,7 @@ The launcher tries out what a session needs before it connects, and says in the 
 | --- | --- |
 | `... has no size limit`, `is not a memory volume`, `is a part of a volume` | Give each of the three paths a tmpfs of its own with a size |
 | `... is used by another slot` | Two slots share a volume: give each its own |
+| `WARNING: the container may swap` | It connects all the same. Turn swap off, see [above](#what-a-browser-can-fill-up) |
 | `... can be written to` | Make the root of the container read-only, and mount nothing else that the slot's user can write to |
 | `the container has no memory limit` | Set one that covers the volumes and the browser |
 | `cannot read the memory limit` | The host needs control groups of version 2 |

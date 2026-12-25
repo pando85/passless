@@ -7,7 +7,7 @@
 //! It waits for no process of a session without a deadline, and ends them with SIGKILL alone. Only the
 //! launcher reaps its children, so a PID stays that of the same process until then.
 
-use crate::container;
+use crate::container::{self, Limits};
 use crate::processes::{self, Ended};
 use crate::sandbox::{self, Report, part_name};
 use crate::volumes::Volumes;
@@ -43,12 +43,18 @@ fn log(text: impl std::fmt::Display) {
 }
 
 pub fn run(socket: &Path) -> Result<(), String> {
-    let memory = container::check()?;
+    let limits = container::check()?;
     // Before anything that may take long: a signal that comes meanwhile waits here.
     let signals = Signals::new().map_err(|e| format!("cannot receive signals: {e}"))?;
-    // Nobody but root may look into this process.
+    // Only root may look into this process, and only root owns its files in /proc. Their owner may raise the
+    // OOM score of a process or lower the priority of its scheduler group.
     // SAFETY: a plain call.
-    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
+        return Err(format!(
+            "cannot protect the launcher: {}",
+            io::Error::last_os_error()
+        ));
+    }
     let volumes = Volumes::open()?;
     set_limits(&volumes).map_err(|e| format!("cannot set the limits of the slot: {e}"))?;
 
@@ -58,7 +64,7 @@ pub fn run(socket: &Path) -> Result<(), String> {
         server: None,
         browser: None,
         ended: Vec::new(),
-        memory,
+        limits,
         leaving: false,
     };
     slot.check_namespaces()?;
@@ -66,12 +72,18 @@ pub fn run(socket: &Path) -> Result<(), String> {
     log(format_args!(
         "the slot works; it has {} MiB of memory, of which /browser can take {} MiB, /tmp {} MiB and \
          /dev/shm {} MiB",
-        memory >> 20,
+        limits.memory >> 20,
         info.browser.size >> 20,
         info.tmp.size >> 20,
         info.shm.size >> 20
     ));
-    if slot.volumes.total() >= memory {
+    if limits.swap != Some(0) {
+        log(
+            "WARNING: the container may swap, so what a session has in memory can get to the disk of the \
+             host: turn swap off, on the host or for this container",
+        );
+    }
+    if slot.volumes.total() >= limits.memory {
         log(
             "the volumes alone can take all of the memory, and nothing is left for the browser then",
         );
@@ -263,8 +275,7 @@ struct Slot {
     browser: Option<i32>,
     /// Children that ended and are not dealt with yet.
     ended: Vec<Ended>,
-    /// The memory limit of the container.
-    memory: u64,
+    limits: Limits,
     /// It was told to stop during a session. There is no way back: it runs no other one.
     leaving: bool,
 }
@@ -322,7 +333,8 @@ impl Slot {
                         version: env!("CARGO_PKG_VERSION").to_string(),
                         nonce,
                         volumes: self.volumes.info,
-                        memory: self.memory,
+                        memory: self.limits.memory,
+                        swap: self.limits.swap,
                     };
                     say(hello, &[])?;
                 }

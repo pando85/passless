@@ -224,6 +224,11 @@ fn reset_dir(dir: &Path) -> io::Result<()> {
 
 /// Empty a file that everybody may write to, if there is one.
 fn empty_file(path: &Path) -> io::Result<()> {
+    // A session can have taken the rights away, if the file belongs to this user.
+    // SAFETY: a plain getter.
+    if fs::symlink_metadata(path).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
+        fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    }
     let opened = fs::OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -352,6 +357,19 @@ mod tests {
         let metadata = fs::metadata(dir.path()).unwrap();
         assert_eq!(metadata.mode() & 0o7777, 0o700);
         assert!(metadata.modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_file_is_emptied_whatever_its_mode() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), "left").unwrap();
+        fs::set_permissions(file.path(), Permissions::from_mode(0o400)).unwrap();
+        empty_file(file.path()).unwrap();
+        assert_eq!(fs::metadata(file.path()).unwrap().len(), 0);
+        // Root's, and none at all.
+        empty_file(Path::new("/etc/passwd")).unwrap();
+        empty_file(Path::new("/no/such/file")).unwrap();
+        assert!(fs::metadata("/etc/passwd").unwrap().len() > 0);
     }
 
     #[test]

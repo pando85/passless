@@ -10,6 +10,7 @@ use std::mem::size_of;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -22,6 +23,7 @@ use passless_core::slot::{
 const MIB: u64 = 1024 * 1024;
 /// The memory limit that the container shows. The host's own control groups are none of the tests'.
 const MEMORY: u64 = 2048 * MIB;
+const SWAP: u64 = 5 * MIB;
 const WAIT: Duration = Duration::from_secs(20);
 /// Where the container has the daemon's socket.
 const SOCKET: &str = "/run/launch/launcher.sock";
@@ -148,6 +150,7 @@ impl Link {
                 nonce,
                 volumes,
                 memory: MEMORY,
+                swap: Some(SWAP),
             } => {
                 assert_eq!(
                     (version.as_str(), nonce.as_str()),
@@ -286,6 +289,7 @@ impl Container {
         let groups = dir.join("cgroup");
         fs::create_dir_all(&groups).unwrap();
         fs::write(groups.join("memory.max"), options.memory + "\n").unwrap();
+        fs::write(groups.join("memory.swap.max"), format!("{SWAP}\n")).unwrap();
         let mut command = Command::new("bwrap");
         command
             .args([
@@ -520,7 +524,7 @@ fn program() {
                 std::env::current_dir().unwrap().display()
             ));
             let status = fs::read_to_string("/proc/self/status").unwrap();
-            for name in ["CapEff", "NoNewPrivs", "Seccomp"] {
+            for name in ["CapEff", "NoNewPrivs", "Seccomp", "SigBlk"] {
                 let line = status
                     .lines()
                     .find(|l| l.starts_with(&format!("{name}:")))
@@ -635,20 +639,55 @@ fn program() {
                 }
                 libc::setpriority(libc::PRIO_PROCESS, 1, 19);
                 libc::setpriority(libc::PRIO_USER, libc::getuid(), 19);
+                // The own process group and session, which have no number here. A signal to all of
+                // them would stop this program too.
+                libc::setpriority(libc::PRIO_PGRP, 0, 19);
                 let mut one: libc::cpu_set_t = std::mem::zeroed();
                 libc::CPU_SET(0, &mut one);
                 libc::sched_setaffinity(1, size_of::<libc::cpu_set_t>(), &one);
             }
+            // The files of a process belong to its user. The kernel limits how often a group is changed.
+            for (file, value) in [
+                ("/proc/self/autogroup", "19"),
+                ("/proc/1/autogroup", "19"),
+                ("/proc/1/oom_score_adj", "1000"),
+                ("/proc/1/coredump_filter", "0"),
+                ("/proc/1/timerslack_ns", "1000000000"),
+            ] {
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = fs::write(file, value);
+            }
             say("tampered".into());
             hear();
         }
-        // Stop every process as soon as it is there.
+        // Stop every process as soon as it is there: all that can be named, and the own process group.
+        // For the group this one leaves it, and wakes its child, which stops itself too.
         "stop" => {
-            say("stopping".into());
-            loop {
-                // SAFETY: a plain signal.
-                unsafe { libc::kill(-1, libc::SIGSTOP) };
+            // SAFETY: plain calls.
+            unsafe {
+                let child = libc::fork();
+                if child == 0 {
+                    loop {
+                        libc::kill(0, libc::SIGSTOP);
+                    }
+                }
+                libc::setpgid(0, 0);
+                say("stopping".into());
+                loop {
+                    libc::kill(-1, libc::SIGSTOP);
+                    libc::kill(child, libc::SIGCONT);
+                }
             }
+        }
+        // Have the first process of the PID namespace as the tracer.
+        "traced" => {
+            say("traced".into());
+            // SAFETY: plain calls.
+            unsafe {
+                libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0);
+            }
+            // The first thread is stopped when it begins.
+            panic!("{}", Command::new("/bin/true").exec());
         }
         // What the launcher has, a program inherits.
         "limits" => {
@@ -661,6 +700,12 @@ fn program() {
                 libc::getpriority(libc::PRIO_PROCESS, 0)
             }));
             say(format!("cpus {:?}", std::thread::available_parallelism()));
+            for file in ["autogroup", "oom_score_adj", "coredump_filter"] {
+                let value = fs::read_to_string(format!("/proc/1/{file}"));
+                // The number of the group is of no interest.
+                let value = value.map(|v| v.split_whitespace().last().map(String::from));
+                say(format!("{file} {value:?}"));
+            }
             hear();
         }
         // Leave something where no volume is.
@@ -885,7 +930,8 @@ fn programs_reach_the_daemon_through_the_sockets_that_it_got() {
 
     link.end();
     assert!(
-        container.log().contains("/browser can take 32 MiB"),
+        container.log().contains("/browser can take 32 MiB")
+            && container.log().contains("the container may swap"),
         "{}",
         container.log()
     );
@@ -932,6 +978,7 @@ fn a_program_has_only_what_it_was_given() {
         program.hears("CapEff: 0000000000000000");
         program.hears("NoNewPrivs: 1");
         program.hears("Seccomp: 2");
+        program.hears("SigBlk: 0000000000000000");
         program.hears(fds);
     }
     server.hears("network lo");
@@ -1144,7 +1191,7 @@ fn a_session_cannot_tamper_with_its_launcher() {
     let (_dir, _daemon, mut container, link) = slot();
     let limits = || {
         let mut program = link.start(Part::Browser, "limits");
-        let limits: Vec<_> = (0..5).map(|_| program.hear().unwrap()).collect();
+        let limits: Vec<_> = (0..8).map(|_| program.hear().unwrap()).collect();
         // It says neither `Leaving` nor goodbye.
         link.end();
         limits
@@ -1272,6 +1319,56 @@ fn a_program_that_a_signal_ends_has_the_exit_code_of_a_shell() {
     browser.hears("up");
     browser.tell("die");
     link.hears(exited(Part::Browser, Some(128 + libc::SIGKILL), None));
+}
+
+/// What a program writes that is not one of this file's.
+fn output(link: &Link, args: &[&str]) -> String {
+    let (their_in, _our_in) = std::io::pipe().unwrap();
+    let (mut our_out, their_out) = std::io::pipe().unwrap();
+    let error = std::io::stderr().as_fd().try_clone_to_owned().unwrap();
+    let message = ToSlot::Start {
+        part: Part::Server,
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        env: vec![("PATH".into(), "/usr/local/bin:/usr/bin".into())],
+        files: Vec::new(),
+    };
+    link.say(&message, &[&their_in.into(), &their_out.into(), &error]);
+    link.hears(FromSlot::Started { part: Part::Server });
+    let mut text = String::new();
+    our_out.read_to_string(&mut text).unwrap();
+    link.hears(exited(Part::Server, Some(0), None));
+    text
+}
+
+/// The launcher blocks signals for itself. A program that inherits that does not learn that its children
+/// end.
+#[test]
+#[ignore = "needs bubblewrap and Node.js"]
+fn signals_are_as_a_program_expects_them() {
+    let (_dir, _daemon, _container, link) = slot();
+    let status = output(&link, &["/bin/cat", "/proc/self/status"]);
+    for name in ["SigBlk", "SigIgn", "SigCgt"] {
+        let line = status.lines().find(|line| line.starts_with(name));
+        assert_eq!(line.unwrap(), format!("{name}:\t0000000000000000"));
+    }
+    // What MCP servers are written in, with a child of its own.
+    let script = "const child = require('child_process').spawn('/bin/sh', ['-c', 'exit 5']); \
+                  const late = setTimeout(() => { console.log('nothing'); process.exit(); }, 5000); \
+                  child.on('exit', (code) => { console.log('exit ' + code); clearTimeout(late); });";
+    assert_eq!(
+        output(&link, &["/usr/bin/env", "node", "-e", script]),
+        "exit 5\n"
+    );
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn a_program_that_is_traced_has_not_ended() {
+    let (_dir, _daemon, _container, link) = slot();
+    link.start(Part::Browser, "traced").hears("traced");
+    assert!(!readable(link.0.as_raw_fd(), Duration::from_millis(300)));
+    link.say(&ToSlot::StopBrowser, &[]);
+    link.hears(exited(Part::Browser, None, Some(libc::SIGKILL)));
 }
 
 #[test]
@@ -1428,6 +1525,13 @@ fn a_container_that_is_not_fit_never_connects() {
                 ..Options::default()
             },
             "/cache can be written to",
+        ),
+        (
+            Options {
+                extra: words("--tmpfs /sys/fs/cgroup"),
+                ..Options::default()
+            },
+            "/sys/fs/cgroup can be written to",
         ),
         (
             Options {

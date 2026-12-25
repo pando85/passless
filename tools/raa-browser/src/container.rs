@@ -15,8 +15,15 @@ use std::path::{Path, PathBuf};
 pub const TERMINATION_LOG: &str = "/dev/termination-log";
 const CGROUPS: &str = "/sys/fs/cgroup";
 
-/// Check the container. Returns its memory limit in bytes.
-pub fn check() -> Result<u64, String> {
+/// What the container may use, in bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub memory: u64,
+    /// `None`: no limit.
+    pub swap: Option<u64>,
+}
+
+pub fn check() -> Result<Limits, String> {
     if std::process::id() != 1 {
         return Err(
             "this has to be the first process of a container: without an init (`init: true`) and \
@@ -43,7 +50,7 @@ pub fn check() -> Result<u64, String> {
             path.display()
         ));
     }
-    memory_limit()
+    limits()
 }
 
 /// Devices through which a security key can be reached: a browser that has one signs past the daemon.
@@ -75,10 +82,12 @@ fn is_usable(path: &Path) -> bool {
 }
 
 /// Whether a session can keep something in what is mounted at `path`. A directory can have others
-/// inside that everybody may write to, so only `/dev`, where runtimes put none, is judged by itself.
+/// inside that everybody may write to, so only those where runtimes put none are judged by themselves.
 fn is_writable(path: &Path) -> bool {
     match fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => path != Path::new("/dev") || may(path, libc::W_OK),
+        Ok(metadata) if metadata.is_dir() => {
+            !["/dev", CGROUPS].map(Path::new).contains(&path) || may(path, libc::W_OK)
+        }
         Ok(metadata) => metadata.is_file() && may(path, libc::W_OK),
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     }
@@ -87,9 +96,7 @@ fn is_writable(path: &Path) -> bool {
 /// A mount besides the volumes where a session could leave something.
 fn writable_place(mounts: &[Mount], is_writable: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     // File systems of the kernel, which keep nothing of a program.
-    const KERNEL: [&str; 7] = [
-        "proc", "sysfs", "cgroup", "cgroup2", "devpts", "devtmpfs", "mqueue",
-    ];
+    const KERNEL: [&str; 5] = ["proc", "sysfs", "devpts", "devtmpfs", "mqueue"];
     let writable = mounts.iter().find(|mount| {
         !mount.read_only
             && !KERNEL.contains(&mount.kind.as_str())
@@ -105,25 +112,28 @@ fn writable_place(mounts: &[Mount], is_writable: impl Fn(&Path) -> bool) -> Opti
 
 /// The volumes are memory, and so are the empty files in them, which no size counts. Only this limit
 /// bounds them.
-fn memory_limit() -> Result<u64, String> {
+fn limits() -> Result<Limits, String> {
     let groups = fs::read_to_string("/proc/self/cgroup")
         .map_err(|e| format!("cannot read the control group: {e}"))?;
     let own = groups.lines().find_map(|line| line.strip_prefix("0::/"));
-    let file = Path::new(CGROUPS)
-        .join(own.unwrap_or_default())
-        .join("memory.max");
-    let limit = fs::read_to_string(&file).map_err(|e| {
+    let group = Path::new(CGROUPS).join(own.unwrap_or_default());
+    let limit = fs::read_to_string(group.join("memory.max")).map_err(|e| {
         format!(
             "cannot read the memory limit of the container from {}: {e}; the host needs control \
              groups of version 2",
-            file.display()
+            group.display()
         )
     })?;
-    limit.trim().parse().map_err(|_| {
+    let memory = limit.trim().parse().map_err(|_| {
         "the container has no memory limit, so a browser could fill up the host: set one \
          (`mem_limit` in compose, `resources.limits.memory` in Kubernetes)"
             .to_string()
-    })
+    })?;
+    // Not in it: `memory.max` counts no swap.
+    let swap = fs::read_to_string(group.join("memory.swap.max"))
+        .ok()
+        .and_then(|limit| limit.trim().parse().ok());
+    Ok(Limits { memory, swap })
 }
 
 #[cfg(test)]
@@ -147,13 +157,15 @@ mod tests {
 6 4 0:5 / /dev/mqueue rw - mqueue mqueue rw
 7 4 0:6 / /dev/shm rw - tmpfs shm rw,size=65536k
 8 1 0:7 / /sys ro - sysfs sysfs ro
+13 8 0:9 / /sys/fs/cgroup rw - cgroup2 cgroup rw
 9 1 0:8 / /tmp rw - tmpfs tmpfs rw,size=65536k
 10 1 0:9 / /browser rw - tmpfs tmpfs rw,size=65536k
 11 1 8:1 /hosts /etc/hosts rw - ext4 /dev/sda rw
 12 4 8:1 /log /dev/termination-log rw - ext4 /dev/sda rw
 ";
         // Root's files, as far as this user can tell.
-        let judge = |path: &Path| !["/dev", "/etc/hosts"].contains(&path.to_str().unwrap());
+        let roots = ["/dev", "/etc/hosts", "/sys/fs/cgroup"];
+        let judge = |path: &Path| !roots.contains(&path.to_str().unwrap());
         let place = |text: &str| writable_place(&mounts::parse(text), judge);
         assert_eq!(place(good), None);
         for (line, path) in [
@@ -163,6 +175,7 @@ mod tests {
                 "1 0 0:9 / /my\\040dir rw - tmpfs tmpfs rw,size=1k",
                 "/my dir",
             ),
+            ("1 0 0:9 / /cg rw - cgroup2 cgroup rw", "/cg"),
             // What covers a mount is what counts.
             ("1 0 0:9 / /sys rw - tmpfs tmpfs rw,size=1k", "/sys"),
         ] {
