@@ -1,6 +1,7 @@
 # Browser slots
 
-**In development, and not usable yet.** This page is for people who work on RAA or review it. What there is today, and its
+**In development: no session runs in a slot yet**, and there is no setting that changes this. The launcher is in the
+repository, but not in the image. This page is for people who work on RAA or review it. What there is today, and its
 limits, is in the [architecture](architecture.md) and in [security](security.md).
 
 Today the browsers, the gateway and the daemon are processes of one container with one user. A page that takes over its
