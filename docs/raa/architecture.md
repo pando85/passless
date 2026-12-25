@@ -259,7 +259,7 @@ sequenceDiagram
     I-->>P: access token with the scope of the sync
     P->>P: seal the passkey for the daemon's key
     P->>X: PUT /sync/v1/passkeys/ID
-    X->>G: the same, plain HTTP
+    X->>G: the same, HTTP or HTTPS
     G->>G: check the token → user → profile, theirs alone
     G->>D: token, sealed passkey
     D->>D: open the seal, check the passkey
@@ -495,6 +495,8 @@ second TLS connection to the pod, and must be told to: [how](../../charts/passle
 
 - **What it protects:** tokens and pages, against whoever can read the network. A client that checks the certificate also knows
   that it talks to raa-gateway. It says nothing about the client: that is what the token is for.
+- **With the [sync](#passkeys-that-users-send) it matters more.** The passkeys in it are sealed, but whoever records this hop and later
+  gets the server's encryption key can open them. A recording of TLS stays closed, even to somebody who gets both keys later.
 - **What it does not:** the ingress or MCP gateway still sees everything, as it ends the first connection.
 - **A renewed certificate needs no restart,** so no session ends for it. raa-gateway looks at the files every 10 seconds
   ([details](../../tools/raa-gateway/README.md#https)).
@@ -511,7 +513,7 @@ host or the cluster can read all that the container can.
 | Passkeys, `pass` | A git clone on the volume, and its remote | GPG, for the recipients in `.gpg-id` | The owners of these GPG keys. **The container's own key is on the same volume**, see the next row |
 | GPG key and SSH deploy key, `pass` | The same volume, `/data/gnupg` and `/data/ssh` | The GPG key with its passphrase, if you gave it one. The SSH key not | Whoever has the volume or its backup: without a passphrase on the GPG key, they can open the passkeys |
 | Passkeys, Vault | One secret for each, `<prefix>/<user>/<site>:<credential ID>` | As with `local`, before they are sent | The daemon while the user's store is open. Vault's operators see users and sites |
-| Passkeys on their way from a [user's computer](sync.md#what-is-encrypted-where) | In each request | Sealed for the daemon with HPKE, inside TLS up to the proxy | The daemon. Whoever has the encryption key and a recording of the requests |
+| Passkeys on their way from a [user's computer](sync.md#what-is-encrypted-where) | In each request | Sealed for the daemon with HPKE, inside TLS up to the proxy, and [behind it if you turn that on](#tls-inside-the-cluster) | The daemon. Whoever has the encryption key and a recording of the requests |
 | Login of the sync | The user's computer, `~/.local/state/passless/sync/` | Not. Mode 0600 | The user's programs |
 | Encryption key | The container's environment, from a Secret or `.env` | Not | The daemon, and the container's user |
 | Private key of a passkey, opened | The daemon's memory, for one signature | Not. Kept out of swap and core dumps where the system allows it | The daemon |
