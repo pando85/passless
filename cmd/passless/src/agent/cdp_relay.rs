@@ -6,17 +6,20 @@
 //! (`cdp_filter.rs`, through [`session::ClientSession`]).
 //!
 //! - It serves **one client at a time**, and a second one is refused. A client gets a browser
-//!   session of its own (`Target.attachToBrowserTarget`), which is detached when it leaves; the
-//!   next client is served after the browser confirmed that, so it sees nothing of the last one.
+//!   session of its own (`Target.attachToBrowserTarget`), which is detached when it leaves, and the
+//!   browser contexts it created end with it. The next client is served after the browser confirmed
+//!   that. It finds the pages that the last one opened in the default context.
 //! - The endpoint has a **secret path**. A request with an `Origin` header comes from a web page
 //!   and is refused, and so is a process that does not belong to the principal session
 //!   ([`ClientCheck`]): the path is an argument of chrome-devtools-mcp, which other local processes
 //!   can read.
 //! - The daemon's own commands ([`DaemonChannel::call`]) run on the browser's root session with IDs
 //!   the filter keeps from agents, next to the client.
-//! - Everything is bounded: the size of a message, the queues in both directions (the side that
-//!   sends too fast is not read meanwhile), handshakes, and the time the browser and a client may
-//!   take. A message over the limit ends the client, or the relay if it is the browser's.
+//! - These are bounded: the size of a message and the memory it takes once it is parsed, the queues
+//!   in both directions (the side that sends too fast is not read meanwhile), handshakes, the checks
+//!   of processes a second, and the time the browser and a client may take. A message over the size
+//!   limit ends the client, or the relay if it is the browser's. One that would take too much memory
+//!   is refused, or dropped if it is the browser's.
 //! - Logs name methods at most, never a message, the path or a cookie.
 //!
 //! Clients connect to a listener of the relay's own, so they take no connection of the administrative
@@ -24,12 +27,12 @@
 //! like those of agents elsewhere (`capacity::descriptors_low`).
 //!
 //! One thread per relay does all the work, holds no lock of the daemon and waits in `poll`. It ends
-//! with the lease ([`CdpRelay`] is dropped) or with the browser; the daemon then launches a new
-//! browser on the next `EnsureBrowser`.
+//! with the lease ([`CdpRelay`] is dropped, or the lease's time is over) or with the browser; the
+//! daemon then launches a new browser on the next `EnsureBrowser`.
 
 mod session;
 
-use session::{ClientSession, parse};
+use session::{ClientSession, Parsed, parse_from_browser};
 
 use crate::agent::cdp_filter::{AGENT_ID_LIMIT, ExtensionCdpFilter};
 use crate::agent::sign::constant_time_eq;
@@ -41,9 +44,10 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response, ServerHandshake};
 use tungstenite::handshake::{HandshakeError, MidHandshake};
@@ -70,15 +74,20 @@ const BROWSER_TIMEOUT: Duration = Duration::from_secs(10);
 const MESSAGES_PER_TURN: usize = 64;
 /// How often the timeouts are checked.
 const TICK: Duration = Duration::from_millis(500);
+/// How many connections a second have their process checked: a check reads much of `/proc`. The
+/// others of the client's user wait; those of other users are refused before.
+const CHECKS_PER_SECOND: usize = 10;
 /// How many refused connections are logged.
 const MAX_LOGGED_REFUSALS: u32 = 20;
 
 /// The bounds of a relay.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// The largest message, in either direction. Screenshots, PDFs and response bodies are one
-    /// message each.
+    /// The largest message of the browser. Screenshots, PDFs and response bodies are one message
+    /// each.
     pub message: usize,
+    /// The largest message of the client. A file that it uploads is one message, in base64.
+    pub request: usize,
     /// A side is not read while more than this waits for the other one, and the client neither
     /// while more than this waits for itself.
     pub queue: usize,
@@ -92,6 +101,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             message: 64 * 1024 * 1024,
+            request: 16 * 1024 * 1024,
             queue: 4 * 1024 * 1024,
             stall: Duration::from_secs(30),
             pace: 256 * 1024,
@@ -124,6 +134,8 @@ pub struct BrowserPipes {
     pub from_browser: File,
     /// What was read and is not a whole message yet.
     pub unread: Vec<u8>,
+    /// What comes first is the rest of a message that nobody wants.
+    pub skip_first: bool,
     /// The filter that saw the traffic so far.
     pub filter: ExtensionCdpFilter,
 }
@@ -131,6 +143,8 @@ pub struct BrowserPipes {
 pub struct RelayOptions {
     /// Names the lease in logs.
     pub label: String,
+    /// Whether the connection belongs to a user that may be the client: quick, it comes first.
+    pub user_check: ClientCheck,
     pub client_check: ClientCheck,
     /// Called with the method of every request the filter refused, from the relay's thread.
     pub on_refused: Box<dyn Fn(&str) + Send>,
@@ -160,11 +174,25 @@ struct Shared {
     /// An eventfd that wakes the thread.
     wake: OwnedFd,
     stop: AtomicBool,
+    /// When the relay ends by itself. Held for a moment, and nothing is locked under it.
+    deadline: Mutex<Option<Instant>>,
     ended: AtomicBool,
     suspended: AtomicBool,
 }
 
 impl Shared {
+    fn deadline(&self) -> Option<Instant> {
+        *self.deadline.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the relay has to end: nothing may reach the browser any more.
+    fn is_over(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+            || self
+                .deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     fn wake(&self) {
         let one = 1u64.to_ne_bytes();
         // A full counter already wakes the thread.
@@ -191,13 +219,17 @@ pub struct DaemonChannel {
 
 impl DaemonChannel {
     /// The `result` of one command on the browser's root session. An error never carries the
-    /// browser's message, which may hold what the page or a cookie says.
+    /// browser's message, which may hold what the page or a cookie says. Refused like the client's
+    /// requests while the relay is suspended.
     pub fn call(
         &self,
         method: &'static str,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        if self.shared.suspended.load(Ordering::Acquire) {
+            return Err(session::SUSPENDED.to_string());
+        }
         let gone = || format!("the managed browser did not answer {method}");
         let (answer, answered) = mpsc::channel();
         self.commands
@@ -240,6 +272,7 @@ impl CdpRelay {
             // SAFETY: a new descriptor that nothing else owns.
             wake: unsafe { OwnedFd::from_raw_fd(wake) },
             stop: AtomicBool::new(false),
+            deadline: Mutex::new(None),
             ended: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
         });
@@ -262,11 +295,15 @@ impl CdpRelay {
             from_browser: pipes.from_browser,
             outgoing: VecDeque::new(),
             incoming: pipes.unread,
+            skipping: pipes.skip_first,
             scanned: 0,
             filter: pipes.filter,
             handshakes: Vec::new(),
             knocked: false,
             accept_from: Instant::now(),
+            unchecked: None,
+            check_from: Instant::now(),
+            checks: VecDeque::new(),
             taken: Arc::new(AtomicBool::new(false)),
             client: Client::None,
             logged_refusals: 0,
@@ -300,8 +337,48 @@ impl CdpRelay {
             .store(suspended, Ordering::Release);
     }
 
+    /// End the relay at `deadline` at the latest, whoever is there to do it.
+    pub fn set_deadline(&self, deadline: Instant) {
+        let shared = &self.channel.shared;
+        *shared
+            .deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(deadline);
+        shared.wake();
+    }
+
     pub fn channel(&self) -> DaemonChannel {
         self.channel.clone()
+    }
+
+    /// End the relay, without waiting for it.
+    pub fn end(self) -> EndingRelay {
+        EndingRelay(Arc::clone(&self.channel.shared))
+    }
+}
+
+/// A relay that was told to end.
+#[derive(Clone)]
+pub struct EndingRelay(Arc<Shared>);
+
+impl fmt::Debug for EndingRelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EndingRelay")
+    }
+}
+
+impl EndingRelay {
+    /// Wait until the relay writes nothing more to its browser. `false`: it still may at `until`.
+    pub fn wait(&self, until: Instant) -> bool {
+        loop {
+            if self.0.ended.load(Ordering::Acquire) {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 
@@ -321,9 +398,13 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Write what `queue` holds until `sink` takes no more.
-fn write_queue(queue: &mut VecDeque<u8>, sink: &mut impl Write) -> io::Result<()> {
-    while !queue.is_empty() {
+/// Write what `queue` holds until `sink` takes no more or it `is_over`.
+fn write_queue(
+    queue: &mut VecDeque<u8>,
+    sink: &mut impl Write,
+    is_over: impl Fn() -> bool,
+) -> io::Result<()> {
+    while !queue.is_empty() && !is_over() {
         let written = match sink.write(queue.as_slices().0) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
             Ok(written) => written,
@@ -378,7 +459,7 @@ impl Write for Connection {
     /// Write what the socket takes now. The rest stays in the queue and is no error.
     fn flush(&mut self) -> io::Result<()> {
         let end = self.end();
-        let result = write_queue(&mut self.queue, &mut self.socket);
+        let result = write_queue(&mut self.queue, &mut self.socket, || false);
         self.taken = end - self.queue.len() as u64;
         match result {
             Err(e) if e.kind() != ErrorKind::WouldBlock => Err(e),
@@ -465,12 +546,19 @@ struct Relay {
     incoming: Vec<u8>,
     /// How much of `incoming` is known to hold no end of a message.
     scanned: usize,
+    /// What comes up to the end of a message is dropped.
+    skipping: bool,
     /// The filter for the next client.
     filter: ExtensionCdpFilter,
     handshakes: Vec<Handshake>,
     /// A connection waits to be accepted.
     knocked: bool,
     accept_from: Instant,
+    /// A connection whose process is checked at `check_from`.
+    unchecked: Option<(TcpStream, SocketAddr)>,
+    check_from: Instant,
+    /// When the processes of the latest connections were checked.
+    checks: VecDeque<Instant>,
     /// Someone is the client, or is becoming it.
     taken: Arc<AtomicBool>,
     client: Client,
@@ -485,7 +573,7 @@ impl Relay {
         let label = self.options.label.clone();
         self.tidy();
         let end = loop {
-            if self.shared.stop.load(Ordering::Acquire) {
+            if self.shared.is_over() {
                 break None;
             }
             if let Err(reason) = self.turn() {
@@ -548,7 +636,7 @@ impl Relay {
             Client::Open(client) => {
                 client.queued() < self.options.limits.queue
                     && client.session.waiting() < session::MAX_WAITING
-                    && client.session.waiting_bytes() + self.outgoing.len()
+                    && client.session.waiting_memory() + self.outgoing.len()
                         < self.options.limits.queue
             }
             _ => false,
@@ -561,7 +649,15 @@ impl Relay {
     }
 
     fn wait(&mut self) -> Result<(), End> {
+        let now = Instant::now();
         let mut timeout = TICK;
+        let check = self.unchecked.as_ref().map(|_| self.check_from);
+        for next in [self.shared.deadline(), Some(self.accept_from), check] {
+            if let Some(next) = next.filter(|next| *next > now) {
+                // Rounded up: `poll` counts milliseconds.
+                timeout = timeout.min(next - now + Duration::from_millis(1));
+            }
+        }
         let entry = |fd: RawFd, events: libc::c_short| libc::pollfd {
             fd,
             events,
@@ -731,14 +827,33 @@ impl Relay {
             let message = parse_bytes(&self.incoming[start..end]);
             start = end + 1;
             self.scanned = start;
-            match message {
-                Some(message) => self.browser_message(message)?,
-                // Never relay what the filter could not read.
-                None => log::warn!(
-                    "{}: dropped a CDP message of the browser that is not JSON",
-                    self.options.label
-                ),
+            if std::mem::take(&mut self.skipping) {
+                continue;
             }
+            // Never relay what the filter could not read.
+            let dropped = match message {
+                Parsed::Message(message, _) => {
+                    self.browser_message(message, None)?;
+                    continue;
+                }
+                Parsed::LargeAnswer(answer, result) => {
+                    self.browser_message(answer, Some(&result))?;
+                    continue;
+                }
+                // Who asked learns that there is no answer.
+                Parsed::TooComplex(mut message) if message.get("id").is_some() => {
+                    let error = "the answer has too many parts for the CDP relay";
+                    message["error"] = json!({"code": -32000, "message": error});
+                    self.browser_message(message, None)?;
+                    "has too many parts"
+                }
+                Parsed::TooComplex(_) => "has too many parts",
+                Parsed::NotJson => "is not JSON",
+            };
+            log::warn!(
+                "{}: dropped a CDP message of the browser that {dropped}",
+                self.options.label
+            );
         }
         self.incoming.drain(..start);
         self.scanned = self.incoming.len();
@@ -751,7 +866,8 @@ impl Relay {
         Ok(())
     }
 
-    fn browser_message(&mut self, message: Value) -> Result<(), End> {
+    /// `result` is what `message` has besides, if it is a [`Parsed::LargeAnswer`].
+    fn browser_message(&mut self, message: Value, result: Option<&RawValue>) -> Result<(), End> {
         let id = message.get("id").and_then(Value::as_u64);
         if let Some(call) = id.and_then(|id| self.daemon_calls.remove(&id)) {
             return self.daemon_answer(call, message);
@@ -769,13 +885,18 @@ impl Relay {
             return Ok(());
         }
         client.session.suspended = self.shared.suspended.load(Ordering::Acquire);
-        client.session.browser_message(message, Instant::now());
+        let now = Instant::now();
+        match result {
+            Some(result) => client.session.large_answer(message, result, now),
+            None => client.session.browser_message(message, now),
+        }
         self.collect();
         Ok(())
     }
 
     fn write_browser(&mut self) -> Result<(), End> {
-        match write_queue(&mut self.outgoing, &mut self.to_browser) {
+        let is_over = || self.shared.is_over();
+        match write_queue(&mut self.outgoing, &mut self.to_browser, is_over) {
             Err(e) if e.kind() != ErrorKind::WouldBlock => {
                 Err(format!("write to the browser: {e}"))
             }
@@ -808,7 +929,7 @@ impl Relay {
 
     fn read_client(&mut self) {
         for _ in 0..MESSAGES_PER_TURN {
-            if !self.may_read_client() {
+            if self.shared.is_over() || !self.may_read_client() {
                 return;
             }
             let Client::Open(client) = &mut self.client else {
@@ -892,13 +1013,14 @@ impl Relay {
     // -- New connections ------------------------------------------------------------------------
 
     fn may_accept(&self) -> bool {
-        self.handshakes.iter().filter(|h| !h.stranger).count() < MAX_HANDSHAKES
+        self.unchecked.is_none()
+            && self.handshakes.iter().filter(|h| !h.stranger).count() < MAX_HANDSHAKES
             && Instant::now() >= self.accept_from
     }
 
-    /// Take one connection. Its process is checked before anything is read, so that another one
-    /// cannot keep the client out by saying nothing. One a turn: the check reads `/proc`, and the
-    /// messages of the client go on in between.
+    /// Take one connection. Its user and its process are checked before anything is read, so that
+    /// another one cannot keep the client out by saying nothing. One a turn: the check reads `/proc`,
+    /// and the messages of the client go on in between.
     fn accept(&mut self) {
         if std::mem::take(&mut self.knocked) {
             if (self.options.descriptors_low)() {
@@ -914,33 +1036,51 @@ impl Relay {
                 return;
             }
             let _ = socket.set_nodelay(true);
-            let checked = (self.options.client_check)(peer, self.address);
-            let stranger = checked.is_err();
-            if stranger
-                && self.handshakes.iter().filter(|h| h.stranger).count() >= MAX_STRANGERS
-                && let Some(oldest) = self.handshakes.iter().position(|h| h.stranger)
-            {
-                self.handshakes.remove(oldest);
+            match (self.options.user_check)(peer, self.address) {
+                Ok(()) => self.unchecked = Some((socket, peer)),
+                Err(why) => self.start_handshake(socket, Err(why)),
             }
-            let admitted = Arc::new(AtomicBool::new(false));
-            let admission = admission(
-                checked,
-                Arc::clone(&self.path),
-                Arc::clone(&self.taken),
-                Arc::clone(&admitted),
-            );
-            let limit = self.options.limits.message;
-            let config = WebSocketConfig::default()
-                .max_message_size(Some(limit))
-                .max_frame_size(Some(limit));
-            self.handshakes.push(Handshake {
-                fd: socket.as_raw_fd(),
-                state: ServerHandshake::start(Connection::new(socket), admission, Some(config)),
-                since: Instant::now(),
-                admitted,
-                stranger,
-            });
         }
+        if Instant::now() >= self.check_from
+            && let Some((socket, peer)) = self.unchecked.take()
+        {
+            self.checks.push_back(Instant::now());
+            if self.checks.len() >= CHECKS_PER_SECOND
+                && let Some(first) = self.checks.pop_front()
+            {
+                self.check_from = first + Duration::from_secs(1);
+            }
+            let checked = (self.options.client_check)(peer, self.address);
+            self.start_handshake(socket, checked);
+        }
+    }
+
+    fn start_handshake(&mut self, socket: TcpStream, checked: Result<(), String>) {
+        let stranger = checked.is_err();
+        if stranger
+            && self.handshakes.iter().filter(|h| h.stranger).count() >= MAX_STRANGERS
+            && let Some(oldest) = self.handshakes.iter().position(|h| h.stranger)
+        {
+            self.handshakes.remove(oldest);
+        }
+        let admitted = Arc::new(AtomicBool::new(false));
+        let admission = admission(
+            checked,
+            Arc::clone(&self.path),
+            Arc::clone(&self.taken),
+            Arc::clone(&admitted),
+        );
+        let limit = self.options.limits.request;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(limit))
+            .max_frame_size(Some(limit));
+        self.handshakes.push(Handshake {
+            fd: socket.as_raw_fd(),
+            state: ServerHandshake::start(Connection::new(socket), admission, Some(config)),
+            since: Instant::now(),
+            admitted,
+            stranger,
+        });
     }
 
     fn shake_hands(&mut self) {
@@ -1043,8 +1183,11 @@ impl Relay {
     }
 }
 
-fn parse_bytes(bytes: &[u8]) -> Option<Value> {
-    parse(std::str::from_utf8(bytes).ok()?)
+fn parse_bytes(bytes: &[u8]) -> Parsed {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => parse_from_browser(text),
+        Err(_) => Parsed::NotJson,
+    }
 }
 
 /// The checks of a WebSocket handshake, in this order: the secret path, no `Origin`, the process at

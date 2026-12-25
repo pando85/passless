@@ -362,7 +362,9 @@ daemon serves the browser to them through a relay on a loopback port, with a sec
 - What the filter refuses, such as the Passless extension or `chrome:` pages, fails in the MCP server
   with an error and is audited. That includes `newCDPSession` in code for Playwright MCP's
   `browser_run_code_unsafe`, because the filter allows no second session with the browser itself.
-- One message may have at most 64 MiB, which bounds a screenshot, a PDF or a trace.
+- One answer may have at most 64 MiB, which bounds a screenshot, a PDF or a trace. One request may
+  have at most 16 MiB, which bounds a file that Playwright uploads to about 12 MB.
+- A browser context that the MCP server creates is closed when it disconnects.
 - `passless_scrape` reads the cookies through the daemon, with the site list of the daemon's
   configuration and at most about 15 KiB of cookies for a page. Each time is an audit record
   (`browser_cookies.read`, with the site and never a cookie).

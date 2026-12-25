@@ -11,6 +11,13 @@ fn session() -> ClientSession {
     ClientSession::new(ROOT.to_string(), ExtensionCdpFilter::new(EXTENSION))
 }
 
+fn read_json(text: &str) -> Option<Value> {
+    match parse(text, usize::MAX) {
+        Parsed::Message(message, _) => Some(message),
+        _ => None,
+    }
+}
+
 fn info(target: &str) -> Value {
     let (kind, url) = match target {
         "W" => (
@@ -28,12 +35,18 @@ fn info(target: &str) -> Value {
 
 fn sent(session: &mut ClientSession) -> Vec<Value> {
     let messages = std::mem::take(&mut session.output.browser);
-    messages.iter().map(|text| parse(text).unwrap()).collect()
+    messages
+        .iter()
+        .map(|text| read_json(text).unwrap())
+        .collect()
 }
 
 fn received(session: &mut ClientSession) -> Vec<Value> {
     let messages = std::mem::take(&mut session.output.client);
-    messages.iter().map(|text| parse(text).unwrap()).collect()
+    messages
+        .iter()
+        .map(|text| read_json(text).unwrap())
+        .collect()
 }
 
 fn ask(session: &mut ClientSession, request: Value) {
@@ -145,7 +158,7 @@ fn requests_wait_for_their_targets_and_keep_their_order() {
         .map(|m| m["id"].as_u64().unwrap())
         .collect();
     assert_eq!(ids, [1, 2]);
-    assert_eq!((s.waiting(), s.waiting_bytes()), (0, 0));
+    assert_eq!((s.waiting(), s.waiting_memory()), (0, 0));
 }
 
 #[test]
@@ -162,6 +175,24 @@ fn a_hostile_or_unknown_target_refuses_the_request() {
         assert!(sent(&mut s).is_empty(), "{target}");
         assert_eq!(received(&mut s)[0]["error"]["message"], TARGET_DENIED);
         assert_eq!(s.output.refused, ["Target.attachToTarget"]);
+    }
+    // Nor does the browser know every target, or say what it is.
+    for answer in [
+        json!({"error": {"code": -32602, "message": "No target with given id found"}}),
+        json!({"result": {}}),
+    ] {
+        let mut s = session();
+        attach_page(&mut s);
+        ask(
+            &mut s,
+            json!({"id": 1, "method": "Page.reload", "sessionId": "S"}),
+        );
+        let mut answer = answer.clone();
+        answer["id"] = sent(&mut s)[0]["id"].clone();
+        answer["sessionId"] = json!(ROOT);
+        tell(&mut s, answer.clone());
+        assert!(sent(&mut s).is_empty(), "{answer}");
+        assert_eq!(received(&mut s)[0]["error"]["message"], NO_TARGET);
     }
     // Without an answer in time the request is refused, and what waited behind it goes on.
     let mut s = session();
@@ -389,7 +420,7 @@ fn a_page_that_turns_internal_leaves_no_request_without_an_answer() {
     });
     assert_eq!(answers, expected);
     assert!(s.in_flight.is_empty());
-    assert_eq!((s.waiting(), s.waiting_bytes()), (0, 0));
+    assert_eq!((s.waiting(), s.waiting_memory()), (0, 0));
 }
 
 #[test]
@@ -411,7 +442,66 @@ fn the_id_of_a_request_whose_page_closed_can_be_used_again() {
     tell(&mut s, json!({"id": 1, "result": {}, "sessionId": ROOT}));
     // The client knows that the page closed, so the first request needs no answer.
     assert_eq!(received(&mut s), [closed, json!({"id": 1, "result": {}})]);
-    assert_eq!((s.waiting(), s.waiting_bytes()), (0, 0));
+    assert_eq!((s.waiting(), s.waiting_memory()), (0, 0));
+}
+
+#[test]
+fn a_message_that_would_take_too_much_memory_is_not_read() {
+    let parts = |count: usize| format!("[{}0]", r#"{"":0},"#.repeat(count));
+    // Text alone counts once.
+    let text = format!("\"{}\"", "[{,".repeat(1000));
+    assert_eq!(measure(&text), (0, text.len() + 32));
+    assert!(measure(&parts(1000)).1 > 600 * 1000);
+
+    let mut s = session();
+    let many = parts(MAX_REQUEST_MEMORY / 600);
+    let request = |params: &str| {
+        format!(r#"{{"params":{params},"id":7,"method":"Runtime.evaluate","other":1}}"#)
+    };
+    s.client_message(&request(&many), Instant::now());
+    assert!(sent(&mut s).is_empty());
+    let refused = received(&mut s).remove(0);
+    assert_eq!(refused["id"], 7);
+    assert_eq!(refused["error"]["message"], TOO_COMPLEX);
+    assert_eq!(s.output.refused, ["Runtime.evaluate"]);
+    // The ID is free, and the same as a string is no more than its text.
+    s.client_message(&request(&json!(many).to_string()), Instant::now());
+    assert_eq!(sent(&mut s)[0]["id"], 7);
+}
+
+#[test]
+fn waiting_requests_count_with_the_memory_they_take() {
+    let mut s = session();
+    attach_page(&mut s);
+    let params = vec![json!({"": 0}); 1000];
+    let request = json!({"id": 1, "method": "Runtime.evaluate", "sessionId": "S",
+                         "params": {"arguments": params}});
+    ask(&mut s, request);
+    let lookups = sent(&mut s);
+    assert!(s.waiting_memory() > 600 * 1000, "{}", s.waiting_memory());
+    answer_lookups(&mut s, &lookups);
+    assert_eq!((sent(&mut s).len(), s.waiting_memory()), (1, 0));
+}
+
+#[test]
+fn a_browser_context_ends_with_the_session_of_its_client() {
+    let mut s = session();
+    for (id, params) in [
+        json!({"id": 1}),
+        json!({"id": 1, "params": {}}),
+        json!({"id": 1, "params": {"disposeOnDetach": false, "proxyServer": "p"}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = params;
+        request["id"] = json!(id + 1);
+        request["method"] = json!("Target.createBrowserContext");
+        ask(&mut s, request);
+        let forwarded = sent(&mut s).remove(0);
+        assert_eq!(forwarded["params"]["disposeOnDetach"], true, "{forwarded}");
+        assert_eq!(forwarded["sessionId"], ROOT);
+    }
 }
 
 #[test]
@@ -431,7 +521,7 @@ fn a_refusal_is_small_whatever_was_sent() {
         let answers = std::mem::take(&mut s.output.client);
         assert_eq!(answers.len(), 1);
         assert!(answers[0].len() < 1024, "{} bytes", answers[0].len());
-        assert!(parse(&answers[0]).unwrap()["error"].is_object());
+        assert!(read_json(&answers[0]).unwrap()["error"].is_object());
     }
     // A session the client knows is named, and any other answered as the browser would.
     let refused = |s: &mut ClientSession, on: &str| {
@@ -498,10 +588,10 @@ fn half_a_surrogate_pair_does_not_hide_a_message() {
         (r#""\\ud800\ud800""#, "\\ud800\u{fffd}"),
         (r#""\ud800\ud800\udc00""#, "\u{fffd}\u{10000}"),
     ] {
-        assert_eq!(parse(raw), Some(json!(text)), "{raw}");
+        assert_eq!(read_json(raw), Some(json!(text)), "{raw}");
     }
-    assert_eq!(parse(r#"{"a":"\ud800""#), None);
-    assert_eq!(parse("{} {}"), None);
+    assert_eq!(read_json(r#"{"a":"\ud800""#), None);
+    assert_eq!(read_json("{} {}"), None);
     // The filter sees the text the browser gets.
     let mut s = session();
     s.client_message(
@@ -525,10 +615,10 @@ fn half_a_surrogate_pair_does_not_hide_a_message() {
 fn deep_messages_are_read_up_to_a_limit() {
     let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
     // Deeper than what serde_json reads by itself, and what Chromium writes.
-    assert!(parse(&nested(300)).is_some());
-    assert!(parse(&nested(MAX_DEPTH)).is_some());
-    assert!(parse(&nested(MAX_DEPTH + 1)).is_none());
-    assert_eq!(depth(r#"{"a":"[[[[\"[["}"#), 1);
+    assert!(read_json(&nested(300)).is_some());
+    assert!(read_json(&nested(MAX_DEPTH)).is_some());
+    assert!(read_json(&nested(MAX_DEPTH + 1)).is_none());
+    assert_eq!(measure(r#"{"a":"[[[[\"[["}"#).0, 1);
 }
 
 /// A small random generator: the runs are the same every time.

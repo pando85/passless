@@ -8,12 +8,16 @@
 //! behind, never mix with this client's messages.
 
 use crate::agent::cdp_filter::{
-    ExtensionCdpFilter, Inspected, RequestVerdict, SESSION_DENIED, TARGET_DENIED,
+    ExtensionCdpFilter, Inspected, LookedUp, NO_TARGET, RequestVerdict, SESSION_DENIED,
+    TARGET_DENIED,
 };
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 /// How many requests may wait for the lookup of their targets. The relay reads no more of the
@@ -24,6 +28,10 @@ pub(super) const MAX_WAITING: usize = 256;
 const MAX_IN_FLIGHT: usize = 4096;
 /// How long a target's lookup may take before the request that needs it is refused.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How much memory a message may take once it is parsed ([`measure`]). An answer over it, such as the
+/// accessibility tree of a large page, is passed on as it is.
+const MAX_REQUEST_MEMORY: usize = 32 * 1024 * 1024;
+pub(super) const MAX_EVENT_MEMORY: usize = 128 * 1024 * 1024;
 /// How deep a message may be nested. Chromium itself stops at 300.
 const MAX_DEPTH: usize = 512;
 /// The longest reason in a refusal: it may quote a name the client sent.
@@ -33,18 +41,20 @@ const SESSION_NOT_FOUND: i64 = -32001;
 /// The longest method name in a log or an audit record.
 const MAX_METHOD_CHARS: usize = 64;
 
-const SUSPENDED: &str = "the browser's WebAuthn interception is degraded: its passless extension \
+pub(super) const SUSPENDED: &str = "the browser's WebAuthn interception is degraded: its passless extension \
      worker is not attached, so the browser takes no commands until it is";
 const LOOKUP_LATE: &str = "the target could not be checked in time";
+const TOO_COMPLEX: &str = "the request has too many parts for the CDP relay";
 
 /// A request that waits until the browser said what its targets are.
 #[derive(Debug)]
 struct Waiting {
     request: Value,
-    bytes: usize,
+    memory: usize,
     /// The lookups not answered yet, by their ID.
     lookups: Vec<u64>,
-    hostile: bool,
+    /// Why it is not forwarded, once a lookup said so.
+    refused: Option<&'static str>,
     since: Instant,
 }
 
@@ -73,7 +83,7 @@ pub(super) struct ClientSession {
     /// Checked requests in the order they came. Only the first one is forwarded, so the browser
     /// gets them in that order.
     waiting: VecDeque<Waiting>,
-    waiting_bytes: usize,
+    waiting_memory: usize,
     /// The filter's lookups that wait for an answer: their target, by ID.
     lookups: HashMap<u64, String>,
     /// The client's requests without an answer: their session by their ID (`None`: the root one).
@@ -89,7 +99,7 @@ impl ClientSession {
             session,
             filter,
             waiting: VecDeque::new(),
-            waiting_bytes: 0,
+            waiting_memory: 0,
             lookups: HashMap::new(),
             in_flight: HashMap::new(),
             suspended: false,
@@ -105,19 +115,26 @@ impl ClientSession {
         self.waiting.len()
     }
 
-    pub fn waiting_bytes(&self) -> usize {
-        self.waiting_bytes
+    pub fn waiting_memory(&self) -> usize {
+        self.waiting_memory
     }
 
     /// A message of the client. A request the filter refuses is answered with an error; nothing of
     /// a message that cannot be read reaches the browser.
     pub fn client_message(&mut self, text: &str, now: Instant) {
-        let Some(Value::Object(mut message)) = parse(text) else {
-            self.output.client.push(
-                json!({"error": {"code": -32700, "message": "the message is not a JSON object"}})
-                    .to_string(),
-            );
-            return;
+        let (mut message, memory) = match parse(text, MAX_REQUEST_MEMORY) {
+            Parsed::Message(Value::Object(message), memory) => (message, memory),
+            // Only a message of the browser is a large answer.
+            Parsed::TooComplex(request) | Parsed::LargeAnswer(request, _) => {
+                return self.refuse(&request, TOO_COMPLEX);
+            }
+            Parsed::Message(..) | Parsed::NotJson => {
+                let error = json!({"code": -32700, "message": "the message is not a JSON object"});
+                self.output
+                    .client
+                    .push(json!({ "error": error }).to_string());
+                return;
+            }
         };
         // Only what CDP knows goes on.
         let mut request = Map::new();
@@ -126,14 +143,26 @@ impl ClientSession {
                 request.insert(key.to_string(), value);
             }
         }
-        let request = Value::Object(request);
-        if let Err(reason) = self.admit(&request, text.len(), now) {
-            self.refuse(&request, &reason);
+        let mut request = Value::Object(request);
+        dispose_context_on_detach(&mut request);
+        match self.admit(&request) {
+            Ok(lookups) => {
+                self.waiting_memory += memory;
+                self.waiting.push_back(Waiting {
+                    request,
+                    memory,
+                    lookups,
+                    refused: None,
+                    since: now,
+                });
+            }
+            Err(reason) => self.refuse(&request, &reason),
         }
         self.forward_ready(now);
     }
 
-    fn admit(&mut self, request: &Value, bytes: usize, now: Instant) -> Result<(), String> {
+    /// Check `request` and ask the browser what its targets are: the IDs of these lookups.
+    fn admit(&mut self, request: &Value) -> Result<Vec<u64>, String> {
         if !request.get("method").is_some_and(Value::is_string) {
             return Err("the request has no method".to_string());
         }
@@ -163,15 +192,7 @@ impl ClientSession {
             lookups.push(lookup);
             self.send_to_browser(&command);
         }
-        self.waiting_bytes += bytes;
-        self.waiting.push_back(Waiting {
-            request: request.clone(),
-            bytes,
-            lookups,
-            hostile: false,
-            since: now,
-        });
-        Ok(())
+        Ok(lookups)
     }
 
     /// Forward the requests whose targets are known, in order, and refuse those that waited too
@@ -185,9 +206,9 @@ impl ClientSession {
             let Some(ready) = self.waiting.pop_front() else {
                 break;
             };
-            self.waiting_bytes -= ready.bytes;
-            let verdict = if ready.hostile {
-                Err(TARGET_DENIED)
+            self.waiting_memory -= ready.memory;
+            let verdict = if let Some(reason) = ready.refused {
+                Err(reason)
             } else if !ready.lookups.is_empty() {
                 Err(LOOKUP_LATE)
             } else if self.suspended {
@@ -212,14 +233,30 @@ impl ClientSession {
 
     /// A message of the browser that is not an answer to one of the relay's own commands. What does
     /// not belong to this client is dropped.
-    pub fn browser_message(&mut self, mut message: Value, now: Instant) {
+    pub fn browser_message(&mut self, message: Value, now: Instant) {
+        self.message_of_browser(message, None, now);
+    }
+
+    /// A large answer ([`Parsed::LargeAnswer`]) comes from the browser.
+    pub fn large_answer(&mut self, answer: Value, result: &RawValue, now: Instant) {
+        self.message_of_browser(answer, Some(result), now);
+    }
+
+    /// `result` is what `message` has besides, if it was not parsed.
+    fn message_of_browser(&mut self, mut message: Value, result: Option<&RawValue>, now: Instant) {
         let id = message.get("id").and_then(Value::as_u64);
         if let Some(target) = id.and_then(|id| self.lookups.remove(&id)) {
-            let hostile = self.filter.lookup_result(&target, &message);
+            let refused = match self.filter.lookup_result(&target, &message) {
+                LookedUp::WebContent => None,
+                LookedUp::Hostile => Some(TARGET_DENIED),
+                LookedUp::Unknown => Some(NO_TARGET),
+            };
             for waiting in &mut self.waiting {
                 let before = waiting.lookups.len();
                 waiting.lookups.retain(|lookup| Some(*lookup) != id);
-                waiting.hostile |= hostile && waiting.lookups.len() != before;
+                if waiting.lookups.len() != before {
+                    waiting.refused = waiting.refused.or(refused);
+                }
             }
         } else if self.is_mine(id, &mut message) {
             let ends_sessions = matches!(
@@ -228,7 +265,14 @@ impl ClientSession {
             );
             let hidden = self.filter.inspect(&mut message) == Inspected::Drop;
             if !hidden {
-                self.output.client.push(message.to_string());
+                let mut text = message.to_string();
+                if let Some(result) = result {
+                    text.pop();
+                    text += ",\"result\":";
+                    text += result.get();
+                    text.push('}');
+                }
+                self.output.client.push(text);
             }
             if ends_sessions {
                 self.end_requests(hidden);
@@ -257,7 +301,7 @@ impl ClientSession {
                 .position(|waiting| waiting.id() == Some(id))
                 .and_then(|index| self.waiting.remove(index));
             if let Some(waiting) = &waiting {
-                self.waiting_bytes -= waiting.bytes;
+                self.waiting_memory -= waiting.memory;
             }
             match waiting {
                 _ if !hidden => {}
@@ -333,7 +377,7 @@ impl ClientSession {
 
     /// A command of the filter's own.
     fn send_to_browser(&mut self, command: &str) {
-        if let Some(command) = parse(command) {
+        if let Ok(command) = serde_json::from_str(command) {
             self.send_value_to_browser(command);
         }
     }
@@ -345,6 +389,20 @@ impl ClientSession {
                 .or_insert_with(|| Value::String(self.session.clone()));
         }
         self.output.browser.push(command.to_string());
+    }
+}
+
+/// A browser context the client creates ends with its session. Otherwise Chromium keeps it, with its
+/// pages and cookies, and the next client would find it.
+fn dispose_context_on_detach(request: &mut Value) {
+    if request.get("method").and_then(Value::as_str) == Some("Target.createBrowserContext")
+        && let Some(request) = request.as_object_mut()
+        && let Some(params) = request
+            .entry("params")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+    {
+        params.insert("disposeOnDetach".to_string(), Value::Bool(true));
     }
 }
 
@@ -364,12 +422,66 @@ fn method_for_log(request: &Value) -> String {
         .to_string()
 }
 
-/// A CDP message as JSON. Chromium and JavaScript write half of a surrogate pair as an escape
-/// (`\ud800`), which is no text: it becomes U+FFFD, so that a page cannot make the message that
-/// carries it disappear.
-pub(super) fn parse(text: &str) -> Option<Value> {
-    if depth(text) > MAX_DEPTH {
+/// What [`parse`] makes of a CDP message.
+#[derive(Debug)]
+pub(super) enum Parsed {
+    /// The message and how much memory it takes.
+    Message(Value, usize),
+    /// An answer that would take too much memory: what identifies it, and its result as the browser
+    /// wrote it. The result names no target and no session at its top, where the filter looks.
+    LargeAnswer(Value, Box<RawValue>),
+    /// It would take too much memory: only its `id`, `method` and `sessionId`, to answer it.
+    TooComplex(Value),
+    NotJson,
+}
+
+/// A message of the browser. An answer has what the client asked for, so it may be large.
+pub(super) fn parse_from_browser(text: &str) -> Parsed {
+    match parse(text, MAX_EVENT_MEMORY) {
+        Parsed::TooComplex(message) if message.get("id").is_some() => match opaque_result(text) {
+            Some(result) => Parsed::LargeAnswer(message, result.to_owned()),
+            None => Parsed::TooComplex(message),
+        },
+        parsed => parsed,
+    }
+}
+
+/// The result of the answer `text`, unless it has something that the filter must see.
+fn opaque_result(text: &str) -> Option<&RawValue> {
+    #[derive(Deserialize)]
+    struct Answer<'a> {
+        #[serde(borrow)]
+        result: &'a RawValue,
+        error: Option<IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Seen {
+        session_id: Option<IgnoredAny>,
+        target_info: Option<IgnoredAny>,
+        target_infos: Option<IgnoredAny>,
+    }
+    let answer: Answer = serde_json::from_str(text).ok()?;
+    let result = answer.result.get();
+    if answer.error.is_some() || !result.starts_with('{') {
         return None;
+    }
+    let seen: Seen = serde_json::from_str(result).ok()?;
+    let is_opaque =
+        seen.session_id.is_none() && seen.target_info.is_none() && seen.target_infos.is_none();
+    is_opaque.then_some(answer.result)
+}
+
+/// A CDP message as JSON that takes at most `most` bytes. Chromium and JavaScript write half of a
+/// surrogate pair as an escape (`\ud800`), which is no text: it becomes U+FFFD, so that a page cannot
+/// make the message that carries it disappear.
+fn parse(text: &str, most: usize) -> Parsed {
+    let (depth, memory) = measure(text);
+    if depth > MAX_DEPTH {
+        return Parsed::NotJson;
+    }
+    if memory > most {
+        return Parsed::TooComplex(envelope(text));
     }
     let read = |text: &str| {
         let mut reader = serde_json::Deserializer::from_str(text);
@@ -378,12 +490,48 @@ pub(super) fn parse(text: &str) -> Option<Value> {
         reader.end().ok()?;
         Some(value)
     };
-    read(text).or_else(|| read(&replace_lone_surrogates(text)?))
+    read(text)
+        .or_else(|| read(&replace_lone_surrogates(text)?))
+        .map_or(Parsed::NotJson, |message| Parsed::Message(message, memory))
 }
 
-/// How deep the arrays and objects of `text` are nested.
-fn depth(text: &str) -> usize {
-    let (mut depth, mut deepest) = (0usize, 0usize);
+/// What identifies the message `text`, read without the rest of it.
+fn envelope(text: &str) -> Value {
+    #[derive(Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Envelope {
+        id: Option<u64>,
+        method: Option<String>,
+        session_id: Option<String>,
+    }
+    let envelope: Envelope = serde_json::from_str(text).unwrap_or_default();
+    let mut message = Map::new();
+    let mut insert = |key: &str, value: Option<Value>| {
+        if let Some(value) = value {
+            message.insert(key.to_string(), value);
+        }
+    };
+    insert("id", envelope.id.map(Value::from));
+    insert("method", envelope.method.map(Value::from));
+    insert("sessionId", envelope.session_id.map(Value::from));
+    Value::Object(message)
+}
+
+/// How deep the arrays and objects of `text` are nested, up to one more than [`MAX_DEPTH`], and
+/// about how much memory its [`Value`] takes at most.
+fn measure(text: &str) -> (usize, usize) {
+    /// A map allocates a node for 11 entries, and later ones may be half full. A list allocates 4
+    /// items and then doubles.
+    const FIRST_ENTRIES: usize = 640;
+    const NEXT_ENTRY: usize = 128;
+    const FIRST_ITEMS: usize = 4 * size_of::<Value>();
+    const NEXT_ITEM: usize = 2 * size_of::<Value>();
+    /// The allocation of a string, besides its text.
+    const STRING: usize = 32;
+    let mut memory = text.len();
+    // Whether each value around this place is an object.
+    let mut around = Vec::new();
+    let mut deepest = 0usize;
     let (mut in_string, mut escaped) = (false, false);
     for byte in text.bytes() {
         if escaped {
@@ -396,17 +544,31 @@ fn depth(text: &str) -> usize {
             }
         } else {
             match byte {
-                b'"' => in_string = true,
-                b'{' | b'[' => {
-                    depth += 1;
-                    deepest = deepest.max(depth);
+                b'"' => {
+                    in_string = true;
+                    memory += STRING;
                 }
-                b'}' | b']' => depth = depth.saturating_sub(1),
+                b'{' | b'[' => {
+                    let object = byte == b'{';
+                    memory += if object { FIRST_ENTRIES } else { FIRST_ITEMS };
+                    around.push(object);
+                    deepest = deepest.max(around.len());
+                    if deepest > MAX_DEPTH {
+                        break;
+                    }
+                }
+                b'}' | b']' => {
+                    around.pop();
+                }
+                b',' => {
+                    let object = around.last().is_some_and(|object| *object);
+                    memory += if object { NEXT_ENTRY } else { NEXT_ITEM };
+                }
                 _ => {}
             }
         }
     }
-    deepest
+    (deepest, memory)
 }
 
 /// `text` with every `\uD800` to `\uDFFF` escape that is not half of a pair as `\ufffd`; `None` when

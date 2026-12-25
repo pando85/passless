@@ -221,8 +221,12 @@ adapter) sends `direct_cdp = true` and gets the relay's (below).
 takes it only to write the request and to process what the browser wrote): a `Runtime.evaluate`
 with `awaitPromise` that waits for a WebAuthn ceremony would otherwise block the ceremony's own
 lease activation, which needs the manager, until the call timed out. One call per lease runs at a
-time; a second gets a `Busy` error. With `browser_scope = "profile"` the sessions of a profile share one browser and its
-pipe, so they see each other's targets and events.
+time; a second gets a `Busy` error. With `browser_scope = "profile"` the
+sessions of a profile share one browser and its pipe, so they see each other's targets and events.
+A message of the browser over 1 MiB is skipped, and the call ends with an error. The sessions stay
+after an answer (a large screenshot) or an event of a page (a long `console.log`). After an event of
+the `Target` domain, which the filter needs, or a message that is not recognised, every session is
+detached and the agent attaches again.
 
 `browser_user` must differ from `principal_user` (and from the daemon user, and must not be
 root) only under a root daemon, where the browser is a separate Unix user that the principal
@@ -248,20 +252,34 @@ port, and returns its URL.
   (`Target.attachToBrowserTarget`), which it takes for the root one. The daemon's own commands use the
   root session and IDs that are refused to agents. When a client leaves, its session is detached, which
   also closes its sessions and browser contexts, and the next client is served after the browser
-  confirmed that.
-- **Bounds:** 64 MiB for a message (a larger one ends the client, or the browser if it sent it), 4 MiB
-  of queued data per direction before the sender is no longer read, 256 requests waiting for a target
-  lookup, 4096 without an answer (those on a session that ends are dropped with it), 8 handshakes of
-  5 s. A client whose own queue is over the 4 MiB is not read either. It has 30 s, and a second more for
-  every 256 KiB, to take what was queued for it, or it is closed; taking a little now and then does not
-  extend that. A refusal has a bounded size: it repeats a session ID only if the browser gave it out.
+  confirmed that. For the contexts the relay sets `disposeOnDetach` in every
+  `Target.createBrowserContext`. Pages the client opened in the default context stay.
+- **Bounds:** 16 MiB for a request (a larger one ends the client) and 64 MiB for a message of the
+  browser (a larger one ends the browser). The relay estimates how much memory a message takes once it
+  is parsed: over 32 MiB a request is refused, and over 128 MiB an event is dropped. An answer over
+  128 MiB is passed on without parsing its result, or replaced by an error if the result names a target
+  or a session, which the filter must see. Further, 4 MiB of queued data per direction before the sender is
+  no longer read, with waiting requests counted as parsed, 256 requests waiting for a target lookup,
+  4096 without an answer (those on a session that ends are dropped with it), 8 handshakes of 5 s. A
+  client whose own queue is over the 4 MiB is not read either. It has 30 s, and a second more for
+  every 256 KiB, to take what was queued for it, or it is closed; taking a little now and then does
+  not extend that. A refusal has a bounded size: it repeats a session ID only if the browser gave it
+  out.
 - **The process check comes first**, when a connection is accepted, before anything is read. A
   connection of another process takes none of the 8 places; at most 8 more wait for their refusal.
+  The check reads much of `/proc`, so there are at most 10 a second, and other connections of the same
+  user wait. Those of another user are refused before, from `/proc/net/tcp` alone, without this limit.
+- **It ends with the lease.** The relay knows when the lease's time is over and ends then by itself.
+  When the lease is closed earlier, nothing reaches the browser once that is on the record: the relay
+  looks whether it has to end before each request and each write, and a browser whose relay did not end
+  within 200 ms is killed.
+- A request that names a target is forwarded only after the browser said what that target is. One that
+  the browser does not know is refused.
 - An answer reaches the client only if its session is that of the request with its ID, or if it is an
   error without a session. When a page turns into an internal one, the client is not told that its session
   ended, so the relay answers what was still open on it with an error.
 - The relay owns the pipes from its start to the end of the lease, so `browser-control` is refused for
-  that lease. While the interception is degraded the relay refuses requests.
+  that lease. While the interception is degraded the relay refuses requests, the daemon's own too.
 - Refused commands are audited as `denied` browser-control records, the first 64 of a relay; forwarded
   ones are not recorded, unlike with `browser-control`: a page load alone is hundreds. Logs hold method
   names, never a message, the secret path or a cookie.

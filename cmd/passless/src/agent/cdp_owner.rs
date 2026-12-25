@@ -73,9 +73,9 @@ pub(crate) fn parse_listeners(table: &str, v6: bool, port: u16) -> Vec<Listener>
         .collect()
 }
 
-/// The socket inode of the established connection from `local` to `remote` in a `/proc/net/tcp`
-/// table: the end that `local` names.
-fn parse_connection(table: &str, local: SocketAddrV4, remote: SocketAddrV4) -> Option<u64> {
+/// The user and the socket inode of the established connection from `local` to `remote` in a
+/// `/proc/net/tcp` table: the end that `local` names.
+fn parse_connection(table: &str, local: SocketAddrV4, remote: SocketAddrV4) -> Option<(u32, u64)> {
     let is = |field: &str, address: SocketAddrV4| {
         field.split_once(':').is_some_and(|(ip, port)| {
             parse_v4(ip) == Some(*address.ip())
@@ -91,8 +91,42 @@ fn parse_connection(table: &str, local: SocketAddrV4, remote: SocketAddrV4) -> O
         {
             return None;
         }
-        fields[9].parse().ok().filter(|inode| *inode != 0)
+        let inode = fields[9].parse().ok().filter(|inode| *inode != 0)?;
+        Some((fields[7].parse().ok()?, inode))
     })
+}
+
+/// The user and the socket inode of the client end of a loopback connection.
+fn find_connection(client: SocketAddr, server: SocketAddr) -> Result<(u32, u64), String> {
+    let (SocketAddr::V4(client), SocketAddr::V4(server)) = (client, server) else {
+        return Err("it does not connect over IPv4 loopback".to_string());
+    };
+    let table = fs::read_to_string("/proc/net/tcp")
+        .map_err(|e| format!("/proc/net/tcp cannot be read: {e}"))?;
+    parse_connection(&table, client, server)
+        .ok_or_else(|| "its connection is not in /proc/net/tcp".to_string())
+}
+
+/// The user a process acts as.
+fn user_of(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let users = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    users.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether the client end of a loopback connection belongs to the user of one of `roots`: a quick
+/// check before [`check_client_process`], which reads much of `/proc`.
+pub(crate) fn check_client_user(
+    client: SocketAddr,
+    server: SocketAddr,
+    roots: &[u32],
+) -> Result<(), String> {
+    let (user, _) = find_connection(client, server)?;
+    if roots.iter().any(|root| user_of(*root) == Some(user)) {
+        Ok(())
+    } else {
+        Err("it belongs to another user".to_string())
+    }
 }
 
 /// Whether the client end of a loopback connection (`client` to `server`) is held by one of the
@@ -103,13 +137,7 @@ pub(crate) fn check_client_process(
     server: SocketAddr,
     roots: &[u32],
 ) -> Result<(), String> {
-    let (SocketAddr::V4(client), SocketAddr::V4(server)) = (client, server) else {
-        return Err("it does not connect over IPv4 loopback".to_string());
-    };
-    let table = fs::read_to_string("/proc/net/tcp")
-        .map_err(|e| format!("/proc/net/tcp cannot be read: {e}"))?;
-    let inode =
-        parse_connection(&table, client, server).ok_or("its connection is not in /proc/net/tcp")?;
+    let (_, inode) = find_connection(client, server)?;
     let held = roots.iter().any(|root| {
         socket_inodes_of_all(&process_tree(*root))
             .0
@@ -609,6 +637,15 @@ mod tests {
         // An address without a connection, and the other end of this one.
         let nobody = SocketAddr::from(([127, 0, 0, 1], 1));
         assert!(check_client_process(nobody, server, &[own]).is_err());
+        // The user alone, whatever the process.
+        assert_eq!(check_client_user(peer, server, &[own]), Ok(()));
+        assert!(check_client_user(nobody, server, &[own]).is_err());
+        assert!(check_client_user(peer, server, &[]).is_err());
+        assert_eq!(user_of(own), Some(unsafe { libc::geteuid() }));
+        if user_of(1) != user_of(own) {
+            let refused = check_client_user(peer, server, &[1]);
+            assert!(refused.unwrap_err().contains("another user"));
+        }
         drop(client);
     }
 
@@ -616,12 +653,18 @@ mod tests {
     fn a_connection_is_found_by_both_its_addresses() {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
              0: 0100007F:1F90 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 11 1\n\
-             1: 0100007F:9C40 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 12 1\n\
+             1: 0100007F:9C40 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1001        0 12 1\n\
              2: 0100007F:9C41 0100007F:1F90 06 00000000:00000000 00:00000000 00000000  1000        0 13 1\n\
              3: 0100007F:9C42 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 0 1\n";
         let at = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-        assert_eq!(parse_connection(table, at(40000), at(8080)), Some(12));
-        assert_eq!(parse_connection(table, at(8080), at(40000)), Some(11));
+        assert_eq!(
+            parse_connection(table, at(40000), at(8080)),
+            Some((1001, 12))
+        );
+        assert_eq!(
+            parse_connection(table, at(8080), at(40000)),
+            Some((1000, 11))
+        );
         // Not established, without an inode, or to another port.
         assert_eq!(parse_connection(table, at(40001), at(8080)), None);
         assert_eq!(parse_connection(table, at(40002), at(8080)), None);

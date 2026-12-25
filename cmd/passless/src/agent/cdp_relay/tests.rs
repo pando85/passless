@@ -1,3 +1,4 @@
+use super::session::MAX_EVENT_MEMORY;
 use super::*;
 
 use std::io::BufRead;
@@ -34,6 +35,31 @@ fn fake_browser(from_daemon: File, mut to_daemon: File, seen: Log) {
                     json!({"data": "x".repeat(command["params"]["size"].as_u64().unwrap() as usize)})
                 }
                 "Test.silent" => continue,
+                // `params.text` is written `params.count` times, as what an event says or as JSON.
+                kind @ ("Test.event" | "Test.eventString" | "Test.parts") => {
+                    let text = command["params"]["text"].as_str().unwrap();
+                    let count = command["params"]["count"].as_u64().unwrap() as usize;
+                    let mut parts = format!("[{}0]", text.repeat(count));
+                    if kind == "Test.eventString" {
+                        parts = Value::String(parts).to_string();
+                    }
+                    let (id, session) = (&command["id"], &command["sessionId"]);
+                    let frame = if kind == "Test.parts" {
+                        let name = command["params"]["name"].as_str().unwrap();
+                        let parts = format!("{{\"{name}\":{parts}}}");
+                        format!("{{\"id\":{id},\"sessionId\":{session},\"result\":{parts}}}\0")
+                    } else {
+                        format!(
+                            "{{\"method\":\"Runtime.consoleAPICalled\",\"sessionId\":{session},\
+                             \"params\":{{\"args\":[{parts}]}}}}\0"
+                        )
+                    };
+                    to_daemon.write_all(frame.as_bytes()).unwrap();
+                    if kind == "Test.parts" {
+                        continue;
+                    }
+                    json!({})
+                }
                 "Test.exit" => return,
                 "Storage.getCookies" => json!({"cookies": [{"name": "sid", "value": "secret"}]}),
                 method => json!({"did": method}),
@@ -78,6 +104,25 @@ fn start_on(
     filter: ExtensionCdpFilter,
     descriptors_low: fn() -> bool,
 ) -> Setup {
+    let user_check: ClientCheck = Arc::new(|_, _| Ok(()));
+    start_for(
+        listener,
+        limits,
+        user_check,
+        client_check,
+        filter,
+        descriptors_low,
+    )
+}
+
+fn start_for(
+    listener: TcpListener,
+    limits: Limits,
+    user_check: ClientCheck,
+    client_check: ClientCheck,
+    filter: ExtensionCdpFilter,
+    descriptors_low: fn() -> bool,
+) -> Setup {
     let (from_daemon, to_browser) = pipe();
     let (from_browser, to_daemon) = pipe();
     let seen = Log::default();
@@ -90,10 +135,12 @@ fn start_on(
             to_browser,
             from_browser,
             unread: Vec::new(),
+            skip_first: false,
             filter,
         },
         RelayOptions {
             label: "test".to_string(),
+            user_check,
             client_check,
             on_refused: Box::new(move |method| on_refused.lock().unwrap().push(method.into())),
             descriptors_low,
@@ -307,6 +354,7 @@ fn the_daemon_asks_next_to_the_client() {
 fn large_messages_pass_and_messages_over_the_limit_do_not() {
     let limits = Limits {
         message: 3 * 1024 * 1024,
+        request: 3 * 1024 * 1024,
         queue: 64 * 1024,
         ..Limits::default()
     };
@@ -395,6 +443,166 @@ fn a_suspended_relay_refuses_requests_until_it_is_resumed() {
 }
 
 #[test]
+fn a_suspended_relay_takes_no_command_of_the_daemon() {
+    let setup = start();
+    let channel = setup.relay.channel();
+    setup.relay.set_suspended(true);
+    let refused = channel.call("Storage.getCookies", json!({}), WAIT);
+    assert_eq!(refused.unwrap_err(), session::SUSPENDED);
+    assert!(!seen_methods(&setup).contains(&"Storage.getCookies".to_string()));
+    setup.relay.set_suspended(false);
+    channel.call("Storage.getCookies", json!({}), WAIT).unwrap();
+}
+
+#[test]
+fn a_busy_relay_ends_before_the_next_message() {
+    let setup = start();
+    let mut client = connect(setup.relay.endpoint(), None).unwrap();
+    call(&mut client, 1, "Browser.getVersion", json!({}));
+    // The relay reads the first of these and waits for this lock.
+    let refused = setup.refused.lock().unwrap();
+    for id in 2..10 {
+        let request = json!({"id": id, "method": "Extensions.loadUnpacked"}).to_string();
+        client.send(Message::text(request)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let ending = setup.relay.end();
+    drop(refused);
+    assert!(ending.wait(Instant::now() + WAIT));
+    let refused = setup.refused.lock().unwrap();
+    assert!(refused.len() <= 1, "{refused:?}");
+}
+
+/// The check of a connection's process runs between the reading of requests and the writing of
+/// commands: the relay is ended there.
+#[test]
+fn nothing_is_written_to_the_browser_once_the_relay_has_to_end() {
+    let (checking, checks) = mpsc::channel();
+    let (go_on, goes_on) = mpsc::channel::<()>();
+    let goes_on = Mutex::new(goes_on);
+    let setup = start_with(
+        Limits::default(),
+        Arc::new(move |_, _| {
+            checking.send(()).unwrap();
+            goes_on.lock().unwrap().recv().unwrap();
+            Ok(())
+        }),
+        ExtensionCdpFilter::new(EXTENSION),
+    );
+    let endpoint = setup.relay.endpoint().to_string();
+    go_on.send(()).unwrap();
+    let mut client = connect(&endpoint, None).unwrap();
+    checks.recv().unwrap();
+    call(&mut client, 1, "Browser.getVersion", json!({}));
+    let _second = TcpStream::connect(address(&endpoint)).unwrap();
+    checks.recv().unwrap();
+    // The relay waits. In its next turn it reads this request and checks the third connection.
+    let request = json!({"id": 2, "method": "Test.late"}).to_string();
+    client.send(Message::text(request)).unwrap();
+    let _third = TcpStream::connect(address(&endpoint)).unwrap();
+    go_on.send(()).unwrap();
+    checks.recv().unwrap();
+    let ending = setup.relay.end();
+    go_on.send(()).unwrap();
+    assert!(ending.wait(Instant::now() + WAIT));
+    // What was written is read before the end of the pipe.
+    std::thread::sleep(Duration::from_millis(200));
+    let seen = setup.seen.lock().unwrap();
+    assert!(seen.iter().all(|c| c["method"] != "Test.late"), "{seen:?}");
+}
+
+#[test]
+fn the_relay_ends_at_its_deadline_by_itself() {
+    let setup = start();
+    let start = Instant::now();
+    setup.relay.set_deadline(start + 2 * WAIT);
+    let mut client = connect(setup.relay.endpoint(), None).unwrap();
+    call(&mut client, 1, "Browser.getVersion", json!({}));
+    // An earlier or a later one takes its place.
+    let deadline = Instant::now() + Duration::from_millis(300);
+    setup.relay.set_deadline(deadline);
+    until("the relay ends", || !setup.relay.is_running());
+    assert!(Instant::now() >= deadline);
+    assert!(client.read().is_err());
+}
+
+#[test]
+fn a_message_with_too_many_parts_is_answered_or_dropped() {
+    let setup = start();
+    let mut client = connect(setup.relay.endpoint(), None).unwrap();
+    let count = MAX_EVENT_MEMORY / 600;
+    let parts = |name: &str| json!({"text": r#"{"":0},"#, "count": count, "name": name});
+    // The filter must see what is about targets and sessions.
+    for name in [
+        "targetInfos",
+        "targetInfo",
+        "sessionId",
+        "target\\u0049nfos",
+    ] {
+        let answer = call(&mut client, 1, "Test.parts", parts(name));
+        assert_eq!(answer["id"], 1);
+        let error = answer["error"]["message"].as_str().unwrap();
+        assert!(error.contains("too many parts"), "{error}");
+    }
+    // Any other answer is passed on as it is.
+    let many = parts("nodes");
+    let answer = call(&mut client, 4, "Test.parts", many.clone());
+    assert_eq!((&answer["id"], answer.get("sessionId")), (&json!(4), None));
+    let items = answer["result"]["nodes"].as_array().map(Vec::len);
+    assert_eq!(items, Some(count + 1));
+    // Of the event only the answer after it is left.
+    let answer = call(&mut client, 2, "Test.event", many);
+    assert_eq!(answer, json!({"id": 2, "result": {}}));
+    let few = json!({"text": r#"{"":0},"#, "count": 1});
+    let event = call(&mut client, 3, "Test.event", few);
+    assert_eq!(event["params"]["args"][0], json!([{"": 0}, 0]));
+}
+
+#[test]
+fn the_rest_of_an_unwanted_message_is_skipped() {
+    let (from_daemon, to_browser) = pipe();
+    let (from_browser, mut to_daemon) = pipe();
+    std::thread::spawn(move || {
+        // Byte by byte: the rest is for the fake browser.
+        let mut commands = io::BufReader::with_capacity(1, &from_daemon).split(0);
+        let id = loop {
+            let frame = commands.next().unwrap().unwrap();
+            let command: Value = serde_json::from_slice(&frame).unwrap();
+            if command["method"] == "Target.attachToBrowserTarget" {
+                break command["id"].clone();
+            }
+        };
+        // The rest looks like an answer itself.
+        for result in [json!({}), json!({"sessionId": "ROOT-1"})] {
+            write!(to_daemon, "{}\0", json!({"id": id, "result": result})).unwrap();
+        }
+        fake_browser(from_daemon, to_daemon, Log::default());
+    });
+    let relay = CdpRelay::start(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        BrowserPipes {
+            to_browser,
+            from_browser,
+            unread: Vec::new(),
+            skip_first: true,
+            filter: ExtensionCdpFilter::new(EXTENSION),
+        },
+        RelayOptions {
+            label: "test".to_string(),
+            user_check: Arc::new(|_, _| Ok(())),
+            client_check: Arc::new(|_, _| Ok(())),
+            on_refused: Box::new(|_| {}),
+            descriptors_low: || false,
+            limits: Limits::default(),
+        },
+    )
+    .unwrap();
+    let mut client = connect(relay.endpoint(), None).unwrap();
+    let answer = call(&mut client, 1, "Browser.getVersion", json!({}));
+    assert_eq!(answer["id"], 1);
+}
+
+#[test]
 fn what_browser_control_left_behind_is_detached() {
     let mut filter = ExtensionCdpFilter::new(EXTENSION);
     filter.inbound(
@@ -455,6 +663,73 @@ fn processes_that_may_not_be_the_client_do_not_keep_it_out() {
     call(&mut client, 1, "Browser.getVersion", json!({}));
     assert!(start.elapsed() < HANDSHAKE_TIMEOUT / 2);
     drop(idle);
+}
+
+#[test]
+fn only_some_connections_a_second_have_their_process_checked() {
+    let checked = Arc::new(AtomicUsize::new(0));
+    let checks = Arc::clone(&checked);
+    let setup = start_with(
+        Limits::default(),
+        Arc::new(move |_, _| {
+            checks.fetch_add(1, Ordering::SeqCst);
+            Err("it is someone else".to_string())
+        }),
+        ExtensionCdpFilter::new(EXTENSION),
+    );
+    let address = address(setup.relay.endpoint());
+    let start = Instant::now();
+    let _strangers: Vec<TcpStream> = (0..100)
+        .map(|_| TcpStream::connect(&address).unwrap())
+        .collect();
+    until("the first ones are checked", || {
+        checked.load(Ordering::SeqCst) >= CHECKS_PER_SECOND
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    let (checked, seconds) = (
+        checked.load(Ordering::SeqCst),
+        start.elapsed().as_secs() as usize,
+    );
+    assert!(
+        checked <= (seconds + 1) * CHECKS_PER_SECOND,
+        "{checked} in {seconds} s"
+    );
+    assert!(checked > CHECKS_PER_SECOND, "the others are never checked");
+}
+
+/// The check of the process has a limit, so what fails the one of the user must not use it up.
+#[test]
+fn connections_of_other_users_do_not_delay_the_client() {
+    const STRANGERS: usize = 100;
+    let checked = Arc::new(AtomicUsize::new(0));
+    let (refused, checks) = (AtomicUsize::new(0), Arc::clone(&checked));
+    let setup = start_for(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        Limits::default(),
+        Arc::new(move |_, _| {
+            if refused.fetch_add(1, Ordering::SeqCst) < STRANGERS {
+                Err("it belongs to another user".to_string())
+            } else {
+                Ok(())
+            }
+        }),
+        Arc::new(move |_, _| {
+            checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+        ExtensionCdpFilter::new(EXTENSION),
+        || false,
+    );
+    let endpoint = setup.relay.endpoint();
+    let start = Instant::now();
+    let _strangers: Vec<TcpStream> = (0..STRANGERS)
+        .map(|_| TcpStream::connect(address(endpoint)).unwrap())
+        .collect();
+    let mut client = connect(endpoint, None).unwrap();
+    call(&mut client, 1, "Browser.getVersion", json!({}));
+    let one_after_the_other = Duration::from_secs((STRANGERS / CHECKS_PER_SECOND) as u64);
+    assert!(start.elapsed() < one_after_the_other / 2);
+    assert_eq!(checked.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -618,32 +893,44 @@ fn a_large_message_gets_more_time() {
     assert!(start.elapsed() > 3 * stall, "{:?}", start.elapsed());
 }
 
-/// The memory of a relay whose client only sends. In a process of its own: the other tests use
-/// memory too.
+/// Run the test `name` in a process of its own, because the other tests use memory too. `true`:
+/// this is that process.
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "PASSLESS_TEST_RELAY_MEMORY";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            &format!("agent::cdp_relay::tests::{name}"),
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&child.stdout).into_owned();
+    assert!(
+        child.status.success() && text.contains("1 passed"),
+        "{text}"
+    );
+    false
+}
+
+/// The most memory this process had, in kB. The kernel counts roughly: a later figure may be lower.
+fn peak() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// The memory of a relay whose client only sends.
 #[test]
 fn a_client_that_only_sends_does_not_fill_the_daemons_memory() {
-    const CHILD: &str = "PASSLESS_TEST_RELAY_MEMORY";
-    const NAME: &str =
-        "agent::cdp_relay::tests::a_client_that_only_sends_does_not_fill_the_daemons_memory";
     const MOST_KB: u64 = 128 * 1024;
-    if std::env::var_os(CHILD).is_none() {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([NAME, "--exact", "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&child.stdout).into_owned();
-        assert!(
-            child.status.success() && text.contains("1 passed"),
-            "{text}"
-        );
+    if !in_own_process("a_client_that_only_sends_does_not_fill_the_daemons_memory") {
         return;
     }
-    let peak = || -> u64 {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
-        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
-        line.split_whitespace().nth(1).unwrap().parse().unwrap()
-    };
     let long = "x".repeat(900 * 1024);
     let large = json!({"id": 1, "method": "Extensions.x", "sessionId": long}).to_string();
     let small = json!({"id": 1, "method": "Extensions.x"}).to_string();
@@ -656,6 +943,48 @@ fn a_client_that_only_sends_does_not_fill_the_daemons_memory() {
         std::thread::sleep(Duration::from_millis(500));
         let after = peak();
         println!("sent {sent} bytes: {before} kB, then {after} kB");
-        assert!(after - before < MOST_KB, "{before} kB, then {after} kB");
+        assert!(
+            after.saturating_sub(before) < MOST_KB,
+            "{before} kB, then {after} kB"
+        );
+    }
+}
+
+/// A message can take more memory than its text once it is parsed.
+#[test]
+fn messages_of_many_parts_do_not_fill_the_daemons_memory() {
+    const SIZE: usize = 8 * 1024 * 1024;
+    const MOST_KB: u64 = 192 * 1024;
+    if !in_own_process("messages_of_many_parts_do_not_fill_the_daemons_memory") {
+        return;
+    }
+    let item = r#"{"":0},"#;
+    let count = SIZE / item.len();
+    let parts = format!("[{}0]", item.repeat(count));
+    let as_parts = format!(r#"{{"id":1,"method":"Test.x","params":{{"a":{parts}}}}}"#);
+    let as_text = json!({"id": 1, "method": "Test.x", "params": {"a": parts}}).to_string();
+    drop(parts);
+    let console = |method: &str| {
+        json!({"id": 1, "method": method, "params": {"text": item, "count": count, "name": "nodes"}})
+            .to_string()
+    };
+    for (what, request) in [
+        ("a request", as_parts),
+        ("a string in a request", as_text),
+        ("an event", console("Test.event")),
+        ("a string in an event", console("Test.eventString")),
+        ("an answer", console("Test.parts")),
+    ] {
+        let setup = start();
+        let mut client = connect(setup.relay.endpoint(), None).unwrap();
+        let before = peak();
+        client.send(Message::text(request)).unwrap();
+        while !matches!(client.read().unwrap(), Message::Text(text) if text.contains("\"id\":1")) {}
+        let after = peak();
+        println!("{what}: {before} kB, then {after} kB");
+        assert!(
+            after.saturating_sub(before) < MOST_KB,
+            "{what}: {before} kB, then {after} kB"
+        );
     }
 }

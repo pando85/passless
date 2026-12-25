@@ -295,6 +295,14 @@ pub struct SignContextRegistry {
     lease_observer: std::sync::OnceLock<LeaseObserver>,
 }
 
+/// What [`SignContextRegistry::revoke_by_leases`] removed.
+pub struct RevokedLeases {
+    /// How many bearers.
+    pub count: usize,
+    /// The session grants of the sign bearers, each with its lease.
+    pub grants: Vec<(String, passless_core::agent::GrantId)>,
+}
+
 /// See [`SignContextRegistry::set_lease_observer`].
 pub type LeaseObserver = Box<dyn Fn(&[passless_core::agent::GrantId]) + Send + Sync>;
 
@@ -474,7 +482,7 @@ impl SignContextRegistry {
     }
 
     /// Install the observer of lease revocations (once; a second call is ignored). It is called
-    /// by [`Self::revoke_by_lease`] after every registry guard is released, with the session
+    /// by [`Self::tell_lease_observer`] after every registry guard is released, with the session
     /// grants of the sign bearers it removed.
     pub fn set_lease_observer(&self, observer: LeaseObserver) {
         let _ = self.lease_observer.set(observer);
@@ -725,12 +733,27 @@ impl SignContextRegistry {
         }
     }
 
+    /// Revoke the bearers of `lease_id` and tell the lease observer.
     pub fn revoke_by_lease(&self, lease_id: &str) -> usize {
+        let revoked = self.revoke_by_leases(&[lease_id]);
+        let grants: Vec<_> = revoked.grants.into_iter().map(|(_, grant)| grant).collect();
+        self.tell_lease_observer(&grants);
+        revoked.count
+    }
+
+    /// Revoke the bearers of all of `lease_ids`. The caller gives the grants of each lease to
+    /// [`Self::tell_lease_observer`] when it records the end of that lease.
+    pub fn revoke_by_leases(&self, lease_ids: &[&str]) -> RevokedLeases {
+        let of_lease = |bound: &Option<String>| {
+            bound
+                .as_deref()
+                .is_some_and(|bound| lease_ids.contains(&bound))
+        };
         let removed: Vec<(String, LeaseEntry)> = {
             let mut map = self.lock_entries();
             let keys: Vec<String> = map
                 .iter()
-                .filter(|(_, e)| e.lease_id.as_deref() == Some(lease_id))
+                .filter(|(_, e)| of_lease(&e.lease_id))
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter()
@@ -741,9 +764,14 @@ impl SignContextRegistry {
         for (_, entry) in &removed {
             entry.context.session.revoke();
         }
-        let grants: Vec<passless_core::agent::GrantId> = removed
+        let grants = removed
             .iter()
-            .map(|(_, entry)| entry.context.active_grant_id.clone())
+            .filter_map(|(_, entry)| {
+                Some((
+                    entry.lease_id.clone()?,
+                    entry.context.active_grant_id.clone(),
+                ))
+            })
             .collect();
         self.remember_revoked_signs(removed);
 
@@ -751,7 +779,7 @@ impl SignContextRegistry {
         let registration_keys: Vec<String> = self
             .lock_registration_entries()
             .iter()
-            .filter(|(_, e)| e.lease_id.as_deref() == Some(lease_id))
+            .filter(|(_, e)| of_lease(&e.lease_id))
             .map(|(k, _)| k.clone())
             .collect();
         for key in registration_keys {
@@ -759,12 +787,16 @@ impl SignContextRegistry {
                 count += 1;
             }
         }
+        RevokedLeases { count, grants }
+    }
+
+    /// Tell the lease observer the session grants of a closed lease.
+    pub fn tell_lease_observer(&self, grants: &[passless_core::agent::GrantId]) {
         if !grants.is_empty()
             && let Some(observer) = self.lease_observer.get()
         {
-            observer(&grants);
+            observer(grants);
         }
-        count
     }
 
     /// Remember revoked sign bearers so a late use is refused and audited. Takes the tombstone

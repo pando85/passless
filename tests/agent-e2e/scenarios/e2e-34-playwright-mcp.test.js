@@ -11,7 +11,7 @@ const profiles = { agent: { mode: 'same-user', rules: [{ rp: 'rp-a.test', authen
 // `npx --yes @playwright/mcp --cdp-endpoint <bootstrap>` with `PLAYWRIGHT_MCP_CDP_HEADERS='Authorization: Bearer ...'` in its environment; the bootstrap starts the
 // managed browser lazily, on the first discovery request, which @playwright/mcp makes at its first browser tool call.
 scenario({ id: 'E2E-34', exposeModes: ['port', 'pipe'], relay: true, title: 'Playwright MCP via `agent mcp playwright`: navigate and log in with a passkey', ci: true }, async ctx => {
-  const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
+  const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' }, b: { host: 'rp-b.test' } }, profiles });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');
 
@@ -33,6 +33,22 @@ scenario({ id: 'E2E-34', exposeModes: ['port', 'pipe'], relay: true, title: 'Pla
   assert.ok(second.counter > first.counter, 'counter increases');
   await assertAgentAllowed(stack, { rpId: 'rp-a.test', n: 2 });
   assertNoNotification(stack);
+
+  // Its other targets answer too: a worker, a service worker and an iframe of another site, which is a target of its own.
+  const code = `async page => {
+    const frame = ${JSON.stringify(`${stack.rp.b.origin}/probe`)};
+    const [worker] = await Promise.all([page.waitForEvent('worker'), page.evaluate(async frame => {
+      window.worker = new Worker(URL.createObjectURL(new Blob(["self.answer = 'worker'"])));
+      const f = document.createElement('iframe'); f.src = frame;
+      await Promise.all([new Promise(r => { f.onload = r; document.body.append(f); }), navigator.serviceWorker.register('/service-worker.js')]);
+    }, frame)]);
+    const ours = () => page.context().serviceWorkers().find(w => w.url().endsWith('/service-worker.js'));
+    for (let i = 0; i < 50 && !ours(); i++) await page.waitForTimeout(100);
+    return [await worker.evaluate(() => self.answer), await ours().evaluate(() => self.answer),
+      await page.frames().find(f => f.url() === frame).evaluate(() => location.origin)].join(' ');
+  }`;
+  const others = await mcp.client.callTool('browser_run_code_unsafe', { code });
+  assert.ok(toolText(others).includes(`worker service_worker ${stack.rp.b.origin}`), toolText(others));
 
   // The adapter's command line: package, endpoint and bearer header (the bearer arrives in `PLAYWRIGHT_MCP_CDP_HEADERS`, redacted by the shim).
   const calls = mcp.npxCalls();

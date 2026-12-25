@@ -26,7 +26,7 @@ use crate::agent::browser::{
     await_interception,
 };
 use crate::agent::capacity::descriptors_low;
-use crate::agent::cdp_owner::check_client_process;
+use crate::agent::cdp_owner::{check_client_process, check_client_user};
 use crate::agent::cdp_relay::{Limits, RelayOptions};
 use crate::agent::cookies;
 use crate::agent::identity::ProcessIdentityDigest;
@@ -468,13 +468,10 @@ impl AgentRuntime {
         mode: CdpExposeMode,
     ) -> Option<(LeaseState, Option<String>)> {
         let manager = self.manager();
-        let state = manager.snapshot(lease_id)?.state;
-        if !matches!(
-            state,
-            LeaseState::Active | LeaseState::AuthenticationPending
-        ) {
+        if !manager.lease_is_open(lease_id) {
             return None;
         }
+        let state = manager.snapshot(lease_id)?.state;
         Some((state, lease_cdp_access(&manager, lease_id, mode)?))
     }
 
@@ -489,7 +486,8 @@ impl AgentRuntime {
         client_roots: &[u32],
     ) -> Result<String, ProtocolError> {
         let options = || {
-            let roots = client_roots.to_vec();
+            let roots: Arc<[u32]> = client_roots.into();
+            let users_of = Arc::clone(&roots);
             let audit_gate = self.audit_gate.clone();
             let profile = profile_id.clone();
             let lease = lease_id.clone();
@@ -497,6 +495,9 @@ impl AgentRuntime {
             let audited = std::cell::Cell::new(0u32);
             RelayOptions {
                 label: format!("browser lease {lease_id}"),
+                user_check: Arc::new(move |client, relay| {
+                    check_client_user(client, relay, &users_of)
+                }),
                 client_check: Arc::new(move |client, relay| {
                     check_client_process(client, relay, &roots)
                 }),
@@ -591,8 +592,11 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
             .map(|active| active.lease_id.clone());
-        let channel = lease_id
-            .and_then(|lease_id| self.manager().relay_channel(&lease_id))
+        let (lease_id, channel) = lease_id
+            .and_then(|lease_id| {
+                let channel = self.manager().relay_channel(&lease_id)?;
+                Some((lease_id, channel))
+            })
             .ok_or_else(|| {
                 ProtocolError::new(
                     ErrorCode::Conflict,
@@ -600,6 +604,7 @@ impl AgentRuntime {
                     RecommendedAction::FixRequest,
                 )
             })?;
+        self.require_attached_interception(&lease_id)?;
         let deadline = Instant::now() + COOKIES_TIMEOUT;
         let mut call = |method: &'static str, params| {
             channel.call(

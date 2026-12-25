@@ -1,0 +1,318 @@
+//! What the audit log says when a principal session or its browser ends, for each way it can end.
+
+use super::super::super::escalation::test_support::give_pre_approval;
+use super::super::super::refusal_ledger::FULL_RECORDS_PER_WINDOW;
+use super::super::super::sign::tests::sign_handler_tests::TestFixture;
+use super::*;
+
+use passless_core::agent::{CredentialRef, GrantAction};
+
+const CHILD: &str = "PASSLESS_TEST_SESSION_END";
+
+/// The kind of each record and its `reason`.
+type Records = [(&'static str, Option<&'static str>)];
+
+struct Case {
+    name: &'static str,
+    end: fn(&AgentRuntime, &ManagedIds),
+    records: &'static Records,
+}
+
+struct ManagedIds {
+    profile: ProfileId,
+    session: PrincipalSessionId,
+    lease: BrowserLeaseId,
+    pid: libc::pid_t,
+    config: PathBuf,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        name: "terminate",
+        end: |runtime, ids| {
+            runtime.handle_terminate_principal(&ids.profile).unwrap();
+        },
+        records: &[
+            ("pre_approval.expired", Some("session_end")),
+            ("policy.deny", Some("pre_request_not_enabled")),
+            ("browser_lease.revoke", Some("principal_exit")),
+            ("browser_lease.cleanup", None),
+            ("principal.exit", Some("terminated")),
+        ],
+    },
+    Case {
+        name: "revoke",
+        end: |runtime, ids| {
+            runtime.handle_revoke_session(&ids.session).unwrap();
+        },
+        records: &[
+            ("admin.session_revoke", None),
+            ("pre_approval.expired", Some("session_end")),
+            ("policy.deny", Some("pre_request_not_enabled")),
+            ("browser_lease.revoke", Some("principal_exit")),
+            ("browser_lease.cleanup", None),
+            ("principal.exit", Some("revoked")),
+        ],
+    },
+    Case {
+        name: "reaper",
+        end: |_, ids| {
+            unsafe { libc::kill(ids.pid, libc::SIGKILL) };
+        },
+        records: &[
+            ("pre_approval.expired", Some("session_end")),
+            ("policy.deny", Some("pre_request_not_enabled")),
+            ("browser_lease.revoke", Some("principal_exit")),
+            ("browser_lease.cleanup", None),
+            ("principal.exit", Some("exited")),
+        ],
+    },
+    Case {
+        name: "shutdown",
+        end: |runtime, _| runtime.shutdown(),
+        records: &[
+            ("pre_approval.expired", Some("session_end")),
+            ("policy.deny", Some("pre_request_not_enabled")),
+            ("browser_lease.revoke", Some("principal_exit")),
+            ("browser_lease.cleanup", None),
+            ("principal.exit", Some("daemon_shutdown")),
+        ],
+    },
+    Case {
+        name: "reload",
+        end: |runtime, ids| {
+            let config = std::fs::read_to_string(&ids.config).unwrap();
+            let config = config.replace("\"allow\"", "\"deny\"");
+            std::fs::write(&ids.config, config).unwrap();
+            runtime.handle_reload_policy(&ids.profile).unwrap();
+        },
+        records: &[
+            ("admin.policy_recompile", None),
+            ("pre_approval.expired", Some("policy_reload")),
+            ("browser_lease.revoke", Some("policy_reload")),
+            ("browser_lease.cleanup", None),
+        ],
+    },
+    Case {
+        name: "disable",
+        end: |runtime, ids| {
+            runtime.handle_disableprofile(&ids.profile).unwrap();
+        },
+        records: &[
+            ("admin.profile_disable_request", Some("admin_requested")),
+            ("pre_approval.expired", Some("lease_revoked")),
+            ("browser_lease.revoke", Some("admin_revoked")),
+            ("browser_lease.cleanup", None),
+            ("principal.exit", Some("profile_disabled")),
+            ("admin.profile_disable", None),
+        ],
+    },
+    Case {
+        name: "credential",
+        end: |runtime, _| {
+            let credential = CredentialRef::with_default_domain(&[0; 32]);
+            runtime.handle_admin_revoke_credential(&credential).unwrap();
+        },
+        records: &[
+            ("pre_approval.expired", Some("lease_revoked")),
+            ("browser_lease.revoke", Some("admin_revoked")),
+            ("browser_lease.cleanup", None),
+            ("admin.credential_revoke", None),
+        ],
+    },
+    Case {
+        name: "browser",
+        end: |runtime, ids| {
+            runtime.close_leases(std::slice::from_ref(&ids.lease), RevokeReason::AdminRevoked);
+        },
+        records: &[
+            ("pre_approval.expired", Some("lease_revoked")),
+            ("browser_lease.revoke", Some("admin_revoked")),
+            ("browser_lease.cleanup", None),
+        ],
+    },
+];
+
+/// A runtime with one session, which has a pre-approval and refusals that are not recorded yet, and
+/// a browser whose bearer has a grant.
+fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedIds) {
+    let config_path = dir.join("config.toml");
+    let source = AgentConfigSource {
+        path: config_path.clone(),
+        human_state_path: None,
+    };
+    let config = source.load().unwrap();
+    let runtime = AgentRuntime::start(
+        Arc::new(Mutex::new(Box::new(CountOnlyStorage(0)))),
+        Arc::new(Mutex::new(Box::new(()))),
+        Arc::new(Mutex::new(())),
+        Arc::new(soft_fido2::SoftwareCredentialKeyProvider),
+        BackendKind::Local,
+        &config,
+        SecurityConfig::default(),
+        Arc::new(AtomicBool::new(false)),
+        Some(source),
+        false,
+        true,
+        false,
+    )
+    .unwrap();
+    let profile = ProfileId::new("one").unwrap();
+
+    // Not the output of this process, which the parent reads to its end.
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let managed = managed_session(&profile, child.unwrap());
+    let session = managed.session_id.clone();
+    let pid = managed.session.child.id() as libc::pid_t;
+    give_pre_approval(&runtime.escalation, &profile, "rp.test", &session);
+
+    let (manager, lease) = launch_sleeping_lease(dir, &profile);
+    *runtime.manager() = manager;
+    let request = super::super::super::grant::GrantRequestParams {
+        profile_id: profile.clone(),
+        session_id: session.clone(),
+        principal_digest: [0; 32],
+        rp_ids: vec!["rp.test".to_string()],
+        credentials: Vec::new(),
+        requested_ttl_secs: 300,
+        external_principal: None,
+    };
+    let policy = &runtime.policy_runtime;
+    let request = policy.admin_request_session_grant(request, true).unwrap();
+    let admin = super::super::super::identity::admin_authority();
+    let fixture = TestFixture::new(true);
+    let context = super::super::super::sign::SignContext {
+        profile_id: profile.clone(),
+        active_grant_id: policy.admin_approve_grant(&request, &admin).unwrap(),
+        session: runtime.new_bearer_session(&profile, [0; 32], &config.profiles["one"]),
+        lease_activation: None,
+    };
+    let bearer = super::super::super::sign::generate_bearer_token().unwrap();
+    let registry = &runtime.sign_registry;
+    registry
+        .register_pending(bearer.clone(), context, Arc::new(fixture.make_handler()))
+        .unwrap();
+    registry.bind_lease(&bearer, lease.to_string()).unwrap();
+    let active = ActiveBrowserLease {
+        lease_id: lease.clone(),
+        session_id: session.clone(),
+    };
+    let browsers = &runtime.profiles[&profile].active_browser;
+    browsers.lock().unwrap().insert(session.clone(), active);
+    let slot = &runtime.managed_sessions[&profile];
+    slot.lock().unwrap().push(managed);
+    for _ in 0..=FULL_RECORDS_PER_WINDOW {
+        let requester = pre_request::Requester {
+            session_id: session.clone(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            external_principal: None,
+        };
+        let request = pre_request::AccessRequest {
+            rp_id: "rp.test",
+            action: &GrantAction::Register,
+            note: None,
+            wait_ms: None,
+            account: None,
+        };
+        runtime
+            .handle_request_access(&profile, &runtime.profiles[&profile], requester, request)
+            .unwrap();
+    }
+
+    let ids = ManagedIds {
+        profile,
+        session,
+        lease,
+        pid,
+        config: config_path,
+    };
+    (runtime, ids)
+}
+
+fn end_and_compare(case: &Case, dir: &std::path::Path) {
+    let (runtime, ids) = runtime_with_a_session(dir);
+    let read = || super::super::super::audit::test_support::read_audit_events(&dir.join("audit"));
+    let before = read().len();
+    (case.end)(&runtime, &ids);
+    let last = case.records.last().unwrap().0;
+    let started = Instant::now();
+    while !read()[before..].iter().any(|event| event["kind"] == last) {
+        assert!(started.elapsed() < Duration::from_secs(20), "no {last}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let records: Vec<_> = read()[before..]
+        .iter()
+        .map(|event| {
+            let text = |name: &str| event[name].as_str().map(str::to_string);
+            (text("kind").unwrap(), text("reason"))
+        })
+        .take(case.records.len())
+        .collect();
+    let expected: Vec<_> = case
+        .records
+        .iter()
+        .map(|(kind, reason)| (kind.to_string(), reason.map(str::to_string)))
+        .collect();
+    assert_eq!(records, expected, "{}", case.name);
+    runtime.shutdown();
+}
+
+/// Each case in a process of its own: a runtime has the runtime directory of its process.
+#[test]
+fn the_records_name_what_ended_a_session() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    const NAME: &str = "agent::runtime::tests::session_end::the_records_name_what_ended_a_session";
+    if let Some(name) = std::env::var_os(CHILD) {
+        let case = CASES.iter().find(|case| case.name == name).unwrap();
+        let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        return end_and_compare(case, &dir);
+    }
+    let mut failed = String::new();
+    for case in CASES {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("run");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let user = std::process::Command::new("id").arg("-un").output();
+        let user = String::from_utf8(user.unwrap().stdout).unwrap();
+        let config = format!(
+            r#"
+[agents]
+enabled = true
+audit_path = "{root}/audit"
+state_dir = "{root}/state"
+
+[agents.profiles.one]
+mode = "same-user"
+principal_user = "{user}"
+
+[[agents.profiles.one.rules]]
+rp_id = "rp.test"
+authenticate = "allow"
+register = "deny"
+"#,
+            root = root.display(),
+            user = user.trim(),
+        );
+        std::fs::write(root.join("config.toml"), config).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env(CHILD, case.name)
+            .env("XDG_RUNTIME_DIR", &root)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        if !child.status.success() || !out.contains("1 passed") {
+            let error = String::from_utf8_lossy(&child.stderr);
+            failed += &format!("== {}\n{out}\n{error}\n", case.name);
+        }
+    }
+    assert!(failed.is_empty(), "{failed}");
+}
