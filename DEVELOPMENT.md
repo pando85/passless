@@ -6,7 +6,8 @@
 
 **Required:**
 
-- Rust and Cargo (install via [rustup](https://rustup.rs/))
+- Rust and Cargo 1.93 or later, from your distribution or [rustup](https://rustup.rs/). The tests may need the
+  current stable version.
 
 **System Dependencies:**
 

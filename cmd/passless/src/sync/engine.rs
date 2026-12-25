@@ -355,25 +355,28 @@ impl Engine {
             ..Answer::default()
         };
         let mut card = false;
-        let result = match request.action {
-            Action::Hello { read } => {
+        // Only a login helps against these.
+        let needs_login = match &self.stopped {
+            Some((why @ (Stop::NotLoggedIn | Stop::LoginLost | Stop::OtherServer), _)) => {
+                Some(why.to_string())
+            }
+            _ => None,
+        };
+        let result = match (request.action, needs_login) {
+            (Action::Hello { read }, _) => {
                 answer.hello = Some(self.hello(read, now));
                 answer.done = true;
                 Ok(())
             }
-            Action::Logout { delete_copies } => self.log_out(delete_copies, now),
-            _ if let Some((why @ (Stop::NotLoggedIn | Stop::LoginLost | Stop::OtherServer), _)) =
-                &self.stopped =>
-            {
-                Err(why.to_string())
-            }
-            Action::Now { confirmed } => {
+            (Action::Logout { delete_copies }, _) => self.log_out(delete_copies, now),
+            (Action::Now { .. } | Action::Resend { .. }, Some(why)) => Err(why),
+            (Action::Now { confirmed }, None) => {
                 card = true;
                 self.confirm(&confirmed, now);
                 self.retry(now);
                 Ok(())
             }
-            Action::Resend { site } => self.resend(site.as_deref(), now),
+            (Action::Resend { site }, None) => self.resend(site.as_deref(), now),
         };
         if let Err(e) = result {
             answer.error = Some(e);

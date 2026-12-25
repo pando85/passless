@@ -3,6 +3,7 @@ name = "passless-core"
 description = "Core types and configuration for Passless"
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license-file.workspace = true
 version.workspace = true
 

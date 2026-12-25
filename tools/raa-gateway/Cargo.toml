@@ -2,6 +2,7 @@
 name = "raa-gateway"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Authenticated MCP Streamable HTTP gateway to `passless agent mcp playwright`"
 

@@ -1988,12 +1988,19 @@ fn now_sends_at_once_and_also_what_was_refused() {
     world.server().down = false;
     world.server().stop = Some(Stop::KeyChanged);
     assert_eq!(pc.ask(now()), Some(Stop::KeyChanged.to_string()));
+    // It may be over, so both ask again.
+    let resend = || Action::Resend { site: None };
+    world.server().stop = None;
+    assert_eq!(pc.ask(resend()), None);
     // Only a login helps, so it does not even ask.
     world.server().stop = Some(Stop::LoginLost);
     pc.ask(now());
     let lists = world.server().lists;
     assert_eq!(pc.ask(now()), Some(Stop::LoginLost.to_string()));
+    assert_eq!(pc.ask(resend()), Some(Stop::LoginLost.to_string()));
     assert_eq!(world.server().lists, lists);
+    // The status needs no login.
+    assert_eq!(pc.ask(Action::Hello { read: false }), None);
 }
 
 #[test]

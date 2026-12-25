@@ -5,6 +5,7 @@ categories = ["command-line-utilities"]
 keywords = ["passkeys", "fido2", "auth", "password-manager", "pass"]
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 version.workspace = true
