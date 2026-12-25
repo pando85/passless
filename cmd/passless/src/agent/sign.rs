@@ -3576,6 +3576,7 @@ pub(crate) mod tests {
                 escalation_cooldown: 600,
                 browser_profile_mib: 512,
                 audit_max_mib: 0,
+                reload_on_change: false,
                 allow_automatic_human_path: false,
                 browser_path: None,
                 firecrawl: None,

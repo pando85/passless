@@ -752,7 +752,11 @@ fn run() -> Result<()> {
     let agent_config_source =
         AppConfig::config_file_path(&args).map(|path| agent::runtime::AgentConfigSource {
             path,
-            human_state_path: config.backend().ok().map(|backend| backend.state_path()),
+            args: || {
+                CliArgs::try_parse()
+                    .map(|cli| cli.args)
+                    .map_err(|e| e.to_string())
+            },
         });
 
     // Validate configuration

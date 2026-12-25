@@ -76,6 +76,7 @@ checks (for example `sign_path_follows_the_lock_order`, and the `lock_order` uni
 | 35 | Profile bookkeeping: `active_browser`, `shared_browsers` | `runtime.rs` (`ProfileRuntime`) | Short sections. They never nest with each other. `Launches::unfinished` is of the same rank; its condvar is waited on with nothing held. |
 | 40 T | Backend credential storage, and `pin_storage` | `backend.rs`, `runtime.rs` (`ProfileRuntime.credential_storage`) | The browser launch reads storage with nothing else held. Ceremonies release storage before key use (see "Fixed in P5"). |
 | 45 T | `AgentRuntime::agent_config` (`RwLock`) | `runtime.rs` | Read for the live profile configuration on launch. A reload holds the write guard across `PolicyRuntime::reload` and releases it before closing browsers. |
+| — | `AgentRuntime::config_watch` | `runtime.rs` | A leaf: the text of the configuration file that was applied or seen last. A reload takes it under `agent_config` (45), so that the thread that looks at the file (`config_loop`) never applies an older text after a newer one. That thread takes it alone, and reads the file with nothing held. |
 | 50 T | `SignContextRegistry` maps: `entries`, `registration_entries`, `revoked_registrations`, `revoked_signs` | `sign.rs` | They never nest. Each guard is released before the next map is locked and before a session is revoked. |
 | 55 T | `RequestLimiter::profiles` | `capacity.rs` | Per-profile request counters; a short section with nothing nested. |
 | 60 T | `AgentSession::state` (replay table and budget) | `session.rs` | Taken by `claim`, `record_completion` and `operations_used`. Never held across the in-flight slot. |
@@ -267,7 +268,7 @@ The order is unchanged.
 
 **Reload** (`handle_reload_policy`) takes these locks in this order:
 
-1. `agent_config` write (45);
+1. `agent_config` write (45), and under it `config_watch` for a moment;
 2. `reload_lock` (68);
 3. each policy lock in turn (70), then the epoch gate (69) to bump the revocation epochs of the changed
    profiles, all together;

@@ -892,28 +892,7 @@ impl AppConfig {
         {
             log::info!("Loading configuration from: {}", path.display());
             let content = std::io::read_to_string(BufReader::new(f)).unwrap_or_default();
-
-            #[cfg(feature = "agent")]
-            let agent_config = AgentConfig::from_toml_str(&content, &path.display().to_string())?;
-
-            match toml::from_str::<<AppConfig as ClapSerde>::Opt>(&content) {
-                Ok(file_config) => {
-                    #[allow(unused_mut)]
-                    let mut config = AppConfig::from(file_config).merge(&mut args.config);
-                    #[cfg(feature = "agent")]
-                    {
-                        config.agents = agent_config;
-                    }
-                    return Ok(config);
-                }
-                Err(e) => {
-                    return Err(Error::Config(format!(
-                        "failed to parse config file {}: {}",
-                        path.display(),
-                        e
-                    )));
-                }
-            }
+            return Self::parse(&content, path, args);
         }
 
         #[allow(unused_mut)]
@@ -921,6 +900,28 @@ impl AppConfig {
         #[cfg(feature = "agent")]
         {
             config.agents = AgentConfig::default();
+        }
+        Ok(config)
+    }
+
+    /// The configuration of a file at `path` with this `content`, with what `args` say instead of it.
+    pub fn parse(content: &str, path: &Path, args: &mut Args) -> crate::error::Result<Self> {
+        #[cfg(feature = "agent")]
+        let agent_config = AgentConfig::from_toml_str(content, &path.display().to_string())?;
+
+        let file_config = toml::from_str::<<AppConfig as ClapSerde>::Opt>(content);
+        let file_config = file_config.map_err(|e| {
+            Error::Config(format!(
+                "failed to parse config file {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
+        #[allow(unused_mut)]
+        let mut config = AppConfig::from(file_config).merge(&mut args.config);
+        #[cfg(feature = "agent")]
+        {
+            config.agents = agent_config;
         }
         Ok(config)
     }

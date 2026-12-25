@@ -24,6 +24,7 @@ use passless_core::agent::{
 use passless_core::audit_stdout::AuditStdout;
 use passless_core::config::SecurityConfig;
 use passless_core::metrics::{DaemonMetrics, Metrics};
+use passless_core::{AppConfig, Args};
 
 use super::account_selection::AccountSelections;
 use super::audit::AuditGate;
@@ -62,6 +63,7 @@ use passless_core::agent::config::CdpExposeMode;
 
 use crate::storage::{CANNOT_OPEN, CredentialStorage, for_each_readable, passed_over};
 mod browser_ensure;
+mod config_watch;
 mod gates;
 mod interception;
 mod launches;
@@ -118,18 +120,24 @@ pub struct RuntimeStartParams<'a> {
 pub struct AgentConfigSource {
     /// The Passless configuration file the daemon started from.
     pub path: std::path::PathBuf,
-    /// The human backend state path, for the agent root overlap check of `AgentConfig::validate`.
-    pub human_state_path: Option<std::path::PathBuf>,
+    /// The arguments that it was started with, which count before the file.
+    pub args: fn() -> Result<Args, String>,
 }
 
 impl AgentConfigSource {
-    /// Read, parse and validate the `[agents]` table of the configuration file.
-    pub fn load(&self) -> Result<AgentConfig, String> {
-        let config = AgentConfig::from_config_file(&self.path).map_err(|e| e.format_cli())?;
+    pub fn read(&self) -> Result<String, String> {
+        config_watch::read(&self.path)
+            .map_err(|e| format!("cannot read {}: {e}", self.path.display()))
+    }
+
+    /// The `[agents]` table of the file with this `content`, which has to be one that the daemon can
+    /// start with. Nothing else of it is looked at after the start.
+    pub fn parse(&self, content: &str) -> Result<AgentConfig, String> {
+        let config = AppConfig::parse(content, &self.path, &mut (self.args)()?)
+            .and_then(|config| config.check_startup().map(|()| config));
         config
-            .validate(self.human_state_path.as_deref())
-            .map_err(|e| e.format_cli())?;
-        Ok(config)
+            .map(|config| config.agents)
+            .map_err(|e| e.format_cli())
     }
 }
 
@@ -565,14 +573,13 @@ impl std::fmt::Display for ReloadRefused {
 /// and apply it to `policy_runtime`. On any error nothing changes: the old generation, sessions and
 /// revocation epoch stay in force (ADR 0014 section 6.4).
 fn reload_policy_from_source(
-    source: Option<&AgentConfigSource>,
+    source: &AgentConfigSource,
+    content: &str,
     current: &AgentConfig,
     policy_runtime: &PolicyRuntime,
     human_path_automatic: bool,
 ) -> Result<(AgentConfig, super::policy_engine::ReloadOutcome), ReloadRefused> {
-    let source =
-        source.ok_or_else(|| "the daemon was started without a configuration file".to_string())?;
-    let config = source.load()?;
+    let config = source.parse(content)?;
     if let Some(reason) = current.reload_incompatibility(&config) {
         return Err(ReloadRefused {
             reason: format!("{} (restart the daemon to apply it)", reason),
@@ -1392,6 +1399,7 @@ pub struct AgentRuntime {
     daemon_gid: u32,
     agent_config: std::sync::RwLock<AgentConfig>,
     config_source: Option<AgentConfigSource>,
+    config_watch: Mutex<config_watch::ConfigWatch>,
     sign_registry: Arc<SignContextRegistry>,
     sign_server_shutdown: Arc<AtomicBool>,
     sign_server_handle: Mutex<Option<JoinHandle<()>>>,
@@ -1961,6 +1969,7 @@ impl AgentRuntime {
             daemon_gid,
             agent_config: std::sync::RwLock::new(agent_config.clone()),
             config_source,
+            config_watch: Mutex::default(),
             sign_registry,
             sign_server_shutdown,
             sign_server_handle: Mutex::new(Some(sign_server_handle)),
@@ -1980,6 +1989,9 @@ impl AgentRuntime {
         runtime.spawn_loop("agent-runtime-loop", Self::runtime_loop)?;
         runtime.spawn_loop("agent-profile-size", Self::profile_size_loop)?;
         runtime.remove_browser_leftovers();
+        if agent_config.reload_on_change {
+            runtime.spawn_loop("agent-config", Self::config_loop)?;
+        }
 
         Ok(runtime)
     }
@@ -4173,19 +4185,42 @@ impl AgentRuntime {
             )
         })?;
 
-        let rejected = |message: ReloadRefused| {
-            warn!(
-                "policy reload rejected, keeping generation {}: {}",
-                self.policy_runtime.generation_number(),
-                message
-            );
+        let outcome = self.apply_policy(None).map_err(|message| {
             ProtocolError::new(
                 ErrorCode::BadRequest,
                 format!("policy reload rejected: {}", message),
                 RecommendedAction::FixRequest,
             )
-        };
+        })?;
+        if let Some(outcome) = outcome.filter(|outcome| !outcome.changed()) {
+            self.record_recompile(profile_id, &outcome);
+        }
+        Ok(AdminResponse::PolicyRecompiled)
+    }
 
+    fn record_recompile(
+        &self,
+        profile_id: &ProfileId,
+        outcome: &super::policy_engine::ReloadOutcome,
+    ) {
+        let event = super::audit_events::AdminPolicyRecompileBuilder::new(
+            profile_id.clone(),
+            outcome.generation,
+        );
+        let _ = self.audit_gate.record(event.build());
+    }
+
+    /// Put the policy of the configuration file in force, or the text that the watch found, unless
+    /// the file was applied again since: then the answer is `None`. Sessions of the profiles it changes
+    /// end, and each has an audit record. An error leaves everything as it was.
+    fn apply_policy(
+        &self,
+        watched: Option<&str>,
+    ) -> Result<Option<super::policy_engine::ReloadOutcome>, ReloadRefused> {
+        let source = self
+            .config_source
+            .as_ref()
+            .ok_or_else(|| "the daemon was started without a configuration file".to_string())?;
         // The configuration lock is held across the reload so concurrent reloads apply in order
         // and the stored configuration always matches the compiled policy. It is released before
         // browsers are closed (the browser manager ranks below it, LOCKING.md).
@@ -4195,13 +4230,39 @@ impl AgentRuntime {
                 .agent_config
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (config, outcome) = reload_policy_from_source(
-                self.config_source.as_ref(),
-                &current,
-                &self.policy_runtime,
-                self.human_path_automatic,
-            )
-            .map_err(rejected)?;
+            let content = match watched {
+                Some(content) if !self.config_watch().is_last(content) => return Ok(None),
+                Some(content) => Ok(content.to_string()),
+                None => {
+                    let content = source.read();
+                    self.config_watch().tried(content.as_deref().ok());
+                    content
+                }
+            };
+            let (config, outcome) = content
+                .map_err(ReloadRefused::from)
+                .and_then(|content| {
+                    reload_policy_from_source(
+                        source,
+                        &content,
+                        &current,
+                        &self.policy_runtime,
+                        self.human_path_automatic,
+                    )
+                })
+                .inspect_err(|message| {
+                    let level = match watched {
+                        // Nobody waits for the answer.
+                        Some(_) => log::Level::Error,
+                        None => log::Level::Warn,
+                    };
+                    log::log!(
+                        level,
+                        "policy reload rejected, keeping generation {}: {}",
+                        self.policy_runtime.generation_number(),
+                        message
+                    );
+                })?;
             self.escalation.set_cooldown(config.escalation_cooldown());
             let removed: Vec<_> = current
                 .profiles_missing_in(&config)
@@ -4220,71 +4281,96 @@ impl AgentRuntime {
             *current = config;
             (outcome, removed)
         };
-
-        let gen_event = super::audit_events::AdminPolicyRecompileBuilder::new(
-            profile_id.clone(),
-            outcome.generation,
-        )
-        .build();
-        let _ = self.audit_gate.record(gen_event);
-
-        if outcome.changed() {
-            // Pending escalations of these profiles were raised under the old policy: cancel them
-            // (`escalation.revoked`, `reason = policy_reload`). The epoch bump already makes
-            // their waiters' sessions invalid; this also withdraws the prompts at once.
-            for profile in &outcome.changed_profiles {
-                self.escalation.cancel_profile(profile);
-            }
-            let mut ending = Vec::new();
-            for profile in &removed {
-                let request = super::audit_events::AdminProfileDisableRequestBuilder::new(
-                    profile.profile_id.clone(),
-                    super::audit_events::DisableRequestReason::PolicyReload,
-                );
-                // Not a reason to let them go on.
-                let _ = self.audit_gate.record(request.build());
-                ending.extend(self.end_sessions_of_disabled(&profile.profile_id));
-            }
-            let revoked = self.revoke_stale_bearers_and_close_browsers(
-                &outcome.changed_profiles,
-                RevokeReason::PolicyReload,
-            );
-            for managed in ending {
-                self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
-            }
-            for profile in &removed {
-                let disabled = super::audit_events::AdminProfileDisableBuilder::new(
-                    profile.profile_id.clone(),
-                );
-                let _ = self.audit_gate.record(disabled.build());
-                warn!(
-                    "profile {} is no longer in the configuration: its sessions ended, and it stays \
-                     disabled until a restart",
-                    profile.profile_id
-                );
-            }
-            let names: Vec<&str> = outcome
-                .changed_profiles
-                .iter()
-                .map(|p| p.as_str())
-                .collect();
-            info!(
-                "policy reloaded: generation {}; {} of {} profile(s) changed ({}), {} bearer(s) \
-                 revoked",
-                outcome.generation,
-                names.len(),
-                self.profiles.len(),
-                names.join(", "),
-                revoked
-            );
-        } else {
+        if !outcome.changed() {
             info!(
                 "policy reloaded: unchanged (generation {}); sessions kept",
                 outcome.generation
             );
+            return Ok(Some(outcome));
         }
 
-        Ok(AdminResponse::PolicyRecompiled)
+        // Pending escalations of these profiles were raised under the old policy: cancel them
+        // (`escalation.revoked`, `reason = policy_reload`). The epoch bump already makes their
+        // waiters' sessions invalid; this also withdraws the prompts at once.
+        for profile in &outcome.changed_profiles {
+            self.escalation.cancel_profile(profile);
+        }
+        let mut ending = Vec::new();
+        for profile in &removed {
+            let request = super::audit_events::AdminProfileDisableRequestBuilder::new(
+                profile.profile_id.clone(),
+                super::audit_events::DisableRequestReason::PolicyReload,
+            );
+            // Not a reason to let them go on.
+            let _ = self.audit_gate.record(request.build());
+            ending.extend(self.end_sessions_of_disabled(&profile.profile_id));
+        }
+        let revoked = self.revoke_stale_bearers_and_close_browsers(
+            &outcome.changed_profiles,
+            RevokeReason::PolicyReload,
+        );
+        for managed in ending {
+            self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
+        }
+        for profile in &removed {
+            let disabled =
+                super::audit_events::AdminProfileDisableBuilder::new(profile.profile_id.clone());
+            let _ = self.audit_gate.record(disabled.build());
+            warn!(
+                "profile {} is no longer in the configuration: its sessions ended, and it stays \
+                 disabled until a restart",
+                profile.profile_id
+            );
+        }
+        // Last, since there may be many: the browsers do not stay open until these are on the disk.
+        for profile in &outcome.changed_profiles {
+            self.record_recompile(profile, &outcome);
+        }
+        let names: Vec<&str> = outcome
+            .changed_profiles
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        info!(
+            "policy reloaded: generation {}; {} of {} profile(s) changed ({}), {} bearer(s) revoked",
+            outcome.generation,
+            names.len(),
+            self.profiles.len(),
+            names.join(", "),
+            revoked
+        );
+        Ok(Some(outcome))
+    }
+
+    fn config_watch(&self) -> std::sync::MutexGuard<'_, config_watch::ConfigWatch> {
+        self.config_watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Apply changes of the configuration file (`agents.reload_on_change`), on a thread of its own:
+    /// a reload can wait for browsers to end.
+    fn config_loop(self: &Arc<Self>) {
+        let Some(source) = &self.config_source else {
+            return;
+        };
+        while !self.shutdown.load(Ordering::Acquire) {
+            let content = config_watch::read(&source.path);
+            let look = self.config_watch().look(content);
+            match look {
+                config_watch::Look::Nothing => {}
+                config_watch::Look::Changed(content) => {
+                    let _ = self.apply_policy(Some(&content));
+                }
+                config_watch::Look::Unreadable(e) => {
+                    log::error!("cannot read {}: {}", source.path.display(), e);
+                }
+            }
+            let next = Instant::now() + config_watch::INTERVAL;
+            while Instant::now() < next && !self.shutdown.load(Ordering::Acquire) {
+                std::thread::sleep(LOOP_INTERVAL);
+            }
+        }
     }
 
     fn require_profile(&self, profile_id: &ProfileId) -> Result<(), ProtocolError> {
@@ -5978,6 +6064,7 @@ mod tests {
     use crate::storage::tests::{BOTH_ORDERS, Damaged};
 
     mod over_limit;
+    mod reload;
     mod session_end;
     mod sites;
     mod stopped_browser;
@@ -6633,6 +6720,20 @@ register = "deny"
         ProfileId::new("coding").unwrap()
     }
 
+    /// Those of a daemon that was started without any.
+    pub(super) fn no_args() -> Result<Args, String> {
+        clap::Parser::try_parse_from(["passless"]).map_err(|e: clap::Error| e.to_string())
+    }
+
+    fn reload(
+        source: &AgentConfigSource,
+        current: &AgentConfig,
+        policy: &PolicyRuntime,
+        automatic: bool,
+    ) -> Result<(AgentConfig, super::super::policy_engine::ReloadOutcome), ReloadRefused> {
+        reload_policy_from_source(source, &source.read()?, current, policy, automatic)
+    }
+
     fn reload_fixture() -> (
         tempfile::TempDir,
         AgentConfigSource,
@@ -6644,9 +6745,10 @@ register = "deny"
         write_agent_config(&path, &dir.path().join("audit"), "");
         let source = AgentConfigSource {
             path,
-            human_state_path: None,
+            args: no_args,
         };
-        let config = source.load().expect("the initial configuration is valid");
+        let config = source.parse(&source.read().unwrap());
+        let config = config.expect("the initial configuration is valid");
         let runtime = PolicyRuntime::new(&config, Arc::new(SystemClock), None).unwrap();
         (dir, source, config, runtime)
     }
@@ -6656,7 +6758,7 @@ register = "deny"
     #[test]
     fn reload_keeps_the_automatic_human_path_guard() {
         let (_dir, source, config, runtime) = reload_fixture();
-        let err = reload_policy_from_source(Some(&source), &config, &runtime, true).unwrap_err();
+        let err = reload(&source, &config, &runtime, true).unwrap_err();
         assert!(err.reason.contains("allow_automatic_human_path"), "{err}");
         assert_eq!(runtime.generation_number(), 1);
         assert_eq!(runtime.revocation_epoch(&coding()), 1);
@@ -6665,8 +6767,7 @@ register = "deny"
     #[test]
     fn reload_with_an_unchanged_file_revokes_nothing() {
         let (_dir, source, config, runtime) = reload_fixture();
-        let (_, outcome) =
-            reload_policy_from_source(Some(&source), &config, &runtime, false).unwrap();
+        let (_, outcome) = reload(&source, &config, &runtime, false).unwrap();
         assert!(!outcome.changed());
         assert_eq!(runtime.generation_number(), 1);
         assert_eq!(runtime.revocation_epoch(&coding()), 1);
@@ -6680,8 +6781,7 @@ register = "deny"
             &dir.path().join("audit"),
             "max_operations = 5\n",
         );
-        let (next, outcome) =
-            reload_policy_from_source(Some(&source), &config, &runtime, false).unwrap();
+        let (next, outcome) = reload(&source, &config, &runtime, false).unwrap();
         assert!(outcome.changed());
         assert_eq!(next.profiles["coding"].max_operations, 5);
         assert_eq!(runtime.generation_number(), 2);
@@ -6704,7 +6804,7 @@ register = "deny"
 
         // Not TOML.
         std::fs::write(&source.path, "[agents\nenabled = ").unwrap();
-        assert!(reload_policy_from_source(Some(&source), &config, &runtime, false).is_err());
+        assert!(reload(&source, &config, &runtime, false).is_err());
         rejected(&runtime);
 
         // TOML, but an unknown rule action.
@@ -6713,7 +6813,7 @@ register = "deny"
             .unwrap()
             .replace("authenticate = \"allow\"", "authenticate = \"maybe\"");
         std::fs::write(&source.path, text).unwrap();
-        assert!(reload_policy_from_source(Some(&source), &config, &runtime, false).is_err());
+        assert!(reload(&source, &config, &runtime, false).is_err());
         rejected(&runtime);
 
         // Valid, but fails `AgentConfig::validate` (max_operations out of range).
@@ -6722,7 +6822,7 @@ register = "deny"
             &dir.path().join("audit"),
             "max_operations = 0\n",
         );
-        assert!(reload_policy_from_source(Some(&source), &config, &runtime, false).is_err());
+        assert!(reload(&source, &config, &runtime, false).is_err());
         rejected(&runtime);
 
         // A change only a restart can apply.
@@ -6737,17 +6837,21 @@ register = "deny"
             1,
         );
         std::fs::write(&source.path, text).unwrap();
-        let err = reload_policy_from_source(Some(&source), &config, &runtime, false).unwrap_err();
+        let err = reload(&source, &config, &runtime, false).unwrap_err();
         assert!(err.reason.contains("restart"), "{err}");
         rejected(&runtime);
 
         // A missing file.
         std::fs::remove_file(&source.path).unwrap();
-        assert!(reload_policy_from_source(Some(&source), &config, &runtime, false).is_err());
+        assert!(reload(&source, &config, &runtime, false).is_err());
         rejected(&runtime);
 
-        // No configuration file at all.
-        assert!(reload_policy_from_source(None, &config, &runtime, false).is_err());
+        // Something that is not in `[agents]`, but that the daemon could not start with.
+        write_agent_config(&source.path, &dir.path().join("audit"), "");
+        let text = std::fs::read_to_string(&source.path).unwrap();
+        std::fs::write(&source.path, format!("backend_type = \"other\"\n{text}")).unwrap();
+        let err = reload(&source, &config, &runtime, false).unwrap_err();
+        assert!(err.reason.contains("backend_type"), "{err}");
         rejected(&runtime);
     }
 
