@@ -97,6 +97,7 @@ sequenceDiagram
   started ends with it: the kernel ends the whole PID namespace.
 - **A program that asks to be traced** (`PTRACE_TRACEME`) gets the first process of its PID namespace as the tracer. It then only
   stops, and has not ended.
+- **No program has the launcher's log.** Its standard descriptors are the daemon's pipes, or `/dev/null` for the browser.
 - **`StopBrowser`** ends only the browser, for a session whose browser is replaced. The MCP server and what it started go on.
 - **A message out of turn**, one that was cut or one with too many descriptors ends the connection, and with it the session.
 - **Killing reaches everything.** The launcher is PID 1 of its container, so one system call kills all other processes at once,
@@ -189,7 +190,7 @@ All that a session can write to is memory with a hard size: a tmpfs for each of 
   covers them, and the kernel ends a program of the slot when it is passed.
 - **Turn swap off**, on the host or for the slot's container (`memswap_limit` equal to `mem_limit` in compose). The memory limit does
   not count swap, and what is swapped out, such as cookies, gets to the host's disk. Kubernetes gives a pod no swap unless the node
-  is set up for it. The launcher logs a warning if its container may swap, and tells the daemon.
+  is set up for it. The launcher logs a warning if its container may swap and the host has any, and tells the daemon.
 - **Profile data counts as the slot's memory.** The limit has to cover the volumes and the browser. The launcher logs both.
 - **The number of files** can be limited with Docker's `nr_inodes=` beside `size=`. Kubernetes has nothing like it. The
   launcher logs when a session left 100,000 files or more.
@@ -228,5 +229,6 @@ The launcher tries out what a session needs before it connects, and says in the 
 | `user namespaces are refused` | Use the seccomp profile `contrib/raa/seccomp.json`, and allow them on the host |
 | `kernel.apparmor_restrict_unprivileged_userns=0` | Ubuntu lets programs make user namespaces and not use them. Set this on the host |
 | `this has to be the first process of a container` | Run it without an init and without a shared process namespace |
+| `this must not run in a terminal` | Remove `tty: true`. A session could open the terminal and stop its output, and the launcher would wait forever with its next line for the log |
 | `this must not run as root` | Give each slot a user of its own |
 | `the browser could open /dev/hidraw...` or `/dev/bus/usb/...` | Do not give security keys to the container: a browser could sign with them past the rules |

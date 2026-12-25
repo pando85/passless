@@ -35,6 +35,14 @@ pub fn check() -> Result<Limits, String> {
     if unsafe { libc::geteuid() } == 0 {
         return Err("this must not run as root: give each slot a user of its own".to_string());
     }
+    // SAFETY: a plain call.
+    if (0..=2).any(|fd| unsafe { libc::isatty(fd) } == 1) {
+        return Err(
+            "this must not run in a terminal (`tty: true`): a session could stop its output, and with it \
+             this launcher"
+                .to_string(),
+        );
+    }
     if let Some(key) = security_keys()?.into_iter().find(|path| is_usable(path)) {
         return Err(format!(
             "the browser could open {}: do not give this device to the container",
@@ -130,10 +138,19 @@ fn limits() -> Result<Limits, String> {
             .to_string()
     })?;
     // Not in it: `memory.max` counts no swap.
-    let swap = fs::read_to_string(group.join("memory.swap.max"))
-        .ok()
-        .and_then(|limit| limit.trim().parse().ok());
+    let swap = match fs::read_to_string("/proc/meminfo") {
+        Ok(info) if has_no_swap(&info) => Some(0),
+        _ => fs::read_to_string(group.join("memory.swap.max"))
+            .ok()
+            .and_then(|limit| limit.trim().parse().ok()),
+    };
     Ok(Limits { memory, swap })
+}
+
+/// Whether the host has no swap at all, by its `/proc/meminfo`.
+fn has_no_swap(info: &str) -> bool {
+    let total = info.lines().find_map(|l| l.strip_prefix("SwapTotal:"));
+    total.is_some_and(|total| total.trim() == "0 kB")
 }
 
 #[cfg(test)]
@@ -181,6 +198,13 @@ mod tests {
         ] {
             assert_eq!(place(&format!("{good}{line}\n")), Some(PathBuf::from(path)));
         }
+    }
+
+    #[test]
+    fn a_host_without_swap_is_known() {
+        assert!(has_no_swap("MemTotal: 5 kB\nSwapTotal:             0 kB\n"));
+        assert!(!has_no_swap("SwapFree: 0 kB\nSwapTotal:       10 kB\n"));
+        assert!(!has_no_swap("MemTotal: 5 kB\n"));
     }
 
     #[test]

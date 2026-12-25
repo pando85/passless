@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::size_of;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
@@ -24,6 +25,13 @@ const MIB: u64 = 1024 * 1024;
 /// The memory limit that the container shows. The host's own control groups are none of the tests'.
 const MEMORY: u64 = 2048 * MIB;
 const SWAP: u64 = 5 * MIB;
+
+/// How much the container may swap: nothing if the host has none.
+fn swap() -> u64 {
+    let info = fs::read_to_string("/proc/meminfo").unwrap();
+    let mut words = info.split_whitespace().skip_while(|w| *w != "SwapTotal:");
+    if words.nth(1) == Some("0") { 0 } else { SWAP }
+}
 const WAIT: Duration = Duration::from_secs(20);
 /// Where the container has the daemon's socket.
 const SOCKET: &str = "/run/launch/launcher.sock";
@@ -150,8 +158,8 @@ impl Link {
                 nonce,
                 volumes,
                 memory: MEMORY,
-                swap: Some(SWAP),
-            } => {
+                swap: Some(allowed),
+            } if allowed == swap() => {
                 assert_eq!(
                     (version.as_str(), nonce.as_str()),
                     (env!("CARGO_PKG_VERSION"), "n-1")
@@ -257,6 +265,8 @@ impl Program {
 struct Container {
     child: Child,
     log: PathBuf,
+    /// The other end of its terminal, which ends with it.
+    _terminal: Option<OwnedFd>,
 }
 
 struct Options {
@@ -266,6 +276,8 @@ struct Options {
     /// What the file with the memory limit says.
     memory: String,
     read_only: &'static [&'static str],
+    /// Which of the launcher's standard descriptors is a terminal.
+    terminal: Option<RawFd>,
 }
 
 impl Default for Options {
@@ -275,6 +287,7 @@ impl Default for Options {
             browser_volume: words(&format!("--size {} --tmpfs /browser", 32 * MIB)),
             memory: MEMORY.to_string(),
             read_only: &["/", "/dev"],
+            terminal: None,
         }
     }
 }
@@ -339,10 +352,31 @@ impl Container {
             )
             .args(["/app/raa-browser", SOCKET])
             .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap());
+        let mut other_end = None;
+        if let Some(fd) = options.terminal {
+            let (mut ours, mut theirs) = (-1, -1);
+            let null = std::ptr::null_mut();
+            // SAFETY: a plain call with valid pointers. The descriptors that it returns are new.
+            let (ours, theirs) = unsafe {
+                assert_eq!(
+                    libc::openpty(&mut ours, &mut theirs, null, null as _, null as _),
+                    0
+                );
+                (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
+            };
+            other_end = Some(ours);
+            match fd {
+                0 => command.stdin(theirs),
+                1 => command.stdout(theirs),
+                _ => command.stderr(theirs),
+            };
+        }
         Self {
             child: command.spawn().expect("bubblewrap is installed"),
             log,
+            _terminal: other_end,
         }
     }
 
@@ -523,7 +557,8 @@ fn program() {
                 "dir {}",
                 std::env::current_dir().unwrap().display()
             ));
-            let status = fs::read_to_string("/proc/self/status").unwrap();
+            // Of this thread: libc blocks signals in the first one while it starts others.
+            let status = fs::read_to_string("/proc/thread-self/status").unwrap();
             for name in ["CapEff", "NoNewPrivs", "Seccomp", "SigBlk"] {
                 let line = status
                     .lines()
@@ -542,6 +577,11 @@ fn program() {
                 .collect();
             fds.sort();
             say(format!("fds {fds:?}"));
+            let mut inodes = Vec::new();
+            for fd in fds {
+                inodes.push(fs::metadata(format!("/proc/self/fd/{fd}")).unwrap().ino());
+            }
+            say(format!("inodes {inodes:?}"));
             let interfaces: Vec<String> = fs::read_to_string("/proc/self/net/dev")
                 .unwrap()
                 .lines()
@@ -667,6 +707,8 @@ fn program() {
             unsafe {
                 let child = libc::fork();
                 if child == 0 {
+                    // Not before the other one has left.
+                    while libc::getpgid(libc::getppid()) == libc::getpgrp() {}
                     loop {
                         libc::kill(0, libc::SIGSTOP);
                     }
@@ -931,7 +973,7 @@ fn programs_reach_the_daemon_through_the_sockets_that_it_got() {
     link.end();
     assert!(
         container.log().contains("/browser can take 32 MiB")
-            && container.log().contains("the container may swap"),
+            && container.log().contains("the container may swap") == (swap() > 0),
         "{}",
         container.log()
     );
@@ -966,7 +1008,7 @@ fn nothing_of_a_session_is_left_for_the_next_one() {
 #[test]
 #[ignore = "needs bubblewrap"]
 fn a_program_has_only_what_it_was_given() {
-    let (_dir, _daemon, _container, link) = slot();
+    let (_dir, _daemon, container, link) = slot();
     let mut server = link.start(Part::Server, "inspect");
     let mut browser = link.start(Part::Browser, "inspect");
     for (program, dir, fds) in [
@@ -980,6 +1022,11 @@ fn a_program_has_only_what_it_was_given() {
         program.hears("Seccomp: 2");
         program.hears("SigBlk: 0000000000000000");
         program.hears(fds);
+        // It could block the launcher through its log.
+        let log = fs::metadata(&container.log).unwrap().ino();
+        let inodes = program.hear().unwrap();
+        let mut inodes = inodes.split(|c: char| !c.is_ascii_digit());
+        assert!(!inodes.any(|inode| inode == log.to_string()));
     }
     server.hears("network lo");
 }
@@ -1547,6 +1594,28 @@ fn a_container_that_is_not_fit_never_connects() {
             },
             "cannot read the memory limit",
         ),
+        (
+            Options {
+                terminal: Some(0),
+                ..Options::default()
+            },
+            "must not run in a terminal",
+        ),
+        (
+            Options {
+                terminal: Some(1),
+                ..Options::default()
+            },
+            "must not run in a terminal",
+        ),
+        // What it says is in the terminal.
+        (
+            Options {
+                terminal: Some(2),
+                ..Options::default()
+            },
+            "",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let daemon = Daemon::listen(dir.path());
@@ -1605,7 +1674,8 @@ fn chromium_runs_in_a_slot() {
             our_in.write_all(b"\0").unwrap();
             loop {
                 assert!(
-                    !output.buffer().is_empty() || readable(output.get_ref().as_raw_fd(), WAIT),
+                    // It starts slowly on a busy computer.
+                    !output.buffer().is_empty() || readable(output.get_ref().as_raw_fd(), WAIT * 3),
                     "Chromium does not answer {method}"
                 );
                 let mut answer = Vec::new();
