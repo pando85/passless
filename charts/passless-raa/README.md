@@ -185,10 +185,25 @@ networkPolicy:
           protocol: TCP
 ```
 
+## Space and memory for the browsers
+
+Each session is a browser. What websites store in it, and its cache, are in a volume in memory that all browsers of the pod share:
+
+| Value | Default | |
+| --- | --- | --- |
+| `gateway.maxSessions` | 8 | Browsers at the same time |
+| `passless.browserProfileMib` | 128 | MiB that each may take there. One that takes more is ended, and its agent is told why |
+| `runSize` | empty | Size of the volume. Empty: the limit above for each session, and for at least eight |
+| `resources.limits.memory` | none | For the whole pod, with this volume in it. We suggest 8Gi for eight sessions |
+
+If your agents use a site that keeps a lot offline, such as a map or a mail program, raise `browserProfileMib`. The volume then grows
+with it, unless `runSize` is set. [What the limit does, and what not](https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-space-of-a-browser),
+with a diagram.
+
 ## Exposing it
 
 The gateway speaks plain HTTP, unless it has a [certificate](#tls-inside-the-cluster). Keep it inside the cluster behind an MCP gateway, or expose it over TLS with
-`ingress` or `httpRoute`. Its sessions are long-lived: set the proxy's read timeout [above the longest call](../../docs/raa/clients.md#behind-agentgateway), such as 5 minutes.
+`ingress` or `httpRoute`. Its sessions are long-lived: set the proxy's read timeout [above the longest call](https://github.com/pando85/passless/blob/master/docs/raa/clients.md#behind-agentgateway), such as 5 minutes.
 
 With static tokens, also set `gateway.trustedProxies` to the proxy's addresses. Otherwise the gateway sees all
 clients as one, and one client's wrong tokens make all of them wait.
