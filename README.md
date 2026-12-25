@@ -54,6 +54,11 @@ flowchart LR
 - List, rename and delete passkeys with `passless client`, also those on hardware keys.
 - Make encrypted [backups](docs/CREDENTIAL_BACKUP.md), and [check your store](docs/security/crypto-audit.md) for weak points.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/pando85/passless/master/assets/sign-in.png" alt="A browser on webauthn.io asks for a security key, and a desktop notification from Passless offers Accept and Deny" width="640">
+  <br><em>Signing in on a test site: the browser asks for the security key, and Passless asks you.</em>
+</p>
+
 **For your AI agents** (experimental)
 
 - They sign in with [your passkeys](docs/agents/same-user.md), or with [passkeys of their own](docs/agents/isolated.md).
