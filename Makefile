@@ -102,6 +102,11 @@ chart-e2e:	## install the Helm chart in throwaway kind clusters and sign in thro
 	charts/passless-raa/tests/e2e-multi-user.sh
 	charts/passless-raa/tests/e2e-workload.sh
 	charts/passless-raa/tests/e2e-ha.sh
+	charts/passless-raa/tests/ha-gate.sh sharing
+
+.PHONY: chart-ha-gate
+chart-ha-gate:	## before a release: lose nodes, Vault and the network under several pods at work, and change versions and keys
+	charts/passless-raa/tests/ha-gate.sh
 
 .PHONY: update-changelog
 update-changelog:	## automatically update changelog based on commits
