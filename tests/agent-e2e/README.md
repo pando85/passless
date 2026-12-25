@@ -255,6 +255,9 @@ her pending request alone; his registration does not use the one she holds an ap
 nothing. E2E-85/revoke: both hold a grant for the same site; revoking one leaves the other signing in without a prompt, both ways.
 E2E-88: `passless client list` and `rename` wait for a verification prompt that is answered after 600 ms, while the daemon sends
 CTAPHID keepalives.
+E2E-92: the question before the first PIN, with `passless client pin set` and in Chromium's own dialog. Refused, closed or
+left by the client, it sets no PIN and the next request is served. Without notifications the PIN is refused, and in automatic mode
+nobody is asked.
 
 ## Expected failures
 

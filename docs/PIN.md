@@ -8,6 +8,15 @@ passless client pin set 1234
 passless client pin change 1234 5678
 ```
 
+Passless asks for a click before the first PIN is set, whatever the settings, also when a browser sets it.
+Refuse if you did not start this: who knows the PIN can use, change and delete your passkeys without a click.
+To change the PIN you need the old one, and no click.
+
+**Without a desktop** there is no notification, and Passless refuses to set a PIN. Start it with
+`PASSLESS_INTERACTION_MODE=automatic`, set the PIN, and restart it without that variable. In that mode
+Passless [answers these questions itself](../README.md#headless-automatic-interaction). Unless you run it that
+way on purpose, use it only for this moment.
+
 ## What it does and what it does not
 
 - It controls the **use** of your passkeys. It helps when somebody uses your open browser for a moment,
@@ -47,6 +56,9 @@ passkeys and the PIN, always needs a click, also with a PIN.
 
 With `PASSLESS_INTERACTION_MODE=automatic`, Passless answers its own questions, so nobody is asked, not even
 before a reset. Only lowering the protection level without a PIN is refused there.
+
+Whatever the settings, a program can ask for a signature that says "nobody was present" (`up=false`), without
+a click. Websites refuse it as a sign-in. Browsers use it to find out whether you have a passkey for a site.
 
 `optional` and `never` differ in one rare case: Git brings in a PIN from another computer in the middle of
 a request. `never` then still accepts a click for that request, `optional` only with `always_uv = false`.
