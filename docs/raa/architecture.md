@@ -143,6 +143,45 @@ For agentgateway these are `passthrough` and `stateful` ([example](oidc.md#agent
 
 Setting it up, the refusals, and what happens when the provider is down: [OIDC](oidc.md).
 
+### From a token to a profile
+
+raa-gateway decides again for every request which profile a token stands for. **The first match decides**, from the top of the
+diagram to the bottom. The first two steps say whether the token is genuine and for this server, the others who it is.
+
+```mermaid
+flowchart TD
+    T([access token]) --> I{"its iss is an issuer of an [[oidc]] table?"}
+    I -- no --> R401["401: get a new token"]
+    I -- "yes: only this table counts from here" --> V{"signed with this issuer's key,<br/>in its lifetime, for an accepted audience?<br/>with sole_audience: for no other"}
+    V -- no --> R401
+    V -- yes --> B{"sub is blocked?"}
+    B -- yes --> R403["403: this user or client has no access"]
+    B -- no --> S{"has all required_scopes?"}
+    S -- no --> R403
+    S -- yes --> U{"sub is in [[oidc.users]]?"}
+    U -- yes --> P1(["the profile of this user"])
+    U -- no --> C1{"rule 1: has all its claims?"}
+    C1 -- yes --> P2(["the shared profile of rule 1"])
+    C1 -- no --> C2{"rule 2, and so on"}
+    C2 -- yes --> P3(["the shared profile of that rule"])
+    C2 -- "none matches" --> R403
+```
+
+- **Nobody gets in by omission.** A token that no user entry and no rule matches is refused, and so is one whose claim is missing
+  or neither text nor a list of texts.
+- **Not in the diagram:** no rule is asked about a `sub` that is empty, too long, or has a space or a character outside ASCII. It gets
+  403 ([`unusable_subject`](oidc.md#refusals)).
+- **Put the narrowest rule first.** If administrators are staff too, the rule for administrators comes before the one for staff.
+  The log line of each new session names the rule that decided.
+- **Issuers cannot be mixed up.** The `iss` of the token selects one table, and only the keys, audiences, users and rules of that
+  table count. The same `sub` at two issuers is two users: `oidc:idp:7` and `oidc:cluster:7`, each with their own sessions.
+- **A rule is as good as its claims.** Users must not be able to change them
+  ([details](oidc.md#one-profile-for-a-group)), and at an issuer that is open to everyone
+  [each rule names the owner](oidc.md#public-issuers).
+
+Complete configurations: [Keycloak](oidc.md#example-keycloak), [Kanidm](oidc.md#example-kanidm),
+[a Kubernetes service account](oidc.md#kubernetes).
+
 ## Logins without an MCP gateway
 
 In both cases below the agent reaches raa-gateway itself, through a TLS proxy or inside the cluster. What
