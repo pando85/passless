@@ -112,7 +112,7 @@ use super::granted_rules::{
 };
 use super::identity::{MonotonicClock, MonotonicTime};
 use super::lock_order::{self, LockLevel, Tracked};
-use super::policy_engine::PolicyRuntime;
+use super::policy_engine::{PolicyRuntime, epoch_holds};
 use super::session::{AgentSession, CeremonyAction};
 
 /// Keys that may wait behind a profile's active prompt.
@@ -574,9 +574,14 @@ impl PreApprovalToken {
         .attributed_to(self.approval.external_principal.as_ref())
     }
 
-    /// Why the token can no longer be used at `now` under `epoch`, if it cannot.
-    fn invalid(&self, now: MonotonicTime, epoch: u64) -> Option<PreApprovalExpireReason> {
-        if epoch != self.revocation_epoch {
+    /// Why the token can no longer be used at `now` under the live `epoch` of its profile, if it
+    /// cannot.
+    fn invalid(
+        &self,
+        now: MonotonicTime,
+        epoch: &dyn RevocationEpoch,
+    ) -> Option<PreApprovalExpireReason> {
+        if !epoch_holds(self.revocation_epoch, epoch.current(&self.approval.profile)) {
             Some(PreApprovalExpireReason::PolicyReload)
         } else if now >= self.expires_at {
             Some(PreApprovalExpireReason::Ttl)
@@ -691,15 +696,15 @@ struct PreRequestRecord {
 /// A pre-request's key: its principal session and its escalation key.
 type PreRequestKey = (PrincipalSessionId, EscalationKey);
 
-/// The live revocation epoch (ADR 0014 section 6.4), read when a pre-approval is issued and
-/// whenever one is checked.
+/// The live revocation epoch of a profile (ADR 0014 section 6.4), read when a pre-approval is
+/// issued and whenever one is checked. An atomic: it may be read under the escalation lock.
 pub trait RevocationEpoch: Send + Sync {
-    fn current(&self) -> u64;
+    fn current(&self, profile: &ProfileId) -> u64;
 }
 
 impl RevocationEpoch for PolicyRuntime {
-    fn current(&self) -> u64 {
-        self.revocation_epoch()
+    fn current(&self, profile: &ProfileId) -> u64 {
+        self.revocation_epoch(profile)
     }
 }
 
@@ -1645,7 +1650,7 @@ impl Inner {
         departure: Departure,
         now: MonotonicTime,
         cooldown: Duration,
-        epoch: u64,
+        epoch: &dyn RevocationEpoch,
         effects: &mut Vec<Effect>,
     ) {
         let Some(remaining) = self.remove_waiter(serial, waiter) else {
@@ -1711,7 +1716,7 @@ impl Inner {
         &mut self,
         serial: u64,
         now: MonotonicTime,
-        epoch: u64,
+        epoch: &dyn RevocationEpoch,
         effects: &mut Vec<Effect>,
     ) {
         if !self
@@ -1759,7 +1764,7 @@ impl Inner {
                         let token = PreApprovalToken {
                             approval: *approval,
                             principal: key.0.clone(),
-                            revocation_epoch: epoch,
+                            revocation_epoch: epoch.current(&key.1.profile),
                             expires_at,
                         };
                         let ttl_secs = expires_at.saturating_duration_since(now) / 1000;
@@ -2370,7 +2375,7 @@ impl EscalationService {
                     }
                     inner.unlink(serial);
                     let now = self.clock.now();
-                    inner.settle_pre_requests(serial, now, self.epoch.current(), &mut effects);
+                    inner.settle_pre_requests(serial, now, self.epoch.as_ref(), &mut effects);
                     if let Some(principal) = &request.principal {
                         // The refusal is the answer; nothing is left to report.
                         inner.pre_requests.remove(&(principal.clone(), key.clone()));
@@ -2442,7 +2447,7 @@ impl EscalationService {
     fn depart(&self, serial: u64, waiter: u64, departure: Departure) {
         let cooldown = self.cooldown();
         let now = self.clock.now();
-        let epoch = self.epoch.current();
+        let epoch = self.epoch.as_ref();
         let mut effects = Vec::new();
         {
             let mut inner = self.lock();
@@ -2521,7 +2526,7 @@ impl EscalationService {
             if withdrawn {
                 inner.record_withdrawal_of(&request, now, cooldown);
             }
-            inner.settle_pre_requests(serial, now, self.epoch.current(), &mut effects);
+            inner.settle_pre_requests(serial, now, self.epoch.as_ref(), &mut effects);
             inner.pump(&request.profile, now, &mut effects);
             inner.collect(serial);
             self.changed.notify_all();
@@ -2840,7 +2845,7 @@ impl EscalationService {
             entry.outcome = Some(outcome);
             let profile = entry.request.profile.clone();
             inner.unlink(serial);
-            inner.settle_pre_requests(serial, now, self.epoch.current(), &mut effects);
+            inner.settle_pre_requests(serial, now, self.epoch.as_ref(), &mut effects);
             inner.pump(&profile, now, &mut effects);
             inner.collect(serial);
             self.changed.notify_all();
@@ -2884,7 +2889,7 @@ impl EscalationService {
         token_reason: PreApprovalExpireReason,
     ) {
         let now = self.clock.now();
-        let epoch = self.epoch.current();
+        let epoch = self.epoch.as_ref();
         let mut effects = Vec::new();
         {
             let mut inner = self.lock();
@@ -3226,7 +3231,7 @@ impl EscalationService {
     /// drop and audit.
     pub fn has_pre_approval(&self, consumer: &PreApprovalConsumer<'_>) -> bool {
         let now = self.clock.now();
-        let epoch = self.epoch.current();
+        let epoch = self.epoch.as_ref();
         let key = (
             consumer.principal.clone(),
             EscalationKey {
@@ -3257,7 +3262,7 @@ impl EscalationService {
         consumer: PreApprovalConsumer<'_>,
     ) -> Option<RegistrationApproval> {
         let now = self.clock.now();
-        let epoch = self.epoch.current();
+        let epoch = self.epoch.as_ref();
         let key = (
             consumer.principal.clone(),
             EscalationKey {
@@ -3380,7 +3385,7 @@ impl EscalationService {
     /// about once a second; every pre-request call runs it first as well.
     pub fn sweep_pre_requests(&self) {
         let now = self.clock.now();
-        let epoch = self.epoch.current();
+        let epoch = self.epoch.as_ref();
         let cooldown = self.cooldown();
         let mut effects = Vec::new();
         {
@@ -3470,7 +3475,7 @@ impl EscalationService {
     /// they are left to [`Self::finish_session_end`].
     pub fn end_principal_session(&self, principal: &PrincipalSessionId) -> SessionEndEffects {
         let now = self.clock.now();
-        let epoch = self.epoch.current();
+        let epoch = self.epoch.as_ref();
         let cooldown = self.cooldown();
         let mut effects = Vec::new();
         {
@@ -3927,7 +3932,7 @@ pub(crate) mod test_support {
         let token = PreApprovalToken {
             approval,
             principal: principal.clone(),
-            revocation_epoch: service.epoch.current(),
+            revocation_epoch: service.epoch.current(profile),
             expires_at,
         };
         let key = EscalationKey {
@@ -3981,8 +3986,13 @@ pub(crate) mod test_support {
     }
 
     /// A revocation epoch the test moves by hand.
-    #[derive(Default)]
     pub struct FixedEpoch(pub AtomicU64);
+
+    impl Default for FixedEpoch {
+        fn default() -> Self {
+            Self(AtomicU64::new(1))
+        }
+    }
 
     impl FixedEpoch {
         pub fn bump(&self) {
@@ -3991,7 +4001,7 @@ pub(crate) mod test_support {
     }
 
     impl RevocationEpoch for FixedEpoch {
-        fn current(&self) -> u64 {
+        fn current(&self, _: &ProfileId) -> u64 {
             self.0.load(Ordering::SeqCst)
         }
     }
@@ -7583,6 +7593,23 @@ mod tests {
                 h.service
                     .take_pre_approval(consumer("r.example", &a))
                     .is_some()
+            );
+        }
+
+        #[test]
+        fn a_token_of_a_profile_that_is_gone_is_dropped() {
+            let h = harness();
+            let a = principal(1);
+            issue_token(&h, "r.example", &a);
+            h.epoch.0.store(
+                super::super::super::policy_engine::NO_REVOCATION_EPOCH,
+                Ordering::SeqCst,
+            );
+            assert!(!h.service.has_pre_approval(&consumer("r.example", &a)));
+            assert!(
+                h.service
+                    .take_pre_approval(consumer("r.example", &a))
+                    .is_none()
             );
         }
 

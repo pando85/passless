@@ -228,7 +228,7 @@ fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedI
     let active = ActiveBrowserLease {
         lease_id: lease.clone(),
         session_id: session.clone(),
-        over_limit: false,
+        ended: None,
     };
     let browsers = &runtime.profiles[&profile].active_browser;
     browsers.lock().unwrap().insert(session.clone(), active);
@@ -360,4 +360,36 @@ fn the_records_name_what_ended_a_session() {
         .filter_map(|case| in_own_process(NAME, case.name).err())
         .collect();
     assert!(failed.is_empty(), "{failed}");
+}
+
+/// Not only what the daemon still finds in its lists: an operation under way has its session already.
+#[test]
+fn after_the_end_of_all_sessions_no_operation_under_way_can_sign() {
+    use super::super::super::session::SessionInvalid;
+
+    const NAME: &str = "agent::runtime::tests::session_end::after_the_end_of_all_sessions_no_operation_under_way_can_sign";
+    let Some((_, dir)) = own_process() else {
+        in_own_process(NAME, "all").unwrap();
+        return;
+    };
+    let path = dir.join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    let start = config.find("[agents.profiles.one]").unwrap();
+    let two = config[start..].replace("profiles.one", "profiles.two");
+    std::fs::write(&path, config + &two).unwrap();
+    let (runtime, config) = start_runtime(&dir);
+    let policy = &runtime.policy_runtime;
+    let sessions = || {
+        ["one", "two"].map(|name| {
+            let id = ProfileId::new(name).unwrap();
+            runtime.new_bearer_session(&id, [0; 32], &config.profiles[name])
+        })
+    };
+    let before = sessions();
+    assert_eq!(before.each_ref().map(|s| s.check(policy)), [Ok(()); 2]);
+    runtime.handle_revoke_all_sessions().unwrap();
+    let refused = [Err(SessionInvalid::EpochChanged); 2];
+    assert_eq!(before.each_ref().map(|s| s.check(policy)), refused);
+    assert_eq!(sessions().each_ref().map(|s| s.check(policy)), [Ok(()); 2]);
+    runtime.shutdown();
 }

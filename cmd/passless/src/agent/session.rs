@@ -31,6 +31,7 @@ use passless_core::agent::{ExternalPrincipal, GrantId, PrincipalSessionId, Profi
 
 use super::escalation::ParkHook;
 use super::lock_order::{self, LockLevel};
+use super::policy_engine::{PolicyRuntime, epoch_holds};
 use super::refusal_ledger::RefusalLedger;
 
 /// How long a completed outcome is returned to an identical duplicate (ADR 0014 section 9).
@@ -374,7 +375,7 @@ pub struct SessionBinding {
     pub profile_id: ProfileId,
     /// Digest of the principal process the session was issued to.
     pub principal_digest: [u8; 32],
-    /// The policy revocation epoch at creation.
+    /// The revocation epoch of the profile at creation.
     pub revocation_epoch: u64,
     pub ttl: Duration,
 }
@@ -569,12 +570,17 @@ impl AgentSession {
         &self.active_requests
     }
 
-    /// Check that the session is still usable against the live revocation epoch.
+    /// Check that the session is still usable now, under the live policy of its profile.
+    pub fn check(&self, policy: &PolicyRuntime) -> Result<(), SessionInvalid> {
+        self.validity(policy.revocation_epoch(self.profile_id()), Instant::now())
+    }
+
+    /// [`Self::check`] against `current_epoch`, the revocation epoch of the profile, at `now`.
     pub fn validity(&self, current_epoch: u64, now: Instant) -> Result<(), SessionInvalid> {
         if self.is_revoked() {
             return Err(SessionInvalid::Revoked);
         }
-        if current_epoch != self.binding.revocation_epoch {
+        if !epoch_holds(self.binding.revocation_epoch, current_epoch) {
             return Err(SessionInvalid::EpochChanged);
         }
         if now >= self.expires_at {
@@ -1089,6 +1095,18 @@ mod tests {
         let now = Instant::now();
         assert_eq!(session.validity(3, now), Ok(()));
         assert_eq!(session.validity(4, now), Err(SessionInvalid::EpochChanged));
+        // A profile that does not exist, also for a session that was made without one.
+        assert_eq!(session.validity(0, now), Err(SessionInvalid::EpochChanged));
+        let unknown = SessionBinding {
+            profile_id: session.profile_id().clone(),
+            principal_digest: [0; 32],
+            revocation_epoch: 0,
+            ttl: Duration::from_secs(600),
+        };
+        assert_eq!(
+            AgentSession::new(unknown).validity(0, now),
+            Err(SessionInvalid::EpochChanged)
+        );
         assert_eq!(
             session.validity(3, now + Duration::from_secs(601)),
             Err(SessionInvalid::Expired)

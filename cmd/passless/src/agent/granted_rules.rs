@@ -312,8 +312,6 @@ pub enum AddOutcome {
 pub struct RevokeOutcome {
     /// Entries removed.
     pub revoked: usize,
-    /// The revocation epoch now in force (unchanged when nothing was removed).
-    pub revocation_epoch: u64,
 }
 
 /// The revocation generations of one `(profile, RP)`, captured when an escalation is raised
@@ -576,10 +574,8 @@ impl GrantedRulesStore {
             self.persist_and_swap(profile, kept)?;
             revoked
         };
-        Ok(RevokeOutcome {
-            revoked,
-            revocation_epoch: policy.bump_revocation_epoch(),
-        })
+        policy.bump_revocation_epoch(profile);
+        Ok(RevokeOutcome { revoked })
     }
 
     /// Remove the granted rules the escalation `request_id` persisted, then bump the revocation
@@ -607,10 +603,8 @@ impl GrantedRulesStore {
             self.persist_and_swap(profile, kept)?;
             revoked
         };
-        Ok(RevokeOutcome {
-            revoked,
-            revocation_epoch: policy.bump_revocation_epoch(),
-        })
+        policy.bump_revocation_epoch(profile);
+        Ok(RevokeOutcome { revoked })
     }
 
     /// Remove every granted rule of `profile`, then bump the revocation epoch when anything was
@@ -629,15 +623,10 @@ impl GrantedRulesStore {
             }
             rules.len()
         };
-        let revocation_epoch = if revoked > 0 {
-            policy.bump_revocation_epoch()
-        } else {
-            policy.revocation_epoch()
-        };
-        Ok(RevokeOutcome {
-            revoked,
-            revocation_epoch,
-        })
+        if revoked > 0 {
+            policy.bump_revocation_epoch(profile);
+        }
+        Ok(RevokeOutcome { revoked })
     }
 
     /// A digest of `profile`'s granted rules, reported next to the policy digest. It is separate
@@ -1136,7 +1125,7 @@ mod tests {
     use super::*;
 
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use passless_core::agent::protocol::GrantAction;
     use passless_core::agent::{AgentConfig, RuleAction};
@@ -1696,7 +1685,8 @@ rule = "exact"
         let path = seed(tmp.path(), "garbage", 0o600);
         let policy = policy();
         let store = open(tmp.path());
-        let (grant_epoch, revocation_epoch) = (policy.grant_epoch(), policy.revocation_epoch());
+        let (grant_epoch, revocation_epoch) =
+            (policy.grant_epoch(), policy.revocation_epoch(&profile()));
         assert!(matches!(
             store.add(&policy, &profile(), escalation("example.com"), 64),
             Err(GrantStoreError::Unavailable(_))
@@ -1716,14 +1706,14 @@ rule = "exact"
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), "garbage");
         assert_eq!(policy.grant_epoch(), grant_epoch);
-        assert_eq!(policy.revocation_epoch(), revocation_epoch);
+        assert_eq!(policy.revocation_epoch(&profile()), revocation_epoch);
     }
 
     fn session(policy: &PolicyRuntime) -> Arc<AgentSession> {
         AgentSession::new(SessionBinding {
             profile_id: profile(),
             principal_digest: [0; 32],
-            revocation_epoch: policy.revocation_epoch(),
+            revocation_epoch: policy.revocation_epoch(&profile()),
             ttl: Duration::from_secs(600),
         })
     }
@@ -1734,7 +1724,8 @@ rule = "exact"
         let policy = policy();
         let store = open(tmp.path());
         let live = session(&policy);
-        let (grant_epoch, revocation_epoch) = (policy.grant_epoch(), policy.revocation_epoch());
+        let (grant_epoch, revocation_epoch) =
+            (policy.grant_epoch(), policy.revocation_epoch(&profile()));
         let outcome = store
             .add(&policy, &profile(), escalation("example.com"), 64)
             .unwrap();
@@ -1745,11 +1736,46 @@ rule = "exact"
             }
         );
         assert_eq!(policy.grant_epoch(), grant_epoch + 1);
-        assert_eq!(policy.revocation_epoch(), revocation_epoch);
-        assert!(
-            live.validity(policy.revocation_epoch(), Instant::now())
-                .is_ok()
-        );
+        assert_eq!(policy.revocation_epoch(&profile()), revocation_epoch);
+        assert!(live.check(&policy).is_ok());
+    }
+
+    #[test]
+    fn a_revocation_leaves_the_sessions_of_other_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = ProfileId::new("other").unwrap();
+        let mut both = config();
+        let copy = both.profiles[profile().as_str()].clone();
+        both.profiles.insert("other".to_string(), copy);
+        let policy = PolicyRuntime::new(&both, Arc::new(SystemClock), None).unwrap();
+        let store = GrantedRulesStore::open(tmp.path(), [profile(), other.clone()]);
+        let epochs = || {
+            (
+                policy.revocation_epoch(&profile()),
+                policy.revocation_epoch(&other),
+            )
+        };
+        let before = epochs();
+        for owner in [profile(), other.clone()] {
+            store
+                .add(&policy, &owner, escalation("example.com"), 64)
+                .unwrap();
+        }
+        store
+            .revoke(
+                &policy,
+                &profile(),
+                "example.com",
+                GrantedAction::Authenticate,
+            )
+            .unwrap();
+        let after = epochs();
+        assert_ne!(after.0, before.0);
+        assert_eq!(after.1, before.1);
+        assert!(store.is_granted(&other, "example.com", &exact("example.com")));
+        store.clear(&policy, &other).unwrap();
+        assert_eq!(epochs().0, after.0);
+        assert_ne!(epochs().1, after.1);
     }
 
     #[test]
@@ -1764,7 +1790,8 @@ rule = "exact"
             .add(&policy, &profile(), escalation("other.example"), 64)
             .unwrap();
         let live = session(&policy);
-        let (grant_epoch, revocation_epoch) = (policy.grant_epoch(), policy.revocation_epoch());
+        let (grant_epoch, revocation_epoch) =
+            (policy.grant_epoch(), policy.revocation_epoch(&profile()));
 
         assert_eq!(
             store.revoke(
@@ -1775,7 +1802,7 @@ rule = "exact"
             ),
             Err(GrantStoreError::NotFound)
         );
-        assert_eq!(policy.revocation_epoch(), revocation_epoch);
+        assert_eq!(policy.revocation_epoch(&profile()), revocation_epoch);
 
         let outcome = store
             .revoke(
@@ -1786,19 +1813,15 @@ rule = "exact"
             )
             .unwrap();
         assert_eq!(outcome.revoked, 1);
-        assert_eq!(outcome.revocation_epoch, revocation_epoch + 1);
-        assert_eq!(policy.revocation_epoch(), revocation_epoch + 1);
+        assert_eq!(policy.revocation_epoch(&profile()), revocation_epoch + 1);
         assert_eq!(policy.grant_epoch(), grant_epoch);
-        assert_eq!(
-            live.validity(policy.revocation_epoch(), Instant::now()),
-            Err(SessionInvalid::EpochChanged)
-        );
+        assert_eq!(live.check(&policy), Err(SessionInvalid::EpochChanged));
         assert!(!store.is_granted(&profile(), "example.com", &exact("example.com")));
         assert!(!open(tmp.path()).is_granted(&profile(), "example.com", &exact("example.com")));
 
         let outcome = store.clear(&policy, &profile()).unwrap();
         assert_eq!(outcome.revoked, 1);
-        assert_eq!(policy.revocation_epoch(), revocation_epoch + 2);
+        assert_eq!(policy.revocation_epoch(&profile()), revocation_epoch + 2);
         assert!(
             open(tmp.path())
                 .profile(&profile())
@@ -1809,7 +1832,7 @@ rule = "exact"
 
         let outcome = store.clear(&policy, &profile()).unwrap();
         assert_eq!(outcome.revoked, 0);
-        assert_eq!(policy.revocation_epoch(), revocation_epoch + 2);
+        assert_eq!(policy.revocation_epoch(&profile()), revocation_epoch + 2);
     }
 
     #[test]
@@ -1823,17 +1846,17 @@ rule = "exact"
         let mut other = escalation("other.example");
         other.request_id = "esc-2".to_string();
         store.add(&policy, &profile(), other, 64).unwrap();
-        let revocation_epoch = policy.revocation_epoch();
+        let revocation_epoch = policy.revocation_epoch(&profile());
 
         assert_eq!(
             store.revoke_request(&policy, &profile(), "esc-unknown"),
             Err(GrantStoreError::NotFound)
         );
-        assert_eq!(policy.revocation_epoch(), revocation_epoch);
+        assert_eq!(policy.revocation_epoch(&profile()), revocation_epoch);
 
         let outcome = store.revoke_request(&policy, &profile(), "esc-1").unwrap();
         assert_eq!(outcome.revoked, 1);
-        assert_eq!(policy.revocation_epoch(), revocation_epoch + 1);
+        assert_eq!(policy.revocation_epoch(&profile()), revocation_epoch + 1);
         assert!(!store.is_granted(&profile(), "example.com", &exact("example.com")));
         assert!(store.is_granted(&profile(), "other.example", &exact("other.example")));
         assert!(!open(tmp.path()).is_granted(&profile(), "example.com", &exact("example.com")));

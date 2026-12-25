@@ -255,13 +255,38 @@ startup, and `config check` says so.
 `passless agent-admin policy reload <profile>` re-reads and validates the config file the daemon started from.
 
 - An **invalid** file is rejected and the current policy stays in force.
-- A change that needs a restart (`enabled`, `audit_path`, `audit_max_mib`, `limits`, `notify_user`, `state_dir`, the
-  set of profiles, or a profile's `mode`, `principal_user`, `browser_user`, `storage`, `browser_scope`
-  or `max_concurrent_sessions`) is rejected the same way.
-- An **unchanged** effective policy changes nothing and live sessions continue.
-- A **changed** policy revokes every session, closes the managed browsers, and cancels pending
-  escalations and drops registration pre-approvals. Operations in flight fail before key use. Every
-  profile key is part of the policy digest, `pre_request_actions` included.
+- A change that needs a restart (`enabled`, `audit_path`, `audit_max_mib`, `limits`, `notify_user`, `state_dir`,
+  `firecrawl`, `vault`, a new profile, or a profile's `mode`, `principal_user`, `browser_user`, `storage`,
+  `browser_scope` or `max_concurrent_sessions`) is rejected the same way, and **nothing of the file applies**. If a
+  profile is missing in such a file, its agents keep their access until the restart; the error and the log name these
+  profiles.
+- Otherwise the new policy is in force at once, for every profile: the name in the command only has to be one of them.
+  For each profile, the daemon compares the policy that was in force with the new one, by their digests:
+  - **The same:** its sessions and browsers continue. Comments, or rules in another order, change nothing.
+  - **Changed**, tighter or wider: its sessions are revoked, its managed browsers closed, its pending escalations
+    cancelled and its registration pre-approvals dropped. Operations in flight fail before key use. An agent that
+    `passless agent run` started goes on, and its next browser has the new policy. An agent that uses the MCP server is
+    told: its next browser call says that the browser was closed because the rules changed (`policy_changed`), and that
+    its pages and sign-ins are gone. The call after that opens a new, empty one.
+  - **Removed** from the file: access ends when the command returns. Its agents and browsers are ended, and it gets no
+    new ones, also not with `profile enable`. It stays disabled until it is in the file again and the daemon restarts.
+    Its passkeys are kept, but a user of the [sync server](../raa/sync-server.md) no longer reaches them.
+
+What counts for a profile is each of its own keys, `pre_request_actions` included, its name in one of the
+`acknowledge_*` lists, and the global settings `escalation_timeout`, `escalation_cooldown`, `browser_path` and
+`allow_automatic_human_path`: a change of one of these ends the sessions of all profiles.
+
+```mermaid
+flowchart TB
+    cmd["agent-admin policy reload"] --> valid{"valid, and no change<br/>that needs a restart?"}
+    valid -- no --> keep["the old policy stays,<br/>the command fails with the reason"]
+    valid -- yes --> each{"for each profile:<br/>is its policy..."}
+    each -- "the same" --> stay["its sessions continue"]
+    each -- "changed" --> ends["its sessions and browsers end;<br/>the next ones get the new rules"]
+    each -- "gone" --> out["its agents and browsers end;<br/>no new ones until a restart"]
+```
+
+The log of the daemon names the changed profiles.
 
 ## Pre-flight
 

@@ -238,7 +238,7 @@ impl RegisterHandler {
             ));
         }
         ctx.session
-            .validity(self.policy_runtime.revocation_epoch(), Instant::now())
+            .check(&self.policy_runtime)
             .map_err(|invalid| self.deny(target, session_invalid_error(invalid)))?;
         let Some(grant_id) = ctx.session.grant_id() else {
             return Ok(());
@@ -794,7 +794,7 @@ impl RegisterHandler {
         audit: bool,
     ) -> Result<(), ProtocolError> {
         ctx.session
-            .validity(self.policy_runtime.revocation_epoch(), Instant::now())
+            .check(&self.policy_runtime)
             .map_err(|invalid| self.deny(target, session_invalid_error(invalid)))?;
         if audit {
             self.record_policy_deny(target, PolicyDenyReason::ReplayServed);
@@ -1052,10 +1052,7 @@ impl RegisterHandler {
         };
 
         // A revocation that raced key generation still prevents the credential from being written.
-        if let Err(invalid) = ctx
-            .session
-            .validity(self.policy_runtime.revocation_epoch(), Instant::now())
-        {
+        if let Err(invalid) = ctx.session.check(&self.policy_runtime) {
             return Err(self.deny(target, session_invalid_error(invalid)));
         }
 
@@ -1432,7 +1429,7 @@ pub(crate) mod tests {
                 crate::agent::session::AgentSession::new(crate::agent::session::SessionBinding {
                     profile_id: self.profile_id.clone(),
                     principal_digest: [0u8; 32],
-                    revocation_epoch: self.policy_runtime.revocation_epoch(),
+                    revocation_epoch: self.policy_runtime.revocation_epoch(&self.profile_id),
                     ttl: std::time::Duration::from_secs(600),
                 }),
             )
@@ -2941,7 +2938,7 @@ pub(crate) mod tests {
                 runtime
                     .reload(&agent_config_for(&profile_id, changed))
                     .unwrap()
-                    .changed
+                    .changed()
             );
         });
         let err = handler.register(&ctx, &f.make_req()).unwrap_err();

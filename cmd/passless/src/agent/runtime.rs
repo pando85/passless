@@ -528,6 +528,39 @@ fn audit_lease_launch(
     );
 }
 
+/// Why a reload changed nothing.
+#[derive(Debug)]
+struct ReloadRefused {
+    reason: String,
+    /// Profiles that the file no longer has, and that keep their access until the restart which the
+    /// rest of the file needs.
+    still_there: Vec<String>,
+}
+
+impl From<String> for ReloadRefused {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            still_there: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for ReloadRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.reason)?;
+        if !self.still_there.is_empty() {
+            write!(
+                f,
+                ". Nothing of the file was applied: these removed profiles keep their access until \
+                 the restart: {}",
+                self.still_there.join(", ")
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Re-read and validate the configuration file, check it can replace `current` without a restart,
 /// and apply it to `policy_runtime`. On any error nothing changes: the old generation, sessions and
 /// revocation epoch stay in force (ADR 0014 section 6.4).
@@ -536,12 +569,15 @@ fn reload_policy_from_source(
     current: &AgentConfig,
     policy_runtime: &PolicyRuntime,
     human_path_automatic: bool,
-) -> Result<(AgentConfig, super::policy_engine::ReloadOutcome), String> {
+) -> Result<(AgentConfig, super::policy_engine::ReloadOutcome), ReloadRefused> {
     let source =
         source.ok_or_else(|| "the daemon was started without a configuration file".to_string())?;
     let config = source.load()?;
     if let Some(reason) = current.reload_incompatibility(&config) {
-        return Err(format!("{} (restart the daemon to apply it)", reason));
+        return Err(ReloadRefused {
+            reason: format!("{} (restart the daemon to apply it)", reason),
+            still_there: current.profiles_missing_in(&config),
+        });
     }
     // R19 holds for a reloaded configuration too: it may not add an `allow` or `request` rule to
     // a same-user profile while the human path is automatic, unless acknowledged.
@@ -581,20 +617,41 @@ fn extract_cdp_method_for_audit(json: &str) -> String {
 pub struct ActiveBrowserLease {
     pub lease_id: BrowserLeaseId,
     pub session_id: PrincipalSessionId,
-    /// The browser was ended because its profile was over the limit, and the session has not asked for
-    /// another one yet.
-    pub over_limit: bool,
+    /// Why the daemon ended the browser, if the session goes on and has not asked for another one yet.
+    pub ended: Option<BrowserEnd>,
+}
+
+/// What a session is told whose rules changed; the MCP server knows the reason by it.
+pub(crate) const POLICY_CHANGED: &str = "the browser was closed: the rules of this profile changed";
+
+/// An end of a browser that its session is told, since it goes on without its pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserEnd {
+    /// Its profile was over the limit.
+    OverLimit,
+    /// The rules of the profile changed, or one was revoked.
+    PolicyChanged,
+}
+
+impl BrowserEnd {
+    /// The status that `agent status` shows.
+    fn status(self) -> &'static str {
+        match self {
+            Self::OverLimit => "profile_over_limit",
+            Self::PolicyChanged => "policy_changed",
+        }
+    }
 }
 
 impl ActiveBrowserLease {
     /// Whether the session keeps this entry when the browser `ended` ends: that of another browser,
-    /// or with `over_limit` to be told why.
-    fn outlives(&mut self, ended: &BrowserLeaseId, over_limit: bool) -> bool {
+    /// or with `why` to be told that.
+    fn outlives(&mut self, ended: &BrowserLeaseId, why: Option<BrowserEnd>) -> bool {
         if self.lease_id != *ended {
             return true;
         }
-        self.over_limit |= over_limit;
-        self.over_limit
+        self.ended = self.ended.or(why);
+        self.ended.is_some()
     }
 }
 
@@ -2077,7 +2134,7 @@ impl AgentRuntime {
         if taken.is_empty() {
             return;
         }
-        self.forget_lease(lease_id, true);
+        self.forget_lease(lease_id, Some(BrowserEnd::OverLimit));
         // It writes until it is gone, so this comes before the audit.
         let timeouts = StopTimeouts {
             sigterm: Duration::ZERO,
@@ -2353,6 +2410,16 @@ impl AgentRuntime {
             .unwrap_or_else(|| profile.profile_config.clone())
     }
 
+    /// Whether the configuration in force still has the profile.
+    fn is_configured(&self, profile_id: &ProfileId) -> bool {
+        let _level = super::lock_order::enter(super::lock_order::LockLevel::AgentConfig);
+        self.agent_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .profiles
+            .contains_key(profile_id.as_str())
+    }
+
     /// The bytes that the profile of a browser may take, from the configuration in force.
     fn browser_profile_limit(&self) -> u64 {
         let _level = super::lock_order::enter(super::lock_order::LockLevel::AgentConfig);
@@ -2374,23 +2441,32 @@ impl AgentRuntime {
         super::session::AgentSession::new(super::session::SessionBinding {
             profile_id: profile_id.clone(),
             principal_digest,
-            revocation_epoch: self.policy_runtime.revocation_epoch(),
+            revocation_epoch: self.policy_runtime.revocation_epoch(profile_id),
             ttl: Duration::from_secs(session_ttl_secs(profile_config)),
         })
     }
 
-    /// The revocation epoch moved (a policy reload or a grant revocation): drop the stale bearers
-    /// (remembering them, so a late use is audited as `bearer_revoked`), then close every browser
-    /// that held one, together with the profiles' browsers. The leases the stale bearers were bound to
+    /// The revocation epoch of `changed` moved (a policy reload or a grant revocation): drop the
+    /// stale bearers (remembering them, so a late use is audited as `bearer_revoked`), then close
+    /// every browser that held one, together with the browsers of these profiles. The leases the stale bearers were bound to
     /// are terminated, cleaned up and audited through the browser manager even when no profile
     /// bookkeeping names them (an admin-launched lease lives only there).
     /// Returns how many bearers were revoked. No lock is held on entry (LOCKING.md: reload).
-    fn revoke_stale_bearers_and_close_browsers(&self, current_epoch: u64) -> usize {
-        let stale = self.sign_registry.revoke_stale_sessions(current_epoch);
-        let mut all = self.take_browsers_of_profiles(self.profiles.values());
+    fn revoke_stale_bearers_and_close_browsers(
+        &self,
+        changed: &[ProfileId],
+        reason: RevokeReason,
+    ) -> usize {
+        let stale = self
+            .sign_registry
+            .revoke_stale_sessions(&self.policy_runtime);
+        let changed = changed.iter().filter_map(|id| self.profiles.get(id));
+        // A session that goes on is told why its browser is gone.
+        let why = (reason == RevokeReason::PolicyReload).then_some(BrowserEnd::PolicyChanged);
+        let mut all = self.take_browsers_of_profiles(changed, why);
         let stale_leases = stale.lease_ids.iter().filter_map(|id| id.parse().ok());
         all.leases.extend(stale_leases);
-        self.close_cancelled(&mut all, RevokeReason::PolicyReload);
+        self.close_cancelled(&mut all, reason);
         stale.revoked
     }
 
@@ -2401,13 +2477,15 @@ impl AgentRuntime {
         profiles: impl IntoIterator<Item = &'a ProfileRuntime>,
         reason: RevokeReason,
     ) {
-        self.close_cancelled(&mut self.take_browsers_of_profiles(profiles), reason);
+        self.close_cancelled(&mut self.take_browsers_of_profiles(profiles, None), reason);
     }
 
-    /// Take the browsers of `profiles` out of the bookkeeping and cancel the launches under way.
+    /// Take the browsers of `profiles` out of the bookkeeping and cancel the launches under way. The
+    /// sessions of profiles that stay enabled are told `why`.
     fn take_browsers_of_profiles<'a>(
         &self,
         profiles: impl IntoIterator<Item = &'a ProfileRuntime>,
+        why: Option<BrowserEnd>,
     ) -> launches::Cancelled {
         let mut all = launches::Cancelled::default();
         for profile in profiles {
@@ -2420,7 +2498,13 @@ impl AgentRuntime {
             all.leases.extend(created.leases);
             if let Ok(mut active) = profile.active_browser.lock() {
                 all.leases
-                    .extend(active.drain().map(|(_, lease)| lease.lease_id));
+                    .extend(active.values().map(|lease| lease.lease_id.clone()));
+                match why.filter(|_| profile.enabled.load(Ordering::Acquire)) {
+                    Some(why) => active.values_mut().for_each(|lease| {
+                        lease.ended.get_or_insert(why);
+                    }),
+                    None => active.clear(),
+                }
             }
             if let Ok(mut shared) = profile.shared_browsers.lock() {
                 all.leases.extend(cleanup_all_shared_for_profile(
@@ -2504,15 +2588,15 @@ impl AgentRuntime {
     /// Drop `lease_id` from every profile's bookkeeping (a lease that ended on its own). Takes
     /// only the short profile bookkeeping locks, which never nest with each other.
     fn forget_lease_in_profiles(&self, lease_id: &BrowserLeaseId) {
-        self.forget_lease(lease_id, false);
+        self.forget_lease(lease_id, None);
     }
 
-    /// [`Self::forget_lease_in_profiles`]. With `over_limit`, that was the reason, and the sessions
-    /// of the browser are told so when they ask for one again.
-    fn forget_lease(&self, lease_id: &BrowserLeaseId, over_limit: bool) {
+    /// [`Self::forget_lease_in_profiles`]. The sessions of the browser are told `why` when they ask for
+    /// one again.
+    fn forget_lease(&self, lease_id: &BrowserLeaseId, why: Option<BrowserEnd>) {
         for profile in self.profiles.values() {
             if let Ok(mut active) = profile.active_browser.lock() {
-                active.retain(|_, lease| lease.outlives(lease_id, over_limit));
+                active.retain(|_, lease| lease.outlives(lease_id, why));
             }
             if let Ok(mut shared) = profile.shared_browsers.lock()
                 && shared
@@ -3347,9 +3431,9 @@ impl AgentRuntime {
         session_id: &PrincipalSessionId,
         profile: &ProfileRuntime,
     ) -> Result<PrincipalResponse, ProtocolError> {
-        let (lease_id, over_limit) = match profile.active_browser.lock().unwrap().get(session_id) {
-            Some(lease) => (Some(lease.lease_id.clone()), lease.over_limit),
-            None => (None, false),
+        let (lease_id, ended) = match profile.active_browser.lock().unwrap().get(session_id) {
+            Some(lease) => (Some(lease.lease_id.clone()), lease.ended),
+            None => (None, None),
         };
 
         if let Some(lease_id) = lease_id {
@@ -3402,12 +3486,7 @@ impl AgentRuntime {
         Ok(PrincipalResponse::BrowserStatus(
             passless_core::agent::BrowserStatusResponse {
                 running: false,
-                status: if over_limit {
-                    "profile_over_limit"
-                } else {
-                    "no_browser"
-                }
-                .into(),
+                status: ended.map_or("no_browser", BrowserEnd::status).into(),
                 cdp_endpoint: None,
                 shared_browser_context: None,
                 interception: None,
@@ -3727,7 +3806,7 @@ impl AgentRuntime {
 
         let browser_lease_state = {
             let active = profile.active_browser.lock().unwrap();
-            let runs = active.values().any(|lease| !lease.over_limit);
+            let runs = active.values().any(|lease| lease.ended.is_none());
             runs.then(|| "active".to_string())
         };
 
@@ -3913,6 +3992,14 @@ impl AgentRuntime {
                 RecommendedAction::FixRequest,
             )
         })?;
+        // As after a restart with the same file.
+        if !self.is_configured(profile_id) {
+            return Err(ProtocolError::new(
+                ErrorCode::NotFound,
+                format!("profile '{profile_id}' was removed from the configuration"),
+                RecommendedAction::FixRequest,
+            ));
+        }
         let own = !profile.backend.is_human();
         let store = super::sync::SyncStore {
             profile_id,
@@ -3936,7 +4023,24 @@ impl AgentRuntime {
             )
         })?;
 
-        profile.enabled.store(true, Ordering::Release);
+        {
+            let _level = super::lock_order::enter(super::lock_order::LockLevel::AgentConfig);
+            let config = self
+                .agent_config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !config.profiles.contains_key(profile_id.as_str()) {
+                return Err(ProtocolError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "profile '{}' was removed from the configuration; add it and restart the daemon",
+                        profile_id
+                    ),
+                    RecommendedAction::FixRequest,
+                ));
+            }
+            profile.enabled.store(true, Ordering::Release);
+        }
 
         let enable_event =
             super::audit_events::AdminProfileEnableBuilder::new(profile_id.clone()).build();
@@ -3977,6 +4081,23 @@ impl AgentRuntime {
         // The sessions go first. The launch of a session looks at `enabled` under the slot, so none
         // is added after them; that of a browser looks at both before it is finished
         // (`while_wanted`), so none is left behind the cleanup of the browsers.
+        let ending = self.end_sessions_of_disabled(profile_id);
+        self.close_browsers_of_profiles([profile], RevokeReason::AdminRevoked);
+
+        for managed in ending {
+            self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
+        }
+
+        let disable_event =
+            super::audit_events::AdminProfileDisableBuilder::new(profile_id.clone()).build();
+        let _ = self.audit_gate.record(disable_event);
+
+        Ok(AdminResponse::ProfileDisabled)
+    }
+
+    /// End the processes of all sessions of a profile whose `enabled` is false already. The caller
+    /// closes the browsers and audits the ends.
+    fn end_sessions_of_disabled(&self, profile_id: &ProfileId) -> Vec<ManagedPrincipalSession> {
         let ending = match self.managed_sessions.get(profile_id) {
             // Recorded before the processes are killed, so their ends always have a reason.
             Some(session_slot) => Self::end_all_sessions_in_slot(
@@ -3998,18 +4119,7 @@ impl AgentRuntime {
             );
             managed.session.kill();
         }
-
-        self.close_browsers_of_profiles([profile], RevokeReason::AdminRevoked);
-
-        for managed in ending {
-            self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
-        }
-
-        let disable_event =
-            super::audit_events::AdminProfileDisableBuilder::new(profile_id.clone()).build();
-        let _ = self.audit_gate.record(disable_event);
-
-        Ok(AdminResponse::ProfileDisabled)
+        ending
     }
 
     fn handle_show_policy(&self, profile_id: &ProfileId) -> Result<AdminResponse, ProtocolError> {
@@ -4063,7 +4173,7 @@ impl AgentRuntime {
             )
         })?;
 
-        let rejected = |message: String| {
+        let rejected = |message: ReloadRefused| {
             warn!(
                 "policy reload rejected, keeping generation {}: {}",
                 self.policy_runtime.generation_number(),
@@ -4079,7 +4189,7 @@ impl AgentRuntime {
         // The configuration lock is held across the reload so concurrent reloads apply in order
         // and the stored configuration always matches the compiled policy. It is released before
         // browsers are closed (the browser manager ranks below it, LOCKING.md).
-        let outcome = {
+        let (outcome, removed) = {
             let _level = super::lock_order::enter(super::lock_order::LockLevel::AgentConfig);
             let mut current = self
                 .agent_config
@@ -4093,8 +4203,22 @@ impl AgentRuntime {
             )
             .map_err(rejected)?;
             self.escalation.set_cooldown(config.escalation_cooldown());
+            let removed: Vec<_> = current
+                .profiles_missing_in(&config)
+                .iter()
+                .filter_map(|name| {
+                    self.profiles
+                        .values()
+                        .find(|p| p.profile_id.as_str() == name)
+                })
+                .collect();
+            // No new session from now on, also not by `profile enable`, which looks at the
+            // configuration under the lock.
+            for profile in &removed {
+                profile.enabled.store(false, Ordering::Release);
+            }
             *current = config;
-            outcome
+            (outcome, removed)
         };
 
         let gen_event = super::audit_events::AdminPolicyRecompileBuilder::new(
@@ -4104,17 +4228,54 @@ impl AgentRuntime {
         .build();
         let _ = self.audit_gate.record(gen_event);
 
-        if outcome.changed {
-            // Pending escalations were raised under the old policy: cancel them
+        if outcome.changed() {
+            // Pending escalations of these profiles were raised under the old policy: cancel them
             // (`escalation.revoked`, `reason = policy_reload`). The epoch bump already makes
             // their waiters' sessions invalid; this also withdraws the prompts at once.
-            for profile in self.profiles.keys() {
+            for profile in &outcome.changed_profiles {
                 self.escalation.cancel_profile(profile);
             }
-            let revoked = self.revoke_stale_bearers_and_close_browsers(outcome.revocation_epoch);
+            let mut ending = Vec::new();
+            for profile in &removed {
+                let request = super::audit_events::AdminProfileDisableRequestBuilder::new(
+                    profile.profile_id.clone(),
+                    super::audit_events::DisableRequestReason::PolicyReload,
+                );
+                // Not a reason to let them go on.
+                let _ = self.audit_gate.record(request.build());
+                ending.extend(self.end_sessions_of_disabled(&profile.profile_id));
+            }
+            let revoked = self.revoke_stale_bearers_and_close_browsers(
+                &outcome.changed_profiles,
+                RevokeReason::PolicyReload,
+            );
+            for managed in ending {
+                self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
+            }
+            for profile in &removed {
+                let disabled = super::audit_events::AdminProfileDisableBuilder::new(
+                    profile.profile_id.clone(),
+                );
+                let _ = self.audit_gate.record(disabled.build());
+                warn!(
+                    "profile {} is no longer in the configuration: its sessions ended, and it stays \
+                     disabled until a restart",
+                    profile.profile_id
+                );
+            }
+            let names: Vec<&str> = outcome
+                .changed_profiles
+                .iter()
+                .map(|p| p.as_str())
+                .collect();
             info!(
-                "policy reloaded: generation {}, revocation epoch {}; {} bearer(s) revoked",
-                outcome.generation, outcome.revocation_epoch, revoked
+                "policy reloaded: generation {}; {} of {} profile(s) changed ({}), {} bearer(s) \
+                 revoked",
+                outcome.generation,
+                names.len(),
+                self.profiles.len(),
+                names.join(", "),
+                revoked
             );
         } else {
             info!(
@@ -4183,8 +4344,8 @@ impl AgentRuntime {
         ))
     }
 
-    /// Revoke the granted rule of one RP. Revocation bumps the revocation epoch, so every bearer
-    /// session is revoked and its browser closed, exactly as a policy change does.
+    /// Revoke the granted rule of one RP. Revocation bumps the revocation epoch of the profile, so
+    /// its bearer sessions are revoked and its browsers closed, exactly as a policy change does.
     fn handle_revoke_granted_rule(
         &self,
         profile_id: &ProfileId,
@@ -4215,7 +4376,7 @@ impl AgentRuntime {
             rp_id,
             action,
         )?;
-        self.revoke_sessions_after_grant_revocation(outcome);
+        self.revoke_sessions_after_grant_revocation(profile_id, outcome);
         Ok(AdminResponse::GrantedRulesRevoked {
             revoked: outcome.revoked as u32,
         })
@@ -4235,20 +4396,27 @@ impl AgentRuntime {
             profile_id,
         )?;
         if outcome.revoked > 0 {
-            self.revoke_sessions_after_grant_revocation(outcome);
+            self.revoke_sessions_after_grant_revocation(profile_id, outcome);
         }
         Ok(AdminResponse::GrantedRulesRevoked {
             revoked: outcome.revoked as u32,
         })
     }
 
-    /// The revocation epoch moved: revoke the stale bearers and close their browsers, as a reload
-    /// that changed the policy does (the epoch is global, so every profile is affected).
-    fn revoke_sessions_after_grant_revocation(&self, outcome: super::granted_rules::RevokeOutcome) {
-        let revoked = self.revoke_stale_bearers_and_close_browsers(outcome.revocation_epoch);
+    /// The revocation epoch of the profile moved: revoke its bearers and close its browsers, as a
+    /// reload that changed its policy does.
+    fn revoke_sessions_after_grant_revocation(
+        &self,
+        profile_id: &ProfileId,
+        outcome: super::granted_rules::RevokeOutcome,
+    ) {
+        let revoked = self.revoke_stale_bearers_and_close_browsers(
+            std::slice::from_ref(profile_id),
+            RevokeReason::PolicyReload,
+        );
         info!(
-            "granted rules revoked: {} rule(s), revocation epoch {}; {} bearer(s) revoked",
-            outcome.revoked, outcome.revocation_epoch, revoked
+            "granted rules of {} revoked: {} rule(s); {} bearer(s) revoked",
+            profile_id, outcome.revoked, revoked
         );
     }
 
@@ -4730,6 +4898,44 @@ impl AgentRuntime {
             format!("session '{}' not found", session_id),
             RecommendedAction::FixRequest,
         ))
+    }
+
+    /// End every session of every profile at once, for an emergency. What the agents could still act
+    /// with goes first, and nothing here waits for the end of a process before that is done.
+    /// It keeps no new session out.
+    fn handle_revoke_all_sessions(&self) -> Result<AdminResponse, ProtocolError> {
+        // No key is used for a session of before once this returns.
+        self.policy_runtime.bump_all_revocation_epochs();
+        let mut ending = Vec::new();
+        for session_slot in self.managed_sessions.values() {
+            // Recorded before the processes are killed, so their ends always have a reason.
+            ending.extend(Self::end_all_sessions_in_slot(
+                &self.completed_sessions,
+                &mut super::lock_order::lock(
+                    session_slot,
+                    super::lock_order::LockLevel::ManagedSession,
+                ),
+                SessionEndReason::Revoked,
+            ));
+        }
+        for managed in &ending {
+            managed.session.kill();
+        }
+        let cut_off = self.cut_off_sessions(&ended_ids(&ending));
+        let profiles: Vec<ProfileId> = self.profiles.keys().cloned().collect();
+        // What no session of an agent is behind, such as a browser that an administrator launched.
+        for profile in &profiles {
+            self.escalation.cancel_profile(profile);
+        }
+        self.revoke_stale_bearers_and_close_browsers(&profiles, RevokeReason::AdminRevoked);
+        self.close_cut_off(cut_off);
+        for managed in &ending {
+            self.audit_principal_exit(managed, None, SessionEndReason::Revoked);
+        }
+        warn!("all sessions revoked by an administrator: {}", ending.len());
+        Ok(AdminResponse::AllSessionsRevoked {
+            sessions: u32::try_from(ending.len()).unwrap_or(u32::MAX),
+        })
     }
 
     fn handle_audit_status(&self) -> Result<AdminResponse, ProtocolError> {
@@ -5310,6 +5516,7 @@ impl AdminHandler for AgentRuntime {
             }
             AdminRequest::ShowSession { session_id } => self.handle_show_session(session_id),
             AdminRequest::RevokeSession { session_id } => self.handle_revoke_session(session_id),
+            AdminRequest::RevokeAllSessions => self.handle_revoke_all_sessions(),
             AdminRequest::AuditStatus => self.handle_audit_status(),
             AdminRequest::AuditVerify => self.handle_audit_verify(),
             AdminRequest::AuditExport { format } => self.handle_audit_export(format),
@@ -6422,6 +6629,10 @@ register = "deny"
         .unwrap();
     }
 
+    fn coding() -> ProfileId {
+        ProfileId::new("coding").unwrap()
+    }
+
     fn reload_fixture() -> (
         tempfile::TempDir,
         AgentConfigSource,
@@ -6446,9 +6657,9 @@ register = "deny"
     fn reload_keeps_the_automatic_human_path_guard() {
         let (_dir, source, config, runtime) = reload_fixture();
         let err = reload_policy_from_source(Some(&source), &config, &runtime, true).unwrap_err();
-        assert!(err.contains("allow_automatic_human_path"), "{err}");
+        assert!(err.reason.contains("allow_automatic_human_path"), "{err}");
         assert_eq!(runtime.generation_number(), 1);
-        assert_eq!(runtime.revocation_epoch(), 1);
+        assert_eq!(runtime.revocation_epoch(&coding()), 1);
     }
 
     #[test]
@@ -6456,9 +6667,9 @@ register = "deny"
         let (_dir, source, config, runtime) = reload_fixture();
         let (_, outcome) =
             reload_policy_from_source(Some(&source), &config, &runtime, false).unwrap();
-        assert!(!outcome.changed);
+        assert!(!outcome.changed());
         assert_eq!(runtime.generation_number(), 1);
-        assert_eq!(runtime.revocation_epoch(), 1);
+        assert_eq!(runtime.revocation_epoch(&coding()), 1);
     }
 
     #[test]
@@ -6471,10 +6682,10 @@ register = "deny"
         );
         let (next, outcome) =
             reload_policy_from_source(Some(&source), &config, &runtime, false).unwrap();
-        assert!(outcome.changed);
+        assert!(outcome.changed());
         assert_eq!(next.profiles["coding"].max_operations, 5);
         assert_eq!(runtime.generation_number(), 2);
-        assert_eq!(runtime.revocation_epoch(), 2);
+        assert_eq!(runtime.revocation_epoch(&coding()), 2);
         assert_eq!(
             runtime.max_operations(&ProfileId::new("coding").unwrap()),
             Some(5)
@@ -6487,7 +6698,7 @@ register = "deny"
         let digest = runtime.digest();
         let rejected = |runtime: &PolicyRuntime| {
             assert_eq!(runtime.generation_number(), 1);
-            assert_eq!(runtime.revocation_epoch(), 1);
+            assert_eq!(runtime.revocation_epoch(&coding()), 1);
             assert_eq!(runtime.digest(), digest);
         };
 
@@ -6527,7 +6738,7 @@ register = "deny"
         );
         std::fs::write(&source.path, text).unwrap();
         let err = reload_policy_from_source(Some(&source), &config, &runtime, false).unwrap_err();
-        assert!(err.contains("restart"), "{err}");
+        assert!(err.reason.contains("restart"), "{err}");
         rejected(&runtime);
 
         // A missing file.
@@ -6694,7 +6905,7 @@ register = "deny"
         let lease = ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: session_id.clone(),
-            over_limit: false,
+            ended: None,
         };
         assert_eq!(lease.lease_id, lease_id);
         assert_eq!(lease.session_id, session_id);
@@ -6706,16 +6917,17 @@ register = "deny"
         let lease = |lease_id: &BrowserLeaseId| ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: PrincipalSessionId::new(),
-            over_limit: false,
+            ended: None,
         };
-        assert!(!lease(&ended).outlives(&ended, false));
+        assert!(!lease(&ended).outlives(&ended, None));
 
         let mut told = lease(&ended);
-        assert!(told.outlives(&ended, true) && told.over_limit);
-        assert!(told.outlives(&ended, false), "its cleanup comes later");
+        assert!(told.outlives(&ended, Some(BrowserEnd::OverLimit)));
+        assert_eq!(told.ended, Some(BrowserEnd::OverLimit));
+        assert!(told.outlives(&ended, None), "its cleanup comes later");
 
         let mut other = lease(&BrowserLeaseId::new());
-        assert!(other.outlives(&ended, true) && !other.over_limit);
+        assert!(other.outlives(&ended, Some(BrowserEnd::OverLimit)) && other.ended.is_none());
     }
 
     #[test]
@@ -6725,7 +6937,7 @@ register = "deny"
         let active = ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: session_id.clone(),
-            over_limit: false,
+            ended: None,
         };
         let mutex: Mutex<Option<ActiveBrowserLease>> = Mutex::new(None);
         assert!(mutex.lock().unwrap().is_none());
@@ -6747,7 +6959,7 @@ register = "deny"
         let lease = ActiveBrowserLease {
             lease_id: BrowserLeaseId::new(),
             session_id: session_a.clone(),
-            over_limit: false,
+            ended: None,
         };
         assert_ne!(lease.session_id, session_b);
     }
@@ -6772,7 +6984,7 @@ register = "deny"
         let lease = ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: session_id.clone(),
-            over_limit: false,
+            ended: None,
         };
         assert_eq!(lease.lease_id, lease_id);
         assert_eq!(lease.session_id, session_id);
@@ -7152,7 +7364,8 @@ register = "deny"
         assert!(registry.has_live_bearer_for_lease(lease_id.as_str()));
 
         // The grant revocation bumped the epoch: the bearer is stale.
-        let stale = registry.revoke_stale_sessions(ctx.session.revocation_epoch() + 1);
+        fixture.policy_runtime.bump_revocation_epoch(&profile);
+        let stale = registry.revoke_stale_sessions(&fixture.policy_runtime);
         assert_eq!(stale.lease_ids, vec![lease_id.to_string()]);
         // Until the lease is closed it is live in the manager but no bearer guards it: an admin
         // launch must not hand it out (`handle_launch_browser` checks exactly this).

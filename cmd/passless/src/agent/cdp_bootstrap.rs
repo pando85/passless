@@ -1,4 +1,5 @@
 use super::profile_size::OVER_LIMIT;
+use super::runtime::POLICY_CHANGED;
 
 use crate::util::constant_time_eq;
 
@@ -338,6 +339,7 @@ const KNOWN_CLASSES: &[&str] = &[
     "runtime_root_invalid",
     "no_space",
     "profile_over_limit",
+    "policy_changed",
     "launch_failed",
     "grant_limit",
     "refused",
@@ -378,6 +380,11 @@ fn hint_for(class: &str) -> String {
             "the browser was closed because its websites stored more than one browser may \
              (agents.browser_profile_mib), or directories nested too deep. Its pages and sign-ins are gone. Try again for a new \
              browser, and avoid the page that stores so much"
+        }
+        "policy_changed" => {
+            "the browser was closed because the operator changed the rules of this profile. Its pages \
+             and sign-ins are gone. Try again for a new browser, which has the new rules. Your passkeys \
+             are kept: if you have to sign in again, use them, and do not register new ones"
         }
         "launch_failed" => {
             return format!(
@@ -426,6 +433,8 @@ fn classify_ensure_error(error: &str) -> (&'static str, String) {
         "no_space"
     } else if has(OVER_LIMIT) {
         "profile_over_limit"
+    } else if has(POLICY_CHANGED) {
+        "policy_changed"
     } else if has("invalid runtime root") {
         "runtime_root_invalid"
     } else if has("failed to launch browser") {
@@ -872,6 +881,9 @@ mod tests {
         let (class, hint) = classify_ensure_error(&format!("protocol error: {OVER_LIMIT} (x)"));
         assert_eq!(class, "profile_over_limit");
         assert!(hint.contains("Try again for a new"), "{hint}");
+        let (class, hint) = classify_ensure_error(&format!("protocol error: {POLICY_CHANGED}. x"));
+        assert_eq!(class, "policy_changed");
+        assert!(hint.contains("do not register new ones"), "{hint}");
         let full = super::super::browser::LaunchError::ExtensionSetupFailed(
             "create manifest.json: No space left on device (os error 28)".to_string(),
         )

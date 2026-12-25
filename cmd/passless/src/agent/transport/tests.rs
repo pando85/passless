@@ -177,7 +177,7 @@ impl Fixture {
         let session = AgentSession::new(SessionBinding {
             profile_id: self.profile_id.clone(),
             principal_digest: [0u8; 32],
-            revocation_epoch: self.policy_runtime.revocation_epoch(),
+            revocation_epoch: self.policy_runtime.revocation_epoch(&self.profile_id),
             ttl: Duration::from_secs(600),
         });
         if let Some(uid) = browser_uid {
@@ -859,8 +859,8 @@ fn a_sign_bearer_revoked_by_a_policy_change_is_refused_and_audited() {
     assert_eq!(client.result()["ok"], true);
 
     // What a grant revocation or a reload does: bump the epoch, drop the stale bearers.
-    let epoch = f.policy_runtime.bump_revocation_epoch();
-    let stale = f.registry.revoke_stale_sessions(epoch);
+    f.policy_runtime.bump_revocation_epoch(&f.profile_id);
+    let stale = f.registry.revoke_stale_sessions(&f.policy_runtime);
     assert_eq!(stale.lease_ids, vec!["lease".to_string()]);
 
     // The late request is refused up front, and audited as a revoked bearer, not left silent.
@@ -898,7 +898,7 @@ fn a_revocation_epoch_change_refuses_the_next_request() {
     client.request(1, "get", &get_body(b"before"));
     assert_eq!(client.result()["ok"], true);
 
-    f.policy_runtime.bump_revocation_epoch();
+    f.policy_runtime.bump_revocation_epoch(&f.profile_id);
     client.request(2, "get", &get_body(b"after"));
     assert_eq!(error_code(&client.result()).0, "unauthorized");
     assert_eq!(

@@ -230,10 +230,15 @@ browser_profile_mib = 64
     /// The browsers launched so far end together: from the first to the last one it takes far less
     /// than `in_turn`, the time for one after the other.
     fn assert_browsers_end_together(&self, in_turn: Duration) {
+        self.assert_browsers_end_together_but(0, in_turn);
+    }
+
+    /// The same, but `left` of them go on.
+    fn assert_browsers_end_together_but(&self, left: usize, in_turn: Duration) {
         let all = self.browsers().len();
         self.wait_for("the end of a browser", |d| d.running_browsers() < all);
         let started = Instant::now();
-        self.wait_for("the end of the browsers", |d| !d.has_browser());
+        self.wait_for("the end of the browsers", |d| d.running_browsers() <= left);
         let took = started.elapsed();
         assert!(took < in_turn / 2, "{took:?} of {in_turn:?}");
     }
@@ -463,6 +468,28 @@ fn disabling_a_profile_does_not_wait_for_a_browser_launch() {
     daemon.assert_no_browser_is_left();
 }
 
+/// Of two profiles, with a browser launch under way. New sessions can start afterwards.
+#[test]
+fn one_command_ends_the_sessions_of_all_profiles_at_once() {
+    let mut daemon = Daemon::start();
+    daemon.run("other", &["/usr/bin/sleep", "120"]);
+    daemon.launch_browsers();
+    let running = daemon.sessions();
+    assert!(running >= 2, "{running}");
+
+    let refused = daemon.admin(&["principals", "revoke", "--all"]);
+    assert!(!refused.status.success(), "it needs --confirm");
+    assert_eq!(daemon.sessions(), running);
+
+    let answer = daemon.admin_quick(&["principals", "revoke", "--all", "--confirm"]);
+    assert!(answer.contains(&format!("sessions: {running}")), "{answer}");
+    assert_eq!(daemon.sessions(), 0);
+    daemon.assert_no_browser_is_left();
+
+    daemon.run("other", &["/usr/bin/sleep", "120"]);
+    assert_eq!(daemon.sessions(), 1);
+}
+
 #[test]
 fn revoking_a_session_does_not_wait_for_its_own_browser_launch() {
     let mut daemon = Daemon::start();
@@ -624,6 +651,124 @@ fn the_revocation_of_a_credential_closes_all_browsers_together() {
         daemon.assert_browsers_end_together(in_turn);
         revoke.join().unwrap();
     });
+}
+
+/// Also two sessions of the same profile. Those of the other profiles keep theirs.
+#[test]
+fn a_policy_reload_closes_all_browsers_of_the_changed_profiles_together() {
+    const UNCHANGED: [&str; 2] = ["other", "p3"];
+    const CHANGED: [&str; 7] = ["many", "many", "p4", "p5", "p6", "p7", "p8"];
+    let mut daemon = Daemon::start();
+    let mut launch = |profiles: &[&str]| {
+        let before = daemon.browsers().len();
+        for profile in profiles {
+            let command = format!(
+                "'{}' agent browser --profile {profile}; sleep 120",
+                env!("CARGO_BIN_EXE_passless")
+            );
+            daemon.start_sessions(profile, 1, &["/usr/bin/bash", "-c", &command]);
+        }
+        daemon.wait_for("the browsers", |d| {
+            d.browsers().len() == before + profiles.len()
+        });
+        daemon.browsers()
+    };
+    let kept = launch(&UNCHANGED);
+    launch(&CHANGED);
+    daemon.freeze_browsers();
+    let in_turn = BROWSER_STOP * CHANGED.len() as u32;
+
+    let path = daemon.dir.path().join("config.toml");
+    let mut config = std::fs::read_to_string(&path).unwrap();
+    for profile in CHANGED {
+        let table = format!("[agents.profiles.{profile}]\n");
+        let changed = format!("{table}max_operations = 3\n");
+        if !config.contains(&changed) {
+            config = config.replace(&table, &changed);
+        }
+    }
+    std::fs::write(&path, config).unwrap();
+
+    std::thread::scope(|scope| {
+        let reload = scope.spawn(|| daemon.admin_ok(&["policy", "reload", "other"]));
+        daemon.assert_browsers_end_together_but(UNCHANGED.len(), in_turn);
+        reload.join().unwrap();
+    });
+    let runs = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0;
+    assert!(kept.iter().all(runs), "{kept:?} of {:?}", daemon.browsers());
+}
+
+/// Its agents get no other browser either, also not after `profile enable`.
+#[test]
+fn a_profile_that_a_reload_removes_ends_at_once_and_stays_out() {
+    let mut daemon = Daemon::start();
+    let command = format!(
+        "'{}' agent browser --profile other; sleep 120",
+        env!("CARGO_BIN_EXE_passless")
+    );
+    daemon.run("other", &["/usr/bin/bash", "-c", &command]);
+    daemon.launch_browsers();
+    daemon.wait_for("both browsers", |d| d.browsers().len() == 2);
+    let listed = daemon.admin_ok(&["principals", "list"]);
+    assert!(listed.contains("profile=other"), "{listed}");
+
+    let path = daemon.dir.path().join("config.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    let table = |name: &str| {
+        let start = before.find(&format!("[agents.profiles.{name}]")).unwrap();
+        let rest = &before[start..];
+        let end = rest[1..].find("[agents.").map_or(rest.len(), |at| at + 1);
+        rest[..end].to_string()
+    };
+    let without = before.replace(&table("other"), "");
+
+    // With a profile that needs a restart, nothing changes, and the operator is told who is still in.
+    let added = without.clone() + &table("p3").replace("p3", "new");
+    std::fs::write(&path, added).unwrap();
+    let refused = daemon.admin(&["policy", "reload", "many"]);
+    let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(!refused.status.success());
+    assert!(error.contains("agent profile 'new' was added"), "{error}");
+    assert!(
+        error.contains("keep their access until the restart: other"),
+        "{error}"
+    );
+    assert_eq!(daemon.running_browsers(), 2);
+
+    std::fs::write(&path, &without).unwrap();
+    daemon.admin_ok(&["policy", "reload", "many"]);
+    daemon.wait_for("the end of its browser", |d| d.running_browsers() == 1);
+    let listed = daemon.admin_ok(&["principals", "list"]);
+    assert!(!listed.contains("profile=other"), "{listed}");
+    assert!(listed.contains("profile=many"), "{listed}");
+    let token = daemon.dir.path().join("token");
+    std::fs::write(&token, "token\n").unwrap();
+    let stays_out = |daemon: &Daemon| {
+        let sync = daemon
+            .passless(&["agent-admin", "sync", "info", "other"])
+            .stdin(std::fs::File::open(&token).unwrap())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&sync.stderr);
+        assert!(
+            error.contains("was removed from the configuration"),
+            "{error}"
+        );
+        let enabled = daemon.admin(&["profile", "enable", "other"]);
+        assert!(!enabled.status.success(), "{enabled:?}");
+        let run = ["agent", "run", "--profile", "other", "--", "/usr/bin/true"];
+        assert!(!daemon.passless(&run).status().unwrap().success());
+    };
+    stays_out(&daemon);
+
+    // It comes back with a restart only.
+    std::fs::write(&path, &before).unwrap();
+    assert!(!daemon.admin(&["policy", "reload", "many"]).status.success());
+    stays_out(&daemon);
+    assert_eq!(daemon.running_browsers(), 1, "that of the other profile");
+    let audit = daemon.audit();
+    assert!(audit.contains("profile_disabled"), "{audit}");
 }
 
 #[test]

@@ -565,7 +565,7 @@ a distinct-UID principal.
 - A ceremony resolves against the live configuration plus the granted-rules store, never against a
   copy of the profile configuration frozen into the session. Change is tracked by two monotonic
   counters: the *revocation epoch*, bumped by a config reload, a grant revocation and a config
-  change, which revokes sessions; and the *grant epoch*, bumped when a grant is added, which does
+  change, which revokes sessions (one per profile since 0.38.0, §8.4); and the *grant epoch*, bumped when a grant is added, which does
   not revoke sessions (§8.4, §9).
 
 ## 7. Ceremonies and evidence
@@ -902,9 +902,17 @@ credential is being written. Exact-rule registrations are unaffected.
 - **Lifetime:** permanent until revoked or made inert by a config change (§6.2); no TTL.
 - **Epochs:** adding a grant bumps the grant epoch without invalidating active sessions, because it
   only widens authority the human just approved. Revoking a grant, reloading the configuration or
-  changing the config bumps the revocation epoch and invalidates active sessions (§6.4). The
-  revocation epoch is global (amended in P7): a revocation invalidates the sessions of every
-  profile, not only the affected one, which errs on the safe side.
+  changing the config bumps the revocation epoch and invalidates active sessions (§6.4). Each
+  profile has its own revocation epoch. Until 0.37.0 there was one for all (amended in P7), which
+  erred on the safe side: any change ended the sessions of every profile. With a profile per user
+  that is a disruption for all because of one. What decides is the digest of the compiled policy of
+  each profile, which has every setting that affects it, the global ones too, so a profile keeps its
+  sessions only if nothing changed for it; what no digest has and still matters ends the sessions of
+  all. The numbers come from one counter that only goes up, so none is ever used twice: a profile
+  that was removed and added again gets a new one, and one that is not known has none, under which
+  nothing is valid. A reload may also remove a profile: its agents end and it stays disabled until a
+  restart. A profile that is new needs one, and then nothing of the file applies.
+  `agent-admin principals revoke --all` ends every session of the daemon.
 - **Locking** (amended in P7): `cmd/passless/src/agent/LOCKING.md` is normative where it differs
   from the plan's D3. The escalation mutex is a leaf, the store's per-profile write lock ranks
   below the policy locks and its loaded view is a leaf, and no wait holds a lock. D3's

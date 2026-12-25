@@ -572,7 +572,7 @@ impl AgentRuntime {
         let live_config = self.live_profile_config(profile);
         // A selection recorded by this call is valid under the epoch of its resolution only: a
         // revocation after this read drops it.
-        let revocation_epoch = self.policy_runtime.revocation_epoch();
+        let revocation_epoch = self.policy_runtime.revocation_epoch(profile_id);
 
         // 1. Opt-in per profile and action.
         if !live_config.pre_request_allows(pre_request_action(action)) {
@@ -833,7 +833,7 @@ impl AgentRuntime {
                     Some(&requester.session_id),
                     rp_id,
                     Instant::now(),
-                    self.policy_runtime.revocation_epoch(),
+                    self.policy_runtime.revocation_epoch(profile_id),
                 )
                 .is_some_and(|held| held.credential_ref == chosen.credential_ref);
             let label = chosen.label;
@@ -1132,7 +1132,7 @@ impl AgentRuntime {
                 deployment.key_provider.clone(),
             )
             .epochs(
-                self.policy_runtime.revocation_epoch(),
+                self.policy_runtime.revocation_epoch(profile_id),
                 self.policy_runtime.grant_epoch(),
             )
             .matched(rule, None)

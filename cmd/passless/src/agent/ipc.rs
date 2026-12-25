@@ -812,6 +812,7 @@ fn is_reserved(request: &AdminRequest) -> bool {
         request,
         AdminRequest::TerminatePrincipal { .. }
             | AdminRequest::RevokeSession { .. }
+            | AdminRequest::RevokeAllSessions
             | AdminRequest::DisableProfile { .. }
             | AdminRequest::LockProfile { .. }
             | AdminRequest::ListProfiles
