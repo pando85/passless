@@ -9,6 +9,9 @@ tests:
   - it: Needs a user
     set: {users: []}
     asserts: [{failedTemplate: {errorPattern: "users is empty"}}]
+  - it: Refuses the units of Docker, where m is a thousandth in Kubernetes
+    set: {runSize: 512m}
+    asserts: [{failedTemplate: {errorPattern: "runSize"}}]
   - it: Refuses to have metrics scraped that are off
     set: {metrics.serviceMonitor.enabled: true}
     asserts: [{failedTemplate: {errorPattern: "needs metrics.enabled"}}]

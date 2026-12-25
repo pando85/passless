@@ -886,7 +886,12 @@
     "shmSize": {
       "type": "string",
       "description": "Size of /dev/shm.",
-      "minLength": 1
+      "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$"
+    },
+    "runSize": {
+      "type": "string",
+      "description": "Size of /run/passless, which holds the profiles of the browsers. Empty: by gateway.maxSessions.",
+      "pattern": "^([0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?)?$"
     },
     "resources": {
       "type": "object",

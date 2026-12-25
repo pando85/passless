@@ -187,7 +187,7 @@ gateway:
   idleTimeout: 900
   ## Live sessions of each user or token
   maxSessionsPerUser: 4
-  ## Live sessions together. Each is a Chromium of a few hundred MB: see `resources`.
+  ## Live sessions together. Each is a Chromium of a few hundred MB: see `runSize` and `resources`.
   maxSessions: 8
   ## Browser origins allowed to call the gateway. MCP clients that are not web pages need none.
   allowedOrigins: []
@@ -296,12 +296,22 @@ containerSecurityContext:
 ## Size of /dev/shm, which Chromium needs. It counts as memory of the pod.
 shmSize: 256Mi
 
+## Size of /run/passless, with the browsers' profiles and caches, for example 2Gi. Empty: 128 MiB for each of
+## `gateway.maxSessions`, and at least 1 GiB. A browser needs 3 MiB for a small page and about 50 MiB after eight large
+## sites. One that is used for long can fill a fifth of the volume with its cache. When it is full, browsers fail. What is
+## used of it counts as memory of the pod, and it is never larger than the pod's memory limit.
+runSize: ""
+
+## Memory that eight sessions take, with what the two volumes above hold: about 2.2 GiB with small pages, 4 GiB after two
+## large sites in each, and 6.5 GiB after eight. The limit suggested here, for eight sessions, has room for full volumes too:
+## a pod that goes over its limit is killed with all its sessions. The request is enough for one browser: set it to what your
+## pod uses, or it is among the first to go when its node runs out of memory.
 resources:
   requests:
     cpu: 100m
     memory: 512Mi
   # limits:
-  #   memory: 4Gi
+  #   memory: 8Gi
 
 serviceAccount:
   create: true
