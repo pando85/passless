@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 572" role="img" aria-labelledby="title desc">
+  <title id="title">The parts of remote agent access</title>
+  <desc id="desc">An agent reaches raa-gateway through an MCP gateway or a TLS proxy, with its token. raa-gateway, the MCP browser server, Chromium and the passless daemon run in one container, the trust boundary. raa-gateway starts the MCP browser server, which drives Chromium, and talks to the daemon, which answers the passkey requests of Chromium. Chromium opens the website. Optional parts are an identity provider, the user's own passless, Vault, and Firecrawl.</desc>
+  <!-- Made from parts.flow by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #eef1f5; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #a3acb9; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #12151a; }
+    .head-note { font-size: 14px; fill: #12151a; opacity: .75; text-anchor: end; }
+    .card { fill: #1b2028; stroke: #3a424e; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #8892a0; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .shell { fill: #12161c; stroke: #eef1f5; stroke-width: 2.5; }
+    .bar { fill: #eef1f5; }
+    .bar-icon { fill: none; stroke: #12151a; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #eef1f5; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #eef1f5; }
+    .origin { fill: #8892a0; }
+    .life { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .wire { fill: none; stroke: #8892a0; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #2a313c; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #143d26; } .yes-t { fill: #6fe09a; }
+    .no { fill: #4c1f1c; } .no-t { fill: #ff9c94; }
+  </style>
+  <rect class="shell" x="412" y="12" width="392" height="532" rx="18"/>
+  <path class="bar" d="M412 62v-32a18 18 0 0 1 18-18h356a18 18 0 0 1 18 18v32z"/>
+  <g class="bar-icon" transform="translate(450 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="474" y="44">RAA container</text>
+  <text class="head-note" x="786" y="43">trust boundary</text>
+  <rect class="card" x="438" y="84" width="340" height="68" rx="12"/>
+  <g class="icon" transform="translate(472 118)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t" x="502" y="113">raa-gateway</text>
+  <text class="s" x="502" y="134">port 8080</text>
+  <rect class="card" x="514" y="200" width="264" height="68" rx="12"/>
+  <g class="icon" transform="translate(548 234)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-9-5l5 5-5 5M1 6h8"/></g>
+  <text class="t" x="578" y="239.5">MCP browser server</text>
+  <rect class="card" x="514" y="338" width="264" height="68" rx="12"/>
+  <g class="icon" transform="translate(548 372)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-16-5h32"/></g>
+  <text class="t" x="578" y="377.5">Chromium</text>
+  <rect class="card" x="438" y="456" width="340" height="68" rx="12"/>
+  <g class="icon" transform="translate(472 490)"><circle cx="-11" cy="0" r="7"/><path d="M-4 0h20M9 0v7M16 0v5"/></g>
+  <text class="t" x="502" y="495.5">passless daemon</text>
+  <rect class="card" x="10" y="62" width="124" height="112" rx="12"/>
+  <g class="icon" transform="translate(72 96)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t m" x="72" y="151.5">Agent</text>
+  <rect class="card" x="200" y="82" width="144" height="72" rx="12"/>
+  <text class="t m" x="272" y="113">MCP gateway</text>
+  <text class="s m" x="272" y="134">or TLS proxy</text>
+  <rect class="opt" x="184" y="250" width="176" height="72" rx="12"/>
+  <g class="icon" transform="translate(218 286)"><rect x="-15" y="-14" width="30" height="21" rx="3"/><path d="M-20 14h40"/></g>
+  <text class="t" x="248" y="281">User's own</text>
+  <text class="t" x="248" y="302">passless</text>
+  <rect class="opt" x="10" y="454" width="170" height="72" rx="12"/>
+  <g class="icon" transform="translate(44 490)"><rect x="-17" y="-13" width="34" height="26" rx="4"/><circle cx="-7" cy="-3" r="3.5"/><path d="M-13 7c.5-4 3-5.5 6-5.500s5.5 1.5 6 5.500M5-4h7M5 3h7"/></g>
+  <text class="t" x="74" y="485">Identity</text>
+  <text class="t" x="74" y="506">provider</text>
+  <rect class="opt" x="868" y="182" width="124" height="104" rx="12"/>
+  <g class="icon" transform="translate(930 216)"><path d="M-11-15h14l8 8v22h-22zM3-15v8h8M-5 0h10M-5 7h10"/></g>
+  <text class="t m" x="930" y="267.5">Firecrawl</text>
+  <rect class="card" x="868" y="326" width="124" height="104" rx="12"/>
+  <g class="icon" transform="translate(930 360)"><circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/></g>
+  <text class="t m" x="930" y="411.5">Website</text>
+  <rect class="opt" x="868" y="454" width="124" height="72" rx="12"/>
+  <g class="icon" transform="translate(902 490)"><rect x="-15" y="-15" width="30" height="27" rx="4"/><circle cx="0" cy="-1.5" r="6"/><path d="M0-7.500v-2M0 4.500v2M-6-1.500h-2M6-1.500h2M-9 12v4M9 12v4"/></g>
+  <text class="t" x="932" y="495.5">Vault</text>
+  <path class="wire" d="M142 118L192 118"/>
+  <path class="wire" d="M185 111l7 7 -7 7"/>
+  <text class="s m" x="167" y="89">HTTPS,</text>
+  <text class="s m" x="167" y="107">token</text>
+  <path class="wire" d="M352 118L430 118"/>
+  <path class="wire" d="M423 111l7 7 -7 7"/>
+  <text class="s m" x="378" y="89">HTTP,</text>
+  <text class="s m" x="378" y="107">token</text>
+  <path class="wire dash" d="M72 182L72 446"/>
+  <path class="wire" d="M65 439l7 7 7 -7"/>
+  <text class="s" x="84" y="319">login</text>
+  <path class="wire dash" d="M272 242L272 162"/>
+  <path class="wire" d="M265 169l7 -7 7 7"/>
+  <text class="s" x="284" y="198">HTTPS, sealed</text>
+  <text class="s" x="284" y="216">passkeys</text>
+  <path class="wire dash" d="M188 490L379 490Q391 490 391 478L391 150Q391 138 403 138L430 138"/>
+  <path class="wire" d="M423 131l7 7 -7 7"/>
+  <text class="s m" x="289.5" y="479">public keys, HTTPS</text>
+  <path class="wire" d="M646 160L646 192"/>
+  <path class="wire" d="M639 185l7 7 7 -7"/>
+  <text class="s" x="658" y="181">stdio</text>
+  <path class="wire" d="M472 160L472 448"/>
+  <path class="wire" d="M465 441l7 7 7 -7"/>
+  <text class="s" x="484" y="300">Unix</text>
+  <text class="s" x="484" y="318">socket</text>
+  <path class="wire" d="M646 276L646 330"/>
+  <path class="wire" d="M639 323l7 7 7 -7"/>
+  <text class="s" x="658" y="308">DevTools</text>
+  <path class="wire" d="M646 414L646 448"/>
+  <path class="wire" d="M639 441l7 7 7 -7"/>
+  <path class="wire" d="M639 421l7 -7 7 7"/>
+  <text class="s" x="658" y="436">passkey requests</text>
+  <path class="wire dash" d="M786 234L860 234"/>
+  <path class="wire" d="M853 227l7 7 -7 7"/>
+  <text class="s m" x="836" y="223">cookies</text>
+  <path class="wire" d="M786 378L860 378"/>
+  <path class="wire" d="M853 371l7 7 -7 7"/>
+  <text class="s m" x="836" y="367">HTTPS</text>
+  <path class="wire dash" d="M930 294L930 318"/>
+  <path class="wire" d="M923 311l7 7 7 -7"/>
+  <text class="s" x="942" y="311">HTTPS</text>
+  <path class="wire dash" d="M786 490L860 490"/>
+  <path class="wire" d="M853 483l7 7 -7 7"/>
+  <text class="s m" x="836" y="479">HTTPS</text>
+  <path class="wire dash" d="M14 556h34"/>
+  <text class="s" x="58" y="561">optional</text>
+</svg>
