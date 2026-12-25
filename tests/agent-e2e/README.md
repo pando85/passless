@@ -253,6 +253,9 @@ E2E-85: tokens `alice` and `bob` with the same `request` rules, in one daemon an
 `bob` sign in, and his requests get prompts and answers of their own; his deny, his cooldown and the end of his session leave
 her pending request alone; his registration does not use the one she holds an approval for; his token with her session ID asks for
 nothing. E2E-85/revoke: both hold a grant for the same site; revoking one leaves the other signing in without a prompt, both ways.
+E2E-90: a client of MCP 2026-07-28, which has no sessions, in front of both real MCP servers: the agent opens a browser with
+`passless_open_browser` and names it in every call, creates a passkey and signs in with it, has a second browser that is not signed in, and is
+told to open one after its browser has ended.
 E2E-88: `passless client list` and `rename` wait for a verification prompt that is answered after 600 ms, while the daemon sends
 CTAPHID keepalives.
 

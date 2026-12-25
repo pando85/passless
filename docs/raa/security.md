@@ -153,8 +153,9 @@ Two logs, both in the volume:
   server are not limited, so whoever has a token can push out all older lines, their own and those of others, with
   many of them. Turn on [standard output](#the-audit-on-standard-output) and collect it elsewhere to keep them.
 
-  Some answers to a user with a valid token leave no line: 404 for a session that has ended, never existed or is
-  someone else's; 503 for too many or too large requests at once; 408 and 413; and 400, except for a message without a
+  Some answers to a user with a valid token leave no line: what the gateway is and its list of tools, for clients
+  without sessions; 404 for a session that has ended, never existed or is
+  someone else's, or the tool error that says so to clients without sessions; 503 for too many or too large requests at once; 408 and 413; and 400, except for a message without a
   method in a session. (At `/sync/v1` they do leave one, except for 404.) The [metrics](metrics.md) count them by status code, without the user. A connection that is
   closed before its request has arrived leaves no line either, nor does the 503 at the
   [limit of connections](../../tools/raa-gateway/README.md#connections), which can come before the token is checked.

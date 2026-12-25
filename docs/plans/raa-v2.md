@@ -532,6 +532,9 @@ instance only between users who trust each other.
 
 ### V2-F6. The next MCP revision
 
+Done: [how an agent names its browser](../raa/architecture.md#how-an-agent-names-its-browser). Still open is what is "not
+verified" at the end.
+
 The revision [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) has no `initialize`
 and no `Mcp-Session-Id`. State that spans requests "**MUST** be referenced by an explicit identifier the client
 passes on each request" ([Statelessness](https://modelcontextprotocol.io/specification/2026-07-28/basic/index#statelessness)),
@@ -579,7 +582,7 @@ requests. The rest is served as today. Under the new rules:
 | Request | Answer |
 |---|---|
 | `server/discover` | The versions, `tools` as the only capability, and instructions to open a browser. Any pod, no browser |
-| `tools/list` | Any pod, no browser. The list depends only on the browser server, so each pod reads it once from a session that it opens and ends for that, and keeps it |
+| `tools/list` | The user's pod, or any that knows the list. The list depends only on the browser server, so a pod reads it once, from a session that it opens and ends for that, and keeps it |
 | `tools/call` | `passless_open_browser` goes to the user's pod, any other to the owner of its handle |
 | Anything else | 404 with -32601. Without `listChanged`, clients have no reason for `subscriptions/listen` |
 | Headers missing or different from the body; a version not supported; `_meta` incomplete | 400 with -32020; -32022 and the versions; -32602 |
@@ -597,7 +600,7 @@ wrapper does not change.
 **Failures.** A lost pod is a tool error too, so recovery no longer depends on the client (V2-F0), only on the
 model. "Result unknown" must be a complete tool result: when a response breaks off, clients "**MUST** re-issue"
 the request (changelog, major change 9), which would repeat a click. If the pod that took the request dies while
-the owner lives, that can still happen. A client that disconnects cancels its request: a call that still waits for its
+the owner lives, the owner notices that nobody waits for the answer, and refuses the repetition. A client that disconnects cancels its request: a call that still waits for its
 turn is dropped, one that has started completes, as today.
 
 **What clients speak** (tested on 2026-12-23 against today's gateway and a stand-in for the new revision):
@@ -625,8 +628,8 @@ ignored a page that told it to use a different handle.
   a rollout must not mix pods with and without it. Later, it would need a setting, turned on once all pods know it.
 
 **Not verified:** hours-long conversations, compaction in opencode (test both before the release); Cursor;
-agentgateway with several targets; whether a pod can read the tool list when it starts. If not, its first
-`tools/list` must not end a browser of the user who asks to make room.
+agentgateway with several targets. A pod reads the tool list for the first user who asks, not when it starts: a session
+needs a user. It ends no browser for that, and the session does not count for the user.
 
 ### V2-F0. Before building: do clients recover?
 
@@ -637,7 +640,8 @@ that its browser is new; that work then joins step 2.
 
 Result (2026-12-23): Claude Code 2.1.357 and opencode 2.6.6 recover by themselves, directly and behind agentgateway
 1.8.1, which passes the 404 on ([details](../raa/clients.md#when-a-session-ends-under-a-running-client)). So the
-gateway does not open sessions itself. Cursor is not tested yet. Agents are not told that the browser is new.
+gateway does not open sessions itself. Cursor is not tested yet. The first browser result in a new session tells the agent that its
+page may be gone.
 
 ## V2-G. Users without a restart
 
