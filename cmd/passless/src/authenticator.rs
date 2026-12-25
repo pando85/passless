@@ -868,15 +868,52 @@ struct Asking {
     /// The command of the request being handled. soft-fido2 tells its callbacks only a text for the
     /// user, which is not made to decide by.
     command: Arc<AtomicU8>,
+    /// See [`AuthenticatorService::cancelled`].
+    cancelled: Arc<AtomicBool>,
+    /// Whether the first question of this request was withdrawn. `None`: nothing was asked.
+    withdrawn: Arc<Mutex<Option<bool>>>,
 }
 
 impl Asking {
-    fn new(prompts: PromptHandle) -> Self {
+    fn new(prompts: PromptHandle, cancelled: Arc<AtomicBool>) -> Self {
         Self {
             prompts,
             command: Arc::default(),
+            cancelled,
+            withdrawn: Arc::default(),
         }
     }
+
+    fn withdrawn(&self) -> MutexGuard<'_, Option<bool>> {
+        self.withdrawn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Note how the user answered. Only the first question counts: after a yes, a part of the request can
+    /// be done, so it does not end as cancelled any more.
+    fn note(&self, answer: &core::result::Result<NotificationResult, String>) {
+        let is_yes = matches!(answer, Ok(NotificationResult::Accepted));
+        self.withdrawn()
+            .get_or_insert(!is_yes && self.is_cancelled());
+    }
+
+    /// By desktop notifications, which a cancel withdraws.
+    fn on_desktop() -> Self {
+        let cancelled = Arc::default();
+        Self::new(desktop_prompts(Arc::clone(&cancelled)), cancelled)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+/// The prompts of a service on the desktop, and what withdraws them.
+#[cfg(test)]
+pub(crate) fn prompts_on_desktop() -> (PromptHandle, Arc<AtomicBool>) {
+    let asking = Asking::on_desktop();
+    (asking.prompts, asking.cancelled)
 }
 
 /// Passless authenticator callbacks implementation
@@ -933,6 +970,7 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
                 &body,
                 self.security_config.notification_timeout,
             );
+            self.asking.note(&answer);
             matches!(answer, Ok(NotificationResult::Accepted))
         };
         if !agrees {
@@ -962,7 +1000,7 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
             pin_storage,
             security_config,
             pin_config,
-            Asking::new(desktop_prompts()),
+            Asking::on_desktop(),
             Arc::default(),
             Arc::default(),
         )
@@ -1119,6 +1157,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             user,
             self.security_config.notification_timeout,
         );
+        self.asking.note(&answer);
         match answer {
             Ok(NotificationResult::Accepted) => {
                 lock_unread(&self.unread).chosen = true;
@@ -1217,6 +1256,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             user,
             self.security_config.notification_timeout,
         );
+        self.asking.note(&answer);
         match answer {
             Ok(NotificationResult::Accepted) => {
                 info!("User verification via notification: accepted");
@@ -1466,8 +1506,6 @@ pub struct AuthenticatorService<
     /// What `authenticator` could not read for the request in progress.
     unread: Arc<Mutex<UnreadCredentials>>,
     probed: Option<Probed>,
-    /// See [`Self::cancelled`].
-    cancelled: Arc<AtomicBool>,
     /// The user was told that the PIN state cannot be read, and it has not been readable since.
     pin_problem_shown: bool,
     /// The user was told that the PIN works again only after a restart.
@@ -1629,7 +1667,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         security_config: SecurityConfig,
         pin_config: PinConfig,
     ) -> Result<Self> {
-        let asking = Asking::new(desktop_prompts());
+        let asking = Asking::on_desktop();
         let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
         let unread = Arc::<Mutex<UnreadCredentials>>::default();
         let pin_required = pin_config.enforcement == PinEnforcement::Required;
@@ -1659,7 +1697,6 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             held_pin_state,
             unread,
             probed: None,
-            cancelled: Arc::default(),
             pin_problem_shown: false,
             pin_restart_shown: false,
             pin_blocked_shown: false,
@@ -1799,7 +1836,7 @@ impl<
         security_config: SecurityConfig,
         pin_config: PinConfig,
     ) -> Result<Self> {
-        let asking = Asking::new(desktop_prompts());
+        let asking = Asking::on_desktop();
         let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
         let unread = Arc::<Mutex<UnreadCredentials>>::default();
         let pin_required = pin_config.enforcement == PinEnforcement::Required;
@@ -1831,7 +1868,6 @@ impl<
             held_pin_state,
             unread,
             probed: None,
-            cancelled: Arc::default(),
             pin_problem_shown: false,
             pin_restart_shown: false,
             pin_blocked_shown: false,
@@ -2468,7 +2504,9 @@ impl<
                 return Err(StatusCode::Other);
             }
         }
-        match prompts.confirm_credential_change(&summary, &body, self.notification_timeout) {
+        let answer = prompts.confirm_credential_change(&summary, &body, self.notification_timeout);
+        self.asking.note(&answer);
+        match answer {
             Ok(NotificationResult::Accepted) => {
                 info!("Lowering credential protection confirmed by the user");
                 Ok(())
@@ -2491,7 +2529,18 @@ impl<
     pub fn handle(&mut self, request: &[u8], response_buffer: &mut Vec<u8>) -> Result<()> {
         let command = request.first().copied().unwrap_or_default();
         self.asking.command.store(command, Ordering::Relaxed);
+        // Cancelled while it waited: nobody wants it any more, also if there is nothing to ask.
+        if self.asking.is_cancelled() {
+            *response_buffer = vec![StatusCode::KeepaliveCancel as u8];
+            return Ok(());
+        }
+        *self.asking.withdrawn() = None;
         let result = self.handle_request(request, response_buffer);
+        // Whatever it failed with: the question to the user was withdrawn, and nothing is done.
+        if *self.asking.withdrawn() == Some(true) && response_buffer.first() != Some(&0) {
+            *response_buffer = vec![StatusCode::KeepaliveCancel as u8];
+            return Ok(());
+        }
         // soft-fido2 reports a CTAP error as a one-byte status response, not as an `Err`, so
         // inspect what is actually answered, whichever handler answered it.
         if result.is_ok() && is_uv_blocked_response(response_buffer) {
@@ -2665,7 +2714,9 @@ impl<
                     at: Instant::now(),
                 });
             }
-            RequestKind::Registration | RequestKind::SignIn if corrected.is_some() => {
+            RequestKind::Registration | RequestKind::SignIn
+                if corrected.is_some() && !self.asking.is_cancelled() =>
+            {
                 let (title, reason) = Self::unread_message(&unread);
                 let mut prompts = lock_prompts(&self.asking.prompts);
                 if unread.chosen {
@@ -2674,12 +2725,9 @@ impl<
                 }
                 // As a hardware key waits for a touch before it tells that it has no passkey: the
                 // answer ends the request, and meanwhile the user can take another key.
-                let cancelled = || self.cancelled.load(Ordering::Relaxed);
                 let limit = self.notification_timeout;
-                prompts.refusal(&title, &reason, limit, &|| !cancelled());
-                if cancelled() {
-                    *response_buffer = vec![StatusCode::KeepaliveCancel as u8];
-                }
+                prompts.refusal(&title, &reason, limit, &|| !self.asking.is_cancelled());
+                self.asking.note(&Ok(NotificationResult::Dismissed));
             }
             _ => {}
         }
@@ -2688,7 +2736,7 @@ impl<
 
     /// To set when the client cancels the request that is handled, and to clear before the next one.
     pub fn cancelled(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancelled)
+        Arc::clone(&self.asking.cancelled)
     }
 
     /// Why there is no sign-in or no new passkey, for the user: the browser does not tell it.
@@ -2744,7 +2792,7 @@ impl<
             Err(error) => Err(error),
         };
         match answer {
-            _ if self.cancelled.load(Ordering::Relaxed) => {
+            _ if self.asking.is_cancelled() => {
                 warn!("The PIN was not set: the client cancelled");
                 Err(StatusCode::KeepaliveCancel)
             }
@@ -2852,8 +2900,34 @@ mod pin_state_tests {
         refuses_changes: Arc<Mutex<bool>>,
         /// The limits of the refusals it showed.
         refusals: Arc<Mutex<Vec<u32>>>,
-        /// What happens while a refusal is shown.
+        /// What happens while a refusal is shown, or a question, which is then withdrawn.
         meanwhile: Arc<Mutex<Option<Meanwhile>>>,
+        /// What happens right after a yes.
+        after_yes: Arc<Mutex<Option<Meanwhile>>>,
+    }
+
+    impl Accepting {
+        fn answer(&self) -> core::result::Result<NotificationResult, String> {
+            *self.asked.lock().unwrap() += 1;
+            Ok(match &*self.meanwhile.lock().unwrap() {
+                Some(happens) => {
+                    happens();
+                    NotificationResult::Dismissed
+                }
+                None => {
+                    if let Some(happens) = &*self.after_yes.lock().unwrap() {
+                        happens();
+                    }
+                    NotificationResult::Accepted
+                }
+            })
+        }
+
+        /// The client cancels right after the user said yes.
+        fn cancel_after_yes(&self, cancelled: Arc<AtomicBool>) {
+            let cancel = move || cancelled.store(true, Ordering::Relaxed);
+            *self.after_yes.lock().unwrap() = Some(Box::new(cancel));
+        }
     }
 
     impl HumanPrompts for Accepting {
@@ -2864,8 +2938,7 @@ mod pin_state_tests {
             _: Option<&str>,
             _: u32,
         ) -> core::result::Result<NotificationResult, String> {
-            *self.asked.lock().unwrap() += 1;
-            Ok(NotificationResult::Accepted)
+            self.answer()
         }
 
         fn user_verification(
@@ -2875,8 +2948,7 @@ mod pin_state_tests {
             _: Option<&str>,
             _: u32,
         ) -> core::result::Result<NotificationResult, String> {
-            *self.asked.lock().unwrap() += 1;
-            Ok(NotificationResult::Accepted)
+            self.answer()
         }
 
         fn confirm_credential_change(
@@ -2885,13 +2957,13 @@ mod pin_state_tests {
             body: &str,
             _: u32,
         ) -> core::result::Result<NotificationResult, String> {
-            *self.asked.lock().unwrap() += 1;
             let change = (summary.into(), body.into());
             self.changes.lock().unwrap().push(change);
-            Ok(match *self.refuses_changes.lock().unwrap() {
-                true => NotificationResult::Dismissed,
-                false => NotificationResult::Accepted,
-            })
+            let answer = self.answer();
+            match *self.refuses_changes.lock().unwrap() {
+                true => Ok(NotificationResult::Dismissed),
+                false => answer,
+            }
         }
 
         /// Such a daemon refuses changes too.
@@ -3121,7 +3193,10 @@ mod pin_state_tests {
             )))),
             SecurityConfig::default(),
             PinConfig::default(),
-            Asking::new(Arc::new(Mutex::new(Box::new(prompts.clone())))),
+            Asking::new(
+                Arc::new(Mutex::new(Box::new(prompts.clone()))),
+                Arc::default(),
+            ),
             Arc::default(),
             Arc::default(),
         );
@@ -3748,6 +3823,167 @@ mod pin_state_tests {
         let other = naming(&sign_in(false, None), ALLOWED, &[2]);
         assert_eq!(answer(&mut service, &other)[0], 0);
         assert!(prompts.refusals.lock().unwrap().is_empty());
+    }
+
+    /// Presence, verification, verification for a token, and the question before a deletion.
+    #[test]
+    fn a_cancelled_question_ends_the_request_as_cancelled() {
+        const CANCELLED: u8 = StatusCode::KeepaliveCancel as u8;
+        for (always_uv, damage, request) in [
+            (false, &[][..], register()),
+            (false, &[], sign_in(false, None)),
+            (true, &[], register()),
+            (true, &[], sign_in(false, None)),
+            // Nothing is told about the damaged one, as nobody waits for the answer.
+            (true, &[1], naming(&register(), EXCLUDED, &[1])),
+            (true, &[1], naming(&sign_in(false, None), ALLOWED, &[1])),
+        ] {
+            let security = SecurityConfig {
+                always_uv,
+                ..SecurityConfig::default()
+            };
+            let (mut service, prompts) = damaged_with(&[1, 2], damage, usize::MAX, security);
+            let cancelled = service.cancelled();
+            let cancels = Arc::clone(&cancelled);
+            let cancel: Meanwhile = Box::new(move || cancels.store(true, Ordering::Relaxed));
+            *prompts.meanwhile.lock().unwrap() = Some(cancel);
+            assert_eq!(answer(&mut service, &request), [CANCELLED]);
+            assert_eq!(*prompts.asked.lock().unwrap(), 1);
+            assert!(prompts.told.lock().unwrap().is_empty());
+            let stored = lock_shared_storage(&service.storage).count_credentials();
+            assert_eq!(stored, 2);
+
+            // The next request is a new one.
+            cancelled.store(false, Ordering::Relaxed);
+            *prompts.meanwhile.lock().unwrap() = None;
+            if damage.is_empty() {
+                assert_eq!(answer(&mut service, &request)[0], 0x00);
+            }
+        }
+
+        // The deletion of a damaged passkey.
+        let (mut damaged_one, prompts) = damaged(&[1, 2], &[1], usize::MAX);
+        assert_eq!(platform::set_pin(&mut damaged_one, "1234"), 0x00);
+        let token = platform::pin_token(&mut damaged_one, "1234", 0x04, None).unwrap();
+        let cancels = damaged_one.cancelled();
+        let cancel: Meanwhile = Box::new(move || cancels.store(true, Ordering::Relaxed));
+        *prompts.meanwhile.lock().unwrap() = Some(cancel);
+        let deletion = delete_request(1, &token);
+        assert_eq!(answer(&mut damaged_one, &deletion), [CANCELLED]);
+        let stored = lock_shared_storage(&damaged_one.storage).count_credentials();
+        assert_eq!(stored, 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut service, prompts) = service(dir.path());
+        let cancels = service.cancelled();
+        let cancel: Meanwhile = Box::new(move || cancels.store(true, Ordering::Relaxed));
+        *prompts.meanwhile.lock().unwrap() = Some(cancel);
+        let retries = service.authenticator.uv_retries().unwrap();
+        let token = platform::token(&mut service, 2, platform::Way::BuiltInUv, 0x02, Some(RP_ID));
+        assert_eq!(token, Err(CANCELLED));
+        assert_eq!(service.authenticator.uv_retries().unwrap(), retries);
+    }
+
+    /// The user was faster than the cancel. What was done is told, and what failed shows nothing more.
+    #[test]
+    fn a_cancel_after_the_answer_takes_nothing_back() {
+        for always_uv in [true, false] {
+            let security = || SecurityConfig {
+                always_uv,
+                ..SecurityConfig::default()
+            };
+            for (request, stored) in [(register(), 3), (sign_in(false, None), 2)] {
+                let (mut service, prompts) = damaged_with(&[1, 2], &[], usize::MAX, security());
+                prompts.cancel_after_yes(service.cancelled());
+                assert_eq!(answer(&mut service, &request)[0], 0x00);
+                assert!(service.asking.is_cancelled());
+                let count = lock_shared_storage(&service.storage).count_credentials();
+                assert_eq!(count, stored);
+            }
+
+            let (mut service, prompts) = damaged_with(&[1, 2], &[1], usize::MAX, security());
+            prompts.cancel_after_yes(service.cancelled());
+            let excluded = [StatusCode::CredentialExcluded as u8];
+            let damaged_one = naming(&register(), EXCLUDED, &[1]);
+            assert_eq!(answer(&mut service, &damaged_one), excluded);
+            assert!(prompts.told.lock().unwrap().is_empty());
+            assert!(prompts.refusals.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The other passkeys are gone then, so the client must not read that nothing was done.
+    #[test]
+    fn a_reset_that_fails_after_a_yes_does_not_end_as_cancelled() {
+        let security = SecurityConfig::default();
+        let (mut service, prompts) = damaged_with(&[1, 2], &[1], usize::MAX, security);
+        prompts.cancel_after_yes(service.cancelled());
+        let failed = answer(&mut service, &[CMD_RESET]);
+        assert_eq!(failed, [StatusCode::IntegrityFailure as u8]);
+        assert!(service.asking.is_cancelled());
+        let stored = lock_shared_storage(&service.storage).count_credentials();
+        assert!(stored < 2, "{stored}");
+    }
+
+    /// Such a question, about a damaged passkey, comes after a part of the reset.
+    #[test]
+    fn only_the_first_question_of_a_request_can_end_it_as_cancelled() {
+        let (yes, closed) = (NotificationResult::Accepted, NotificationResult::Dismissed);
+        for (answers, is_withdrawn) in [
+            (&[closed, closed][..], Some(true)),
+            (&[yes, closed], Some(false)),
+            (&[yes], Some(false)),
+            (&[], None),
+        ] {
+            let asking = Asking::on_desktop();
+            asking.cancelled.store(true, Ordering::Relaxed);
+            for answer in answers {
+                asking.note(&Ok(*answer));
+            }
+            assert_eq!(*asking.withdrawn(), is_withdrawn, "{answers:?}");
+        }
+        let asking = Asking::on_desktop();
+        asking.note(&Ok(closed));
+        assert_eq!(*asking.withdrawn(), Some(false), "nobody cancelled");
+    }
+
+    /// With these settings nothing is asked for them, so no question could stop them.
+    #[test]
+    fn a_request_that_was_cancelled_while_it_waited_does_nothing() {
+        let security = SecurityConfig {
+            always_uv: false,
+            user_verification_registration: false,
+            user_verification_authentication: false,
+            ..SecurityConfig::default()
+        };
+        let (mut service, prompts) = damaged_with(&[1, 2], &[], usize::MAX, security);
+        let cancelled = service.cancelled();
+        let register = register_with(vec![]);
+        for request in [&register, &sign_in(false, None), &vec![CMD_RESET]] {
+            cancelled.store(true, Ordering::Relaxed);
+            let is_cancelled = [StatusCode::KeepaliveCancel as u8];
+            assert_eq!(answer(&mut service, request), is_cancelled);
+            let stored = lock_shared_storage(&service.storage).count_credentials();
+            assert_eq!((stored, *prompts.asked.lock().unwrap()), (2, 0));
+        }
+        // The next one is a new one, and nothing is asked.
+        cancelled.store(false, Ordering::Relaxed);
+        assert_eq!(answer(&mut service, &register)[0], 0x00);
+        let stored = lock_shared_storage(&service.storage).count_credentials();
+        assert_eq!((stored, *prompts.asked.lock().unwrap()), (3, 0));
+    }
+
+    #[test]
+    fn a_yes_after_a_cancel_sets_no_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut service, prompts) = service(dir.path());
+        prompts.cancel_after_yes(service.cancelled());
+        assert_eq!(platform::set_pin(&mut service, "4321"), 0x2d);
+        assert_eq!(*prompts.asked.lock().unwrap(), 1);
+
+        // Only the first PIN can be set without another one.
+        *prompts.after_yes.lock().unwrap() = None;
+        service.cancelled().store(false, Ordering::Relaxed);
+        assert_eq!(platform::set_pin(&mut service, "4321"), 0x00);
     }
 
     /// They chose this authenticator then, and have nothing more to answer.
@@ -6000,6 +6236,8 @@ cat > "$output"
         verification: NotificationResult,
         lowering: core::result::Result<NotificationResult, String>,
         automatic: core::result::Result<bool, String>,
+        /// Set during the lowering question: the client cancels.
+        cancels: Arc<AtomicBool>,
     }
 
     impl ScriptedPrompts {
@@ -6013,6 +6251,7 @@ cat > "$output"
                     verification: NotificationResult::Accepted,
                     lowering,
                     automatic: Ok(false),
+                    cancels: Arc::default(),
                 },
                 log,
             )
@@ -6055,6 +6294,7 @@ cat > "$output"
                 .unwrap()
                 .lowerings
                 .push((summary.to_string(), body.to_string()));
+            self.cancels.store(true, Ordering::Relaxed);
             self.lowering.clone()
         }
 
@@ -6423,6 +6663,20 @@ cat > "$output"
         assert!(body.contains("for ssh:"), "{body}");
         assert!(body.contains("3 \u{2192} 1"), "{body}");
         assert!(body.contains("presence only"), "{body}");
+    }
+
+    #[test]
+    fn a_cancelled_question_before_lowering_ends_the_request_as_cancelled() {
+        use crate::credential_protection::test_support::test_credential;
+
+        let credential = test_credential(1, "ssh:", Some(3));
+        let (mut service, _dir) = cred_protect_service(std::slice::from_ref(&credential), false);
+        let (mut prompts, _) = ScriptedPrompts::new(Ok(NotificationResult::Dismissed));
+        prompts.cancels = service.cancelled();
+        service.set_prompts(prompts);
+        let response = lower_with_built_in_uv(&mut service, &ids_of(&[&credential]), 1);
+        assert_eq!(response, [StatusCode::KeepaliveCancel as u8]);
+        assert_eq!(stored_level(&service, &credential.id), Some(3));
     }
 
     #[test]
@@ -6940,21 +7194,6 @@ cat > "$output"
                 assert_eq!(human.asked(), (0, 0), "{settings:?}");
                 human.token(CM_PERMISSION, None);
             }
-        }
-
-        #[test]
-        fn a_yes_after_a_cancel_sets_no_pin() {
-            let passkey = test_credential(1, SITES[0], Some(3));
-            let settings = Settings::all().next().expect("settings");
-            let mut human = Human::new(&passkey, settings);
-            let cancelled = human.service.cancelled();
-            cancelled.store(true, Ordering::Relaxed);
-            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x2d);
-            assert_eq!(human.asked(), (0, 1));
-            assert!(!human.pin_is_set());
-
-            cancelled.store(false, Ordering::Relaxed);
-            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x00);
         }
 
         /// While the question is open, agents can use the store.

@@ -1067,6 +1067,7 @@ mod dbus_tests {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::Ordering;
 
     use futures_lite::StreamExt;
     use notify_double::server::{Config, NotificationDouble};
@@ -1079,7 +1080,7 @@ mod dbus_tests {
     use crate::agent::escalation_prompt::{
         ChildErrorKind, InProcessChild, PromptRule, PromptVerb, REGISTER_SUMMARY,
     };
-    use crate::human_prompts::{DesktopPrompts, HumanPrompts};
+    use crate::human_prompts::{DesktopPrompts, HumanPrompts, lock_prompts};
 
     const EVENT_WAIT: Duration = Duration::from_secs(10);
 
@@ -1410,7 +1411,7 @@ mod dbus_tests {
         let cancel_after = Duration::from_millis(cancel_after.parse().unwrap());
         let limit = std::env::var("LIMIT_SECONDS").unwrap().parse().unwrap();
         let start = Instant::now();
-        DesktopPrompts.refusal(
+        DesktopPrompts::default().refusal(
             "No sign-in to example.com",
             "It cannot be opened",
             limit,
@@ -1466,6 +1467,88 @@ mod dbus_tests {
         let took = show(&bus, "automatic", 30, NEVER);
         assert!(took < 15_000, "{took} ms");
         assert!(double.kinds().contains(&"Notify".to_string()));
+    }
+
+    /// For [`a_cancel_withdraws_a_question`].
+    #[test]
+    #[ignore = "started by another test"]
+    fn ask_a_question() {
+        let Ok(question) = std::env::var("QUESTION") else {
+            return;
+        };
+        let cancel_after = std::env::var("CANCEL_AFTER_MS").unwrap().parse().unwrap();
+        let (prompts, cancelled) = crate::authenticator::prompts_on_desktop();
+        cancelled.store(cancel_after == 0, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(cancel_after));
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        // Without it, a prompt that is not withdrawn would stop the tests for ever.
+        const LIMIT: u32 = 20;
+        let mut prompts = lock_prompts(&prompts);
+        let site = Some("example.com");
+        let answer = match question.as_str() {
+            "presence" => prompts.user_presence("Sign in", site, None, LIMIT),
+            "verification" => prompts.user_verification("Sign in", site, None, LIMIT),
+            _ => prompts.confirm_credential_change("Delete the passkey?", "", LIMIT),
+        };
+        println!("answer {:?}.", answer.unwrap());
+    }
+
+    /// The answer to `question`, cancelled after some time, and what the notification server saw.
+    fn ask(bus: &PrivateBus, double: &Double, question: &str, cancel_after: u64) -> [String; 2] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "agent::prompt::dbus_tests::ask_a_question"])
+            .args(["--ignored", "--nocapture"])
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .env("QUESTION", question)
+            .env("CANCEL_AFTER_MS", cancel_after.to_string())
+            .env("PASSLESS_INTERACTION_MODE", "desktop")
+            .env_remove("PASSLESS_E2E_AUTO_ACCEPT_UV")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let Some((_, answer)) = text.split_once("answer ") else {
+            panic!("no answer: {output:?}");
+        };
+        let answer = answer.split_once('.').unwrap().0;
+        [answer.to_string(), double.kinds().join(" ")]
+    }
+
+    #[test]
+    fn a_cancel_withdraws_a_question() {
+        const NEVER: u64 = 60_000;
+        for question in ["presence", "verification", "change"] {
+            for (script, cancel_after, expected, is_shown, by_passless) in [
+                ("invoke=approve:200", NEVER, "Accepted", true, false),
+                ("invoke=deny:200", NEVER, "Denied", true, false),
+                ("close:200", NEVER, "Dismissed", true, false),
+                ("ignore", 700, "Dismissed", true, true),
+                // Cancelled before the question.
+                ("ignore", 0, "Dismissed", false, false),
+            ] {
+                let bus = PrivateBus::start();
+                let double = Double::start(&bus, script, &["actions", "body"]);
+                let [answer, seen] = ask(&bus, &double, question, cancel_after);
+                let case = format!("{question}, {script}, {cancel_after}: {seen}");
+                assert_eq!(answer, expected, "{case}");
+                assert_eq!(seen.contains("Notify"), is_shown, "{case}");
+                assert_eq!(seen.contains("CloseNotification"), by_passless, "{case}");
+            }
+        }
+    }
+
+    /// Its dialogs cannot be closed, and all have the same id.
+    #[test]
+    fn a_question_of_notify_osd_ends_with_its_answer() {
+        for (cancel_after, expected) in [(60_000, "Accepted"), (500, "Dismissed")] {
+            let bus = PrivateBus::start();
+            let double = Double::start_notify_osd(&bus, "invoke=default:2500");
+            let [answer, seen] = ask(&bus, &double, "presence", cancel_after);
+            assert_eq!(answer, expected, "{seen}");
+            // The double notes the click just after its signal.
+            double.wait_for("ActionInvoked");
+        }
     }
 
     #[test]
