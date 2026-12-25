@@ -78,7 +78,8 @@ exactly four channels — never as a positional or regular CLI argument:
    name, and persistent handle (used for verification and to detect an unprovisioned state).
 
 Provisioning refuses to overwrite an existing parent. To re-provision, run
-`passless tpm remove --confirm` first.
+`passless tpm remove --confirm` first. All portable stores of the machine share the parent: after the
+removal their passkeys open again only after the same seed is provisioned, so make sure that you have it.
 
 ## Configuration & running
 
@@ -257,7 +258,14 @@ Legacy ES256 credentials can be migrated in-place to the portable format without
 at relying parties. The credential ID and public key are preserved, so existing RP registrations
 continue to work.
 
-**Precondition:** A portable parent must be provisioned first (`passless tpm provision`).
+**Preconditions:**
+
+- A portable parent must be provisioned first (`passless tpm provision`).
+- Passless must not run with this storage directory: stop it first (`systemctl --user stop passless`).
+  `migrate` and `remove` refuse to start otherwise. Run them as the user of Passless, in a normal login
+  session: with `sudo`, or without `XDG_RUNTIME_DIR`, they do not notice that Passless runs.
+- Ed25519 passkeys and [device-bound](TPM_DEVICE_BOUND.md) ones cannot be migrated and do not open with
+  `portable = true`: register new passkeys at those sites before you switch.
 
 ```bash
 # Preview what would be migrated (no disk changes)
@@ -279,7 +287,13 @@ passless tpm migrate --all --backup-dir /path/to/backups
   being replaced with the portable record.
 - Migration is idempotent: running it again on already-migrated credentials reports them as
   "already portable" and makes no changes.
-- `--dry-run` lists candidates without modifying any files.
+- At the end, each record is read back and signs once. What the command reports is what it found then:
+  each passkey that is not portable is listed with the reason, and the command ends with an error.
+- The command works on the default directory. For another one, such as that of an agent profile, add
+  `--tpm-path PATH`.
+- `--dry-run` lists candidates without modifying any files, also while Passless runs.
+
+Afterwards start Passless with `portable = true`.
 
 **Caveats:**
 
@@ -291,6 +305,41 @@ passless tpm migrate --all --backup-dir /path/to/backups
   migration. Non-exportability is guaranteed only from migration onward.
 - **Rollback.** Restore the backup file from `.backup/{rp_id}/{cred_id_hex}.tpm` to the
   original path to revert to the legacy record.
+
+### Passkeys that do not open
+
+The two kinds of records do not open in the other mode. Passless tells it in its log and in the
+notification at the sign-in, and does not delete such a passkey:
+
+```mermaid
+flowchart TD
+    A[A passkey does not open] --> B{Made for}
+    B -->|the portable TPM, and Passless runs without portable = true| C[Start it with portable = true]
+    B -->|this TPM, and Passless runs with portable = true| D[Stop Passless, run<br/>passless tpm migrate --all]
+    B -->|another recovery seed, or the file is damaged| E[Provision that seed,<br/>or restore the file]
+```
+
+- **Another recovery seed.** Stop Passless, run `passless tpm remove --confirm` and
+  `passless tpm provision` with the seed that the passkey was made with. Passkeys made with the present
+  seed do not open then, so move their files elsewhere first.
+- **A damaged file, or a lost seed.** Restore the file from a backup. If there is none, the passkey is
+  lost: stop Passless, delete `{storage_dir}/{rp_id}/{cred_id_hex}.tpm` and register again at the site.
+- **EdDSA.** `migrate` cannot convert these. Start Passless without `portable = true` to use or delete
+  them.
+
+#### After a migration with an older version
+
+v0.35.1 and older versions also migrated while Passless was running. A sign-in at that moment could
+write the old record again, and the command reported the passkey as migrated all the same. It is not
+lost: the old record still has its key. To check and repair it:
+
+1. Stop Passless.
+2. Run `passless tpm migrate --all`. It lists what it migrates now, and reads all passkeys back.
+3. Start Passless with `portable = true`.
+
+If a passkey is listed as failed, run the command again first: perhaps the TPM did not answer. If it still
+fails, copy its present file to another place, restore the one from `{storage_dir}/.backup` and run the
+command again. Do not delete it.
 
 ### Portable PIN state
 
@@ -305,15 +354,12 @@ coexist on the same TPM.
 
 ### Agent-mode portable storage
 
-Agent TPM profiles accept a `portable = true` flag in the agent configuration. When enabled, the
-agent factory builds the portable storage adapter with `TpmCredentialKeyProvider` and portable PIN
-storage. The flag defaults to `false` (legacy device-local behavior). This is an acceptable
-breaking change because the agent configuration was unreleased at the time of introduction.
+An agent profile with a TPM store of its own can use portable keys too, with `portable = true` in its storage. The default is
+`false`: keys of this TPM only.
 
 ```toml
-[agent.profiles.my-tpm]
-backend-type = "tpm"
-tpm-portable = true
+[agents.profiles.my-agent.storage.tpm]
+portable = true
 ```
 
 ### On-disk layout

@@ -5,7 +5,7 @@ const https = require('node:https');
 const { scenario, assert } = require('../lib/scenario');
 const { toolText } = require('../lib/adapters');
 const { snapshotRef, snapshotStatus, pressLogin } = require('../lib/gateway');
-const { waitFor } = require('../lib/helpers');
+const { auditEvents, waitFor } = require('../lib/helpers');
 const { HttpStatusError } = require('../lib/mcp-client');
 
 // ADR 0015 "Session delegation and Firecrawl": `passless_scrape` through the gateway. The agent signs in with a passkey in
@@ -16,7 +16,6 @@ const { HttpStatusError } = require('../lib/mcp-client');
 //   listed    without `--with-access-tool`, because `[agents.firecrawl]` is configured
 //   refused   before the sign-in; at a site outside `sites`; at a loopback URL (by the gateway): nothing reaches Firecrawl
 //   signed in the private page as text, the cookie only at Firecrawl, `zeroDataRetention` asked for
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses.
 const TOOL = 'passless_scrape';
 
 /** A stand-in for Firecrawl's `POST /v2/scrape` in front of `rps` (by host). */
@@ -41,7 +40,7 @@ async function startFirecrawl(rps) {
   return { calls, url: `http://127.0.0.1:${server.address().port}`, stop: () => { server.closeAllConnections(); server.close(); } };
 }
 
-scenario({ id: 'E2E-81', title: 'passless_scrape: a page behind a passkey sign-in is read through Firecrawl, and the agent never sees the session', ci: true, timeoutMs: 240000 }, async ctx => {
+scenario({ id: 'E2E-81', exposeModes: ['port', 'pipe'], relay: true, title: 'passless_scrape: a page behind a passkey sign-in is read through Firecrawl, and the agent never sees the session', ci: true, timeoutMs: 240000 }, async ctx => {
   const rps = [];
   const firecrawl = await startFirecrawl(rps);
   try {
@@ -107,6 +106,12 @@ scenario({ id: 'E2E-81', title: 'passless_scrape: a page behind a passkey sign-i
     }
     const audited = gw.audit().filter(e => e.tool === TOOL).map(e => e.outcome);
     assert.equal(audited.at(-1), 'ok', JSON.stringify(audited));
+    if (stack.exposeOf('remote') === 'pipe') {
+      const records = auditEvents(await stack.daemon.audit()).filter(e => e.kind === 'browser_cookies.read');
+      assert.ok(records.some(e => e.outcome === 'granted' && e.host === 'rp-a.test' && e.profile_id === 'remote'), JSON.stringify(records));
+      assert.ok(records.every(e => e.host === 'rp-a.test'), 'the wrapper asks for no other site');
+      assert.ok(!JSON.stringify(await stack.daemon.audit()).includes(sid), 'the session is not in the daemon audit');
+    }
     assert.match(gw.log(), /profile 'remote': reading a page of rp-a\.test through Firecrawl/, 'the use of the session is logged');
   } finally {
     firecrawl.stop();

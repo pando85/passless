@@ -309,7 +309,7 @@ pub struct SecurityConfig {
     #[default(true)]
     pub always_uv: bool,
 
-    /// Show user verification notification during registration
+    /// Ask before a new passkey when the site needs only presence. Only with always_uv = false
     #[arg(
         long = "user-verification-registration",
         env = "PASSLESS_USER_VERIFICATION_REGISTRATION"
@@ -318,7 +318,7 @@ pub struct SecurityConfig {
     #[default(true)]
     pub user_verification_registration: bool,
 
-    /// Show user verification notification during authentication
+    /// Ask before a sign-in when the site needs only presence. Only with always_uv = false
     #[arg(
         long = "user-verification-authentication",
         env = "PASSLESS_USER_VERIFICATION_AUTHENTICATION"
@@ -648,7 +648,7 @@ impl SyncConfig {
 /// Note: Cannot derive Clone/Debug because it has #[clap_serde] fields
 #[derive(ClapSerde, Serialize, Deserialize, Debug, ConfigDoc)]
 pub struct AppConfig {
-    /// Storage backend type: pass, tpm (experimental), or local (for testing)
+    /// Storage backend type: pass, tpm (experimental), or local (plaintext files unless an encryption key is set)
     #[arg(short = 't', long = "backend-type", env = "PASSLESS_BACKEND_TYPE")]
     #[serde(default)]
     #[default("pass".to_string())]
@@ -2136,8 +2136,8 @@ pub enum McpAdapter {
     /// replaced). With `--user` on Claude Code, entries kept per project by `claude mcp add`
     /// (local scope, in `projects.<path>.mcpServers`) are rewritten too. The default is a dry run
     /// that prints a diff; `--yes` writes, after saving a backup.
-    /// The profile is the global `--profile`: required unless exactly one usable profile (with
-    /// `browser_cdp_expose = "port"`) is configured.
+    /// The profile is the global `--profile`. Without it, the only profile with
+    /// `browser_cdp_expose = "port"` is taken, or when there is none, the only profile.
     Install {
         /// The MCP client whose configuration to change
         #[arg(long, value_enum, value_name = "CLIENT")]

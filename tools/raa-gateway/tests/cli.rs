@@ -1,8 +1,12 @@
 //! Tests of the `raa-gateway` executable itself (the HTTP behaviour is in `gateway.rs`).
 
+mod common;
+
+use common::write_script;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -11,6 +15,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_raa-gateway");
 
 /// `serve` on a free port, with its files in `dir`, and the address that it logs.
 fn start(dir: &Path, args: &[&str]) -> (Child, SocketAddr) {
+    start_with(dir, args, Vec::new())
+}
+
+fn start_with(dir: &Path, args: &[&str], envs: Vec<(&str, PathBuf)>) -> (Child, SocketAddr) {
     let tokens = dir.join("tokens.toml");
     let created = Command::new(BIN)
         .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
@@ -32,6 +40,7 @@ fn start(dir: &Path, args: &[&str]) -> (Child, SocketAddr) {
         .arg("--audit-log")
         .arg(dir.join("audit.jsonl"))
         .args(args)
+        .envs(envs)
         .env("RUST_LOG", "info")
         .env("RUST_LOG_STYLE", "never")
         .stdin(Stdio::null())
@@ -107,6 +116,54 @@ fn serve_logs_the_bound_address_of_an_ephemeral_port() {
         exited_cleanly || terminated_by_sigterm,
         "graceful exit on SIGTERM: {status:?}"
     );
+}
+
+/// With peers it drains at SIGTERM, for 5 seconds also without sessions. SIGINT, which the container sends when
+/// the daemon is gone, and a second SIGTERM do not wait.
+#[test]
+fn signals_tell_whether_to_drain() {
+    let alone = print_config(gateway().args(["serve", "--tokens", "t"]));
+    assert!(!alone.contains_key("drain_timeout") && !alone.contains_key("drain_idle"));
+
+    let start = || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut envs = peer_certificate(dir.path()).to_vec();
+        envs.push(("RAA_GATEWAY_HANDLE_KEY", HANDLE_KEY.into()));
+        let (child, _) = start_with(
+            dir.path(),
+            &["--peer-address", "10.0.0.7", "--peer-listen", "127.0.0.1:0"],
+            envs,
+        );
+        (child, dir)
+    };
+    let took = |signals: &[libc::c_int]| {
+        let (mut child, _dir) = start();
+        for signal in signals {
+            // SAFETY: kill(2) on our own child's pid; it has no memory effects.
+            unsafe { libc::kill(child.id() as libc::pid_t, *signal) };
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let asked = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if asked.elapsed() > Duration::from_secs(20) {
+                child.kill().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(child.wait().unwrap().success(), "{signals:?}");
+        asked.elapsed()
+    };
+    let drained = took(&[libc::SIGTERM]);
+    assert!(drained > Duration::from_secs(3), "{drained:?}");
+    assert!(drained < Duration::from_secs(10), "{drained:?}");
+    for signals in [
+        &[libc::SIGINT][..],
+        &[libc::SIGTERM, libc::SIGTERM],
+        &[libc::SIGTERM, libc::SIGINT],
+    ] {
+        let took = took(signals);
+        assert!(took < Duration::from_secs(2), "{signals:?}: {took:?}");
+    }
 }
 
 #[test]
@@ -387,6 +444,10 @@ fn serve_refuses_a_missing_or_weak_handle_key() {
     assert!(ok, "{text}");
     assert!(text.contains("peer_address = \"10.0.0.7\""), "{text}");
     assert!(text.contains("peer_listen = \"10.0.0.7:8443\""), "{text}");
+    assert!(
+        text.contains("drain_timeout = 600\ndrain_idle = 300\n"),
+        "{text}"
+    );
     assert!(!text.contains(HANDLE_KEY), "the key is not printed");
     let zeros = "A".repeat(43) + "=";
     for (variables, expected) in [
@@ -416,18 +477,15 @@ fn serve_refuses_a_missing_or_weak_handle_key() {
 /// environment of the gateway and its wrappers.
 #[test]
 fn handles_and_their_key_do_not_leak() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
-    std::fs::write(
-        path("passless"),
+    write_script(
+        &path("passless"),
         "#!/bin/sh\nenv > \"${0%/*}/env-$2\"\n[ \"$2\" = mcp ] || exit 1\nread -r line\n\
          echo 'not JSON'\n\
          echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}'\n\
          read -r line\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(path("passless"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let created = gateway()
         .args(["token", "create", "--id", "a", "--profile", "p", "--tokens"])
         .arg(path("tokens.toml"))
@@ -764,18 +822,15 @@ fn sync_settings_survive_print_config_and_serve_warns_of_a_shared_store() {
 /// connects.
 #[test]
 fn token_create_warns_about_an_unknown_profile() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let passless = dir.path().join("passless");
-    std::fs::write(
+    write_script(
         &passless,
         "#!/bin/sh\n[ \"$*\" = 'agent-admin profile list' ] || exit 1\n\
          echo '{\"version\":1,\"status\":\"ok\",\"data\":{\"total\":2,\"profiles\":[\
          {\"profile_id\":\"alice\",\"enabled\":true,\"mode\":\"same-user\"},\
          {\"profile_id\":\"old\",\"enabled\":false,\"mode\":\"same-user\"}]}}'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&passless, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let create = |profile: &str, passless: &std::path::Path| {
         let output = Command::new(BIN)
             .args([

@@ -44,6 +44,10 @@ const COUNTER_CHECK: Duration = Duration::from_secs(60);
 /// A counter that is further ahead of the clock was made with a wrong clock.
 const COUNTER_AHEAD: u64 = 60;
 
+/// After a sending without an answer the server can store the copy for so long: the gateway takes 10 seconds
+/// for the body and 12 for the daemon, and a proxy can send the request again, mostly within 60.
+pub const LATE_COPY: Duration = Duration::from_secs(90);
+
 /// How often a request of a command and a new login are looked for.
 const POLL: Duration = Duration::from_secs(2);
 /// After a refusal that only somebody else can solve.
@@ -144,6 +148,10 @@ pub struct Engine {
     /// The site of every passkey seen since the start: a deletion does not tell it.
     seen: HashMap<String, String>,
     settled_at: HashMap<String, Instant>,
+    /// Until when a copy can still arrive after a sending without an answer. With several gateways, that can
+    /// be after its deletion, which is then sent once more.
+    /// It is not on disk: after a restart, a sending that worked meanwhile hides the one before it.
+    pub(super) late: HashMap<String, Instant>,
     pub(super) written: HashMap<String, Written>,
     /// The counters written since the start and not found right yet.
     counters: HashMap<String, u32>,
@@ -192,6 +200,7 @@ impl Engine {
             checked: false,
             seen: HashMap::new(),
             settled_at: HashMap::new(),
+            late: HashMap::new(),
             written: HashMap::new(),
             counters: HashMap::new(),
             missing: BTreeMap::new(),
@@ -204,6 +213,13 @@ impl Engine {
             next_request: now,
             counters_at: now + COUNTER_CHECK,
         };
+        // What was sent before the start is not known.
+        let items = engine.state.items.iter();
+        let may_be_late =
+            items.filter(|(_, item)| matches!(item.mark, Some(Mark::Resend | Mark::Deleted)));
+        engine.late = may_be_late
+            .map(|(id, _)| (id.clone(), now + LATE_COPY))
+            .collect();
         engine.take_login(now);
         engine.compare_at = now + FIRST_COMPARISON;
         engine
@@ -355,25 +371,28 @@ impl Engine {
             ..Answer::default()
         };
         let mut card = false;
-        let result = match request.action {
-            Action::Hello { read } => {
+        // Only a login helps against these.
+        let needs_login = match &self.stopped {
+            Some((why @ (Stop::NotLoggedIn | Stop::LoginLost | Stop::OtherServer), _)) => {
+                Some(why.to_string())
+            }
+            _ => None,
+        };
+        let result = match (request.action, needs_login) {
+            (Action::Hello { read }, _) => {
                 answer.hello = Some(self.hello(read, now));
                 answer.done = true;
                 Ok(())
             }
-            Action::Logout { delete_copies } => self.log_out(delete_copies, now),
-            _ if let Some((why @ (Stop::NotLoggedIn | Stop::LoginLost | Stop::OtherServer), _)) =
-                &self.stopped =>
-            {
-                Err(why.to_string())
-            }
-            Action::Now { confirmed } => {
+            (Action::Logout { delete_copies }, _) => self.log_out(delete_copies, now),
+            (Action::Now { .. } | Action::Resend { .. }, Some(why)) => Err(why),
+            (Action::Now { confirmed }, None) => {
                 card = true;
                 self.confirm(&confirmed, now);
                 self.retry(now);
                 Ok(())
             }
-            Action::Resend { site } => self.resend(site.as_deref(), now),
+            (Action::Resend { site }, None) => self.resend(site.as_deref(), now),
         };
         if let Err(e) = result {
             answer.error = Some(e);
@@ -571,6 +590,7 @@ impl Engine {
                         self.compare_at = self.compare_at.min(now + SETTLE);
                     }
                 }
+                Event::Missing => self.compare_at = self.compare_at.min(now + SETTLE),
                 Event::Deleted { id } => {
                     if self.is_syncing() {
                         self.mark_deleted(encode_id(&id), now);
@@ -745,10 +765,11 @@ impl Engine {
         if !self.save() {
             return self.back_off(None, now);
         }
+        self.settled_at.retain(|_, at| now < *at);
+        self.late.retain(|_, until| now < *until);
         if self.state.leaving {
             return self.leave(now);
         }
-        self.settled_at.retain(|_, at| now < *at);
         let next = match self.state.lost.is_empty() {
             true => self.next_item(),
             false => None,
@@ -769,7 +790,16 @@ impl Engine {
 
     /// Delete the next copy before the logout.
     fn leave(&mut self, now: Instant) {
-        if let Some(id) = self.state.items.keys().next().cloned() {
+        let settled = |id: &&String| !self.settled_at.contains_key(*id);
+        let next = self.state.items.keys().find(settled).cloned();
+        if next.is_none()
+            && let Some(at) = self.settled_at.values().min()
+        {
+            // The copies that can still arrive.
+            self.next_request = *at;
+            return;
+        }
+        if let Some(id) = next {
             if self.checked {
                 return self.request_deletion(&id, now);
             }
@@ -880,10 +910,15 @@ impl Engine {
             }
         }
         if deleted {
-            self.finished();
             if let Some(listing) = &mut self.listing {
                 listing.page.copies.remove(id);
             }
+            if let Some(until) = self.late.get(id) {
+                debug!("Sync: a copy for {rp_id} may still arrive: it is deleted again later");
+                self.settled_at.insert(id.to_string(), *until);
+                return self.succeeded(id, now);
+            }
+            self.finished();
         }
         match self.state.items.get_mut(id) {
             Some(item) if withdrawn => item.forget_copy(),
@@ -921,6 +956,7 @@ impl Engine {
     }
 
     fn send(&mut self, id: &str, now: Instant, unix_seconds: u64) {
+        let started = Instant::now();
         let card = self
             .asked
             .as_ref()
@@ -1005,7 +1041,12 @@ impl Engine {
                     listing.page.copies.insert(id.to_string(), true);
                 }
             }
-            Err(Failure::Later(after)) => return self.no_answer(id, after, now),
+            Err(Failure::Later(after)) => {
+                // A smartcard can wait a minute for a touch before anything is sent.
+                let until = now + started.elapsed() + LATE_COPY;
+                self.late.insert(id.to_string(), until);
+                return self.no_answer(id, after, now);
+            }
             Err(Failure::Stopped(why)) => return self.stop_at(id, why, now),
             Err(Failure::Refused(why)) => {
                 warn!("Sync: the server refuses a passkey for {rp_id}: {why}");

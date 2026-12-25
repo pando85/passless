@@ -8,12 +8,16 @@ browser that can sign in with passkeys. One container, `ghcr.io/pando85/passless
 agents-only Passless daemon, the managed Chromium, the MCP browser servers and `raa-gateway`, which
 authenticates clients with bearer tokens. Caddy terminates TLS in front of it.
 
-```text
-MCP client --HTTPS, bearer token--> Caddy --HTTP--> raa-gateway --> passless agent mcp --> Chromium
-                                                                    (one per session)      passless daemon
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/remote-agents-dark.svg">
+    <img src="../../assets/remote-agents-light.svg" alt="AI agents connect over MCP, through an MCP gateway or an HTTPS proxy, to one container. Its gateway checks who is calling and gives each session a new browser. When a site asks for a passkey, the rules allow or deny it. Optional: an identity provider, passkeys in Vault, and copies of the passkeys from your computer." width="860">
+  </picture>
+</p>
 
-How the parts work together, with diagrams: [architecture](architecture.md).
+How the parts work together, with diagrams: [architecture](architecture.md). It also shows the
+[deployment shapes](architecture.md#deployment-shapes), for one user or for several, [how an agent names its
+browser](architecture.md#how-an-agent-names-its-browser), and [TLS inside the cluster](architecture.md#tls-inside-the-cluster).
 
 1. [Deploy](deploy.md): compose, DNS and TLS, the `pass` backend's secrets, upgrades, backups.
 2. [Clients](clients.md): Claude Code and other MCP clients, Playwright or chrome-devtools per token.
@@ -27,6 +31,7 @@ How the parts work together, with diagrams: [architecture](architecture.md).
    showing the agent the session.
 8. [Metrics](metrics.md) (optional): sessions, refusals and durations for Prometheus.
 9. [Kubernetes](../../charts/passless-raa/README.md): the Helm chart, instead of compose.
+10. [High availability](high-availability.md) (optional): several pods in Kubernetes, and updates that cut no session.
 
 Reference: [the image](../../contrib/raa/README.md) (build, `docker run` flags, variables, smoke
 tests), [raa-gateway](../../tools/raa-gateway/README.md) (configuration, allowlists, HTTP

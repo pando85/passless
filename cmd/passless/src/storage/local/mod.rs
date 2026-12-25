@@ -123,15 +123,16 @@ impl LocalStorageAdapter {
             self.iteration_files.len()
         );
 
-        if self.iteration_index >= self.iteration_files.len() {
-            debug!("No more credentials matching filter");
-            return Err(soft_fido2::Error::DoesNotExist);
+        while let Some(path) = self.iteration_files.get(self.iteration_index) {
+            self.iteration_index += 1;
+            match load_credential(path, self.cipher.as_ref()) {
+                // Its file is gone since the index was made. There can be others.
+                Err(soft_fido2::Error::DoesNotExist) => continue,
+                result => return result,
+            }
         }
-
-        let path = &self.iteration_files[self.iteration_index];
-        self.iteration_index += 1;
-
-        load_credential(path, self.cipher.as_ref())
+        debug!("No more credentials matching filter");
+        Err(soft_fido2::Error::DoesNotExist)
     }
 }
 
@@ -163,7 +164,10 @@ fn read_record(path: &Path, cipher: Option<&StoreCipher>) -> Result<Credential<'
         CANNOT_OPEN
     })?;
 
-    Credential::from_bytes(&contents).map_err(|_| CANNOT_OPEN)
+    Credential::from_bytes(&contents).map_err(|_| {
+        error!("Cannot open a credential of {rp_id}: it is malformed");
+        CANNOT_OPEN
+    })
 }
 
 #[cfg(feature = "sync")]
@@ -268,7 +272,7 @@ impl CredentialStorage for LocalStorageAdapter {
 
     /// From the path index: no credential file is read.
     fn count_for_rp(&self, rp_id: &str) -> Option<usize> {
-        Some(self.indexes.count_for_rp(rp_id))
+        self.indexes.known_count_for_rp(rp_id)
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
@@ -278,6 +282,10 @@ impl CredentialStorage for LocalStorageAdapter {
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         Some(self.indexes.credentials())
+    }
+
+    fn unlisted_sites(&mut self) -> Vec<String> {
+        self.indexes.list_again(&self.storage_dir, "bin")
     }
 
     #[cfg(feature = "sync")]
@@ -408,6 +416,46 @@ pub mod tests {
         fs::rename(moved.join("01010101.bin"), &file).unwrap();
         let mut bob = open(dir.path(), cipher("bob", 1)).unwrap();
         assert!(bob.read(&original.id).is_err());
+    }
+
+    /// A file under a key that is gone, or damaged, between or besides good ones.
+    #[test]
+    fn a_passkey_that_cannot_be_opened_does_not_hide_the_others() {
+        let good = |store: &mut LocalStorageAdapter| {
+            let mut found = Vec::new();
+            let site = CredentialFilter::ByRp("example.com".into());
+            let unreadable = crate::storage::for_each_readable(store, site, |credential| {
+                found.push(credential.id[0]);
+                std::ops::ControlFlow::Continue(())
+            });
+            found.sort();
+            (found, unreadable.unwrap())
+        };
+        for encrypted in [false, true] {
+            // The order of a directory is not known, so each of them is the bad one once.
+            for bad in 1..=3 {
+                let dir = tempfile::tempdir().unwrap();
+                let key = || encrypted.then(|| cipher("alice", 1)).flatten();
+                let mut store = open(dir.path(), key()).unwrap();
+                for id in 1..=3 {
+                    store.save_credential(&credential(id), false).unwrap();
+                }
+                let other = tempfile::tempdir().unwrap();
+                let mut old = open(other.path(), cipher("alice", 9)).unwrap();
+                old.save_credential(&credential(bad), false).unwrap();
+                let name = format!("example.com/{}.bin", format!("{bad:02x}").repeat(4));
+                let under_old_key = fs::read(other.path().join(&name)).unwrap();
+                for bytes in [&under_old_key[..], b"junk", b""] {
+                    fs::write(dir.path().join(&name), bytes).unwrap();
+                    let expected: Vec<_> = (1..=3).filter(|id| *id != bad).collect();
+                    assert_eq!(good(&mut store), (expected, 1));
+                    assert_eq!(store.read(&[bad; 4]).unwrap_err(), CANNOT_OPEN);
+                }
+                // Its file is gone, but the index still has it.
+                fs::remove_file(dir.path().join(&name)).unwrap();
+                assert_eq!(good(&mut store).0.len(), 2);
+            }
+        }
     }
 
     #[test]

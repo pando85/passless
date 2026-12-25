@@ -1,13 +1,16 @@
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use passless_core::agent::config::CdpExposeMode;
+use passless_core::agent::config::{ANY_RP_ID, CdpExposeMode, LOCALHOST_RP_ID};
 use passless_core::agent::protocol::{
-    BrowserStatusResponse, ErrorCode, PrincipalResponse, ProtocolError, RecommendedAction,
+    BrowserStatusResponse, ErrorCode, MAX_MESSAGE_SIZE, PrincipalResponse, ProtocolError,
+    RecommendedAction,
 };
 use passless_core::agent::{
-    BrowserLeaseId, BrowserScope, ExternalPrincipal, PrincipalSessionId, ProfileId,
+    BrowserLeaseId, BrowserScope, CredentialRef, ExternalPrincipal, PrincipalSessionId, ProfileId,
 };
 
 use super::launches::{LaunchTurn, WaitsFor};
@@ -15,20 +18,36 @@ use super::{
     ActiveBrowserLease, AgentRuntime, ProfileRuntime, SharedBrowserLease, check_descriptors, gates,
     launch_failed, require_enabled,
 };
-use crate::agent::audit_events::RevokeReason;
-use crate::agent::browser::{
-    BrowserConfig, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState, LeaseState, await_interception,
+use crate::agent::audit::AuditGate;
+use crate::agent::audit_events::{
+    BrowserControlOutcome, BrowserControlRequestBuilder, BrowserCookiesOutcome,
+    BrowserCookiesReadBuilder, RevokeReason,
 };
+use crate::agent::browser::{
+    BrowserConfig, CdpError, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState, LeaseState,
+    await_interception,
+};
+use crate::agent::capacity::descriptors_low;
+use crate::agent::cdp_owner::{check_client_process, check_client_user};
+use crate::agent::cdp_relay::{Limits, RelayOptions};
+use crate::agent::cookies;
 use crate::agent::identity::ProcessIdentityDigest;
 use crate::agent::lock_order::{LockLevel, Tracked, lock};
+use crate::agent::profile_size::OVER_LIMIT;
 use crate::agent::sign::BrowserLeaseActivation;
-use crate::storage::CredentialFilter;
+use crate::storage::{CredentialFilter, CredentialStorage, for_each_readable, passed_over};
 
 const BROWSER_TTL: Duration = Duration::from_secs(3600);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ACTIVE_TTL_SECS: u64 = 86_400;
 /// How long a launch waits for the one before it.
 const LAUNCH_TURN_TIMEOUT: Duration = Duration::from_secs(40);
+/// How many refused requests of one relay are audited: an MCP server may repeat one forever.
+const MAX_AUDITED_REFUSALS: u32 = 64;
+/// How long reading the cookies from the browser may take.
+const COOKIES_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most cookies answered, as JSON: the rest of an answer fits into `MAX_MESSAGE_SIZE` with it.
+const MAX_COOKIES_BYTES: usize = MAX_MESSAGE_SIZE - 1024;
 
 fn poisoned(what: &str) -> ProtocolError {
     ProtocolError::new(
@@ -38,15 +57,61 @@ fn poisoned(what: &str) -> ProtocolError {
     )
 }
 
+/// The credentials of the store that a browser of `profile_id` may sign in with, for its grant: those of
+/// `rp_ids` that are among `pins`, if there are any. Which of them a sign-in uses is decided then, from
+/// what the store has and what the policy says, so this neither fails nor leaves out what cannot be read
+/// now: the sign-in tells the reason.
+pub(super) fn credentials_in_scope(
+    storage: &mut dyn CredentialStorage,
+    profile_id: &ProfileId,
+    rp_ids: &[String],
+    pins: Option<&[CredentialRef]>,
+) -> Vec<CredentialRef> {
+    let mut credential_refs = Vec::new();
+    let mut add = |rp_id: &str, id: &[u8]| {
+        // A `*` scope covers every RP but `localhost` (ADR 0014 section 6.1).
+        let rp_allowed = rp_ids.iter().any(|rp| {
+            rp.eq_ignore_ascii_case(rp_id)
+                || (rp == ANY_RP_ID && !rp_id.eq_ignore_ascii_case(LOCALHOST_RP_ID))
+        });
+        let credential_ref = CredentialRef::with_default_domain(id);
+        if rp_allowed && pins.is_none_or(|pins| pins.contains(&credential_ref)) {
+            credential_refs.push(credential_ref);
+        }
+    };
+    let mut read = HashSet::new();
+    let walked = for_each_readable(storage, CredentialFilter::None, |credential| {
+        add(&credential.rp.id, &credential.id);
+        read.insert(credential.id);
+        ControlFlow::Continue(())
+    });
+    if !matches!(walked, Ok(0)) {
+        for (rp_id, id) in passed_over(storage, &read).into_iter().flatten() {
+            add(&rp_id, &id);
+        }
+    }
+    if walked.is_err() {
+        log::warn!("profile '{profile_id}': the passkey store cannot be read at the launch");
+        for pin in pins.into_iter().flatten() {
+            if !credential_refs.contains(pin) {
+                credential_refs.push(pin.clone());
+            }
+        }
+    }
+    credential_refs
+}
+
 impl AgentRuntime {
     /// Ensure that the verified principal owns a live managed browser, in the profile's CDP mode.
     ///
-    /// Port mode returns the loopback CDP endpoint. Pipe mode (the default) returns none: the
-    /// browser's CDP pipes stay with the daemon and the principal drives the browser through
-    /// `browser-control` (ADR 0014 section 4.3). Everything else is the same for both modes: the
-    /// principal checks of `handle_principal`, the interception gate (no result before the
-    /// worker attached and is allowed in incognito), the grants and bearers bound to the session,
-    /// the B1 lifetime and the lease audit records.
+    /// Port mode returns the browser's loopback CDP endpoint. In pipe mode (the default) the
+    /// browser's CDP pipes stay with the daemon (ADR 0014 section 4.3): the principal drives the
+    /// browser through `browser-control` and gets no endpoint, unless it asks for one with
+    /// `direct_cdp`, for an MCP server. Then the daemon serves the pipes to one client through its
+    /// filter (`cdp_relay.rs`) and returns that endpoint. Everything else is the same for both
+    /// modes: the principal checks of `handle_principal`, the interception gate (no result before
+    /// the worker attached and is allowed in incognito), the grants and bearers bound to the
+    /// session, the B1 lifetime and the lease audit records.
     ///
     /// For session-scoped profiles, each session gets its own browser lease.
     /// For profile-scoped profiles, sessions on the same profile share a single browser.
@@ -55,8 +120,8 @@ impl AgentRuntime {
     /// It holds no lock while it waits (LOCKING.md, "Browser launch"): the session can end and
     /// the profile can be disabled meanwhile, which cancels the launch.
     ///
-    /// `direct_cdp` is set by callers that can only use an endpoint; a pipe-mode profile refuses
-    /// them before anything is started.
+    /// `client_roots` are the processes whose descendants may connect to the relay: the session's
+    /// own and the one that launched it, whose child the MCP server may be.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_ensure_browser(
         &self,
@@ -67,6 +132,7 @@ impl AgentRuntime {
         start_url: Option<&str>,
         headed: bool,
         direct_cdp: bool,
+        client_roots: &[u32],
         profile: &ProfileRuntime,
     ) -> Result<PrincipalResponse, ProtocolError> {
         let turn = self.launch_turn(profile_id, profile, Some(session_id))?;
@@ -77,7 +143,19 @@ impl AgentRuntime {
         let live_config = self.live_profile_config(profile);
         let profile_config = &live_config;
         let mode = profile_config.browser_cdp_expose.unwrap_or_default();
-        gates::check_ensure_browser_mode(mode, direct_cdp)?;
+        gates::check_ensure_browser_mode(mode, direct_cdp, profile_config.browser_scope)?;
+        self.report_browser_over_limit(profile, session_id)?;
+        let relayed = direct_cdp && mode == CdpExposeMode::Pipe;
+        // The endpoint for this caller, of a lease that is in the bookkeeping.
+        let endpoint_for_caller = |lease_id: &BrowserLeaseId, endpoint: Option<String>| {
+            self.while_wanted(profile_id, profile, session_id, &turn, || {
+                if !relayed {
+                    return Ok(endpoint);
+                }
+                self.serve_cdp_relay(lease_id, profile_id, external_principal, client_roots)
+                    .map(Some)
+            })
+        };
 
         if profile.profile_config.browser_scope == BrowserScope::Profile {
             let shared_lease_id = profile
@@ -115,6 +193,7 @@ impl AgentRuntime {
                                 ActiveBrowserLease {
                                     lease_id: lease_id.clone(),
                                     session_id: session_id.clone(),
+                                    over_limit: false,
                                 },
                             );
                         Ok(())
@@ -155,7 +234,7 @@ impl AgentRuntime {
                 // A degraded lease is withheld until its worker re-attaches.
                 let (interception, incognito_allowed) =
                     self.require_attached_interception(&lease_id)?;
-                self.while_wanted(profile_id, profile, session_id, &turn, || Ok(()))?;
+                let endpoint = endpoint_for_caller(&lease_id, endpoint)?;
                 return Ok(browser_ensured(
                     state.to_string(),
                     endpoint,
@@ -215,6 +294,7 @@ impl AgentRuntime {
             // parent-death signal fires only when the daemon dies (defect B1); revocation,
             // expiry and session end terminate it explicitly.
             bind_parent_death: true,
+            profile_limit: self.browser_profile_limit(),
         };
 
         // The browser's relay must be able to reach a sign socket of its own UID; refuse up front
@@ -312,7 +392,31 @@ impl AgentRuntime {
                 return Err(launch_cancelled());
             }
         }
-        result
+        let mut ensured = result?;
+        // The start URL is open: from here on the relay owns the pipes. If it cannot start, the
+        // browser stays, for the next request.
+        if relayed && let PrincipalResponse::BrowserEnsured(status) = &mut ensured {
+            status.cdp_endpoint = endpoint_for_caller(&lease_id, None)?;
+        }
+        Ok(ensured)
+    }
+
+    /// Tell the session once that its last browser was ended because of the space its profile took;
+    /// otherwise the agent would only find its pages gone.
+    fn report_browser_over_limit(
+        &self,
+        profile: &ProfileRuntime,
+        session_id: &PrincipalSessionId,
+    ) -> Result<(), ProtocolError> {
+        let mut active = profile
+            .active_browser
+            .lock()
+            .map_err(|_| poisoned("active browser"))?;
+        if !active.get(session_id).is_some_and(|lease| lease.over_limit) {
+            return Ok(());
+        }
+        active.remove(session_id);
+        Err(browser_over_limit())
     }
 
     pub(super) fn manager(
@@ -414,9 +518,11 @@ impl AgentRuntime {
         turn: &LaunchTurn<'_>,
     ) -> Result<BrowserLeaseId, crate::agent::browser::LaunchError> {
         let launcher = self.manager().launcher();
-        let mut lease = launcher.launch(config, profile_id.clone(), Some(metadata), &|| {
-            turn.is_cancelled() || self.shutdown.load(Ordering::Acquire)
-        })?;
+        let mut lease = launcher
+            .launch(config, profile_id.clone(), Some(metadata), &|| {
+                turn.is_cancelled() || self.shutdown.load(Ordering::Acquire)
+            })
+            .map_err(|e| e.or_no_space(&config.runtime_root))?;
         lease.set_external_principal(external_principal);
         self.audit_launch(&lease.id, profile_id, config, external_principal);
         let lease_id = self.manager().adopt(lease);
@@ -432,14 +538,161 @@ impl AgentRuntime {
         mode: CdpExposeMode,
     ) -> Option<(LeaseState, Option<String>)> {
         let manager = self.manager();
-        let state = manager.snapshot(lease_id)?.state;
-        if !matches!(
-            state,
-            LeaseState::Active | LeaseState::AuthenticationPending
-        ) {
+        if !manager.lease_is_open(lease_id) {
             return None;
         }
+        let state = manager.snapshot(lease_id)?.state;
         Some((state, lease_cdp_access(&manager, lease_id, mode)?))
+    }
+
+    /// The endpoint of the lease's CDP relay, which is started on the first call. Refused requests
+    /// are audited like those of `browser-control`, up to [`MAX_AUDITED_REFUSALS`] per relay. Called
+    /// in [`Self::while_wanted`], so whoever ends the session finds the lease with its relay.
+    fn serve_cdp_relay(
+        &self,
+        lease_id: &BrowserLeaseId,
+        profile_id: &ProfileId,
+        external_principal: Option<&ExternalPrincipal>,
+        client_roots: &[u32],
+    ) -> Result<String, ProtocolError> {
+        let options = || {
+            let roots: Arc<[u32]> = client_roots.into();
+            let users_of = Arc::clone(&roots);
+            let audit_gate = self.audit_gate.clone();
+            let profile = profile_id.clone();
+            let lease = lease_id.clone();
+            let external_principal = external_principal.cloned();
+            let audited = std::cell::Cell::new(0u32);
+            RelayOptions {
+                label: format!("browser lease {lease_id}"),
+                user_check: Arc::new(move |client, relay| {
+                    check_client_user(client, relay, &users_of)
+                }),
+                client_check: Arc::new(move |client, relay| {
+                    check_client_process(client, relay, &roots)
+                }),
+                on_refused: Box::new(move |method| {
+                    if audited.get() >= MAX_AUDITED_REFUSALS {
+                        return;
+                    }
+                    audited.set(audited.get() + 1);
+                    let _ = audit_gate.record(
+                        BrowserControlRequestBuilder::new(
+                            profile.clone(),
+                            lease.clone(),
+                            method,
+                            BrowserControlOutcome::Denied,
+                        )
+                        .build()
+                        .attributed_to(external_principal.as_ref()),
+                    );
+                }),
+                descriptors_low,
+                limits: Limits::default(),
+            }
+        };
+        let mut manager = self.manager();
+        if !manager.lease_is_relayed(lease_id) {
+            check_descriptors()?;
+        }
+        manager
+            .serve_cdp_relay(lease_id, options)
+            .map_err(|e| match e {
+                CdpError::Busy => ProtocolError::new(
+                    ErrorCode::Conflict,
+                    e.to_string(),
+                    RecommendedAction::RetryWithBackoff,
+                ),
+                e => ProtocolError::new(
+                    ErrorCode::Internal,
+                    format!("the browser cannot be served to an MCP server: {e}"),
+                    RecommendedAction::RetryWithBackoff,
+                ),
+            })
+    }
+
+    /// The cookies the session's browser would send to `url`, for `passless_scrape` on a relayed
+    /// browser: the wrapper cannot open a second connection to it. The configuration in force must
+    /// list the site in `[agents.firecrawl]` and let the profile sign in there. Called with no lock
+    /// held, and waits for the browser with none. Every request is audited, and cookies are handed
+    /// out only to a session that is still live, once that is on the record.
+    pub(super) fn handle_browser_cookies(
+        &self,
+        session_id: &PrincipalSessionId,
+        external_principal: Option<&ExternalPrincipal>,
+        url: &str,
+        profile: &ProfileRuntime,
+    ) -> Result<PrincipalResponse, ProtocolError> {
+        let answer = self.read_browser_cookies(session_id, url, profile);
+        audit_cookies(
+            &self.audit_gate,
+            session_id,
+            external_principal,
+            &profile.profile_id,
+            url,
+            answer,
+            || {
+                self.live_session_slot(&profile.profile_id, profile, session_id)
+                    .map(drop)
+            },
+        )
+    }
+
+    fn read_browser_cookies(
+        &self,
+        session_id: &PrincipalSessionId,
+        url: &str,
+        profile: &ProfileRuntime,
+    ) -> Result<PrincipalResponse, ProtocolError> {
+        let refused = |message: String| {
+            ProtocolError::new(ErrorCode::Forbidden, message, RecommendedAction::FixRequest)
+        };
+        let (url, host) = cookies::page_with_session(url).map_err(refused)?;
+        {
+            let _level = crate::agent::lock_order::enter(LockLevel::AgentConfig);
+            let config = self
+                .agent_config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cookies::authorize(&config, profile.profile_id.as_str(), &host).map_err(refused)?;
+        }
+        let lease_id = profile
+            .active_browser
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .map(|active| active.lease_id.clone());
+        let (lease_id, channel) = lease_id
+            .and_then(|lease_id| {
+                let channel = self.manager().relay_channel(&lease_id)?;
+                Some((lease_id, channel))
+            })
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "this session has no browser that the daemon serves to an MCP server",
+                    RecommendedAction::FixRequest,
+                )
+            })?;
+        self.require_attached_interception(&lease_id)?;
+        let deadline = Instant::now() + COOKIES_TIMEOUT;
+        let mut call = |method: &'static str, params| {
+            channel.call(
+                method,
+                params,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+        };
+        let cookies = cookies::browser_cookies(&mut call, &url, &host).map_err(|message| {
+            ProtocolError::new(ErrorCode::Internal, message, RecommendedAction::Retry)
+        })?;
+        let size = serde_json::to_vec(&cookies).map_or(usize::MAX, |json| json.len());
+        if size > MAX_COOKIES_BYTES {
+            return Err(refused(format!(
+                "{host} keeps too many cookies to pass on; read the page with the browser tools"
+            )));
+        }
+        Ok(PrincipalResponse::BrowserCookies { cookies })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -477,6 +730,7 @@ impl AgentRuntime {
             INTERCEPTION_ATTACH_TIMEOUT,
         )
         .map_err(|e| {
+            let e = e.or_no_space(&config.runtime_root);
             log::warn!("browser launch for profile={profile_id} failed: {e}");
             ProtocolError::new(
                 ErrorCode::Internal,
@@ -484,36 +738,16 @@ impl AgentRuntime {
                 RecommendedAction::FixRequest,
             )
         })?;
-        let mut credential_refs = Vec::new();
         let mut storage = crate::agent::lock_order::lock(
             &profile.backend.credential_storage,
             crate::agent::lock_order::LockLevel::Storage,
         );
-        if let Ok(mut credential) = storage.read_first(CredentialFilter::None) {
-            loop {
-                // A `*` scope covers every RP but `localhost` (ADR 0014 section 6.1).
-                let rp_allowed = config.rp_ids.iter().any(|rp| {
-                    rp.eq_ignore_ascii_case(&credential.rp.id)
-                        || (rp == passless_core::agent::config::ANY_RP_ID
-                            && !credential.rp.id.eq_ignore_ascii_case(
-                                passless_core::agent::config::LOCALHOST_RP_ID,
-                            ))
-                });
-                let credential_ref =
-                    passless_core::agent::CredentialRef::with_default_domain(&credential.id);
-                let credential_allowed = profile_config
-                    .credential_refs
-                    .as_ref()
-                    .is_none_or(|refs| refs.iter().any(|candidate| candidate == &credential_ref));
-                if rp_allowed && credential_allowed {
-                    credential_refs.push(credential_ref);
-                }
-                match storage.read_next() {
-                    Ok(next) => credential = next,
-                    Err(_) => break,
-                }
-            }
-        }
+        let credential_refs = credentials_in_scope(
+            &mut **storage,
+            profile_id,
+            &config.rp_ids,
+            profile_config.credential_refs.as_deref(),
+        );
         drop(storage);
 
         // Nothing below waits. From here on the end of the session finds the lease and its grant in
@@ -656,6 +890,7 @@ impl AgentRuntime {
                     ActiveBrowserLease {
                         lease_id: lease_id.clone(),
                         session_id: session_id.clone(),
+                        over_limit: false,
                     },
                 );
 
@@ -711,6 +946,18 @@ fn session_ended() -> ProtocolError {
     )
 }
 
+/// The answer to a session whose browser was ended by [`AgentRuntime::close_over_limit`].
+pub(super) fn browser_over_limit() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        format!(
+            "{OVER_LIMIT} (agents.browser_profile_mib). Its pages and sign-ins are gone; the next \
+             request for a browser starts a new one"
+        ),
+        RecommendedAction::Retry,
+    )
+}
+
 pub(super) fn launch_cancelled() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Conflict,
@@ -737,4 +984,143 @@ fn browser_ensured(
         incognito_allowed: Some(incognito_allowed),
         cdp_exposure: Some(mode.to_string()),
     })
+}
+
+/// Record what became of a request for the cookies of `url`'s site. `answer` is passed on, unless it
+/// holds cookies and the session is no longer live (`still_live`: it can end while the browser
+/// answers) or the record cannot be written.
+#[allow(clippy::too_many_arguments)]
+fn audit_cookies(
+    audit_gate: &AuditGate,
+    session_id: &PrincipalSessionId,
+    external_principal: Option<&ExternalPrincipal>,
+    profile_id: &ProfileId,
+    url: &str,
+    answer: Result<PrincipalResponse, ProtocolError>,
+    still_live: impl FnOnce() -> Result<(), ProtocolError>,
+) -> Result<PrincipalResponse, ProtocolError> {
+    let answer = answer.and_then(|answer| still_live().map(|()| answer));
+    let outcome = match &answer {
+        Ok(_) => BrowserCookiesOutcome::Granted,
+        Err(e) if e.code == ErrorCode::Internal => BrowserCookiesOutcome::Error,
+        Err(_) => BrowserCookiesOutcome::Refused,
+    };
+    let record = BrowserCookiesReadBuilder::new(
+        session_id,
+        profile_id.clone(),
+        cookies::host_for_audit(url),
+        outcome,
+    )
+    .build()
+    .attributed_to(external_principal);
+    match audit_gate.record(record) {
+        Err(e) if answer.is_ok() => Err(ProtocolError::new(
+            ErrorCode::Internal,
+            format!("audit record for the browser's cookies failed: {e}"),
+            RecommendedAction::Abort,
+        )),
+        _ => answer,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::agent::audit::test_support::read_audit_events;
+    use crate::agent::audit::{FailAt, FaultPoint};
+
+    use passless_core::agent::BrowserCookie;
+
+    #[test]
+    fn every_request_for_cookies_is_audited_without_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let gate = AuditGate::open(&path).unwrap();
+        let (session, profile) = (PrincipalSessionId::new(), ProfileId::new("p").unwrap());
+        let external = ExternalPrincipal::new("token:laptop").unwrap();
+        let granted = || {
+            Ok(PrincipalResponse::BrowserCookies {
+                cookies: vec![BrowserCookie {
+                    name: "sid-name".to_string(),
+                    value: "sid-value".to_string(),
+                }],
+            })
+        };
+        let failed = |code| {
+            Err(ProtocolError::new(
+                code,
+                "why",
+                RecommendedAction::FixRequest,
+            ))
+        };
+        let audit = |url: &str, answer| {
+            let live = || Ok(());
+            audit_cookies(
+                &gate,
+                &session,
+                Some(&external),
+                &profile,
+                url,
+                answer,
+                live,
+            )
+        };
+        assert!(audit("https://RP.test/a?code=in-url#x", granted()).is_ok());
+        let refused = audit("https://bank.test/", failed(ErrorCode::Forbidden)).unwrap_err();
+        assert_eq!(
+            refused.code,
+            ErrorCode::Forbidden,
+            "the answer is unchanged"
+        );
+        assert!(audit("https://rp.test/", failed(ErrorCode::Internal)).is_err());
+        assert!(audit("secret text", failed(ErrorCode::Forbidden)).is_err());
+        // The session ended while the browser answered.
+        let url = "https://rp.test/";
+        let ended = audit_cookies(
+            &gate,
+            &session,
+            Some(&external),
+            &profile,
+            url,
+            granted(),
+            || Err(session_ended()),
+        );
+        assert_eq!(ended.unwrap_err().code, ErrorCode::Unauthorized);
+
+        let mut text = String::new();
+        for file in std::fs::read_dir(&path).unwrap() {
+            text += &String::from_utf8_lossy(&std::fs::read(file.unwrap().path()).unwrap());
+        }
+        for never in ["sid-name", "sid-value", "in-url", "secret text"] {
+            assert!(!text.contains(never), "{never}");
+        }
+        let records = read_audit_events(&path);
+        let expected = [
+            (Some("rp.test"), "granted"),
+            (Some("bank.test"), "refused"),
+            (Some("rp.test"), "error"),
+            (None, "refused"),
+            (Some("rp.test"), "refused"),
+        ];
+        assert_eq!(records.len(), expected.len());
+        for (record, (host, outcome)) in records.iter().zip(expected) {
+            assert_eq!(record["kind"], "browser_cookies.read");
+            assert_eq!(record["profile_id"], "p");
+            assert_eq!(record["host"].as_str(), host);
+            assert_eq!(record["outcome"], outcome);
+            assert_eq!(record["external_principal"], "token:laptop");
+        }
+
+        // Without a record there are no cookies.
+        let broken = AuditGate::open_with_faults(
+            dir.path().join("broken"),
+            1024 * 1024,
+            Box::new(FailAt(FaultPoint::WriteRecord)),
+        )
+        .unwrap();
+        let error = audit_cookies(&broken, &session, None, &profile, url, granted(), || Ok(()))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+    }
 }

@@ -67,10 +67,19 @@ pub(super) fn validate_pipe_browser_user(
 
 /// `browser-control` relays CDP over the lease's pipes; a port-mode lease has none
 /// (`has_cdp_pipes == Some(false)`) and is refused. The endpoint is not named: it is handed out
-/// only by the bootstrap, which withholds it while the lease's interception is degraded.
+/// only by the bootstrap, which withholds it while the lease's interception is degraded. A lease
+/// whose pipes the relay serves to an MCP server has that one client.
 pub(super) fn check_browser_control_available(
     has_cdp_pipes: Option<bool>,
+    relayed: bool,
 ) -> Result<(), ProtocolError> {
+    if relayed {
+        return Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            "browser-control is unavailable: an MCP server drives this browser; use its tools",
+            RecommendedAction::FixRequest,
+        ));
+    }
     if has_cdp_pipes == Some(false) {
         return Err(ProtocolError::new(
             ErrorCode::Forbidden,
@@ -83,20 +92,21 @@ pub(super) fn check_browser_control_available(
 }
 
 /// `EnsureBrowser` from a caller that can only use a CDP endpoint (`direct_cdp`: the Playwright
-/// bootstrap, the chrome-devtools adapter) is refused for a pipe-mode profile before a browser is
-/// started, because a pipe-mode browser has no endpoint to give. Every other caller (`agent
-/// browser`) is served in both modes: pipe mode ensures the lease and CDP goes through
-/// `browser-control` (ADR 0014 section 4.3).
+/// bootstrap, the chrome-devtools adapter) gets the relay's in pipe mode, which serves one client.
+/// So a browser that several sessions share (`browser_scope = "profile"`) is refused, before it is
+/// started. Every other caller (`agent browser`) is served in both modes: pipe mode ensures the
+/// lease and CDP goes through `browser-control` (ADR 0014 section 4.3).
 pub(super) fn check_ensure_browser_mode(
     mode: CdpExposeMode,
     direct_cdp: bool,
+    scope: BrowserScope,
 ) -> Result<(), ProtocolError> {
-    if direct_cdp && mode != CdpExposeMode::Port {
+    if direct_cdp && mode == CdpExposeMode::Pipe && scope == BrowserScope::Profile {
         return Err(ProtocolError::new(
             ErrorCode::Forbidden,
-            "Playwright browser discovery requires browser_cdp_expose = 'port' (trusted agents \
-             only); in pipe mode run `passless agent browser` and drive the browser with \
-             `passless agent browser-control`",
+            "an MCP server cannot use a browser that sessions share (browser_scope = 'profile') \
+             in pipe mode, where a browser has one CDP client: set browser_scope = 'session', or \
+             browser_cdp_expose = 'port' for agents you trust",
             RecommendedAction::FixRequest,
         ));
     }
@@ -106,7 +116,7 @@ pub(super) fn check_ensure_browser_mode(
 /// How a live lease is reached in `mode`, `None` when it cannot be used in that mode (a stale
 /// lease, or one launched under the other mode before a reload). `Some(Some(endpoint))` is a
 /// port-mode lease with its loopback endpoint; `Some(None)` is a pipe-mode lease with its CDP
-/// pipes, which has no endpoint: only `browser-control` reaches it.
+/// pipes, which has no endpoint of its own: `browser-control` or the relay reaches it.
 pub(super) fn cdp_access(
     mode: CdpExposeMode,
     endpoint: Option<String>,
@@ -211,7 +221,7 @@ mod tests {
 
     #[test]
     fn browser_control_is_refused_for_a_port_mode_lease_only() {
-        let refused = check_browser_control_available(Some(false)).unwrap_err();
+        let refused = check_browser_control_available(Some(false), false).unwrap_err();
         assert_eq!(refused.code, ErrorCode::Forbidden);
         assert!(
             refused.message.contains("unavailable in port mode"),
@@ -222,26 +232,34 @@ mod tests {
         assert!(!refused.message.contains("127.0.0.1"));
         // Pipe-mode leases, and a lease the manager no longer knows, fall through to the usual
         // handling.
-        assert!(check_browser_control_available(Some(true)).is_ok());
-        assert!(check_browser_control_available(None).is_ok());
+        assert!(check_browser_control_available(Some(true), false).is_ok());
+        assert!(check_browser_control_available(None, false).is_ok());
+        // The relay's client is the only one.
+        let relayed = check_browser_control_available(Some(true), true).unwrap_err();
+        assert_eq!(relayed.code, ErrorCode::Conflict);
+        assert!(
+            relayed.message.contains("MCP server"),
+            "{}",
+            relayed.message
+        );
     }
 
     #[test]
-    fn a_direct_cdp_caller_is_refused_in_pipe_mode_only() {
-        let refused = check_ensure_browser_mode(CdpExposeMode::Pipe, true).unwrap_err();
+    fn a_direct_cdp_caller_is_refused_only_a_shared_pipe_mode_browser() {
+        let check = check_ensure_browser_mode;
+        let refused = check(CdpExposeMode::Pipe, true, BrowserScope::Profile).unwrap_err();
         assert_eq!(refused.code, ErrorCode::Forbidden);
-        assert!(
-            refused
-                .message
-                .contains("requires browser_cdp_expose = 'port'"),
-            "{}",
-            refused.message
-        );
-        assert!(refused.message.contains("browser-control"));
-        // `agent browser` (no direct CDP) is served in both modes, and port mode serves everyone.
-        assert!(check_ensure_browser_mode(CdpExposeMode::Pipe, false).is_ok());
-        assert!(check_ensure_browser_mode(CdpExposeMode::Port, false).is_ok());
-        assert!(check_ensure_browser_mode(CdpExposeMode::Port, true).is_ok());
+        for hint in ["browser_scope = 'session'", "browser_cdp_expose = 'port'"] {
+            assert!(refused.message.contains(hint), "{}", refused.message);
+        }
+        // The relay serves a session's own browser, `agent browser` (no direct CDP) is served in
+        // both modes, and port mode serves everyone.
+        assert!(check(CdpExposeMode::Pipe, true, BrowserScope::Session).is_ok());
+        for scope in [BrowserScope::Session, BrowserScope::Profile] {
+            assert!(check(CdpExposeMode::Pipe, false, scope).is_ok());
+            assert!(check(CdpExposeMode::Port, false, scope).is_ok());
+            assert!(check(CdpExposeMode::Port, true, scope).is_ok());
+        }
     }
 
     #[test]

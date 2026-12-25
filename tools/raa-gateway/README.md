@@ -17,7 +17,7 @@ raa-gateway token create --tokens tokens.toml --id agent1 --profile remote
 # A token that runs chrome-devtools-mcp instead of the gateway's default server
 raa-gateway token create --tokens tokens.toml --id agent2 --profile remote --server chrome-devtools
 
-# Serve on 127.0.0.1:8080; put a TLS reverse proxy in front of it
+# Serve on 127.0.0.1:8080; put a TLS reverse proxy in front of it, or see "HTTPS"
 raa-gateway serve --tokens tokens.toml --audit-log audit.jsonl
 
 # Revoke: takes effect immediately, live sessions of the token end
@@ -42,7 +42,7 @@ MCP client configuration:
 
 Every `serve` option can be set in a TOML file (`--config FILE` or `RAA_GATEWAY_CONFIG`), in an
 `RAA_GATEWAY_*` environment variable, or as a flag. Precedence, per option: flag, then
-environment, then file, then default. Relative `tokens` and `audit_log` paths in the file are
+environment, then file, then default. Relative paths of files in it are
 relative to the file. `raa-gateway serve --print-config` prints the resolved settings, defaults
 included, and exits; `serve --help` lists the flags and their variables.
 
@@ -52,6 +52,8 @@ audit_log = "/var/log/raa-gateway/audit.jsonl"
 audit_max_bytes = 52428800       # 50 MiB; 0: never rotated (see below)
 audit_stdout = false             # true: to standard output too, for a log collector
 listen = "127.0.0.1:8080"
+# tls_cert = "tls.crt"           # HTTPS on `listen` instead of plain HTTP (see "HTTPS")
+# tls_key = "tls.key"
 metrics_listen = "127.0.0.1:9090"  # Prometheus metrics at /metrics, without a token; none by default
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900
@@ -153,8 +155,9 @@ A token at `max_sessions_per_token` that sends `initialize` again gets a new ses
 its longest idle one (audit `session_end`, outcome `replaced`), so a client that exited without
 `DELETE` is not locked out. It gets 429 only while every session of the token has a request in
 flight. Clients that share a token over the limit end each other's sessions: give each its own. The default
-of 4 gives an agent and its subagents a browser each. If the profile's `max_concurrent_sessions` is lower, set it to
-that: the browser calls of sessions over the profile's limit are refused. If `max_sessions` is below 4, it is the
+of 4 gives an agent and its subagents a browser each. Keep the profile's `max_concurrent_sessions`
+at least one higher: over it, sessions and their browser calls are refused, and the gateway needs one for a moment to read the list
+of tools for [clients without sessions](#clients-without-sessions). If `max_sessions` is below 4, it is the
 default here too: with a higher value, a client that exited without `DELETE` finds the gateway full (503) until
 `idle_timeout`.
 
@@ -163,15 +166,55 @@ token that opened the session, or a newer access token of the same user. One tha
 someone else gets the same 404. In the
 audit log, `session_id` is the handle; the log shows its first 8 characters.
 
+The first tool result in a session that a client opened has one more text at its end, which says that the session is new and that
+an earlier page may be gone: clients that replace an ended session do not tell the agent. `passless_request_access` and
+`passless_list_accounts` answer in JSON and do not use the browser: after them, the next call gets it.
+
 A Playwright MCP snapshot taken after an action is written to a file and answered with a link; the
 gateway puts the content (up to 4 MiB) in the response instead. Not for profiles whose MCP server
 runs inside the principal session.
 
+### Clients without sessions
+
+MCP 2026-07-28 has no `initialize` and no `Mcp-Session-Id`. `/mcp` serves it beside the older revisions
+([how it works](../../docs/raa/architecture.md#how-an-agent-names-its-browser)). `initialize` always follows the older rules. Any other
+request follows the new ones if its `MCP-Protocol-Version` is 2026-07-28 or later, or its `_meta` has
+`io.modelcontextprotocol/protocolVersion`.
+
+| Request | Answer |
+| --- | --- |
+| `server/discover` | The versions, `tools` as the only capability, and instructions to open a browser |
+| `tools/list` | The allowed tools, with the argument `browser`, and `passless_open_browser`, which every allow-list has. Read once, from a session opened for it, and kept until the gateway stops. That session does not count in the gateway's limits (with `chrome-devtools` it starts a browser for a moment) and does not open the user's passkeys: some clients go on without the tools when their first list fails. One of [several gateways](#several-gateways) that has not read the list asks the user's |
+| `tools/call` of `passless_open_browser` | A new session. The text of the result is its handle |
+| `tools/call` of another tool | As in a session. If `browser` is missing, or not a live browser of this user: a result with `isError` that says to open one |
+| Any other method | 404 with -32601; notifications get 202 and are dropped |
+
+- Clients may keep the first two answers for 5 minutes, for this user only (`ttlMs`, `cacheScope`).
+- `MCP-Protocol-Version`, `Mcp-Method` and, for calls, `Mcp-Name` must be there once and say the same as the body: else
+  400 with -32020. An unsupported version gets 400 with -32022 and the supported ones, `_meta` without the version or
+  `clientCapabilities` 400 with -32602. `Mcp-Session-Id` is ignored.
+- **What the agent can act on is a tool result**, not an HTTP status: no such browser, too many browsers, a full gateway, and an
+  unknown result. For other methods it is a JSON-RPC error with 503 and `Retry-After`. What is refused before the body is
+  read is an HTTP status for all clients: 503 for too many requests or too much memory, 408 and 413.
+- **At `max_sessions_per_token`** a new browser replaces the longest idle one of those not used for 5 minutes. An
+  `initialize` follows the same rule for browsers that agents opened, and replaces sessions of its own kind as described above.
+- Each handle is a browser of its own only if the profile has `browser_scope = "session"`, which is the default. With
+  `"profile"`, all of a profile's sessions share one browser, and its sign-ins.
+- A call whose client was gone when it ended is not carried out a second time: repetitions with the same tool and arguments get a
+  result with `isError` that says so (audit `refusal`, outcome `repeated`). After one such answer, or another call that came
+  more than 10 seconds later, the same call is carried out again: then the agent means it. Except for
+  `browser_snapshot`, `browser_take_screenshot`, `browser_wait_for`, `passless_list_accounts`, `passless_scrape`, and with chrome-devtools
+  `list_pages`, `take_snapshot`, `take_screenshot` and `wait_for`. The gateway notices only that
+  its own connection has ended: not an answer that breaks off after it was sent, nor a client that has left a proxy which goes on
+  waiting.
+- A call whose client disconnects before its turn is dropped: audit `refusal`, outcome `cancelled`. If the client is gone when its
+  browser is open, the browser ends (`abandoned`).
+
 ### Several gateways
 
 Several gateways can serve one address, behind any proxy. A session lives on one of them, and each sends the requests that
-it gets for another one's sessions on to it. In progress: a gateway that stops still ends its sessions at once, and the chart
-does not set this up yet.
+it gets for another one's sessions on to it. One that stops lets its sessions [finish](#with-other-gateways). The Helm
+chart sets this up: [high availability](../../docs/raa/high-availability.md).
 
 ```toml
 peer_address = "10.0.0.7"       # this gateway's own IP address, as the others reach it; not loopback
@@ -180,13 +223,15 @@ peer_service = "raa-peers.raa.svc.cluster.local"  # a DNS name with the addresse
 peer_cert = "peers/tls.crt"     # these three, and the name, are the same on all gateways
 peer_key = "peers/tls.key"
 peer_ca = "peers/ca.crt"
+drain_timeout = 600             # seconds that sessions may go on after SIGTERM; 0: end them at once
+drain_idle = 300                # a session without a request for this long counts as finished then
 ```
 
 The gateways must have the same configuration otherwise too. Static tokens work only if all have the same token file;
 several gateways are meant for `[[oidc]]` users with passkeys in Vault.
 
 - **A request for a session** goes to its owner, whose address is in the handle. If the owner cannot be reached within 2
-  seconds, the session is lost with it: 404.
+  seconds, the session is lost with it: 404, or for clients without sessions a tool error.
 - **A new session** goes to the user's gateway: the addresses of `peer_service`, in an order that depends only on the user. If
   the first cannot be reached or has no room, the next one is asked. One that could not be reached is left out for 10
   seconds. If the user is at the limit of their sessions or their store cannot be opened, that is the answer: the next
@@ -195,16 +240,22 @@ several gateways are meant for `[[oidc]]` users with passkeys in Vault.
 - **A user whom this gateway does not know**, with a valid token, may be known to another one while a change of the configuration
   is on its way to all of them. So all are asked before the user is refused, and then not again for 10 seconds. If not all
   can be asked, the answer is 503. The audit has one `auth_failure`, on the gateway that got the request.
+  If their request names a browser with the argument `browser`, the small limits for unknown users apply until then: 64 KiB for a
+  request, 192 KiB for all of theirs at once.
   A removed user in turn keeps their access until the last gateway with the old configuration is gone:
   [how to cut it at once](../../docs/raa/oidc.md#removing-a-user).
 - **If a gateway breaks off during a request**, the client is told that the result is unknown: for a tool call this is
   a result with `isError`, otherwise a JSON-RPC error. It is never sent again, as a click may have been carried out. A
   gateway that is gone without a word is noticed within 20 seconds. The audit has `result_unknown` for it on the gateway that
   got the request.
+- **A new gateway** is ready ([`/readyz`](#http-behaviour)) only when all the others that the name lists have answered it once, since a client gives up
+  a session whose owner cannot be reached. In Kubernetes a `NetworkPolicy` may let it through only after some seconds. It
+  waits for 15 seconds at most, then logs which ones are missing and is ready without them. The first gateway also waits
+  that long if the name has no address yet. What becomes of the others later does not count.
 - What a gateway gets from another one it never sends on.
 - **503** means that nothing was started, and that the client may try again: the gateway, or the session's owner, has too
   many requests, or the user has too many or too large ones at once. A user can have 8 times `max_sessions_per_token` requests
-  at other gateways. One whose client is gone counts for 5 seconds more there. `DELETE` does not count there, so that a
+  at other gateways. One whose client is gone counts for 5 seconds more there, except for [clients without sessions](#clients-without-sessions). `DELETE` does not count there, so that a
   session that hangs can be ended; 8 at once may be on their way, or `max_sessions_per_token` if that is more, but no
   more than half of what all users may have.
 
@@ -314,8 +365,10 @@ Idle or slow connections do not keep others from the gateway, nor use up the fil
   the request or its answer take is not limited, unless the client is gone or takes nothing for a minute.
 - The token is checked before anything of the body is read. A request that is refused for it is answered at once; what
   the client still sends is thrown away, for 30 seconds or 4 MiB at most, so that it sees the answer.
-- The requests in memory have at most 8 MiB per user and 32 MiB in all, until they are answered; over it: 503, and
-  nothing was started. Each counts with its headers, its body and 16 KiB more.
+- The requests in memory have at most 8 MiB per user and 32 MiB in all; over it: 503, and nothing was started. Each counts
+  with its body until the MCP server or another gateway has that, and until it is answered with its headers, 16 KiB, and as
+  much again as its body, but at most 128 KiB, for buffers. So a large call that hangs in the browser leaves room for
+  others, but those that wait behind it do not.
 - A user may have 8 requests open for each session of `max_sessions_per_token`, but at most half of all; over it: 503.
   Clients that share a token are one user. A call whose client is gone does not count, but still runs to its end
   and takes its memory until then. `DELETE` does not count either, so that a session that hangs can be ended: a user may
@@ -335,14 +388,58 @@ Idle or slow connections do not keep others from the gateway, nor use up the fil
   still answer.
 - There is no share per client address: behind a proxy or an MCP gateway all clients have the same.
 
+## HTTPS
+
+With `tls_cert` (`--tls-cert`, `RAA_GATEWAY_TLS_CERT`) and `tls_key`, two PEM files, `listen` speaks HTTPS and nothing else.
+It is for connections that nothing else encrypts, such as those inside a cluster:
+[when to use it](../../docs/raa/architecture.md#tls-inside-the-cluster). Towards the Internet, keep a proxy in front, which
+also gets the certificates.
+
+- **The certificate** comes first in its file, then those between it and its CA. The gateway does not start with one that has
+  expired, is not valid yet, or is for another key. It does not know which CA its clients trust, nor under which name they come:
+  that name must be in the certificate.
+- **A new certificate needs no restart.** The gateway looks at the files every 10 seconds and uses what changed for the next
+  connection; sessions and open requests go on. If it cannot use the new files, it logs why and keeps the previous certificate.
+- **Its end** is in the log from a week before (or the last third of its time, if that is shorter), once a day, and as
+  an error once it has expired.
+- TLS 1.2 and 1.3, HTTP/1.1. The gateway asks clients for no certificate: they still show their token.
+- A handshake has 10 seconds, and counts as waiting for a request ([Connections](#connections)). The log has at most one
+  failed handshake a minute.
+- `metrics_listen` stays plain HTTP, and the [port of the peers](#several-gateways) has certificates of its own.
+
 ## Stopping
 
-On SIGTERM or Ctrl+C the gateway accepts no more connections, also of its peers, opens no more sessions and gives the
+On SIGTERM the gateway opens no more sessions, and `/readyz` gets 503. What happens to the sessions that it has depends on
+whether others can take new ones meanwhile.
+
+### Alone
+
+A gateway without peers stops quickly, as nobody can sign in until it is replaced. It accepts no more connections and gives the
 open requests 10 seconds. Then it ends all sessions at once (the result of a call that still runs is unknown, and its
 answer says so), which takes 14 seconds at most, and locks the passkey stores
 (`unlock_store`), 10 at most. With the daemon's 5 that is about 40 seconds: give the container 45, as the chart and
 `contrib/raa/compose.yaml` do. Docker's default is 10. The 14 seconds are for the default `shutdown_grace` of 5: each
 second more there takes 2 more here, and no longer fits into the 45.
+
+### With other gateways
+
+A gateway [with peers](#several-gateways) drains first, so that an update cuts no session that is in use
+([diagram](../../docs/raa/architecture.md#when-a-pod-is-replaced)):
+
+- It still answers, and sends new sessions to the other gateways.
+- It serves its own sessions until they have ended or were idle for `drain_idle`, and still sends on requests for the
+  sessions of others. This takes at least 5 seconds, until proxies have noticed.
+- After `drain_timeout` it ends what is left, all at the same time. A tool call that is cut off has an unknown result,
+  also one that it had sent on.
+
+**Give the container 45 seconds more than `drain_timeout`** before it is killed: `terminationGracePeriodSeconds` in
+Kubernetes, `stop_grace_period` in Compose. That is 645 with the default of 600; a longer `shutdown_grace` needs more, as above.
+With `drain_timeout = 0` the gateway stops like one that is alone; the most is 86400, a day.
+
+### At once
+
+SIGINT (Ctrl+C), or a second SIGTERM, does not wait for sessions or open requests, with or without peers: it ends all sessions
+now. The container does so too when the passless daemon exits, since no browser works without it.
 
 ## Wrapper processes
 
@@ -366,13 +463,14 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
 - `Origin`: a request carrying one must match `allowed_origins` exactly (scheme, host, port), or
   it gets 403 before authentication. Requests without `Origin` (non-browser clients) are accepted.
 - `MCP-Protocol-Version`: accepted values are `2025-03-26`, `2025-06-18`, `2025-11-25` and the
-  version the session negotiated in `initialize`; anything else gets 400. A request without the
+  version the session negotiated in `initialize`; other older ones get 400. From `2026-07-28` on,
+  [other rules](#clients-without-sessions) apply, also for methods. A request without the
   header is treated as `2025-03-26`, as the specification says.
 - `GET /healthz` gets 200 while the gateway runs. `GET /readyz` gets 200 when it can serve agents and 503
   otherwise, without saying why: the log does. Ready means that the passless daemon answers and that the keys of
-  one `[[oidc]]` provider were fetched once. Those of all are fetched at start, and retried until then: the log names the
-  providers that do not answer. While the
-  token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
+  one `[[oidc]]` provider were fetched once, that a new gateway has reached [the others](#several-gateways) or has tried for
+  15 seconds, and that it is not [stopping](#stopping). The keys of all are fetched at start, and retried until then: the
+  log names the providers that do not answer. While the token file has tokens, `/readyz` does not wait for them. Neither needs a token. The daemon is
   asked every 5 seconds: `/readyz` changes at once if nobody listens on its socket, and after 90 seconds without an
   answer. Without `[[oidc]]`, a token file that cannot be read is not ready either. The socket is
   looked for as `passless agent-admin` does, below `XDG_RUNTIME_DIR` or `PASSLESS_AGENT_RUNTIME_DIR`.
@@ -380,8 +478,10 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
   has `resource`, else 404. It needs no token. `WWW-Authenticate` then names its URL and the required scopes in every 401,
   and in the 403 for a missing scope.
 - `GET /mcp` gets 405 with `Allow: POST, DELETE`: the gateway offers no server-initiated stream.
-- A request has at most 4 MiB (else 413) and arrives within 30 seconds (else 408). There are more
-  [limits](#connections) on what is open at once.
+- The head of a request has at most 64 KiB (else 431).
+- A request has at most 4 MiB (else 413) and arrives within 30 seconds (else 408), and its JSON-RPC `id` has at most
+  1 KiB (else 400). There are more [limits](#connections) on what is open at once.
+- An MCP server that does not answer `initialize` within 120 seconds is ended, and the answer is 502.
 - If the MCP server ends during a tool call, or the session does, the answer is a result with `isError` that says that the result is unknown:
   the call may have been carried out. The next request gets 404.
 - Methods: only `initialize` (to open a session), `ping`, `tools/list` and `tools/call` reach the

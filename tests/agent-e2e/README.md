@@ -8,6 +8,7 @@ Everything runs in a hermetic environment (temp `HOME`/`XDG_*`/`PASSLESS_*`, pri
 
 ```bash
 make test-agent-e2e        # CI subset (scenarios tagged ci: true), Playwright Chromium, headless
+make test-agent-e2e-pipe   # a few of them in pipe mode, most through the CDP relay
 make test-agent-e2e-full   # all scenarios, all browsers, headless and headed (Xvfb)
 tests/agent-e2e/run.sh E2E-01 E2E-06     # selected scenarios
 ```
@@ -43,8 +44,8 @@ Failure artifacts (daemon log, audit, config, RP state) are kept in `target/agen
 ## Attach modes (port and pipe)
 
 ADR 0014 section 4.3 makes `browser_cdp_expose = "pipe"` the default and the hardened mode: the browser has no CDP endpoint,
-every command goes through `passless agent browser-control` and the daemon's CDP filter, and the MCP adapters and other
-`direct_cdp` clients refuse the profile. The matrix therefore has a third axis next to browser and headless/headed.
+and every command goes through the daemon's CDP filter, from `passless agent browser-control` or from an MCP server through the
+relay. The matrix therefore has a third axis next to browser and headless/headed.
 
 - A scenario declares the modes it supports: `exposeModes: ['port', 'pipe']` (default `['port']`). It runs once per
   (browser, headless, supported mode). `AGENT_E2E_EXPOSE=port|pipe|all` picks the modes of a run; `pipe` runs only the scenarios
@@ -62,9 +63,15 @@ every command goes through `passless agent browser-control` and the daemon's CDP
   `browser-status` (`interception: attached`, `incognito_allowed`, `cdp_exposure: pipe`) and every scenario still asserts the
   agent-path audit records.
 - Pipe-enabled: E2E-01 to 05, 07, 09, 12 (+/audit-rule), 13, 14, 15, 16, 17 (+/after-key-use), 23 to 30, 32 (+/abort), 33, 43, 48, 49,
-  50, 51, 58, 59 (+/deny), 60, 61/localhost, 62, 63, 64, 66; pipe-only: E2E-52, 52/strict, 53 (adapters refused for a pipe-mode profile, with a port-mode control), 54 (grants revoke ends
-  the principal session and its browser). Every other scenario stays port-only with a comment saying why: the Playwright and
-  CDP-endpoint tools, and the ones that read or stop the extension worker (hidden in pipe mode), inherently need a port.
+  50, 51, 58, 59 (+/deny), 60, 61/localhost, 62, 63, 64, 66, 67, 82; pipe-only: E2E-52, 52/strict, 53 (the CDP relay: who may connect,
+  what the filter refuses, a shared browser refused), 54 (grants revoke ends the principal session and its browser). Every other
+  scenario stays port-only with a comment saying why: the tools that attach to a CDP endpoint themselves, and the ones that read or
+  stop the extension worker (hidden in pipe mode), inherently need a port.
+- `relay: true` marks a scenario where an MCP server drives the browser: E2E-34, 35, 36, 55, 57, 65, 68 to 72, 75, 77 to 81, 90, 91. In pipe mode
+  it goes through the daemon's relay, with `browser_scope = "session"`.
+- CI runs its subset in port mode, and then `make test-agent-e2e-pipe`, about a minute of scenarios in pipe mode: E2E-53 (the relay
+  itself), E2E-34 (a sign-in through Playwright MCP), E2E-70 (one through the gateway), E2E-81 (the daemon reads the cookies for
+  `passless_scrape`), E2E-91 (a relayed browser over its profile limit), and E2E-09 and 43, which need the human device.
 
 ## Prerequisites
 
@@ -158,9 +165,9 @@ read from the daemon's source) and `SIGN_IN_SUMMARY`.
 |---|---|
 | E2E-63 | `request-access` for `authenticate`: approved (a fresh principal session), the prompt is daemon-derived text with `Origin: none yet` and `Requested by: the agent in advance`, a hostile `--note` is in no notification and, sanitized, in the audit, a grant with `source = pre_request` and no origin (store version 2) that signs in with no further prompt; denied, then a page's ceremony and a new request hit the cooldown without a prompt; `already_allowed`, `not_requestable` (deny rule, no rule) and `not_enabled` without a prompt; in the agent's own session `pending` (`--wait 0`), the same call again with no second prompt, `rate_limited` for a second site while one is pending, and `approved` when polled; `--register` outside a session is an error; `grants list` shows `SOURCE` and `-` in the table, and `null` for the origin in the JSON |
 | E2E-64 | `request-access --register`: a one-use token (at most the session's remaining TTL) consumed by the next registration of the session's browser, with no second prompt, and a third registration prompts again; another principal session of the profile is `not_requestable`; a pending request is adopted by the page's registration (one prompt, no token); a token ends with its principal session (`session_end`), also at a short profile's session limit |
-| E2E-65 | `agent mcp playwright --with-access-tool` (port only): without the flag the tool is absent; with it `tools/list` is Playwright's tools in their order plus `passless_request_access` (then `passless_list_accounts`), the definition is the ADR's, a call before any browser exists returns `approved` with `expires_in_secs`, `isError` is false for `not_requestable` and true with a `ProtocolError` for a malformed call, Playwright's own tools and the registration through the browser work (the token is consumed by the session holder's browser), the flag is not passed to the server, and the tool fails fast while the daemon is down and works again on the same stdio session after a restart |
+| E2E-65 | `agent mcp playwright --with-access-tool`: without the flag the tool is absent; with it `tools/list` is Playwright's tools in their order plus `passless_request_access` (then `passless_list_accounts`), the definition is the ADR's, a call before any browser exists returns `approved` with `expires_in_secs`, `isError` is false for `not_requestable` and true with a `ProtocolError` for a malformed call, Playwright's own tools and the registration through the browser work (the token is consumed by the session holder's browser), the flag is not passed to the server, and the tool fails fast while the daemon is down and works again on the same stdio session after a restart |
 | E2E-66 | Audit schema 5: every record carries one version, 5 or later; `approval_source` (`null` on a grant, `pre_request` for a joined pre-request and a consumed token, `ceremony` for a page-raised escalation, repeated by the terminal record); escalation `source`, `principal_session_id_hash` and `origin: null`; `agent_note` sanitized and on one `requested` record only; `pre_approval.issued`, `consumed` (with the request) and `expired` with `session_end`, `policy_reload`, `lease_revoked` and `grant_revoked` (each triggered for real); the three new `policy.deny` reasons; no note in any prompt; the audit export labels `agent_note` (JSON `agent_supplied`, CSV column) |
-| E2E-80 | Account selection (port only): with `--with-access-tool` `tools/list` ends with `passless_request_access` and `passless_list_accounts`; listing an `allow` site returns both seeded accounts with their references, a `deny` site and a site without a rule are `forbidden` with no names, and so is every site for a `*` profile without `authenticate` in `pre_request_actions`; with two accounts and no choice a discoverable sign-in is a `NotAllowedError`; an unknown `account` is a `bad_request` that points at `passless_list_accounts`; `account: bob` answers `already_allowed` naming bob with no prompt, and the next sign-ins assert as bob, then a credential reference switches to alice; each is audited with `selection_rule = "session-account"`; a `*` profile always prompts (`Action: sign in with a passkey as bob`, buttons `Allow this session` and `Deny`, no "Allow always") and signs in as bob after approval, then alice after a second approval although `max_granted_rules = 1`, and no granted rule is stored or audited |
+| E2E-80 | Account selection: with `--with-access-tool` `tools/list` ends with `passless_request_access` and `passless_list_accounts`; listing an `allow` site returns both seeded accounts with their references, a `deny` site and a site without a rule are `forbidden` with no names, and so is every site for a `*` profile without `authenticate` in `pre_request_actions`; with two accounts and no choice a discoverable sign-in is a `NotAllowedError`; an unknown `account` is a `bad_request` that points at `passless_list_accounts`; `account: bob` answers `already_allowed` naming bob with no prompt, and the next sign-ins assert as bob, then a credential reference switches to alice; each is audited with `selection_rule = "session-account"`; a `*` profile always prompts (`Action: sign in with a passkey as bob`, buttons `Allow this session` and `Deny`, no "Allow always") and signs in as bob after approval, then alice after a second approval although `max_granted_rules = 1`, and no granted rule is stored or audited |
 
 `ttl` (10 minutes) is not run end to end: a token capped by a short principal session ends with the session and is recorded as
 `session_end` (E2E-64); the core unit tests cover `ttl`.
@@ -198,6 +205,7 @@ whether a human node appeared anyway.
 | E2E-83 | `PASSLESS_ENCRYPTION_KEY` with a profile's own `local` store: the passkey file is ciphertext without the account name; no process has the key in its environment; it signs in after a daemon restart; with another key the daemon refuses to start |
 | E2E-84 | Multi-user sign-in with `storage.vault`: a real Vault (`vault` binary, else skipped), an identity provider and two users with only their OIDC tokens through `raa-gateway`. Each creates a passkey, which lands encrypted in their own Vault folder; after a daemon restart each signs in with their own; a repeated sign-in reads nothing from Vault; the store locks with the last session; a user unknown to Vault gets no session; no process has the key and no log has a token. `/two-daemons`: two daemons and gateways on one Vault sign in with one passkey, in turns and at once, and never use a counter twice |
 | E2E-86 | Claim rules of `raa-gateway` (`[[oidc.rules]]`), with a stand-in identity provider: two people of a group share the profile `team`; one creates its passkey and both sign in with it, each in their own session and under their own name in the daemon's audit; a listed user of that group keeps their own profile and cannot use the team's passkey, nor the team hers; without the claim, blocked, or with another's session nobody gets in |
+| E2E-91 | `agents.browser_profile_mib` with two browsers. One site is refused more than half of the limit (`QuotaExceededError`) and the browser goes on; three sites together take it over the limit, and the daemon ends it alone (`browser_lease.revoke`, `profile_over_limit`), removes its profile and tells its agent why; the next call gets a new browser. The other browser keeps its page all the time |
 | E2E-89 | `[sync]` of `raa-gateway`: a passkey registered elsewhere is sealed for the daemon (`lib/sync.js`, HPKE of its own, as a check of the format) and sent through the gateway with a token for the sync. It is `created`, then `unchanged`; the user's agent signs in with it and the counter rises. With another user's token it does not open; one sealed 700 s ago is `clock`; the agent's token does not open `/sync/v1`, nor the sync token `/mcp`; a passkey that an agent registered is `not_synced` and stays. Both audits name the user, no log has a token or the ID. `/vault`: the same with `storage.vault` (`vault` binary, else skipped) |
 
 ## Agent-browser easy path (P10b)
@@ -253,8 +261,14 @@ E2E-85: tokens `alice` and `bob` with the same `request` rules, in one daemon an
 `bob` sign in, and his requests get prompts and answers of their own; his deny, his cooldown and the end of his session leave
 her pending request alone; his registration does not use the one she holds an approval for; his token with her session ID asks for
 nothing. E2E-85/revoke: both hold a grant for the same site; revoking one leaves the other signing in without a prompt, both ways.
+E2E-90: a client of MCP 2026-07-28, which has no sessions, in front of both real MCP servers: the agent opens a browser with
+`passless_open_browser` and names it in every call, creates a passkey and signs in with it, has a second browser that is not signed in, and is
+told to open one after its browser has ended.
 E2E-88: `passless client list` and `rename` wait for a verification prompt that is answered after 600 ms, while the daemon sends
 CTAPHID keepalives.
+E2E-92: the question before the first PIN, with `passless client pin set` and in Chromium's own dialog. Refused or closed, it sets
+no PIN, and the next request is served, also after a client that was killed. Without notifications the PIN is refused, and in
+automatic mode nobody is asked.
 
 ## Expected failures
 
@@ -273,7 +287,8 @@ the current results.
   real session service can be activated. `SMOKE-02` and every scenario assert only the bus and notify-double are on it.
   The real bus address is passed as `AGENT_E2E_REAL_BUS` only so the harness can refuse it.
 - A path resolving inside the real config/state/data/runtime dirs aborts the run. `lib/guard.js` fingerprints the
-  real Passless dirs, native-messaging dirs, `~/.cache/ms-playwright` and the Chromium profile before and after.
+  real Passless dirs, the password store, native-messaging dirs, `~/.cache/ms-playwright` and the Chromium profile before
+  and after. It leaves out what `git fetch` writes in the password store: a running Passless fetches before a sign-in.
 - Processes are tracked by process group and process tree; after each scenario any process still mentioning the run's
   temp root fails the scenario.
 - Seeding a human credential runs a plain browser under `bwrap` with a private `/dev` containing only this daemon's own

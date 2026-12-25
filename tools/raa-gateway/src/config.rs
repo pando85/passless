@@ -10,12 +10,14 @@
 use crate::allowlist::{Allowlists, McpServer};
 use crate::backoff::{BackoffConfig, IpNet, TrustedProxies};
 use crate::connections::{MAX, MIN, fitting};
+use crate::drain::{self, Drain};
 use crate::files::open_files;
 use crate::navigation::{AllowPrivate, PrivateSite};
 use crate::oidc::{IssuerSettings, Oidc, SyncSettings};
 use crate::peer::{self, DEFAULT_PORT, PeerFiles};
 use crate::server::normalize_origin;
 use crate::session::check_pass_env;
+use crate::tls::CertFiles;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -42,6 +44,11 @@ pub struct Settings {
     pub tokens: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen: Option<SocketAddr>,
+    /// The certificate of `listen` with its chain, and its key, as PEM files: with them it speaks HTTPS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passless: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,6 +99,12 @@ pub struct Settings {
     pub peer_key: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_ca: Option<PathBuf>,
+    /// Seconds that sessions may go on when the gateway stops; 0: it does not drain (see [`crate::drain`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drain_timeout: Option<u64>,
+    /// Seconds without a request after which a session counts as finished then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drain_idle: Option<u64>,
     #[serde(default, skip_serializing_if = "BackoffSettings::is_empty")]
     pub backoff: BackoffSettings,
     /// Tool allowlist per server name; a listed server's default list is replaced.
@@ -142,6 +155,8 @@ impl BackoffSettings {
 pub struct Resolved {
     pub tokens: PathBuf,
     pub listen: SocketAddr,
+    /// `None`: `listen` speaks plain HTTP.
+    pub tls: Option<CertFiles>,
     pub passless: PathBuf,
     pub server: McpServer,
     pub idle_timeout: Duration,
@@ -160,6 +175,7 @@ pub struct Resolved {
     pub trusted_proxies: TrustedProxies,
     pub pass_env: Vec<String>,
     pub peers: Option<PeerSettings>,
+    pub drain: Option<Drain>,
     pub backoff: BackoffConfig,
     pub allowlists: Allowlists,
     pub oidc: Oidc,
@@ -214,6 +230,8 @@ impl Settings {
             }
         };
         self.tokens = self.tokens.map(join);
+        self.tls_cert = self.tls_cert.map(join);
+        self.tls_key = self.tls_key.map(join);
         self.audit_log = self.audit_log.map(join);
         self.peer_cert = self.peer_cert.map(join);
         self.peer_key = self.peer_key.map(join);
@@ -235,6 +253,8 @@ impl Settings {
         Self {
             tokens: self.tokens.or(lower.tokens),
             listen: self.listen.or(lower.listen),
+            tls_cert: self.tls_cert.or(lower.tls_cert),
+            tls_key: self.tls_key.or(lower.tls_key),
             passless: self.passless.or(lower.passless),
             server: self.server.or(lower.server),
             idle_timeout: self.idle_timeout.or(lower.idle_timeout),
@@ -257,6 +277,8 @@ impl Settings {
             peer_cert: self.peer_cert.or(lower.peer_cert),
             peer_key: self.peer_key.or(lower.peer_key),
             peer_ca: self.peer_ca.or(lower.peer_ca),
+            drain_timeout: self.drain_timeout.or(lower.drain_timeout),
+            drain_idle: self.drain_idle.or(lower.drain_idle),
             backoff: self.backoff.merge(lower.backoff),
             allowlist,
             oidc: if self.oidc.is_empty() {
@@ -270,7 +292,8 @@ impl Settings {
 
     /// Every unset option at its default (the allowlist of every server included), so that
     /// printing the result shows exactly what `serve` would run with. `tokens`, `audit_log` and
-    /// `metrics_listen` have no default, and the `peer_*` options are absent without peers.
+    /// `metrics_listen` have no default, nor have the `tls_*` ones, and the `peer_*` and `drain_*` options are absent
+    /// without peers.
     pub fn with_defaults(self) -> Self {
         let defaults = BackoffConfig::default();
         let max_sessions = self.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
@@ -314,6 +337,12 @@ impl Settings {
             peer_listen: self.peer_listen.or(self
                 .peer_address
                 .map(|address| SocketAddr::new(address.to_canonical(), DEFAULT_PORT))),
+            drain_timeout: self
+                .drain_timeout
+                .or(self.peer_address.map(|_| drain::DEFAULT_LIMIT)),
+            drain_idle: self
+                .drain_idle
+                .or(self.peer_address.map(|_| drain::DEFAULT_IDLE)),
             backoff: self.backoff.merge(BackoffSettings {
                 after: Some(defaults.after),
                 initial_ms: Some(defaults.initial.as_millis() as u64),
@@ -331,6 +360,11 @@ impl Settings {
         let tokens = settings
             .tokens
             .ok_or("a token file is required (--tokens, RAA_GATEWAY_TOKENS or `tokens` in the config file)")?;
+        let tls = match (settings.tls_cert, settings.tls_key) {
+            (Some(cert), Some(key)) => Some(CertFiles { cert, key }),
+            (None, None) => None,
+            _ => return Err("tls_cert and tls_key are needed together".into()),
+        };
         let idle_timeout = settings.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT);
         if idle_timeout == 0 {
             return Err("idle_timeout must be at least 1".to_string());
@@ -390,6 +424,29 @@ impl Settings {
                 );
             }
         };
+        let drain_timeout = settings.drain_timeout.unwrap_or_default();
+        let drain_idle = settings.drain_idle.unwrap_or(drain::DEFAULT_IDLE);
+        if drain_timeout > drain::MAX_LIMIT {
+            return Err(format!(
+                "drain_timeout must be at most {} (a day)",
+                drain::MAX_LIMIT
+            ));
+        }
+        if drain_timeout > 0 && peers.is_none() {
+            return Err(
+                "drain_timeout needs peers (peer_address): without them nobody could sign in until \
+                 this gateway has stopped"
+                    .into(),
+            );
+        }
+        if drain_idle == 0 {
+            return Err("drain_idle must be at least 1".into());
+        }
+        let drain = (drain_timeout > 0).then(|| Drain {
+            limit: Duration::from_secs(drain_timeout),
+            idle: Duration::from_secs(drain_idle),
+            settle: drain::SETTLE,
+        });
         let backoff = settings.backoff;
         let defaults = BackoffConfig::default();
         let backoff = BackoffConfig {
@@ -430,6 +487,7 @@ impl Settings {
             listen: settings
                 .listen
                 .unwrap_or_else(|| DEFAULT_LISTEN.parse().expect("valid default")),
+            tls,
             passless: settings
                 .passless
                 .unwrap_or_else(|| PathBuf::from("passless")),
@@ -450,6 +508,7 @@ impl Settings {
             trusted_proxies: TrustedProxies::new(settings.trusted_proxies.unwrap_or_default()),
             pass_env,
             peers,
+            drain,
             backoff,
             allowlists: Allowlists::new(overrides).allow_private(AllowPrivate::new(
                 settings.allow_private.unwrap_or_default(),
@@ -641,6 +700,9 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
             ("[backoff]\ninitial_ms = 0", "initial_ms"),
             ("pass_env = [\"A=B\"]", "pass_env"),
             ("peer_address = \"10.0.0.7\"", "all of them"),
+            ("drain_timeout = 60", "needs peers"),
+            ("drain_timeout = 86401", "at most 86400"),
+            ("drain_idle = 0", "drain_idle must"),
             ("peer_listen = \"0.0.0.0:8443\"", "all of them"),
             (
                 "peer_cert = \"c\"\npeer_key = \"k\"\npeer_ca = \"a\"",

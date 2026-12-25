@@ -5,17 +5,18 @@ use crate::credential_backup::{
 };
 use crate::credential_protection::{
     CMD_PASSLESS_SET_CRED_PROTECT, CredProtectChange, PlannedChange, apply as apply_cred_protect,
-    encode_response, lowering_prompt, parse_request, plan as plan_cred_protect,
+    display_rp_id, encode_response, lowering_prompt, parse_request, plan as plan_cred_protect,
     set_cred_protect_auth_data,
 };
 use crate::human_prompts::{PromptHandle, desktop_prompts, lock_prompts};
 use crate::notification::NotificationResult;
 use crate::pin_storage::{PinStamp, PinStorage, lock_pin_storage};
 use crate::storage::{
-    CredentialFilter, CredentialStorage, counter_to_increment, credential_ref, lock_shared_storage,
-    lowest_counter,
+    CANNOT_OPEN, CredentialFilter, CredentialStorage, GitCopies, MADE_FOR_ANOTHER_SETUP,
+    counter_to_increment, credential_ref, for_each_readable, is_unlisted, lock_shared_storage,
+    lowest_counter, passed_over, unreadable_status,
 };
-use crate::util::shell_quote;
+use crate::util::{bytes_to_hex, shell_quote};
 
 use passless_core::config::{PinConfig, PinEnforcement, SecurityConfig, SignatureCounter};
 
@@ -28,7 +29,9 @@ use soft_fido2::{
 };
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,14 +81,222 @@ fn store_restored<S: CredentialStorage + ?Sized>(
             return Err(StatusCode::InvalidCredential);
         }
         Ok(_) | Err(SoftFido2Error::DoesNotExist) => {}
-        Err(_) => return Err(StatusCode::Other),
+        Err(e) => return Err(unreadable_status(storage, &credential.id, &e)),
     }
     storage
         .write(credential_ref(credential))
         .map_err(|_| StatusCode::Other)
 }
 
+const CTAP_MAKE_CREDENTIAL: u8 = 0x01;
 const CTAP_GET_ASSERTION: u8 = 0x02;
+const CTAP_RESET: u8 = 0x07;
+const CTAP_CREDENTIAL_MANAGEMENT: u8 = 0x0a;
+const DELETE_CREDENTIAL_SUBCOMMAND: i64 = 0x06;
+
+/// What a request is for, as far as [`UnreadCredentials`] needs it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Registration,
+    SignIn,
+    /// A sign-in that does not ask for the user's presence: the client only looks which of the named
+    /// credentials are there.
+    Probe,
+    /// The same without names, as ssh-keygen asks before it makes a key. It says nothing about the
+    /// request after it, and an error for a damaged credential would stop ssh-keygen.
+    Lookup,
+    /// It deletes only what it can read.
+    Reset,
+    Deletion,
+    #[default]
+    Other,
+}
+
+/// What the store did not give while a request was handled. For soft-fido2 a credential that cannot be
+/// read is one that does not exist, so [`AuthenticatorService::handle_request`] corrects its answer.
+#[derive(Default, Clone)]
+struct UnreadCredentials {
+    kind: RequestKind,
+    /// The site that a sign-in or a registration is for. That it asks for a credential of another site is
+    /// not told, as for one that can be read.
+    site: Option<String>,
+    /// [`StatusCode::IntegrityFailure`]: credentials that cannot be opened. [`StatusCode::Other`]: the
+    /// store does not work.
+    problem: Option<StatusCode>,
+    /// The credentials that cannot be opened.
+    ids: Vec<Vec<u8>>,
+    /// Why one of them must not be deleted, see [`CredentialStorage::reason_to_keep`].
+    keep: Option<&'static str>,
+    /// The site of a credential that cannot be opened, for its deletion.
+    unopened: Option<String>,
+    /// The user did not agree to that deletion.
+    refused: bool,
+    /// The user agreed to a prompt or verified before, so they chose this authenticator for the request.
+    chosen: bool,
+}
+
+/// A credential that cannot be opened, with what the store knows of it.
+fn unopened(id: &[u8], rp_id: String) -> Credential {
+    Credential {
+        id: id.to_vec(),
+        rp: soft_fido2::RelyingParty::new(rp_id),
+        user: soft_fido2::User::new(Vec::new()),
+        sign_count: 0,
+        alg: 0,
+        key: soft_fido2::CredentialKey::software(soft_fido2_ctap::SecBytes::new(Vec::new())),
+        created: 0,
+        discoverable: true,
+        backup_state: CredentialBackupState::default(),
+        extensions: soft_fido2::Extensions::default(),
+    }
+}
+
+impl UnreadCredentials {
+    fn during(request: &[u8]) -> Self {
+        let Some((command, params)) = request.split_first() else {
+            return Self::default();
+        };
+        let params: Option<ciborium::Value> = ciborium::from_reader(params).ok();
+        let find = |map: &ciborium::Value, key: ciborium::Value| {
+            let entry = map.as_map()?.iter().find(|(found, _)| *found == key)?;
+            Some(entry.1.clone())
+        };
+        let param = |key: i64| find(params.as_ref()?, key.into());
+        let (kind, site) = match *command {
+            CTAP_MAKE_CREDENTIAL => {
+                let site = param(2).and_then(|rp| find(&rp, "id".into()));
+                (RequestKind::Registration, site)
+            }
+            CTAP_GET_ASSERTION => {
+                let presence = param(5).and_then(|options| find(&options, "up".into()));
+                let kind = match presence.and_then(|up| up.as_bool()) {
+                    Some(false) if param(3).is_some() => RequestKind::Probe,
+                    Some(false) => RequestKind::Lookup,
+                    _ => RequestKind::SignIn,
+                };
+                (kind, param(1))
+            }
+            CTAP_RESET => (RequestKind::Reset, None),
+            CTAP_CREDENTIAL_MANAGEMENT if param(1) == Some(DELETE_CREDENTIAL_SUBCOMMAND.into()) => {
+                (RequestKind::Deletion, None)
+            }
+            _ => (RequestKind::Other, None),
+        };
+        // pinUvAuthParam. An empty one only asks for a touch.
+        let token = match *command {
+            CTAP_MAKE_CREDENTIAL => param(8),
+            CTAP_GET_ASSERTION => param(6),
+            _ => None,
+        };
+        let token = token.and_then(|token| token.into_bytes().ok());
+        let has_site = matches!(*command, CTAP_MAKE_CREDENTIAL | CTAP_GET_ASSERTION);
+        Self {
+            kind,
+            // No site: soft-fido2 refuses the request before it reads anything.
+            site: has_site.then(|| {
+                site.and_then(|site| site.into_text().ok())
+                    .unwrap_or_default()
+            }),
+            chosen: token.is_some_and(|token| !token.is_empty()),
+            ..Self::default()
+        }
+    }
+
+    /// The credential `id` could not be read.
+    fn note<S: CredentialStorage>(&mut self, storage: &S, id: &[u8], error: &SoftFido2Error) {
+        let status = match *error {
+            CANNOT_OPEN => StatusCode::IntegrityFailure,
+            _ => StatusCode::Other,
+        };
+        let of = site_of(storage, id);
+        let other_site = |site: &String| of.as_ref().is_some_and(|of| of != site);
+        if status == StatusCode::IntegrityFailure {
+            if self.site.as_ref().is_some_and(other_site) {
+                return;
+            }
+            self.ids.push(id.to_vec());
+            self.keep = self.keep.or_else(|| storage.reason_to_keep(id));
+        }
+        self.note_status(status);
+    }
+
+    /// A store that does not work can work again, so that is the problem to tell of the two.
+    fn note_status(&mut self, status: StatusCode) {
+        if self.problem != Some(StatusCode::Other) {
+            self.problem = Some(status);
+        }
+    }
+
+    fn store_is_down(&self) -> bool {
+        self.problem == Some(StatusCode::Other)
+    }
+
+    /// What to answer instead of `answer`.
+    fn corrected(&self, answer: &[u8]) -> Option<StatusCode> {
+        if self.refused {
+            return Some(match self.keep {
+                Some(_) => MADE_FOR_ANOTHER_SETUP,
+                None => StatusCode::OperationDenied,
+            });
+        }
+        let problem = match self.problem? {
+            StatusCode::IntegrityFailure if self.keep.is_some() => MADE_FOR_ANOTHER_SETUP,
+            problem => problem,
+        };
+        let status = answer.first().copied()?;
+        let succeeded = status == StatusCode::Success as u8;
+        let missing = status == StatusCode::NoCredentials as u8;
+        // Browsers go on with other authenticators after an error that they do not know, and the user
+        // waits until the time of the site is over. This one they take as a "no" of the user.
+        const ENDS_THE_REQUEST: StatusCode = StatusCode::OperationDenied;
+        let (concerned, answer) = match self.kind {
+            // `write_credential` refused, or the new credential is not stored at all. An excluded
+            // credential that cannot be opened is excluded all the same.
+            RequestKind::Registration => (
+                succeeded || status == StatusCode::Other as u8,
+                match problem {
+                    StatusCode::Other => ENDS_THE_REQUEST,
+                    _ => StatusCode::CredentialExcluded,
+                },
+            ),
+            RequestKind::SignIn => (missing, ENDS_THE_REQUEST),
+            RequestKind::Reset => (succeeded || missing, problem),
+            RequestKind::Lookup => (missing && self.store_is_down(), problem),
+            RequestKind::Probe | RequestKind::Deletion | RequestKind::Other => (missing, problem),
+        };
+        concerned.then_some(answer)
+    }
+}
+
+/// About a credential with a [`CredentialStorage::reason_to_keep`].
+fn kept_message(site: &str, reason: &str) -> String {
+    format!(
+        "You have a passkey for {site}, but it cannot be opened here: it {reason}. Do not delete it."
+    )
+}
+
+/// The site of a stored credential, without opening it.
+fn site_of<S: CredentialStorage + ?Sized>(storage: &S, id: &[u8]) -> Option<String> {
+    let stored = storage.indexed_credentials()?;
+    let found = stored.into_iter().find(|(_, stored)| stored == id)?;
+    Some(found.0)
+}
+
+/// What a probe could not read, for the request that follows it.
+///
+/// Firefox probes each ID of an exclude list before it registers, takes any error as "not here", and leaves
+/// the ID out of the registration. After a sign-in without a match it only asks for a touch, with a
+/// registration for a site of its own.
+struct Probed {
+    unread: UnreadCredentials,
+    at: Instant,
+}
+
+impl Probed {
+    /// How long before a request the probe belongs to it.
+    const COUNTS: Duration = Duration::from_secs(60);
+}
+
 const CRED_PROTECT_UV_REQUIRED: u8 = 0x03;
 
 /// The parts of a GetAssertion request that decide whether it may be retried with built-in UV.
@@ -234,8 +445,16 @@ fn is_uv_blocked_response(response: &[u8]) -> bool {
     response == [StatusCode::UvBlocked as u8]
 }
 
+/// authenticatorMakeCredential.
+const CMD_MAKE_CREDENTIAL: u8 = 0x01;
 /// authenticatorClientPIN.
 const CMD_CLIENT_PIN: u8 = 0x06;
+/// The key of the subcommand in authenticatorClientPIN.
+const CLIENT_PIN_SUBCOMMAND: i32 = 2;
+/// The authenticatorClientPIN subcommand that sets the first PIN.
+const CLIENT_PIN_SET: u8 = 0x03;
+/// authenticatorReset.
+const CMD_RESET: u8 = 0x07;
 
 const STORE_BLOCKED_TITLE: &str = "Passless can't save to the password store";
 
@@ -377,6 +596,13 @@ impl HeldPinState {
 fn lock_held_pin_state(held: &Mutex<HeldPinState>) -> MutexGuard<'_, HeldPinState> {
     // Every change of it is a plain assignment, so a panic leaves nothing half-done.
     held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_unread(unread: &Mutex<UnreadCredentials>) -> MutexGuard<'_, UnreadCredentials> {
+    // The same.
+    unread
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Wrapper to adapt passless PinStorage to soft-fido2 PinStorageCallbacks
@@ -628,17 +854,100 @@ fn insecure_dirs_startup_message(insecure: &[(PathBuf, u32)]) -> Option<(String,
     ))
 }
 
+const FIRST_PIN_TITLE: &str = "🔑 Set a PIN for your passkeys?";
+const FIRST_PIN_QUESTION: &str = "A program wants to set a PIN. From then on, who knows the PIN can sign in \
+     with your passkeys, change and delete them without a click from you.\n\n\
+     If you did not just start this yourself, choose Deny or close this message.";
+const FIRST_PIN_HINT: &str = "It needs a desktop with notifications. Without one, start Passless with \
+     PASSLESS_INTERACTION_MODE=automatic, set the PIN and restart Passless without it";
+
+/// How the callbacks ask the user, shared with the service.
+#[derive(Clone)]
+struct Asking {
+    prompts: PromptHandle,
+    /// The command of the request being handled. soft-fido2 tells its callbacks only a text for the
+    /// user, which is not made to decide by.
+    command: Arc<AtomicU8>,
+}
+
+impl Asking {
+    fn new(prompts: PromptHandle) -> Self {
+        Self {
+            prompts,
+            command: Arc::default(),
+        }
+    }
+}
+
 /// Passless authenticator callbacks implementation
 pub struct PasslessCallbacks<S: CredentialStorage, P: PinStorage> {
     storage: Arc<Mutex<S>>,
     pin_storage: Option<Arc<Mutex<P>>>,
     security_config: SecurityConfig,
     pin_config: PinConfig,
-    prompts: PromptHandle,
+    asking: Asking,
     held_pin_state: Arc<Mutex<HeldPinState>>,
+    unread: Arc<Mutex<UnreadCredentials>>,
 }
 
 impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
+    /// Delete a credential that cannot be opened, if the user agrees: the verification before it said
+    /// nothing about what is deleted, or about the copy of the sync.
+    fn delete_unopened(&self, id: &[u8], rp_id: &str) -> Result<()> {
+        let site = display_rp_id(rp_id);
+        let (copies, keep) = {
+            let storage = lock_shared_storage(&self.storage);
+            (storage.other_copies(rp_id), storage.reason_to_keep(id))
+        };
+        if let Some(reason) = keep {
+            warn!("Did not delete a credential that cannot be opened here: it {reason}");
+            let title = format!("Passkey for {site} not deleted");
+            lock_prompts(&self.asking.prompts)
+                .storage_problem(&title, &kept_message(&site, reason));
+            let mut unread = lock_unread(&self.unread);
+            (unread.refused, unread.keep) = (true, keep);
+            return Err(soft_fido2::Error::Other);
+        }
+        const AT_SERVER: &str = "If the sync has sent a copy to the server, it stays there, and agents \
+            can still use it. Passless tells you in a moment when you can delete it there too, with: \
+            passless sync now --confirm";
+        let mut body =
+            "It cannot be opened, so nobody can sign in with it here. Its file is deleted from \
+            this computer."
+                .to_string();
+        body += match copies.git {
+            GitCopies::None => "",
+            GitCopies::History => " The Git history of the password store keeps it.",
+            GitCopies::Pushed => {
+                " Git also deletes it from your other computers with this password store, which may be able \
+                 to open it. Only the Git history keeps it."
+            }
+        };
+        if copies.is_synced {
+            body = format!("{body} {AT_SERVER}");
+        }
+        // The storage is not locked meanwhile.
+        let agrees = {
+            let answer = lock_prompts(&self.asking.prompts).confirm_credential_change(
+                &format!("Delete the passkey for {site}?"),
+                &body,
+                self.security_config.notification_timeout,
+            );
+            matches!(answer, Ok(NotificationResult::Accepted))
+        };
+        if !agrees {
+            warn!("Did not delete a credential that cannot be opened: the user did not agree");
+            lock_unread(&self.unread).refused = true;
+            return Err(soft_fido2::Error::Other);
+        }
+        lock_shared_storage(&self.storage).delete_unopened(id)?;
+        if copies.is_synced {
+            let title = format!("Passkey for {site} deleted on this computer");
+            lock_prompts(&self.asking.prompts).storage_problem(&title, AT_SERVER);
+        }
+        Ok(())
+    }
+
     /// Callbacks that ask through desktop notifications (used by tests; the service wires its
     /// own prompt handle through [`Self::with_prompts`]).
     #[allow(dead_code)]
@@ -653,27 +962,30 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
             pin_storage,
             security_config,
             pin_config,
-            desktop_prompts(),
+            Asking::new(desktop_prompts()),
+            Arc::default(),
             Arc::default(),
         )
     }
 
-    /// Like [`Self::new`], asking the user through `prompts`.
+    /// Like [`Self::new`], asking the user as `asking` says.
     fn with_prompts(
         storage: Arc<Mutex<S>>,
         pin_storage: Option<Arc<Mutex<P>>>,
         security_config: SecurityConfig,
         pin_config: PinConfig,
-        prompts: PromptHandle,
+        asking: Asking,
         held_pin_state: Arc<Mutex<HeldPinState>>,
+        unread: Arc<Mutex<UnreadCredentials>>,
     ) -> Self {
         Self {
             storage,
             pin_storage,
             security_config,
             pin_config,
-            prompts,
+            asking,
             held_pin_state,
+            unread,
         }
     }
 
@@ -783,43 +1095,35 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             }
         }
 
-        let is_registration = info.to_lowercase().contains("registration")
-            && !info.to_lowercase().contains("credential excluded");
-
-        let should_verify = if is_registration {
-            self.security_config.user_verification_registration
-        } else {
-            self.security_config.user_verification_authentication
+        let should_verify = match self.asking.command.load(Ordering::Relaxed) {
+            CMD_MAKE_CREDENTIAL => self.security_config.user_verification_registration,
+            // It deletes every passkey.
+            CMD_RESET => true,
+            _ => self.security_config.user_verification_authentication,
         };
 
         let storage = lock_shared_storage(&self.storage);
 
-        if storage.disable_user_verification() && !is_registration && !should_verify {
-            debug!("User verification handled by backend (e.g., GPG): {}", info);
-            return Ok(UpResult::Accepted);
-        }
-
         if !should_verify {
-            debug!(
-                "User verification disabled for {}: {}",
-                if is_registration {
-                    "registration"
-                } else {
-                    "authentication"
-                },
-                info
-            );
+            if storage.disable_user_verification() {
+                debug!("User verification handled by backend (e.g., GPG): {}", info);
+            } else {
+                debug!("User verification disabled in the configuration: {}", info);
+            }
             return Ok(UpResult::Accepted);
         }
 
-        let answer = lock_prompts(&self.prompts).user_presence(
+        let answer = lock_prompts(&self.asking.prompts).user_presence(
             info,
             Some(rp),
             user,
             self.security_config.notification_timeout,
         );
         match answer {
-            Ok(NotificationResult::Accepted) => Ok(UpResult::Accepted),
+            Ok(NotificationResult::Accepted) => {
+                lock_unread(&self.unread).chosen = true;
+                Ok(UpResult::Accepted)
+            }
             // User presence has no retry budget: a closed or timed-out prompt refuses the
             // operation exactly like a denial.
             Ok(NotificationResult::Denied | NotificationResult::Dismissed) => Ok(UpResult::Denied),
@@ -907,7 +1211,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             }
         }
 
-        let answer = lock_prompts(&self.prompts).user_verification(
+        let answer = lock_prompts(&self.asking.prompts).user_verification(
             info,
             Some(rp),
             user,
@@ -916,6 +1220,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
         match answer {
             Ok(NotificationResult::Accepted) => {
                 info!("User verification via notification: accepted");
+                lock_unread(&self.unread).chosen = true;
                 Ok(UvResult::AcceptedWithUp)
             }
             Ok(NotificationResult::Denied) => {
@@ -940,6 +1245,13 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 
     fn write_credential(&self, credential: &CredentialRef) -> Result<()> {
+        {
+            let unread = lock_unread(&self.unread);
+            if unread.kind == RequestKind::Registration && unread.problem.is_some() {
+                warn!("No new credential: an excluded one may exist, but cannot be read");
+                return Err(soft_fido2::Error::Other);
+            }
+        }
         info!("Storing credential (COSE algorithm {})", credential.alg);
 
         let mut storage = lock_shared_storage(&self.storage);
@@ -957,7 +1269,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             if let Some((title, body)) = write_blocked_message(credential.rp_id, is_new, &insecure)
                 .or_else(|| shared_dir_message(credential.rp_id, is_new, &blocked?))
             {
-                lock_prompts(&self.prompts).storage_problem(&title, &body);
+                lock_prompts(&self.asking.prompts).storage_problem(&title, &body);
             }
             return Err(e);
         }
@@ -968,6 +1280,10 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     fn read_credential(&self, cred_id: &[u8]) -> Result<Option<Credential>> {
         debug!("Reading credential by ID");
 
+        // Each question to a store that is down can take until its timeout, or ask the user again.
+        if lock_unread(&self.unread).store_is_down() {
+            return Err(soft_fido2::Error::Other);
+        }
         let mut storage = lock_shared_storage(&self.storage);
 
         match storage.read(cred_id) {
@@ -978,10 +1294,26 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             }
             Err(soft_fido2::Error::DoesNotExist) => {
                 debug!("Credential not found");
+                let mut unread = lock_unread(&self.unread);
+                if let Some(site) = &unread.site
+                    && is_unlisted(&mut *storage, site)
+                {
+                    unread.note_status(StatusCode::Other);
+                }
                 Ok(None)
             }
             Err(e) => {
+                let mut unread = lock_unread(&self.unread);
+                if e == CANNOT_OPEN
+                    && unread.kind == RequestKind::Deletion
+                    && let Some(rp_id) = site_of(&*storage, cred_id)
+                {
+                    unread.unopened = Some(rp_id.clone());
+                    // soft-fido2 only takes the site from it, to check the authorization.
+                    return Ok(Some(unopened(cred_id, rp_id)));
+                }
                 error!("Storage error reading credential: {:?}", e);
+                unread.note(&*storage, cred_id, &e);
                 Err(e)
             }
         }
@@ -990,6 +1322,10 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     fn delete_credential(&self, cred_id: &[u8]) -> Result<()> {
         info!("Removing credential");
 
+        let unopened = lock_unread(&self.unread).unopened.clone();
+        if let Some(rp_id) = unopened {
+            return self.delete_unopened(cred_id, &rp_id);
+        }
         let mut storage = lock_shared_storage(&self.storage);
 
         storage.delete(cred_id)?;
@@ -1010,24 +1346,31 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
         let filter = CredentialFilter::ByRp(rp_id.to_string());
 
         let mut credentials = Vec::new();
-
-        match storage.read_first(filter) {
-            Ok(first_cred) => {
-                debug!("Found first credential");
-                credentials.push(first_cred);
-
-                while let Ok(cred) = storage.read_next() {
-                    debug!("Found additional credential");
-                    credentials.push(cred);
-                }
-            }
-            Err(_) => {
-                debug!("No credentials returned for requested RP");
-            }
-        }
-
-        for cred in &mut credentials {
-            self.raise_counter(cred);
+        let unreadable = for_each_readable(&mut *storage, filter, |mut credential| {
+            self.raise_counter(&mut credential);
+            credentials.push(credential);
+            ControlFlow::Continue(())
+        })
+        .or_else(|e| {
+            error!("Storage error listing credentials: {e:?}");
+            let mut unread = lock_unread(&self.unread);
+            unread.note_status(StatusCode::Other);
+            // The PIN is gone already, so the credentials of the other sites have to go too.
+            let goes_on = unread.kind == RequestKind::Reset && is_unlisted(&mut *storage, rp_id);
+            goes_on.then_some(0).ok_or(e)
+        })?;
+        if unreadable > 0 {
+            warn!("{unreadable} credentials of the requested RP cannot be opened");
+            let read = credentials.iter().map(|credential| credential.id.clone());
+            let unopened = passed_over(&*storage, &read.collect()).unwrap_or_default();
+            let mut unread = lock_unread(&self.unread);
+            unread.note_status(StatusCode::IntegrityFailure);
+            unread.ids = unopened
+                .into_iter()
+                .filter(|(site, _)| site == rp_id)
+                .map(|(_, id)| id)
+                .collect();
+            unread.keep = unread.ids.iter().find_map(|id| storage.reason_to_keep(id));
         }
 
         info!("Total credentials found: {}", credentials.len());
@@ -1120,6 +1463,11 @@ pub struct AuthenticatorService<
     build: BuildAuthenticator<S, P, K>,
     /// What `authenticator` has of the stored PIN state.
     held_pin_state: Arc<Mutex<HeldPinState>>,
+    /// What `authenticator` could not read for the request in progress.
+    unread: Arc<Mutex<UnreadCredentials>>,
+    probed: Option<Probed>,
+    /// See [`Self::cancelled`].
+    cancelled: Arc<AtomicBool>,
     /// The user was told that the PIN state cannot be read, and it has not been readable since.
     pin_problem_shown: bool,
     /// The user was told that the PIN works again only after a restart.
@@ -1143,7 +1491,7 @@ pub struct AuthenticatorService<
     /// PIN storage for checking whether a PIN is configured
     pin_storage: Option<Arc<Mutex<P>>>,
     /// The questions asked of the user; shared with the callbacks.
-    prompts: PromptHandle,
+    asking: Asking,
     /// Seconds the lowering consent prompt waits before it counts as denied.
     notification_timeout: u32,
 }
@@ -1169,8 +1517,9 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         pin_storage: Option<Arc<Mutex<P>>>,
         security_config: SecurityConfig,
         pin_config: PinConfig,
-        prompts: PromptHandle,
+        asking: Asking,
         held_pin_state: Arc<Mutex<HeldPinState>>,
+        unread: Arc<Mutex<UnreadCredentials>>,
     ) -> Result<ServiceAuthenticator<S, P, SoftwareCredentialKeyProvider>> {
         let options = AuthenticatorOptions {
             rk: true,
@@ -1230,8 +1579,9 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             pin_storage.clone(),
             security_config,
             pin_config.clone(),
-            prompts,
+            asking,
             held_pin_state.clone(),
+            unread,
         );
 
         let key_provider = SharedKeyProvider(Arc::new(SoftwareCredentialKeyProvider));
@@ -1279,13 +1629,14 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         security_config: SecurityConfig,
         pin_config: PinConfig,
     ) -> Result<Self> {
-        let prompts = desktop_prompts();
+        let asking = Asking::new(desktop_prompts());
         let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
+        let unread = Arc::<Mutex<UnreadCredentials>>::default();
         let pin_required = pin_config.enforcement == PinEnforcement::Required;
         let build: BuildAuthenticator<S, P, _> = {
             let (storage, pin_storage) = (storage.clone(), pin_storage.clone());
-            let (security_config, prompts) = (security_config.clone(), prompts.clone());
-            let held_pin_state = held_pin_state.clone();
+            let (security_config, asking) = (security_config.clone(), asking.clone());
+            let (held_pin_state, unread) = (held_pin_state.clone(), unread.clone());
             Box::new(move |always_uv| {
                 Self::build_authenticator(
                     storage.clone(),
@@ -1295,8 +1646,9 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
                         ..security_config.clone()
                     },
                     pin_config.clone(),
-                    prompts.clone(),
+                    asking.clone(),
                     held_pin_state.clone(),
+                    unread.clone(),
                 )
             })
         };
@@ -1305,6 +1657,9 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             authenticator: build(security_config.always_uv)?,
             build,
             held_pin_state,
+            unread,
+            probed: None,
+            cancelled: Arc::default(),
             pin_problem_shown: false,
             pin_restart_shown: false,
             pin_blocked_shown: false,
@@ -1316,7 +1671,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             credential_backup_supported: true,
             pending_backups: HashMap::new(),
             pin_storage,
-            prompts,
+            asking,
             notification_timeout: security_config.notification_timeout,
         };
         service.refresh_pin_state()?;
@@ -1331,14 +1686,16 @@ impl<
 > AuthenticatorService<S, P, K>
 {
     #[cfg(feature = "tpm")]
+    #[allow(clippy::too_many_arguments)]
     fn build_authenticator_with_key_provider(
         storage: Arc<Mutex<S>>,
         pin_storage: Option<Arc<Mutex<P>>>,
         security_config: SecurityConfig,
         pin_config: PinConfig,
         key_provider: SharedKeyProvider<K>,
-        prompts: PromptHandle,
+        asking: Asking,
         held_pin_state: Arc<Mutex<HeldPinState>>,
+        unread: Arc<Mutex<UnreadCredentials>>,
     ) -> Result<ServiceAuthenticator<S, P, K>> {
         let options = AuthenticatorOptions {
             rk: true,
@@ -1389,8 +1746,9 @@ impl<
             pin_storage.clone(),
             security_config,
             pin_config.clone(),
-            prompts,
+            asking,
             held_pin_state.clone(),
+            unread,
         );
 
         let authenticator = if let Some(ps) = pin_storage {
@@ -1441,13 +1799,14 @@ impl<
         security_config: SecurityConfig,
         pin_config: PinConfig,
     ) -> Result<Self> {
-        let prompts = desktop_prompts();
+        let asking = Asking::new(desktop_prompts());
         let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
+        let unread = Arc::<Mutex<UnreadCredentials>>::default();
         let pin_required = pin_config.enforcement == PinEnforcement::Required;
         let build: BuildAuthenticator<S, P, _> = {
             let (storage, pin_storage) = (storage.clone(), pin_storage.clone());
-            let (security_config, prompts) = (security_config.clone(), prompts.clone());
-            let held_pin_state = held_pin_state.clone();
+            let (security_config, asking) = (security_config.clone(), asking.clone());
+            let (held_pin_state, unread) = (held_pin_state.clone(), unread.clone());
             let key_provider = Arc::new(key_provider);
             Box::new(move |always_uv| {
                 Self::build_authenticator_with_key_provider(
@@ -1459,8 +1818,9 @@ impl<
                     },
                     pin_config.clone(),
                     SharedKeyProvider(key_provider.clone()),
-                    prompts.clone(),
+                    asking.clone(),
                     held_pin_state.clone(),
+                    unread.clone(),
                 )
             })
         };
@@ -1469,6 +1829,9 @@ impl<
             authenticator: build(security_config.always_uv)?,
             build,
             held_pin_state,
+            unread,
+            probed: None,
+            cancelled: Arc::default(),
             pin_problem_shown: false,
             pin_restart_shown: false,
             pin_blocked_shown: false,
@@ -1480,7 +1843,7 @@ impl<
             credential_backup_supported: false,
             pending_backups: HashMap::new(),
             pin_storage,
-            prompts,
+            asking,
             notification_timeout: security_config.notification_timeout,
         };
         service.refresh_pin_state()?;
@@ -1542,7 +1905,7 @@ impl<
              again when it can be read, without a restart"
         );
         if !std::mem::replace(&mut self.pin_problem_shown, true) {
-            lock_prompts(&self.prompts).storage_problem(
+            lock_prompts(&self.asking.prompts).storage_problem(
                 "Passless can't read its PIN state",
                 "Passkeys can't be used until it can be read, because a PIN may be set. Check that \
                  the GPG key, the TPM or the disk is available, then try again. The log has the \
@@ -1565,7 +1928,7 @@ impl<
         }
         error!("{PIN_RESTART_HINT}");
         if !std::mem::replace(&mut self.pin_restart_shown, true) {
-            lock_prompts(&self.prompts).storage_problem(
+            lock_prompts(&self.asking.prompts).storage_problem(
                 "Passless must be restarted to use the PIN",
                 PIN_RESTART_HINT,
             );
@@ -1590,7 +1953,7 @@ impl<
         }
         error!("The PIN state can't be saved, so no PIN is accepted. {blocked}");
         if !std::mem::replace(&mut self.pin_blocked_shown, true) {
-            lock_prompts(&self.prompts).storage_problem(
+            lock_prompts(&self.asking.prompts).storage_problem(
                 "The PIN can't be used",
                 &format!("{blocked}\nThen try again."),
             );
@@ -1711,8 +2074,9 @@ impl<
                             response.push(StatusCode::NoCredentials as u8);
                             return;
                         }
-                        Err(_) => {
-                            response.push(StatusCode::Other as u8);
+                        Err(e) => {
+                            let status = unreadable_status(&*storage, &credential_id, &e);
+                            response.push(status as u8);
                             return;
                         }
                     }
@@ -1809,7 +2173,10 @@ impl<
                     Err(soft_fido2::Error::DoesNotExist) => {
                         response.push(StatusCode::NoCredentials as u8)
                     }
-                    Err(_) => response.push(StatusCode::Other as u8),
+                    Err(e) => {
+                        let storage = lock_shared_storage(&self.storage);
+                        response.push(unreadable_status(&*storage, &credential_id, &e) as u8);
+                    }
                 }
             }
             _ => response.push(StatusCode::InvalidSubcommand as u8),
@@ -1916,7 +2283,7 @@ impl<
     /// `alwaysUv`. With a PIN set, built-in UV is unavailable, so the platform is asked for a
     /// pinUvAuthToken instead (OpenSSH then prompts for the PIN and retries).
     fn protected_credential_uv(&self, params: &[u8]) -> ProtectedCredentialUv {
-        if self.always_uv {
+        if self.always_uv || lock_unread(&self.unread).store_is_down() {
             return ProtectedCredentialUv::AsAnswered;
         }
         let Some(view) = GetAssertionUvView::without_uv(params) else {
@@ -2086,7 +2453,7 @@ impl<
             return Ok(());
         }
 
-        let mut prompts = lock_prompts(&self.prompts);
+        let mut prompts = lock_prompts(&self.asking.prompts);
         match prompts.interaction_is_automatic() {
             Ok(false) => {}
             Ok(true) => {
@@ -2101,11 +2468,7 @@ impl<
                 return Err(StatusCode::Other);
             }
         }
-        match prompts.confirm_credential_protection_lowering(
-            &summary,
-            &body,
-            self.notification_timeout,
-        ) {
+        match prompts.confirm_credential_change(&summary, &body, self.notification_timeout) {
             Ok(NotificationResult::Accepted) => {
                 info!("Lowering credential protection confirmed by the user");
                 Ok(())
@@ -2126,6 +2489,8 @@ impl<
 
     /// Process a CTAP request and generate a response
     pub fn handle(&mut self, request: &[u8], response_buffer: &mut Vec<u8>) -> Result<()> {
+        let command = request.first().copied().unwrap_or_default();
+        self.asking.command.store(command, Ordering::Relaxed);
         let result = self.handle_request(request, response_buffer);
         // soft-fido2 reports a CTAP error as a one-byte status response, not as an `Err`, so
         // inspect what is actually answered, whichever handler answered it.
@@ -2147,6 +2512,12 @@ impl<
         }
         self.pin_problem_shown = false;
 
+        if request.first() == Some(&CMD_CLIENT_PIN)
+            && let Err(status) = self.confirm_first_pin(&request[1..])
+        {
+            *response_buffer = vec![status as u8];
+            return Ok(());
+        }
         if request.first() == Some(&CMD_PASSLESS_BACKUP) {
             self.handle_backup_command(&request[1..], response_buffer);
             return Ok(());
@@ -2244,13 +2615,151 @@ impl<
             return Ok(());
         }
 
+        let mut unread = UnreadCredentials::during(request);
+        if unread.kind != RequestKind::Other {
+            // So that a site that can be listed again is read.
+            lock_shared_storage(&self.storage).unlisted_sites();
+        }
+        let mut probed = None;
+        if unread.site.is_some() && unread.kind != RequestKind::Lookup {
+            probed = self.probed.take();
+            probed = probed.filter(|probed| probed.at.elapsed() < Probed::COUNTS);
+        }
+        let mut probed = probed.map(|probed| probed.unread);
+        if unread.kind == RequestKind::Registration
+            && let Some(probed) = probed.take()
+        {
+            if probed.site == unread.site {
+                (unread.problem, unread.ids) = (probed.problem, probed.ids);
+                unread.keep = probed.keep;
+            } else {
+                // The request is for a touch. It must not wait for the user to close this.
+                let (title, reason) = Self::unread_message(&probed);
+                lock_prompts(&self.asking.prompts).storage_problem(&title, &reason);
+            }
+        }
+        *lock_unread(&self.unread) = unread;
         let result = if request.first() == Some(&CTAP_GET_ASSERTION) {
             self.handle_get_assertion(request, response_buffer)
         } else {
             self.authenticator.handle(request, response_buffer)
         };
+        let mut unread = std::mem::take(&mut *lock_unread(&self.unread));
         result?;
+        let corrected = unread.corrected(response_buffer);
+        if let Some(status) = corrected {
+            *response_buffer = vec![status as u8];
+        }
+        match unread.kind {
+            RequestKind::Probe => {
+                // The IDs of one list can come in several requests.
+                if let Some(before) = probed.filter(|probed| probed.site == unread.site) {
+                    if let Some(problem) = before.problem {
+                        unread.note_status(problem);
+                    }
+                    unread.ids.extend(before.ids);
+                    unread.keep = unread.keep.or(before.keep);
+                }
+                self.probed = unread.problem.is_some().then(|| Probed {
+                    unread,
+                    at: Instant::now(),
+                });
+            }
+            RequestKind::Registration | RequestKind::SignIn if corrected.is_some() => {
+                let (title, reason) = Self::unread_message(&unread);
+                let mut prompts = lock_prompts(&self.asking.prompts);
+                if unread.chosen {
+                    prompts.storage_problem(&title, &reason);
+                    return Ok(());
+                }
+                // As a hardware key waits for a touch before it tells that it has no passkey: the
+                // answer ends the request, and meanwhile the user can take another key.
+                let cancelled = || self.cancelled.load(Ordering::Relaxed);
+                let limit = self.notification_timeout;
+                prompts.refusal(&title, &reason, limit, &|| !cancelled());
+                if cancelled() {
+                    *response_buffer = vec![StatusCode::KeepaliveCancel as u8];
+                }
+            }
+            _ => {}
+        }
         Ok(())
+    }
+
+    /// To set when the client cancels the request that is handled, and to clear before the next one.
+    pub fn cancelled(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    /// Why there is no sign-in or no new passkey, for the user: the browser does not tell it.
+    fn unread_message(unread: &UnreadCredentials) -> (String, String) {
+        let site = display_rp_id(unread.site.as_deref().unwrap_or_default());
+        let title = match unread.kind {
+            RequestKind::Registration => format!("Passkey for {site} not saved"),
+            _ => format!("No sign-in to {site}"),
+        };
+        let reason = match unread.ids.first() {
+            Some(_) if !unread.store_is_down() && unread.keep.is_some() => {
+                kept_message(&site, unread.keep.unwrap_or_default())
+            }
+            Some(id) if !unread.store_is_down() => format!(
+                "You have a passkey for {site}, but it cannot be opened: it is damaged, or encrypted with \
+                 a key that Passless does not have. If you cannot get the key back, delete it and \
+                 register again: passless client delete {}",
+                bytes_to_hex(id)
+            ),
+            _ => format!(
+                "The passkey store cannot be read, so Passless cannot tell which passkeys you have for \
+                 {site}. Its log tells why."
+            ),
+        };
+        (title, reason)
+    }
+
+    /// Ask before the first PIN is set, whatever the settings: from then on it answers in place of a
+    /// click. Changing a PIN needs the old one, so that is not asked.
+    ///
+    /// `NotAllowed` says that the question could not be shown.
+    fn confirm_first_pin(&self, params: &[u8]) -> core::result::Result<(), StatusCode> {
+        // soft-fido2 reads the subcommand in the same way, and refuses what cannot be read.
+        let subcommand = soft_fido2_ctap::cbor::MapParser::from_bytes(params)
+            .and_then(|parser| parser.get::<u8>(CLIENT_PIN_SUBCOMMAND));
+        if subcommand != Ok(CLIENT_PIN_SET) || self.pin_is_the_only_consent()? {
+            return Ok(());
+        }
+
+        let mut prompts = lock_prompts(&self.asking.prompts);
+        let answer = match prompts.interaction_is_automatic() {
+            Ok(true) => {
+                warn!(
+                    "Setting the first PIN without a question (PASSLESS_INTERACTION_MODE=automatic)"
+                );
+                return Ok(());
+            }
+            Ok(false) => prompts.confirm_credential_change(
+                FIRST_PIN_TITLE,
+                FIRST_PIN_QUESTION,
+                self.notification_timeout,
+            ),
+            Err(error) => Err(error),
+        };
+        match answer {
+            _ if self.cancelled.load(Ordering::Relaxed) => {
+                warn!("The PIN was not set: the client cancelled");
+                Err(StatusCode::KeepaliveCancel)
+            }
+            Ok(NotificationResult::Accepted) => Ok(()),
+            Ok(NotificationResult::Denied | NotificationResult::Dismissed) => {
+                warn!("The PIN was not set: denied, closed or timed out");
+                Err(StatusCode::OperationDenied)
+            }
+            Err(error) => {
+                error!(
+                    "The PIN was not set, because Passless could not ask: {error}. {FIRST_PIN_HINT}"
+                );
+                Err(StatusCode::NotAllowed)
+            }
+        }
     }
 
     pub fn pin_storage_handle(&self) -> Option<Arc<Mutex<P>>> {
@@ -2269,10 +2778,10 @@ impl<
             )
         };
         if let Some((title, body)) = insecure_dirs_startup_message(&insecure) {
-            lock_prompts(&self.prompts).storage_problem(&title, &body);
+            lock_prompts(&self.asking.prompts).storage_problem(&title, &body);
         }
         if let Some(blocked) = blocked {
-            lock_prompts(&self.prompts).storage_problem(STORE_BLOCKED_TITLE, &blocked);
+            lock_prompts(&self.asking.prompts).storage_problem(STORE_BLOCKED_TITLE, &blocked);
         }
     }
 
@@ -2285,7 +2794,7 @@ impl<
     /// Replace the questions asked of the user (tests).
     #[cfg(test)]
     pub fn set_prompts(&self, prompts: impl crate::human_prompts::HumanPrompts + 'static) {
-        *lock_prompts(&self.prompts) = Box::new(prompts);
+        *lock_prompts(&self.asking.prompts) = Box::new(prompts);
     }
 
     /// Register a custom CTAP command handler
@@ -2307,7 +2816,8 @@ mod pin_state_tests {
 
     use crate::human_prompts::HumanPrompts;
     use crate::pin_storage::LocalPinStorage;
-    use crate::storage::LocalStorageAdapter;
+    use crate::storage::tests::{BOTH_ORDERS, Damaged};
+    use crate::storage::{LocalStorageAdapter, OtherCopies};
 
     use soft_fido2_ctap::SecPinHash;
 
@@ -2326,14 +2836,24 @@ mod pin_state_tests {
     const RESET_UV_RETRIES: &[u8] = &[CMD_PASSLESS_RESET_UV_RETRIES, 0xa1, 0x01, 0x01];
     const RESET: &[u8] = &[0x07];
     const REFUSED: &[u8] = &[StatusCode::Other as u8];
+    const DENIED: &[u8] = &[StatusCode::OperationDenied as u8];
 
     type Service<P = LocalPinStorage> = AuthenticatorService<LocalStorageAdapter, P>;
+
+    type Meanwhile = Box<dyn Fn() + Send>;
 
     /// Accepts everything, and counts what it was asked and told.
     #[derive(Clone, Default)]
     struct Accepting {
         asked: Arc<Mutex<usize>>,
         told: Arc<Mutex<Vec<(String, String)>>>,
+        /// What was asked before a change of a credential.
+        changes: Arc<Mutex<Vec<(String, String)>>>,
+        refuses_changes: Arc<Mutex<bool>>,
+        /// The limits of the refusals it showed.
+        refusals: Arc<Mutex<Vec<u32>>>,
+        /// What happens while a refusal is shown.
+        meanwhile: Arc<Mutex<Option<Meanwhile>>>,
     }
 
     impl HumanPrompts for Accepting {
@@ -2359,22 +2879,44 @@ mod pin_state_tests {
             Ok(NotificationResult::Accepted)
         }
 
-        fn confirm_credential_protection_lowering(
+        fn confirm_credential_change(
             &mut self,
-            _: &str,
-            _: &str,
+            summary: &str,
+            body: &str,
             _: u32,
         ) -> core::result::Result<NotificationResult, String> {
             *self.asked.lock().unwrap() += 1;
-            Ok(NotificationResult::Accepted)
+            let change = (summary.into(), body.into());
+            self.changes.lock().unwrap().push(change);
+            Ok(match *self.refuses_changes.lock().unwrap() {
+                true => NotificationResult::Dismissed,
+                false => NotificationResult::Accepted,
+            })
         }
 
+        /// Such a daemon refuses changes too.
         fn interaction_is_automatic(&self) -> core::result::Result<bool, String> {
-            Ok(false)
+            Ok(*self.refuses_changes.lock().unwrap())
         }
 
         fn storage_problem(&mut self, title: &str, body: &str) {
             self.told.lock().unwrap().push((title.into(), body.into()));
+        }
+
+        fn refusal(
+            &mut self,
+            title: &str,
+            reason: &str,
+            timeout_seconds: u32,
+            is_wanted: &dyn Fn() -> bool,
+        ) {
+            self.storage_problem(title, reason);
+            self.refusals.lock().unwrap().push(timeout_seconds);
+            assert!(is_wanted());
+            if let Some(happens) = &*self.meanwhile.lock().unwrap() {
+                happens();
+                assert!(!is_wanted());
+            }
         }
     }
 
@@ -2579,7 +3121,8 @@ mod pin_state_tests {
             )))),
             SecurityConfig::default(),
             PinConfig::default(),
-            Arc::new(Mutex::new(Box::new(prompts.clone()))),
+            Asking::new(Arc::new(Mutex::new(Box::new(prompts.clone())))),
+            Arc::default(),
             Arc::default(),
         );
 
@@ -3068,6 +3611,496 @@ mod pin_state_tests {
             params.push((7, 2.into()));
         }
         cbor_request(0x02, params)
+    }
+
+    /// A service over a store with the passkeys `ids` of the site, of which `unreadable` cannot be opened.
+    fn damaged(
+        ids: &[u8],
+        unreadable: &[u8],
+        answers: usize,
+    ) -> (AuthenticatorService<Damaged, LocalPinStorage>, Accepting) {
+        damaged_with(ids, unreadable, answers, SecurityConfig::default())
+    }
+
+    fn damaged_with(
+        ids: &[u8],
+        unreadable: &[u8],
+        answers: usize,
+        security: SecurityConfig,
+    ) -> (AuthenticatorService<Damaged, LocalPinStorage>, Accepting) {
+        let mut store = Damaged::with(ids, unreadable);
+        for credential in &mut store.stored {
+            credential.rp.id = RP_ID.into();
+        }
+        store.answers = answers;
+        let service = AuthenticatorService::with_pin_storage(
+            store,
+            None::<Arc<Mutex<LocalPinStorage>>>,
+            security,
+            PinConfig::default(),
+        )
+        .unwrap();
+        let prompts = Accepting::default();
+        service.set_prompts(prompts.clone());
+        (service, prompts)
+    }
+
+    /// `request` with a list of credential IDs, allowed or excluded.
+    fn naming(request: &[u8], key: i64, ids: &[u8]) -> Vec<u8> {
+        let ciborium::Value::Map(mut params) = ciborium::from_reader(&request[1..]).unwrap() else {
+            panic!("not a map");
+        };
+        let ids = ids.iter().map(|id| {
+            cbor_map(vec![
+                ("id", vec![*id; 4].into()),
+                ("type", "public-key".into()),
+            ])
+        });
+        params.push((key.into(), ciborium::Value::Array(ids.collect())));
+        params.sort_by_key(|(key, _)| key.as_integer().map(i128::from));
+        let mut changed = vec![request[0]];
+        ciborium::into_writer(&ciborium::Value::Map(params), &mut changed).unwrap();
+        changed
+    }
+
+    const ALLOWED: i64 = 3;
+    const EXCLUDED: i64 = 5;
+
+    #[test]
+    fn a_sign_in_goes_past_a_passkey_that_cannot_be_opened() {
+        let used = |response: &[u8], id: u8| {
+            assert_eq!(response[0], 0x00, "{response:02x?}");
+            assert!(
+                response
+                    .windows(5)
+                    .any(|part| part == [0x44, id, id, id, id])
+            );
+        };
+        let any = sign_in(false, None);
+        let told = |prompts: &Accepting| std::mem::take(&mut *prompts.told.lock().unwrap());
+        for ids in BOTH_ORDERS {
+            let (mut service, prompts) = damaged(ids, &[1], usize::MAX);
+            used(&answer(&mut service, &any), 2);
+            used(&answer(&mut service, &naming(&any, ALLOWED, &[1, 2])), 2);
+            used(&answer(&mut service, &naming(&any, ALLOWED, &[2, 1])), 2);
+
+            assert!(told(&prompts).is_empty());
+
+            // Named by its ID: no other one is used, and it is not "no passkey".
+            let delete = |id: &str| format!("passless client delete {id}");
+            for sees in [&[1][..], &[1, 9], &[9, 1]] {
+                let one = naming(&any, ALLOWED, sees);
+                assert_eq!(answer(&mut service, &one), DENIED);
+                let told = told(&prompts);
+                assert_eq!(told.len(), 1);
+                assert_eq!(told[0].0, format!("No sign-in to {RP_ID}"));
+                assert!(told[0].1.contains(&delete("01010101")), "{told:?}");
+            }
+            let (mut service, prompts) = damaged(ids, &[1, 2], usize::MAX);
+            assert_eq!(answer(&mut service, &any), DENIED);
+            let told = told(&prompts);
+            assert!(told[0].1.contains("passless client delete 0"), "{told:?}");
+
+            let missing = [StatusCode::NoCredentials as u8];
+            let unknown = naming(&any, ALLOWED, &[3]);
+            assert_eq!(answer(&mut service, &unknown), missing);
+        }
+        let (mut service, _) = damaged(&[], &[], usize::MAX);
+        let missing = [StatusCode::NoCredentials as u8];
+        assert_eq!(answer(&mut service, &any), missing);
+        for answers in [0, 1] {
+            let (mut service, prompts) = damaged(&[1, 2], &[], answers);
+            assert_eq!(answer(&mut service, &any), DENIED);
+            let told = told(&prompts);
+            assert!(told[0].1.contains("store cannot be read"), "{told:?}");
+        }
+    }
+
+    /// The answer ends the request for the user's other security keys too.
+    #[test]
+    fn a_refusal_waits_for_the_user_and_for_a_cancel() {
+        let without_uv = || SecurityConfig {
+            always_uv: false,
+            ..SecurityConfig::default()
+        };
+        let damaged_one = naming(&sign_in(false, None), ALLOWED, &[1]);
+        for (unreadable, answers) in [(&[1][..], usize::MAX), (&[][..], 0)] {
+            let (mut service, prompts) = damaged_with(&[1, 2], unreadable, answers, without_uv());
+            assert_eq!(answer(&mut service, &damaged_one), DENIED);
+            let limit = without_uv().notification_timeout;
+            assert_eq!(*prompts.refusals.lock().unwrap(), [limit]);
+            assert_eq!(*prompts.asked.lock().unwrap(), 0);
+
+            let cancelled = service.cancelled();
+            let (cancels, store) = (Arc::clone(&cancelled), service.storage.clone());
+            let cancel: Meanwhile = Box::new(move || {
+                assert!(store.try_lock().is_ok(), "the store is free meanwhile");
+                cancels.store(true, Ordering::Relaxed);
+            });
+            *prompts.meanwhile.lock().unwrap() = Some(cancel);
+            let is_cancelled = [StatusCode::KeepaliveCancel as u8];
+            assert_eq!(answer(&mut service, &damaged_one), is_cancelled);
+            assert_eq!(prompts.refusals.lock().unwrap().len(), 2);
+        }
+
+        // Another passkey is used without it.
+        let (mut service, prompts) = damaged_with(&[1, 2], &[1], usize::MAX, without_uv());
+        let other = naming(&sign_in(false, None), ALLOWED, &[2]);
+        assert_eq!(answer(&mut service, &other)[0], 0);
+        assert!(prompts.refusals.lock().unwrap().is_empty());
+    }
+
+    /// They chose this authenticator then, and have nothing more to answer.
+    #[test]
+    fn a_user_who_was_asked_is_not_asked_to_close_a_refusal() {
+        let excluded = [StatusCode::CredentialExcluded as u8];
+        for always_uv in [true, false] {
+            let requests = [
+                (naming(&register(), EXCLUDED, &[1]), &excluded[..]),
+                (naming(&sign_in(false, None), ALLOWED, &[1]), DENIED),
+            ];
+            // Without verification, a sign-in without a passkey asks nothing.
+            for (request, refused) in requests.into_iter().take(1 + usize::from(always_uv)) {
+                let security = SecurityConfig {
+                    always_uv,
+                    ..SecurityConfig::default()
+                };
+                let (mut service, prompts) = damaged_with(&[1, 2], &[1], usize::MAX, security);
+                assert_eq!(answer(&mut service, &request), refused);
+                assert_eq!(*prompts.asked.lock().unwrap(), 1);
+                assert_eq!(prompts.told.lock().unwrap().len(), 1);
+                assert!(prompts.refusals.lock().unwrap().is_empty());
+            }
+        }
+
+        // They entered the PIN, or accepted the verification, for a token before the request.
+        for way in [platform::Way::Pin("1234"), platform::Way::BuiltInUv] {
+            for always_uv in [true, false] {
+                let security = SecurityConfig {
+                    always_uv,
+                    ..SecurityConfig::default()
+                };
+                let (mut service, prompts) = damaged_with(&[1, 2], &[1], usize::MAX, security);
+                if let platform::Way::Pin(pin) = way {
+                    assert_eq!(platform::set_pin(&mut service, pin), 0x00);
+                }
+                let token = platform::token(&mut service, 2, way, 0x02, Some(RP_ID)).unwrap();
+                let request = naming(&sign_in(false, Some(token)), ALLOWED, &[1]);
+                assert_eq!(answer(&mut service, &request), DENIED);
+                assert_eq!(prompts.told.lock().unwrap().len(), 1);
+                assert!(prompts.refusals.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    /// Browsers ask so for the credentials of a list, and ssh-keygen without one, before the request that
+    /// asks the user.
+    #[test]
+    fn a_silent_request_shows_nothing_and_does_not_wait() {
+        let silent = |verify: bool| {
+            let mut options = vec![("up", false.into())];
+            if verify {
+                options.push(("uv", true.into()));
+            }
+            let params = vec![(1, RP_ID.into()), (2, vec![1u8; 32].into())];
+            let options = (5, cbor_map(options));
+            cbor_request(0x02, [params, vec![options]].concat())
+        };
+        for ids in BOTH_ORDERS {
+            // One that cannot be opened, all, and a store that is down.
+            for (unreadable, answers) in [
+                (&[1][..], usize::MAX),
+                (&[1, 2][..], usize::MAX),
+                (&[][..], 0),
+            ] {
+                for verify in [false, true] {
+                    let lookup = silent(verify);
+                    let named = [&[1][..], &[9], &[1, 9], &[1, 2]];
+                    let named = named.map(|ids| naming(&lookup, ALLOWED, ids));
+                    for request in std::iter::once(lookup).chain(named) {
+                        let (mut service, prompts) = damaged(ids, unreadable, answers);
+                        answer(&mut service, &request);
+                        assert!(prompts.told.lock().unwrap().is_empty(), "{request:02x?}");
+                        assert!(prompts.refusals.lock().unwrap().is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each question can take until the timeout of the store.
+    #[test]
+    fn a_store_that_is_down_is_asked_once() {
+        let down = |request: Vec<u8>| {
+            let (mut service, _) = damaged(&[1, 2], &[], 0);
+            assert_eq!(answer(&mut service, &request), DENIED);
+            let reads = Arc::clone(&lock_shared_storage(&service.storage).reads);
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        };
+        down(naming(&sign_in(false, None), ALLOWED, &[1, 2, 3, 4]));
+        down(naming(&register(), EXCLUDED, &[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn a_site_that_cannot_be_listed_does_not_look_free() {
+        for (unlisted, closed) in [(RP_ID, true), ("other.example", false)] {
+            for request in [
+                naming(&sign_in(false, None), ALLOWED, &[9]),
+                sign_in(false, None),
+                naming(&register(), EXCLUDED, &[9]),
+            ] {
+                let (mut service, _) = damaged(&[], &[], usize::MAX);
+                lock_shared_storage(&service.storage).unlisted = vec![unlisted.into()];
+                let response = answer(&mut service, &request);
+                assert_eq!(response == DENIED, closed, "{response:02x?}");
+            }
+        }
+    }
+
+    /// Firefox asks for each excluded passkey with a silent sign-in, and registers without a list.
+    #[test]
+    fn a_probe_that_reads_nothing_counts_for_the_request_after_it() {
+        let probe = |site: &str, ids: &[u8]| {
+            let options = cbor_map(vec![("up", false.into())]);
+            let params = vec![(1, site.into()), (2, vec![1u8; 32].into()), (5, options)];
+            naming(&cbor_request(0x02, params), ALLOWED, ids)
+        };
+        let registers = |service: &mut AuthenticatorService<Damaged, LocalPinStorage>| {
+            let before = lock_shared_storage(&service.storage).count_credentials();
+            let response = answer(service, &register());
+            let after = lock_shared_storage(&service.storage).count_credentials();
+            assert_eq!(after > before, response[0] == 0, "{response:02x?}");
+            response
+        };
+        let cannot_open = [StatusCode::IntegrityFailure as u8];
+        let excluded = [StatusCode::CredentialExcluded as u8];
+        let missing = [StatusCode::NoCredentials as u8];
+        for ids in BOTH_ORDERS {
+            let (mut service, prompts) = damaged(ids, &[1], usize::MAX);
+            assert_eq!(answer(&mut service, &probe(RP_ID, &[1])), cannot_open);
+            // The rest of the list, and what comes between the two.
+            assert_eq!(answer(&mut service, &probe(RP_ID, &[9])), missing);
+            assert_eq!(answer(&mut service, GET_INFO)[0], 0);
+            assert!(prompts.told.lock().unwrap().is_empty());
+            assert_eq!(registers(&mut service), excluded);
+            assert_eq!(prompts.told.lock().unwrap().len(), 1);
+            // It counts once.
+            assert_eq!(registers(&mut service)[0], 0);
+
+            // Not for another site, nor after a sign-in, nor after a while.
+            answer(&mut service, &probe(RP_ID, &[1]));
+            answer(&mut service, &probe("other.example", &[9]));
+            assert_eq!(registers(&mut service)[0], 0);
+            answer(&mut service, &probe(RP_ID, &[1]));
+            assert_eq!(answer(&mut service, &sign_in(false, None))[0], 0);
+            assert_eq!(registers(&mut service)[0], 0);
+            answer(&mut service, &probe(RP_ID, &[1]));
+            service.probed.as_mut().unwrap().at -= Probed::COUNTS;
+            assert_eq!(registers(&mut service)[0], 0);
+            assert_eq!(prompts.told.lock().unwrap().len(), 1);
+        }
+
+        let (mut service, prompts) = damaged(&[1, 2], &[], 0);
+        assert_eq!(answer(&mut service, &probe(RP_ID, &[1])), REFUSED);
+        assert_eq!(registers(&mut service), DENIED);
+        assert_eq!(prompts.told.lock().unwrap().len(), 1);
+
+        // After a sign-in that found nothing it asks for a touch, with a registration for its own site.
+        let (mut service, prompts) = damaged(&[1, 2], &[1], usize::MAX);
+        lock_shared_storage(&service.storage).stored[0].rp.id = "login.example".into();
+        answer(&mut service, &probe("login.example", &[1]));
+        assert_eq!(registers(&mut service)[0], 0);
+        let told = prompts.told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].0, "No sign-in to login.example");
+        assert!(prompts.refusals.lock().unwrap().is_empty());
+    }
+
+    /// ssh-keygen asks so for a key of the same user, before it makes one that stays on the authenticator.
+    #[test]
+    fn a_silent_question_without_names_does_not_block_a_registration() {
+        let options = cbor_map(vec![("up", false.into())]);
+        let params = vec![(1, RP_ID.into()), (2, vec![1u8; 32].into()), (5, options)];
+        let lookup = cbor_request(0x02, params);
+        let missing = [StatusCode::NoCredentials as u8];
+        for ids in BOTH_ORDERS {
+            let (mut service, _) = damaged(ids, &[1], usize::MAX);
+            assert_eq!(answer(&mut service, &lookup)[0], 0);
+            assert_eq!(answer(&mut service, &register())[0], 0);
+
+            let (mut service, _) = damaged(ids, &[1, 2], usize::MAX);
+            assert_eq!(answer(&mut service, &lookup), missing);
+            assert_eq!(answer(&mut service, &register())[0], 0);
+
+            // What a probe with names found still counts.
+            let (mut service, _) = damaged(ids, &[1], usize::MAX);
+            answer(&mut service, &naming(&lookup, ALLOWED, &[1]));
+            answer(&mut service, &lookup);
+            let excluded = [StatusCode::CredentialExcluded as u8];
+            assert_eq!(answer(&mut service, &register()), excluded);
+        }
+        let (mut service, _) = damaged(&[1, 2], &[], 0);
+        assert_eq!(answer(&mut service, &lookup), REFUSED);
+    }
+
+    /// soft-fido2 removes the PIN first, so the reset cannot stop there.
+    #[test]
+    fn a_reset_goes_past_a_site_that_cannot_be_listed() {
+        let (mut service, _) = damaged(&[1, 2], &[], usize::MAX);
+        lock_shared_storage(&service.storage).unlisted = vec!["a.example".into()];
+        assert_eq!(answer(&mut service, RESET), REFUSED);
+        assert_eq!(lock_shared_storage(&service.storage).count_credentials(), 0);
+    }
+
+    /// To delete the credential `id`, by the credential management of CTAP.
+    fn delete_request(id: u8, token: &[u8; 32]) -> Vec<u8> {
+        let id = cbor_map(vec![
+            ("id", vec![id; 4].into()),
+            ("type", "public-key".into()),
+        ]);
+        let params = ciborium::Value::Map(vec![(2.into(), id)]);
+        let mut signed = vec![0x06];
+        ciborium::into_writer(&params, &mut signed).unwrap();
+        let param = platform::authenticate(token, &signed);
+        let request = [(1, 6.into()), (2, params), (3, 2.into()), (4, param.into())];
+        cbor_request(0x0a, request.into())
+    }
+
+    #[test]
+    fn a_passkey_that_cannot_be_opened_can_be_deleted() {
+        const CREDENTIAL_MANAGEMENT: u8 = 0x04;
+        let delete = delete_request;
+        for ids in BOTH_ORDERS {
+            let (mut service, prompts) = damaged(ids, &[1], usize::MAX);
+            let stored = |service: &AuthenticatorService<Damaged, LocalPinStorage>| {
+                lock_shared_storage(&service.storage).count_credentials()
+            };
+            assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
+            let asked = prompts.changes.lock().unwrap().pop().unwrap();
+            assert_eq!(asked.0, FIRST_PIN_TITLE);
+
+            assert_ne!(answer(&mut service, &delete(1, &[0; 32]))[0], 0);
+            let permitted = |service: &mut _, site| {
+                platform::pin_token(service, "1234", CREDENTIAL_MANAGEMENT, site).unwrap()
+            };
+            let token = permitted(&mut service, Some("other.example"));
+            assert_ne!(answer(&mut service, &delete(1, &token))[0], 0);
+            assert!(prompts.changes.lock().unwrap().is_empty());
+            *prompts.refuses_changes.lock().unwrap() = true;
+            let token = permitted(&mut service, None);
+            assert_eq!(answer(&mut service, &delete(1, &token)), DENIED);
+            assert_eq!(stored(&service), 2);
+
+            *prompts.refuses_changes.lock().unwrap() = false;
+            let is_synced = ids[0] == 1;
+            let git = match is_synced {
+                true => GitCopies::Pushed,
+                false => GitCopies::None,
+            };
+            lock_shared_storage(&service.storage).copies = OtherCopies { is_synced, git };
+            let token = permitted(&mut service, None);
+            assert_eq!(answer(&mut service, &delete(1, &token))[0], 0);
+            assert_eq!(stored(&service), 1);
+            let asked = prompts.changes.lock().unwrap().pop().unwrap();
+            assert_eq!(asked.0, format!("Delete the passkey for {RP_ID}?"));
+            let names_copy = |text: &str| text.contains("passless sync now --confirm");
+            assert_eq!(names_copy(&asked.1), is_synced, "{asked:?}");
+            let names_git = asked
+                .1
+                .contains("Git also deletes it from your other computers");
+            assert_eq!(names_git, is_synced, "{asked:?}");
+            let told = prompts.told.lock().unwrap().clone();
+            assert_eq!(told.iter().any(|told| names_copy(&told.1)), is_synced);
+
+            // One that can be opened needs no other question, as before.
+            prompts.changes.lock().unwrap().clear();
+            let token = permitted(&mut service, None);
+            let missing = StatusCode::NoCredentials as u8;
+            assert_eq!(answer(&mut service, &delete(1, &token))[0], missing);
+        }
+
+        let (mut service, _) = damaged(&[1], &[], 0);
+        assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
+        let token = platform::pin_token(&mut service, "1234", CREDENTIAL_MANAGEMENT, None).unwrap();
+        assert_eq!(answer(&mut service, &delete(1, &token)), REFUSED);
+    }
+
+    /// It opens again with the setting it was made with.
+    #[test]
+    fn a_passkey_made_for_another_setup_is_not_offered_for_deletion() {
+        const CREDENTIAL_MANAGEMENT: u8 = 0x04;
+        const REASON: &str = "was made for the portable TPM";
+        for ids in BOTH_ORDERS {
+            let (mut service, prompts) = damaged(ids, &[1], usize::MAX);
+            lock_shared_storage(&service.storage).keep = Some(REASON);
+            assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
+            // The question before the first PIN.
+            prompts.changes.lock().unwrap().clear();
+            let told = || prompts.told.lock().unwrap().pop().unwrap();
+            let is_kept = |(_, text): (String, String)| {
+                assert!(text.contains(REASON), "{text}");
+                assert!(!text.contains("client delete"), "{text}");
+            };
+            let excluded = [StatusCode::CredentialExcluded as u8];
+            for (request, refused) in [
+                (naming(&sign_in(false, None), ALLOWED, &[1]), DENIED),
+                (naming(&register(), EXCLUDED, &[1]), &excluded[..]),
+            ] {
+                assert_eq!(answer(&mut service, &request), refused);
+                is_kept(told());
+            }
+
+            let token = platform::pin_token(&mut service, "1234", CREDENTIAL_MANAGEMENT, None);
+            let request = delete_request(1, &token.unwrap());
+            let refused = [MADE_FOR_ANOTHER_SETUP as u8];
+            assert_eq!(answer(&mut service, &request), refused);
+            assert_eq!(lock_shared_storage(&service.storage).count_credentials(), 2);
+            assert!(prompts.changes.lock().unwrap().is_empty());
+            is_kept(told());
+
+            // One that opens is deleted as before.
+            let token = platform::pin_token(&mut service, "1234", CREDENTIAL_MANAGEMENT, None);
+            let request = delete_request(2, &token.unwrap());
+            assert_eq!(answer(&mut service, &request)[0], 0);
+        }
+    }
+
+    #[test]
+    fn an_excluded_passkey_that_cannot_be_opened_keeps_the_account() {
+        let stored = |service: &AuthenticatorService<Damaged, LocalPinStorage>| {
+            lock_shared_storage(&service.storage).count_credentials()
+        };
+        for ids in BOTH_ORDERS {
+            for excluded in [&[1][..], &[1, 9], &[9, 1]] {
+                let (mut service, prompts) = damaged(ids, &[1], usize::MAX);
+                let request = naming(&register(), EXCLUDED, excluded);
+                assert_eq!(
+                    answer(&mut service, &request),
+                    [StatusCode::CredentialExcluded as u8]
+                );
+                assert_eq!(stored(&service), 2);
+                let told = prompts.told.lock().unwrap().clone();
+                assert_eq!(told.len(), 1);
+                assert!(told[0].0.contains(RP_ID), "{told:?}");
+                assert!(told[0].1.contains("cannot be opened"), "{told:?}");
+
+                // The next request does not inherit it.
+                assert_eq!(answer(&mut service, &register())[0], 0x00);
+                assert_eq!(stored(&service), 3);
+            }
+        }
+        // One of another site is not told, as if it could be opened.
+        let (mut service, _) = damaged(&[1, 2], &[1], usize::MAX);
+        lock_shared_storage(&service.storage).stored[0].rp.id = "other.example".into();
+        let request = naming(&register(), EXCLUDED, &[1]);
+        assert_eq!(answer(&mut service, &request)[0], 0x00);
+
+        let (mut service, prompts) = damaged(&[1, 2], &[], 0);
+        let request = naming(&register(), EXCLUDED, &[9]);
+        assert_eq!(answer(&mut service, &request), DENIED);
+        assert_eq!(stored(&service), 2);
+        let told = prompts.told.lock().unwrap().clone();
+        assert!(told[0].1.contains("store cannot be read"), "{told:?}");
     }
 
     /// The table in docs/PIN.md.
@@ -4800,6 +5833,7 @@ cat > "$output"
         }
 
         /// How the platform asks for the token.
+        #[derive(Clone, Copy)]
         pub enum Way<'a> {
             /// getPinUvAuthTokenUsingPinWithPermissions (0x09).
             Pin(&'a str),
@@ -4954,6 +5988,8 @@ cat > "$output"
     #[derive(Default)]
     struct PromptLog {
         verifications: usize,
+        /// The operation that every verification prompt named.
+        operations: Vec<String>,
         presences: usize,
         /// `(summary, body)` of every lowering consent question.
         lowerings: Vec<(String, String)>,
@@ -4997,16 +6033,18 @@ cat > "$output"
 
         fn user_verification(
             &mut self,
-            _: &str,
+            operation: &str,
             _: Option<&str>,
             _: Option<&str>,
             _: u32,
         ) -> core::result::Result<NotificationResult, String> {
-            self.log.lock().unwrap().verifications += 1;
+            let mut log = self.log.lock().unwrap();
+            log.verifications += 1;
+            log.operations.push(operation.to_string());
             Ok(self.verification)
         }
 
-        fn confirm_credential_protection_lowering(
+        fn confirm_credential_change(
             &mut self,
             summary: &str,
             body: &str,
@@ -5633,6 +6671,476 @@ cat > "$output"
         assert_eq!(stored_level(&service, &credential.id), Some(1));
     }
 
+    /// What `always_uv`, `user_verification_registration` and `user_verification_authentication`
+    /// change, and what they must not.
+    mod verification_settings {
+        use super::*;
+
+        use crate::credential_protection::test_support::test_credential;
+
+        use ciborium::{Value, cbor};
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::AtomicBool;
+
+        /// The name of a site makes no difference.
+        const SITES: [&str; 2] = ["example.com", "registration.example"];
+        const HASH: [u8; 32] = [0x5a; 32];
+
+        #[derive(Clone, Copy, Debug)]
+        struct Settings {
+            registration: bool,
+            sign_in: bool,
+            always_uv: bool,
+            pin: bool,
+        }
+
+        impl Settings {
+            fn all() -> impl Iterator<Item = Self> {
+                (0..16u8).map(|case| {
+                    let [registration, sign_in, always_uv, pin] =
+                        [1, 2, 4, 8].map(|bit| case & bit != 0);
+                    Self {
+                        registration,
+                        sign_in,
+                        always_uv,
+                        pin,
+                    }
+                })
+            }
+        }
+
+        struct Human {
+            service: AuthenticatorService<LocalStorageAdapter, TestPinStorage>,
+            log: Arc<Mutex<PromptLog>>,
+            pin: bool,
+            _dir: tempfile::TempDir,
+        }
+
+        impl Human {
+            fn new(passkey: &Credential, settings: Settings) -> Self {
+                let (service, dir) = cred_protect_service_with(
+                    std::slice::from_ref(passkey),
+                    settings.pin,
+                    SecurityConfig {
+                        always_uv: settings.always_uv,
+                        user_verification_registration: settings.registration,
+                        user_verification_authentication: settings.sign_in,
+                        enable_credential_backup: true,
+                        ..Default::default()
+                    },
+                    PinConfig::default(),
+                );
+                let (prompts, log) = ScriptedPrompts::new(Ok(NotificationResult::Accepted));
+                service.set_prompts(prompts);
+                Self {
+                    service,
+                    log,
+                    pin: settings.pin,
+                    _dir: dir,
+                }
+            }
+
+            fn send(&mut self, request: &[u8]) -> u8 {
+                let mut response = Vec::new();
+                self.service.handle(request, &mut response).expect("handle");
+                response[0]
+            }
+
+            /// With the PIN if there is one, else with a click.
+            fn token(&mut self, permission: u8, rp_id: Option<&str>) -> [u8; 32] {
+                let way = if self.pin {
+                    platform::Way::Pin(platform::PIN)
+                } else {
+                    platform::Way::BuiltInUv
+                };
+                platform::token(&mut self.service, 2, way, permission, rp_id).expect("token")
+            }
+
+            /// Presence and verification prompts since the last call.
+            fn asked(&self) -> (usize, usize) {
+                let log = std::mem::take(&mut *self.log.lock().unwrap());
+                (log.presences, log.verifications + log.lowerings.len())
+            }
+
+            fn has(&self, passkey: &Credential) -> bool {
+                stored(&self.service).contains(&passkey.id)
+            }
+        }
+
+        fn stored(
+            service: &AuthenticatorService<LocalStorageAdapter, TestPinStorage>,
+        ) -> Vec<Vec<u8>> {
+            let storage = lock_shared_storage(&service.storage);
+            let all = storage.indexed_credentials().expect("index");
+            all.into_iter().map(|(_, id)| id).collect()
+        }
+
+        fn command(code: u8, params: Vec<(i64, Value)>) -> Vec<u8> {
+            let params = params.into_iter().map(|(k, v)| (Value::from(k), v));
+            let mut request = vec![code];
+            ciborium::into_writer(&Value::Map(params.collect()), &mut request).unwrap();
+            request
+        }
+
+        /// `params` with the pinUvAuthParam of `token` over `data` at key `at`, and its protocol.
+        fn authorized_by(
+            token: &[u8; 32],
+            data: &[u8],
+            [param_at, protocol_at]: [i64; 2],
+            mut params: Vec<(i64, Value)>,
+        ) -> Vec<(i64, Value)> {
+            let param = platform::authenticate(token, data);
+            params.push((param_at, Value::Bytes(param)));
+            params.push((protocol_at, Value::from(2)));
+            params.sort_by_key(|(key, _)| *key);
+            params
+        }
+
+        fn descriptor(passkey: &Credential) -> Value {
+            let id = Value::Bytes(passkey.id.clone());
+            cbor!({ "id" => id, "type" => "public-key" }).unwrap()
+        }
+
+        fn registration(site: &str) -> Vec<(i64, Value)> {
+            let user = Value::Bytes(vec![0x42; 16]);
+            vec![
+                (1, Value::Bytes(HASH.to_vec())),
+                (2, cbor!({ "id" => site }).unwrap()),
+                (3, cbor!({ "id" => user, "name" => "user" }).unwrap()),
+                (4, cbor!([{ "alg" => -7, "type" => "public-key" }]).unwrap()),
+            ]
+        }
+
+        fn sign_in(site: &str, passkey: &Credential) -> Vec<(i64, Value)> {
+            vec![
+                (1, Value::from(site)),
+                (2, Value::Bytes(HASH.to_vec())),
+                (3, Value::Array(vec![descriptor(passkey)])),
+            ]
+        }
+
+        /// Where a site asks for presence only, each setting decides about its own operation and not
+        /// about the other. (A registration of a discoverable passkey always needs verification.)
+        #[test]
+        fn each_setting_decides_about_its_own_operation() {
+            let mut wrong = Vec::new();
+            for (site, settings) in SITES
+                .into_iter()
+                .flat_map(|site| Settings::all().map(move |settings| (site, settings)))
+            {
+                let passkey = test_credential(1, site, Some(1));
+                for (registering, with_token) in
+                    [(true, false), (true, true), (false, false), (false, true)]
+                {
+                    let mut human = Human::new(&passkey, settings);
+                    let operations = [
+                        (0x01, registration(site), [8, 9]),
+                        (0x02, sign_in(site, &passkey), [6, 7]),
+                    ];
+                    // The other operation before it must not matter.
+                    let (code, params, _) = operations[usize::from(registering)].clone();
+                    human.send(&command(code, params));
+                    human.asked();
+
+                    let (code, mut params, keys) = operations[usize::from(!registering)].clone();
+                    if with_token {
+                        let token = human.token(code, Some(site));
+                        params = authorized_by(&token, &HASH, keys, params);
+                    }
+                    let succeeded = human.send(&command(code, params)) == 0x00;
+                    let own_setting = if registering {
+                        settings.registration
+                    } else {
+                        settings.sign_in
+                    };
+                    let expected = match (with_token, settings.always_uv, settings.pin) {
+                        // The user was verified for the token, by the PIN or by a click.
+                        (true, _, pin) => (true, (0, usize::from(!pin))),
+                        (false, true, true) => (false, (0, 0)),
+                        (false, true, false) => (true, (0, 1)),
+                        (false, false, _) => (true, (usize::from(own_setting), 0)),
+                    };
+                    let seen = (succeeded, human.asked());
+                    if seen != expected {
+                        wrong.push(format!(
+                            "{site} registering={registering} token={with_token} {settings:?}: \
+                             {seen:?}, expected {expected:?}"
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        #[test]
+        fn a_reset_always_asks() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let mut wrong = Vec::new();
+            for settings in Settings::all() {
+                let mut human = Human::new(&passkey, settings);
+                assert_eq!(human.send(&[CMD_RESET]), 0x00, "{settings:?}");
+                assert!(!human.has(&passkey), "{settings:?}");
+                if human.asked() != (1, 0) {
+                    wrong.push(settings);
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:?}");
+        }
+
+        impl Human {
+            fn answering(
+                mut self,
+                question: core::result::Result<NotificationResult, String>,
+                automatic: core::result::Result<bool, String>,
+            ) -> Self {
+                let (mut prompts, log) = ScriptedPrompts::new(question);
+                prompts.automatic = automatic;
+                self.service.set_prompts(prompts);
+                self.log = log;
+                self
+            }
+
+            fn pin_is_set(&self) -> bool {
+                self.service.pin_configured_for_uv_reset().expect("PIN")
+            }
+        }
+
+        #[test]
+        fn the_first_pin_always_needs_a_yes() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let failed = || Err("no notification server".to_string());
+            for settings in Settings::all().filter(|settings| !settings.pin) {
+                for (question, automatic, status, asked) in [
+                    (Ok(NotificationResult::Accepted), Ok(false), 0x00, 1),
+                    (Ok(NotificationResult::Denied), Ok(false), 0x27, 1),
+                    (Ok(NotificationResult::Dismissed), Ok(false), 0x27, 1),
+                    (failed(), Ok(false), 0x30, 1),
+                    (failed(), Err("no such mode".to_string()), 0x30, 0),
+                    (failed(), Ok(true), 0x00, 0),
+                ] {
+                    let case = format!("{question:?} {automatic:?} {settings:?}");
+                    let mut human = Human::new(&passkey, settings).answering(question, automatic);
+                    assert_eq!(
+                        platform::set_pin(&mut human.service, "4321"),
+                        status,
+                        "{case}"
+                    );
+                    assert_eq!(human.asked(), (0, asked), "{case}");
+                    assert_eq!(human.pin_is_set(), status == 0x00, "{case}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_pin_that_is_set_is_not_asked_about() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            for settings in Settings::all().filter(|settings| settings.pin) {
+                let mut human = Human::new(&passkey, settings);
+                assert_ne!(platform::set_pin(&mut human.service, "4321"), 0x00);
+                assert_eq!(human.asked(), (0, 0), "{settings:?}");
+                human.token(CM_PERMISSION, None);
+            }
+        }
+
+        #[test]
+        fn a_yes_after_a_cancel_sets_no_pin() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let settings = Settings::all().next().expect("settings");
+            let mut human = Human::new(&passkey, settings);
+            let cancelled = human.service.cancelled();
+            cancelled.store(true, Ordering::Relaxed);
+            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x2d);
+            assert_eq!(human.asked(), (0, 1));
+            assert!(!human.pin_is_set());
+
+            cancelled.store(false, Ordering::Relaxed);
+            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x00);
+        }
+
+        /// While the question is open, agents can use the store.
+        #[test]
+        fn the_question_before_the_first_pin_leaves_the_store_free() {
+            struct Looking(Arc<Mutex<LocalStorageAdapter>>, Arc<AtomicBool>);
+
+            impl crate::human_prompts::HumanPrompts for Looking {
+                fn user_presence(
+                    &mut self,
+                    _: &str,
+                    _: Option<&str>,
+                    _: Option<&str>,
+                    _: u32,
+                ) -> core::result::Result<NotificationResult, String> {
+                    unreachable!()
+                }
+
+                fn user_verification(
+                    &mut self,
+                    _: &str,
+                    _: Option<&str>,
+                    _: Option<&str>,
+                    _: u32,
+                ) -> core::result::Result<NotificationResult, String> {
+                    unreachable!()
+                }
+
+                fn confirm_credential_change(
+                    &mut self,
+                    _: &str,
+                    _: &str,
+                    _: u32,
+                ) -> core::result::Result<NotificationResult, String> {
+                    self.1.store(self.0.try_lock().is_ok(), Ordering::Relaxed);
+                    Ok(NotificationResult::Accepted)
+                }
+
+                fn interaction_is_automatic(&self) -> core::result::Result<bool, String> {
+                    Ok(false)
+                }
+            }
+
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let settings = Settings::all().next().expect("settings");
+            let mut human = Human::new(&passkey, settings);
+            let free = Arc::new(AtomicBool::new(false));
+            let storage = human.service.storage.clone();
+            human.service.set_prompts(Looking(storage, free.clone()));
+            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x00);
+            assert!(free.load(Ordering::Relaxed));
+        }
+
+        /// They change no passkey and give none away.
+        #[test]
+        fn some_requests_ask_nobody() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            for settings in Settings::all() {
+                let mut human = Human::new(&passkey, settings);
+                // More attempts to click: with a PIN, that needs a token.
+                let refill = command(CMD_PASSLESS_RESET_UV_RETRIES, vec![(1, Value::from(1))]);
+                assert_eq!(human.send(&refill) == 0x00, !settings.pin, "{settings:?}");
+                assert_eq!(human.asked(), (0, 0), "{settings:?}");
+                // Which security key to use, if there are several.
+                assert_eq!(human.send(&[0x0b]), 0x00, "{settings:?}");
+                assert_eq!(human.asked(), (usize::from(settings.sign_in), 0));
+            }
+        }
+
+        /// Without a token, whatever the settings: no passkey is listed, changed, deleted or exported.
+        #[test]
+        fn managing_passkeys_needs_a_token() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let id = || Value::Bytes(passkey.id.clone());
+            let user = cbor!({ "id" => id(), "name" => "other" }).unwrap();
+            let one = Value::Map(vec![(Value::from(2), descriptor(&passkey))]);
+            let renamed = Value::Map(vec![
+                (Value::from(2), descriptor(&passkey)),
+                (Value::from(3), user),
+            ]);
+            let recipient = Value::from("0123456789ABCDEF0123456789ABCDEF01234567");
+            let bundle = Value::Bytes(vec![1]);
+            let site = Value::Bytes(Sha256::digest(SITES[0]).to_vec());
+            let requests = [
+                ("count", 0x0a, vec![(1, Value::from(1))]),
+                ("list", 0x0a, vec![(1, Value::from(2))]),
+                (
+                    "list a site",
+                    0x0a,
+                    vec![(1, Value::from(4)), (2, cbor!({ 1 => site }).unwrap())],
+                ),
+                ("delete", 0x0a, vec![(1, Value::from(6)), (2, one.clone())]),
+                ("rename", 0x0a, vec![(1, Value::from(7)), (2, renamed)]),
+                ("large blobs", 0x0c, vec![(1, Value::from(1024))]),
+                ("settings", 0x0d, vec![(1, Value::from(2))]),
+                ("Yubikey", 0x41, vec![(1, Value::from(6)), (2, one)]),
+                (
+                    "export",
+                    CMD_PASSLESS_BACKUP,
+                    vec![(1, Value::from(1)), (2, id()), (3, recipient)],
+                ),
+                ("restore", CMD_PASSLESS_RESTORE, vec![(1, bundle)]),
+            ];
+            for settings in Settings::all() {
+                let mut human = Human::new(&passkey, settings);
+                for (name, code, params) in &requests {
+                    let status = human.send(&command(*code, params.clone()));
+                    assert_ne!(status, 0x00, "{name}, {settings:?}");
+                }
+                let ids = ids_of(&[&passkey]);
+                let lowered = send_set_cred_protect(&mut human.service, &ids, 1, None);
+                assert_ne!(lowered[0], 0x00, "{settings:?}");
+                assert_eq!(stored_level(&human.service, &passkey.id), Some(3));
+                assert_eq!(human.asked(), (0, 0), "{settings:?}");
+            }
+        }
+
+        /// The prompt names everything that the token will allow, with what can do most first.
+        #[test]
+        fn the_prompt_for_a_token_names_what_it_allows() {
+            const REGISTER: u8 = 0x01;
+            const SIGN_IN: u8 = 0x02;
+
+            let passkey = test_credential(1, SITES[0], Some(3));
+            for settings in Settings::all().filter(|settings| !settings.pin) {
+                for (permissions, text) in [
+                    (REGISTER, "Register a passkey"),
+                    (SIGN_IN, "Sign in"),
+                    (REGISTER | SIGN_IN, "Register a passkey, sign in"),
+                    (CM_PERMISSION, "Manage and delete passkeys"),
+                    (
+                        CM_PERMISSION | SIGN_IN,
+                        "Manage and delete passkeys, sign in",
+                    ),
+                    (
+                        CM_PERMISSION | REGISTER,
+                        "Manage and delete passkeys, register a passkey",
+                    ),
+                    (
+                        CM_PERMISSION | REGISTER | SIGN_IN,
+                        "Manage and delete passkeys, register a passkey, sign in",
+                    ),
+                ] {
+                    let mut human = Human::new(&passkey, settings);
+                    human.token(permissions, Some(SITES[0]));
+                    assert_eq!(human.log.lock().unwrap().operations, [text]);
+                }
+            }
+        }
+
+        /// A token that can manage passkeys takes the PIN, or a click where there is none.
+        #[test]
+        fn a_token_to_manage_passkeys_always_asks() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let ids = ids_of(&[&passkey]);
+            for settings in Settings::all() {
+                let clicks = usize::from(!settings.pin);
+                let mut human = Human::new(&passkey, settings);
+                if settings.pin {
+                    let way = platform::Way::BuiltInUv;
+                    platform::token(&mut human.service, 2, way, CM_PERMISSION, None)
+                        .expect_err("a click is not enough with a PIN");
+                }
+                let token = human.token(CM_PERMISSION, None);
+                assert_eq!(human.asked(), (0, clicks), "{settings:?}");
+
+                // Lowering the protection asks once more where one click got the token.
+                let auth = authorized(&token, &ids, 1);
+                let lowered = send_set_cred_protect(&mut human.service, &ids, 1, auth);
+                assert_eq!(lowered[0], 0x00, "{settings:?}");
+                assert_eq!(human.asked(), (0, clicks), "{settings:?}");
+
+                let token = human.token(CM_PERMISSION, None);
+                human.asked();
+                let one = Value::Map(vec![(Value::from(2), descriptor(&passkey))]);
+                let mut data = vec![0x06];
+                ciborium::into_writer(&one, &mut data).unwrap();
+                let params = vec![(1, Value::from(6)), (2, one)];
+                let params = authorized_by(&token, &data, [4, 3], params);
+                assert_eq!(human.send(&command(0x0a, params)), 0x00, "{settings:?}");
+                assert_eq!(human.asked(), (0, 0), "{settings:?}");
+                assert!(!human.has(&passkey), "{settings:?}");
+            }
+        }
+    }
+
     /// What a closed or timed-out prompt, an explicit denial and a policy denial cost: only
     /// somebody refusing may spend one of the built-in UV retries.
     mod uv_budget {
@@ -5673,7 +7181,7 @@ cat > "$output"
                 Ok(self.answer)
             }
 
-            fn confirm_credential_protection_lowering(
+            fn confirm_credential_change(
                 &mut self,
                 _: &str,
                 _: &str,
@@ -6443,7 +7951,7 @@ mod signature_counter_tests {
             unreachable!("presence only")
         }
 
-        fn confirm_credential_protection_lowering(
+        fn confirm_credential_change(
             &mut self,
             _: &str,
             _: &str,
@@ -6988,7 +8496,7 @@ mod protected_credential_tests {
             Ok(NotificationResult::Dismissed)
         }
 
-        fn confirm_credential_protection_lowering(
+        fn confirm_credential_change(
             &mut self,
             _: &str,
             _: &str,
@@ -7052,7 +8560,7 @@ mod protected_credential_tests {
             Ok(NotificationResult::Dismissed)
         }
 
-        fn confirm_credential_protection_lowering(
+        fn confirm_credential_change(
             &mut self,
             _: &str,
             _: &str,

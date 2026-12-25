@@ -25,7 +25,7 @@ function check(condition, message) {
   log(`ok: ${message}`);
 }
 
-function send(token, message, session, url = MCP_URL) {
+function send(token, message, session, url = MCP_URL, headers = {}) {
   return fetch(url, {
     method: message ? 'POST' : 'DELETE',
     headers: {
@@ -33,6 +33,7 @@ function send(token, message, session, url = MCP_URL) {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
       ...(session && { 'mcp-session-id': session }),
+      ...headers,
     },
     body: message && JSON.stringify({ jsonrpc: '2.0', ...message }),
   });
@@ -43,21 +44,28 @@ const INITIALIZE = { id: 1, method: 'initialize', params: {
 } };
 
 class Agent {
-  constructor(name) {
+  constructor(name, url = MCP_URL) {
     this.name = name;
+    /** The user's account at the website. */
+    this.account = name;
+    this.url = url;
     this.requests = 0;
   }
 
   /** The user's access token, refreshed every few requests as a long session does. */
   async token() {
     if (!this.tokens) this.tokens = await accessToken(this.name, USERS[this.name].password);
-    else if (this.requests % 5 === 0) this.tokens = await refresh(this.tokens.refresh_token);
+    else if (!this.keepsToken && this.requests % 5 === 0) this.tokens = await refresh(this.tokens.refresh_token);
     this.requests += 1;
     return this.tokens.access_token;
   }
 
+  async post(message, session) {
+    return send(await this.token(), message, session, this.url);
+  }
+
   async request(message, session = this.session) {
-    const res = await send(await this.token(), message, session);
+    const res = await this.post(message, session);
     const text = await res.text();
     if (!res.ok) throw Object.assign(new Error(`${this.name}: ${message.method}: ${res.status} ${text}`), { status: res.status });
     if (message.method === 'initialize') this.session = res.headers.get('mcp-session-id');
@@ -74,10 +82,14 @@ class Agent {
   async open() {
     await this.request(INITIALIZE);
     await this.request({ method: 'notifications/initialized' });
-    await this.call('browser_navigate', { url: `${RP_ORIGIN}/login` });
+    await this.navigate();
   }
 
-  end() { return this.token().then(token => send(token, null, this.session)); }
+  navigate(query = '') {
+    return this.call('browser_navigate', { url: `${RP_ORIGIN}/login${query}` });
+  }
+
+  end() { return this.token().then(token => send(token, null, this.session, this.url)); }
 
   /** Press a button of the RP's page for `username`; returns the page's status line. */
   async press(button, username) {
@@ -155,7 +167,7 @@ async function main() {
   log('PASS');
 }
 
-module.exports = { Agent };
+module.exports = { Agent, INITIALIZE, send };
 
 if (require.main === module) {
   main().catch(err => {

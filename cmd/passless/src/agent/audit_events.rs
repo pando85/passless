@@ -47,9 +47,12 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 ///   its process exited.
 /// - 8: `sync.put`, `sync.delete` and `sync.refused`, for the passkeys that a user's passless copies
 ///   into the store of a profile. `external_principal` is whom the gateway named.
+/// - 9: `browser_lease.revoke` gains the reason `profile_over_limit`.
+/// - 10 (ADR 0014 section 4.3, the CDP relay): new kind `browser_cookies.read`, written each time the
+///   daemon is asked for the cookies of a site in a session's browser, before it answers.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 8;
+pub const AUDIT_SCHEMA_VERSION: u32 = 10;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -284,6 +287,10 @@ const SECTION_12_OTHER_RECORD_FIELDS: &[(&str, &[&str])] = &[
             "suppressed",
         ],
     ),
+    (
+        "browser_cookies.read",
+        &["principal_session_id_hash", "profile_id", "host", "outcome"],
+    ),
 ];
 
 /// The envelope fields a record of any kind may carry besides `v`, `ts` and `kind`: the external
@@ -506,6 +513,11 @@ pub enum AuditPayload {
 
     #[serde(rename = "browser_control.request")]
     BrowserControlRequest(BrowserControlRequestMeta),
+    /// The daemon was asked for the cookies the session's browser would send to a site, which sign
+    /// in there as the user (`PrincipalRequest::BrowserCookies`). A failed write of a `granted`
+    /// record refuses them.
+    #[serde(rename = "browser_cookies.read")]
+    BrowserCookiesRead(BrowserCookiesReadMeta),
 
     #[serde(rename = "intent.create")]
     IntentCreate(IntentCreateMeta),
@@ -696,6 +708,7 @@ impl AuditPayload {
             Self::BrowserLeaseQuarantine(_) => "browser_lease.quarantine",
             Self::BrowserLeaseInterception(_) => "browser_lease.interception",
             Self::BrowserControlRequest(_) => "browser_control.request",
+            Self::BrowserCookiesRead(_) => "browser_cookies.read",
             Self::IntentCreate(_) => "intent.create",
             Self::IntentApprove(_) => "intent.approve",
             Self::IntentDeny(_) => "intent.deny",
@@ -865,6 +878,8 @@ pub enum RevokeReason {
     LaunchFailed,
     /// A lease whose profile bookkeeping was stale, replaced by a new launch.
     Superseded,
+    /// The profile took more space than `agents.browser_profile_mib` (schema version 9).
+    ProfileOverLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1093,6 +1108,27 @@ pub struct BrowserControlRequestMeta {
     lease_id: BrowserLeaseId,
     cdp_method: String,
     outcome: BrowserControlOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserCookiesOutcome {
+    /// The cookies were handed to the session, also when the browser had none for the page.
+    Granted,
+    /// The site, the URL or the session does not allow it.
+    Refused,
+    /// The browser did not answer.
+    Error,
+}
+
+/// Names the site and never a cookie, not even how many there are.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserCookiesReadMeta {
+    principal_session_id_hash: String,
+    profile_id: ProfileId,
+    /// Null when the request held no web address.
+    host: Option<String>,
+    outcome: BrowserCookiesOutcome,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2598,6 +2634,38 @@ impl BrowserControlRequestBuilder {
     }
 }
 
+pub struct BrowserCookiesReadBuilder {
+    principal_session_id_hash: String,
+    profile_id: ProfileId,
+    host: Option<String>,
+    outcome: BrowserCookiesOutcome,
+}
+
+impl BrowserCookiesReadBuilder {
+    pub fn new(
+        session: &PrincipalSessionId,
+        profile_id: ProfileId,
+        host: Option<String>,
+        outcome: BrowserCookiesOutcome,
+    ) -> Self {
+        Self {
+            principal_session_id_hash: principal_session_id_hash(session),
+            profile_id,
+            host,
+            outcome,
+        }
+    }
+
+    pub fn build(self) -> AuditEvent {
+        AuditEvent::new(AuditPayload::BrowserCookiesRead(BrowserCookiesReadMeta {
+            principal_session_id_hash: self.principal_session_id_hash,
+            profile_id: self.profile_id,
+            host: self.host,
+            outcome: self.outcome,
+        }))
+    }
+}
+
 pub struct GrantRequestBuilder {
     request_id: String,
     profile_id: ProfileId,
@@ -3966,6 +4034,13 @@ mod tests {
             historic_endpoint_event("endpoint.fail", &pid),
             PrincipalLaunchBuilder::new(&sid, pid.clone(), 1000).build(),
             PrincipalDenyBuilder::new(sid.clone(), pid.clone(), DenyReason::PolicyDenied).build(),
+            BrowserCookiesReadBuilder::new(
+                &sid,
+                pid.clone(),
+                Some("rp.test".to_string()),
+                BrowserCookiesOutcome::Granted,
+            )
+            .build(),
             PrincipalExitBuilder::new(&sid, pid.clone(), ExitReason::Exited)
                 .status(Some(0), None)
                 .build(),
@@ -4220,7 +4295,11 @@ mod tests {
 
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
-        assert_eq!(AUDIT_SCHEMA_VERSION, 8, "`sync.*` records");
+        assert_eq!(
+            AUDIT_SCHEMA_VERSION, 10,
+            "`browser_cookies.read` records who was given the cookies of a site (ADR 0014 section \
+             4.3)"
+        );
     }
 
     fn external() -> ExternalPrincipal {
@@ -4699,12 +4778,12 @@ mod tests {
     #[test]
     fn test_all_event_kinds_constructible() {
         let events = all_test_events();
-        assert_eq!(events.len(), 68);
+        assert_eq!(events.len(), 69);
         let mut kinds = HashSet::new();
         for event in &events {
             kinds.insert(event.kind_name().to_string());
         }
-        assert_eq!(kinds.len(), 68, "duplicate kind names detected");
+        assert_eq!(kinds.len(), 69, "duplicate kind names detected");
     }
 
     #[test]
@@ -4905,6 +4984,7 @@ mod tests {
             "browser_lease.cleanup",
             "browser_lease.quarantine",
             "browser_lease.interception",
+            "browser_cookies.read",
             "intent.create",
             "intent.approve",
             "intent.deny",

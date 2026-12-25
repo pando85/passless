@@ -54,7 +54,8 @@ express actor, audience, scope, lifetime and revocation independently of a brows
 - **RP ID**: the relying party's identifier in WebAuthn, usually the site's domain (`github.com`). Rules
   match it exactly; it is not the URL in the address bar.
 - **CDP**: the Chrome DevTools Protocol, how a tool (Playwright, chrome-devtools-mcp) controls a
-  browser. `browser_cdp_expose = "port"` opens a loopback endpoint for it; the default `pipe` has none.
+  browser. `browser_cdp_expose = "port"` opens a loopback endpoint for it; with the default `pipe` the
+  daemon filters it.
 - **Principal session**: the daemon's record of one agent client and its limits (`max_session_ttl`,
   `max_operations`). Each MCP client process that runs `passless agent mcp ...` has one.
 - **Lease**: the managed browser a session holds. It closes when its session ends (with

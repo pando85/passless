@@ -3,9 +3,10 @@
 > **EXPERIMENTAL.** Agent mode is implemented but not yet validated for production use.
 
 An `isolated` profile has its own credential store, PIN state and key provider. The agent
-authenticates as an identity of its own, not as you, and cannot list or sign with your passkeys. Use
-it for unattended automation where the site supports a separate automation account or service
-identity.
+authenticates as an identity of its own, not as you. Passless does not let it list your passkeys or sign
+with them, but only [another Unix user](containment.md#same-user-and-different-user) keeps it from reading
+your store. Use it for unattended automation where the site supports a separate automation account or
+service identity.
 
 ```text
 Passless daemon

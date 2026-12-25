@@ -70,7 +70,7 @@ checks (for example `sign_path_follows_the_lock_order`, and the `lock_order` uni
 | 10 T | `ProfileRuntime::lifecycle_lock` | `runtime.rs` (`ProfileRuntime`) | Held for short sections only, never across the start of a browser. It makes the profile's unfinished launches (`ProfileRuntime::launches`) and its browser bookkeeping (35) change together. |
 | 20 T | Backend operation lock | `backend.rs` (`CredentialBackendHandle.operation_lock`); the human one in `main.rs` (`ServiceHandler.operation_lock`) | See rule 4. Admin credential handlers take it before storage. |
 | 25 | Human `ServiceHandler.service` | `main.rs` | Human CTAP path only: operation lock, then service, then storage. |
-| 30 T | `BrowserProcessManager` | `runtime.rs` (`AgentRuntime.browser_manager`) | Status, control, bookkeeping of leases and the runtime loop, for short sections: nothing waits for a browser under it. A launch copies what it needs out of the manager (`BrowserLauncher`), starts the browser and hands in the finished lease (`adopt`). Closing takes the lease out of the manager first (`take_revoked`, `take_dead`) and stops the browser after the lock is released (`finish_closing`). During a ceremony it is taken only by `BrowserLeaseActivation::activate`, after the operation lock is released, and only until the lease is active. `browser-control` (`cdp_round_trip_shared`) takes it only to check and write the request, to process what the browser wrote (steps that never wait for the browser's output) and to finish. It waits without it, polling its own duplicate of the CDP pipe's descriptor, and checks at least every 100 ms that the lease is still open: a `Runtime.evaluate` that awaits a WebAuthn ceremony would otherwise hold it while the ceremony waits for it in `activate` (a deadlock until the call's timeout). The lease's `cdp_busy` flag serialises the calls of one lease instead (a second one gets `Busy`). No rank changes. |
+| 30 T | `BrowserProcessManager` | `runtime.rs` (`AgentRuntime.browser_manager`) | Status, control, bookkeeping of leases and the runtime loop, for short sections: nothing waits for a browser under it. A launch copies what it needs out of the manager (`BrowserLauncher`), starts the browser and hands in the finished lease (`adopt`). The thread that looks at the size of the profiles (`profile_size_loop`) copies their directories out, and reads the disk with nothing held. Closing takes the lease out of the manager first (`take_revoked`, `take_dead`) and stops the browser after the lock is released (`finish_closing`). During a ceremony it is taken only by `BrowserLeaseActivation::activate`, after the operation lock is released, and only until the lease is active. `browser-control` (`cdp_round_trip_shared`) takes it only to check and write the request, to process what the browser wrote (steps that never wait for the browser's output) and to finish. It waits without it, polling its own duplicate of the CDP pipe's descriptor, and checks at least every 100 ms that the lease is still open: a `Runtime.evaluate` that awaits a WebAuthn ceremony would otherwise hold it while the ceremony waits for it in `activate` (a deadlock until the call's timeout). The lease's `cdp_busy` flag serialises the calls of one lease instead (a second one gets `Busy`). No rank changes. |
 | 35 | Profile bookkeeping: `active_browser`, `shared_browsers` | `runtime.rs` (`ProfileRuntime`) | Short sections. They never nest with each other. `Launches::unfinished` is of the same rank; its condvar is waited on with nothing held. |
 | 40 T | Backend credential storage, and `pin_storage` | `backend.rs`, `runtime.rs` (`ProfileRuntime.credential_storage`) | The browser launch reads storage with nothing else held. Ceremonies release storage before key use (see "Fixed in P5"). |
 | 45 T | `AgentRuntime::agent_config` (`RwLock`) | `runtime.rs` | Read for the live profile configuration on launch. A reload holds the write guard across `PolicyRuntime::reload` and releases it before closing browsers. |
@@ -178,18 +178,23 @@ most 40 s, then it is answered `busy`.
 5. The commit runs under 5 and 10 in `while_wanted`: the grant (70), the sign context (50), a look
    at the lease (30) and the bookkeeping (35), one at a time. Nothing in it waits.
 6. The start URL is opened with nothing held, and the launch is checked once more.
+7. For an MCP server in pipe mode the CDP relay is started under 5 and 10 in `while_wanted`, with the
+   manager (30), also for the browser of step 2. The relay belongs to the lease, so whoever ends the
+   session ends it with the browser. The start waits for nothing.
 
 Whoever ends the session takes it out of the slot (5) first. Then, under `lifecycle_lock` (10), it
 cancels the launches of the session and takes its browsers out of the bookkeeping
-(`cleanup_browser_for_session`; for a whole profile `cleanup_all_browsers_for_profile`), and closes
-what it found with nothing held. So a launch is either cancelled, and its thread closes what it still
-creates, or its browser was in the bookkeeping already. A launch is never waited for.
+(`cut_off_sessions`; for whole profiles `close_browsers_of_profiles`), and closes what it found
+with nothing held. When several sessions end together, all of them are cut off (their launches
+cancelled, their leases taken out of the manager, their bearers revoked, their browsers and processes
+signalled) before the first of them is waited for. So a launch is either cancelled, and its thread
+closes what it still creates, or its browser was in the bookkeeping already. A launch is never waited
+for.
 
 The admin `browser launch` (`handle_launch_browser`) waits for every launch of the profile, has no
 session to check, and otherwise follows the same steps, with `enabled` checked in step 1 and the
-commit of step 5 under `lifecycle_lock` alone. If the lease was closed meanwhile (a reload closes it
-before it cancels the launch), the commit fails and revokes its grant. Its lease is only in the
-manager, where `cleanup_all_browsers_for_profile` finds it by its profile. A lease whose launch is not
+commit of step 5 under `lifecycle_lock` alone. If the lease was closed meanwhile, the commit fails and revokes its grant. Its lease is only in the
+manager, where `close_browsers_of_profiles` finds it by its profile. A lease whose launch is not
 finished is not given to it, and the runtime loop leaves the end of its browser to the launch. The
 runtime loop reads the readiness registry (72) under `browser_manager` to find degraded leases (`poll_interception`),
 then records their audit events (90).
@@ -250,10 +255,11 @@ the audit gate. `pre_approval.issued` is written by an effect after the mutex is
 the token becomes usable only after it. The bearer's owner is read
 through `AgentSession::owning_principal_session` (policy grants, 70, alone); the pre-key-use
 re-check reads it again under the session and epoch gates (66, 69), which rank below it. A principal
-session's end (`cleanup_browser_for_session`, before its lifecycle lock) and a lease revocation take
-the escalation mutex and then the audit gate. The lease observer runs from
-`SignContextRegistry::revoke_by_lease` after every registry guard is released, with
-nothing held: policy grants (70), then the escalation mutex (80), then the audit gate (90).
+session's end (`cut_off_sessions`, before its lifecycle lock) takes the escalation mutex, and the
+audit gate later, in `close_cut_off`; a lease revocation takes both, one after the other. A session's
+end comes first, so what it drops is recorded with its reason and not with that of its lease. The
+lease observer runs from `finish_closing`, right before the end of the lease is recorded, with nothing
+held: policy grants (70), then the escalation mutex (80), then the audit gate (90).
 The order is unchanged.
 
 **Reload** (`handle_reload_policy`) takes these locks in this order:
@@ -265,11 +271,10 @@ The order is unchanged.
    time: it removes the stale sign and registration bearers, records them in the `revoked_*`
    tombstone maps (so a late use is audited as `policy.deny(bearer_revoked)`, bounded per bearer)
    and returns the leases they were bound to;
-5. `close_revoked_leases` takes each returned lease out of `browser_manager` (30), then revokes,
-   audits, stops and cleans it up with nothing held. A lease an admin launched lives only in the
-   manager, so it is closed here and not by the bookkeeping;
-6. finally browser cleanup cancels the launches under way and closes the browsers in the bookkeeping,
-   as at the end of a session.
+5. `take_browsers_of_profiles` cancels the launches under way and takes the browsers out of the
+   bookkeeping, as at the end of a session; these and the returned leases are taken out of
+   `browser_manager` (30) together, then revoked, audited, stopped and cleaned up with nothing held.
+   A lease an admin launched lives only in the manager.
 
 The admin `browser launch` (`handle_launch_browser`) asks the registry (50) whether a live bearer is
 bound to the lease it found. A live lease with none (a revocation is closing it) is closed there and
@@ -317,13 +322,22 @@ happens under the lifecycle lock (10), and the order of the table above is uncha
   (`cdp_begin`), and so are the extension filter's own `Target.getTargetInfo` lookups and detaches
   (`cdp_filter.rs`; `cdp_begin`, `cdp_step`). The waits for the lookups' answers and for the
   request's hold no lock. The filter is plain state on the lease and takes no lock.
+- A relayed browser (`cdp_relay.rs`) is served by a thread of its own, which owns the CDP pipes and
+  the filter and takes no lock of this table but the audit gate's, for a refused request (rule 5).
+  The manager talks to it through atomics, an eventfd and a mutex for its deadline, under which nothing
+  else happens, and never waits for it. `cut_off` ends it before a record is written, and with nothing
+  held it waits up to 200 ms for that (`wait_for_relays`). `BrowserCookies` (`handle_browser_cookies`)
+  takes `agent_config`, `active_browser` and `browser_manager` one after the other, then
+  `browser_manager` once more to see whether the interception is attached, and waits for the browser's
+  answer (at most `COOKIES_TIMEOUT`, 5 s) holding nothing. Then it looks whether the session is still
+  live (5) and takes the audit gate (90), one at a time, also for a refusal, and answers with cookies
+  only after `browser_cookies.read` is written.
 - The human CTAP path holds the operation lock across a whole CTAP command, including its
   user-presence prompt. Agent ceremonies of same-user profiles queue behind it (rule 4 keeps the
   reverse from happening).
 - A same-user sign holds the human operation lock (and storage) while it reads the target RP's
-  credentials (`SignHandler::sign_fresh`: one `ByRp` read, then a `ByRp` read per candidate in
-  `resolve_credential`, as the RP ID is normalized the way the storage indexes key it; review
-  M-f). Credentials of other RPs are never read or decrypted. With the `pass` backend that still
+  credentials (`SignHandler::sign_fresh`: one `ByRp` read, as the RP ID is normalized the way the
+  storage indexes key it; review M-f). Credentials of other RPs are never read or decrypted. With the `pass` backend that still
   decrypts each of the RP's own credentials (a GPG operation each), so an RP with many credentials
   makes the section longer and a human CTAP command queues behind it (final review M4). Pinning
   `credential_refs` does not skip the `ByRp` read of the RP. `RegisterHandler::register_fresh`

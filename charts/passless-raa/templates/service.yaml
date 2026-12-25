@@ -13,7 +13,7 @@ spec:
   selector:
     {{- include "passless-raa.selectorLabels" . | nindent 4 }}
   ports:
-    - name: http
+    - name: {{ include "passless-raa.scheme" . }}
       port: {{ .Values.service.port }}
-      targetPort: http
+      targetPort: {{ include "passless-raa.scheme" . }}
       protocol: TCP

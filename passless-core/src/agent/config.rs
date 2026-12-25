@@ -70,6 +70,16 @@ fn default_max_granted_rules() -> u16 {
     DEFAULT_MAX_GRANTED_RULES
 }
 
+/// Default `agents.browser_profile_mib`.
+const DEFAULT_BROWSER_PROFILE_MIB: u32 = 512;
+/// Smallest and largest `agents.browser_profile_mib`: less than the smallest is not enough for large
+/// sites.
+const BROWSER_PROFILE_MIB: std::ops::RangeInclusive<u32> = 64..=65_536;
+
+fn default_browser_profile_mib() -> u32 {
+    DEFAULT_BROWSER_PROFILE_MIB
+}
+
 fn default_escalation_cooldown() -> u64 {
     DEFAULT_ESCALATION_COOLDOWN_SECS
 }
@@ -1079,6 +1089,13 @@ impl From<AgentProfileConfigRepr> for AgentProfileConfig {
 }
 
 impl AgentProfileConfig {
+    /// Whether an MCP server can drive the profile's browser: over its CDP port, or through the
+    /// daemon's relay in pipe mode, which serves one client and so no browser that sessions share.
+    pub fn serves_mcp(&self) -> bool {
+        self.browser_cdp_expose == Some(CdpExposeMode::Port)
+            || self.browser_scope == BrowserScope::Session
+    }
+
     /// The coarse RP scope of a browser session and its grant (at most [`MAX_GRANT_RP_IDS`]).
     ///
     /// A denied RP must still reach the daemon so that the deny is resolved and audited there, and
@@ -1579,6 +1596,12 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_path: Option<PathBuf>,
 
+    /// MiB that the profile of one managed browser may take, with its cache and what websites store
+    /// in it. The browser gives each site at most half of it, and the daemon ends a browser that is
+    /// over it. The volume of the profiles needs that much for each browser that runs.
+    #[serde(default = "default_browser_profile_mib")]
+    pub browser_profile_mib: u32,
+
     /// A Firecrawl server that may read pages with the sessions of the managed browser. Set, it
     /// gives `passless agent mcp playwright` the `passless_scrape` tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1774,6 +1797,7 @@ impl Default for AgentConfig {
             escalation_cooldown: DEFAULT_ESCALATION_COOLDOWN_SECS,
             allow_automatic_human_path: false,
             browser_path: None,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             firecrawl: None,
             vault: None,
         }
@@ -2085,6 +2109,13 @@ impl AgentConfig {
         }
 
         self.limits.validate()?;
+        if !BROWSER_PROFILE_MIB.contains(&self.browser_profile_mib) {
+            return Err(Error::Config(format!(
+                "agents.browser_profile_mib must be between {} and {}",
+                BROWSER_PROFILE_MIB.start(),
+                BROWSER_PROFILE_MIB.end()
+            )));
+        }
         if let Some(firecrawl) = &self.firecrawl {
             firecrawl.validate()?;
         }
@@ -2286,6 +2317,24 @@ impl AgentConfig {
                 )
             })
             .collect()
+    }
+
+    /// The profiles an MCP server is pointed at when the user names none: those that expose a CDP
+    /// port, else those whose pipe-mode browser the daemon can serve to one.
+    pub fn mcp_profiles(&self) -> Vec<&str> {
+        let named = |usable: &dyn Fn(&AgentProfileConfig) -> bool| -> Vec<&str> {
+            self.profiles
+                .iter()
+                .filter(|(_, profile)| usable(profile))
+                .map(|(name, _)| name.as_str())
+                .collect()
+        };
+        let ports = named(&|profile| profile.browser_cdp_expose == Some(CdpExposeMode::Port));
+        if ports.is_empty() {
+            named(&AgentProfileConfig::serves_mcp)
+        } else {
+            ports
+        }
     }
 
     pub fn get_profile(&self, name: &str) -> Option<&AgentProfileConfig> {
@@ -2790,6 +2839,7 @@ mod tests {
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -2869,6 +2919,7 @@ product_id = 22136
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3075,6 +3126,7 @@ verbose = false
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3135,6 +3187,7 @@ verbose = false
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3185,6 +3238,7 @@ product_id = 2
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3208,6 +3262,7 @@ product_id = 2
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3263,6 +3318,7 @@ product_id = 2
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3452,6 +3508,7 @@ backend_type = "local"
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3522,6 +3579,7 @@ backend_type = "local"
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3584,6 +3642,7 @@ backend_type = "local"
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -3976,6 +4035,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4097,6 +4157,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -4155,6 +4216,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -5871,6 +5933,23 @@ register = "request"
         profile.max_granted_rules = MAX_GRANTED_RULES_LIMIT + 1;
         let err = profile.validate(&pid("coding")).unwrap_err().to_string();
         assert!(err.contains("max_granted_rules"), "{err}");
+    }
+
+    #[test]
+    fn the_size_of_a_browser_profile_is_bounded() {
+        let mut config: AgentConfig =
+            toml::from_str("enabled = true\naudit_path = \"/var/log/passless-agent\"\n").unwrap();
+        assert_eq!(config.browser_profile_mib, 512);
+        for (mib, valid) in [
+            (0, false),
+            (63, false),
+            (64, true),
+            (65_536, true),
+            (65_537, false),
+        ] {
+            config.browser_profile_mib = mib;
+            assert_eq!(config.validate(None).is_ok(), valid, "{mib}");
+        }
     }
 
     #[test]

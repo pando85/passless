@@ -4,7 +4,7 @@
   <!-- how-it-works-light.svg and how-it-works-dark.svg differ only in this style block. -->
   <style>
     text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #eef1f5; }
-    .t { font-size: 17px; font-weight: 600; }
+    .t { font-size: 16.5px; font-weight: 600; }
     .s { font-size: 14px; fill: #a3acb9; }
     .m { text-anchor: middle; }
     .head { font-size: 20px; font-weight: 700; fill: #12151a; }

@@ -1079,6 +1079,7 @@ mod dbus_tests {
     use crate::agent::escalation_prompt::{
         ChildErrorKind, InProcessChild, PromptRule, PromptVerb, REGISTER_SUMMARY,
     };
+    use crate::human_prompts::{DesktopPrompts, HumanPrompts};
 
     const EVENT_WAIT: Duration = Duration::from_secs(10);
 
@@ -1397,6 +1398,74 @@ mod dbus_tests {
         fn exit_code(&mut self) -> i32 {
             self.thread.take().unwrap().join().unwrap()
         }
+    }
+
+    /// For [`a_refusal_is_shown_until_it_is_closed`], as the bus of a process cannot be changed.
+    #[test]
+    #[ignore = "started by another test"]
+    fn show_a_refusal() {
+        let Ok(cancel_after) = std::env::var("CANCEL_AFTER_MS") else {
+            return;
+        };
+        let cancel_after = Duration::from_millis(cancel_after.parse().unwrap());
+        let limit = std::env::var("LIMIT_SECONDS").unwrap().parse().unwrap();
+        let start = Instant::now();
+        DesktopPrompts.refusal(
+            "No sign-in to example.com",
+            "It cannot be opened",
+            limit,
+            &|| start.elapsed() < cancel_after,
+        );
+        println!("took {} ms.", start.elapsed().as_millis());
+    }
+
+    #[test]
+    fn a_refusal_is_shown_until_it_is_closed() {
+        const NEVER: u64 = 60_000;
+        let show = |bus: &PrivateBus, mode: &str, limit: u32, cancel_after: u64| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "agent::prompt::dbus_tests::show_a_refusal"])
+                .args(["--ignored", "--nocapture"])
+                .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+                .env("CANCEL_AFTER_MS", cancel_after.to_string())
+                .env("LIMIT_SECONDS", limit.to_string())
+                .env("PASSLESS_INTERACTION_MODE", mode)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let (_, took) = text.split_once("took ").expect(&text);
+            took.split_once(" ms.").unwrap().0.parse::<u64>().unwrap()
+        };
+        for (script, limit, cancel_after, at_least, by_passless) in [
+            // The user closes it, or chooses its button.
+            ("close:700", 30, NEVER, 700, false),
+            ("invoke=passless-close:700", 30, NEVER, 700, false),
+            // The browser cancels.
+            ("ignore", 30, 700, 700, true),
+            // Nobody does anything.
+            ("ignore", 2, NEVER, 2000, true),
+            // 0 is no limit: only the user or the browser ends it.
+            ("close:2500", 0, NEVER, 2500, false),
+            ("ignore", 0, 2500, 2500, true),
+        ] {
+            let bus = PrivateBus::start();
+            let double = Double::start(&bus, script, &["actions", "body"]);
+            let took = show(&bus, "desktop", limit, cancel_after);
+            // A busy machine is slow.
+            let in_time = at_least..at_least + 15_000;
+            assert!(in_time.contains(&took), "{script}: {took} ms");
+            let kinds = double.kinds();
+            let is_closed = kinds.contains(&"CloseNotification".to_string());
+            assert_eq!(is_closed, by_passless, "{script}: {kinds:?}");
+        }
+        // Nobody closes what no server shows, or what is shown to nobody.
+        let bus = PrivateBus::start();
+        let took = show(&bus, "desktop", 30, NEVER);
+        assert!(took < 15_000, "{took} ms");
+        let double = Double::start(&bus, "ignore", &["actions", "body"]);
+        let took = show(&bus, "automatic", 30, NEVER);
+        assert!(took < 15_000, "{took} ms");
+        assert!(double.kinds().contains(&"Notify".to_string()));
     }
 
     #[test]

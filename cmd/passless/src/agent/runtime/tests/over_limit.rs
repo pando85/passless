@@ -1,0 +1,187 @@
+//! A browser that an MCP server uses through the relay, and whose profile goes over its limit.
+
+use super::super::super::audit::test_support::read_audit_events;
+use super::super::super::cdp_relay::RelayOptions;
+use super::super::super::cdp_relay::tests::{TestClient, call, connect, fake_browser};
+use super::super::super::profile_size::OVER_LIMIT;
+use super::session_end::{in_own_process, own_process, sleeping_session, start_runtime};
+use super::*;
+
+use std::os::fd::OwnedFd;
+
+use serde_json::json;
+
+const LIMIT: u64 = 8 << 20;
+
+/// A session of `profile` with a relayed browser.
+struct Relayed {
+    session: PrincipalSessionId,
+    process: libc::pid_t,
+    lease: BrowserLeaseId,
+    browser: u32,
+    endpoint: String,
+    client: TestClient,
+}
+
+impl Relayed {
+    fn start(runtime: &AgentRuntime, profile: &ProfileId, config: &BrowserConfig) -> Self {
+        let managed = sleeping_session(profile);
+        let session = managed.session_id.clone();
+        let process = managed.session.child.id() as libc::pid_t;
+        let (lease, browser, endpoint) = {
+            let mut manager = runtime.manager();
+            let lease = manager.launch(config, profile.clone()).unwrap();
+            // The pipes are not those of the process, so its end does not end the relay.
+            let (commands, answers) = manager.set_silent_cdp(&lease);
+            let [commands, answers] = [OwnedFd::from(commands), OwnedFd::from(answers)];
+            fake_browser(commands.into(), answers.into(), Arc::default());
+            let options = || RelayOptions {
+                label: "test".to_string(),
+                user_check: Arc::new(|_, _| Ok(())),
+                client_check: Arc::new(|_, _| Ok(())),
+                on_refused: Box::new(|_| {}),
+                descriptors_low: || false,
+                limits: Default::default(),
+            };
+            let endpoint = manager.serve_cdp_relay(&lease, options).unwrap();
+            let open = manager.open_profiles();
+            let browser = open.iter().find(|open| open.lease_id == lease).unwrap().pid;
+            (lease, browser, endpoint)
+        };
+        let active = ActiveBrowserLease {
+            lease_id: lease.clone(),
+            session_id: session.clone(),
+            over_limit: false,
+        };
+        let browsers = &runtime.profiles[profile].active_browser;
+        browsers.lock().unwrap().insert(session.clone(), active);
+        let slot = &runtime.managed_sessions[profile];
+        slot.lock().unwrap().push(managed);
+        let client = connect(&endpoint, None).unwrap();
+        let mut relayed = Self {
+            session,
+            process,
+            lease,
+            browser,
+            endpoint,
+            client,
+        };
+        relayed.assert_serves();
+        relayed
+    }
+
+    fn assert_serves(&mut self) {
+        let answer = call(&mut self.client, 1, "Browser.getVersion", json!({}));
+        assert_eq!(answer["result"]["did"], "Browser.getVersion", "{answer}");
+    }
+
+    /// What the daemon tells the session about its browser.
+    fn status(&self, runtime: &AgentRuntime, profile: &ProfileId) -> String {
+        let profile_runtime = &runtime.profiles[profile];
+        match runtime.handle_browser_status(profile, &self.session, profile_runtime) {
+            Ok(PrincipalResponse::BrowserStatus(status)) => status.status,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn runs(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+}
+
+#[test]
+fn a_relayed_browser_over_its_limit_is_ended_alone_and_its_agent_is_told() {
+    const NAME: &str = "agent::runtime::tests::over_limit::a_relayed_browser_over_its_limit_is_ended_alone_and_its_agent_is_told";
+    let Some((_, dir)) = own_process() else {
+        in_own_process(NAME, "relayed").unwrap_or_else(|output| panic!("{output}"));
+        return;
+    };
+    let (runtime, _) = start_runtime(&dir);
+    *runtime.manager() = BrowserProcessManager::with_spawner(
+        Arc::new(SystemClock),
+        Arc::new(super::super::super::browser::DirectExecSpawner),
+    );
+    let profile = ProfileId::new("one").unwrap();
+    // In memory, where a file takes its space at once.
+    let memory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let mut config = sleeping_browser(memory.path());
+    config.profile_limit = LIMIT;
+    let mut full = Relayed::start(&runtime, &profile, &config);
+    let mut other = Relayed::start(&runtime, &profile, &config);
+
+    let directories = std::fs::read_dir(&config.runtime_root).unwrap();
+    let directory = directories
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains(full.lease.as_str()))
+        .unwrap();
+    std::fs::write(
+        directory.join("profile/filled"),
+        vec![1; 2 * LIMIT as usize],
+    )
+    .unwrap();
+
+    // The relay ends though its pipes are open, and a new client finds nothing.
+    let ended = full.client.read().unwrap_err();
+    assert!(
+        !matches!(&ended, tungstenite::Error::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the client is still connected"
+    );
+    let started = Instant::now();
+    let closed = || {
+        let events = read_audit_events(&dir.join("audit"));
+        let lease = full.lease.as_str();
+        let of_lease = events.into_iter().filter(|e| e["lease_id"] == lease);
+        of_lease
+            .map(|e| (e["kind"].clone(), e["reason"].clone()))
+            .collect::<Vec<_>>()
+    };
+    while !closed()
+        .iter()
+        .any(|(kind, _)| kind == "browser_lease.cleanup")
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            closed()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        closed(),
+        [
+            (json!("browser_lease.revoke"), json!("profile_over_limit")),
+            (json!("browser_lease.cleanup"), json!(null)),
+        ]
+    );
+    assert!(!runs(full.browser as libc::pid_t));
+    assert!(!directory.exists());
+    let address = full.endpoint.trim_start_matches("ws://").split('/').next();
+    assert!(std::net::TcpStream::connect(address.unwrap()).is_err());
+
+    // The agent is told once; then it may have a new browser. Its session goes on.
+    assert_eq!(full.status(&runtime, &profile), "profile_over_limit");
+    let profile_runtime = &runtime.profiles[&profile];
+    let told = runtime.handle_ensure_browser(
+        &profile,
+        &full.session,
+        &super::super::super::identity::ProcessIdentityDigest::compute(0, 0, 0, &[]),
+        None,
+        None,
+        false,
+        true,
+        &[],
+        profile_runtime,
+    );
+    let told = told.unwrap_err();
+    assert!(told.message.contains(OVER_LIMIT), "{told:?}");
+    assert_eq!(full.status(&runtime, &profile), "no_browser");
+    assert!(runs(full.process));
+
+    // The other session of the profile keeps its browser, its relay and its client.
+    other.assert_serves();
+    assert!(runs(other.browser as libc::pid_t) && runs(other.process));
+    let active = profile_runtime.active_browser.lock().unwrap();
+    assert!(active[&other.session].lease_id == other.lease && !active[&other.session].over_limit);
+    drop(active);
+    runtime.shutdown();
+}

@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
+use std::ops::ControlFlow;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ use super::audit_events::{
 use super::backend::CredentialBackendHandle;
 use super::browser::{
     BrowserConfig, BrowserLease, BrowserProcessManager, Clock, StopTimeouts, SystemClock,
-    await_interception, clean_up_lease, stop_browsers,
+    await_interception, clean_up_lease, stop_browsers, wait_for_relays,
 };
 use super::capacity::{decrement, descriptors_low, try_increment};
 use super::escalation::{
@@ -51,13 +52,14 @@ use super::launcher::{
 };
 use super::operation_audit::AuditDeployment;
 use super::policy_engine::PolicyRuntime;
+use super::profile_size;
 use super::prompt::{NotificationPrompter, ProcessSpawner};
 use super::sign::SignContextRegistry;
 use super::storage_factory::{create_storage_bundle_with_options, key_provider_for_config};
 use super::transport::{ReadinessRegistry, SignTransportServer, TransportOptions};
 use passless_core::agent::config::CdpExposeMode;
 
-use crate::storage::CredentialStorage;
+use crate::storage::{CANNOT_OPEN, CredentialStorage, for_each_readable, passed_over};
 mod browser_ensure;
 mod gates;
 mod interception;
@@ -401,8 +403,60 @@ fn take_dead(browser_mgr: &mut BrowserProcessManager) -> Vec<(BrowserLease, Leas
     dead
 }
 
-/// Close leases that were taken out of the manager and audit it (ADR 0014 section 12): revoke
-/// their bearers, record how each ended, stop their browsers, then remove their directories
+/// Take from leases that left the manager, all at once, what could still be done with them: their
+/// browsers are cut off and asked to end, and their bearers are revoked. It waits only for relays,
+/// a moment for all of them ([`wait_for_relays`]).
+fn cut_off(sign_registry: &SignContextRegistry, leases: &mut [(BrowserLease, LeaseEnd)]) {
+    for (lease, _) in leases.iter_mut() {
+        lease.ask_to_end();
+    }
+    let ids: Vec<&str> = leases.iter().map(|(lease, _)| lease.id.as_str()).collect();
+    let revoked = sign_registry.revoke_by_leases(&ids);
+    for (lease_id, grant) in revoked.grants {
+        for (lease, _) in leases.iter_mut() {
+            if lease.id.as_str() == lease_id {
+                lease.revoked_grants.push(grant.clone());
+            }
+        }
+    }
+    wait_for_relays(leases.iter_mut().map(|(lease, _)| lease));
+}
+
+/// What ended sessions could still act with, already taken from them. It is recorded and closed by
+/// [`AgentRuntime::close_cut_off`].
+struct CutOff {
+    sessions: Vec<(PrincipalSessionId, super::escalation::SessionEndEffects)>,
+    browsers: Vec<(BrowserLease, LeaseEnd)>,
+}
+
+fn ended_ids<'a>(
+    sessions: impl IntoIterator<Item = &'a ManagedPrincipalSession>,
+) -> Vec<(&'a ProfileId, &'a PrincipalSessionId)> {
+    let id = |managed: &'a ManagedPrincipalSession| (&managed.profile_id, &managed.session_id);
+    sessions.into_iter().map(id).collect()
+}
+
+/// Kill a session that an administrator revokes, cut it off, and only then record it: the record
+/// may have to wait for the disk. The result is that of `cut_off`.
+fn revoke_session<T>(
+    audit_gate: &AuditGate,
+    managed: &ManagedPrincipalSession,
+    cut_off: impl FnOnce() -> T,
+) -> T {
+    managed.session.kill();
+    let browsers = cut_off();
+    let revoke_event = super::audit_events::AdminSessionRevokeBuilder::new(
+        managed.session_id.clone(),
+        managed.profile_id.clone(),
+    )
+    .build()
+    .attributed_to(managed.external_principal.as_ref());
+    let _ = audit_gate.record(revoke_event);
+    browsers
+}
+
+/// Close leases that were taken out of the manager and audit it (ADR 0014 section 12): [`cut_off`]
+/// all of them, record how each ended, stop their browsers, then remove their directories
 /// (`browser_lease.cleanup`, and `quarantine` when that found a problem). It waits for the
 /// browsers to end, so the caller holds no lock.
 fn finish_closing(
@@ -417,8 +471,10 @@ fn finish_closing(
     };
     use super::browser::CleanupSafety;
 
-    for (lease, end) in &leases {
-        sign_registry.revoke_by_lease(lease.id.as_str());
+    // Before the first record: each is synced to the disk.
+    cut_off(sign_registry, &mut leases);
+    for (lease, end) in &mut leases {
+        sign_registry.tell_lease_observer(&std::mem::take(&mut lease.revoked_grants));
         let id = lease.id.clone();
         let event = match end {
             LeaseEnd::Revoked(reason) => BrowserLeaseRevokeBuilder::new(id, *reason).build(),
@@ -523,6 +579,21 @@ fn extract_cdp_method_for_audit(json: &str) -> String {
 pub struct ActiveBrowserLease {
     pub lease_id: BrowserLeaseId,
     pub session_id: PrincipalSessionId,
+    /// The browser was ended because its profile was over the limit, and the session has not asked for
+    /// another one yet.
+    pub over_limit: bool,
+}
+
+impl ActiveBrowserLease {
+    /// Whether the session keeps this entry when the browser `ended` ends: that of another browser,
+    /// or with `over_limit` to be told why.
+    fn outlives(&mut self, ended: &BrowserLeaseId, over_limit: bool) -> bool {
+        if self.lease_id != *ended {
+            return true;
+        }
+        self.over_limit |= over_limit;
+        self.over_limit
+    }
 }
 
 pub struct SharedBrowserLease {
@@ -670,9 +741,15 @@ fn pin_store_view(
     if audience != ReportAudience::Admin {
         return None;
     }
-    let indexed = super::lock_order::lock(storage, super::lock_order::LockLevel::Storage)
-        .indexed_credentials();
-    Some(match indexed {
+    let mut storage = super::lock_order::lock(storage, super::lock_order::LockLevel::Storage);
+    let unlisted = storage.unlisted_sites();
+    if !unlisted.is_empty() {
+        return Some(super::doctor_pins::StoreView::Unknown(format!(
+            "the passkeys of {} cannot be listed",
+            unlisted.join(", ")
+        )));
+    }
+    Some(match storage.indexed_credentials() {
         Some(credentials) => super::doctor_pins::StoreView::from_indexed(credentials),
         None => super::doctor_pins::StoreView::Unknown(
             "the backend cannot list its credentials without decrypting them".into(),
@@ -1181,6 +1258,21 @@ pub struct ManagedPrincipalSession {
     pub external_principal: Option<ExternalPrincipal>,
 }
 
+impl ManagedPrincipalSession {
+    /// The processes whose descendants belong to the session: its own, and the client that
+    /// launched it, below which a wrapper runs the MCP server.
+    fn client_roots(&self) -> Vec<u32> {
+        [
+            Some(self.session.child.id()),
+            u32::try_from(self.client_pid).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|pid| *pid > 1)
+        .collect()
+    }
+}
+
 impl std::fmt::Debug for ManagedPrincipalSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManagedPrincipalSession")
@@ -1198,7 +1290,6 @@ impl std::fmt::Debug for ManagedPrincipalSession {
 
 /// A principal session taken out of its slot by the reaper, its end already recorded.
 struct EndedSession {
-    profile_id: ProfileId,
     managed: ManagedPrincipalSession,
     exit_status: Option<std::process::ExitStatus>,
     reason: SessionEndReason,
@@ -1813,6 +1904,7 @@ impl AgentRuntime {
 
         runtime.spawn_loop("agent-accept-loop", Self::accept_loop)?;
         runtime.spawn_loop("agent-runtime-loop", Self::runtime_loop)?;
+        runtime.spawn_loop("agent-profile-size", Self::profile_size_loop)?;
 
         Ok(runtime)
     }
@@ -1899,6 +1991,46 @@ impl AgentRuntime {
         }
 
         info!("Agent runtime loop exiting");
+    }
+
+    /// Ends the browsers whose profiles take too much space, on a thread of its own: the runtime loop
+    /// can wait for seconds.
+    fn profile_size_loop(self: &Arc<Self>) {
+        profile_size::watch(
+            &self.shutdown,
+            || self.manager().open_profiles(),
+            |lease_id| self.close_over_limit(lease_id),
+        );
+    }
+
+    /// End a browser at once, whose profile is over the limit.
+    fn close_over_limit(&self, lease_id: &BrowserLeaseId) {
+        let mut taken = {
+            let mut manager = self.manager();
+            if self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let reason = RevokeReason::ProfileOverLimit;
+            take_revoked(&mut manager, std::slice::from_ref(lease_id), reason)
+        };
+        if taken.is_empty() {
+            return;
+        }
+        self.forget_lease(lease_id, true);
+        // It writes until it is gone, so this comes before the audit.
+        let timeouts = StopTimeouts {
+            sigterm: Duration::ZERO,
+            ..self.manager().stop_timeouts()
+        };
+        stop_browsers(taken.iter_mut().map(|(lease, _)| lease), timeouts);
+        for (lease, _) in &taken {
+            warn!(
+                "browser lease {} of profile {} ended: its profile took more space, or had more \
+                 files, than agents.browser_profile_mib allows",
+                lease.id, lease.profile_id
+            );
+        }
+        self.finish_closing(taken);
     }
 
     /// Answer the waits whose session ended or whose time is over; `last` answers all of them.
@@ -2016,24 +2148,54 @@ impl AgentRuntime {
         profile: &ProfileRuntime,
         session_id: &PrincipalSessionId,
     ) {
+        self.close_cut_off(self.cut_off_sessions(&[(&profile.profile_id, session_id)]));
+    }
+
+    /// Record what [`Self::cut_off_sessions`] took from ended sessions, and close their browsers.
+    fn close_cut_off(&self, cut_off: CutOff) {
+        for (session_id, ended) in cut_off.sessions {
+            self.escalation.finish_session_end(ended);
+            // This writes how many more requests were refused.
+            self.pre_request_refusals.session_ended(&session_id);
+        }
+        self.finish_closing(cut_off.browsers);
+    }
+
+    /// Take from sessions that left their slots, all at once, what they could still act with. It
+    /// records nothing and waits for no process, so that no session keeps anything meanwhile: the
+    /// caller does that with [`Self::close_cut_off`].
+    fn cut_off_sessions(&self, ended: &[(&ProfileId, &PrincipalSessionId)]) -> CutOff {
         // Every way a principal session ends comes through here: its pending pre-requests are
-        // withdrawn and its pre-approvals dropped (ADR 0014 amendment section 2.3), before its
-        // browser is closed. Escalation mutex and audit only; no lock above rank 5 is held.
-        self.escalation.principal_session_ended(session_id);
-        self.pre_request_refusals.session_ended(session_id);
-        self.account_selections.session_ended(session_id);
-        let mut created = {
+        // withdrawn and its pre-approvals dropped (ADR 0014 amendment section 2.3). This comes
+        // before its browser, whose end would drop them for another reason.
+        let sessions = ended
+            .iter()
+            .map(|(_, session_id)| {
+                let ended = self.escalation.end_principal_session(session_id);
+                self.account_selections.session_ended(session_id);
+                ((*session_id).clone(), ended)
+            })
+            .collect();
+        let mut lease_ids = Vec::new();
+        for (profile_id, session_id) in ended {
+            let Some(profile) = self.profiles.get(*profile_id) else {
+                continue;
+            };
             let _lifecycle = super::lock_order::lock(
                 &profile.lifecycle_lock,
                 super::lock_order::LockLevel::ProfileLifecycle,
             );
-            let mut created = profile.launches.cancel(Some(session_id));
-            created
-                .leases
-                .extend(self.forget_browser_of_session(profile, session_id));
-            created
-        };
-        self.close_cancelled(&mut created, RevokeReason::PrincipalExit);
+            let created = profile.launches.cancel(Some(session_id));
+            for bearer in &created.bearers {
+                self.sign_registry.revoke_registration(bearer);
+            }
+            lease_ids.extend(created.leases);
+            lease_ids.extend(self.forget_browser_of_session(profile, session_id));
+        }
+        let mut browsers =
+            take_revoked(&mut self.manager(), &lease_ids, RevokeReason::PrincipalExit);
+        cut_off(&self.sign_registry, &mut browsers);
+        CutOff { sessions, browsers }
     }
 
     /// Drop `session_id` from the bookkeeping of the profile's browsers, and return the browser
@@ -2128,6 +2290,16 @@ impl AgentRuntime {
             .unwrap_or_else(|| profile.profile_config.clone())
     }
 
+    /// The bytes that the profile of a browser may take, from the configuration in force.
+    fn browser_profile_limit(&self) -> u64 {
+        let _level = super::lock_order::enter(super::lock_order::LockLevel::AgentConfig);
+        let config = self
+            .agent_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        u64::from(config.browser_profile_mib) << 20
+    }
+
     /// A new bearer session for a browser launched for `profile_id`: bound to the principal
     /// digest, the revocation epoch now in force and the session TTL (ADR 0014 section 9).
     fn new_bearer_session(
@@ -2146,53 +2318,57 @@ impl AgentRuntime {
 
     /// The revocation epoch moved (a policy reload or a grant revocation): drop the stale bearers
     /// (remembering them, so a late use is audited as `bearer_revoked`), then close every browser
-    /// that held one. The leases the stale bearers were bound to are terminated, cleaned up and
-    /// audited through the browser manager even when no profile bookkeeping names them (an
-    /// admin-launched lease lives only there); the profiles' tracked browsers are closed after.
+    /// that held one, together with the profiles' browsers. The leases the stale bearers were bound to
+    /// are terminated, cleaned up and audited through the browser manager even when no profile
+    /// bookkeeping names them (an admin-launched lease lives only there).
     /// Returns how many bearers were revoked. No lock is held on entry (LOCKING.md: reload).
     fn revoke_stale_bearers_and_close_browsers(&self, current_epoch: u64) -> usize {
         let stale = self.sign_registry.revoke_stale_sessions(current_epoch);
-        self.close_revoked_leases(&stale.lease_ids);
-        for profile in self.profiles.values() {
-            self.cleanup_all_browsers_for_profile(profile, RevokeReason::PolicyReload);
-        }
+        let mut all = self.take_browsers_of_profiles(self.profiles.values());
+        let stale_leases = stale.lease_ids.iter().filter_map(|id| id.parse().ok());
+        all.leases.extend(stale_leases);
+        self.close_cancelled(&mut all, RevokeReason::PolicyReload);
         stale.revoked
     }
 
-    /// Revoke, terminate, clean up and audit the leases named by `lease_ids` (a lease that is
-    /// already gone is skipped).
-    fn close_revoked_leases(&self, lease_ids: &[String]) {
-        let lease_ids: Vec<BrowserLeaseId> =
-            lease_ids.iter().filter_map(|id| id.parse().ok()).collect();
-        self.close_leases(&lease_ids, RevokeReason::PolicyReload);
+    /// Close the browsers of `profiles` all at once, also those an administrator launched, and cancel
+    /// the launches under way.
+    fn close_browsers_of_profiles<'a>(
+        &self,
+        profiles: impl IntoIterator<Item = &'a ProfileRuntime>,
+        reason: RevokeReason,
+    ) {
+        self.close_cancelled(&mut self.take_browsers_of_profiles(profiles), reason);
     }
 
-    /// Close the browsers of the profile, also those an administrator launched, and cancel the
-    /// launches under way.
-    fn cleanup_all_browsers_for_profile(&self, profile: &ProfileRuntime, reason: RevokeReason) {
-        let mut created = {
+    /// Take the browsers of `profiles` out of the bookkeeping and cancel the launches under way.
+    fn take_browsers_of_profiles<'a>(
+        &self,
+        profiles: impl IntoIterator<Item = &'a ProfileRuntime>,
+    ) -> launches::Cancelled {
+        let mut all = launches::Cancelled::default();
+        for profile in profiles {
             let _lifecycle = super::lock_order::lock(
                 &profile.lifecycle_lock,
                 super::lock_order::LockLevel::ProfileLifecycle,
             );
-            let mut created = profile.launches.cancel(None);
+            let created = profile.launches.cancel(None);
+            all.bearers.extend(created.bearers);
+            all.leases.extend(created.leases);
             if let Ok(mut active) = profile.active_browser.lock() {
-                created
-                    .leases
+                all.leases
                     .extend(active.drain().map(|(_, lease)| lease.lease_id));
             }
             if let Ok(mut shared) = profile.shared_browsers.lock() {
-                created.leases.extend(cleanup_all_shared_for_profile(
+                all.leases.extend(cleanup_all_shared_for_profile(
                     &mut shared,
                     &profile.profile_id,
                 ));
             }
-            created
-                .leases
+            all.leases
                 .extend(self.manager().leases_of_profile(&profile.profile_id));
-            created
-        };
-        self.close_cancelled(&mut created, reason);
+        }
+        all
     }
 
     /// Drop expired decrypted credentials from the stores the profiles own, which would otherwise
@@ -2239,9 +2415,7 @@ impl AgentRuntime {
 
         self.shutdown_all_sessions();
 
-        for profile in self.profiles.values() {
-            self.cleanup_all_browsers_for_profile(profile, RevokeReason::DaemonShutdown);
-        }
+        self.close_browsers_of_profiles(self.profiles.values(), RevokeReason::DaemonShutdown);
         // Bounded: one that waits for Vault must not cost the records below.
         let deadline = Instant::now() + WORKER_STOP_GRACE;
         self.admin_workers.join_until(deadline);
@@ -2267,9 +2441,15 @@ impl AgentRuntime {
     /// Drop `lease_id` from every profile's bookkeeping (a lease that ended on its own). Takes
     /// only the short profile bookkeeping locks, which never nest with each other.
     fn forget_lease_in_profiles(&self, lease_id: &BrowserLeaseId) {
+        self.forget_lease(lease_id, false);
+    }
+
+    /// [`Self::forget_lease_in_profiles`]. With `over_limit`, that was the reason, and the sessions
+    /// of the browser are told so when they ask for one again.
+    fn forget_lease(&self, lease_id: &BrowserLeaseId, over_limit: bool) {
         for profile in self.profiles.values() {
             if let Ok(mut active) = profile.active_browser.lock() {
-                active.retain(|_, lease| lease.lease_id != *lease_id);
+                active.retain(|_, lease| lease.outlives(lease_id, over_limit));
             }
             if let Ok(mut shared) = profile.shared_browsers.lock()
                 && shared
@@ -2670,17 +2850,29 @@ impl AgentRuntime {
         );
         drop(sessions);
 
-        for mut managed in terminating {
-            info!(
-                "Terminating principal session {} for profile {} (pid {})",
-                managed.session_id,
-                profile_id,
-                managed.session.child.id()
-            );
-            if let Some(profile) = self.profiles.get(profile_id) {
-                self.cleanup_browser_for_session(profile, &managed.session_id);
-            }
-            let exit_status = managed.session.terminate(TERMINATE_TIMEOUT);
+        // All at once: below, each is waited for.
+        let cut_off = self.cut_off_sessions(&ended_ids(&terminating));
+        let asked: Vec<bool> = terminating
+            .iter()
+            .map(|managed| {
+                info!(
+                    "Terminating principal session {} for profile {} (pid {})",
+                    managed.session_id,
+                    profile_id,
+                    managed.session.child.id()
+                );
+                managed.session.ask_to_end()
+            })
+            .collect();
+        let deadline = Instant::now() + TERMINATE_TIMEOUT;
+        self.close_cut_off(cut_off);
+
+        for (mut managed, asked) in terminating.into_iter().zip(asked) {
+            let exit_status = if asked {
+                managed.session.wait_or_kill(deadline)
+            } else {
+                managed.session.child.try_wait().ok().flatten()
+            };
             self.record_session_end(
                 &managed.session_id,
                 exit_status,
@@ -2794,34 +2986,29 @@ impl AgentRuntime {
             &self.completed_sessions,
             Instant::now(),
         );
+        if ended.is_empty() {
+            return;
+        }
+        // All at once: below, each is waited for.
+        let cut_off = self.cut_off_sessions(&ended_ids(ended.iter().map(|ended| &ended.managed)));
+        for ended in &ended {
+            // Now the process may go.
+            ended.managed.session.kill();
+        }
+        self.close_cut_off(cut_off);
         for EndedSession {
-            profile_id,
             managed,
             exit_status,
             reason,
         } in ended
         {
-            let session_id = managed.session_id.clone();
-            let external_principal = managed.external_principal.clone();
-            // Now the process may go (dropping the session kills it).
-            drop(managed);
-
-            if let Some(profile) = self.profiles.get(&profile_id) {
-                self.cleanup_browser_for_session(profile, &session_id);
-            }
-            self.record_principal_exit(
-                &session_id,
-                &profile_id,
-                external_principal.as_ref(),
-                exit_status,
-                reason,
-            );
+            self.audit_principal_exit(&managed, exit_status, reason);
         }
     }
 
     /// Take the exited, expired and orphaned sessions out of their slots, each one's end recorded
     /// by [`Self::end_session_in_slot`]. The sessions stay alive (their processes unkilled) until
-    /// the caller drops them, so a client that sees the process go can always ask why
+    /// the caller kills or drops them, so a client that sees the process go can always ask why
     /// (`SessionEnd`).
     fn take_ended_sessions(
         managed_sessions: &BTreeMap<ProfileId, Mutex<Vec<ManagedPrincipalSession>>>,
@@ -2870,7 +3057,6 @@ impl AgentRuntime {
                         reason,
                     );
                     ended.push(EndedSession {
-                        profile_id: profile_id.clone(),
                         managed,
                         exit_status,
                         reason,
@@ -3037,30 +3223,28 @@ impl AgentRuntime {
     }
 
     fn shutdown_all_sessions(&self) {
-        for (profile_id, session_slot) in &self.managed_sessions {
-            let ending = Self::end_all_sessions_in_slot(
+        let mut ending = Vec::new();
+        for session_slot in self.managed_sessions.values() {
+            ending.extend(Self::end_all_sessions_in_slot(
                 &self.completed_sessions,
                 &mut super::lock_order::lock(
                     session_slot,
                     super::lock_order::LockLevel::ManagedSession,
                 ),
                 SessionEndReason::DaemonShutdown,
+            ));
+        }
+        // All at once: below, each is waited for.
+        for managed in &ending {
+            info!(
+                "Shutting down principal session {} for profile {}",
+                managed.session_id, managed.profile_id
             );
-            // All at once: below, each is waited for.
-            for managed in &ending {
-                managed.session.kill();
-            }
-            for managed in ending {
-                info!(
-                    "Shutting down principal session {} for profile {}",
-                    managed.session_id, profile_id
-                );
-                if let Some(profile) = self.profiles.get(profile_id) {
-                    self.cleanup_browser_for_session(profile, &managed.session_id);
-                }
-                self.audit_principal_exit(&managed, None, SessionEndReason::DaemonShutdown);
-                drop(managed.session);
-            }
+            managed.session.kill();
+        }
+        self.close_cut_off(self.cut_off_sessions(&ended_ids(&ending)));
+        for managed in ending {
+            self.audit_principal_exit(&managed, None, SessionEndReason::DaemonShutdown);
         }
     }
 
@@ -3100,12 +3284,10 @@ impl AgentRuntime {
         session_id: &PrincipalSessionId,
         profile: &ProfileRuntime,
     ) -> Result<PrincipalResponse, ProtocolError> {
-        let lease_id = profile
-            .active_browser
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .map(|lease| lease.lease_id.clone());
+        let (lease_id, over_limit) = match profile.active_browser.lock().unwrap().get(session_id) {
+            Some(lease) => (Some(lease.lease_id.clone()), lease.over_limit),
+            None => (None, false),
+        };
 
         if let Some(lease_id) = lease_id {
             let browser_mgr = super::lock_order::lock(
@@ -3157,7 +3339,12 @@ impl AgentRuntime {
         Ok(PrincipalResponse::BrowserStatus(
             passless_core::agent::BrowserStatusResponse {
                 running: false,
-                status: "no_browser".into(),
+                status: if over_limit {
+                    "profile_over_limit"
+                } else {
+                    "no_browser"
+                }
+                .into(),
                 cdp_endpoint: None,
                 shared_browser_context: None,
                 interception: None,
@@ -3181,13 +3368,16 @@ impl AgentRuntime {
             .lock()
             .unwrap()
             .get(session_id)
-            .map(|lease| lease.lease_id.clone())
-            .ok_or_else(|| {
-                ProtocolError::new(
+            .map(|lease| match lease.over_limit {
+                false => Ok(lease.lease_id.clone()),
+                true => Err(browser_ensure::browser_over_limit()),
+            })
+            .unwrap_or_else(|| {
+                Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     "no browser lease associated with this principal session",
                     RecommendedAction::FixRequest,
-                )
+                ))
             })?;
 
         let cdp_method = extract_cdp_method_for_audit(request_json);
@@ -3199,7 +3389,10 @@ impl AgentRuntime {
             );
             // The endpoint is not named: only the bootstrap hands it out, and it withholds it while
             // the lease's interception is degraded (review L1).
-            gates::check_browser_control_available(browser_mgr.lease_has_cdp_pipes(&lease_id))?;
+            gates::check_browser_control_available(
+                browser_mgr.lease_has_cdp_pipes(&lease_id),
+                browser_mgr.lease_is_relayed(&lease_id),
+            )?;
             // The same readiness gate as the port-mode bootstrap: no CDP while the daemon cannot
             // confirm that the browser's WebAuthn requests are intercepted.
             let interception = browser_mgr
@@ -3306,7 +3499,11 @@ impl AgentRuntime {
 
         match result {
             Ok(cdp_result) => {
-                let outcome = super::audit_events::BrowserControlOutcome::Success;
+                let outcome = if cdp_result.refused {
+                    super::audit_events::BrowserControlOutcome::Denied
+                } else {
+                    super::audit_events::BrowserControlOutcome::Success
+                };
                 let _ = self.audit_gate.record(
                     super::audit_events::BrowserControlRequestBuilder::new(
                         profile_id.clone(),
@@ -3475,7 +3672,8 @@ impl AgentRuntime {
 
         let browser_lease_state = {
             let active = profile.active_browser.lock().unwrap();
-            (!active.is_empty()).then(|| "active".to_string())
+            let runs = active.values().any(|lease| !lease.over_limit);
+            runs.then(|| "active".to_string())
         };
 
         let generation = self.policy_runtime.current_generation();
@@ -3746,7 +3944,7 @@ impl AgentRuntime {
             managed.session.kill();
         }
 
-        self.cleanup_all_browsers_for_profile(profile, RevokeReason::AdminRevoked);
+        self.close_browsers_of_profiles([profile], RevokeReason::AdminRevoked);
 
         for managed in ending {
             self.audit_principal_exit(&managed, None, SessionEndReason::ProfileDisabled);
@@ -4004,18 +4202,9 @@ impl AgentRuntime {
         rp_id: &Option<String>,
     ) -> Result<AdminResponse, ProtocolError> {
         let mut all_credentials = Vec::new();
+        let mut problems = Vec::new();
 
         for profile in self.profiles.values() {
-            let _op = super::lock_order::lock(
-                &profile.operation_lock,
-                super::lock_order::LockLevel::Operation,
-            );
-
-            let mut storage = super::lock_order::lock(
-                &profile.credential_storage,
-                super::lock_order::LockLevel::Storage,
-            );
-
             let filter = if let Some(rp) = rp_id {
                 // Only RPs the profile has a rule for (exact, or through the wildcard).
                 if self
@@ -4035,45 +4224,22 @@ impl AgentRuntime {
                 crate::storage::CredentialFilter::None
             };
 
-            let mut has_more = true;
-            let first_result = storage.read_first(filter);
-            let mut cred = match first_result {
-                Ok(c) => c,
-                Err(_) => {
-                    break;
+            let in_scope = |stored: &str| match rp_id {
+                Some(rp) => stored.trim().eq_ignore_ascii_case(rp.trim()),
+                None => {
+                    let configured = profile.profile_config.allowed_rp_ids();
+                    let mut configured = configured.iter();
+                    configured.any(|rp| rp.trim().eq_ignore_ascii_case(stored.trim()))
                 }
             };
-
-            while has_more {
-                let rp_match = if let Some(rp) = rp_id {
-                    cred.rp.id.trim().eq_ignore_ascii_case(rp.trim())
-                } else {
-                    profile
-                        .profile_config
-                        .allowed_rp_ids()
-                        .iter()
-                        .any(|configured_rp| {
-                            configured_rp.trim().eq_ignore_ascii_case(cred.rp.id.trim())
-                        })
-                };
-
-                if rp_match {
-                    let cred_ref =
-                        passless_core::agent::CredentialRef::with_default_domain(&cred.id);
-                    all_credentials.push(passless_core::agent::CredentialSummary {
-                        credential_ref: cred_ref,
-                        rp_id: cred.rp.id.clone(),
-                        user_name: cred.user.name.clone().unwrap_or_default(),
-                        display_name: cred.user.display_name.clone().unwrap_or_default(),
-                        created_at: None,
-                    });
-                }
-
-                match storage.read_next() {
-                    Ok(next) => cred = next,
-                    Err(_) => has_more = false,
-                }
-            }
+            let store = ProfileStore {
+                profile_id: &profile.profile_id,
+                operation_lock: &profile.operation_lock,
+                storage: &profile.credential_storage,
+            };
+            let (credentials, problem) = list_credentials(store, filter, in_scope);
+            all_credentials.extend(credentials);
+            problems.extend(problem);
         }
 
         let total = all_credentials.len() as u32;
@@ -4081,6 +4247,7 @@ impl AgentRuntime {
             passless_core::agent::CredentialList {
                 credentials: all_credentials,
                 total,
+                problems,
             },
         ))
     }
@@ -4089,6 +4256,7 @@ impl AgentRuntime {
         &self,
         credential_ref: &passless_core::agent::CredentialRef,
     ) -> Result<AdminResponse, ProtocolError> {
+        let mut unreadable = None;
         for profile in self.profiles.values() {
             let is_in_profile = profile
                 .profile_config
@@ -4110,22 +4278,12 @@ impl AgentRuntime {
                 super::lock_order::LockLevel::Storage,
             );
 
-            let mut has_more = true;
-            let first_result = storage.read_first(crate::storage::CredentialFilter::None);
-            let mut cred = match first_result {
-                Ok(c) => c,
-                Err(e) => {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Internal,
-                        format!("storage enumeration failed: {}", e),
-                        RecommendedAction::Retry,
-                    ));
+            match find_credential_by_ref(&mut **storage, credential_ref) {
+                // Another profile may have it too.
+                Ok(Some(Stored::Unreadable { rp_id, .. })) => {
+                    unreadable.get_or_insert(super::sign::cannot_open(&rp_id));
                 }
-            };
-
-            while has_more {
-                let actual_ref = passless_core::agent::CredentialRef::with_default_domain(&cred.id);
-                if actual_ref == *credential_ref {
+                Ok(Some(Stored::Readable(cred))) => {
                     return Ok(AdminResponse::CredentialInfo(
                         passless_core::agent::CredentialInfo {
                             credential_ref: credential_ref.clone(),
@@ -4135,19 +4293,20 @@ impl AgentRuntime {
                         },
                     ));
                 }
-
-                match storage.read_next() {
-                    Ok(next) => cred = next,
-                    Err(_) => has_more = false,
+                Ok(None) => {}
+                Err(e) => {
+                    unreadable.get_or_insert(unreadable_store(&profile.profile_id, &e));
                 }
             }
         }
 
-        Err(ProtocolError::new(
-            ErrorCode::NotFound,
-            "credential not found",
-            RecommendedAction::FixRequest,
-        ))
+        Err(unreadable.unwrap_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::NotFound,
+                "credential not found",
+                RecommendedAction::FixRequest,
+            )
+        }))
     }
 
     fn handle_admin_revoke_credential(
@@ -4162,9 +4321,7 @@ impl AgentRuntime {
             let _ = self.policy_runtime.revoke_grant_by_id(grant_id);
         }
 
-        for profile in self.profiles.values() {
-            self.cleanup_all_browsers_for_profile(profile, RevokeReason::AdminRevoked);
-        }
+        self.close_browsers_of_profiles(self.profiles.values(), RevokeReason::AdminRevoked);
 
         let revoke_event =
             super::audit_events::AdminCredentialRevokeBuilder::new(credential_ref.clone()).build();
@@ -4381,12 +4538,10 @@ impl AgentRuntime {
                 )
             })?;
 
-        for profile in self.profiles.values() {
-            if profile.profile_id != details.profile_id {
-                continue;
-            }
-            self.cleanup_all_browsers_for_profile(profile, RevokeReason::AdminRevoked);
-        }
+        self.close_browsers_of_profiles(
+            self.profiles.get(&details.profile_id),
+            RevokeReason::AdminRevoked,
+        );
 
         Ok(AdminResponse::GrantRevoked)
     }
@@ -4504,18 +4659,10 @@ impl AgentRuntime {
                     managed.session.child.id()
                 );
 
-                let revoke_event = super::audit_events::AdminSessionRevokeBuilder::new(
-                    session_id.clone(),
-                    profile_id.clone(),
-                )
-                .build()
-                .attributed_to(managed.external_principal.as_ref());
-                let _ = self.audit_gate.record(revoke_event);
-                managed.session.kill();
-
-                if let Some(profile) = self.profiles.get(profile_id) {
-                    self.cleanup_browser_for_session(profile, session_id);
-                }
+                let cut_off = revoke_session(&self.audit_gate, &managed, || {
+                    self.cut_off_sessions(&[(profile_id, session_id)])
+                });
+                self.close_cut_off(cut_off);
                 self.audit_principal_exit(&managed, None, SessionEndReason::Revoked);
 
                 drop(managed.session);
@@ -4668,6 +4815,7 @@ impl AgentRuntime {
             // parent-death signal fires only when the daemon dies (defect B1); revocation,
             // expiry and session end terminate it explicitly.
             bind_parent_death: true,
+            profile_limit: self.browser_profile_limit(),
         };
 
         // A live lease whose bearers were all revoked (a grant revocation or a reload is closing
@@ -4793,6 +4941,7 @@ impl AgentRuntime {
         ) {
             Ok(readiness) => readiness,
             Err(e) => {
+                let e = e.or_no_space(&config.runtime_root);
                 warn!("browser launch for profile={} failed: {}", profile_id, e);
                 self.sign_registry.revoke_registration(&bearer_token);
                 self.close_failed_launch(&lease_id, turn);
@@ -4818,37 +4967,16 @@ impl AgentRuntime {
         // backend that is both in RP scope and in the optional configured
         // credential scope. Selection for a concrete ceremony happens in the
         // sign handler using allowCredentials/discoverable semantics.
-        let mut credential_refs = Vec::new();
         let mut storage = super::lock_order::lock(
             &profile.backend.credential_storage,
             super::lock_order::LockLevel::Storage,
         );
-        if let Ok(mut cred) = storage.read_first(crate::storage::CredentialFilter::None) {
-            loop {
-                // A `*` scope covers every RP but `localhost` (ADR 0014 section 6.1).
-                let rp_allowed = config.rp_ids.iter().any(|rp| {
-                    rp.eq_ignore_ascii_case(&cred.rp.id)
-                        || (rp == passless_core::agent::config::ANY_RP_ID
-                            && !cred.rp.id.eq_ignore_ascii_case(
-                                passless_core::agent::config::LOCALHOST_RP_ID,
-                            ))
-                });
-                let credential_ref =
-                    passless_core::agent::CredentialRef::with_default_domain(&cred.id);
-                let credential_allowed = profile_config
-                    .credential_refs
-                    .as_ref()
-                    .is_none_or(|refs| refs.iter().any(|candidate| candidate == &credential_ref));
-                if rp_allowed && credential_allowed {
-                    credential_refs.push(credential_ref);
-                }
-                match storage.read_next() {
-                    Ok(next) => cred = next,
-                    Err(_) => break,
-                }
-            }
-        }
-
+        let credential_refs = browser_ensure::credentials_in_scope(
+            &mut **storage,
+            profile_id,
+            &config.rp_ids,
+            profile_config.credential_refs.as_deref(),
+        );
         drop(storage);
 
         // Nothing until the activation waits. From here on whoever cancels the launch finds the lease
@@ -5265,6 +5393,7 @@ impl PrincipalHandler for AgentRuntime {
         let process_digest = managed.process_digest.clone();
         let deadline = managed.deadline;
         let external_principal = managed.external_principal.clone();
+        let client_roots = managed.client_roots();
         drop(sessions);
 
         match request {
@@ -5315,8 +5444,12 @@ impl PrincipalHandler for AgentRuntime {
                 start_url.as_deref(),
                 *headed,
                 *direct_cdp,
+                &client_roots,
                 profile,
             ),
+            PrincipalRequest::BrowserCookies { url } => {
+                self.handle_browser_cookies(&session_id, external_principal.as_ref(), url, profile)
+            }
             PrincipalRequest::BrowserControl {
                 request_json,
                 timeout_ms,
@@ -5369,8 +5502,68 @@ struct ProfileStore<'a> {
     storage: &'a Mutex<Box<dyn CredentialStorage>>,
 }
 
-/// Delete a credential from the first of `stores` that has it. One that cannot be read does not keep the
-/// others from being searched, and is the error if none has it: it may be there.
+/// The credentials that `filter` finds and whose site is `in_scope`, and what there is besides them.
+fn list_credentials(
+    store: ProfileStore,
+    filter: crate::storage::CredentialFilter,
+    in_scope: impl Fn(&str) -> bool,
+) -> (Vec<passless_core::agent::CredentialSummary>, Option<String>) {
+    use super::lock_order::{LockLevel, lock};
+
+    let _op = lock(store.operation_lock, LockLevel::Operation);
+    let mut storage = lock(store.storage, LockLevel::Storage);
+    let mut credentials = Vec::new();
+    let mut read = HashSet::new();
+    let walked = for_each_readable(&mut *storage, filter, |cred| {
+        read.insert(cred.id.clone());
+        if in_scope(&cred.rp.id) {
+            credentials.push(passless_core::agent::CredentialSummary {
+                credential_ref: passless_core::agent::CredentialRef::with_default_domain(&cred.id),
+                rp_id: cred.rp.id,
+                user_name: cred.user.name.unwrap_or_default(),
+                display_name: cred.user.display_name.unwrap_or_default(),
+                created_at: None,
+            });
+        }
+        ControlFlow::Continue(())
+    });
+    let mut sites = match walked {
+        Ok(0) => return (credentials, None),
+        Ok(_) => passed_over(&*storage, &read),
+        Err(_) => None,
+    };
+    let id = store.profile_id;
+    let Some(sites) = &mut sites else {
+        let problem =
+            format!("profile '{id}': its passkey store cannot be read, or not completely");
+        return (credentials, Some(problem));
+    };
+    sites.retain(|(site, _)| in_scope(site));
+    let keep = sites.iter().find_map(|(_, id)| storage.reason_to_keep(id));
+    let unreadable: Vec<_> = sites
+        .iter()
+        .map(|(site, id)| {
+            let credential_ref = passless_core::agent::CredentialRef::with_default_domain(id);
+            format!("{credential_ref} ({site})")
+        })
+        .collect();
+    let problem = (!unreadable.is_empty()).then(|| {
+        format!(
+            "profile '{id}': cannot be opened ({}): {}",
+            match keep {
+                Some(reason) => format!("do not delete them: at least one {reason}"),
+                None =>
+                    "damaged, or encrypted with a key that this daemon does not have".to_string(),
+            },
+            unreadable.join(", ")
+        )
+    });
+    (credentials, problem)
+}
+
+/// Delete a credential from the first of `stores` that has it, also if it cannot be opened. A store that
+/// cannot be read does not keep the others from being searched, and is the error if none has it: it may be
+/// there.
 fn delete_credential<'a>(
     stores: impl Iterator<Item = ProfileStore<'a>>,
     audit_gate: &AuditGate,
@@ -5382,20 +5575,29 @@ fn delete_credential<'a>(
     for store in stores {
         let _op = lock(store.operation_lock, LockLevel::Operation);
         let mut storage = lock(store.storage, LockLevel::Storage);
-        let cred = match find_credential_by_ref(&mut **storage, credential_ref) {
-            Ok(Some(cred)) => cred,
+        let (rp_id, id) = match find_credential_by_ref(&mut **storage, credential_ref) {
+            Ok(Some(Stored::Readable(cred))) => (cred.rp.id, cred.id),
+            Ok(Some(Stored::Unreadable { rp_id, id })) => {
+                if let Some(reason) = storage.reason_to_keep(&id) {
+                    return Err(ProtocolError::new(
+                        ErrorCode::InvalidState,
+                        format!(
+                            "not deleted: the passkey for {rp_id} cannot be opened here: it {reason}"
+                        ),
+                        RecommendedAction::Abort,
+                    ));
+                }
+                (rp_id, id)
+            }
             Ok(None) => continue,
             Err(e) => {
-                let message = format!(
-                    "failed to read the credential store of profile '{}': {e}",
-                    store.profile_id
-                );
-                warn!("{message}");
-                unreadable.get_or_insert(message);
+                let error = unreadable_store(store.profile_id, &e);
+                warn!("{}", error.message);
+                unreadable.get_or_insert(error);
                 continue;
             }
         };
-        storage.delete(&cred.id).map_err(|e| {
+        storage.delete(&id).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 format!("failed to delete credential: {e}"),
@@ -5406,7 +5608,7 @@ fn delete_credential<'a>(
         let delete_event = super::audit_events::AdminCredentialDeleteBuilder::new(
             store.profile_id.clone(),
             credential_ref.clone(),
-            &cred.rp.id,
+            &rp_id,
         )
         .build();
         let _ = audit_gate.record(delete_event);
@@ -5414,43 +5616,95 @@ fn delete_credential<'a>(
         return Ok(AdminResponse::Deleted);
     }
 
-    Err(match unreadable {
-        Some(message) => ProtocolError::new(ErrorCode::Internal, message, RecommendedAction::Retry),
-        None => ProtocolError::new(
+    Err(unreadable.unwrap_or_else(|| {
+        ProtocolError::new(
             ErrorCode::NotFound,
             "credential not found in any isolated profile",
             RecommendedAction::FixRequest,
-        ),
-    })
+        )
+    }))
 }
 
-/// The credential of `storage` whose reference is `credential_ref`. `DoesNotExist` ends the
-/// iteration (an empty store has no first credential); any other storage error is returned, never
-/// mistaken for "not found".
+/// [`find_credential_by_ref`] failed for a profile.
+fn unreadable_store(profile_id: &ProfileId, error: &soft_fido2::Error) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        format!("profile '{profile_id}': failed to read the credential store: {error}"),
+        RecommendedAction::Retry,
+    )
+}
+
+/// A credential that the store has.
+enum Stored {
+    Readable(Box<soft_fido2::Credential>),
+    /// It cannot be opened. Only its file or its name in the store tells this.
+    Unreadable {
+        rp_id: String,
+        id: Vec<u8>,
+    },
+}
+
+/// The credential of `storage` whose reference is `credential_ref`. An error is a store that cannot tell,
+/// never mistaken for "not found".
 fn find_credential_by_ref(
     storage: &mut dyn CredentialStorage,
     credential_ref: &passless_core::agent::CredentialRef,
-) -> std::result::Result<Option<soft_fido2::Credential>, soft_fido2::Error> {
-    let mut next = storage.read_first(crate::storage::CredentialFilter::None);
-    loop {
-        match next {
-            Ok(cred) => {
-                if passless_core::agent::CredentialRef::with_default_domain(&cred.id)
-                    == *credential_ref
-                {
-                    return Ok(Some(cred));
-                }
-            }
-            Err(soft_fido2::Error::DoesNotExist) => return Ok(None),
-            Err(e) => return Err(e),
+) -> soft_fido2::Result<Option<Stored>> {
+    let is_wanted =
+        |id: &[u8]| passless_core::agent::CredentialRef::with_default_domain(id) == *credential_ref;
+    // The index tells it without opening the others, which can take long or fail.
+    if let Some(found) = read_indexed(storage, is_wanted)? {
+        return Ok(Some(found));
+    }
+    let mut found = None;
+    let walked = for_each_readable(storage, crate::storage::CredentialFilter::None, |cred| {
+        if is_wanted(&cred.id) {
+            found = Some(Stored::Readable(Box::new(cred)));
+            return ControlFlow::Break(());
         }
-        next = storage.read_next();
+        ControlFlow::Continue(())
+    });
+    if found.is_some() {
+        return Ok(found);
+    }
+    // The walk may have refreshed the index.
+    if let Some(found) = read_indexed(storage, is_wanted)? {
+        return Ok(Some(found));
+    }
+    match walked? {
+        0 => Ok(None),
+        // One of those that cannot be opened may be it.
+        _ if storage.indexed_credentials().is_none() => Err(soft_fido2::Error::Other),
+        _ => Ok(None),
+    }
+}
+
+/// The credential that `is_wanted`, if the index of the store has it.
+fn read_indexed(
+    storage: &mut dyn CredentialStorage,
+    is_wanted: impl Fn(&[u8]) -> bool,
+) -> soft_fido2::Result<Option<Stored>> {
+    let mut stored = storage.indexed_credentials().into_iter().flatten();
+    let Some((rp_id, id)) = stored.find(|(_, id)| is_wanted(id)) else {
+        return Ok(None);
+    };
+    match storage.read(&id) {
+        Ok(credential) => Ok(Some(Stored::Readable(Box::new(credential)))),
+        Err(CANNOT_OPEN) => Ok(Some(Stored::Unreadable { rp_id, id })),
+        // Its file is gone since the index was made.
+        Err(soft_fido2::Error::DoesNotExist) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::storage::tests::{BOTH_ORDERS, Damaged};
+
+    mod over_limit;
+    mod session_end;
 
     /// A storage that only reports a credential count.
     struct CountOnlyStorage(usize);
@@ -5529,6 +5783,14 @@ mod tests {
         );
         drop(held);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let mut closed = Damaged::with(&[1], &[]);
+        closed.unlisted = vec!["closed.example".into()];
+        let closed: Mutex<Box<dyn CredentialStorage>> = Mutex::new(Box::new(closed));
+        assert!(matches!(
+            pin_store_view(ReportAudience::Admin, &closed),
+            Some(super::super::doctor_pins::StoreView::Unknown(why)) if why.contains("closed.example")
+        ));
 
         // The operator's report does read the index, once.
         let view = pin_store_view(ReportAudience::Admin, &storage).expect("admin view");
@@ -5821,6 +6083,171 @@ mod tests {
             find_credential_by_ref(&mut broken, &reference),
             Err(soft_fido2::Error::Other)
         ));
+    }
+
+    fn ref_of(id: u8) -> passless_core::agent::CredentialRef {
+        passless_core::agent::CredentialRef::with_default_domain(&[id; 4])
+    }
+
+    #[test]
+    fn credential_lookup_goes_past_what_cannot_be_opened() {
+        for ids in BOTH_ORDERS {
+            let mut store = Damaged::with(ids, &[1]);
+            let found = find_credential_by_ref(&mut store, &ref_of(2)).unwrap();
+            assert!(matches!(found, Some(Stored::Readable(found)) if found.id == [2; 4]));
+            assert!(matches!(
+                find_credential_by_ref(&mut store, &ref_of(1)),
+                Ok(Some(Stored::Unreadable { rp_id, id })) if rp_id == "example.com" && id == [1; 4]
+            ));
+            assert!(matches!(
+                find_credential_by_ref(&mut store, &ref_of(3)),
+                Ok(None)
+            ));
+            // A site that cannot be listed does not hide those of the others.
+            store.unlisted = vec!["closed.example".into()];
+            assert!(matches!(
+                find_credential_by_ref(&mut store, &ref_of(1)),
+                Ok(Some(Stored::Unreadable { .. }))
+            ));
+            assert!(find_credential_by_ref(&mut store, &ref_of(3)).is_err());
+            store.unlisted.clear();
+            // It may be one of those that the store does not give any more.
+            store.answers = 1;
+            assert!(matches!(
+                find_credential_by_ref(&mut store, &ref_of(3)),
+                Err(soft_fido2::Error::Other)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_credential_whose_file_was_removed_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let mut store = crate::storage::LocalStorageAdapter::new(path.clone()).unwrap();
+        let credential = crate::storage::local::tests::credential(1);
+        store
+            .write(crate::storage::credential_ref(&credential))
+            .unwrap();
+        std::fs::remove_file(path.join("example.com/01010101.bin")).unwrap();
+        assert!(matches!(
+            find_credential_by_ref(&mut store, &ref_of(1)),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn the_admin_list_has_all_that_can_be_opened_and_tells_the_rest() {
+        let profile_id = ProfileId::new("a").unwrap();
+        let list = |store: Damaged| {
+            let store = ProfileStore {
+                profile_id: &profile_id,
+                operation_lock: &Mutex::new(()),
+                storage: &Mutex::new(Box::new(store) as Box<dyn CredentialStorage>),
+            };
+            let all = crate::storage::CredentialFilter::None;
+            let (found, problem) = list_credentials(store, all, |site| site == "example.com");
+            let found: Vec<_> = found.into_iter().map(|c| c.credential_ref).collect();
+            (found, problem.unwrap_or_default())
+        };
+        for ids in BOTH_ORDERS {
+            let (found, problem) = list(Damaged::with(ids, &[1]));
+            assert_eq!(found, [ref_of(2)]);
+            assert!(
+                problem.ends_with(&format!(": {} (example.com)", ref_of(1))),
+                "{problem}"
+            );
+        }
+        let mut kept = Damaged::with(&[1, 2], &[1]);
+        kept.keep = Some("was made for the portable TPM");
+        let (_, problem) = list(kept);
+        assert!(problem.contains("do not delete them"), "{problem}");
+        assert!(problem.contains("portable TPM"), "{problem}");
+        let (found, problem) = list(Damaged::with(&[1, 2], &[1, 2]));
+        assert!(
+            found.is_empty() && problem.contains(&ref_of(2).to_string()),
+            "{problem}"
+        );
+
+        // One of a site that was not asked for is not told.
+        let mut other = Damaged::with(&[1, 2], &[1]);
+        other.stored[0].rp.id = "other.example".into();
+        assert_eq!(list(other), (vec![ref_of(2)], String::new()));
+        assert_eq!(list(Damaged::with(&[], &[])), (vec![], String::new()));
+
+        for answers in [0, 1] {
+            let mut down = Damaged::with(&[2, 3], &[]);
+            down.answers = answers;
+            let (found, problem) = list(down);
+            assert_eq!(found.len(), answers);
+            assert!(problem.contains("cannot be read"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn a_launch_has_the_passkeys_that_cannot_be_opened_in_its_scope() {
+        let profile_id = ProfileId::new("a").unwrap();
+        let scope = |mut store: Damaged, pins: Option<&[_]>| {
+            let sites = ["example.com".to_string()];
+            let mut found =
+                browser_ensure::credentials_in_scope(&mut store, &profile_id, &sites, pins);
+            found.sort_by_key(|found| *found != ref_of(1));
+            found
+        };
+        for ids in BOTH_ORDERS {
+            let store = || Damaged::with(ids, &[1]);
+            assert_eq!(scope(store(), None), [ref_of(1), ref_of(2)]);
+            assert_eq!(scope(store(), Some(&[ref_of(1)])), [ref_of(1)]);
+            assert_eq!(scope(store(), Some(&[ref_of(2)])), [ref_of(2)]);
+            let mut other = store();
+            for credential in &mut other.stored {
+                credential.rp.id = "other.example".into();
+            }
+            assert!(scope(other, None).is_empty());
+        }
+        let mut down = Damaged::with(&[1, 2], &[]);
+        down.answers = 1;
+        assert_eq!(
+            scope(down, Some(&[ref_of(1), ref_of(2)])),
+            [ref_of(1), ref_of(2)]
+        );
+    }
+
+    #[test]
+    fn a_passkey_is_deleted_past_one_that_cannot_be_opened_and_so_is_that_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (audit_gate, _) = lease_audit_gate(dir.path());
+        let profile_id = ProfileId::new("a").unwrap();
+        for ids in BOTH_ORDERS {
+            let lock = Mutex::new(());
+            let storage: Box<dyn CredentialStorage> = Box::new(Damaged::with(ids, &[1]));
+            let storage = Mutex::new(storage);
+            let delete = |id| {
+                let store = ProfileStore {
+                    profile_id: &profile_id,
+                    operation_lock: &lock,
+                    storage: &storage,
+                };
+                delete_credential([store].into_iter(), &audit_gate, &ref_of(id))
+            };
+            assert_eq!(delete(2).unwrap(), AdminResponse::Deleted);
+            assert_eq!(delete(3).unwrap_err().code, ErrorCode::NotFound);
+            assert_eq!(storage.lock().unwrap().count_credentials(), 1);
+            // It has no other use than to be deleted.
+            assert_eq!(delete(1).unwrap(), AdminResponse::Deleted);
+            assert_eq!(delete(1).unwrap_err().code, ErrorCode::NotFound);
+            assert_eq!(storage.lock().unwrap().count_credentials(), 0);
+
+            // Unless it opens with another setting.
+            let mut kept = Damaged::with(ids, &[1]);
+            kept.keep = Some("was made for the portable TPM");
+            *storage.lock().unwrap() = Box::new(kept);
+            let error = delete(1).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState);
+            assert!(error.message.contains("portable TPM"), "{error:?}");
+            assert_eq!(storage.lock().unwrap().count_credentials(), 2);
+            assert_eq!(delete(2).unwrap(), AdminResponse::Deleted);
+        }
     }
 
     #[test]
@@ -6198,9 +6625,28 @@ register = "deny"
         let lease = ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: session_id.clone(),
+            over_limit: false,
         };
         assert_eq!(lease.lease_id, lease_id);
         assert_eq!(lease.session_id, session_id);
+    }
+
+    #[test]
+    fn only_a_session_whose_browser_was_over_the_limit_is_told() {
+        let ended = BrowserLeaseId::new();
+        let lease = |lease_id: &BrowserLeaseId| ActiveBrowserLease {
+            lease_id: lease_id.clone(),
+            session_id: PrincipalSessionId::new(),
+            over_limit: false,
+        };
+        assert!(!lease(&ended).outlives(&ended, false));
+
+        let mut told = lease(&ended);
+        assert!(told.outlives(&ended, true) && told.over_limit);
+        assert!(told.outlives(&ended, false), "its cleanup comes later");
+
+        let mut other = lease(&BrowserLeaseId::new());
+        assert!(other.outlives(&ended, true) && !other.over_limit);
     }
 
     #[test]
@@ -6210,6 +6656,7 @@ register = "deny"
         let active = ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: session_id.clone(),
+            over_limit: false,
         };
         let mutex: Mutex<Option<ActiveBrowserLease>> = Mutex::new(None);
         assert!(mutex.lock().unwrap().is_none());
@@ -6231,6 +6678,7 @@ register = "deny"
         let lease = ActiveBrowserLease {
             lease_id: BrowserLeaseId::new(),
             session_id: session_a.clone(),
+            over_limit: false,
         };
         assert_ne!(lease.session_id, session_b);
     }
@@ -6255,6 +6703,7 @@ register = "deny"
         let lease = ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: session_id.clone(),
+            over_limit: false,
         };
         assert_eq!(lease.lease_id, lease_id);
         assert_eq!(lease.session_id, session_id);
@@ -6498,6 +6947,33 @@ register = "deny"
         assert!(!shared.contains_key(&profile_id));
     }
 
+    /// A browser that is `/bin/sleep`.
+    fn sleeping_browser(dir: &std::path::Path) -> BrowserConfig {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = dir.join("runtime-root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        BrowserConfig {
+            executable: PathBuf::from("/bin/sleep"),
+            start_url: None,
+            extra_args: vec!["60".to_string()],
+            runtime_root: root,
+            ttl: Duration::from_secs(300),
+            login_timeout: Duration::from_secs(300),
+            rp_ids: vec!["example.com".to_string()],
+            start_url_rules: Vec::new(),
+            target_uid: unsafe { libc::getuid() },
+            target_gid: unsafe { libc::getgid() },
+            daemon_uid: 0,
+            daemon_gid: 0,
+            cdp_expose: CdpExposeMode::default(),
+            cdp_port: 9222,
+            bind_parent_death: true,
+            profile_limit: 512 << 20,
+        }
+    }
+
     /// A lease of `profile` running `/bin/sleep`, known only to the browser manager.
     fn launch_sleeping_lease(
         dir: &std::path::Path,
@@ -6516,28 +6992,7 @@ register = "deny"
         BrowserLeaseId,
         Arc<super::super::browser::MockClock>,
     ) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = dir.join("runtime-root");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let config = BrowserConfig {
-            executable: PathBuf::from("/bin/sleep"),
-            start_url: None,
-            extra_args: vec!["60".to_string()],
-            runtime_root: root,
-            ttl: Duration::from_secs(300),
-            login_timeout: Duration::from_secs(300),
-            rp_ids: vec!["example.com".to_string()],
-            start_url_rules: Vec::new(),
-            target_uid: unsafe { libc::getuid() },
-            target_gid: unsafe { libc::getgid() },
-            daemon_uid: 0,
-            daemon_gid: 0,
-            cdp_expose: CdpExposeMode::default(),
-            cdp_port: 9222,
-            bind_parent_death: true,
-        };
+        let config = sleeping_browser(dir);
         let clock = Arc::new(super::super::browser::MockClock::new());
         let mut manager = BrowserProcessManager::with_spawner(
             clock.clone(),
@@ -6754,6 +7209,127 @@ register = "deny"
     }
 
     #[test]
+    fn closing_leases_cuts_off_every_relay_client_before_the_first_record() {
+        use super::super::audit::{FaultInjector, FaultPoint};
+        use super::super::cdp_relay::RelayOptions;
+        use std::io::{ErrorKind, Read};
+        use std::net::TcpStream;
+
+        /// Notes at the first record whether each client was cut off.
+        #[derive(Clone, Default)]
+        struct AtFirstRecord {
+            clients: Arc<Mutex<Vec<TcpStream>>>,
+            cut_off: Arc<Mutex<Vec<bool>>>,
+        }
+        impl FaultInjector for AtFirstRecord {
+            fn should_fail(&self, point: FaultPoint) -> bool {
+                if point == FaultPoint::WriteRecord {
+                    for mut client in self.clients.lock().unwrap().drain(..) {
+                        client
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let cut_off = match client.read(&mut [0; 1]) {
+                            Ok(read) => read == 0,
+                            Err(e) => {
+                                !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                            }
+                        };
+                        self.cut_off.lock().unwrap().push(cut_off);
+                    }
+                }
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let observer = AtFirstRecord::default();
+        let audit_gate = AuditGate::open_with_faults(
+            dir.path().join("audit"),
+            1024 * 1024,
+            Box::new(observer.clone()),
+        )
+        .unwrap();
+        let profile = ProfileId::new("test-profile").unwrap();
+        let mut taken = Vec::new();
+        let mut timeouts = None;
+        let mut browser_ends = Vec::new();
+        for name in ["one", "two"] {
+            let (mut manager, lease_id) = launch_sleeping_lease(&dir.path().join(name), &profile);
+            let options = || RelayOptions {
+                label: name.to_string(),
+                user_check: Arc::new(|_, _| Ok(())),
+                client_check: Arc::new(|_, _| Ok(())),
+                on_refused: Box::new(|_| {}),
+                descriptors_low: || false,
+                limits: Default::default(),
+            };
+            browser_ends.push(manager.set_silent_cdp(&lease_id));
+            let endpoint = manager.serve_cdp_relay(&lease_id, options).unwrap();
+            let address = endpoint.trim_start_matches("ws://").split('/').next();
+            let client = TcpStream::connect(address.unwrap()).unwrap();
+            observer.clients.lock().unwrap().push(client);
+            timeouts = Some(manager.stop_timeouts());
+            taken.extend(take_revoked(
+                &mut manager,
+                &[lease_id],
+                RevokeReason::PrincipalExit,
+            ));
+        }
+
+        finish_closing(
+            &audit_gate,
+            &SignContextRegistry::new(),
+            timeouts.unwrap(),
+            taken,
+        );
+        assert_eq!(*observer.cut_off.lock().unwrap(), [true, true]);
+    }
+
+    /// The relay's thread is busy with a connection, as it can be with a large message.
+    #[test]
+    fn a_browser_whose_relay_does_not_end_is_killed_before_the_first_record() {
+        use super::super::cdp_relay::RelayOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ProfileId::new("test-profile").unwrap();
+        let (mut manager, lease_id) = launch_sleeping_lease(dir.path(), &profile);
+        let _browser_ends = manager.set_silent_cdp(&lease_id);
+        let (busy, is_busy) = std::sync::mpsc::channel();
+        let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+        let goes_on = Mutex::new(goes_on);
+        let options = || RelayOptions {
+            label: "test".to_string(),
+            user_check: Arc::new(|_, _| Ok(())),
+            client_check: Arc::new(move |_, _| {
+                busy.send(()).unwrap();
+                let _ = goes_on.lock().unwrap().recv();
+                Ok(())
+            }),
+            on_refused: Box::new(|_| {}),
+            descriptors_low: || false,
+            limits: Default::default(),
+        };
+        let endpoint = manager.serve_cdp_relay(&lease_id, options).unwrap();
+        let address = endpoint.trim_start_matches("ws://").split('/').next();
+        let _client = std::net::TcpStream::connect(address.unwrap()).unwrap();
+        is_busy.recv().unwrap();
+
+        let pid = manager.snapshot(&lease_id).unwrap().pid;
+        let (probed, ended) = std::sync::mpsc::channel();
+        let audit_gate = probing_audit_gate(dir.path(), move || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            probed.send(!stat.contains(") S ")).unwrap();
+        });
+        let timeouts = manager.stop_timeouts();
+        let mut taken = take_revoked(&mut manager, &[lease_id], RevokeReason::PrincipalExit);
+        // SIGTERM is not what ends it.
+        taken[0].0.pretend_asked_to_end();
+        finish_closing(&audit_gate, &SignContextRegistry::new(), timeouts, taken);
+        assert_eq!(ended.try_recv(), Ok(true));
+        drop(go_on);
+    }
+
+    #[test]
     fn a_crashed_lease_is_audited_once_with_its_exit_code_then_cleaned_up() {
         let dir = tempfile::tempdir().unwrap();
         let (audit_gate, audit_dir) = lease_audit_gate(dir.path());
@@ -6813,6 +7389,10 @@ register = "deny"
     fn exited_managed_session(profile: &ProfileId) -> ManagedPrincipalSession {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         child.wait().unwrap();
+        managed_session(profile, child)
+    }
+
+    fn managed_session(profile: &ProfileId, child: std::process::Child) -> ManagedPrincipalSession {
         let pid = child.id() as i32;
         let now = Instant::now();
         ManagedPrincipalSession {
@@ -6829,7 +7409,7 @@ register = "deny"
                     String::new(),
                     super::super::launcher::NamespaceInodes::new(0, 0, 0),
                 ),
-                pidfd: None,
+                pidfd: super::super::launcher::try_open_pidfd(pid),
                 proc_root: PathBuf::from("/proc"),
             },
             process_digest: super::super::identity::ProcessIdentityDigest::compute(0, 0, 0, &[]),
@@ -6838,6 +7418,106 @@ register = "deny"
             client_pid: std::process::id() as i32,
             external_principal: None,
         }
+    }
+
+    /// An audit gate that asks `probe` at its first record.
+    struct AtFirstRecord<F>(Mutex<Option<F>>);
+
+    impl<F: FnOnce() + Send> super::super::audit::FaultInjector for AtFirstRecord<F> {
+        fn should_fail(&self, point: super::super::audit::FaultPoint) -> bool {
+            if point == super::super::audit::FaultPoint::WriteRecord
+                && let Some(probe) = self.0.lock().unwrap().take()
+            {
+                probe();
+            }
+            false
+        }
+    }
+
+    fn probing_audit_gate(
+        dir: &std::path::Path,
+        probe: impl FnOnce() + Send + 'static,
+    ) -> AuditGate {
+        let probe = Box::new(AtFirstRecord(Mutex::new(Some(probe))));
+        AuditGate::open_with_faults(dir.join("audit"), 1024 * 1024, probe).unwrap()
+    }
+
+    #[test]
+    fn a_revoked_session_is_cut_off_before_it_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new("sleep").arg("60").spawn();
+        let managed = managed_session(&ProfileId::new("coding").unwrap(), child.unwrap());
+        let is_cut_off = Arc::new(AtomicBool::new(false));
+        let (probed, result) = std::sync::mpsc::channel();
+        let audit_gate = {
+            let (is_cut_off, pid) = (is_cut_off.clone(), managed.session.child.id());
+            probing_audit_gate(dir.path(), move || {
+                let started = Instant::now();
+                // Killed, but not reaped yet.
+                let ended = || {
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+                    stat.contains(") Z ")
+                };
+                while !ended() && started.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                probed
+                    .send((ended(), is_cut_off.load(Ordering::SeqCst)))
+                    .unwrap();
+            })
+        };
+
+        revoke_session(&audit_gate, &managed, || {
+            is_cut_off.store(true, Ordering::SeqCst)
+        });
+
+        let at_the_record = result.try_recv().expect("nothing was recorded");
+        assert_eq!(at_the_record, (true, true), "(killed, cut off)");
+    }
+
+    #[test]
+    fn closing_leases_revokes_every_bearer_before_the_first_record() {
+        use super::super::sign::tests::sign_handler_tests::TestFixture;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = TestFixture::new(true);
+        let profile = ProfileId::new("test-profile").unwrap();
+        let registry = Arc::new(SignContextRegistry::new());
+        let mut taken = Vec::new();
+        let mut timeouts = None;
+        for name in ["one", "two"] {
+            let (mut manager, lease_id) = launch_sleeping_lease(&dir.path().join(name), &profile);
+            let token = super::super::sign::generate_bearer_token().unwrap();
+            let handler = Arc::new(fixture.make_handler());
+            registry
+                .register_pending(token.clone(), fixture.make_ctx(), handler)
+                .unwrap();
+            registry.bind_lease(&token, lease_id.to_string()).unwrap();
+            timeouts = Some(manager.stop_timeouts());
+            taken.extend(take_revoked(
+                &mut manager,
+                &[lease_id],
+                RevokeReason::PrincipalExit,
+            ));
+        }
+        let ids: Vec<String> = taken
+            .iter()
+            .map(|(lease, _)| lease.id.to_string())
+            .collect();
+        let (probed, live) = std::sync::mpsc::channel();
+        let audit_gate = {
+            let registry = registry.clone();
+            probing_audit_gate(dir.path(), move || {
+                let live = |id: &String| registry.has_live_bearer_for_lease(id);
+                probed
+                    .send(ids.iter().filter(|id| live(id)).count())
+                    .unwrap();
+            })
+        };
+
+        finish_closing(&audit_gate, &registry, timeouts.unwrap(), taken);
+
+        assert_eq!(live.try_recv(), Ok(0), "bearers that were still accepted");
     }
 
     /// CI flake of E2E-67: the launcher of a principal that exited at once got `not_found` from

@@ -47,6 +47,15 @@ backends:
       statefulMode: stateful
 ```
 
+Clients of MCP 2026-07-28 have no sessions, so `statefulMode` does not matter to them, but:
+
+- If agentgateway filters tools, allow `passless_open_browser`. Without it, no other tool can be used.
+- Do not set a retry policy on this route: a repeated call may click twice.
+
+**With any proxy in front**, its read timeout must be longer than the longest call: 5 minutes or more, as a call may wait for a slow
+page or for the calls before it. If the proxy gives up earlier, clients of MCP 2026-07-28 are to send the call again (Claude Code 2.1.358 does not). The gateway
+[refuses the repetition](architecture.md#how-an-agent-names-its-browser) of a click whose connection ended, but the agent has lost its result.
+
 It passes the gateway's 404 to the client, so recovery depends on the client. For users of an identity
 provider, see [OIDC](oidc.md).
 
@@ -54,7 +63,8 @@ provider, see [OIDC](oidc.md).
 
 With the [Helm chart](../../charts/passless-raa/README.md), an agent in a pod uses the `Service`, without TLS:
 `http://passless-raa.<namespace>.svc:8080/mcp`. Keep its token in a Secret of its namespace. If the chart's
-network policy limits who may connect (`networkPolicy.from`), list that namespace.
+network policy limits who may connect (`networkPolicy.from`), list that namespace. To encrypt this hop, give the gateway
+[a certificate](architecture.md#tls-inside-the-cluster).
 
 ## Other MCP clients
 
@@ -88,7 +98,7 @@ curl -sS https://raa.example.org/mcp -H "Authorization: Bearer $RAA_TOKEN" \
 ```
 
 The reply names the browser server; its `Mcp-Session-Id` header identifies the session for the next
-requests, and `DELETE /mcp` with that header ends it.
+requests, and `DELETE /mcp` with that header ends it. This is how clients up to MCP 2025-11-25 do it.
 
 ## Playwright or chrome-devtools
 
@@ -121,7 +131,10 @@ container itself (`localhost`, `127.0.0.1`), or is on a private network and not 
   that exits without `DELETE` leaves its session, and its browser, open until `idle_timeout`.
 - A session ends on `DELETE`, when a new one replaces it, after `idle_timeout` seconds without a request (default 900), on
   revocation of its token, or on a restart. Its next request then gets 404, and the client must
-  initialize again.
+  initialize again. With several gateways, a restart lets sessions in use go on for up to 10 minutes (`drain_timeout`).
+- With MCP 2026-07-28 the agent opens its browsers itself, and names one in every call. Such a browser is replaced only
+  after 5 minutes without a call; before that, one more gets a tool error. There is no `DELETE`: it ends after
+  `idle_timeout`. [How it works](architecture.md#how-an-agent-names-its-browser).
 - Each session gets its own principal session in the daemon, limited by the profile's
   `max_session_ttl` and `max_operations` ([configuration](../agents/configuration.md)).
 
@@ -142,10 +155,23 @@ session was ended under a client process that kept running, which then called a 
 - If the new session is refused too (503), the call fails, and a later call tries again. Tested without agentgateway.
 - Neither client repeated a call whose connection was dropped. The browser may have done it all the same: look at
   the page before repeating a click.
-- **The agent is not told that its browser is new.** It finds an empty page (`about:blank`), or a click fails with
+- **The browser is new then.** The agent finds an empty page (`about:blank`), or a click fails with
   `Ref e6 not found in the current page snapshot`. What it had open or typed is gone, and it must sign in to
-  sites again; its passkeys are kept. It may help to say so in the agent's instructions: "If the page is
-  `about:blank`, the browser was replaced: open the site and sign in again. Do not create a new passkey."
+  sites again; its passkeys are kept. The gateway says at the end of the first browser result in every new session that these may be gone. The clients
+  were tested before it did.
+
+### With MCP 2026-07-28
+
+Tested on 2026-12-24 with a stand-in for the browser. Claude Code 2.1.358 and opencode 2.6.7 use this revision when the
+gateway offers it, and agentgateway 1.8.1 passes it on.
+
+- **A call whose answer is lost:** Claude Code does not repeat it, and tells the agent about the lost connection. In a test
+  the agent then looked at the page and did not click again. If a client does repeat it, the gateway refuses that once, also
+  behind agentgateway.
+- **No tools at the start:** if the browser server does not start just when the client connects, the list of tools gets 503.
+  Claude Code asks four times and opencode three times, all within two seconds, and then go on without the tools. Reconnect the
+  server (`/mcp` in Claude Code) or restart the client.
+- Not tested: opencode with calls, and conversations of many hours.
 
 ## Errors
 
@@ -153,10 +179,10 @@ session was ended under a client process that kept running, which then called a 
 | --- | --- |
 | 401 | no token, or a wrong or revoked one |
 | 403 | an `Origin` not in `allowed_origins`, or an OIDC user without the scope or a profile ([more](oidc.md#refusals)) |
-| 404 | the session ended: initialize again |
+| 404 | the session ended: initialize again. With MCP 2026-07-28: a method that the gateway does not have |
 | 408 | the request did not arrive within 30 seconds |
 | 413 | the request is larger than 4 MiB |
-| 429 | too many wrong tokens from this address (`Retry-After`), or the token's sessions are at the limit and all busy |
+| 429 | too many wrong tokens from this address (`Retry-After`), or the token's sessions are at the limit, and all are busy or are browsers that agents used in the last 5 minutes |
 | 502 | the browser server did not start: see `docker compose logs raa` |
 | 503 | `max_sessions` live sessions already, from all tokens; too many or too large requests at once, of this user or in all ([limits](../../tools/raa-gateway/README.md#connections)); the identity provider's keys cannot be fetched; or the gateway is stopping: retry later |
 

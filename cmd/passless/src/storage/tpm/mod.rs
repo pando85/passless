@@ -11,7 +11,7 @@ use crate::storage::index::{
     warn_insecure_rp_dirs,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
-use crate::storage::{CredentialFilter, CredentialStorage, open_error};
+use crate::storage::{CANNOT_OPEN, CredentialFilter, CredentialStorage, open_error};
 use crate::util::{atomic_write_in_dir, bytes_to_hex, create_secure_dir_all};
 
 use soft_fido2::Result;
@@ -122,7 +122,7 @@ fn aes_gcm_decrypt_with_aad(
     })?;
     let nonce = Nonce::try_from(nonce).map_err(|_| {
         log::error!("AES-GCM nonce has the wrong length: {}", nonce.len());
-        soft_fido2::Error::Other
+        CANNOT_OPEN
     })?;
     cipher
         .decrypt(
@@ -132,7 +132,44 @@ fn aes_gcm_decrypt_with_aad(
                 aad,
             },
         )
-        .map_err(|_| soft_fido2::Error::Other)
+        .map_err(|_| CANNOT_OPEN)
+}
+
+/// Reasons why a credential can be good although this daemon cannot open it. See
+/// [`CredentialStorage::reason_to_keep`].
+const MADE_PORTABLE: &str = "was made for the portable TPM. Start Passless with `portable = true` (in an \
+    agent profile: `tpm-portable = true`)";
+const MADE_FOR_THIS_TPM: &str = "was made without `portable = true`. Stop Passless and run `passless tpm \
+    migrate --all`, or start it without that setting";
+const MADE_WITH_ANOTHER_SEED: &str = "was made with another recovery seed than this TPM has now, or its file \
+    is damaged. See \"Passkeys that do not open\" in docs/TPM_PORTABLE.md";
+
+/// Whether the TPM refused to load a sealed key because of the key: it is damaged, or of another TPM. The
+/// other errors, such as a lockout, an ended session or a missing parent key, are about the TPM.
+fn is_wrong_blob(error: &tss_esapi::Error) -> bool {
+    use tss_esapi::constants::response_code::Tss2ResponseCodeKind as Kind;
+
+    let tss_esapi::Error::Tss2Error(code) = error else {
+        return false;
+    };
+    matches!(
+        code.kind(),
+        Some(
+            Kind::Integrity
+                | Kind::Size
+                | Kind::Binding
+                | Kind::Attributes
+                | Kind::Scheme
+                | Kind::Hash
+                | Kind::Symmetric
+                | Kind::Asymmetric
+                | Kind::Kdf
+                | Kind::KeySize
+                | Kind::Curve
+                | Kind::EccPoint
+                | Kind::Insufficient
+        )
+    )
 }
 
 fn build_metadata_aad(credential_id: &[u8], rp_id: &str) -> Vec<u8> {
@@ -564,39 +601,31 @@ impl TpmStorageAdapter {
         Ok(serialized.to_vec())
     }
 
-    /// Unseal data using TPM with hybrid decryption
-    ///
-    /// Unseals the AES key from TPM, then decrypts the data with AES-GCM.
-    ///
-    /// The `aad` parameter must match what was passed to `seal_data`. For the portable
-    /// path, callers pass credential-specific AAD; the TPM public blob from the sealed
-    /// blob is appended internally. For the legacy path, pass an empty slice.
-    pub fn unseal_data(&self, sealed_data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        debug!("Unsealing data with TPM (hybrid decryption)");
-
-        let mut context = portable::context::lock_context(&self.context);
-
-        let sealed_blob: SealedBlob = serde_json::from_slice(sealed_data).map_err(|e| {
-            log::error!("Failed to deserialize sealed blob: {}", e);
-            soft_fido2::Error::Other
-        })?;
-
+    /// The key of `sealed_blob` in the TPM. [`CANNOT_OPEN`]: it is damaged, or of another parent key.
+    fn load_sealed_key(
+        &self,
+        context: &mut Context,
+        sealed_blob: &SealedBlob,
+    ) -> Result<tss_esapi::handles::KeyHandle> {
         let mut private_tpm = TPM2B_PRIVATE {
             size: sealed_blob.tpm_private.len() as u16,
             buffer: [0u8; 1550],
         };
-        private_tpm.buffer[..sealed_blob.tpm_private.len()]
+        private_tpm
+            .buffer
+            .get_mut(..sealed_blob.tpm_private.len())
+            .ok_or(CANNOT_OPEN)?
             .copy_from_slice(&sealed_blob.tpm_private);
 
         let private = tss_esapi::structures::Private::try_from(private_tpm).map_err(|e| {
             log::error!("Failed to convert TPM2B_PRIVATE to Private: {}", e);
-            soft_fido2::Error::Other
+            CANNOT_OPEN
         })?;
 
         let public = if self.portable {
             Public::unmarshall(&sealed_blob.tpm_public).map_err(|e| {
                 log::error!("Failed to unmarshall public area: {}", e);
-                soft_fido2::Error::Other
+                CANNOT_OPEN
             })?
         } else {
             let public_tpm: TPM2B_PUBLIC = unsafe {
@@ -615,18 +644,67 @@ impl TpmStorageAdapter {
 
             tss_esapi::structures::Public::try_from(public_tpm).map_err(|e| {
                 log::error!("Failed to convert TPM2B_PUBLIC to Public: {}", e);
-                soft_fido2::Error::Other
+                CANNOT_OPEN
             })?
         };
 
-        let parent_key =
-            self.sealing_parent_handle(&mut context, public.object_attributes().no_da())?;
+        let parent_key = self.sealing_parent_handle(context, public.object_attributes().no_da())?;
         let loaded = context.load(parent_key, private, public);
-        self.close_parent(&mut context, parent_key);
-        let sealed_handle = loaded.map_err(|e| {
+        self.close_parent(context, parent_key);
+        loaded.map_err(|e| {
             log::error!("Failed to load sealed object: {}", e);
-            soft_fido2::Error::Other
+            match is_wrong_blob(&e) {
+                true => CANNOT_OPEN,
+                false => soft_fido2::Error::Other,
+            }
+        })
+    }
+
+    /// [`CredentialStorage::reason_to_keep`] for the file at `path`. Nothing is unsealed.
+    fn reason_to_keep_file(&self, path: &Path) -> Option<&'static str> {
+        let sealed_blob: SealedBlob = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        // Without `portable`, this is the whole structure of the library, over 500 bytes, and not only
+        // what is used of it.
+        let is_for_this_tpm = sealed_blob.tpm_public.len() > 256;
+        let is_portable = !is_for_this_tpm && Public::unmarshall(&sealed_blob.tpm_public).is_ok();
+        if !self.portable {
+            return is_portable.then_some(MADE_PORTABLE);
+        }
+        if is_for_this_tpm {
+            return Some(MADE_FOR_THIS_TPM);
+        }
+        if !is_portable {
+            return None;
+        }
+        let mut context = portable::context::lock_context(&self.context);
+        match self.load_sealed_key(&mut context, &sealed_blob) {
+            Ok(key) => {
+                if let Err(e) = context.flush_context(key.into()) {
+                    log::warn!("Failed to flush sealed handle: {e}");
+                }
+                None
+            }
+            Err(_) => Some(MADE_WITH_ANOTHER_SEED),
+        }
+    }
+
+    /// Unseal data using TPM with hybrid decryption
+    ///
+    /// Unseals the AES key from TPM, then decrypts the data with AES-GCM.
+    ///
+    /// The `aad` parameter must match what was passed to `seal_data`. For the portable
+    /// path, callers pass credential-specific AAD; the TPM public blob from the sealed
+    /// blob is appended internally. For the legacy path, pass an empty slice.
+    pub fn unseal_data(&self, sealed_data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        debug!("Unsealing data with TPM (hybrid decryption)");
+
+        let sealed_blob: SealedBlob = serde_json::from_slice(sealed_data).map_err(|e| {
+            log::error!("Failed to deserialize sealed blob: {}", e);
+            CANNOT_OPEN
         })?;
+
+        let mut context = portable::context::lock_context(&self.context);
+        let sealed_handle = self.load_sealed_key(&mut context, &sealed_blob)?;
 
         let unsealed = context.unseal(sealed_handle.into());
         if let Err(e) = context.flush_context(sealed_handle.into()) {
@@ -645,7 +723,7 @@ impl TpmStorageAdapter {
                 "Unsealed key has wrong size: {} (expected 32)",
                 aes_key.len()
             );
-            return Err(soft_fido2::Error::Other);
+            return Err(CANNOT_OPEN);
         }
 
         let mut full_aad = Vec::with_capacity(aad.len() + sealed_blob.tpm_public.len());
@@ -675,21 +753,23 @@ impl TpmStorageAdapter {
 
     /// Read a credential from a specific file path WITHOUT caching
     /// Used for operations that need &self
-    #[allow(dead_code)]
     pub fn read_credential_from_path_no_cache(
         &self,
         path: &Path,
     ) -> Result<soft_fido2::Credential> {
         debug!("Reading credential (no cache) from path: {:?}", path);
 
+        // The file name is the credential ID, so only the site is logged.
+        let site = path.parent().and_then(Path::file_name).unwrap_or_default();
+        let site = site.to_string_lossy();
         let mut file = File::open(path).map_err(|e| {
-            log::error!("Failed to open credential file {}: {}", path.display(), e);
+            log::error!("Failed to open a credential file of {site}: {e}");
             open_error(&e)
         })?;
 
         let mut sealed_data = Vec::new();
         file.read_to_end(&mut sealed_data).map_err(|e| {
-            log::error!("Failed to read credential file {}: {}", path.display(), e);
+            log::error!("Failed to read a credential file of {site}: {e}");
             soft_fido2::Error::Other
         })?;
 
@@ -699,9 +779,22 @@ impl TpmStorageAdapter {
             Vec::new()
         };
 
-        let unsealed_data = Zeroizing::new(self.unseal_data(&sealed_data, &aad)?);
+        let unsealed_data = self.unseal_data(&sealed_data, &aad).inspect_err(|e| {
+            if *e == CANNOT_OPEN {
+                match self.reason_to_keep_file(path) {
+                    Some(reason) => log::error!("Cannot open a credential of {site}: it {reason}"),
+                    None => log::error!("Cannot open a credential of {site}"),
+                }
+            }
+        })?;
+        let unsealed_data = Zeroizing::new(unsealed_data);
 
-        Credential::from_bytes(&unsealed_data).map(|cred| cred.to_soft_fido2())
+        Credential::from_bytes(&unsealed_data)
+            .map(|cred| cred.to_soft_fido2())
+            .map_err(|_| {
+                log::error!("Cannot open a credential of {site}: it is malformed");
+                CANNOT_OPEN
+            })
     }
 
     /// Read a credential from a specific file path
@@ -724,26 +817,7 @@ impl TpmStorageAdapter {
         self.cache.evict_expired();
         self.cache.evict_oldest_if_full();
 
-        let mut file = File::open(path).map_err(|e| {
-            log::error!("Failed to open credential file {}: {}", path.display(), e);
-            open_error(&e)
-        })?;
-
-        let mut sealed_data = Vec::new();
-        file.read_to_end(&mut sealed_data).map_err(|e| {
-            log::error!("Failed to read credential file {}: {}", path.display(), e);
-            soft_fido2::Error::Other
-        })?;
-
-        let aad = if self.portable {
-            build_aad_from_path(path, &self.storage_dir)?
-        } else {
-            Vec::new()
-        };
-
-        let unsealed_data = Zeroizing::new(self.unseal_data(&sealed_data, &aad)?);
-
-        let credential = Credential::from_bytes(&unsealed_data).map(|cred| cred.to_soft_fido2())?;
+        let credential = self.read_credential_from_path_no_cache(path)?;
 
         self.cache.insert(path.to_path_buf(), credential.clone());
 
@@ -770,15 +844,16 @@ impl TpmStorageAdapter {
             self.iteration_entries.len()
         );
 
-        if self.iteration_index >= self.iteration_entries.len() {
-            debug!("No more credentials matching filter");
-            return Err(soft_fido2::Error::DoesNotExist);
+        while let Some(path) = self.iteration_entries.get(self.iteration_index).cloned() {
+            self.iteration_index += 1;
+            match self.read_credential_from_path(&path) {
+                // Its file is gone since the index was made. There can be others.
+                Err(soft_fido2::Error::DoesNotExist) => continue,
+                result => return result,
+            }
         }
-
-        let path = self.iteration_entries[self.iteration_index].clone();
-        self.iteration_index += 1;
-
-        self.read_credential_from_path(&path)
+        debug!("No more credentials matching filter");
+        Err(soft_fido2::Error::DoesNotExist)
     }
 
     /// Write a credential to storage
@@ -928,7 +1003,11 @@ impl CredentialStorage for TpmStorageAdapter {
 
     /// From the path index: nothing is unsealed and the TPM context is not touched.
     fn count_for_rp(&self, rp_id: &str) -> Option<usize> {
-        Some(self.indexes.count_for_rp(rp_id))
+        self.indexes.known_count_for_rp(rp_id)
+    }
+
+    fn reason_to_keep(&self, id: &[u8]) -> Option<&'static str> {
+        self.reason_to_keep_file(&self.indexes.id.get(id)?.to_path(&self.storage_dir))
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
@@ -938,6 +1017,10 @@ impl CredentialStorage for TpmStorageAdapter {
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         Some(self.indexes.credentials())
+    }
+
+    fn unlisted_sites(&mut self) -> Vec<String> {
+        self.indexes.list_again(&self.storage_dir, "tpm")
     }
 
     fn disable_user_verification(&self) -> bool {

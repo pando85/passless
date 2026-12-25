@@ -71,6 +71,10 @@ and is bounded by a cap, a daily limit and a cooldown. See [Rules](rules.md#regi
 
 ## Latency
 
+An agent's ceremony waits while your own authenticator handles a request, for example while a prompt or
+the notification about [a passkey that cannot be opened](../NOTIFICATIONS.md#a-passkey-that-cannot-be-opened)
+is open: until you answer or close it, or until `notification_timeout`.
+
 A same-user ceremony holds your authenticator's operation lock while it looks for the credential:
 a sign reads the credentials stored for the site's RP ID before it signs, and no other site's
 credentials. With the `pass` backend that read decrypts each of the site's own credentials (one GPG

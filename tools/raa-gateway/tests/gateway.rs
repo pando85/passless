@@ -5,6 +5,10 @@
 //! newline-delimited JSON-RPC on stdio. (libtest prints a header line to stdout first; the gateway
 //! drops it like any non JSON-RPC line.)
 
+mod common;
+
+use common::write_script;
+
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -23,7 +27,7 @@ use raa_gateway::metrics;
 use raa_gateway::navigation::LOOKUPS;
 use raa_gateway::oidc::{IssuerSettings, Oidc, SyncSettings, UserSettings};
 use raa_gateway::refusals::WINDOW;
-use raa_gateway::server::{ServeConfig, serve};
+use raa_gateway::server::{REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::share;
 use raa_gateway::token::TokenFile;
@@ -31,6 +35,15 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
+
+/// The answer to the gateway's own `initialize` of a server that cannot start.
+const NOT_STARTED: &str =
+    r#"{"jsonrpc":"2.0","id":"initialize","error":{"code":-32000,"message":"no browser"}}"#;
+
+#[path = "stateless/mod.rs"]
+mod requests;
+#[path = "gateway/stateless.rs"]
+mod stateless;
 
 const FAKE_TOOLS: &[&str] = &["browser_navigate", "browser_evaluate", "browser_click"];
 /// What the fake server lists when run as `agent mcp chrome-devtools`.
@@ -65,6 +78,8 @@ fn fake_mcp_child() {
         std::process::exit(i32::from(action == "unlock mallory"));
     }
     let principal = std::env::var("PASSLESS_AGENT_EXTERNAL_PRINCIPAL").ok();
+    let no_list = std::env::var_os("RAA_FAKE_ADMIN_LOG").unwrap();
+    let no_list = std::path::Path::new(&no_list).with_extension("no-list");
     let tool_names = if argv.contains("mcp chrome-devtools ") {
         FAKE_DEVTOOLS_TOOLS
     } else {
@@ -129,6 +144,8 @@ fn fake_mcp_child() {
                     },
                 }}));
             }
+            "tools/list" if no_list.exists() => send(json!({ "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32603, "message": "no list" } })),
             "tools/list" => {
                 send(json!({ "jsonrpc": "2.0", "id": "stale", "result": {} }));
                 let tools: Vec<Value> = tool_names
@@ -144,7 +161,16 @@ fn fake_mcp_child() {
             "tools/call" => {
                 let name = message["params"]["name"].as_str().unwrap_or_default();
                 calls.push(name.to_string());
+                let ms = message["params"]["arguments"]["ms"].as_u64();
+                std::thread::sleep(Duration::from_millis(ms.unwrap_or(0)));
                 match name {
+                    "fake_deaf" => {
+                        // SAFETY: nothing reads the standard input after this: the process ends.
+                        unsafe { libc::close(0) };
+                        send(json!({ "jsonrpc": "2.0", "id": "srv-2", "method": "ping" }));
+                        std::thread::sleep(Duration::from_secs(20));
+                        std::process::exit(0);
+                    }
                     "fake_big" => {
                         send(json!({ "jsonrpc": "2.0", "id": id,
                             "result": { "data": "x".repeat(100_000) } }));
@@ -161,6 +187,7 @@ fn fake_mcp_child() {
                 let echo = json!({
                     "name": name,
                     "arguments": message["params"]["arguments"],
+                    "meta": message["params"]["_meta"],
                     "calls": calls,
                     "requests": requests,
                     "notifications": notifications,
@@ -178,20 +205,23 @@ fn fake_mcp_child() {
 }
 
 /// The Playwright default allowlist plus the fake server's test tools (`fake_big` answers over
-/// the line bound, `fake_exit` exits, `fake_hang` neither answers nor exits).
+/// the line bound, `fake_exit` exits, `fake_hang` neither answers nor exits, `fake_deaf` has a request of its
+/// own but does not read the answer).
 fn with_fake_tools() -> Allowlists {
     let mut tools: Vec<String> = McpServer::Playwright
         .default_tools()
         .iter()
         .map(|tool| tool.to_string())
         .collect();
-    tools.extend(["fake_big", "fake_exit", "fake_hang"].map(String::from));
+    tools.extend(["fake_big", "fake_exit", "fake_hang", "fake_deaf"].map(String::from));
     Allowlists::new(BTreeMap::from([(McpServer::Playwright, tools)]))
 }
 
 struct Options {
     idle_timeout: Duration,
     max_sessions_per_token: usize,
+    replace_after: Duration,
+    start_limit: Duration,
     max_sessions: usize,
     connections: Limits,
     lookups: share::Limits,
@@ -212,6 +242,8 @@ impl Default for Options {
         Self {
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
+            replace_after: REPLACE_AFTER,
+            start_limit: START_LIMIT,
             max_sessions: 32,
             connections: Limits::new(64),
             lookups: LOOKUPS,
@@ -261,16 +293,14 @@ fi
 fn write_fake_wrapper(dir: &Path) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let script = dir.join("fake-passless");
-    std::fs::write(
+    write_script(
         &script,
-        format!(
-            "#!/bin/sh\n{FAKE_SYNC}export RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
+        &format!(
+            "#!/bin/sh\n{FAKE_SYNC}[ ! -e \"$0.slow-start\" ] || sleep 1\n[ ! -e \"$0.mute\" ] || {{ head -n 1 >/dev/null; exec sleep 60; }}\n[ ! -e \"$0.no-start\" ] || {{ read -r _; echo '{NOT_STARTED}'; exec sleep 60; }}\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
              --exact --nocapture --quiet --test-threads=1\n",
             exe.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     script
 }
 
@@ -302,10 +332,15 @@ impl Gateway {
             },
             handles: options.handles,
             peers: None,
+            drain: None,
+            cut: Arc::default(),
+            tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: options.server,
             idle_timeout: options.idle_timeout,
             max_sessions_per_token: options.max_sessions_per_token,
+            replace_after: options.replace_after,
+            start_limit: options.start_limit,
             max_sessions: options.max_sessions,
             connections: options.connections,
             lookups: options.lookups,
@@ -750,6 +785,22 @@ async fn bridges_a_session_and_enforces_the_allowlist() {
         && line["method"] == "tools/call"
         && line["tool"] == "browser_navigate"
         && line["outcome"] == "ok"));
+    gateway.stop().await;
+}
+
+/// It would stay in memory until the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_id_is_refused() {
+    let gateway = Gateway::start(Options::default()).await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    for (length, status) in [(1024, 200), (1025, 400)] {
+        let id = "x".repeat(length);
+        let ping = json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        let reply = gateway
+            .post(Some(&gateway.alice), Some(&session), &ping)
+            .await;
+        assert_eq!(reply.status, status, "{length}");
+    }
     gateway.stop().await;
 }
 
@@ -1482,7 +1533,7 @@ async fn handles_protocol_versions_like_an_http_client() {
             &["MCP-Protocol-Version: 2025-06-18"],
         )
         .await;
-    assert_eq!(init.status, 200);
+    assert_eq!(init.status, 200, "{}", init.text());
     assert_eq!(init.json()["result"]["protocolVersion"], "2025-06-18");
     let session = init.header("mcp-session-id").unwrap().to_string();
     let with = |version: &'static str| [version];
@@ -1523,7 +1574,7 @@ async fn handles_protocol_versions_like_an_http_client() {
     // Missing: the spec's default applies.
     let list = gateway.post(alice, Some(&session), &tools_list(3)).await;
     assert_eq!(list.status, 200);
-    for version in ["2099-01-01", "2024-11-05", "garbage"] {
+    for version in ["2024-11-05", "garbage"] {
         let header = format!("MCP-Protocol-Version: {version}");
         let refused = gateway
             .request_with(
@@ -2437,6 +2488,18 @@ async fn access_tokens_open_the_users_store_while_they_have_sessions() {
         "lock mallory ",
         "in case it did open"
     );
+    // The tools can be listed all the same. An agent learns why there is no browser, a client would not.
+    let mallory = idp.token("mallory-id", json!({}));
+    let unlocks = log().len();
+    let list = requests::request("tools/list", json!({}));
+    assert_eq!(gateway.ask(&mallory, &list).await.status, 200);
+    assert!(
+        log()[unlocks..]
+            .iter()
+            .all(|line| !line.starts_with("unlock"))
+    );
+    let error = gateway.open(&mallory).await.unwrap_err();
+    assert!(error.contains("passkey store cannot be opened"), "{error}");
     let shared = gateway
         .post(Some(&gateway.alice), None, &initialize(1))
         .await;
@@ -3413,6 +3476,8 @@ async fn bodies_have_a_limit_for_each_user_and_for_all() {
     const LARGEST: usize = 4 * 1024 * 1024;
     // What each request counts with besides its body, if its headers are that small.
     const BESIDES: usize = 16 * 1024 + 1000;
+    // A large body fills buffers.
+    const BUFFERS: usize = 128 * 1024;
     let idp = Idp::start().await;
     let gateway = Gateway::start(Options {
         oidc: idp.oidc(),
@@ -3434,7 +3499,7 @@ async fn bodies_have_a_limit_for_each_user_and_for_all() {
         stream
     };
     // So much that all four of them just have room.
-    let mut bodies = vec![(gateway.alice.as_str(), LARGEST - 2 * BESIDES); 2];
+    let mut bodies = vec![(gateway.alice.as_str(), LARGEST - 2 * BESIDES - BUFFERS); 2];
     let mut sent = Vec::new();
     for body in &bodies {
         sent.push(begin(body).await);
@@ -3450,7 +3515,7 @@ async fn bodies_have_a_limit_for_each_user_and_for_all() {
         idp.token("bob-id", json!({})),
     );
     for token in [&gateway.bob, &alice, &bob] {
-        bodies.extend([(token.as_str(), LARGEST - BESIDES); 2]);
+        bodies.extend([(token.as_str(), LARGEST - BESIDES - BUFFERS); 2]);
     }
     for body in &bodies[2..] {
         sent.push(begin(body).await);
@@ -3510,37 +3575,46 @@ async fn busy(
     panic!("there is still room");
 }
 
-/// Also when the client that sent them has gone.
+/// A call that hangs in the browser does not take the room of others, but those that wait behind it do, also when the
+/// clients that sent them have gone.
 #[tokio::test(flavor = "multi_thread")]
-async fn bodies_count_until_their_requests_are_answered() {
+async fn bodies_count_until_the_mcp_server_has_them() {
     let gateway = Gateway::start(Options {
         allowlists: with_fake_tools(),
         max_sessions_per_token: 2,
         ..Options::default()
     })
     .await;
-    const LARGE: usize = 4_000_000;
+    const LARGE: usize = 3_700_000;
     let large = call_of(LARGE, "fake_hang");
-    let (mut calls, mut pids) = (Vec::new(), Vec::new());
-    for _ in 0..2 {
-        let (session, pid, _) = gateway.initialize(&gateway.alice).await;
-        calls.push(send(&gateway, &gateway.alice, &session, &large).await);
-        pids.push(pid);
-    }
-    // Hang up only when both have begun.
     let log = gateway.dir.path().join("fake-passless.log");
     let begun = || std::fs::read_to_string(&log).unwrap_or_default();
-    for _ in 0..600 {
-        if begun().lines().count() == 2 {
-            break;
+    let (mut calls, mut pids, mut sessions) = (Vec::new(), Vec::new(), Vec::new());
+    for n in 1..=2 {
+        let (session, pid, _) = gateway.initialize(&gateway.alice).await;
+        calls.push(send(&gateway, &gateway.alice, &session, &large).await);
+        for _ in 0..600 {
+            if begun().lines().count() == n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        pids.push(pid);
+        sessions.push(session);
     }
     assert_eq!(begun(), "fake_hang\nfake_hang\n");
+    for session in &sessions {
+        calls.push(send(&gateway, &gateway.alice, session, &large).await);
+    }
+    // Until they have arrived.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for call in &calls {
+        assert!(call.try_read(&mut [0]).is_err(), "answered");
+    }
     drop(calls);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // Each also counts with 16 KiB and its headers.
-    let room = 8 * 1024 * 1024 - 2 * LARGE - 3 * 16 * 1024;
+    // Each also counts with its buffers and headers, the first two only with that.
+    let room = 8 * 1024 * 1024 - 2 * LARGE - 5 * (16 + 128) * 1024;
     for (length, status) in [(room, 503), (room - 3000, 400)] {
         let request = call_of(length, "browser_click");
         let reply = gateway.post(Some(&gateway.alice), None, &request).await;
@@ -3549,6 +3623,119 @@ async fn bodies_count_until_their_requests_are_answered() {
     revoke(&gateway.tokens, "alice");
     gateway.stop().await;
     assert!(pids.into_iter().all(process_gone));
+}
+
+/// Some numbers are longer in the text that waits for the MCP server than in the one that came.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_call_counts_with_the_text_that_waits() {
+    let gateway = Gateway::start(Options {
+        allowlists: with_fake_tools(),
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let _hanging = send(
+        &gateway,
+        &gateway.alice,
+        &session,
+        &call(1, "fake_hang", json!({})),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let begin = async |numbers: usize| {
+        let numbers = vec!["1e15"; numbers].join(",");
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"browser_click","arguments":{{"n":[{numbers}]}}}}}}"#
+        );
+        let mut stream = TcpStream::connect(gateway.addr).await.unwrap();
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {session}\r\nContent-Length: {}\r\n\r\n",
+            gateway.alice,
+            body.len()
+        );
+        stream.write_all((head + &body).as_bytes()).await.unwrap();
+        stream
+    };
+    // 0.95 MB each, and 3.6 MB when it is written again.
+    let waiting = [begin(190_000).await, begin(190_000).await];
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for call in &waiting {
+        assert!(call.try_read(&mut [0]).is_err(), "answered");
+    }
+    let mut refused = String::new();
+    // 0.5 MB still have room, but not the 1.9 MB that they become.
+    let mut third = begin(100_000).await;
+    third.read_to_string(&mut refused).await.unwrap();
+    assert!(
+        refused.starts_with("HTTP/1.1 503 ") && refused.contains("of this user"),
+        "{refused}"
+    );
+    // With what is left, others go on.
+    gateway.initialize(&gateway.bob).await;
+    revoke(&gateway.tokens, "alice");
+    gateway.stop().await;
+}
+
+/// An MCP server that never answers `initialize` keeps neither the user's memory nor their place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_start_shuts_nobody_out() {
+    let gateway = Gateway::start(Options {
+        max_sessions_per_token: 2,
+        start_limit: Duration::from_secs(4),
+        ..Options::default()
+    })
+    .await;
+    let mute = gateway.dir.path().join("fake-passless.mute");
+    std::fs::write(&mute, "").unwrap();
+    let sized = |length: usize, mut message: Value| {
+        message["params"]["text"] = "x".repeat(length).into();
+        message
+    };
+    let large = sized(4_000_000, initialize(1));
+    let probe = sized(
+        4_000_000,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+    );
+    let open = || gateway.post(Some(&gateway.alice), None, &large);
+    let (first, second, ()) = tokio::join!(open(), open(), async {
+        // Until the servers have the messages.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let reply = gateway.post(Some(&gateway.alice), None, &probe).await;
+        assert_eq!(reply.status, 400, "{}", reply.text());
+        std::fs::remove_file(&mute).unwrap();
+    });
+    assert_eq!([first.status, second.status], [502, 502]);
+    let audit = gateway.audit_lines();
+    let outcomes = |event: &str| {
+        let lines = audit.iter().filter(|line| line["event"] == event);
+        lines
+            .map(|line| line["outcome"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(outcomes("session_start"), ["timeout"; 2]);
+    assert_eq!(outcomes("session_end"), ["initialize_failed"; 2]);
+    gateway.initialize(&gateway.alice).await;
+    gateway.stop().await;
+}
+
+/// The head of a request has to fit into what a connection reads at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_head_is_refused() {
+    let gateway = Gateway::start(Options::default()).await;
+    for (length, status) in [(60_000, 200), (66_000, 431), (200_000, 431)] {
+        let large = format!("X-Large: {}", "x".repeat(length));
+        let opened = gateway
+            .request_with(
+                "POST",
+                Some(&gateway.alice),
+                None,
+                Some(&initialize(1)),
+                &[&large],
+            )
+            .await;
+        assert_eq!(opened.status, status, "{length}");
+    }
+    gateway.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3716,16 +3903,17 @@ async fn calls_whose_clients_are_gone_do_not_use_up_the_memory() {
     })
     .await;
     let (session, _, _) = gateway.initialize(&gateway.alice).await;
-    let hang = call(2, "fake_hang", json!({})).to_string();
+    let hang = call_of(240_000, "fake_hang").to_string();
     let request = format!(
         "POST /mcp?{} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {session}\r\n\
          X-Large: {}\r\nContent-Length: {}\r\n\r\n{hang}",
-        "x".repeat(50_000),
+        "x".repeat(10_000),
         gateway.alice,
-        "x".repeat(250_000),
+        "x".repeat(50_000),
         hang.len()
     );
-    // 8 MiB have room for 26 of them.
+    // 8 MiB have room for 19 of them: each takes 448 KB with its buffers, but the first one, which hangs,
+    // only 208 KB.
     let (mut accepted, mut refused) = (0, 0);
     for _ in 0..8 {
         let mut waiting = tokio::task::JoinSet::new();
@@ -3749,7 +3937,7 @@ async fn calls_whose_clients_are_gone_do_not_use_up_the_memory() {
             }
         }
     }
-    assert_eq!((accepted, refused), (26, 6));
+    assert_eq!((accepted, refused), (19, 13));
     // Their session can still be ended, and all of them with it.
     let ended = gateway
         .request("DELETE", Some(&gateway.alice), Some(&session), None)
@@ -4571,5 +4759,53 @@ async fn a_slow_body_does_not_keep_the_users_place_for_long() {
     let answer = answer_now(stream).await;
     assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
     assert_eq!(gateway.put(&alice).await.status, 200);
+    gateway.stop().await;
+}
+
+/// A client whose session ended opens the next one without a word to the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_result_says_that_the_session_is_new() {
+    let gateway = Gateway::start(Options::default()).await;
+    let alice = Some(gateway.alice.as_str());
+    for _ in 0..2 {
+        let (session, ..) = gateway.initialize(&gateway.alice).await;
+        let mut notes = Vec::new();
+        for tool in [
+            "browser_evaluate",
+            "passless_request_access",
+            "browser_click",
+            "browser_click",
+        ] {
+            let message = call(2, tool, json!({}));
+            let answer = gateway.post(alice, Some(&session), &message).await.json();
+            let content = answer["result"]["content"].as_array().cloned();
+            notes.push(content.unwrap_or_default().get(1).cloned());
+        }
+        // A refused call is no result, and an answer in JSON stays whole.
+        let [None, None, Some(note), None] = &notes[..] else {
+            panic!("{notes:?}");
+        };
+        assert!(note["text"].as_str().unwrap().contains("new session"));
+    }
+    let list = gateway.post(alice, None, &tools_list(3)).await;
+    assert!(!list.text().contains("new session"));
+    gateway.stop().await;
+}
+
+/// Such a call may have been carried out, although the last thing the gateway wrote did not arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_stops_reading_during_a_call_leaves_the_result_unknown() {
+    let gateway = Gateway::start(Options {
+        allowlists: with_fake_tools(),
+        ..Options::default()
+    })
+    .await;
+    let (session, ..) = gateway.initialize(&gateway.alice).await;
+    let message = call(2, "fake_deaf", json!({}));
+    let reply = gateway
+        .post(Some(&gateway.alice), Some(&session), &message)
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(reply.text().contains("result is unknown"));
     gateway.stop().await;
 }

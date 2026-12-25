@@ -29,11 +29,11 @@ use super::session::{
 use super::sign::{
     Escalation, PreparedEscalation, aborted_error, b64u_decode, b64u_encode, claim_rejection_error,
     decode_challenge, extensions_supported, join_timeout_error, session_invalid_error,
-    verify_origin_context,
+    store_unavailable, verify_origin_context,
 };
 
 use crate::credential_backup::new_credential_backup_state;
-use crate::storage::CredentialStorage;
+use crate::storage::{CANNOT_OPEN, CredentialStorage, is_unlisted};
 
 use soft_fido2::CredentialKeyProvider;
 
@@ -861,24 +861,73 @@ impl RegisterHandler {
 
         // The exclude list is matched within this RP only (WebAuthn section 5.4.4 scopes it to the
         // RP): a credential ID that exists for another RP must not be revealed (review L8).
+        // So that a site that can be listed again is read.
+        storage.unlisted_sites();
         for excluded_b64u in &req.exclude_credentials {
-            if let Ok(excluded_id) = b64u_decode(excluded_b64u)
-                && storage
-                    .read(&excluded_id)
-                    .is_ok_and(|existing| existing.rp.id.eq_ignore_ascii_case(normalized_rp))
-            {
-                return Err(self.deny(
-                    target,
-                    (
-                        PolicyDenyReason::CredentialExcluded,
-                        ProtocolError::new(
-                            ErrorCode::InvalidState,
-                            "credential matches exclude list",
-                            RecommendedAction::FixRequest,
+            let Ok(excluded_id) = b64u_decode(excluded_b64u) else {
+                continue;
+            };
+            let excluded = match storage.read(&excluded_id) {
+                Ok(existing) if existing.rp.id.eq_ignore_ascii_case(normalized_rp) => {
+                    "credential matches exclude list".to_string()
+                }
+                // Asked now: the read may have refreshed the index.
+                Err(soft_fido2::Error::DoesNotExist)
+                    if !is_unlisted(&mut **storage, normalized_rp) =>
+                {
+                    continue;
+                }
+                Ok(_) => continue,
+                // It is there all the same, so the account is not free. The store's index tells its site.
+                Err(CANNOT_OPEN)
+                    if storage.indexed_credentials().is_none_or(|stored| {
+                        stored.iter().any(|(site, id)| {
+                            *id == excluded_id && site.eq_ignore_ascii_case(normalized_rp)
+                        })
+                    }) =>
+                {
+                    let keep = storage.reason_to_keep(&excluded_id);
+                    let mut message = format!(
+                        "credential matches exclude list, but it cannot be opened: it {}",
+                        keep.unwrap_or(
+                            "is damaged, or encrypted with a key that this daemon does not have"
+                        )
+                    );
+                    // The operator has no command for the store of a same-user profile.
+                    if keep.is_none()
+                        && self.audit_deployment.mode
+                            == Some(passless_core::agent::config::AgentMode::Isolated.to_string())
+                    {
+                        message += &format!(
+                            ". To register again, the operator deletes it: `passless agent-admin \
+                             credential delete {} --confirm`",
+                            CredentialRef::with_default_domain(&excluded_id)
+                        );
+                    }
+                    message
+                }
+                Err(CANNOT_OPEN) => continue,
+                Err(_) => {
+                    return Err(self.deny(
+                        target,
+                        (
+                            PolicyDenyReason::CredentialUnavailable,
+                            store_unavailable(normalized_rp),
                         ),
+                    ));
+                }
+            };
+            return Err(self.deny(
+                target,
+                (
+                    PolicyDenyReason::CredentialExcluded,
+                    ProtocolError::new(
+                        ErrorCode::InvalidState,
+                        excluded,
+                        RecommendedAction::FixRequest,
                     ),
-                ));
-            }
+                ),
+            ));
         }
 
         // 7. Durable audit reservation before key use (invariant 16). From here every exit path
@@ -1178,6 +1227,8 @@ pub(crate) mod tests {
     use crate::agent::escalation::{EscalationService, PromptEvent};
     use crate::agent::granted_rules::{GrantKind, GrantedRulesStore};
     use crate::storage::CredentialStorage;
+    use crate::storage::local::tests::credential;
+    use crate::storage::tests::Damaged;
     use passless_core::agent::config::ANY_RP_ID as WILDCARD_RP_ID;
     use passless_core::agent::{
         AgentConfig, AgentMode, AgentProfileConfig, AgentRpRule, BrowserScope, CredentialSelection,
@@ -1221,20 +1272,21 @@ pub(crate) mod tests {
                     .iter()
                     .find(|c| c.rp.id == rp_id)
                     .cloned()
-                    .ok_or(soft_fido2::Error::Other),
-                crate::storage::CredentialFilter::None => {
-                    creds.first().cloned().ok_or(soft_fido2::Error::Other)
-                }
+                    .ok_or(soft_fido2::Error::DoesNotExist),
+                crate::storage::CredentialFilter::None => creds
+                    .first()
+                    .cloned()
+                    .ok_or(soft_fido2::Error::DoesNotExist),
                 crate::storage::CredentialFilter::ById(id) => creds
                     .iter()
                     .find(|c| c.id == id)
                     .cloned()
-                    .ok_or(soft_fido2::Error::Other),
+                    .ok_or(soft_fido2::Error::DoesNotExist),
                 crate::storage::CredentialFilter::ByHash(_) => Err(soft_fido2::Error::Other),
             }
         }
         fn read_next(&mut self) -> soft_fido2::Result<soft_fido2::Credential> {
-            Err(soft_fido2::Error::Other)
+            Err(soft_fido2::Error::DoesNotExist)
         }
         fn read(&mut self, id: &[u8]) -> soft_fido2::Result<soft_fido2::Credential> {
             self.creds
@@ -1243,7 +1295,7 @@ pub(crate) mod tests {
                 .iter()
                 .find(|c| c.id == id)
                 .cloned()
-                .ok_or(soft_fido2::Error::Other)
+                .ok_or(soft_fido2::Error::DoesNotExist)
         }
         fn write(&mut self, cred: soft_fido2::CredentialRef) -> soft_fido2::Result<()> {
             if self.read_only {
@@ -1445,6 +1497,7 @@ pub(crate) mod tests {
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: 512,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,
@@ -1750,6 +1803,89 @@ pub(crate) mod tests {
             "a credential of another RP in excludeCredentials must be ignored: {:?}",
             result.err()
         );
+    }
+
+    /// The site only learns that the account has a passkey, as it does of one that can be opened.
+    #[test]
+    fn an_excluded_passkey_that_cannot_be_opened_is_excluded() {
+        let register_in =
+            |mode: AgentMode, excluded: &[u8], answers: Option<usize>, unlisted: &[&str]| {
+                let f = RegisterTestFixture::new();
+                let mut other = credential(3);
+                other.rp.id = "other.example".into();
+                let mut store = Damaged::new(vec![credential(1), credential(2), other], &[1, 3]);
+                store.closing = unlisted.iter().map(ToString::to_string).collect();
+                store.answers = answers.unwrap_or(store.answers);
+                *f.storage.lock().unwrap() = Box::new(store);
+                let mut request = f.make_req();
+                request.exclude_credentials =
+                    excluded.iter().map(|id| b64u_encode(&[*id; 4])).collect();
+                let mut handler = f.make_handler();
+                handler.audit_deployment.mode = Some(mode.to_string());
+                let result = handler.register(&f.make_ctx(), &request);
+                let stored = f.storage.lock().unwrap().count_credentials();
+                assert_eq!(stored, if result.is_ok() { 4 } else { 3 });
+                let events = f.policy_events();
+                let reason = events.last().unwrap()["reason"].as_str();
+                (result.map(|_| ()), reason.map(str::to_string))
+            };
+        let register = |excluded: &[u8], answers: Option<usize>, unlisted: &[&str]| {
+            register_in(AgentMode::Isolated, excluded, answers, unlisted)
+        };
+        // Only the store of an isolated profile has this command.
+        for (mode, has_command) in [(AgentMode::Isolated, true), (AgentMode::SameUser, false)] {
+            let error = register_in(mode, &[1], None, &[]).0.unwrap_err();
+            let command = format!(
+                "passless agent-admin credential delete {} --confirm",
+                CredentialRef::with_default_domain(&[1; 4])
+            );
+            assert_eq!(error.message.contains(&command), has_command);
+        }
+        for excluded in [&[1][..], &[4, 1], &[1, 4]] {
+            let (result, reason) = register(excluded, None, &[]);
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState);
+            assert!(
+                error.message.contains("cannot be opened"),
+                "{}",
+                error.message
+            );
+            assert_eq!(reason.as_deref(), Some("credential_excluded"));
+        }
+        // One that opens with another setting is not to be deleted.
+        let f = RegisterTestFixture::new();
+        let mut kept = Damaged::new(vec![credential(1)], &[1]);
+        kept.keep = Some("was made for the portable TPM");
+        *f.storage.lock().unwrap() = Box::new(kept);
+        let mut request = f.make_req();
+        request.exclude_credentials = vec![b64u_encode(&[1; 4])];
+        let mut handler = f.make_handler();
+        handler.audit_deployment.mode = Some(AgentMode::Isolated.to_string());
+        let error = handler.register(&f.make_ctx(), &request).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(error.message.contains("portable TPM"), "{error:?}");
+        assert!(!error.message.contains("delete"), "{error:?}");
+        // That the ID is one of another site is not told.
+        register(&[3, 4], None, &[]).0.unwrap();
+        register(&[4], None, &["closed.example"]).0.unwrap();
+
+        // Without an answer nobody knows whether the account has one.
+        let site = &["example.com"][..];
+        for (excluded, answers, unlisted) in [
+            (&[4][..], Some(0), &[][..]),
+            (&[4, 5], Some(1), &[]),
+            (&[4], None, site),
+        ] {
+            let (result, reason) = register(excluded, answers, unlisted);
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(
+                error.message.contains("cannot be read"),
+                "{}",
+                error.message
+            );
+            assert_eq!(reason.as_deref(), Some("credential_unavailable"));
+        }
     }
 
     #[test]

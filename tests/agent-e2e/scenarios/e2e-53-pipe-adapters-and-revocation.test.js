@@ -1,96 +1,110 @@
 'use strict';
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 const { scenario, assert } = require('../lib/scenario');
 const {
   authenticate, auditEvents, grantedRuleEvents, escalationEvents, assertVerifiedAssertion, assertInterceptionActive, waitFor,
 } = require('../lib/helpers');
 const { requestProfile } = require('../lib/escalation');
-const { browserProcesses } = require('../lib/adapters');
+const { browserProcesses, toolText, evalJson, authenticateFn } = require('../lib/adapters');
 const { processesMentioning } = require('../lib/env');
-const { startPipeBrowser } = require('../lib/pipe-driver');
 
 const PIPE_RULES = [{ rp: 'rp-a.test', authenticate: 'allow', register: 'deny' }];
 
-// ADR 0014 section 4.3: "MCP adapters / direct_cdp clients refuse a pipe-mode profile by design". The callers that can only use a
-// CDP endpoint (the Playwright MCP bootstrap and the chrome-devtools adapter send `direct_cdp = true`) are refused before any
-// browser starts, with the documented error: "Playwright browser discovery requires browser_cdp_expose = 'port' (trusted agents
-// only); in pipe mode run `passless agent browser` and drive the browser with `passless agent browser-control`".
-// - `agent mcp chrome-devtools` ensures the browser up front, so the adapter itself exits with the error on stderr;
-// - `agent mcp playwright` is lazy: the MCP server starts, and its first browser tool call fails because the bootstrap's
-//   discovery points Playwright at its error endpoint, which answers `503` with the class (`refused`) and a fixed hint (the
-//   bootstrap never repeats the daemon's text to the page-side client; the wrapper prints it on its stderr, which the MCP
-//   client keeps as the server's log).
-// Then a positive control: the same profile is served by `agent browser` and browser-control, so the refusal is about the
-// endpoint, not the profile.
-// `pinsExpose: 'pipe'`: this scenario writes its own pipe-mode profile, whatever attach mode the run's axis selects.
+/** The status an upgrade to the WebSocket `url` gets. */
+const upgradeStatus = (url, headers = {}) => new Promise((resolve, reject) => {
+  const { hostname, port, pathname } = new URL(url);
+  const req = http.get({
+    hostname, port, path: pathname, timeout: 10000,
+    headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', ...headers },
+  });
+  req.on('response', res => { res.resume(); resolve(res.statusCode); });
+  req.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+  req.on('timeout', () => req.destroy(new Error('timeout')));
+  req.on('error', reject);
+});
+
+// ADR 0014 section 4.3: in pipe mode the daemon serves the browser to an MCP server through its relay, which has one client and
+// passes every CDP message through the extension filter.
+// - The browser has no DevTools port. The relay refuses who is not the session's MCP server: a wrong path, a web page (`Origin`)
+//   and another process of the same user that knows the URL (chrome-devtools-mcp has it in its arguments).
+// - What the filter refuses to `browser-control` it refuses to code that runs in the MCP server, and the refusal is audited.
+// - A profile whose sessions share the browser is refused before a browser starts.
+// `pinsExpose: 'pipe'`: this scenario writes its own pipe-mode profiles, whatever attach mode the run's axis selects.
 scenario({
-  id: 'E2E-53', title: 'pipe mode: the MCP adapters (direct_cdp clients) are refused with the documented error and start no browser',
-  pinsExpose: 'pipe', timeoutMs: 240000,
+  id: 'E2E-53', title: 'pipe mode: the relay serves the session\'s MCP server only, through the filter; a shared browser is refused',
+  ci: true, pinsExpose: 'pipe', timeoutMs: 240000,
 }, async ctx => {
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' } },
     profiles: {
-      agent: { mode: 'same-user', cdpExpose: 'pipe', rules: PIPE_RULES },
-      portagent: { mode: 'same-user', cdpExpose: 'port', rules: PIPE_RULES },
+      agent: { mode: 'same-user', cdpExpose: 'pipe', browserScope: 'session', rules: PIPE_RULES },
+      shared: { mode: 'same-user', cdpExpose: 'pipe', browserScope: 'profile', rules: PIPE_RULES },
     },
   });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');
-  const documented = /requires browser_cdp_expose = 'port'/;
-  const redirect = /passless agent browser/;
+  const documented = /an MCP server cannot use a browser that sessions share \(browser_scope = 'profile'\)/;
 
-  // chrome-devtools: the adapter exits non-zero with the documented error and starts no browser.
-  const devtools = stack.adapter('chrome-devtools', { profile: 'agent' });
-  const exit = await waitFor('the chrome-devtools adapter to exit', () => (devtools.client.child.exitCode !== null || devtools.client.child.signalCode !== null
-    ? { code: devtools.client.child.exitCode, signal: devtools.client.child.signalCode } : null), { timeoutMs: 60000, intervalMs: 100 });
-  assert.notEqual(exit.code, 0, `the adapter must fail for a pipe-mode profile: ${JSON.stringify(exit)}`);
-  assert.match(devtools.client.stderr, documented, `the documented refusal: ${devtools.client.stderr}`);
-  assert.match(devtools.client.stderr, redirect, `it points at \`passless agent browser\`: ${devtools.client.stderr}`);
-  assert.deepEqual(browserProcesses(stack, processesMentioning), [], 'a browser was started for a refused chrome-devtools adapter');
-  assert.deepEqual(devtools.npxCalls(), [], 'the adapter never reached npx');
-
-  // Playwright MCP: the server starts, the first browser tool call is refused.
-  const playwright = stack.adapter('playwright', { profile: 'agent' });
-  const init = await playwright.client.initialize();
-  assert.ok(init.serverInfo, 'the adapter speaks MCP on stdio (it is lazy)');
+  // A shared browser: chrome-devtools exits with the reason, Playwright MCP (lazy) fails its first browser call with the class.
+  const refusedDevtools = stack.adapter('chrome-devtools', { profile: 'shared' });
+  const exit = await waitFor('the chrome-devtools adapter to exit', () => (refusedDevtools.client.child.exitCode !== null || refusedDevtools.client.child.signalCode !== null
+    ? { code: refusedDevtools.client.child.exitCode } : null), { timeoutMs: 60000, intervalMs: 100 });
+  assert.notEqual(exit.code, 0, JSON.stringify(exit));
+  assert.match(refusedDevtools.client.stderr, documented);
+  assert.deepEqual(refusedDevtools.npxCalls(), [], 'the adapter never reached npx');
+  const refusedPlaywright = stack.adapter('playwright', { profile: 'shared' });
+  await refusedPlaywright.client.initialize();
   let refusal = '';
   try {
-    const nav = await playwright.client.callTool('browser_navigate', { url: `${rp.origin}/sw` }, 120000);
-    assert.equal(nav.isError, true, `browser_navigate must fail: ${JSON.stringify(nav).slice(0, 400)}`);
-    refusal = (nav.content || []).map(c => c.text || '').join('\n');
+    const nav = await refusedPlaywright.client.callTool('browser_navigate', { url: `${rp.origin}/sw` }, 120000);
+    assert.equal(nav.isError, true, JSON.stringify(nav).slice(0, 400));
+    refusal = toolText(nav);
   } catch (e) { refusal = String(e.message || e); }
-  // The tool error carries the bootstrap's `503` with the class and a fixed hint, never the daemon's text. The full documented
-  // text goes to the wrapper's stderr, so the tool error says that it was refused and the MCP server's stderr says why; the
-  // control below (a port-mode profile of the same daemon and adapter navigates fine) shows the refusal is specific to the
-  // pipe-mode profile.
-  assert.match(refusal, /503/, `the discovery request was answered 503: ${refusal.slice(0, 400)}`);
-  assert.match(refusal, /managed browser unavailable \(refused\)/, `the tool error names the class: ${refusal.slice(0, 600)}`);
-  const stderrOf = () => playwright.client.stderr;
-  await waitFor('the wrapper to print the refusal on stderr', () => (documented.test(stderrOf()) ? true : null), { timeoutMs: 15000, intervalMs: 100 })
-    .catch(() => {});
-  assert.match(stderrOf(), documented, `the documented refusal on the Playwright wrapper's stderr: ${stderrOf()}`);
-  assert.match(stderrOf(), redirect, `it points at \`passless agent browser\`: ${stderrOf()}`);
-  assert.match(stderrOf(), /\(refused\)/, `the refusal is classified: ${stderrOf()}`);
-  assert.deepEqual(browserProcesses(stack, processesMentioning), [], 'a browser was started for a refused Playwright MCP adapter');
+  assert.match(refusal, /managed browser unavailable \(refused\)/, refusal.slice(0, 600));
+  await waitFor('the wrapper to print the refusal on stderr', () => documented.test(refusedPlaywright.client.stderr), { timeoutMs: 15000, intervalMs: 100 });
+  assert.deepEqual(browserProcesses(stack, processesMentioning), [], 'a browser was started for a refused adapter');
 
-  // Control: the same adapter against a port-mode profile of this daemon works, so the 503 above is the pipe-mode refusal.
-  const portControl = stack.adapter('playwright', { profile: 'portagent' });
-  await portControl.client.initialize();
-  const ok = await portControl.client.callTool('browser_navigate', { url: `${rp.origin}/sw` }, 120000);
-  assert.ok(!ok.isError, `a port-mode profile is served by the same adapter: ${JSON.stringify(ok).slice(0, 400)}`);
+  // The relay's URL is in chrome-devtools-mcp's arguments.
+  const devtools = stack.adapter('chrome-devtools', { profile: 'agent' });
+  await devtools.client.initialize();
+  await devtools.client.callTool('list_pages', {}, 120000);
+  const argv = devtools.npxCalls().find(a => a.includes('chrome-devtools-mcp'));
+  const endpoint = argv[argv.indexOf('--wsEndpoint') + 1];
+  assert.match(endpoint, /^ws:\/\/127\.0\.0\.1:\d+\/passless\/[\w-]{43}$/);
+  for (const pid of browserProcesses(stack, processesMentioning)) {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    assert.ok(!cmdline.includes('--remote-debugging-port'), 'the browser opens no DevTools port');
+  }
+  assert.equal(await upgradeStatus(endpoint), 403, 'another process of the same user');
+  assert.equal(await upgradeStatus(endpoint, { origin: 'https://evil.test' }), 403, 'a web page');
+  assert.equal(await upgradeStatus(endpoint.slice(0, -1)), 404, 'a wrong path');
+  assert.equal(await upgradeStatus(new URL('/json/version', endpoint).href), 404, 'no discovery');
+  const pages = await devtools.client.callTool('list_pages', {}, 120000);
+  assert.ok(!pages.isError, `the MCP server is not disturbed: ${toolText(pages)}`);
 
-  // No lease was launched for the refused callers (the control's port-mode lease is the only one), and nothing was signed.
-  let audit = await stack.daemon.audit();
-  assert.deepEqual(auditEvents(audit).filter(e => e.kind === 'browser_lease.launch').map(e => e.profile_id), ['portagent'], 'the refused callers started no lease');
-  assert.equal(rp.authentications.length, 0, 'nothing authenticated');
+  // What the MCP server asks for passes the filter: no internal page, and no CDP session beside the filtered one for code that
+  // runs in Playwright MCP's own process.
+  const playwright = stack.adapter('playwright', { profile: 'agent' });
+  await playwright.client.initialize();
+  const tool = async (name, args) => {
+    const text = await playwright.client.callTool(name, args, 120000).then(toolText, e => String(e.message));
+    return text;
+  };
+  assert.doesNotMatch(await tool('browser_navigate', { url: `${rp.origin}/sw` }), /### Error/);
+  assert.match(await tool('browser_navigate', { url: 'chrome://version/' }), /Page\.navigate.*browser-internal/);
+  const code = 'async page => { const cdp = await page.context().newCDPSession(page); return await cdp.send("Target.getTargets"); }';
+  assert.match(await tool('browser_run_code_unsafe', { code }), /Target\.attachToBrowserTarget is not available to agents/);
 
-  // Positive control: the same profile is served on the pipe path.
-  const pb = await startPipeBrowser(stack, 'agent', { url: `${rp.origin}/sw` });
-  assert.equal(pb.status.cdp_exposure, 'pipe', JSON.stringify(pb.status));
-  const page = await pb.attach((await pb.pageTargets()).find(t => t.url.startsWith(rp.origin)).targetId);
-  await page.bringToFront();
-  assertVerifiedAssertion(rp, await authenticate(page, { username: 'alice' }), { username: 'alice' });
-  audit = await stack.daemon.audit();
-  assert.equal(auditEvents(audit).filter(e => e.kind === 'browser_lease.launch' && e.cdp_expose === 'pipe').length, 1, 'the pipe lease launched once');
+  // The passkey works through the relay, and the refusals are on record.
+  assertVerifiedAssertion(rp, evalJson(await playwright.client.callTool('browser_evaluate', { function: authenticateFn('alice') })), { username: 'alice' });
+  const audit = auditEvents(await stack.daemon.audit());
+  const launches = audit.filter(e => e.kind === 'browser_lease.launch');
+  assert.deepEqual(launches.map(e => [e.profile_id, e.cdp_expose]), [['agent', 'pipe'], ['agent', 'pipe']], 'the refused callers started no lease');
+  assert.ok(audit.some(e => e.cdp_method === 'Target.attachToBrowserTarget' && e.outcome === 'denied'), 'the refused command is audited');
+  assert.ok(!JSON.stringify(audit).includes(new URL(endpoint).pathname), "the relay's secret is not in the audit log");
 });
 
 // Session revocation in pipe mode (the pipe-mode counterpart of E2E-31's revocation, which reads the extension's bearer and so
@@ -150,4 +164,72 @@ scenario({
   assert.equal(launches.length, 2, 'a second lease for the new session');
   assert.notEqual(launches[1].lease_id, leaseId, 'a fresh lease, not the revoked one');
   assert.equal(escalationEvents(await stack.daemon.audit(), 'approved').length, 3);
+});
+
+/**
+ * A script that starts `exe` with one more extension, which takes a tab to an internal page when its URL ends in
+ * `#internal`. No page and no CDP client can do that, but a user can, in a browser with a window.
+ */
+function browserWithNavigator(dir, exe) {
+  const extension = path.join(dir, 'navigator');
+  fs.mkdirSync(extension, { recursive: true });
+  fs.writeFileSync(path.join(extension, 'manifest.json'), JSON.stringify({
+    manifest_version: 3, name: 'navigator', version: '1', permissions: ['tabs'], background: { service_worker: 'worker.js' },
+  }));
+  fs.writeFileSync(path.join(extension, 'worker.js'),
+    "chrome.tabs.onUpdated.addListener((id, change) => { if (/#internal$/.test(change.url || '')) chrome.tabs.update(id, { url: 'chrome://version/' }); });\n");
+  const script = path.join(dir, 'chromium-with-navigator');
+  fs.writeFileSync(script, `#!/bin/bash
+args=()
+for arg in "$@"; do
+  case "$arg" in --load-extension=*) arg="$arg,${extension}" ;; esac
+  args+=("$arg")
+done
+exec ${JSON.stringify(exe)} "\${args[@]}"
+`, { mode: 0o755 });
+  return script;
+}
+
+// A page that turns into an internal one is taken from the MCP server: the filter ends its session and hides that. Playwright
+// has to get an answer to what it still asks on that session, or its call hangs.
+scenario({
+  id: 'E2E-53/internal', title: 'pipe mode: Playwright MCP gets an error, and does not hang, on a page that turned internal',
+  pinsExpose: 'pipe', timeoutMs: 180000,
+}, async ctx => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'navigator-'));
+  try {
+    const stack = await ctx.stack({
+      rps: { a: { host: 'rp-a.test' } },
+      browserExe: browserWithNavigator(dir, ctx.variant.browser.exe),
+      profiles: { agent: { mode: 'same-user', cdpExpose: 'pipe', browserScope: 'session', rules: PIPE_RULES } },
+    });
+    const rp = stack.rp.a;
+    const playwright = stack.adapter('playwright', { profile: 'agent' });
+    await playwright.client.initialize();
+    const opened = await playwright.client.callTool('browser_navigate', { url: `${rp.origin}/raw` }, 120000);
+    assert.ok(!opened.isError, toolText(opened));
+
+    // Neither call has a time limit: without an answer it never settles.
+    const code = `async page => {
+      const settled = call => Promise.race([
+        call.then(() => 'done', e => 'error: ' + e.message),
+        new Promise(resolve => setTimeout(resolve, 15000, 'hangs')),
+      ]);
+      await page.evaluate(() => { location.hash = 'internal'; });
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      return { reload: await settled(page.reload({ timeout: 0 })), goto: await settled(page.goto(${JSON.stringify(`${rp.origin}/raw`)}, { timeout: 0 })) };
+    }`;
+    const answer = toolText(await playwright.client.callTool('browser_run_code_unsafe', { code }, 60000));
+    assert.match(answer, /"reload":\s*"error: [^"]*browser-internal target/, answer);
+    assert.match(answer, /"goto":\s*"error: [^"]*browser-internal target/, answer);
+    assert.match(stack.daemon.log(), /cdp filter: hid browser-internal target/);
+
+    // The relay and the browser still work: another tab opens.
+    const tab = await playwright.client.callTool('browser_run_code_unsafe', {
+      code: `async page => { const p = await page.context().newPage(); await p.goto(${JSON.stringify(`${rp.origin}/raw`)}); return p.url(); }`,
+    }, 60000);
+    assert.match(toolText(tab), /rp-a\.test/, toolText(tab));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

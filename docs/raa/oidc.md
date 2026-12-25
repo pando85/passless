@@ -120,7 +120,8 @@ backends:
       statefulMode: stateful
 ```
 
-`contrib/raa/smoke-oidc.sh` tests this setup with agentgateway 1.7.0 and Kanidm 1.12.4.
+`contrib/raa/smoke-oidc.sh` tests this setup with agentgateway 1.7.0 and Kanidm 1.12.4, and the
+[gate for several pods](../../RELEASE.md#several-pods) with agentgateway 1.8.1.
 
 ### Clients that sign in by themselves
 
@@ -352,9 +353,12 @@ the user, set `blocked = true` instead of removing the subject (in the Helm char
 
 With [several gateways](../../tools/raa-gateway/README.md#several-gateways) a subject that was removed or `blocked` keeps
 access until **the last gateway with the old configuration is gone**: a request that reaches it is served. The new ones
-refuse a blocked user, but send one whom they do not know on to it. The user can even open a session there. A rolling
-update may leave it running for long. To end access at once, change the configuration, and then delete all old pods with
-`kubectl delete pod --now POD...`, which returns when they are gone. That ends the sessions of all their users.
+refuse a blocked user, but send one whom they do not know on to it. The user can even open a session on another one of
+the old ones. A rolling update may leave them running for `drain_timeout`, 10 minutes, or longer. To end access at once,
+change the configuration and wait until Kubernetes stops the old pods. Then tell these to stop without draining any
+longer: `kubectl exec POD -c raa -- sh -c 'kill -INT 1'` ([for all of them](high-availability.md#removing-a-user-at-once)).
+That ends the sessions of all their users. A pod that is not being stopped yet would only start its container again, and
+`kubectl delete pod --now` does not shorten a drain that has begun.
 
 ## Security
 

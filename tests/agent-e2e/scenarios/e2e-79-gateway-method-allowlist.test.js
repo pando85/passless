@@ -11,8 +11,8 @@ const PROTOCOL_VERSION = '2025-06-18';
 // `initialize` -32600) with HTTP 200; notifications other than `notifications/initialized` are accepted (202) and dropped;
 // a message without a method (a response to a server request) gets HTTP 400 / -32600. Each is audited as a `refusal`
 // (method_not_allowed, already_initialized, notification_dropped, no_method), never with its parameters, and the session
-// still answers ping, lists tools and navigates afterwards. Port-only: Playwright MCP needs a CDP endpoint (ADR 0014 §4.3).
-scenario({ id: 'E2E-79', title: 'raa-gateway: only initialize, ping, tools/list, tools/call and notifications/initialized are forwarded', ci: true, timeoutMs: 180000 }, async ctx => {
+// still answers ping, lists tools and navigates afterwards.
+scenario({ id: 'E2E-79', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: only initialize, ping, tools/list, tools/call and notifications/initialized are forwarded', ci: true, timeoutMs: 180000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const gw = await stack.gateway({ tokens: [{ id: 'agent1', profile: 'remote' }] });
   const client = gw.client(gw.tokens.agent1);

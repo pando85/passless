@@ -31,8 +31,8 @@ const filesUnder = dir => {
 //     0700 in the gateway's temp dir, removed with every file in it when the session ends (DELETE);
 //   - their environment is the gateway's allowlist: the gateway's own RUST_LOG and the daemon-only PASSLESS_* variables
 //     of its environment do not reach them, the external principal and the hermetic HOME/XDG_* do.
-// Screenshots and snapshots without `filename` still work. Port-only: Playwright MCP needs a CDP endpoint (ADR 0014 §4.3).
-scenario({ id: 'E2E-78', title: 'raa-gateway: no file arguments, a private working directory and a reduced environment for each wrapper', ci: true, timeoutMs: 180000 }, async ctx => {
+// Screenshots and snapshots without `filename` still work.
+scenario({ id: 'E2E-78', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: no file arguments, a private working directory and a reduced environment for each wrapper', ci: true, timeoutMs: 180000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const gw = await stack.gateway({ tokens: [{ id: 'agent1', profile: 'remote' }] });
   assert.ok(gw.env.RUST_LOG && gw.env.PASSLESS_LOCAL_PATH && gw.env.PASSLESS_E2E_AUTO_ACCEPT_UV, 'the gateway runs with variables a wrapper must not get');

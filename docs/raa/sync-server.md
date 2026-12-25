@@ -273,6 +273,11 @@ With the Gateway API, use `httpRoute` and its `matches` instead: `path: {type: P
 A network policy knows no paths. The ingress controller can reach all of port 8080, and it is the route that limits it to
 `/sync/v1`. Look after it: a second route to this Service would open `/mcp`, where a token is still needed.
 
+**Behind the ingress** the requests go to the pod in plain HTTP, unless you change that. The passkeys in them are sealed, the tokens
+are not, and whoever records them and later gets the server's encryption key can open the passkeys. If nothing else
+encrypts this hop, give raa-gateway a certificate with `gateway.tls`. Its port then speaks only HTTPS, so tell both the ingress and
+the MCP gateway to use that and to check the certificate: [how](../../charts/passless-raa/README.md#tls-inside-the-cluster).
+
 **Check it from outside:**
 
 ```bash

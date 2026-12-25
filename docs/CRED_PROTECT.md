@@ -36,13 +36,13 @@ permission. That is your PIN when one is set, otherwise built-in user verificati
 notification). Standard CTAP credential management also always requires a `pinUvAuthParam`; only
 the `passless client` helpers for `list`, `delete` and `rename` may try a request without one.
 `set-cred-protect` never does: a request without a valid token is refused whether or not a PIN is
-set. The signed request names the exact credentials and the level. Agent sessions cannot reach
-the command.
+set. The signed request names the exact credentials and the level. Agent sessions have no such
+command, but an agent that runs as your Unix user can start `passless client` as you can.
 
 - **PIN set:** typing the PIN is the consent. No built-in UV token is issued while a PIN is set,
   so there is no extra prompt.
-- **No PIN, lowering:** the built-in UV prompt for the token is generic ("User Verification
-  Required, Credential Management") and does not say what it buys, so the authenticator asks a
+- **No PIN, lowering:** the built-in UV prompt for the token says only "Manage and delete
+  passkeys", not which passkeys or what changes, so the authenticator asks a
   second, dedicated question built from its own storage after it has read the credentials and
   before it writes anything: "Lower credential protection: N credential(s) for ssh:: 3 -> 1
   (presence only)". Deny, close, timeout or a failure to show it refuses the change.

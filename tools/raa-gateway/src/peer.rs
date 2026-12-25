@@ -17,17 +17,17 @@ pub mod forward;
 
 use self::forward::Forwards;
 
-use crate::audit::rfc3339_seconds;
-use crate::connections::all_end;
+use crate::connections::ended_before;
 use crate::refusals::Rarely;
 use crate::share::Limits;
+use crate::tls::{self, Validity, certificates, digest, private_key, provider, read};
 
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::body::Body;
@@ -40,19 +40,15 @@ use hyper_util::service::TowerToHyperService;
 use rustls::RootCertStore;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{Resumption, WebPkiServerVerifier};
-use rustls::crypto::{CryptoProvider, aws_lc_rs};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{ServerName, UnixTime};
 use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use rustls::version::TLS13;
-use sha2::{Digest, Sha256};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
-use zeroize::Zeroizing;
 
 /// The one path of the peers' port. A change that older gateways would not understand gets a new version.
 pub const PATH: &str = "/peer/v1/mcp";
@@ -69,9 +65,6 @@ pub const OVERLOADED: &str = "overloaded";
 pub const DEFAULT_PORT: u16 = 8443;
 /// As much as a request may have.
 const MAX_DRAINED: usize = 4 * 1024 * 1024;
-/// How often the certificate files are looked at.
-pub const DEFAULT_RELOAD: Duration = Duration::from_secs(10);
-
 /// To complete a TLS handshake, or to refuse it. A peer waits twice as long for a connection: if all places
 /// are taken by connections that say nothing, the next ones still get their turn in time.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(1);
@@ -96,10 +89,10 @@ const KEEPALIVE: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
-/// The log tells of a certificate that ends this soon, or in the last third of its time if that is shorter,
-const EXPIRY_NOTICE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// so often.
-const EXPIRY_REPEAT: Duration = Duration::from_secs(24 * 60 * 60);
+/// For [`Peers::reach`].
+pub const DEFAULT_REACH: Duration = Duration::from_secs(15);
+/// As [`crate::connections::BUFFER`], for the head of a client and what the peer that sends it on adds.
+pub const BUFFER: usize = crate::connections::BUFFER + 8 * 1024;
 /// No certificate is followed further than this: 100 years.
 const MAX_VALIDITY: u64 = 100 * 365 * 24 * 60 * 60;
 
@@ -112,6 +105,9 @@ pub struct Peers {
     pub tls: PeerTls,
     /// How often the certificate files are looked at.
     pub reload: Duration,
+    /// How long the gateway may take at its start to reach the others, before it is ready without them;
+    /// 0: it does not try.
+    pub reach: Duration,
     pub forwards: Arc<Forwards>,
 }
 
@@ -174,8 +170,8 @@ pub struct PeerTls {
 struct Loaded {
     /// Of the files' content, to see a change.
     digest: [u8; 32],
-    /// From when and until when peers accept the certificate and its chain.
-    valid: (SystemTime, SystemTime),
+    /// For peers, of the certificate and its chain.
+    valid: Validity,
     server: Arc<rustls::ServerConfig>,
     client: Arc<rustls::ClientConfig>,
 }
@@ -225,59 +221,20 @@ impl PeerTls {
 
     /// Until when peers accept the current certificate. It is still shown after that: refusing is up to them.
     pub fn expires(&self) -> SystemTime {
-        self.current().valid.1
+        self.current().valid.ends
     }
 
     /// Keep the certificate current, and tell in the log when it needs a new one.
     pub async fn watch(&self, interval: Duration) {
-        let mut problem = None;
-        let mut told = None;
-        loop {
-            tokio::time::sleep(interval).await;
-            let tls = self.clone();
-            let reloaded = tokio::task::spawn_blocking(move || tls.reload())
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            match reloaded {
-                Ok(changed) => {
-                    if changed {
-                        log::info!("peers: read the changed certificate files");
-                        told = None;
-                    }
-                    problem = None;
-                }
-                // Perhaps in the middle of a change: the next look finds the rest.
-                Err(e) => {
-                    if problem.as_ref() != Some(&e) {
-                        log::error!("peers: still using the previous certificate: {e}");
-                    }
-                    problem = Some(e);
-                }
-            }
-            if let Some((level, notice)) = self.expiry_notice(SystemTime::now())
-                && is_due(told, level, Instant::now())
-            {
-                log::log!(level, "peers: {notice}");
-                told = Some((level, Instant::now()));
-            }
-        }
+        let notice = |now| self.expiry_notice(now);
+        let tls = self.clone();
+        tls::watch("peers", interval, move || tls.reload(), notice).await;
     }
-}
 
-impl PeerTls {
     /// What the log should say at `now` about the end of the certificate.
     fn expiry_notice(&self, now: SystemTime) -> Option<(log::Level, String)> {
-        let (begins, expires) = self.current().valid;
-        let lifetime = expires.duration_since(begins).unwrap_or_default();
-        let (cert, at) = (self.files.cert.display(), rfc3339_seconds(expires));
-        if expires <= now {
-            let notice = format!("{cert} has expired ({at}), and no peer accepts this gateway");
-            Some((log::Level::Error, notice))
-        } else if expires <= now + EXPIRY_NOTICE.min(lifetime / 3) {
-            Some((log::Level::Warn, format!("{cert} expires soon: {at}")))
-        } else {
-            None
-        }
+        let then = "no peer accepts this gateway";
+        self.current().valid.notice(now, &self.files.cert, then)
     }
 }
 
@@ -288,19 +245,8 @@ impl Loaded {
         name: &ServerName<'static>,
         known: Option<[u8; 32]>,
     ) -> Result<Option<Self>, String> {
-        let read = |path: &Path| {
-            std::fs::read(path)
-                .map(Zeroizing::new)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))
-        };
         let (cert, key, ca) = (read(&files.cert)?, read(&files.key)?, read(&files.ca)?);
-        let digest = [&cert, &key, &ca]
-            .iter()
-            .fold(Sha256::new(), |all, content| {
-                all.chain_update(Sha256::digest(content.as_slice()))
-            })
-            .finalize()
-            .into();
+        let digest = digest(&[&cert, &key, &ca]);
         if known == Some(digest) {
             return Ok(None);
         }
@@ -312,13 +258,7 @@ impl Loaded {
                 .add(ca)
                 .map_err(|e| format!("{}: {e}", files.ca.display()))?;
         }
-        // The parser's error has a line of the file in it, and with lost line breaks that is the key.
-        let key = PrivateKeyDer::from_pem_slice(&key).map_err(|_| {
-            format!(
-                "{}: no private key in PEM format, with its line breaks",
-                files.key.display()
-            )
-        })?;
+        let key = private_key(&files.key, &key)?;
         let roots = Arc::new(roots);
         let clients = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider())
             .build()
@@ -352,7 +292,10 @@ impl Loaded {
             }
             SystemTime::UNIX_EPOCH + Duration::from_secs(good)
         };
-        let valid = (limit(now, 0), limit(now, now + MAX_VALIDITY));
+        let valid = Validity {
+            begins: limit(now, 0),
+            ends: limit(now, now + MAX_VALIDITY),
+        };
         let mut client = rustls::ClientConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&TLS13])
             .and_then(|config| {
@@ -382,31 +325,6 @@ impl Loaded {
     }
 }
 
-/// Whether to say something at `now` that was last said as in `told`.
-fn is_due(told: Option<(log::Level, Instant)>, level: log::Level, now: Instant) -> bool {
-    told.is_none_or(|(before, at)| before != level || now.duration_since(at) >= EXPIRY_REPEAT)
-}
-
-/// Named, since another crate in the process may bring a second one.
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(aws_lc_rs::default_provider())
-}
-
-/// At least one.
-fn certificates(path: &Path, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
-    let all: Vec<_> = CertificateDer::pem_slice_iter(pem)
-        .collect::<Result<_, _>>()
-        // Without its text, as for the key: that may be in the wrong file.
-        .unwrap_or_default();
-    if all.is_empty() {
-        return Err(format!(
-            "{}: no certificates in PEM format, with their line breaks",
-            path.display()
-        ));
-    }
-    Ok(all)
-}
-
 /// Open the port of the peers.
 pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
     let socket = match address {
@@ -418,15 +336,15 @@ pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(BACKLOG)
 }
 
-/// Serve `app` to peers until `shutdown` completes, and then the requests that are still open, for `last`. The
-/// connections of those that take longer are returned; dropping them closes them.
+/// Serve `app` to peers until `shutdown` completes, and then the requests that are still open, until `last` does.
+/// The connections of those that take longer are returned; dropping them closes them.
 pub async fn serve(
     listener: TcpListener,
     tls: PeerTls,
     app: Router,
     limits: Limits,
-    last: Duration,
     shutdown: impl Future<Output = ()>,
+    last: impl Future<Output = ()>,
 ) -> JoinSet<()> {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let requests = Arc::new(Semaphore::new(limits.all));
@@ -466,7 +384,7 @@ pub async fn serve(
         while connections.try_join_next().is_some() {}
     }
     drop(listener);
-    all_end(&mut connections, last).await;
+    ended_before(&mut connections, last).await;
     connections
 }
 
@@ -526,6 +444,7 @@ async fn serve_connection(
     let served = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(RECEIVE_LIMIT)
+        .max_buf_size(BUFFER)
         .keep_alive(false)
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
         .await;
@@ -575,9 +494,13 @@ fn keep_alive(stream: &TcpStream) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    use std::path::Path;
+
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     };
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     fn ca() -> (String, Issuer<'static, KeyPair>) {
         let mut params = CertificateParams::new(Vec::new()).unwrap();
@@ -757,14 +680,6 @@ mod tests {
         assert_eq!(tls.expiry_notice(SystemTime::now()), None);
         assert_eq!(tls.expiry_notice(tls.expires() - hours(9)), None);
         assert!(tls.expiry_notice(tls.expires() - hours(7)).is_some());
-
-        let now = Instant::now();
-        let (warn, error) = (log::Level::Warn, log::Level::Error);
-        assert!(is_due(None, warn, now));
-        assert!(!is_due(Some((warn, now)), warn, now + hours(23)));
-        assert!(is_due(Some((warn, now)), warn, now + hours(24)));
-        // The end itself is not news from yesterday.
-        assert!(is_due(Some((warn, now)), error, now));
     }
 
     #[test]

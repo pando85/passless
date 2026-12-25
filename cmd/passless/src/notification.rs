@@ -3,14 +3,12 @@
 //! This module provides desktop notification support with compatibility for
 //! different notification servers (notify-osd, mako, Dunst, etc.).
 
-#[cfg(feature = "sync")]
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "sync")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
-use notify_rust::{Notification, Timeout, Urgency};
+use notify_rust::{Notification, NotificationHandle, Timeout, Urgency};
 
 const INTERACTION_MODE_ENV: &str = "PASSLESS_INTERACTION_MODE";
 
@@ -44,6 +42,8 @@ enum PromptKind {
     /// A dedicated consent prompt for lowering credential protection. Never auto-approved.
     CredentialProtection,
     YesNo,
+    /// Tells something, and its button approves nothing.
+    Notice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +136,9 @@ impl NotificationActionMode {
 /// supported but normally invoked through Dunst's interaction model instead
 /// of visible buttons. User verification deliberately keeps explicit actions
 /// so the UP compatibility path cannot silently weaken UV semantics.
+///
+/// notify-osd cannot close a dialog, and all of them have the id 0. So the button of an old notice there
+/// must have another action than a prompt, which it would approve.
 fn action_mode_for_server(
     server_name: &str,
     server_version: &str,
@@ -144,10 +147,11 @@ fn action_mode_for_server(
     let server_name = server_name.to_lowercase();
 
     match (server_name.as_str(), server_version) {
+        ("notify-osd", _) if prompt_kind == PromptKind::Notice => NotificationActionMode::Explicit,
         ("notify-osd", "1.0") | ("mako", "0.0.0") | ("quickshell", "") => {
             NotificationActionMode::Default
         }
-        ("dunst", _) if prompt_kind == PromptKind::UserPresence => {
+        ("dunst", _) if matches!(prompt_kind, PromptKind::UserPresence | PromptKind::Notice) => {
             NotificationActionMode::DunstDefault
         }
         _ => NotificationActionMode::Explicit,
@@ -202,7 +206,7 @@ fn show_confirmation_notification(
 ) -> Result<NotificationResult, String> {
     debug_assert!(!matches!(
         prompt_kind,
-        PromptKind::YesNo | PromptKind::CredentialProtection
+        PromptKind::YesNo | PromptKind::CredentialProtection | PromptKind::Notice
     ));
 
     if configured_interaction_mode()? == InteractionMode::Automatic {
@@ -226,7 +230,7 @@ fn show_confirmation_notification(
     let summary = match prompt_kind {
         PromptKind::UserPresence => "👆 User Presence Required",
         PromptKind::UserVerification => "🔒 User Verification Required",
-        PromptKind::CredentialProtection | PromptKind::YesNo => {
+        PromptKind::CredentialProtection | PromptKind::YesNo | PromptKind::Notice => {
             unreachable!("handled by their own functions")
         }
     };
@@ -488,7 +492,7 @@ pub fn show_sync_notification(text: &str, action: Option<SyncAction<'_>>) -> Res
         .icon("dialog-information")
         .timeout(Timeout::Never);
     let waits = action.map(|(label, makes_sense)| {
-        let mode = notification_action_mode(PromptKind::UserPresence);
+        let mode = notification_action_mode(PromptKind::Notice);
         let key = if mode.uses_default_action() {
             "default"
         } else {
@@ -503,19 +507,59 @@ pub fn show_sync_notification(text: &str, action: Option<SyncAction<'_>>) -> Res
     let Some((mode, makes_sense)) = waits else {
         return Ok(false);
     };
+    wait_while(handle, (ACTION, mode), LOOK_AGAIN, makes_sense)
+}
+
+/// Tell why a request fails, and wait until the user closes that, for `timeout_seconds` at most and while
+/// `is_wanted`. Then it is closed. 0 is no limit, as for the prompts.
+pub fn show_refusal_notification(
+    title: &str,
+    reason: &str,
+    timeout_seconds: u32,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    const ACTION: &str = "passless-close";
+    const LOOK_AGAIN: Duration = Duration::from_millis(100);
+    let mode = notification_action_mode(PromptKind::Notice);
+    let key = if mode.uses_default_action() {
+        "default"
+    } else {
+        ACTION
+    };
+    let handle = new_notification(title, reason)
+        .icon("dialog-error")
+        .timeout(Timeout::Milliseconds(timeout_seconds.saturating_mul(1000)))
+        .urgency(Urgency::Critical)
+        .action(key, "Close")
+        .show()
+        .map_err(|e| format!("Failed to show notification: {e}"))?;
+    let start = Instant::now();
+    let limit = Duration::from_secs(timeout_seconds.into());
+    let goes_on = || (limit.is_zero() || start.elapsed() < limit) && is_wanted();
+    wait_while(handle, (ACTION, mode), LOOK_AGAIN, &goes_on).map(drop)
+}
+
+/// Wait until a notification is closed, and return whether its action was chosen. It is closed when it
+/// makes no sense any more, which is asked every `look_again`.
+fn wait_while(
+    handle: NotificationHandle,
+    (action, mode): (&'static str, NotificationActionMode),
+    look_again: Duration,
+    makes_sense: &dyn Fn() -> bool,
+) -> Result<bool, String> {
     let id = handle.id();
     let (sender, answer) = channel();
     // A thread of its own: a notification server that restarts never says that it is closed.
     std::thread::Builder::new()
-        .name("sync-notice".to_string())
+        .name("notice".to_string())
         .spawn(move || {
-            handle.wait_for_action(|action| {
-                let _ = sender.send(action_is_accepted(action, ACTION, mode));
+            handle.wait_for_action(|chosen| {
+                let _ = sender.send(action_is_accepted(chosen, action, mode));
             });
         })
         .map_err(|e| e.to_string())?;
     loop {
-        match answer.recv_timeout(LOOK_AGAIN) {
+        match answer.recv_timeout(look_again) {
             Ok(accepted) => return Ok(accepted),
             Err(RecvTimeoutError::Timeout) if makes_sense() => {}
             Err(RecvTimeoutError::Timeout) => {
@@ -529,7 +573,6 @@ pub fn show_sync_notification(text: &str, action: Option<SyncAction<'_>>) -> Res
     }
 }
 
-#[cfg(feature = "sync")]
 async fn close_notification(id: u32) -> zbus::Result<()> {
     zbus::connection::Builder::session()
         .method_timeout(Duration::from_secs(5))
@@ -747,6 +790,26 @@ mod tests {
                     action_mode_for_server(name, version, prompt_kind),
                     NotificationActionMode::Default
                 );
+            }
+        }
+    }
+
+    /// An old notice of notify-osd stays, and its click must not count as "default" for a newer prompt.
+    #[test]
+    fn the_button_of_a_notice_approves_no_prompt() {
+        let mode = |name: &str, version: &str| {
+            action_mode_for_server(name, version, PromptKind::Notice).uses_default_action()
+        };
+        assert!(!mode("notify-osd", "1.0"));
+        for (name, version) in [("mako", "0.0.0"), ("quickshell", ""), ("dunst", "1.13.0")] {
+            assert!(mode(name, version), "{name}");
+        }
+        for mode in [
+            NotificationActionMode::Default,
+            NotificationActionMode::Explicit,
+        ] {
+            for action in ["passless-close", "passless-sync-login"] {
+                assert!(!action_is_accepted(action, "approve", mode));
             }
         }
     }

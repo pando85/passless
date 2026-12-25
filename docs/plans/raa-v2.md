@@ -43,7 +43,8 @@ V2 builds on the same validation:
   whose only audience is this RAA, which ends the shared-audience replay described in V1-K. For RAA it
   is configuration: accept only that audience. Done: [`sole_audience`](../raa/oidc.md#which-audiences-are-accepted). To
   verify: which IdPs and MCP gateways support it.
-- Optional TLS listener in the gateway (rustls), for in-cluster traffic without a mesh.
+- Optional TLS listener in the gateway (rustls), for in-cluster traffic without a mesh. Done:
+  [`tls_cert`](../raa/architecture.md#tls-inside-the-cluster).
 
 **Decision: JWKS validation or `TokenReview`.** Recommended: JWKS, as in V1. It needs no Kubernetes API
 access or RBAC and also serves CI and other IdPs. `TokenReview` would also refuse a token whose pod was
@@ -446,9 +447,9 @@ is used twice. A site may still see two sign-ins arrive in the other order, whic
 under a key that all pods share. A gateway connects only to an address it can verify, so a client cannot name
 one, and a session on a pod that started a second ago is found without waiting for DNS. A bad MAC, which includes
 another user's handle, is answered like an unknown session. Logs show the random part. Done, as are the rules for new sessions and
-the hop below, except that no gateway says `draining` yet.
+the hop below.
 
-**New sessions** go to the user's pod. A headless `Service` lists the pods, also the ones that are not ready;
+**New sessions** go to the user's pod. A headless `Service` lists the pods that are ready;
 each gateway orders them in a way that depends only on the user (rendezvous hashing on issuer and subject)
 and takes the first that accepts. So a user's sessions normally share one open store and one limit. The chart
 keeps a `Deployment`: a `StatefulSet` does not replace a pod whose node is lost until someone removes it.
@@ -477,7 +478,7 @@ public port. Tool calls are never sent twice.
   client's address.
 - Keep-alive finds a dead peer within 20 seconds. A request in flight then gets "result unknown", not 404,
   which would invite the client to repeat a click.
-- The chart's network policy opens the peer port between the release's own pods.
+- The chart's network policy opens the peer port between the release's own pods. Built.
 
 **The next MCP revision** (2026-07-28) removes `initialize` and `Mcp-Session-Id`. So the route is defined as:
 the owner of the session handle if there is one, else the user's pod. [V2-F6](#v2-f6-the-next-mcp-revision) says
@@ -487,23 +488,25 @@ where the handle travels.
 
 - **Draining**, only with several pods: refuse new sessions, keep serving, and stop when no session is left or
   after `drain_timeout` (10 minutes). A session idle for 5 minutes counts as finished; both are settings. What
-  is left then ends in parallel. With one pod the default is 0: the new pod waits for the old one, so draining
-  would be an outage. If the daemon dies, the gateway stops at once.
-- **`/readyz`:** the daemon answers, the gateway is not draining, and it has had the keys of one identity
-  provider and, with [slots](#v2-b-process-separation), a slot once. One provider is enough, so that another that is
-  down does not keep out everybody; the log names it. With several replicas, a pod without the keys of one provider can
-  then get its users: the high availability gate looks at this again. Not whether Vault or the provider answer now: an
-  outage would take every pod out together. The keys do not count while there are static tokens. Done, except for
-  draining and slots.
+  is left then ends in parallel. Without peers the default is 0: the new pod waits for the old one, so draining
+  would be an outage. If the daemon dies, the gateway stops at once. Done.
+- **`/readyz`:** the daemon answers, the gateway is not draining, and it has had the keys of one identity provider
+  and, with [slots](#v2-b-process-separation), a slot once. At its start, a gateway with peers also waits until each
+  of them has answered it once, 15 seconds at most. One provider is enough, so that another that is down does not keep
+  out everybody; the log names it. With several replicas, a pod without the keys of one provider can then get its
+  users: the high availability gate looks at this again. Not whether Vault or the provider answer now: an outage would
+  take every pod out together. The keys do not count while there are static tokens. Done, except for slots.
 - **Chart:** `replicaCount`, `RollingUpdate`, `PodDisruptionBudget`, spread over nodes, a grace period derived
   from the drain limit. Refused at install unless users come from `oidc`, passkeys are in Vault, and the peer
-  certificate and key are set. `/data` is an `emptyDir`.
+  certificate and key are set. `/data` is an `emptyDir`. Built: `peers`, which one pod can have too, so that its updates
+  cut no session ([high availability](../raa/high-availability.md)).
 - **Room.** Kubernetes does not wait for draining pods, so a rollout can have twice the pods for a while.
 - **Two-step changes.** Rotating the encryption key: first add the new one as the previous key, then swap
   them. The same for a new CA and, over two releases, for the stored format. The second step must wait until
-  no old pod is left, which `kubectl rollout status` does not tell; the README gives the command.
-- **Revoking at once.** Draining pods keep the old users and rules. To remove someone immediately, delete the
-  old pods without grace; `docs/raa/oidc.md` must say so. [V2-G](#what-ends-when) has a way that keeps the others.
+  no old pod is left, which `kubectl rollout status` does not tell;
+  [the command](../raa/high-availability.md#changes-in-two-steps) is in the docs.
+- **Revoking at once.** Draining pods keep the old users and rules. To remove someone immediately, tell the
+  old pods to stop at once ([how](../raa/high-availability.md#removing-a-user-at-once)). [V2-G](#what-ends-when) has a way that keeps the others.
 
 ### V2-F4. Metrics and audit
 
@@ -530,6 +533,9 @@ certificate, and the tokens that pass through its pod. Until [V2-B](#v2-b-proces
 instance only between users who trust each other.
 
 ### V2-F6. The next MCP revision
+
+Done: [how an agent names its browser](../raa/architecture.md#how-an-agent-names-its-browser). Still open is what is "not
+verified" at the end.
 
 The revision [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) has no `initialize`
 and no `Mcp-Session-Id`. State that spans requests "**MUST** be referenced by an explicit identifier the client
@@ -578,7 +584,7 @@ requests. The rest is served as today. Under the new rules:
 | Request | Answer |
 |---|---|
 | `server/discover` | The versions, `tools` as the only capability, and instructions to open a browser. Any pod, no browser |
-| `tools/list` | Any pod, no browser. The list depends only on the browser server, so each pod reads it once from a session that it opens and ends for that, and keeps it |
+| `tools/list` | The user's pod, or any that knows the list. The list depends only on the browser server, so a pod reads it once, from a session that it opens and ends for that, and keeps it |
 | `tools/call` | `passless_open_browser` goes to the user's pod, any other to the owner of its handle |
 | Anything else | 404 with -32601. Without `listChanged`, clients have no reason for `subscriptions/listen` |
 | Headers missing or different from the body; a version not supported; `_meta` incomplete | 400 with -32020; -32022 and the versions; -32602 |
@@ -596,7 +602,7 @@ wrapper does not change.
 **Failures.** A lost pod is a tool error too, so recovery no longer depends on the client (V2-F0), only on the
 model. "Result unknown" must be a complete tool result: when a response breaks off, clients "**MUST** re-issue"
 the request (changelog, major change 9), which would repeat a click. If the pod that took the request dies while
-the owner lives, that can still happen. A client that disconnects cancels its request: a call that still waits for its
+the owner lives, the owner notices that nobody waits for the answer, and refuses the repetition. A client that disconnects cancels its request: a call that still waits for its
 turn is dropped, one that has started completes, as today.
 
 **What clients speak** (tested on 2026-12-23 against today's gateway and a stand-in for the new revision):
@@ -624,8 +630,8 @@ ignored a page that told it to use a different handle.
   a rollout must not mix pods with and without it. Later, it would need a setting, turned on once all pods know it.
 
 **Not verified:** hours-long conversations, compaction in opencode (test both before the release); Cursor;
-agentgateway with several targets; whether a pod can read the tool list when it starts. If not, its first
-`tools/list` must not end a browser of the user who asks to make room.
+agentgateway with several targets. A pod reads the tool list for the first user who asks, not when it starts: a session
+needs a user. It ends no browser for that, and the session does not count for the user.
 
 ### V2-F0. Before building: do clients recover?
 
@@ -636,7 +642,8 @@ that its browser is new; that work then joins step 2.
 
 Result (2026-12-23): Claude Code 2.1.357 and opencode 2.6.6 recover by themselves, directly and behind agentgateway
 1.8.1, which passes the 404 on ([details](../raa/clients.md#when-a-session-ends-under-a-running-client)). So the
-gateway does not open sessions itself. Cursor is not tested yet. Agents are not told that the browser is new.
+gateway does not open sessions itself. Cursor is not tested yet. The first browser result in a new session tells the agent that its
+page may be gone.
 
 ## V2-G. Users without a restart
 
@@ -901,6 +908,20 @@ behind an MCP gateway:
   many does not end the browser another one is using.
 - Rotate the encryption key, and renew the peer certificate, during use.
 - From V1 to this release, with its expected interruption. From then on, every release with pods of both.
+
+`make chart-ha-gate` does this, each part on a kind cluster of its own: [RELEASE.md](../../RELEASE.md#several-pods) has
+the parts and what runs in CI, and [the measured times](../raa/high-availability.md#measured-times) are from it.
+Only `proxy` has the MCP gateway in front, and only `owner`, `bystander`, `builds` and `release` have three pods; the
+others have the one or two that they need. A daemon is killed in `charts/passless-raa/tests/e2e-ha.sh`, while its pod drains.
+
+Open: on 2026-12-24 one sign-in failed while the encryption key was changed, probably on a pod that drained. The cause is
+not known: what the website said and the log of the pod were not kept, as they are now. It did not happen again in 36
+changes with about 1,900 sign-ins.
+
+With several gateways, a passkey that a user deleted could come back at the server: if the connection broke while it was
+sent, one gateway could store it after another had deleted it. Since #828 passless sends such a deletion once more, 90
+seconds after the sending ended. Tests of the sync engine with a simulated server show this. The gate sends and deletes a
+passkey with a client of its own; `passless sync` itself has not run against several pods.
 
 The rest:
 

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
@@ -20,11 +21,14 @@ use raa_gateway::files::{open_files, raise_limit, restore_limit};
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
 use raa_gateway::navigation::{LOOKUPS, PrivateSite};
-use raa_gateway::peer::{DEFAULT_RELOAD, Members, PeerTls, Peers};
+use raa_gateway::peer::{DEFAULT_REACH, Members, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
-use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
+use raa_gateway::server::{DEFAULT_MAX_LINE, REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
+use raa_gateway::tls::{CertFiles, DEFAULT_RELOAD, ServerTls};
 use raa_gateway::token::TokenFile;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Notify;
 
 /// Authenticated MCP gateway: bridges MCP Streamable HTTP to `passless agent mcp <server>`.
 #[derive(Debug, Parser)]
@@ -84,10 +88,16 @@ struct ServeArgs {
     /// Token file (TOML, mode 0600). Required.
     #[arg(long, env = "RAA_GATEWAY_TOKENS")]
     tokens: Option<PathBuf>,
-    /// Address to listen on [default: 127.0.0.1:8080]. TLS is terminated by a reverse proxy in
-    /// front of the gateway.
+    /// Address to listen on [default: 127.0.0.1:8080]. Plain HTTP, for a reverse proxy in front of the
+    /// gateway that terminates TLS, unless there is a `--tls-cert`.
     #[arg(long, env = "RAA_GATEWAY_LISTEN")]
     listen: Option<SocketAddr>,
+    /// Speak HTTPS on `--listen`, with this certificate and its chain (PEM). It is read again when it changes.
+    #[arg(long, env = "RAA_GATEWAY_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+    /// The key of `--tls-cert` (PEM).
+    #[arg(long, env = "RAA_GATEWAY_TLS_KEY")]
+    tls_key: Option<PathBuf>,
     /// The passless executable each session runs as `agent mcp <server> --profile P`
     /// [default: passless].
     #[arg(long, env = "RAA_GATEWAY_PASSLESS")]
@@ -208,6 +218,13 @@ struct ServeArgs {
     /// taken for a peer.
     #[arg(long, env = "RAA_GATEWAY_PEER_CA")]
     peer_ca: Option<PathBuf>,
+    /// Seconds that open sessions may go on after SIGTERM, while new ones start on the peers; 0 ends them at
+    /// once [default: 600 with peers; needs them].
+    #[arg(long, env = "RAA_GATEWAY_DRAIN_TIMEOUT")]
+    drain_timeout: Option<u64>,
+    /// Seconds without a request after which a session counts as finished then [default: 300].
+    #[arg(long, env = "RAA_GATEWAY_DRAIN_IDLE")]
+    drain_idle: Option<u64>,
     /// Wrong tokens from one client before it must wait; 0 disables the back-off [default: 5].
     #[arg(long, env = "RAA_GATEWAY_AUTH_BACKOFF_AFTER")]
     auth_backoff_after: Option<u32>,
@@ -304,6 +321,8 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
     let flags = Settings {
         tokens: args.tokens.clone(),
         listen: args.listen,
+        tls_cert: args.tls_cert.clone(),
+        tls_key: args.tls_key.clone(),
         passless: args.passless.clone(),
         server: args.server,
         idle_timeout: args.idle_timeout,
@@ -326,6 +345,8 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         peer_cert: args.peer_cert.clone(),
         peer_key: args.peer_key.clone(),
         peer_ca: args.peer_ca.clone(),
+        drain_timeout: args.drain_timeout,
+        drain_idle: args.drain_idle,
         backoff: BackoffSettings {
             after: args.auth_backoff_after,
             initial_ms: args.auth_backoff_initial_ms,
@@ -340,6 +361,15 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
     Ok(flags.merge(file))
 }
 
+/// The certificate for clients.
+fn tls(resolved: &Resolved) -> Result<Option<ServerTls>, String> {
+    let load = |files: &CertFiles| {
+        warn_if_open(&files.key);
+        ServerTls::load(files.clone())
+    };
+    resolved.tls.as_ref().map(load).transpose()
+}
+
 /// The session handles, and what else a gateway with peers needs.
 fn peers(resolved: &Resolved, handle_keys: &EnvKeys) -> Result<(Handles, Option<Peers>), String> {
     let settings = resolved.peers.as_ref();
@@ -352,6 +382,7 @@ fn peers(resolved: &Resolved, handle_keys: &EnvKeys) -> Result<(Handles, Option<
                 members: Members::Name(settings.service.clone()),
                 tls: PeerTls::load(settings.files.clone(), &settings.service)?,
                 reload: DEFAULT_RELOAD,
+                reach: DEFAULT_REACH,
                 forwards: Arc::default(),
             })
         })
@@ -365,12 +396,15 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         // Validate first: never print settings `serve` would refuse.
         let resolved = settings.clone().resolve()?;
         peers(&resolved, handle_keys)?;
+        tls(&resolved)?;
         let text = toml::to_string(&settings.with_defaults()).map_err(|e| e.to_string())?;
         print!("{text}");
         return Ok(());
     }
     let resolved = settings.resolve()?;
     let (handles, peers) = peers(&resolved, handle_keys)?;
+    let tls = tls(&resolved)?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
     // Fail early on an unreadable or invalid token file.
     let tokens = TokenFile::load(&resolved.tokens).map_err(|e| e.to_string())?;
     if tokens.tokens.is_empty() && resolved.oidc.is_empty() {
@@ -446,6 +480,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     }
     let audit = Arc::new(audit);
     let listen = resolved.listen;
+    let cut = Arc::<Notify>::default();
     let config = ServeConfig {
         tokens: resolved.tokens,
         oidc: resolved.oidc,
@@ -456,10 +491,15 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         },
         handles,
         peers,
+        tls,
+        drain: resolved.drain,
+        cut: cut.clone(),
         daemon_socket: daemon_socket(),
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
         max_sessions_per_token: resolved.max_sessions_per_token,
+        replace_after: REPLACE_AFTER,
+        start_limit: START_LIMIT,
         max_sessions: resolved.max_sessions,
         connections: Limits::new(resolved.max_connections),
         lookups: LOOKUPS,
@@ -480,9 +520,10 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
             .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
         // The bound address, not the requested one: `--listen 127.0.0.1:0` picks a free port.
         let local = listener.local_addr().unwrap_or(listen);
-        log::info!("listening on http://{local}/mcp");
+        let stop = stop_signal(cut).map_err(|e| e.to_string())?;
+        log::info!("listening on {scheme}://{local}/mcp");
         if config.oidc.has_sync() {
-            log::info!("sync of passkeys on http://{local}/sync/v1");
+            log::info!("sync of passkeys on {scheme}://{local}/sync/v1");
         }
         if let Some(listen) = resolved.metrics_listen {
             let listener = tokio::net::TcpListener::bind(listen)
@@ -498,7 +539,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
                 config.max_sessions,
             ));
         }
-        serve(config, audit, listener, shutdown_signal())
+        serve(config, audit, listener, stop)
             .await
             .map_err(|e| e.to_string())
     });
@@ -507,21 +548,25 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     served
 }
 
-/// Ctrl+C or SIGTERM.
-async fn shutdown_signal() {
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
+/// Completes on SIGTERM and SIGINT (Ctrl+C). SIGINT, or another SIGTERM, also ends sessions and requests that
+/// are allowed to go on (`cut`): it is what the container sends when the daemon is gone.
+fn stop_signal(cut: Arc<Notify>) -> std::io::Result<impl Future<Output = ()> + Send + 'static> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => cut.notify_one(),
         }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate => {}
-    }
-    log::info!("shutting down");
+        log::info!("shutting down");
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            cut.notify_one();
+        });
+    })
 }
 
 /// The IDs of the daemon's enabled profiles; `None` when it does not answer.

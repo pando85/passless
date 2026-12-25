@@ -143,6 +143,45 @@ Vault then refuses their logins, and the tokens it already gave them like revoke
 makes a new one, with the same folder. The sites that their browser is already signed in to stay open:
 [end the sessions](oidc.md#removing-a-user) too. If [sync](sync-server.md#2-vault) has a login of its own, disable the user's entity there as well.
 
-To rotate the encryption key, set the new one and keep the old one in
-`PASSLESS_ENCRYPTION_PREVIOUS_KEY`: old passkeys stay readable and are encrypted again when next written.
-Remove the old key only when none is left under it.
+## Changing the encryption key
+
+Set the new key in `PASSLESS_ENCRYPTION_KEY` and keep the old one in `PASSLESS_ENCRYPTION_PREVIOUS_KEY`. With several
+pods this takes [two steps](high-availability.md#changes-in-two-steps). The old passkeys stay readable.
+
+**Keep the old key until every passkey has been encrypted again.** That happens to each passkey on its own, when an
+agent signs in with it. It is not enough that a user has signed in somewhere: their passkeys for other sites still need
+the old key. A sync that finds the passkey unchanged does not encrypt it again.
+
+**With a [constant signature counter](../SIGNATURE_COUNTER.md) no sign-in writes anything,** so no passkey ever gets the
+new key. Then keep the old key for good, or register the passkeys again.
+
+**Which ones are left?** Each stored passkey begins with an ID of its key, which tells nothing about the key itself. As
+somebody who may read all of `secret/passless` in Vault, but without the encryption key:
+
+```sh
+vault kv list -format=json secret/passless | jq -r '.[]' | while read -r user; do
+  vault kv list -format=json "secret/passless/$user" | jq -r '.[]' | while read -r passkey; do
+    id=$(vault kv get -field=envelope "secret/passless/$user$passkey" | base64 -d | od -An -tx1 -j6 -N8 | tr -d ' ')
+    echo "$id $user$passkey"
+  done
+done | sort
+```
+
+Each line has the ID of the key, the user's subject, the site and the credential ID. The new key's ID is the one of a
+passkey that an agent has just signed in with. Remove the old key when all lines have that ID.
+
+- **A line without an ID** is a passkey that was deleted with `vault kv delete`, whose name stays, or one that could not be
+  read: Vault's error is above the list. A deleted one does not need the old key, unless you want it back.
+- **A passkey that nobody uses any more** can be deleted with [`vault kv metadata delete`](#how-it-behaves), if its user
+  agrees.
+
+**If you removed it too early,** agents cannot sign in with the passkeys that are left, and are told that these
+cannot be opened. The user's other passkeys work, also those for the same site. The website reports a failed sign-in,
+usually `NotAllowedError`, and the log of RAA says
+
+```text
+Vault store: a passkey of shop.example: the record is encrypted with a key that is not configured
+```
+
+Set `PASSLESS_ENCRYPTION_PREVIOUS_KEY` to the old key again: the passkeys work as before, and nothing is lost. Without a
+copy of the old key they are lost, so keep one, also after the change.

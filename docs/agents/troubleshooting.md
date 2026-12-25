@@ -70,11 +70,12 @@ check <profile>` checks the live profile.
 - A Playwright MCP tool call fails with `WebSocket error: ws://127.0.0.1:<port>/passless/unavailable/<class>
   503 Service Unavailable` and `passless: managed browser unavailable (<class>): <hint>`: no browser
   could be handed out. The classes are `daemon_unreachable`, `session_lost`, `session_ended`,
-  `runtime_root_invalid`, `launch_failed`, `grant_limit`, `refused` and `unavailable`. The MCP server's stderr (the
+  `runtime_root_invalid`, `no_space`, `profile_over_limit`, `launch_failed`, `grant_limit`, `refused` and
+  `unavailable`. The MCP server's stderr (the
   client's MCP log) has the full text; the daemon's log has the launch error:
-  `journalctl --user -u passless`. A pipe-mode profile is refused this way (`class` `refused`); the
-  stderr line then reads `Playwright browser discovery requires browser_cdp_expose = 'port' ...`
-  (see below). Older versions answered `Unexpected status 503 when connecting to
+  `journalctl --user -u passless`. A pipe-mode profile whose sessions share the browser is refused
+  this way (`class` `refused`); the stderr line then reads `an MCP server cannot use a browser that
+  sessions share ...` (see below). Older versions answered `Unexpected status 503 when connecting to
   http://127.0.0.1:<port>/json/version/` with the class in the response body only.
   - `class` `runtime_root_invalid` (`failed to launch browser: invalid runtime root: ...`): the
     browser runtime root, by default `$XDG_RUNTIME_DIR/passless/browser`, cannot be used. Current
@@ -94,6 +95,11 @@ check <profile>` checks the live profile.
   - `class` `session_ended`: the running daemon ended the server's principal session on purpose
     (`agent-admin principals revoke`, or its profile disabled or removed), or cannot say why (an older
     daemon). The server exits; restart it in the MCP client. Expiry (`max_session_ttl`) is not final.
+  - `class` `no_space`: the volume with the profiles of all browsers is full. Close browsers, make the volume
+    larger, or give each browser less ([The space of a browser](configuration.md#the-space-of-a-browser)).
+  - `class` `profile_over_limit`: the websites in the agent's browser stored more than
+    `agents.browser_profile_mib`, so the daemon ended it. The next call gets a new browser. If a site
+    needs that much, raise the limit.
   - `class` `launch_failed`: see `passless doctor --agents` and the daemon log.
   - `class` `grant_limit` (`max concurrent grants exceeded (limit: <n>)`): every `max_concurrent_grants`
     slot is held by a live browser session. Close a browser you are not using, or list and revoke stale
@@ -110,10 +116,16 @@ check <profile>` checks the live profile.
   `passless doctor --agents` for the extension and native host, and the daemon log.
 - `agent browser ... must run inside a principal session`: start your agent with
   `passless agent run --profile <profile> -- <absolute command>`, or use `passless agent mcp ...`.
-- `Playwright browser discovery requires browser_cdp_expose = 'port'`: the adapter needs an endpoint,
-  which a pipe-mode profile does not have. Set `browser_cdp_expose = "port"` on the profile if direct
-  local control of the browser is acceptable ([Containment](containment.md#cdp-port-mode)), or run
-  `passless agent browser` and drive the browser with `passless agent browser-control`.
+- `an MCP server cannot use a browser that sessions share (browser_scope = 'profile') in pipe mode`: the
+  daemon's relay serves one client. Set `browser_scope = "session"` on the profile (the default), or
+  `browser_cdp_expose = "port"` if direct local control of the browser is acceptable
+  ([Containment](containment.md#cdp-port-mode)). Older versions refused every pipe-mode
+  profile, with `Playwright browser discovery requires browser_cdp_expose = 'port'`: restart the daemon
+  after an upgrade.
+- `browser-control is unavailable: an MCP server drives this browser`: use the MCP server's tools, or a
+  principal session without one.
+- The daemon's log says `refused a connection to the CDP relay`: a process that is not the session's MCP
+  server tried the relay's port, or a second client of the same MCP server did.
 - `browser-control` fails with `the managed browser's WebAuthn interception is degraded`: the extension
   worker is not attached (or not allowed in incognito); retry after a moment, or see
   `passless doctor --agents`. `no browser lease associated with this principal session`: run
@@ -226,7 +238,8 @@ reported by `profile check`. A granted rule is inert if the config rule is `deny
 ## A tool cannot connect to CDP
 
 The endpoint is printed only for an intercepted browser, by `passless agent browser --wait`. Port mode
-(`browser_cdp_expose = "port"`) is required; in pipe mode there is no endpoint (use `browser-control`). A tool that launches its own Chromium instead of
+(`browser_cdp_expose = "port"`) is required; in pipe mode there is no endpoint to print (use
+`browser-control`, or an MCP server with `passless agent mcp`). A tool that launches its own Chromium instead of
 attaching gets no passkeys. See [Browser tools](browser-tools.md).
 
 ## A passkey prompt still reaches the human authenticator, or the agent has the wrong browser

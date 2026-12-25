@@ -101,6 +101,12 @@ tell your users:
   unchanged. A daemon older than this release refuses a launch that sends it (unknown field), so
   upgrade the daemon before a gateway that sets `PASSLESS_AGENT_EXTERNAL_PRINCIPAL`.
 
+## Upgrading to the pipe-mode relay
+
+- **The audit schema goes to version 10.** The new kind `browser_cookies.read` records each request for
+  the cookies of a relayed browser. A reader that rejects unknown record kinds must accept it. See
+  [Audit](audit.md#other-records).
+
 ## From a plain Playwright MCP
 
 Before agent mode, an MCP client started its own browser (`npx @playwright/mcp`, `pnpm dlx
@@ -117,7 +123,7 @@ repository that is yours alone (it writes your `passless` path and profile into 
 `--user` also rewrites the entries `claude mcp add` keeps per project (local scope). The entry keeps its
 name, other keys and package spec; compatible flags (`--isolated`, `--viewport-size`, ...) pass through, and flags
 that choose or attach a browser (`--browser`, `--headless`, `--user-data-dir`, ...) are dropped with a
-note. The profile needs `browser_cdp_expose = "port"`. Details: [Browser
+note. The profile works in port mode, or in pipe mode with `browser_scope = "session"`. Details: [Browser
 tools](browser-tools.md#switching-from-a-plain-playwright-mcp).
 
 The design record is [ADR 0014](../decisions/0014-agent-delegation.md#6-policy).

@@ -53,6 +53,61 @@
         "type": "object"
       }
     },
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Pods. More than one needs peers."
+    },
+    "peers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Let the pods pass requests to each other, and finish their sessions when they stop."
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Secret with tls.crt, tls.key and ca.crt, from a CA for this release alone."
+            }
+          }
+        },
+        "handleKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Secret with the key that signs the session IDs."
+            },
+            "key": {
+              "type": "string",
+              "description": "Key in the Secret.",
+              "minLength": 1
+            },
+            "previousKey": {
+              "type": "string",
+              "description": "Key in the Secret of the other key, while changing it."
+            }
+          }
+        },
+        "drainTimeout": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400,
+          "description": "Seconds that sessions may go on when a pod stops."
+        },
+        "drainIdle": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Seconds without a request after which a session counts as finished then."
+        }
+      }
+    },
     "encryption": {
       "type": "object",
       "description": "Encryption of the passkeys.",
@@ -667,6 +722,16 @@
           },
           "description": "Addresses or networks of the reverse proxies whose X-Forwarded-For is believed."
         },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Secret with tls.crt and tls.key, to speak HTTPS on the Service's port."
+            }
+          }
+        },
         "allowPrivate": {
           "type": "array",
           "items": {
@@ -702,6 +767,12 @@
             "minLength": 1
           },
           "description": "Replaces the browser's command."
+        },
+        "browserProfileMib": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 65536,
+          "description": "MiB that the profile of each browser may take."
         },
         "extraConfig": {
           "type": "string",
@@ -890,7 +961,7 @@
     },
     "runSize": {
       "type": "string",
-      "description": "Size of /run/passless, which holds the profiles of the browsers. Empty: by gateway.maxSessions.",
+      "description": "Size of /run/passless, which holds the profiles of the browsers. Empty: by passless.browserProfileMib and gateway.maxSessions.",
       "pattern": "^([0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?)?$"
     },
     "resources": {
@@ -1146,6 +1217,21 @@
       "minimum": 0,
       "description": "Seconds for the sessions to end."
     },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxUnavailable": {
+          "type": [
+            "integer",
+            "string"
+          ],
+          "minimum": 1,
+          "pattern": "^[1-9][0-9]?%$|^100%$",
+          "description": "Pods that a node drain may stop at the same time."
+        }
+      }
+    },
     "priorityClassName": {
       "type": "string"
     },
@@ -1205,6 +1291,13 @@
           }
         }
       }
+    },
+    "topologySpreadConstraints": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      },
+      "description": "How the pods are spread; empty: over the nodes."
     },
     "startupProbe": {
       "type": "object",

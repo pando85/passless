@@ -5,7 +5,9 @@
 
 use passless_rs::pin_storage::PinStorage;
 use passless_rs::pin_storage::tpm::TpmPinStorage;
-use passless_rs::storage::TpmStorageAdapter;
+use passless_rs::storage::{
+    CANNOT_OPEN, CredentialFilter, CredentialStorage, TpmStorageAdapter, for_each_readable,
+};
 use passless_rs::util::{create_secure_dir_all, write_secure_file};
 use soft_fido2::{Credential, CredentialBackupState, CredentialKey, Extensions, PinState};
 use soft_fido2::{RelyingParty, User};
@@ -14,6 +16,7 @@ use soft_fido2_ctap::{SecBytes, SecPinHash};
 use std::fs::Permissions;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::ops::ControlFlow;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -262,6 +265,102 @@ fn passkeys_sealed_without_aad_open_unless_they_were_changed() {
             path.display()
         );
     }
+}
+
+/// Its file is damaged, or from another TPM.
+#[test]
+fn a_passkey_that_cannot_be_opened_does_not_hide_the_others() {
+    let of = |id: u8| Credential {
+        id: vec![id; 4],
+        ..credential()
+    };
+    let other_tpm = Swtpm::new(26171);
+    let other_dir = store_dir();
+    let mut other = other_tpm.storage(other_dir.path());
+    other.write_credential(&of(1)).expect("write passkey");
+    let file = |dir: &Path| dir.join("example.com/01010101.tpm");
+    let of_other_tpm = std::fs::read(file(other_dir.path())).expect("read file");
+
+    let swtpm = Swtpm::new(26181);
+    // The good one is read after it, or before.
+    for good in [2, 0] {
+        let dir = store_dir();
+        let mut storage = swtpm.storage(dir.path());
+        storage.write_credential(&of(good)).expect("write passkey");
+        storage.write_credential(&of(1)).expect("write passkey");
+        let sealed = std::fs::read(file(dir.path())).expect("read file");
+        let changed = |field: &str| {
+            let mut blob: serde_json::Value = serde_json::from_slice(&sealed).expect("parse");
+            let byte = &mut blob[field][20];
+            *byte = (byte.as_u64().expect("byte") ^ 1).into();
+            serde_json::to_vec(&blob).expect("serialize")
+        };
+        for (case, bytes) in [
+            of_other_tpm.clone(),
+            changed("encrypted_data"),
+            changed("tpm_private"),
+            b"junk".to_vec(),
+            Vec::new(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write_secure_file(file(dir.path()), &bytes).expect("write file");
+            let mut storage = swtpm.storage(dir.path());
+            let mut found = Vec::new();
+            let site = CredentialFilter::ByRp("example.com".to_string());
+            let unreadable = for_each_readable(&mut storage, site, |credential| {
+                found.push(credential.id[0]);
+                ControlFlow::Continue(())
+            });
+            let context = format!("case {case}, good one {good}");
+            assert_eq!(
+                (unreadable.expect(&context), found),
+                (1, vec![good]),
+                "{context}"
+            );
+            assert_eq!(storage.read(&[1; 4]).unwrap_err(), CANNOT_OPEN, "{context}");
+        }
+    }
+
+    // A TPM that does not answer is not a damaged passkey.
+    let dir = store_dir();
+    let mut storage = swtpm.storage(dir.path());
+    storage.write_credential(&of(1)).expect("write passkey");
+    let mut storage = swtpm.storage(dir.path());
+    drop(swtpm);
+    let site = CredentialFilter::ByRp("example.com".to_string());
+    let read = for_each_readable(&mut storage, site, |_| ControlFlow::Continue(()));
+    assert!(matches!(read, Err(ref e) if *e != CANNOT_OPEN), "{read:?}");
+}
+
+/// A link to itself does not open, for root neither.
+#[test]
+fn a_site_that_can_be_listed_again_needs_no_restart() {
+    let swtpm = Swtpm::new(26191);
+    let dir = store_dir();
+    let mut storage = swtpm.storage(dir.path());
+    storage
+        .write_credential(&credential())
+        .expect("write passkey");
+    let (site, aside) = (dir.path().join("example.com"), dir.path().join(".aside"));
+    std::fs::rename(&site, &aside).expect("move the directory");
+    std::os::unix::fs::symlink(&site, &site).expect("make a link");
+
+    let mut storage = swtpm.storage(dir.path());
+    let mut read = || {
+        let site = CredentialFilter::ByRp("example.com".to_string());
+        let mut found = 0;
+        for_each_readable(&mut storage, site, |_| {
+            found += 1;
+            ControlFlow::Continue(())
+        })
+        .map(|_| found)
+    };
+    assert!(read().is_err());
+    std::fs::remove_file(&site).expect("remove the link");
+    std::fs::rename(&aside, &site).expect("move the directory back");
+    assert_eq!(read(), Ok(1));
 }
 
 /// swtpm has three slots for sessions, like a TPM without a resource manager. Each open store holds

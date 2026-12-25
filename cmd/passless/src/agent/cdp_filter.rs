@@ -1,4 +1,5 @@
-//! The extension filter of pipe-mode `browser-control` (ADR 0014 sections 4.3 and 11, review M3).
+//! The extension filter of pipe mode (ADR 0014 sections 4.3 and 11, review M3): `browser-control`
+//! and the relay that serves the MCP servers (`cdp_relay.rs`) pass every message through it.
 //!
 //! In pipe mode every CDP command of the agent goes through the daemon, so the daemon keeps the
 //! agent away from the Passless extension: the extension's service worker holds the daemon bearer
@@ -45,6 +46,9 @@
 //!   that `Target.getTargets` lists or an `openDevTools` created, and the like: attaching to one
 //!   would hand the agent the browser's privileges. `chrome-error:` pages stay visible (see
 //!   [`INTERNAL_SCHEMES`]);
+//! - answers `Target.getTargetInfo` without a target on the root session, which asks about the
+//!   browser itself and which Playwright sends first: the agent gets the target's ID and type and
+//!   nothing else, and that target stays hostile.
 //!
 //! The filter never forwards an agent command with an ID in the daemon's range (from
 //! [`AGENT_ID_LIMIT`]), swallows the responses to its own commands and drops a browser message it
@@ -54,7 +58,9 @@
 //! section 15).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -77,10 +83,13 @@ const MAX_PENDING_ATTACHES: usize = 64;
 /// How deep a JSON document inside a string is searched.
 const MAX_NESTED_JSON_DEPTH: usize = 4;
 
-const SESSION_DENIED: &str =
+pub const SESSION_DENIED: &str =
     "the session belongs to the Passless extension or a browser-internal target";
 /// Also the text `browser.rs` gives when a lookup finds the target hostile.
 pub const TARGET_DENIED: &str = "the target is the Passless extension or a browser-internal target";
+
+/// Chromium's own words for a target it does not know.
+pub const NO_TARGET: &str = "No target with given id found";
 
 const DENIED_METHODS: &[&str] = &[
     "Target.exposeDevToolsProtocol",
@@ -167,6 +176,16 @@ pub enum Inbound {
     Drop,
 }
 
+/// What the browser said a target is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookedUp {
+    WebContent,
+    /// The extension's or a browser-internal one.
+    Hostile,
+    /// It did not say, for example because the target is gone: nothing that names it is forwarded.
+    Unknown,
+}
+
 #[derive(Debug, Default)]
 struct BoundedSet {
     order: VecDeque<String>,
@@ -199,6 +218,28 @@ struct SessionInfo {
     parent: Option<String>,
 }
 
+/// What [`ExtensionCdpFilter::inspect`] decided about a message from the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inspected {
+    /// Deliver it as it came.
+    Unchanged,
+    /// Deliver it as it is now: something was taken out.
+    Rewritten,
+    /// Hide it from the agent.
+    Drop,
+}
+
+/// A forwarded `Target.attachToTarget` request without an answer.
+#[derive(Debug)]
+struct PendingAttach {
+    id: u64,
+    target: String,
+    /// The session it was sent on.
+    parent: Option<String>,
+    /// The session it opens is detached: see [`ExtensionCdpFilter::message_missed`].
+    refused: bool,
+}
+
 /// Per-lease state of the filter (see the module documentation).
 #[derive(Debug)]
 pub struct ExtensionCdpFilter {
@@ -211,8 +252,9 @@ pub struct ExtensionCdpFilter {
     /// Live sessions, oldest first for eviction.
     sessions: HashMap<String, SessionInfo>,
     session_order: VecDeque<String>,
-    /// Forwarded `Target.attachToTarget` requests: (id, target, the session it was sent on).
-    pending_attaches: VecDeque<(u64, String, Option<String>)>,
+    pending_attaches: VecDeque<PendingAttach>,
+    /// Forwarded `Target.getTargetInfo` requests about the browser itself, by ID.
+    pending_browser_info: VecDeque<u64>,
     /// Daemon commands to send to the browser (detaches).
     outbox: Vec<String>,
     next_internal: u64,
@@ -227,9 +269,81 @@ impl ExtensionCdpFilter {
             sessions: HashMap::new(),
             session_order: VecDeque::new(),
             pending_attaches: VecDeque::new(),
+            pending_browser_info: VecDeque::new(),
             outbox: Vec::new(),
             next_internal: INTERNAL_ID_BASE,
         }
+    }
+
+    /// The filter of the relay's next client: it knows the hostile targets, and no session.
+    pub fn for_next_client(&self) -> Self {
+        let mut next = Self::new(&self.extension_id);
+        for target in &self.targets.order {
+            next.targets.insert(target);
+        }
+        next.next_internal = self.next_internal;
+        next
+    }
+
+    /// Whether `session` is one the filter saw being created and still tracks.
+    pub fn tracks_session(&self, session: &str) -> bool {
+        self.sessions.contains_key(session)
+    }
+
+    /// Whether `session` is tracked or was refused: the client may still use one whose end was hidden
+    /// from it.
+    pub fn knows_session(&self, session: &str) -> bool {
+        self.tracks_session(session) || self.denied_sessions.contains(session)
+    }
+
+    /// Whether `session` and the sessions it was attached through are all tracked: the browser ends
+    /// a session together with the one it hangs on, and does not say so for each.
+    pub fn session_is_live(&self, session: &str) -> bool {
+        let mut session = session;
+        // No chain is longer than the sessions there are, so a loop ends too.
+        for _ in 0..=self.sessions.len() {
+            let Some(info) = self.sessions.get(session) else {
+                return false;
+            };
+            match info.parent.as_deref() {
+                None => return true,
+                Some(parent) => session = parent,
+            }
+        }
+        false
+    }
+
+    /// The tracked sessions that were attached through the root session.
+    pub fn root_sessions(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|(_, info)| info.parent.is_none())
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
+    /// Check again, just before it is forwarded, a request that [`Self::check_request`] passed and
+    /// whose targets were looked up: what the filter learnt meanwhile may refuse it.
+    pub fn check_again(&self, request: &Value) -> Result<(), &'static str> {
+        if let Some(session) = request.get("sessionId").and_then(Value::as_str) {
+            let hostile = self.denied_sessions.contains(session)
+                || self
+                    .sessions
+                    .get(session)
+                    .is_none_or(|info| self.targets.contains(&info.target));
+            if hostile {
+                return Err(SESSION_DENIED);
+            }
+        }
+        let named = |pointer: &str| request.pointer(pointer).and_then(Value::as_str);
+        if named("/params/sessionId").is_some_and(|session| self.denied_sessions.contains(session))
+        {
+            return Err(SESSION_DENIED);
+        }
+        if named("/params/targetId").is_some_and(|target| self.targets.contains(target)) {
+            return Err(TARGET_DENIED);
+        }
+        Ok(())
     }
 
     /// Check an agent request (already validated as a CDP request object).
@@ -249,15 +363,13 @@ impl ExtensionCdpFilter {
         }
         let method = object.get("method").and_then(Value::as_str).unwrap_or("");
         if method.starts_with("Extensions.") || DENIED_METHODS.contains(&method) {
-            return RequestVerdict::Deny(format!(
-                "{method} is not available through browser-control"
-            ));
+            return RequestVerdict::Deny(format!("{method} is not available to agents"));
         }
         let params = object.get("params").unwrap_or(&Value::Null);
         if FLAT_ONLY_METHODS.contains(&method) && params.get("flatten") != Some(&Value::Bool(true))
         {
             return RequestVerdict::Deny(format!(
-                "{method} is available through browser-control only with flatten: true"
+                "{method} is available to agents only with flatten: true"
             ));
         }
         if method == "Target.attachToTarget" && self.pending_attaches.len() >= MAX_PENDING_ATTACHES
@@ -274,7 +386,7 @@ impl ExtensionCdpFilter {
                 return deny(SESSION_DENIED);
             }
             let Some(info) = self.sessions.get(session) else {
-                return deny("the session is not one browser-control attached");
+                return deny("the session is not one that was attached here");
             };
             if self.targets.contains(&info.target) {
                 return deny(SESSION_DENIED);
@@ -313,10 +425,25 @@ impl ExtensionCdpFilter {
         }
     }
 
-    /// Remember a forwarded agent request whose response opens a session.
+    /// Remember a forwarded agent request whose response opens a session, or describes the browser
+    /// itself (a `Target.getTargetInfo` on the root session that names no target).
     pub fn note_forwarded(&mut self, request: &Value) {
-        if request.get("method").and_then(Value::as_str) != Some("Target.attachToTarget") {
-            return;
+        match request.get("method").and_then(Value::as_str) {
+            Some("Target.attachToTarget") => {}
+            Some("Target.getTargetInfo") => {
+                if request.get("sessionId").is_none()
+                    && request.pointer("/params/targetId").is_none()
+                    && let Some(id) = request.get("id").and_then(Value::as_u64)
+                {
+                    // Forgetting the oldest one turns its answer into an error: fails closed.
+                    if self.pending_browser_info.len() >= MAX_PENDING_ATTACHES {
+                        self.pending_browser_info.pop_front();
+                    }
+                    self.pending_browser_info.push_back(id);
+                }
+                return;
+            }
+            _ => return,
         }
         let (Some(id), Some(target)) = (
             request.get("id").and_then(Value::as_u64),
@@ -329,8 +456,12 @@ impl ExtensionCdpFilter {
             .and_then(Value::as_str)
             .map(str::to_string);
         if self.pending_attaches.len() < MAX_PENDING_ATTACHES {
-            self.pending_attaches
-                .push_back((id, target.to_string(), parent));
+            self.pending_attaches.push_back(PendingAttach {
+                id,
+                target: target.to_string(),
+                parent,
+                refused: false,
+            });
         }
     }
 
@@ -343,17 +474,19 @@ impl ExtensionCdpFilter {
         )
     }
 
-    /// Record the lookup's response. True when `target_id` is a hostile target (the extension's
-    /// or a browser-internal one); its sessions are then refused and detached
+    /// Record the lookup's response. The sessions of a hostile target are then refused and detached
     /// ([`Self::take_commands`]).
-    pub fn lookup_result(&mut self, target_id: &str, response: &Value) -> bool {
-        let hostile = response
-            .pointer("/result/targetInfo")
-            .and_then(|info| self.hostile_kind(info));
-        if let Some(kind) = hostile {
-            self.mark_hostile_target(target_id, kind);
+    pub fn lookup_result(&mut self, target_id: &str, response: &Value) -> LookedUp {
+        let Some(info) = response.pointer("/result/targetInfo") else {
+            return LookedUp::Unknown;
+        };
+        match self.hostile_kind(info) {
+            Some(kind) => {
+                self.mark_hostile_target(target_id, kind);
+                LookedUp::Hostile
+            }
+            None => LookedUp::WebContent,
         }
-        hostile.is_some()
     }
 
     /// The daemon commands the filter decided on since the last call (detaches), to be written
@@ -373,15 +506,24 @@ impl ExtensionCdpFilter {
             // Never relay what the filter could not inspect.
             return Inbound::Drop;
         };
+        match self.inspect(&mut message) {
+            Inspected::Unchanged => Inbound::Deliver(raw.to_string()),
+            Inspected::Rewritten => Inbound::Deliver(message.to_string()),
+            Inspected::Drop => Inbound::Drop,
+        }
+    }
+
+    /// [`Self::inbound`] on a parsed message, which it may rewrite.
+    pub fn inspect(&mut self, message: &mut Value) -> Inspected {
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
             if Self::is_internal_id(id) {
-                return Inbound::Drop;
+                return Inspected::Drop;
             }
-            self.note_attach_response(id, &message);
-            return if self.rewrite_response(&mut message) {
-                Inbound::Deliver(message.to_string())
+            self.note_attach_response(id, message);
+            return if self.rewrite_response(id, message) {
+                Inspected::Rewritten
             } else {
-                Inbound::Deliver(raw.to_string())
+                Inspected::Unchanged
             };
         }
         if message
@@ -389,21 +531,21 @@ impl ExtensionCdpFilter {
             .and_then(Value::as_str)
             .is_some_and(|session| self.denied_sessions.contains(session))
         {
-            return Inbound::Drop;
+            return Inspected::Drop;
         }
         let method = message
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let params = message.get("params").unwrap_or(&Value::Null);
         let target_info = params.get("targetInfo");
         let info_target = target_info
             .and_then(|info| info.get("targetId"))
             .and_then(Value::as_str);
         match method.as_str() {
             // Non-flat sessions are refused, so nothing legitimate arrives this way.
-            "Target.receivedMessageFromTarget" => return Inbound::Drop,
+            "Target.receivedMessageFromTarget" => return Inspected::Drop,
             "Target.attachedToTarget" => {
                 let session = params.get("sessionId").and_then(Value::as_str);
                 let kind = target_info.and_then(|info| self.hostile_kind(info));
@@ -438,7 +580,7 @@ impl ExtensionCdpFilter {
                         }
                         (None, None) => {}
                     }
-                    return Inbound::Drop;
+                    return Inspected::Drop;
                 }
             }
             "Target.targetCreated" | "Target.targetInfoChanged" => {
@@ -448,14 +590,14 @@ impl ExtensionCdpFilter {
                     if let Some(target) = info_target {
                         self.mark_hostile_target(target, kind);
                     }
-                    return Inbound::Drop;
+                    return Inspected::Drop;
                 }
             }
             "Target.targetDestroyed" | "Target.targetCrashed" => {
                 if let Some(target) = params.get("targetId").and_then(Value::as_str) {
                     self.forget_target_sessions(target);
                     if self.targets.contains(target) {
-                        return Inbound::Drop;
+                        return Inspected::Drop;
                     }
                 }
             }
@@ -468,16 +610,44 @@ impl ExtensionCdpFilter {
                 if session.is_some_and(|s| self.denied_sessions.contains(s))
                     || target.is_some_and(|t| self.targets.contains(t))
                 {
-                    return Inbound::Drop;
+                    return Inspected::Drop;
                 }
             }
             _ => {}
         }
         // Any other event that names the extension (service worker registrations, for example).
-        if mentions(&params, &self.extension_id) {
-            return Inbound::Drop;
+        if mentions(params, &self.extension_id) {
+            return Inspected::Drop;
         }
-        Inbound::Deliver(raw.to_string())
+        Inspected::Unchanged
+    }
+
+    /// Whether the filter does not need a message that starts with `text`: an answer, which has only
+    /// what the call asked for, or an event outside the `Target` domain, the only one that says what
+    /// a target is and which sessions there are. Chromium writes the `id` or the `method` first.
+    pub fn can_miss(text: &[u8]) -> bool {
+        if let Some(rest) = text.strip_prefix(b"{\"id\":") {
+            let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            return digits > 0 && rest.get(digits) == Some(&b',');
+        }
+        let Some(rest) = text.strip_prefix(b"{\"method\":\"") else {
+            return false;
+        };
+        let is_in_name = |byte: &&u8| byte.is_ascii_alphanumeric() || **byte == b'.';
+        let (name, rest) = rest.split_at(rest.iter().take_while(is_in_name).count());
+        name.contains(&b'.') && !name.starts_with(b"Target.") && rest.starts_with(b"\",")
+    }
+
+    /// A message of the browser was not read. It may have said that a target is hostile now, so every
+    /// session is refused and detached, also those that are being opened.
+    pub fn message_missed(&mut self) {
+        for (session, info) in std::mem::take(&mut self.sessions) {
+            self.deny_session(&session, info.parent.as_deref());
+        }
+        self.session_order.clear();
+        for attach in &mut self.pending_attaches {
+            attach.refused = true;
+        }
     }
 
     /// `target` is a hostile target: remember it, and refuse and detach every session on it.
@@ -487,7 +657,7 @@ impl ExtensionCdpFilter {
     }
 
     /// Refuse and detach every live session on `target`.
-    fn refuse_target_sessions(&mut self, target: &str) {
+    pub fn refuse_target_sessions(&mut self, target: &str) {
         let sessions: Vec<(String, Option<String>)> = self
             .sessions
             .iter()
@@ -573,22 +743,31 @@ impl ExtensionCdpFilter {
         let Some(index) = self
             .pending_attaches
             .iter()
-            .position(|(pending, _, _)| *pending == id)
+            .position(|pending| pending.id == id)
         else {
             return;
         };
-        let Some((_, target, parent)) = self.pending_attaches.remove(index) else {
+        let Some(attach) = self.pending_attaches.remove(index) else {
             return;
         };
         if let Some(session) = message.pointer("/result/sessionId").and_then(Value::as_str) {
-            self.track_session(session, &target, parent.as_deref());
+            if attach.refused {
+                self.deny_session(session, attach.parent.as_deref());
+            } else {
+                self.track_session(session, &attach.target, attach.parent.as_deref());
+            }
         }
     }
 
     /// Hide hostile targets in any response: `targetInfos` lose them and a `targetInfo` of one
-    /// becomes an error. True when the message changed. Applied to every response, whatever
-    /// command it answers, so no bookkeeping can be outrun.
-    fn rewrite_response(&mut self, message: &mut Value) -> bool {
+    /// becomes an error, unless it is the answer about the browser itself, of which the ID and the
+    /// type are left. True when the message changed. Applied to every response, whatever command it
+    /// answers, so no bookkeeping can be outrun.
+    fn rewrite_response(&mut self, id: u64, message: &mut Value) -> bool {
+        let about_browser = match self.pending_browser_info.iter().position(|p| *p == id) {
+            Some(index) => self.pending_browser_info.remove(index).is_some(),
+            None => false,
+        };
         let mut hidden = Vec::new();
         let mut changed = false;
         if let Some(infos) = message
@@ -613,11 +792,25 @@ impl ExtensionCdpFilter {
             if let Some(target) = info.get("targetId").and_then(Value::as_str) {
                 hidden.push((target.to_string(), kind));
             }
-            let id = message.get("id").cloned().unwrap_or(Value::Null);
-            *message = json!({
-                "id": id,
-                "error": {"code": -32000, "message": "No target with given id found"},
-            });
+            *message =
+                if about_browser && info.get("type").and_then(Value::as_str) == Some("browser") {
+                    json!({
+                        "id": id,
+                        "result": {"targetInfo": {
+                            "targetId": info.get("targetId").and_then(Value::as_str).unwrap_or(""),
+                            "type": "browser",
+                            "title": "",
+                            "url": "",
+                            "attached": true,
+                            "canAccessOpener": false,
+                        }},
+                    })
+                } else {
+                    json!({
+                        "id": id,
+                        "error": {"code": -32000, "message": NO_TARGET},
+                    })
+                };
             changed = true;
         }
         for (target, kind) in hidden {
@@ -772,7 +965,7 @@ fn url_is_internal(url: &str) -> bool {
 }
 
 /// Every string in `value`, object keys included. A string that is itself a JSON object or
-/// array is parsed and searched as well, up to [`MAX_NESTED_JSON_DEPTH`] levels.
+/// array is searched as well, up to [`MAX_NESTED_JSON_DEPTH`] levels.
 fn visit_strings(value: &Value, depth: usize, visit: &mut dyn FnMut(&str)) {
     match value {
         Value::String(text) => {
@@ -801,8 +994,80 @@ fn visit_nested_json(text: &str, depth: usize, visit: &mut dyn FnMut(&str)) {
     if !(trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"')) {
         return;
     }
-    if let Ok(nested) = serde_json::from_str::<Value>(trimmed) {
-        visit_strings(&nested, depth + 1, visit);
+    let nested = NestedStrings {
+        depth: depth + 1,
+        visit,
+    };
+    // Text that turns out not to be JSON was searched up to there.
+    let _ = nested.deserialize(&mut serde_json::Deserializer::from_str(trimmed));
+}
+
+/// [`visit_strings`] for JSON text, which is read as a stream.
+struct NestedStrings<'a> {
+    depth: usize,
+    visit: &'a mut dyn FnMut(&str),
+}
+
+impl NestedStrings<'_> {
+    fn reborrow(&mut self) -> NestedStrings<'_> {
+        NestedStrings {
+            depth: self.depth,
+            visit: &mut *self.visit,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for NestedStrings<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NestedStrings<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<(), E> {
+        (self.visit)(text);
+        visit_nested_json(text, self.depth, self.visit);
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<(), A::Error> {
+        while items.next_element_seed(self.reborrow())?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut entries: A) -> Result<(), A::Error> {
+        while entries.next_key_seed(self.reborrow())?.is_some() {
+            entries.next_value_seed(self.reborrow())?;
+        }
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
     }
 }
 
@@ -850,6 +1115,7 @@ fn normalize(text: &str) -> String {
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
         .collect();
     let unescaped = decode_backslash_escapes(&stripped);
+    drop(stripped);
     let bytes = unescaped.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -872,40 +1138,42 @@ fn normalize(text: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&decoded).to_ascii_lowercase()
+    drop(unescaped);
+    let mut normalized = String::from_utf8(decoded)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    normalized.make_ascii_lowercase();
+    normalized
 }
 
 /// Decode `\uXXXX` and `\xHH` escapes once (JSON and JavaScript spell characters this way inside
 /// strings); anything else is kept as it is.
 fn decode_backslash_escapes(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while let Some(&c) = chars.get(index) {
-        if c == '\\' {
-            let digits = match chars.get(index + 1) {
-                Some('u') => 4,
-                Some('x') => 2,
-                _ => 0,
-            };
-            if digits > 0 {
-                let hex: Option<String> = (0..digits)
-                    .map(|offset| chars.get(index + 2 + offset).copied())
-                    .collect();
-                if let Some(decoded) = hex
-                    .filter(|hex| hex.chars().all(|h| h.is_ascii_hexdigit()))
-                    .and_then(|hex| u32::from_str_radix(&hex, 16).ok())
-                    .and_then(char::from_u32)
-                {
-                    out.push(decoded);
-                    index += 2 + digits;
-                    continue;
-                }
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('\\') {
+        out.push_str(before);
+        let digits = match after.as_bytes().first() {
+            Some(b'u') => 4,
+            Some(b'x') => 2,
+            _ => 0,
+        };
+        let decoded = after
+            .get(1..=digits)
+            .filter(|hex| !hex.is_empty() && hex.bytes().all(|h| h.is_ascii_hexdigit()))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        rest = match decoded {
+            Some(decoded) => {
+                out.push(decoded);
+                after.get(1 + digits..).unwrap_or_default()
             }
-        }
-        out.push(c);
-        index += 1;
+            None => {
+                out.push('\\');
+                after
+            }
+        };
     }
+    out.push_str(rest);
     out
 }
 
@@ -994,10 +1262,13 @@ mod tests {
         let command = parse(&command);
         assert_eq!(command["method"], "Target.getTargetInfo");
         assert_eq!(command["params"]["targetId"], "W");
-        assert!(f.lookup_result(
-            "W",
-            &json!({"id": id, "result": {"targetInfo": worker_info("W")}})
-        ));
+        assert_eq!(
+            f.lookup_result(
+                "W",
+                &json!({"id": id, "result": {"targetInfo": worker_info("W")}})
+            ),
+            LookedUp::Hostile
+        );
         // Known now: every targeted command on it is denied without another lookup.
         for method in [
             "Target.attachToTarget",
@@ -1017,12 +1288,21 @@ mod tests {
         }
         // A page target passes its lookup.
         let (id, _) = f.lookup_command("P");
-        assert!(!f.lookup_result(
-            "P",
-            &json!({"id": id, "result": {"targetInfo": page_info("P")}})
-        ));
-        // An unknown target (an error response) is not an extension target: the browser answers.
-        assert!(!f.lookup_result("X", &json!({"id": id, "error": {"code": -32602}})));
+        assert_eq!(
+            f.lookup_result(
+                "P",
+                &json!({"id": id, "result": {"targetInfo": page_info("P")}})
+            ),
+            LookedUp::WebContent
+        );
+        // What the browser does not know or does not describe cannot be checked, so the request does
+        // not reach the browser either.
+        for answer in [
+            json!({"id": id, "error": {"code": -32602, "message": NO_TARGET}}),
+            json!({"id": id, "result": {}}),
+        ] {
+            assert_eq!(f.lookup_result("X", &answer), LookedUp::Unknown);
+        }
     }
 
     #[test]
@@ -1086,6 +1366,87 @@ mod tests {
         let escaped =
             r#"{"id":7,"method":"Page.navigate","params":{"url":"\u0063hrome://extensions"}}"#;
         assert!(denied(&f, parse(escaped)));
+    }
+
+    #[test]
+    fn strings_of_nested_json_are_searched_at_every_level() {
+        let nest = |text: &str, levels: usize| {
+            (0..levels).fold(text.to_string(), |text, _| json!([{"k": text}]).to_string())
+        };
+        // Escaped so often that only the parsed string holds it.
+        let spelled = "\\u005cu0063hrome-extension:";
+        assert!(!mentions(&json!(spelled), "chrome-extension:"));
+        for levels in 1..=MAX_NESTED_JSON_DEPTH {
+            let mut deepest = Vec::new();
+            visit_strings(&json!(nest("needle", levels)), 0, &mut |text| {
+                deepest.push(text.to_string())
+            });
+            assert_eq!(deepest.last().map(String::as_str), Some("needle"));
+        }
+        for nested in [
+            r#"{"\u005cu0063hrome-extension:": 1}"#,
+            r#"[null, true, -1, 1.5, {"a": ["\u005cu0063hrome-extension:"]}]"#,
+            r#""\u005cu0063hrome-extension:""#,
+            // Searched up to where it stops being JSON.
+            r#"["\u005cu0063hrome-extension:", oops"#,
+        ] {
+            assert!(
+                mentions(&json!({"message": nested}), "chrome-extension:"),
+                "{nested}"
+            );
+        }
+    }
+
+    #[test]
+    fn escapes_are_decoded_once() {
+        for (text, decoded) in [
+            ("a\\u0062c\\x64", "abcd"),
+            ("\\\\u0062", "\\b"),
+            ("\\u00g2 \\x6 \\u \\", "\\u00g2 \\x6 \\u \\"),
+            ("\\ud800\\u00e9\\xé1", "\\ud800é\\xé1"),
+            ("\\n\\u005cu0063", "\\n\\u0063"),
+        ] {
+            assert_eq!(decode_backslash_escapes(text), decoded, "{text}");
+        }
+    }
+
+    /// The peak memory of this process, in kB.
+    fn peak() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// In a process of its own: the other tests use memory too.
+    #[test]
+    fn json_in_a_string_is_read_as_a_stream() {
+        const CHILD: &str = "PASSLESS_TEST_FILTER_MEMORY";
+        const NAME: &str = "agent::cdp_filter::tests::json_in_a_string_is_read_as_a_stream";
+        const SIZE: usize = 8 * 1024 * 1024;
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&child.stdout).into_owned();
+            assert!(
+                child.status.success() && text.contains("1 passed"),
+                "{text}"
+            );
+            return;
+        }
+        let item = r#"{"":0},"#;
+        let nested = format!("[{}0]", item.repeat(SIZE / item.len()));
+        let event = json!({"method": "Runtime.consoleAPICalled",
+                           "params": {"args": [{"type": "string", "value": nested}]}});
+        let event = event.to_string();
+        drop(nested);
+        let before = peak();
+        assert!(matches!(filter().inbound(&event), Inbound::Deliver(_)));
+        let after = peak();
+        println!("{before} kB, then {after} kB");
+        assert!(after - before < 64 * 1024, "{before} kB, then {after} kB");
     }
 
     #[test]
@@ -1385,6 +1746,80 @@ mod tests {
     }
 
     #[test]
+    fn only_answers_and_events_of_other_domains_can_be_missed() {
+        for text in [
+            r#"{"id":12,"result":{"#,
+            r#"{"method":"Runtime.consoleAPICalled","params":{"#,
+            r#"{"method":"Page.frameNavigated","params":{"#,
+        ] {
+            assert!(ExtensionCdpFilter::can_miss(text.as_bytes()), "{text}");
+        }
+        for text in [
+            r#"{"method":"Target.targetInfoChanged","params":{"#,
+            r#"{"method":"Target.attachedToTarget","params":{"#,
+            r#"{"method":"\u0054arget.targetCreated","params":{"#,
+            r#"{"method": "Runtime.consoleAPICalled","params":{"#,
+            r#"{"method":"Runtime.consoleAPICalled"#,
+            r#"{"method":"","params":{"#,
+            r#"{"params":{"id":1},"method":"Runtime.consoleAPICalled"}"#,
+            r#"{"id":"12","result":{"#,
+            r#"{"id":12"#,
+            r#"{"id":,"#,
+            "",
+        ] {
+            assert!(!ExtensionCdpFilter::can_miss(text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_missed_message_detaches_every_session() {
+        let mut f = filter_with_page_session();
+        let nested = json!({"method": "Target.attachedToTarget", "sessionId": "S", "params": {
+            "sessionId": "T", "targetInfo": page_info("P2")}});
+        f.inbound(&nested.to_string());
+        f.note_forwarded(&json!({"id": 1, "method": "Target.attachToTarget",
+                                 "params": {"targetId": "P3", "flatten": true}}));
+        let detached = |f: &mut ExtensionCdpFilter| {
+            let mut detached: Vec<(String, Value)> = f
+                .take_commands()
+                .iter()
+                .map(|command| {
+                    let command = parse(command);
+                    assert_eq!(command["method"], "Target.detachFromTarget");
+                    let session = command["params"]["sessionId"].as_str().unwrap();
+                    (session.to_string(), command["sessionId"].clone())
+                })
+                .collect();
+            detached.sort_by(|a, b| a.0.cmp(&b.0));
+            detached
+        };
+
+        f.message_missed();
+        let expected = [
+            ("S".to_string(), Value::Null),
+            ("T".to_string(), json!("S")),
+        ];
+        assert_eq!(detached(&mut f), expected);
+        // One that was being opened then goes too, and later ones stay.
+        f.inbound(&json!({"id": 1, "result": {"sessionId": "U"}}).to_string());
+        assert_eq!(detached(&mut f), [("U".to_string(), Value::Null)]);
+        for session in ["S", "T", "U"] {
+            let request = json!({"id": 2, "method": "Page.reload", "sessionId": session});
+            assert!(denied(&f, request), "{session}");
+            let event =
+                json!({"method": "Runtime.consoleAPICalled", "params": {}, "sessionId": session});
+            assert_eq!(f.inbound(&event.to_string()), Inbound::Drop, "{session}");
+        }
+        f.note_forwarded(&json!({"id": 3, "method": "Target.attachToTarget",
+                                 "params": {"targetId": "P", "flatten": true}}));
+        f.inbound(&json!({"id": 3, "result": {"sessionId": "V"}}).to_string());
+        assert_eq!(
+            f.check_request(&json!({"id": 4, "method": "Page.reload", "sessionId": "V"})),
+            RequestVerdict::LookupTargets(vec!["P".to_string()])
+        );
+    }
+
+    #[test]
     fn a_session_on_a_target_that_becomes_an_extension_target_is_refused_and_detached() {
         // Review H2: page `P` is attached as session `S`, then turns into an extension page.
         let mut f = filter_with_page_session();
@@ -1414,7 +1849,10 @@ mod tests {
         let (id, _) = f.lookup_command("P");
         let mut became = page_info("P");
         became["url"] = Value::String(WORKER_URL.to_string());
-        assert!(f.lookup_result("P", &json!({"id": id, "result": {"targetInfo": became}})));
+        assert_eq!(
+            f.lookup_result("P", &json!({"id": id, "result": {"targetInfo": became}})),
+            LookedUp::Hostile
+        );
         assert_eq!(f.take_commands().len(), 1, "the session is detached");
         assert!(denied(&f, request));
     }
@@ -1607,7 +2045,10 @@ mod tests {
             };
             assert_eq!(targets, [target]);
             let (id, _) = f.lookup_command(target);
-            assert!(f.lookup_result(target, &json!({"id": id, "result": {"targetInfo": info}})));
+            assert_eq!(
+                f.lookup_result(target, &json!({"id": id, "result": {"targetInfo": info}})),
+                LookedUp::Hostile
+            );
             assert!(denied(&f, attach_request(target)), "{target}");
         }
         // `Target.getTargetInfo` of one is an error.
@@ -1658,7 +2099,10 @@ mod tests {
         // The same through the per-command lookup, with no event.
         let mut f = filter_with_page_session();
         let (id, _) = f.lookup_command("P");
-        assert!(f.lookup_result("P", &json!({"id": id, "result": {"targetInfo": changed}})));
+        assert_eq!(
+            f.lookup_result("P", &json!({"id": id, "result": {"targetInfo": changed}})),
+            LookedUp::Hostile
+        );
         assert_eq!(f.take_commands().len(), 1, "the session is detached");
     }
 
@@ -1707,7 +2151,10 @@ mod tests {
             RequestVerdict::LookupTargets(vec!["P".to_string()])
         );
         let (id, _) = f.lookup_command("P");
-        assert!(!f.lookup_result("P", &json!({"id": id, "result": {"targetInfo": failed}})));
+        assert_eq!(
+            f.lookup_result("P", &json!({"id": id, "result": {"targetInfo": failed}})),
+            LookedUp::WebContent
+        );
         let list = json!({"id": 2, "result": {"targetInfos": [failed]}}).to_string();
         assert_eq!(f.inbound(&list), Inbound::Deliver(list.clone()));
         assert!(f.take_commands().is_empty());
@@ -1800,6 +2247,89 @@ mod tests {
         ] {
             assert!(!url_is_internal(url), "{url}");
         }
+    }
+
+    #[test]
+    fn the_browser_answers_about_itself_only_when_asked_without_a_target() {
+        let about = |id: u64| {
+            json!({"id": id, "result": {"targetInfo": {"targetId": "B", "type": "browser",
+                "title": "secret title", "url": "chrome://newtab", "attached": true,
+                "canAccessOpener": false}}})
+            .to_string()
+        };
+        let mut f = filter();
+        let ask = json!({"id": 1, "method": "Target.getTargetInfo"});
+        assert_eq!(f.check_request(&ask), RequestVerdict::Forward);
+        f.note_forwarded(&ask);
+        let Inbound::Deliver(answer) = f.inbound(&about(1)) else {
+            panic!("the answer was dropped");
+        };
+        // The ID and the type, nothing else of it.
+        assert_eq!(
+            parse(&answer)["result"]["targetInfo"],
+            json!({"targetId": "B", "type": "browser", "title": "", "url": "", "attached": true,
+                   "canAccessOpener": false})
+        );
+        // Knowing the ID is of no use: the target is refused without a lookup.
+        assert!(denied(&f, attach_request("B")));
+        assert!(denied(
+            &f,
+            json!({"id": 2, "method": "Target.getTargetInfo", "params": {"targetId": "B"}})
+        ));
+        // Asked once, answered once.
+        let Inbound::Deliver(answer) = f.inbound(&about(1)) else {
+            panic!("the answer was dropped");
+        };
+        assert!(parse(&answer)["error"].is_object(), "{answer}");
+        // A request that names a target, or runs on a session, gets no browser target.
+        let mut f = filter_with_page_session();
+        f.note_forwarded(
+            &json!({"id": 3, "method": "Target.getTargetInfo", "params": {"targetId": "P"}}),
+        );
+        f.note_forwarded(&json!({"id": 4, "method": "Target.getTargetInfo", "sessionId": "S"}));
+        for id in [3, 4] {
+            let Inbound::Deliver(answer) = f.inbound(&about(id)) else {
+                panic!("the answer was dropped");
+            };
+            assert!(parse(&answer)["error"].is_object(), "{answer}");
+        }
+        // And no other hostile target passes as the browser.
+        let mut f = filter();
+        f.note_forwarded(&ask);
+        let worker = json!({"id": 1, "result": {"targetInfo": worker_info("W")}});
+        let Inbound::Deliver(answer) = f.inbound(&worker.to_string()) else {
+            panic!("the answer was dropped");
+        };
+        assert!(parse(&answer)["error"].is_object(), "{answer}");
+    }
+
+    #[test]
+    fn the_next_client_knows_the_hostile_targets_and_no_session() {
+        let mut f = filter_with_page_session();
+        f.lookup_result("W", &json!({"result": {"targetInfo": worker_info("W")}}));
+        assert!(f.tracks_session("S"));
+        assert_eq!(f.root_sessions(), ["S"]);
+        let next = f.for_next_client();
+        assert!(!next.tracks_session("S"));
+        assert!(denied(
+            &next,
+            json!({"id": 1, "method": "Runtime.evaluate", "sessionId": "S"})
+        ));
+        assert!(denied(&next, attach_request("W")));
+    }
+
+    #[test]
+    fn a_request_is_refused_when_its_target_turned_hostile_while_it_waited() {
+        let mut f = filter_with_page_session();
+        let on_session = json!({"id": 1, "method": "Runtime.evaluate", "sessionId": "S"});
+        let on_target = attach_request("P");
+        let unknown = json!({"id": 1, "method": "Runtime.evaluate", "sessionId": "X"});
+        assert_eq!(f.check_again(&on_session), Ok(()));
+        assert_eq!(f.check_again(&on_target), Ok(()));
+        assert!(f.check_again(&unknown).is_err());
+        f.lookup_result("P", &json!({"result": {"targetInfo": worker_info("P")}}));
+        assert!(f.check_again(&on_session).is_err());
+        assert!(f.check_again(&on_target).is_err());
     }
 
     #[test]

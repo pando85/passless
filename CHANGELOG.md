@@ -5,6 +5,93 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.36.0](https://github.com/pando85/passless/tree/v0.36.0) - 2026-12-25
+
+In Kubernetes, several pods can now serve the same users, and an update cuts no session that is in use. Agents whose client speaks the new MCP revision 2026-07-28 are served too. One damaged passkey no longer hides the others of its site. Agent mode, remote agent access (RAA) and the sync are still experimental.
+
+### Before you upgrade
+
+Nothing in your configuration has to change, except in these cases:
+
+- **An MCP gateway in front of raa-gateway that filters tools:** allow `passless_open_browser`. New versions of clients, such as Claude Code and opencode, choose the new MCP revision by themselves, and without this tool their agents can use no other. Set no retry policy on this route: a repeated call could click twice ([#820](https://github.com/pando85/passless/pull/820)).
+- **A `config.toml` of your own for the RAA image:** add `browser_profile_mib = 128` to `[agents]`, or each browser may take 512 MiB of `/run/passless`. If you set `max_concurrent_sessions`, make it at least one higher than `max_sessions_per_token`. The Helm chart does both by itself ([#830](https://github.com/pando85/passless/pull/830)) ([#820](https://github.com/pando85/passless/pull/820)).
+- **Agents on your own computer:** a managed browser whose profile takes more than 512 MiB is now ended. If your agents use a site that keeps a lot offline, raise `browser_profile_mib` in `[agents]` ([#830](https://github.com/pando85/passless/pull/830)).
+- **`--enable-features` in `chromium-flags.conf`** has no effect in managed browsers any more. Put it into the profile's `browser_command` ([#830](https://github.com/pando85/passless/pull/830)).
+- **Several gateways that you set up yourself** (`peer_address`): one that stops now lets its sessions finish, for up to 10 minutes. Give its container 45 seconds more than `drain_timeout` before it is killed, or set `drain_timeout = 0` ([#815](https://github.com/pando85/passless/pull/815)).
+- **`passless tpm migrate`, if you ran it while Passless was running:** stop Passless and run it once more. A passkey may still be in the old format, although the command said that it was migrated; it is not lost. [How to check](https://github.com/pando85/passless/blob/v0.36.0/docs/TPM_PORTABLE.md#after-a-migration-with-an-older-version) ([#822](https://github.com/pando85/passless/pull/822)).
+- **Scripts that read answers or the audit of RAA:** the first browser result of a session has a second text at its end, and the daemon's audit has schema version 9 ([#820](https://github.com/pando85/passless/pull/820)) ([#830](https://github.com/pando85/passless/pull/830)).
+
+The upgrade to 0.36.0 itself still ends the sessions of the Helm chart, as every upgrade did until now.
+
+### Security
+
+These affect 0.35.1 and earlier. No way is known to read a private key or to sign in without a rule.
+
+- End sessions that stop together all at once. Before, their browsers were closed one after the other, which took seconds for each that did not react. Until its turn came, an agent could go on using its browser and signing in where its rules allowed it. Since 0.18.0, and since 0.14.0 for expired sessions of different profiles (#810) ([65f989d](https://github.com/pando85/passless/commit/65f989d4d08929c0bfc8c70825d038c2eef492c3))
+- Limit the size of browser messages in `browser-control`. A web page or an agent could make the daemon use so much memory that the system ended it. Since 0.14.0, only with `browser_cdp_expose = "pipe"`, so not in the RAA image or the Helm chart (#810) ([65f989d](https://github.com/pando85/passless/commit/65f989d4d08929c0bfc8c70825d038c2eef492c3))
+- `browser-control` could, in rare cases, pass on an event of a protected page that its filter had not checked. Found by reading the code, never seen with a real browser. Since 0.22.0 (#810) ([65f989d](https://github.com/pando85/passless/commit/65f989d4d08929c0bfc8c70825d038c2eef492c3))
+- Limit what a browser's profile may take. A website could fill the volume that all browsers share, so that other browsers did not start or ended. In RAA, one user with several sessions can still fill it for a moment (#830) ([d13cddc](https://github.com/pando85/passless/commit/d13cddcc2f23e4a6783aad73f46957d9649bb554))
+
+### Added
+
+- Run several pods for the same users with the Helm chart: `peers.enabled` and `replicaCount`. A pod that is replaced lets its sessions finish while the others take the new ones, and one that is lost takes only its own sessions with it. With `peers`, updates cut no session in use with a single pod too. It needs users of an identity provider, passkeys in Vault and a certificate for the pods. Go from one pod to several in two upgrades: first `peers` with one pod, then more replicas. Without `peers`, nothing changes. See [High availability](https://github.com/pando85/passless/blob/v0.36.0/docs/raa/high-availability.md) (#832)
+- Let sessions go on when one of several gateways stops, for `drain_timeout` (600 seconds) at most. A new gateway is ready only when it has reached the others, or has tried for 15 seconds. See [When a pod is replaced](https://github.com/pando85/passless/blob/v0.36.0/docs/raa/architecture.md#when-a-pod-is-replaced) (#815) ([d941d74](https://github.com/pando85/passless/commit/d941d743a531d69c120b291a4aa86a62c37fbf15))
+- Serve MCP clients of the revision 2026-07-28, which has no sessions, beside the older ones. Their agents open a browser with the new tool `passless_open_browser` and name it in every call. If a client repeats a call that was carried out but whose answer was lost, it is refused once, so that nothing is clicked twice. See [How an agent names its browser](https://github.com/pando85/passless/blob/v0.36.0/docs/raa/architecture.md#how-an-agent-names-its-browser) (#820) ([e7ff195](https://github.com/pando85/passless/commit/e7ff19572b8204f254d9c88b4b3449956a7026f4))
+- Let raa-gateway speak HTTPS with a certificate of its own: `tls_cert` and `tls_key`, or `gateway.tls.existingSecret` in the Helm chart. That protects access tokens and synced passkeys inside a cluster where neither a service mesh nor the network plugin encrypts. A renewed certificate needs no restart. Off by default. See [TLS inside the cluster](https://github.com/pando85/passless/blob/v0.36.0/docs/raa/architecture.md#tls-inside-the-cluster) (#809) ([f23fef7](https://github.com/pando85/passless/commit/f23fef74dca323e825100326d354cc404314a2af))
+
+### Changed
+
+- Limit what the profile of a managed browser may take, with its cache and what websites store: `browser_profile_mib` in `[agents]`, 512 MiB by default, or `passless.browserProfileMib` in the Helm chart, 128 MiB as in the RAA image. One site can store at most half of it. A browser over the limit is ended alone, and its agent is told why (`profile_over_limit`). See [The space of a browser](https://github.com/pando85/passless/blob/v0.36.0/docs/agents/configuration.md#the-space-of-a-browser). In RAA this is not a hard limit of the volume that all browsers share: several that write at full speed can still [fill it for a moment](https://github.com/pando85/passless/blob/v0.36.0/docs/raa/security.md#the-space-of-a-browser) (#830) ([d13cddc](https://github.com/pando85/passless/commit/d13cddcc2f23e4a6783aad73f46957d9649bb554))
+- Tell the agent in the first browser result of a session of raa-gateway that an earlier page may be gone (#820) ([e7ff195](https://github.com/pando85/passless/commit/e7ff19572b8204f254d9c88b4b3449956a7026f4))
+- Ctrl+C (SIGINT) or a second SIGTERM ends all sessions of raa-gateway at once. Before, open requests got 10 seconds (#815) ([d941d74](https://github.com/pando85/passless/commit/d941d743a531d69c120b291a4aa86a62c37fbf15))
+- raa-gateway refuses headers of more than 64 KiB (431; before, about 417 KB were accepted) and a JSON-RPC `id` of more than 1 KiB (400), and ends an MCP browser server that does not answer within 120 seconds of its start (502) (#820) ([e7ff195](https://github.com/pando85/passless/commit/e7ff19572b8204f254d9c88b4b3449956a7026f4)) (#815) ([d941d74](https://github.com/pando85/passless/commit/d941d743a531d69c120b291a4aa86a62c37fbf15))
+
+### Fixed
+
+- Sign in past a passkey that cannot be opened, because it is damaged or encrypted with a key that is gone. It hid the other passkeys of the same site, for agents, in your browser and in `passless client`. If it is the only one, the answer says so instead of "no passkey", and in your browser a notification names the site and how to delete it. A site that excludes such a passkey gets no second one for the account (#808) ([6a46508](https://github.com/pando85/passless/commit/6a46508e2ef9521809dba05ff8dea1ff8eb48686)) (#813) ([5128f4d](https://github.com/pando85/passless/commit/5128f4d25672098d7d68afe79f2fa353a88ca149))
+- List the passkeys of all profiles in `passless agent-admin` also when one of them has none, name those that cannot be opened, and let them be deleted (#808) ([6a46508](https://github.com/pando85/passless/commit/6a46508e2ef9521809dba05ff8dea1ff8eb48686))
+- Refuse to run `passless tpm migrate` and `passless tpm remove` beside the daemon. A sign-in during the migration could write the old record again, and that passkey did not open in portable mode. `migrate` now reads every passkey back, and ends with an error if one is not portable. A passkey made for the other TPM mode, or perhaps with another recovery seed, is named as such and never deleted (#822) ([ff559d9](https://github.com/pando85/passless/commit/ff559d92feb7c7fd90633e3cd5a8418156ae81fb))
+- Keep a passkey deleted at the server if you delete it while the sync is sending it and the connection breaks. The copy could be stored after the deletion, and agents could use it until you confirmed another deletion. With one gateway this was rare (#828) ([63720ed](https://github.com/pando85/passless/commit/63720ed0244945caea805059a3164d8006126771))
+- Find the running daemon with `passless sync` also on a busy computer. Sometimes it said that none runs (#823) ([2c2df8d](https://github.com/pando85/passless/commit/2c2df8d67de504f596404deaad604e9d9a53837e))
+- Say in the verification prompt what a browser or client asks for: "Sign in", "Register a passkey, sign in" or "Manage and delete passkeys". It said "Credential Management" for all of them (#825) ([c82bb90](https://github.com/pando85/passless/commit/c82bb902c4741ccd6a131d74160b21f8c5ad7e39)) (#829) ([3a9bea8](https://github.com/pando85/passless/commit/3a9bea8e273feb2b9808498113e1c250e22488f1))
+- Look up the address of Vault again after 1 second, beside the first lookup, and use the first answer. A lost DNS question now delays a sign-in by 1 second instead of 2 (#812) ([b9c7c33](https://github.com/pando85/passless/commit/b9c7c3370534c0777c882c444cf60515c6084d19))
+- Close the browsers of sessions that end together all at once, for example when the rules are reloaded, and refuse a browser lease whose time is over (#810) ([65f989d](https://github.com/pando85/passless/commit/65f989d4d08929c0bfc8c70825d038c2eef492c3))
+- Skip messages of the browser over 1 MiB in `browser-control`, with an error for that call only. After a large event about its targets, the agent attaches to them again (#810) ([65f989d](https://github.com/pando85/passless/commit/65f989d4d08929c0bfc8c70825d038c2eef492c3))
+- Say `no_space` when a browser cannot start because the volume of the profiles is full, and name `journalctl` in hints for agents only where it exists (#830) ([d13cddc](https://github.com/pando85/passless/commit/d13cddcc2f23e4a6783aad73f46957d9649bb554))
+- Depend on `libgcc` instead of `gcc-libs` in the AUR packages, since Arch Linux will remove the latter (#827) ([71e9296](https://github.com/pando85/passless/commit/71e929615fc905005188d1f11630747e011d872a))
+- deps: Update curve25519-dalek and libz-sys for RUSTSEC-2026-0620 and RUSTSEC-2026-0544. No way to use them against Passless is known (#833)
+
+### Documentation
+
+- Explain high availability, with diagrams: what an update or a lost node means for agents, how many pods to run and how large, changes in two steps, and what to do about each message (#832)
+- Say how to change the encryption key of passkeys in Vault, and when the old one may go (#832)
+- Explain the space and memory for the browsers in the README of the Helm chart
+- No longer call the `local` storage "for testing" in `--help` and the README: with an encryption key its files are encrypted (#816) ([313e5d7](https://github.com/pando85/passless/commit/313e5d7bc7408697c676938ac38fef45fd4e4cfc))
+
+### Build
+
+- deps: Update soft-fido2 to v0.22.3 (#825) ([c82bb90](https://github.com/pando85/passless/commit/c82bb902c4741ccd6a131d74160b21f8c5ad7e39))
+
+### Testing
+
+- Test several pods before a release: nodes, Vault, the identity provider, DNS and the network fail while agents work (#834)
+- Start the fake programs of raa-gateway without "Text file busy" (#817) ([d7b7eb7](https://github.com/pando85/passless/commit/d7b7eb7ee84005c6da84c72ca2763abeaa65cdc2))
+- Accept the audit records of a policy reload in either order (#831) ([d649c8b](https://github.com/pando85/passless/commit/d649c8b252a6dee9ea1f7c6997a612e24175278f))
+
+## [v0.35.1](https://github.com/pando85/passless/tree/v0.35.1) - 2026-12-25
+
+### Security
+
+- Ask before the first PIN is set, whatever the settings. While no PIN was set, a program on the same computer with access to the virtual security key could set a PIN of its own without asking you, and then use it in place of your confirmation, for example to sign in or to delete passkeys. Websites could not do this. It applies to 0.9.0 and later. If you never set a PIN, check that none is set: `passless client info` must show `clientPin: false`. If it shows `true`, [remove the PIN](https://github.com/pando85/passless/blob/v0.35.1/docs/PIN.md#forgotten-or-blocked-pin); your passkeys stay (#824)
+- Always ask before a reset, which deletes all passkeys and the PIN. With `user_verification_authentication = false` it did not ask, in 0.7.0 and later (#819) ([364a464](https://github.com/pando85/passless/commit/364a464673bac2896e5ab582d878315e56316eee))
+- Only `PASSLESS_INTERACTION_MODE=automatic` still answers both questions by itself. Without a desktop, see [how to set a PIN](https://github.com/pando85/passless/blob/v0.35.1/docs/PIN.md)
+
+### Fixed
+
+- Use `user_verification_registration` for registrations and `user_verification_authentication` for sign-ins only. Before, the first had no effect, since 0.2.0, and the second applied to both. With `always_uv = false`, some setups now ask more or less often before a new passkey that is not discoverable, such as an `ed25519-sk` SSH key: with only `user_verification_authentication = false` Passless now asks, and with only `user_verification_registration = false` it no longer does (#819) ([364a464](https://github.com/pando85/passless/commit/364a464673bac2896e5ab582d878315e56316eee))
+- Build with Rust 1.93 again, the version of Ubuntu 26.04. 0.35.0 needed 1.95. `make install` now uses the dependency versions of `Cargo.lock` (#821) ([656a8fc](https://github.com/pando85/passless/commit/656a8fc9ec7b448a36b5efc2f1890218b1b14ab8))
+- The AUR packages name all the libraries that they link to, among them `tpm2-tss` (#814) ([8f5801d](https://github.com/pando85/passless/commit/8f5801d77a33c9b82772509ad413e8e6fc05e99e))
+
 ## [v0.35.0](https://github.com/pando85/passless/tree/v0.35.0) - 2026-12-25
 
 The one-way sync is new: your own Passless can send copies of chosen passkeys to a server, for your agents there. It is experimental, and off until you set it up.

@@ -661,9 +661,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -1663,9 +1663,9 @@ dependencies = [
 
 [[package]]
 name = "libz-sys"
-version = "1.1.32"
+version = "1.1.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69965d2409bff8c8cea3829009fff66a86f05a0570656552ef70f616e8e4bd85"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
 dependencies = [
  "cc",
  "libc",
@@ -2040,7 +2040,7 @@ checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
 name = "passless-config-doc"
-version = "0.35.0"
+version = "0.36.0"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "passless-core"
-version = "0.35.0"
+version = "0.36.0"
 dependencies = [
  "base64",
  "clap",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "passless-rs"
-version = "0.35.0"
+version = "0.36.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2385,7 +2385,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "raa-gateway"
-version = "0.35.0"
+version = "0.36.0"
 dependencies = [
  "axum",
  "base64",
@@ -2994,9 +2994,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2"
-version = "0.22.2"
+version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e691283e80db9eb171c5571d1e00acbb99e154cccff91c9dbd7882d37cfdaff8"
+checksum = "fd0a36c624870799e4497f45c94b40f4d825b3a5a4cd055b1a015174fc3dea49"
 dependencies = [
  "aes",
  "cbc",
@@ -3020,9 +3020,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2-crypto"
-version = "0.22.2"
+version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "927697bbf014f0eb9fb312ccf3ac9fe1c966937ece2bbc2c4dfead969b9f1e14"
+checksum = "ef581fe1b395385c5b9b597f4d874c760590ee62b02f1e8cc2f6c787c892451a"
 dependencies = [
  "aes",
  "cbc",
@@ -3041,9 +3041,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2-ctap"
-version = "0.22.2"
+version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee972a24c15fed6edee0f37d3f67975449102088d4336b00c8bf455081e61f19"
+checksum = "18ed819f4a26cd928b63d0b3a0a8a317044d9fbd0058957795ca06a0442a8b98"
 dependencies = [
  "cbor4ii",
  "hkdf",
@@ -3061,9 +3061,9 @@ dependencies = [
 
 [[package]]
 name = "soft-fido2-transport"
-version = "0.22.2"
+version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a239aa634d5ce37c536a456b104ccafbd37c03fb9da0c9ffa4f0efbaab0972ea"
+checksum = "7d47dffc8ee52cd679ddc62dfeb45ce7439ef663581e4e5f5bf04eff1fef0184"
 dependencies = [
  "hex",
  "hidapi",

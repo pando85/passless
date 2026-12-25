@@ -1,0 +1,20 @@
+# Three pods that work together.
+encryption: {existingSecret: raa-key}
+replicaCount: 3
+peers:
+  enabled: true
+  tls: {existingSecret: raa-peers}
+  handleKey: {existingSecret: raa-handles}
+users: [{name: alice, subject: a-1}]
+rules: [{rpId: example.com, authenticate: allow}]
+oidc:
+  enabled: true
+  issuer: https://idp.example/oauth2/openid/mcp
+  audiences: [mcp]
+  requiredScopes: [mcp_passless]
+vault: {enabled: true, address: "https://vault.example:8200"}
+persistence: {enabled: false}
+audit: {stdout: true}
+networkPolicy:
+  enabled: true
+  from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agentgateway-system}}}]

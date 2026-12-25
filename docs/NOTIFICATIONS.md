@@ -16,7 +16,7 @@ This distinction is intentional: UP is an explicit presence/consent gesture, whi
 
 notify-osd (Ubuntu) does not advertise the `actions` capability, but it shows a notification with actions as a dialog with one button per action. Agent escalation prompts (`request` rules) work through that dialog: click **Allow always** or **Deny** (**Register once** or **Deny** on a registration prompt, **Allow this session** or **Deny** when it only confirms an account). `passless doctor --agents` reports notify-osd as OK with a note that it uses fallback dialogs.
 
-notify-osd cannot close the dialog on Passless's behalf. When an escalation is withdrawn (the page aborted, the request timed out) its dialog may stay on screen; clicking it then does nothing. Every prompt has its own action keys, so an old dialog never answers a newer prompt.
+notify-osd cannot close the dialog on Passless's behalf. When an escalation is withdrawn (the page aborted, the request timed out) its dialog may stay on screen; clicking it then does nothing. Every escalation prompt has its own action keys, so its old dialog never answers a newer one.
 
 Only a mouse click on **Allow always**, **Register once**, **Allow this session** or **Deny** answers a prompt. A keypress that lands on the dialog (Enter or space on the focused button, Escape, the window's close button, **Cancel**, or notify-osd's own **OK**) closes it and is treated as a dismissal: the request is denied, and the denial puts it in the escalation cooldown. A keypress never approves. The dialog takes focus when it opens, so Enter typed in another window at that moment can dismiss it.
 
@@ -79,6 +79,43 @@ Action: sign in with a passkey as bob
 ...
 "Allow this session" lasts until the agent's session ends; nothing is saved.
 ```
+
+## A passkey that cannot be opened
+
+When a sign-in or a registration fails because a passkey of the site cannot be opened, or because the
+passkey store cannot be read, a notification tells the site and the reason. The answer to the browser ends
+the request for every security key. If you confirmed the request in Passless already, or entered your
+PIN for it, the answer is given at once. Otherwise Passless waits until you close the notification, so
+that you can use another key:
+
+```mermaid
+sequenceDiagram
+  actor U as You
+  participant B as Browser
+  participant P as Passless
+  participant K as Another security key
+  B->>P: sign in
+  B->>K: sign in
+  P->>U: notification: which site, why, and what to do
+  alt you use the other key
+    U->>K: touch
+    K-->>B: signed in
+    B->>P: cancel
+    P->>U: the notification goes away
+  else you close the notification, or its time is over
+    P-->>B: refused, which ends the request
+  end
+```
+
+If the passkey was made for another setup of the TPM store, the notification says which one instead of how
+to delete it: see [Passkeys that do not open](TPM_PORTABLE.md#passkeys-that-do-not-open).
+
+The time is `notification_timeout`, 30 seconds by default. Without a notification server, or with
+`PASSLESS_INTERACTION_MODE=automatic`, Passless answers at once. The silent questions that browsers and
+`ssh-keygen` ask before the real request show nothing and never wait.
+
+While the notification is open, sign-ins of agents with a [same-user profile](agents/same-user.md#latency)
+wait, as they do during every other prompt of your authenticator.
 
 ## Credential folders that cannot be written
 
@@ -151,7 +188,8 @@ Environment=PASSLESS_INTERACTION_MODE=automatic
 - The default is `desktop`. An unknown value is refused and never means automatic approval.
 - A missing or broken notification service never turns on automatic approval.
 - It changes only the confirmation of passkey operations. Yes/no questions, such as those for setting up a store or
-  choosing a key, stay interactive. If a [PIN](PIN.md) is required, it is still required.
+  choosing a key, stay interactive. If a [PIN](PIN.md) is required, it is still required. Setting the
+  first PIN needs no answer in this mode.
 - It never lowers the [protection level](CRED_PROTECT.md#authorization-and-consent) of a passkey.
 - Agents don't need it: their [rules](agents/rules.md) decide, and they may even
   [refuse to start](agents/containment.md#automatic-interaction-mode) with it. For a server, see

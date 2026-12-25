@@ -78,6 +78,10 @@ test-agent-validation:	## run deterministic agent validation (no privileged or l
 test-agent-e2e:	## run the CI subset of the real-browser agent E2E scenarios (hermetic; Chromium, dbus, /dev/uhid)
 	tests/agent-e2e/run.sh
 
+.PHONY: test-agent-e2e-pipe
+test-agent-e2e-pipe:	## run a selection of the agent E2E scenarios in pipe mode, most with an MCP server on the CDP relay
+	AGENT_E2E_EXPOSE=pipe tests/agent-e2e/run.sh 09 34 43 53 70 81 91
+
 .PHONY: test-agent-e2e-full
 test-agent-e2e-full:	## run the full agent E2E matrix (all scenarios, all browsers, headed and headless)
 	AGENT_E2E_MATRIX=full tests/agent-e2e/run.sh
@@ -97,10 +101,16 @@ chart-lint:	## lint and unit test the Helm chart (requires helm with the unittes
 	helm unittest charts/passless-raa
 
 .PHONY: chart-e2e
-chart-e2e:	## install the Helm chart in throwaway kind clusters and sign in through it, with one user, several, and workloads
+chart-e2e:	## install the Helm chart in throwaway kind clusters and sign in through it, with one user, several, workloads, and several pods
 	charts/passless-raa/tests/e2e.sh
 	charts/passless-raa/tests/e2e-multi-user.sh
 	charts/passless-raa/tests/e2e-workload.sh
+	charts/passless-raa/tests/e2e-ha.sh
+	charts/passless-raa/tests/ha-gate.sh sharing
+
+.PHONY: chart-ha-gate
+chart-ha-gate:	## before a release: lose nodes, Vault and the network under several pods at work, and change versions and keys
+	charts/passless-raa/tests/ha-gate.sh
 
 .PHONY: update-changelog
 update-changelog:	## automatically update changelog based on commits
@@ -149,7 +159,7 @@ publish:	## publish the crates that crates.io does not have at this version yet
 # Installation targets
 .PHONY: install-binary
 install-binary:	## install passless binary to ~/.cargo/bin
-	cargo install --path cmd/passless --features agent,sync
+	cargo install --locked --path cmd/passless --features agent,sync
 
 .PHONY: install
 install: install-binary install-sysusers install-udev install-systemd install-modules	## install everything (binary, sysusers, udev, systemd)

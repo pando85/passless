@@ -15,7 +15,9 @@ To set RAA up, start with the [overview of the guides](README.md). RAA is **expe
 - [A sign-in with a passkey](#a-sign-in-with-a-passkey)
 - [Reading a signed-in page with Firecrawl](#reading-a-signed-in-page-with-firecrawl)
 - [The end of a session](#the-end-of-a-session)
+- [How an agent names its browser](#how-an-agent-names-its-browser)
 - [Several gateways](#several-gateways)
+- [TLS inside the cluster](#tls-inside-the-cluster)
 - [Where the data is](#where-the-data-is)
 - [Deployment shapes](#deployment-shapes), with the [order to set up several users](#set-up-several-users-in-this-order)
 - [What an agent can and cannot get at](#what-an-agent-can-and-cannot-get-at)
@@ -89,7 +91,9 @@ container. [What that exposes](security.md#what-the-shared-user-exposes) is the 
 | 8080: `/sync/v1` (off by default) | raa-gateway | Users' own passless, through a proxy that lets only this path in | Plain HTTP behind the proxy. Needs a token of its own, and the passkeys are sealed: [sync](sync.md) |
 | 9090: `/metrics` (off by default) | raa-gateway | Prometheus | Plain HTTP without a token: [never publish it](metrics.md) |
 | 8443: `/peer/v1/mcp` (off by default) | raa-gateway | [Other gateways](#several-gateways) | TLS 1.3 with certificates on both sides |
-| Random, on 127.0.0.1 | Chromium's DevTools | The MCP browser server | Only inside the container, [closed to web pages](security.md#the-browsers-own-endpoints) |
+| Random, on 127.0.0.1 | Chromium's DevTools; with `browser_cdp_expose = "pipe"` the daemon's [relay](../agents/browser-tools.md#pipe-mode) instead | The MCP browser server | Only inside the container, [closed to web pages](security.md#the-browsers-own-endpoints) |
+
+Port 8080 speaks HTTPS instead, if you give it [a certificate](#tls-inside-the-cluster).
 
 The daemon has no network port. The container has no security key device, so it cannot sign for a browser outside it.
 
@@ -256,7 +260,7 @@ sequenceDiagram
     I-->>P: access token with the scope of the sync
     P->>P: seal the passkey for the daemon's key
     P->>X: PUT /sync/v1/passkeys/ID
-    X->>G: the same, plain HTTP
+    X->>G: the same, HTTP or HTTPS
     G->>G: check the token → user → profile, theirs alone
     G->>D: token, sealed passkey
     D->>D: open the seal, check the passkey
@@ -381,7 +385,7 @@ sequenceDiagram
     else nobody uses it
         G->>G: idle for 15 minutes
     else other reasons
-        G->>G: replaced, token revoked, ...
+        G->>G: replaced, token revoked, gateway stops, ...
     end
     G->>G: forget the session, audit: session_end
     G->>W: end it
@@ -396,19 +400,115 @@ sequenceDiagram
 ```
 
 - **Idle time** is `idle_timeout`, 900 seconds by default.
+- **A browser that takes too much space** ends alone, and its session goes on: the agent is told why, and gets a new browser
+  ([the space of a browser](security.md#the-space-of-a-browser)).
 - **A new session can replace an old one:** a user or token at its limit (`max_sessions_per_token`) loses the session that
   was idle for longest.
 - **The next request** for an ended session gets 404, and the client starts a new one, with an empty browser. The agent
   must sign in again. [Which clients do that by themselves](clients.md#when-a-session-ends-under-a-running-client).
+  The first browser result in every new session says so, since the client does not tell the agent.
+- **Newer clients have no sessions.** Their agents open browsers and name them: [next section](#how-an-agent-names-its-browser).
 - **The daemon's limit is another one.** After `max_session_ttl` it closes the browser too, but the MCP session goes on: the
   next browser tool call gets a new, empty browser.
 - **A cookie outlives the session** if somebody copied it, because the site does not know that the browser is gone.
+
+## How an agent names its browser
+
+MCP has two kinds of revisions, and clients choose. Up to 2025-11-25, the client opens a session with `initialize`,
+and names it in a header of each request: one session, one browser. Since 2026-07-28 there are no sessions, and each request
+stands for itself. raa-gateway serves both at `/mcp`. The diagram shows how it tells them apart. Look at the last
+row: behind the gateway everything is the same, so rules, limits and audit are too.
+
+```mermaid
+flowchart TD
+    R["request at /mcp<br/>origin and token are checked"] --> I{"initialize?"}
+    I -- yes --> Old["older revisions:<br/>the client opens a session"]
+    I -- no --> V{"header or _meta says<br/>2026-07-28 or later?"}
+    V -- no --> Head["older revisions:<br/>Mcp-Session-Id names the session"]
+    V -- yes --> C{"header and body<br/>say the same?"}
+    C -- no --> E["400"]
+    C -- yes --> New["2026-07-28:<br/>the argument 'browser' names the session"]
+    Old --> S["session: one MCP browser server, one browser"]
+    Head --> S
+    New --> S
+```
+
+Without sessions, the agent itself opens a browser and names it in every call. The gateway adds what is needed for that:
+a tool, `passless_open_browser`, and a required argument, `browser`, for all other tools. Look at the two calls
+at the end: the one for a browser that is gone gets an answer that the agent can read, and act on.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant C as MCP client
+    participant G as raa-gateway
+    participant W as MCP browser server
+
+    C->>G: server/discover
+    G-->>C: 2026-07-28 and older, tools
+    C->>G: tools/list
+    opt the first time since the gateway started
+        G->>W: start one, read its tools, end it
+    end
+    G-->>C: passless_open_browser, and the tools with 'browser'
+    A->>G: passless_open_browser
+    G->>W: start one, initialize
+    G-->>A: the handle of the browser
+    A->>G: browser_navigate, browser = handle
+    G->>G: is it this user's browser? Is the tool allowed?
+    G->>W: browser_navigate, without 'browser'
+    W-->>G: result
+    G-->>A: result
+    Note over G,W: idle for 15 minutes: the browser ends
+    A->>G: browser_click, browser = handle
+    G-->>A: tool error: it has ended, open another one
+```
+
+- **The handle is a name, not a credential.** It is in the agent's conversation, and may be in a page. Every call also
+  needs the user's token, and another user's handle is answered like one that never existed.
+- **Without a handle nothing is guessed**, even if the user has only one browser: two agents of a user would click in
+  each other's pages.
+- **Several agents** of one user each open their own browser. If one gives its handle to another, their calls take turns.
+- **At the limit** (`max_sessions_per_token`) a new browser takes the place of one that nobody used for 5 minutes, the
+  longest idle first. If there is none, the agent is told so. It decides when to open a browser, so it must not end what
+  another agent works with. The replacement above, at any idle time, is only between sessions of the older revisions.
+- **A browser cannot be closed by the agent.** It ends after `idle_timeout`, as the tool's description says.
+- **A call that the user cancels** is dropped if it still waits for its turn. One that has started is completed.
+- **A call whose answer is lost** may be sent again by the client: this revision demands it. The gateway sees that the client
+  was gone when the call ended, and refuses the repetition, as the diagram below shows.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant C as MCP client
+    participant P as Proxy
+    participant G as raa-gateway
+    participant W as MCP browser server
+
+    A->>C: click
+    C->>P: click
+    P->>G: click
+    G->>W: click
+    P--xC: the proxy gives up
+    W-->>G: done
+    G->>G: nobody waits for this: remember the call
+    C->>P: the same click again
+    P->>G: the same click again
+    G-->>A: tool error: it was carried out, look at the page
+    A->>G: browser_snapshot
+```
+
+  It remembers such a call as a hash, until the agent was told or has gone on: another call that comes more than 10 seconds later
+  means that. Calls that only look, such as `browser_snapshot`, are carried out again. If the proxy goes on waiting after the client has left, the gateway cannot see that.
+
+Exact behaviour: [raa-gateway](../../tools/raa-gateway/README.md#clients-without-sessions).
 
 ## Several gateways
 
 Every session lives in one container, with its browser. raa-gateway can work with others behind one address, so that a
 second one takes new sessions when the first is gone. In the diagram, the proxy sends a request to a gateway that
 does not have the session. Look at the hop between the two: the session ID names the owner, and the owner checks the token again.
+In calls of clients without sessions, the argument `browser` takes the place of the session ID.
 
 ```mermaid
 sequenceDiagram
@@ -426,7 +526,7 @@ sequenceDiagram
         G2-->>G1: result
         G1-->>A: result
     else the owner cannot be reached
-        G1-->>A: 404, the client starts a new session
+        G1-->>A: 404, the client starts a new session<br/>(without sessions: tool error, the agent opens a browser)
     else it breaks off during the call
         G1-->>A: result unknown, not sent again
     end
@@ -444,16 +544,108 @@ sequenceDiagram
 - **A request of the [sync](sync.md)** is answered by the gateway that gets it, and never sent on: the store is the same for all of
   them. Port 8443 does not serve it.
 
-**Not there yet:**
+### When a pod is replaced
 
-- **Draining.** A gateway that stops gives open requests 10 seconds, and then
-  [ends all sessions](../../tools/raa-gateway/README.md#stopping) instead of letting them finish. So every update
-  interrupts the agents.
-- **The Helm chart runs exactly one pod** and does not set up the certificates and the key. An update replaces the pod, and
-  there is no gateway in between.
+An update starts a new pod and stops the old one. A browser cannot move from one to the other. So the old pod *drains*: it
+opens no new sessions, but keeps those that it has until the agents are done with them. In the diagram, look at the requests
+after the stop: the proxy sends them to the new pod only, and they still reach the old one.
 
-Settings and exact behaviour: [raa-gateway](../../tools/raa-gateway/README.md#several-gateways). What is planned:
-[RAA V2](../plans/raa-v2.md).
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant P as Proxy
+    participant N as New pod
+    participant O as Old pod (has the session)
+
+    N->>O: at its start: can I reach you?
+    Note over N: waits for the answer, 15 seconds at most
+    Note over O: SIGTERM: not ready any more, starts to drain
+    A->>P: tool call, session ID of the old pod
+    P->>N: only pods that are ready
+    N->>O: port 8443, the owner is in the session ID
+    O-->>A: result, the same way back
+    A->>P: initialize, for one more session
+    P->>N: opens here, with a new browser
+    alt the agent is done
+        A->>O: DELETE, through the new pod
+    else no request for 5 minutes
+        O->>O: end the session, audit: drained
+    else 10 minutes are over
+        O->>O: end what is left, audit: gateway_shutdown
+        O-->>A: a call that still runs: result unknown
+    end
+    Note over O: no session left: lock the stores, exit
+    A->>P: request for a session that ended
+    P->>N: the owner is gone
+    N-->>A: 404, the client starts a new session
+```
+
+- **An agent at work notices nothing** if it is done within `drain_timeout`, 10 minutes by default. Its browser stays signed
+  in, and its session ID stays the same.
+- **An agent that takes longer, or pauses** for `drain_idle` (5 minutes) between two calls, loses its browser, as with any
+  [end of a session](#the-end-of-a-session): it gets a new one, and must sign in again. Longer times avoid that, but every
+  update may then take as long.
+- **For [clients without sessions](#how-an-agent-names-its-browser)** the same holds: the handle of a browser names the old
+  pod. Once the browser has ended, the agent is told to open a new one.
+- **During the drain both pods run,** each with browsers of its own. The cluster needs the memory for both.
+- **The old pod keeps its configuration.** A user who was removed in the update keeps their session until the old pod is gone
+  ([how to cut it at once](oidc.md#removing-a-user)).
+- **Kubernetes must wait for it:** `terminationGracePeriodSeconds` has to be 45 seconds more than `drain_timeout`, or it kills
+  the pod and all sessions in it.
+- **A gateway without peers does not drain.** While it drained, nobody could sign in. It gives open requests 10 seconds and
+  then ends all sessions.
+- **If the passless daemon dies,** the gateway beside it ends all sessions at once, also during a drain: without the daemon no
+  browser works.
+
+Exact order and times: [stopping](../../tools/raa-gateway/README.md#stopping).
+
+The [Helm chart](../../charts/passless-raa/README.md) sets this up with `peers`. How many pods to take, what users notice,
+and what to do when something is wrong: [high availability](high-availability.md). Settings and exact behaviour:
+[raa-gateway](../../tools/raa-gateway/README.md#several-gateways).
+
+## TLS inside the cluster
+
+Every request has a token in it, and an answer can have a page behind a login. From the agent to the proxy or MCP gateway
+that is HTTPS. Look at the last hop: it is plain HTTP by default, and can cross the network between two nodes.
+
+```mermaid
+flowchart LR
+    agent["Agent outside"]
+    inside["Agent in a pod"]
+    cm["cert-manager"]
+    subgraph cluster["Kubernetes cluster"]
+        front["Ingress or MCP gateway"]
+        pod["raa-gateway :8080"]
+        secret[("Secret: tls.crt, tls.key")]
+    end
+
+    agent -->|"HTTPS, always"| front
+    front ==>|"HTTP, or HTTPS with a certificate"| pod
+    inside ==>|"HTTP, or HTTPS with a certificate"| pod
+    cm -->|"renews"| secret
+    secret -->|"mounted, read again when it changes"| pod
+```
+
+Something else may protect the last hop already:
+
+| Your cluster | What to do |
+| --- | --- |
+| A service mesh with mutual TLS, or a network plugin that encrypts between nodes (WireGuard in Cilium or Calico) | Nothing: it covers this hop too |
+| One node, or a network that you trust like the machines on it | Nothing, as with [compose](#one-user-one-container), where the hop never leaves the host |
+| None of these | Give raa-gateway a certificate: `tls_cert` and `tls_key`, in the chart `gateway.tls` |
+
+It does not replace the ingress. That one has the public name, gets a certificate for it from a public authority, and
+serves other things at the same address. raa-gateway only reads two files. With them, the ingress or MCP gateway makes a
+second TLS connection to the pod, and must be told to: [how](../../charts/passless-raa/README.md#tls-inside-the-cluster).
+
+- **What it protects:** tokens and pages, against whoever can read the network. A client that checks the certificate also knows
+  that it talks to raa-gateway. It says nothing about the client: that is what the token is for.
+- **With the [sync](#passkeys-that-users-send) it matters more.** The passkeys in it are sealed, but whoever records this hop and later
+  gets the server's encryption key can open them. A recording of TLS stays closed, even to somebody who gets both keys later.
+- **What it does not:** the ingress or MCP gateway still sees everything, as it ends the first connection.
+- **A renewed certificate needs no restart,** so no session ends for it. raa-gateway looks at the files every 10 seconds
+  ([details](../../tools/raa-gateway/README.md#https)).
+- **Between several gateways** there is always TLS, with [other certificates](#several-gateways).
 
 ## Where the data is
 
@@ -466,11 +658,14 @@ host or the cluster can read all that the container can.
 | Passkeys, `pass` | A git clone on the volume, and its remote | GPG, for the recipients in `.gpg-id` | The owners of these GPG keys. **The container's own key is on the same volume**, see the next row |
 | GPG key and SSH deploy key, `pass` | The same volume, `/data/gnupg` and `/data/ssh` | The GPG key with its passphrase, if you gave it one. The SSH key not | Whoever has the volume or its backup: without a passphrase on the GPG key, they can open the passkeys |
 | Passkeys, Vault | One secret for each, `<prefix>/<user>/<site>:<credential ID>` | As with `local`, before they are sent | The daemon while the user's store is open. Vault's operators see users and sites |
-| Passkeys on their way from a [user's computer](sync.md#what-is-encrypted-where) | In each request | Sealed for the daemon with HPKE, inside TLS up to the proxy | The daemon. Whoever has the encryption key and a recording of the requests |
+| Passkeys on their way from a [user's computer](sync.md#what-is-encrypted-where) | In each request | Sealed for the daemon with HPKE, inside TLS up to the proxy, and [behind it if you turn that on](#tls-inside-the-cluster) | The daemon. Whoever has the encryption key and a recording of the requests |
 | Login of the sync | The user's computer, `~/.local/state/passless/sync/` | Not. Mode 0600 | The user's programs |
 | Encryption key | The container's environment, from a Secret or `.env` | Not | The daemon, and the container's user |
 | Private key of a passkey, opened | The daemon's memory, for one signature | Not. Kept out of swap and core dumps where the system allows it | The daemon |
-| Access tokens | In each request, and in memory while they are used | TLS up to the proxy, then plain HTTP to port 8080 | The proxy, the MCP gateway, raa-gateway. For users with Vault also the daemon and Vault |
+| Access tokens | In each request, and in memory while they are used | TLS up to the proxy, then plain HTTP to port 8080, unless that [has a certificate](#tls-inside-the-cluster) | The proxy, the MCP gateway, raa-gateway. For users with Vault also the daemon and Vault |
+| Key of the gateway's own certificate | A file, if [turned on](#tls-inside-the-cluster). With the chart from a Secret | Not | The gateway, and the container's user, who can pose as the gateway with it until the certificate ends |
+| Key of the certificate [between gateways](#several-gateways) | A file, if there are several. With the chart from a Secret | Not | The gateway, and the container's user, who can pose as a gateway to the others with it |
+| Key for the session IDs, with several gateways | The container's environment, from a Secret. The gateway wipes it after the start | Not | The gateway, and the container's user |
 | Static tokens | `/data/tokens.toml` | Only their SHA-256 is stored | Nobody can read the token itself |
 | Vault token | The daemon's memory, 15 minutes at most | Not | The daemon |
 | Cookies of websites | The browser's profile below `/run/passless`, in memory, until the session ends | Not | The browser and its MCP server. Firecrawl during a fetch. The agent has no tool to read them |
@@ -555,6 +750,8 @@ flowchart TB
 - **Write rules.** A user without any may sign in at every site where they have a passkey
   ([above](#a-sign-in-with-a-passkey)). That is the chart's default. Restrict it if a store also holds passkeys that are not
   for agents.
+- **Several pods** can do this together. An update then cuts no session that is in use, and a lost pod takes only its own
+  sessions with it: [high availability](high-availability.md).
 - **Users share the pod.** Each has their own profile, passkeys and browsers, but no process boundary between them. Share it
   only between people who trust each other.
 - **Without an MCP gateway**, agents can come through an ingress with static tokens or access tokens that they got
@@ -574,6 +771,7 @@ flowchart TB
    has `register: allow`, sign in again in a new session, and find both in the [audit](security.md#the-audit-trail).
 6. **Optional:** let users [send their own passkeys](sync-server.md), instead of registering new ones for agents.
 7. **Add the others,** and turn on [metrics](metrics.md) and the collection of the audit.
+8. **Several pods,** if you need them: [high availability](high-availability.md#from-one-pod-to-several).
 
 ## What an agent can and cannot get at
 

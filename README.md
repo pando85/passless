@@ -64,7 +64,7 @@ yay -S tpm2-tss passless-bin
 `tpm2-tss` and `libudev`. On Debian 13: `libtss2-esys-3.0.2-0t64 libtss2-tctildr0t64 libtss2-mu-4.0.1-0t64 libudev1`.
 
 ```bash
-version=0.35.0   # the latest release
+version=0.36.0   # the latest release
 git clone --depth 1 --branch "v$version" https://github.com/pando85/passless.git && cd passless
 file=passless-$version-x86_64-unknown-linux-gnu.tar.gz
 curl -fLO "https://github.com/pando85/passless/releases/download/v$version/$file" -fLO "https://github.com/pando85/passless/releases/download/v$version/$file.sha256"
@@ -175,6 +175,13 @@ accounts, [prefer them](docs/agents/README.md#prefer-these-where-available).
 [send copies](docs/raa/sync.md) of those you choose. A server can't
 ask you, so its rules only allow or deny. Write them first: without any, the Helm chart lets agents sign in at every site
 that has a passkey. How it works: [architecture](docs/raa/architecture.md).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/pando85/passless/master/assets/remote-agents-dark.svg">
+    <img src="https://raw.githubusercontent.com/pando85/passless/master/assets/remote-agents-light.svg" alt="AI agents connect over MCP, through an MCP gateway or an HTTPS proxy, to one container. Its gateway checks who is calling and gives each session a new browser. When a site asks for a passkey, the rules allow or deny it. Optional: an identity provider, passkeys in Vault, and copies of the passkeys from your computer." width="860">
+  </picture>
+</p>
 
 ## Android
 

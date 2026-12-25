@@ -100,6 +100,11 @@ tests:
     set: {runSize: null, gateway.maxSessions: 20}
     asserts:
       - contains: {path: spec.template.spec.volumes, content: {name: run, emptyDir: {medium: Memory, sizeLimit: 2560Mi}}}
+  - it: Has more room for browsers that may take more
+    template: templates/deployment.yaml
+    set: {passless.browserProfileMib: 256}
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: run, emptyDir: {medium: Memory, sizeLimit: 2048Mi}}}
   - it: Takes another size for the profiles
     template: templates/deployment.yaml
     set: {runSize: 2Gi}
@@ -126,3 +131,27 @@ tests:
       - equal:
           path: spec.template.spec.dnsConfig
           value: {searches: [corp.example], options: [{name: ndots, value: "5"}, {name: use-vc}]}
+  - it: Speaks HTTPS with a certificate
+    template: templates/deployment.yaml
+    set: {gateway.tls.existingSecret: raa-tls}
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_TLS_CERT, value: /etc/raa-gateway-tls/tls.crt}}
+      - contains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_TLS_KEY, value: /etc/raa-gateway-tls/tls.key}}
+      # Without a subPath, which would not follow a renewal.
+      - contains: {path: 'spec.template.spec.containers[0].volumeMounts', content: {name: tls, mountPath: /etc/raa-gateway-tls, readOnly: true}}
+      - contains: {path: spec.template.spec.volumes, content: {name: tls, secret: {secretName: raa-tls, defaultMode: 0440}}}
+      - contains: {path: 'spec.template.spec.containers[0].ports', content: {name: https, containerPort: 8080, protocol: TCP}}
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.httpGet', value: {path: /healthz, port: https, scheme: HTTPS}}
+      - equal: {path: 'spec.template.spec.containers[0].livenessProbe.httpGet', value: {path: /healthz, port: https, scheme: HTTPS}}
+      - equal: {path: 'spec.template.spec.containers[0].readinessProbe.httpGet', value: {path: /readyz, port: https, scheme: HTTPS}}
+  - it: Takes the values of a release that did not have the option
+    template: templates/deployment.yaml
+    set: {gateway.tls: null}
+    asserts:
+      - contains: {path: 'spec.template.spec.containers[0].ports', content: {name: http, containerPort: 8080, protocol: TCP}}
+  - it: Speaks HTTP without one
+    template: templates/deployment.yaml
+    asserts:
+      - notContains: {path: 'spec.template.spec.containers[0].env', content: {name: RAA_GATEWAY_TLS_CERT}, any: true}
+      - notContains: {path: spec.template.spec.volumes, content: {name: tls}, any: true}
+      - equal: {path: 'spec.template.spec.containers[0].readinessProbe.httpGet', value: {path: /readyz, port: http, scheme: HTTP}}

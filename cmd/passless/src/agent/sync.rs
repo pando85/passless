@@ -15,7 +15,7 @@ use crate::storage::credential::Credential as StoredCredential;
 use crate::storage::envelope::KeyRing;
 use crate::storage::vault::{Outdated, VaultError, VaultStorage, has_expired};
 use crate::storage::{
-    CANNOT_OPEN, CredentialStorage, credential_ref, is_same_passkey, unix_seconds,
+    CANNOT_OPEN, CredentialStorage, credential_ref, is_same_passkey, is_unlisted, unix_seconds,
 };
 
 use passless_core::agent::config::{AgentStorageConfig, VaultConfig};
@@ -353,7 +353,11 @@ impl SyncService {
                     let id = decode_id(&passkey.id).unwrap_or_default();
                     passkey.synced = match vault.synced(&id) {
                         // Then it cannot be deleted either.
-                        Err(VaultError::NotFound | VaultError::Invalid(_)) => false,
+                        Err(
+                            VaultError::NotFound
+                            | VaultError::CannotOpen(_)
+                            | VaultError::Invalid(_),
+                        ) => false,
                         synced => synced?,
                     };
                 }
@@ -362,6 +366,10 @@ impl SyncService {
             })?
         } else {
             let mut storage = lock(store.storage, LockLevel::Storage);
+            // The client takes what is not in the list for deleted.
+            if !storage.unlisted_sites().is_empty() {
+                return Err(self.unavailable(store, &soft_fido2::Error::Other));
+            }
             let mut list = page(storage.indexed_credentials());
             for passkey in list.iter_mut().flat_map(|list| &mut list.items) {
                 let id = decode_id(&passkey.id).unwrap_or_default();
@@ -487,6 +495,10 @@ impl SyncService {
         } else {
             let _operation = lock(store.operation_lock, LockLevel::Operation);
             let mut storage = lock(store.storage, LockLevel::Storage);
+            // Nor for one that is deleted.
+            if is_unlisted(&mut **storage, &body.rp) {
+                return Err(self.unavailable(store, &soft_fido2::Error::Other));
+            }
             let there = check(&**storage)?;
             if there {
                 match storage.is_synced(id) {
@@ -554,7 +566,7 @@ impl SyncService {
             return Err(match error {
                 error @ (VaultError::Refused(_) | VaultError::Locked) => refused(&error),
                 // Its text names the passkey.
-                VaultError::Invalid(_) => {
+                VaultError::CannotOpen(_) | VaultError::Invalid(_) => {
                     warn!(
                         "profile '{}': a stored passkey cannot be opened or written",
                         store.profile_id
@@ -960,6 +972,44 @@ pub(crate) mod tests {
         let mut bad_key = passkey.clone();
         bad_key.key = soft_fido2::CredentialKey::software(soft_fido2_ctap::SecBytes::new(vec![7]));
         refuses(put(&service, LOCAL, &bad_key), SyncError::Malformed);
+        assert_eq!(profile.storage.lock().unwrap().count_credentials(), 0);
+    }
+
+    /// The client takes "missing" and "not in the list" for deleted.
+    #[test]
+    fn a_site_that_cannot_be_listed_is_not_one_without_passkeys() {
+        let (service, mut profile) = (service(None), Profile::local());
+        let passkey = credential(1);
+        let site = passkey.rp.id.as_str();
+        let sent = profile.ask(&service, "", put(&service, LOCAL, &passkey));
+        assert_eq!(sent.answer, SyncAnswer::Put(PutResult::Created));
+
+        // A link to itself does not open, for root neither.
+        let store = profile._dir.path().join("store");
+        let (dir, aside) = (store.join(site), profile._dir.path().join("aside"));
+        std::fs::rename(&dir, &aside).unwrap();
+        std::os::unix::fs::symlink(&dir, &dir).unwrap();
+        let cipher = StoreCipher::new(keyring(1, None), profile_store_name(&profile.id));
+        let reopened = LocalStorageAdapter::new_with_options(store, true, Some(cipher)).unwrap();
+        profile.storage = Mutex::new(Box::new(reopened));
+
+        let list = || {
+            let list = SyncAction::List { after: None };
+            profile.ask(&service, "", list).answer
+        };
+        let remove = |site: &str| profile.ask(&service, "", delete(1, site)).answer;
+        assert_eq!(list(), refused(SyncError::Unavailable));
+        assert_eq!(remove(site), refused(SyncError::Unavailable));
+        assert_eq!(remove("other.example"), SyncAnswer::Deleted);
+
+        // Without a restart.
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&aside, &dir).unwrap();
+        let SyncAnswer::List(found) = list() else {
+            panic!("no list");
+        };
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(remove(site), SyncAnswer::Deleted);
         assert_eq!(profile.storage.lock().unwrap().count_credentials(), 0);
     }
 

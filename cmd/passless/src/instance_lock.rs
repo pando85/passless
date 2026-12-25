@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use nix::fcntl::{Flock, FlockArg};
 use passless_core::BackendConfig;
@@ -89,13 +90,13 @@ impl InstanceLock {
             })?;
         }
 
-        let flock =
-            Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| match e {
-                nix::errno::Errno::EWOULDBLOCK => passless_core::Error::AlreadyRunning {
-                    path: backend.state_path(),
-                },
-                _ => passless_core::Error::Other(format!("Failed to acquire instance lock: {}", e)),
-            })?;
+        let pause = || std::thread::sleep(Duration::from_millis(20));
+        let flock = lock_exclusively(file, pause).map_err(|e| match e {
+            nix::errno::Errno::EWOULDBLOCK => passless_core::Error::AlreadyRunning {
+                path: backend.state_path(),
+            },
+            _ => passless_core::Error::Other(format!("Failed to acquire instance lock: {}", e)),
+        })?;
 
         Self::write_metadata(&flock, backend);
 
@@ -207,6 +208,19 @@ impl InstanceLock {
     }
 }
 
+/// Tries twice, with `pause` between: a command of the sync that asks whether the lock is held has it for
+/// an instant.
+fn lock_exclusively(file: File, pause: impl FnOnce()) -> nix::Result<Flock<File>> {
+    let lock = |file| Flock::lock(file, FlockArg::LockExclusiveNonblock);
+    match lock(file) {
+        Err((file, nix::errno::Errno::EWOULDBLOCK)) => {
+            pause();
+            lock(file).map_err(|(_, e)| e)
+        }
+        result => result.map_err(|(_, e)| e),
+    }
+}
+
 #[cfg(any(feature = "agent", test))]
 impl MultiLock {
     pub fn acquire_agent_state(runtime_dir: &Path) -> passless_core::Result<Self> {
@@ -295,47 +309,42 @@ pub struct RunningSync {
 #[cfg(feature = "sync")]
 pub fn running_syncs() -> Vec<RunningSync> {
     let runtime_dir = InstanceLock::resolve_runtime_dir();
-    let locks = fs::read_to_string("/proc/locks").unwrap_or_default();
-    runtime_dir.map_or_else(|_| Vec::new(), |dir| syncs_in(&dir, &locks))
+    runtime_dir.map_or_else(|_| Vec::new(), |dir| syncs_in(&dir))
 }
 
-/// The files that `locks`, in the format of `/proc/locks`, says are held, by the process that wrote them:
-/// a file on another disk can have the same inode number. Trying to lock one could stop a daemon that
-/// starts right now.
 #[cfg(feature = "sync")]
-fn syncs_in(runtime_dir: &Path, locks: &str) -> Vec<RunningSync> {
-    use std::os::unix::fs::MetadataExt;
-
+fn syncs_in(runtime_dir: &Path) -> Vec<RunningSync> {
     let files = fs::read_dir(runtime_dir.join("passless"));
-    let files = files
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|file| file.path());
-    let mut found: Vec<_> = files
-        .filter_map(|path| {
-            let inode = fs::metadata(&path).ok()?.ino().to_string();
-            let text = fs::read_to_string(&path).ok()?;
-            let line = |name: &str| text.lines().find_map(|line| line.strip_prefix(name));
-            let pid = line("pid=")?;
-            // `1: FLOCK ADVISORY WRITE <pid> <device>:<inode> 0 EOF`
-            let is_held = |line: &str| {
-                let fields: Vec<_> = line.split_whitespace().collect();
-                matches!(fields[..], [_, "FLOCK", _, _, by, file, ..]
-                    if by == pid && file.rsplit(':').next() == Some(&inode))
-            };
-            if !locks.lines().any(is_held) {
-                return None;
-            }
-            Some(RunningSync {
-                backend: line("backend=")?.to_string(),
-                store: line("state=")?.to_string(),
-                dir: PathBuf::from(line("sync=")?),
-            })
-        })
-        .collect();
+    let files = files.into_iter().flatten().flatten();
+    let mut found: Vec<_> = files.filter_map(|file| sync_of(&file.path())).collect();
     found.sort_by(|a, b| a.dir.cmp(&b.dir));
     found
+}
+
+/// The daemon that syncs and holds the lock file `path`.
+///
+/// It asks the lock itself: `/proc/locks` can leave out a lock while other processes take or release
+/// theirs. Asking takes the lock for an instant if it is free, which could stop a daemon that starts right
+/// then. So it only asks where the process that wrote the file is alive, as a daemon that starts finds the
+/// file of one that ended, and the daemon tries twice.
+#[cfg(feature = "sync")]
+fn sync_of(path: &Path) -> Option<RunningSync> {
+    let text = fs::read_to_string(path).ok()?;
+    let line = |name: &str| text.lines().find_map(|line| line.strip_prefix(name));
+    let sync = RunningSync {
+        backend: line("backend=")?.to_string(),
+        store: line("state=")?.to_string(),
+        dir: PathBuf::from(line("sync=")?),
+    };
+    let pid: u32 = line("pid=")?.parse().ok()?;
+    if !Path::new(&format!("/proc/{pid}")).exists() {
+        return None;
+    }
+    // Shared, so that two that ask do not take each other for a daemon.
+    match Flock::lock(File::open(path).ok()?, FlockArg::LockSharedNonblock) {
+        Err((_, nix::errno::Errno::EWOULDBLOCK)) => Some(sync),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -753,6 +762,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_lock_that_is_held_for_an_instant_does_not_stop_a_daemon() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let open = || file.reopen().unwrap();
+        let asking = Flock::lock(open(), FlockArg::LockSharedNonblock).unwrap();
+        let daemon = lock_exclusively(open(), || drop(asking)).unwrap();
+        // Another daemon is still refused.
+        let second = lock_exclusively(open(), || ());
+        assert_eq!(second.unwrap_err(), nix::errno::Errno::EWOULDBLOCK);
+        drop(daemon);
+    }
+
     #[cfg(feature = "sync")]
     #[test]
     fn a_daemon_that_syncs_is_found_by_its_lock() {
@@ -761,10 +782,7 @@ mod tests {
             path: dir.path().join(name).display().to_string(),
         };
         let lock = |name| InstanceLock::acquire_with_runtime_dir(&backend(name), Some(dir.path()));
-        let found = || {
-            let locks = fs::read_to_string("/proc/locks").unwrap();
-            syncs_in(dir.path(), &locks)
-        };
+        let found = || syncs_in(dir.path());
         let (first, _without) = (lock("a").unwrap(), lock("b").unwrap());
         assert!(found().is_empty());
         first.announce_sync(Path::new("/sync/a"));
@@ -773,9 +791,32 @@ mod tests {
             store: backend("a").state_path().display().to_string(),
             dir: "/sync/a".into(),
         };
-        assert_eq!(found(), [expected]);
+        // Others that ask at the same time do not count as a daemon, nor hide it.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    (0..200).for_each(|_| assert_eq!(found(), std::slice::from_ref(&expected)))
+                });
+            }
+        });
         // It ended, and its file stays.
+        let path = first.lock_path().to_path_buf();
         drop(first);
+        assert!(found().is_empty());
+        // Nor is another one that asks at the same time a daemon.
+        let asking = Flock::lock(File::open(&path).unwrap(), FlockArg::LockSharedNonblock).unwrap();
+        assert!(found().is_empty());
+        drop(asking);
+
+        // The lock of a file whose writer has ended is not touched: a daemon may be starting.
+        let text = fs::read_to_string(&path).unwrap();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        let own = format!("pid={}\n", std::process::id());
+        let text = text.replace(&own, &format!("pid={}\n", ended.id()));
+        fs::write(&path, text).unwrap();
+        let _starting = File::open(&path)
+            .map(|file| Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| e));
         assert!(found().is_empty());
     }
 }

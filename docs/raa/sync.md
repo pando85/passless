@@ -188,8 +188,10 @@ sequenceDiagram
 | What happens | The copy at the server |
 | --- | --- |
 | You delete the passkey through passless | Deleted. Without network or login: as soon as both are back |
+| You delete it while an earlier sending has no answer yet, for example after a lost connection | Deleted, and once more 90 seconds after the sending, as that can still arrive after the first deletion. A `passless sync now` or a logout waits for it |
 | You take its site off the list | Deleted after the restart. If that is more than half of your copies, only after you confirm it |
 | Its file is missing | Kept, until you confirm |
+| You delete a passkey that cannot be opened, for example because its file is damaged | Kept, until you confirm: it may be the last good one |
 | You deleted it, and later it is back at the server, for example from a backup | Kept, until you confirm. passless remembers your last 512 deletions, for 180 days |
 | You turn your computer off, lose it, or remove `[sync]` | Kept |
 | `passless sync logout` | Kept. Deleted with `--delete-copies` |
@@ -274,7 +276,7 @@ Follow one passkey on its way. Only two places have it in the clear: your comput
 | --- | --- | --- |
 | Your store | As before: GPG, or the [encrypted store](../ENCRYPTED_LOCAL_STORE.md) | You |
 | On the way, up to the proxy | TLS, and sealed for the daemon's key | Nobody between |
-| Proxy, plain HTTP behind it, raa-gateway | Sealed for the daemon's key | None of them needs to. But raa-gateway runs in the same container as the key |
+| Proxy, the way behind it, raa-gateway | Sealed for the daemon's key. Behind the proxy also TLS, if the [operator turned it on](sync-server.md#4-the-route) | None of them needs to. But raa-gateway runs in the same container as the key |
 | The daemon, for a moment | Not | The daemon |
 | Vault, or the volume | AES-256-GCM with the server's `PASSLESS_ENCRYPTION_KEY` | The daemon |
 
@@ -311,10 +313,14 @@ new ones.
 | Your sync token | See which sites have passkeys in your store there, add passkeys of their own accounts, delete the copies that came through the sync, and keep your own sync waiting | Read or replace a passkey, delete one that an agent registered, or use `/mcp` |
 | Your sync token, and access to Vault | Also read the encrypted copies, and damage them | Decrypt them. The operator [limits who reaches Vault](sync-server.md#2-vault) |
 | The proxy | Use your sync token until it expires. Hold back a deletion and tell you that it was done. Send a passkey once more, within 10 minutes | Open a sealed passkey, as long as the server's encryption key stays secret |
-| A recording of the traffic behind the proxy, and later the server's encryption key, even a retired one | Open every passkey in it. Replace them at the sites | |
+| A recording of the traffic behind the proxy, if that is plain HTTP, and later the server's encryption key, even a retired one | Open every passkey in it. Replace them at the sites | |
 | The proxy, during your **first** login | Give you a false key, and read what you send | Do so if you compare the fingerprint |
 | Control of an agent | What its rules allow | Reach the sync, which has no tool and needs another token |
-| A program that runs as you on your computer | Turn the sync to a server of their own, and get each passkey as you use it, **even if your GPG key is on a smartcard that needs a touch** | Do it unseen: passless tells you about a new server, a new key or a longer list, unless the program replaces passless itself |
+| A program that runs as you on your computer | Read a store that is not encrypted. Change the configuration and the files of the sync, and so send your passkeys to a server of their own, **also without a question or a notification**. With a GPG key on a smartcard that needs a touch, get each passkey as you use it | |
+
+**Against a program that runs as you,** it helps to run what you do not trust as another user, as for
+[agents](../agents/isolated.md). A smartcard that needs a touch limits such a program to the passkeys that you use while it
+runs. Disk encryption does not help: while you are logged in, your programs can read your files.
 
 **Never send the passkey of your login provider.** An agent that can sign in there can get any token of yours. `sites = ["*"]`
 leaves out the hosts of the issuer and of the login page, and the domains above them: with `idp.example.com`, also `example.com`. To

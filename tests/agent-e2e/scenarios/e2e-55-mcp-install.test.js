@@ -23,8 +23,7 @@ const run = (bin, args, { env, cwd }) => new Promise(resolve => {
 // `--viewport-size` passed through, `--browser` and `--headless` dropped), after which the doctor is happy and the entry, started
 // exactly as written, signs in at the harness RP through the managed browser: agent-path audit record, no human prompt, no
 // human authenticator traffic.
-// Port-only: the adapters refuse a pipe-mode profile (ADR 0014 section 4.3; E2E-53).
-scenario({ id: 'E2E-55', title: 'agent mcp install: a plain Playwright MCP entry is rewritten and signs in through the agent policy', ci: true, timeoutMs: 240000 }, async ctx => {
+scenario({ id: 'E2E-55', exposeModes: ['port', 'pipe'], relay: true, title: 'agent mcp install: a plain Playwright MCP entry is rewritten and signs in through the agent policy', ci: true, timeoutMs: 240000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');

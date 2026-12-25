@@ -273,6 +273,7 @@ mod tests {
             cdp_expose: CdpExposeMode::Pipe,
             cdp_port: 0,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
         let mut mgr = BrowserProcessManager::with_spawner(
             Arc::new(MockClock::new()),

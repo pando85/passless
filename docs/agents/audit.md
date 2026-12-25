@@ -39,7 +39,7 @@ here, is:
 
 ```json
 {"audit":"daemon","pod":"raa-7d9f","chain":"5c1e0f…","sequence":42,"wall_time_ms":1796799599999,
- "monotonic_ms":81234,"previous_hash":"9a…","hash":"e0…","payload":"{\"v\":7,\"ts\":…}"}
+ "monotonic_ms":81234,"previous_hash":"9a…","hash":"e0…","payload":"{\"v\":10,\"ts\":…}"}
 ```
 
 `payload` is the exact record as a string, which the hash covers together with `sequence`, both times and
@@ -76,11 +76,12 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 8; readers accept every version
+Every record carries its schema version as `v`. This is version 10; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
 and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
 `headless` deny reason, version 7 `external_principal` and the `principal.launch` and
-`principal.exit` records, version 8 the `sync.*` records.
+`principal.exit` records, version 8 the `sync.*` records, version 9 the revocation reason
+`profile_over_limit`, version 10 `browser_cookies.read`.
 
 ## External principal
 
@@ -184,7 +185,10 @@ either a record or part of a count. `suppressed` is null on every other record.
   `daemon_shutdown`), `exit_code` and `signal` (null when not known). A session whose
   `principal.launch` cannot be written is not started.
 - Browser sessions: `grant.request` and `grant.approve` (profile, principal, RP scope, TTL), and
-  browser lease creation, expiry, revocation, exit and cleanup.
+  browser lease creation, expiry, revocation, exit and cleanup. `browser_lease.revoke` has a `reason`:
+  `admin_revoked`, `principal_exit`, `policy_reload`, `daemon_shutdown`, `launch_failed`, `superseded`, or
+  `profile_over_limit` (schema 9) for a browser whose profile took [more space than it
+  may](configuration.md#the-space-of-a-browser).
 - Sync (schema 8), for the passkeys that a user's own passless copies into a profile's store: `sync.put`
   (`result` = `created`, `updated`, `unchanged` or `unknown`), `sync.delete` (`deleted`, `missing` or
   `unknown`) and `sync.refused` (why), each with `profile_id`, `rp_id` and `credential_ref`. The last two
@@ -195,6 +199,13 @@ either a record or part of a count. `suppressed` is null on every other record.
   progress, writes no record. Of the same refusals of a profile within a minute only the first is recorded;
   `suppressed` in the next record says how many followed it. That number is lost if the daemon stops. While
   the audit cannot be written, the daemon changes nothing.
+- Cookies of a relayed browser (schema 10): `browser_cookies.read` each time the daemon is asked for the
+  cookies of a site, which `passless_scrape` does in pipe mode ([Pipe mode](browser-tools.md#pipe-mode)).
+  It has `principal_session_id_hash`, `profile_id`, `host` (null if the request held no web address) and
+  `outcome`: `granted` (also when the browser had none), `refused` (by the site list, the rules or the
+  session's state) or `error` (the browser did not answer). It holds no name or value of a cookie and no
+  path. Cookies are handed out only after the record is written. In port mode the MCP wrapper reads them from the
+  browser itself, so the daemon has no record of it.
 - Daemon: start, stop, degraded state and recovery, including the human backend kind.
 
 Request caps answered `busy` before a ceremony exists write no operation record.
@@ -207,10 +218,10 @@ may hold cookies and session state.
 
 ## Limits
 
-The local hash chain is not an external trust anchor: owner-only permissions and chaining detect
-accidental damage and non-root edits, but host root can rewrite local history, and a deleted rotated
-file cannot be reconstructed. A WebAuthn audit shows authentication, not what the agent did inside the
-site afterwards.
+The local hash chain is not an external trust anchor. Other users cannot write the files, and the chain
+shows damage and careless edits, but root, and any program that runs as the daemon's user, can rewrite
+local history. A deleted rotated file cannot be reconstructed. A WebAuthn audit shows authentication, not
+what the agent did inside the site afterwards.
 
 ## What to look for
 

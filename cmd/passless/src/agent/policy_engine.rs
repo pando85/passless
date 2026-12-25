@@ -1015,6 +1015,7 @@ mod tests {
             state_dir: None,
             escalation_timeout: None,
             escalation_cooldown: 600,
+            browser_profile_mib: 512,
             allow_automatic_human_path: false,
             browser_path: None,
             firecrawl: None,

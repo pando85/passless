@@ -1096,7 +1096,7 @@ pub struct PrincipalSession {
     pub proc_root: PathBuf,
 }
 
-fn try_open_pidfd(pid: i32) -> Option<OwnedFd> {
+pub(super) fn try_open_pidfd(pid: i32) -> Option<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0 as libc::c_uint) };
     if fd < 0 {
         None
@@ -1136,10 +1136,11 @@ fn verify_process_identity(
 }
 
 impl PrincipalSession {
-    pub fn terminate(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+    /// Send SIGTERM. `false` if the pid is no longer the session's.
+    pub fn ask_to_end(&self) -> bool {
         let pid = self.child.id() as i32;
 
-        let verified = if let Some(ref pidfd) = self.pidfd {
+        if let Some(ref pidfd) = self.pidfd {
             try_pidfd_send_signal(pidfd, libc::SIGTERM);
             true
         } else if verify_process_identity(
@@ -1154,14 +1155,15 @@ impl PrincipalSession {
             true
         } else {
             false
-        };
-
-        if !verified {
-            let _ = self.child.try_wait();
-            return None;
         }
+    }
 
-        let deadline = std::time::Instant::now() + timeout;
+    /// Wait for the end of a process that was asked to end, and kill it at `deadline`.
+    pub fn wait_or_kill(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Option<std::process::ExitStatus> {
+        let pid = self.child.id() as i32;
         let poll_interval = Duration::from_millis(10);
         loop {
             match self.child.try_wait() {
@@ -1475,10 +1477,11 @@ pub fn check_security_enforcement(proc_root: &Path) -> Result<(), LauncherError>
         }
     })?;
 
+    // A range that ends before it starts closes nothing.
     let close_range_ret = unsafe {
         libc::syscall(
             libc::SYS_close_range,
-            0 as libc::c_ulong,
+            libc::c_uint::MAX as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,
         )
@@ -2163,7 +2166,10 @@ mod tests {
         let _ = std::os::unix::fs::symlink("pid:[2]", pid_dir.join("ns/pid"));
         let _ = std::os::unix::fs::symlink("mnt:[3]", pid_dir.join("ns/mnt"));
 
+        let stdin = || fs::read_link("/proc/self/fd/0").unwrap();
+        let before = stdin();
         assert!(check_security_enforcement(dir.path()).is_ok());
+        assert_eq!(stdin(), before);
     }
 
     #[test]

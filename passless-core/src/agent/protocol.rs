@@ -22,7 +22,9 @@ const MAX_START_URL_LEN: usize = 2048;
 /// Minor 4: `RequestAccess.account` and `ListCredentials.rp_id` (session account selection).
 /// Minor 5: `ListSessions.after` (pages).
 /// Minor 6: `AdminRequest::Sync` and `SyncKey`.
-pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 6 };
+/// Minor 7: `BrowserCookies`, and `EnsureBrowser { direct_cdp }` for a pipe-mode profile, which
+/// earlier daemons refuse.
+pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 7 };
 
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_USER_NAME_LEN: usize = 256;
@@ -657,15 +659,21 @@ pub enum PrincipalRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         headed: bool,
         /// The caller can only use a CDP endpoint (the Playwright bootstrap, the chrome-devtools
-        /// adapter). A pipe-mode profile has none, so the daemon refuses before it starts a
-        /// browser nobody could reach. `agent browser` leaves it out: in pipe mode it drives the
-        /// browser through `browser-control`.
+        /// adapter). For a pipe-mode browser the daemon serves one through its filter to one
+        /// client (the CDP relay), and `browser-control` is refused from then on. `agent browser`
+        /// leaves it out: in pipe mode it drives the browser through `browser-control`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         direct_cdp: bool,
     },
     BrowserControl {
         request_json: String,
         timeout_ms: u32,
+    },
+    /// The cookies this session's browser would send to `url`, for `passless_scrape` on a
+    /// pipe-mode browser. Only for an `https` page of `[agents.firecrawl]` `sites` at which the
+    /// profile may sign in.
+    BrowserCookies {
+        url: String,
     },
     /// Ask the human, before navigating, for `action` at `rp_id` (ADR 0014 amendment section
     /// 2.3). It can only lead to what a ceremony-time `request` for the same key could lead to,
@@ -780,9 +788,33 @@ pub enum PrincipalResponse {
     CredentialList(PrincipalCredentialList),
     BrowserStatus(BrowserStatusResponse),
     BrowserEnsured(BrowserStatusResponse),
-    BrowserControl { messages: Vec<String> },
+    BrowserControl {
+        messages: Vec<String>,
+    },
+    /// In the order a browser sends them; empty when the browser has no session at the site.
+    BrowserCookies {
+        cookies: Vec<BrowserCookie>,
+    },
     SignAssertionResult(SignAssertionResponse),
     AccessRequest(AccessRequestStatus),
+}
+
+/// One cookie of a [`PrincipalResponse::BrowserCookies`]. Its value signs in as the user: it is not
+/// printed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserCookie {
+    pub name: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for BrowserCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserCookie")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1253,8 +1285,9 @@ pub struct BrowserStatusResponse {
     /// The extension's last reported `isAllowedIncognitoAccess()` (enforced from P10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incognito_allowed: Option<bool>,
-    /// How CDP reaches the lease's browser: `pipe` (only through `browser-control`, no endpoint)
-    /// or `port` (the loopback `cdp_endpoint`). Absent when there is no browser.
+    /// How CDP reaches the lease's browser: `pipe` (only through the daemon: `browser-control`, or
+    /// the relay's `cdp_endpoint` for a `direct_cdp` caller) or `port` (the loopback
+    /// `cdp_endpoint`). Absent when there is no browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdp_exposure: Option<String>,
 }
@@ -1301,6 +1334,10 @@ pub struct CredentialSummary {
 pub struct CredentialList {
     pub credentials: Vec<CredentialSummary>,
     pub total: u32,
+    /// What is not in the list, for a human to read: passkeys that cannot be opened, and stores that
+    /// cannot be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1738,6 +1775,9 @@ impl Validate for PrincipalRequest {
                         MAX_CDP_TIMEOUT_MS
                     ));
                 }
+            }
+            Self::BrowserCookies { url } => {
+                check_str(url, "browser_cookies: url", MAX_START_URL_LEN, &mut errors);
             }
             Self::RequestAccess {
                 rp_id,
@@ -2213,12 +2253,6 @@ mod tests {
     }
 
     #[test]
-    fn version_current() {
-        assert_eq!(CURRENT_VERSION.major, 1);
-        assert_eq!(CURRENT_VERSION.minor, 6);
-    }
-
-    #[test]
     fn version_negotiate_exact() {
         let negotiated = ProtocolVersion::negotiate(CURRENT_VERSION).unwrap();
         assert_eq!(negotiated, CURRENT_VERSION);
@@ -2233,7 +2267,7 @@ mod tests {
 
     #[test]
     fn version_negotiate_higher_minor_clamped() {
-        let offer = ProtocolVersion::new(1, 6);
+        let offer = ProtocolVersion::new(CURRENT_VERSION.major, CURRENT_VERSION.minor + 1);
         let negotiated = ProtocolVersion::negotiate(offer).unwrap();
         assert_eq!(negotiated, CURRENT_VERSION);
     }
@@ -2255,7 +2289,6 @@ mod tests {
 
     #[test]
     fn version_display() {
-        assert_eq!(CURRENT_VERSION.to_string(), "1.6");
         assert_eq!(ProtocolVersion::new(2, 3).to_string(), "2.3");
     }
 
@@ -2515,6 +2548,7 @@ mod tests {
                 created_at: Some(1700000000),
             }],
             total: 1,
+            problems: Vec::new(),
         };
         let frame = ResponseFrame::Admin(AdminResponseFrame::ok(
             3,
@@ -3051,7 +3085,16 @@ mod tests {
         let list = CredentialList {
             credentials: vec![],
             total: 0,
+            problems: Vec::new(),
         };
+        assert_eq!(json_roundtrip(&list), list);
+        // A client that does not know the field reads a list without problems.
+        assert_eq!(
+            serde_json::to_string(&list).unwrap(),
+            r#"{"credentials":[],"total":0}"#
+        );
+        let problems = vec!["profile 'work': its passkey store cannot be read".to_string()];
+        let list = CredentialList { problems, ..list };
         assert_eq!(json_roundtrip(&list), list);
     }
 
@@ -3075,6 +3118,7 @@ mod tests {
                 },
             ],
             total: 2,
+            problems: Vec::new(),
         };
         assert_eq!(json_roundtrip(&list), list);
     }
@@ -3615,6 +3659,44 @@ mod tests {
         assert!(json.contains("cdp_endpoint"));
         let decoded: BrowserLaunchedResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn browser_cookies_round_trip_and_keep_their_values_out_of_logs() {
+        let request = PrincipalRequest::BrowserCookies {
+            url: "https://example.org/".into(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            json,
+            r#"{"browser_cookies":{"url":"https://example.org/"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<PrincipalRequest>(&json).unwrap(),
+            request
+        );
+        assert!(request.validate().is_ok());
+        for url in ["", &"x".repeat(MAX_START_URL_LEN + 1)] {
+            let request = PrincipalRequest::BrowserCookies { url: url.into() };
+            assert!(request.validate().is_err());
+        }
+
+        let response = PrincipalResponse::BrowserCookies {
+            cookies: vec![BrowserCookie {
+                name: "sid".into(),
+                value: "secret".into(),
+            }],
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PrincipalResponse>(&json).unwrap(),
+            response
+        );
+        let printed = format!("{response:?}");
+        assert!(
+            printed.contains("sid") && !printed.contains("secret"),
+            "{printed}"
+        );
     }
 
     #[test]

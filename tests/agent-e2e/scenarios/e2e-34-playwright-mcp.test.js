@@ -10,9 +10,8 @@ const profiles = { agent: { mode: 'same-user', rules: [{ rp: 'rp-a.test', authen
 // Catalogue E2E-34: Playwright MCP through `passless agent mcp playwright`: navigate, log in with a passkey. The adapter runs
 // `npx --yes @playwright/mcp --cdp-endpoint <bootstrap>` with `PLAYWRIGHT_MCP_CDP_HEADERS='Authorization: Bearer ...'` in its environment; the bootstrap starts the
 // managed browser lazily, on the first discovery request, which @playwright/mcp makes at its first browser tool call.
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-34', title: 'Playwright MCP via `agent mcp playwright`: navigate and log in with a passkey', ci: true }, async ctx => {
-  const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
+scenario({ id: 'E2E-34', exposeModes: ['port', 'pipe'], relay: true, title: 'Playwright MCP via `agent mcp playwright`: navigate and log in with a passkey', ci: true }, async ctx => {
+  const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' }, b: { host: 'rp-b.test' } }, profiles });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');
 
@@ -35,6 +34,22 @@ scenario({ id: 'E2E-34', title: 'Playwright MCP via `agent mcp playwright`: navi
   await assertAgentAllowed(stack, { rpId: 'rp-a.test', n: 2 });
   assertNoNotification(stack);
 
+  // Its other targets answer too: a worker, a service worker and an iframe of another site, which is a target of its own.
+  const code = `async page => {
+    const frame = ${JSON.stringify(`${stack.rp.b.origin}/probe`)};
+    const [worker] = await Promise.all([page.waitForEvent('worker'), page.evaluate(async frame => {
+      window.worker = new Worker(URL.createObjectURL(new Blob(["self.answer = 'worker'"])));
+      const f = document.createElement('iframe'); f.src = frame;
+      await Promise.all([new Promise(r => { f.onload = r; document.body.append(f); }), navigator.serviceWorker.register('/service-worker.js')]);
+    }, frame)]);
+    const ours = () => page.context().serviceWorkers().find(w => w.url().endsWith('/service-worker.js'));
+    for (let i = 0; i < 50 && !ours(); i++) await page.waitForTimeout(100);
+    return [await worker.evaluate(() => self.answer), await ours().evaluate(() => self.answer),
+      await page.frames().find(f => f.url() === frame).evaluate(() => location.origin)].join(' ');
+  }`;
+  const others = await mcp.client.callTool('browser_run_code_unsafe', { code });
+  assert.ok(toolText(others).includes(`worker service_worker ${stack.rp.b.origin}`), toolText(others));
+
   // The adapter's command line: package, endpoint and bearer header (the bearer arrives in `PLAYWRIGHT_MCP_CDP_HEADERS`, redacted by the shim).
   const calls = mcp.npxCalls();
   assert.equal(calls.length, 1, JSON.stringify(calls));
@@ -51,8 +66,7 @@ scenario({ id: 'E2E-34', title: 'Playwright MCP via `agent mcp playwright`: navi
 // Catalogue E2E-35: Playwright MCP with `--isolated`: the MCP server creates a browser context of its own
 // (Target.createBrowserContext), which is off the record to the extension; it is intercepted only because the launcher
 // seeded incognito access for it (plan D4).
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-35', title: 'Playwright MCP with --isolated: the CDP-created context is intercepted', ci: true }, async ctx => {
+scenario({ id: 'E2E-35', exposeModes: ['port', 'pipe'], relay: true, title: 'Playwright MCP with --isolated: the CDP-created context is intercepted', ci: true }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');
@@ -67,7 +81,8 @@ scenario({ id: 'E2E-35', title: 'Playwright MCP with --isolated: the CDP-created
   await assertAgentAllowed(stack, { rpId: 'rp-a.test', n: 1 });
   assertNoNotification(stack);
 
-  // The page is not in the default context: the browser has a CDP-created one.
+  // The page is not in the default context: the browser has a CDP-created one. (In pipe mode only the relay's client could ask.)
+  if (stack.exposeOf('agent') === 'pipe') return;
   const b = await stack.launch('agent'); // the admin launch returns the live lease
   const cdp = await b.browser.newBrowserCDPSession();
   const { browserContextIds } = await cdp.send('Target.getBrowserContexts');
@@ -79,8 +94,7 @@ scenario({ id: 'E2E-35', title: 'Playwright MCP with --isolated: the CDP-created
 // P10b review L3: the default npx resolution, as a real MCP client configuration runs it: no `--npx`, `npx` found on the
 // client's PATH (here a symlink to the harness shim in a directory of its own), and that directory forwarded first into
 // the principal session's PATH, whose daemon environment need not have it (an nvm-installed node).
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-34/default-npx', title: 'Playwright MCP without --npx: npx from PATH, its directory forwarded', ci: true }, async ctx => {
+scenario({ id: 'E2E-34/default-npx', exposeModes: ['port', 'pipe'], relay: true, title: 'Playwright MCP without --npx: npx from PATH, its directory forwarded', ci: true }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const rp = stack.rp.a;
   await stack.seedHuman(rp, 'alice');

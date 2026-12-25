@@ -25,7 +25,7 @@ use passless_core::config::BackendConfig;
 
 use super::granted_rules::{ProfileGrants, wildcard_registration_count};
 
-use crate::storage::index::load_credential_paths;
+use crate::storage::index::{CredentialIndexes, load_credential_paths};
 
 /// What the profile's credential store holds, as far as the path index tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +49,8 @@ impl StoreView {
 
     /// The view of a credential directory with files of `extension`, read from file names alone.
     pub fn from_directory(dir: &Path, extension: &str) -> Self {
-        match load_credential_paths(dir, extension) {
+        let indexes = load_credential_paths(dir, extension).and_then(CredentialIndexes::all_listed);
+        match indexes {
             Ok(indexes) => Self::from_indexed(indexes.credentials()),
             Err(e) => Self::Unknown(format!("cannot list {}: {e}", dir.display())),
         }
