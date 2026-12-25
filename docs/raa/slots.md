@@ -1,9 +1,9 @@
 # Browser slots
 
-**In development: no session runs in a slot yet.** The setting `agents.launcher_socket` does not change this: with it the
-daemon only listens for launchers and keeps a list of the free slots. The launcher is in the repository, but not in the
-image. This page is for people who work on RAA or review it. What there is today, and its limits, is in the
-[architecture](architecture.md) and in [security](security.md).
+**In development, not for use yet.** By default no session runs in a slot. With the setting `agents.launcher_socket` the
+browsers of sessions do. Their MCP servers still run next to the daemon, and nothing limits a browser's network yet. The
+launcher is in the repository, but not in the image. This page is for people who work on RAA or review it. What there is
+today, and its limits, is in the [architecture](architecture.md) and in [security](security.md).
 
 Today the browsers, the gateway and the daemon are processes of one container with one user. A page that takes over its
 browser, sandbox included, has everything in that container. With slots it has its own session and nothing else. The
