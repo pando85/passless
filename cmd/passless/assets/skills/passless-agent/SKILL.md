@@ -42,9 +42,12 @@ sign-in page. It opens the page and says what became of the passkey request:
 - `passkey_used`: check on the page that you are signed in. The site may still have refused.
 - `no_passkey_request`: you may be signed in already. If not, press the site's sign-in button with the browser tools, then
   call the tool again with `open` set to `false`.
+- `other_site`: the page asked for the passkey of another domain, for example without `www`. If you are not signed in,
+  call the tool again with that domain as `site`.
 - `waiting_for_approval`: tell the user that a request for the site is waiting, leave the page open, and call it again
   with `open` set to `false`.
-- `policy_denied`: stop, and tell the user the site and the `reason`.
+- `policy_denied`: stop, and tell the user the site and the `reason`. Only if `passless_list_sites` has the site under
+  another name, try that one.
 - `failed`: look at the page and the `reason` before you try again.
 
 ## Asking before you navigate

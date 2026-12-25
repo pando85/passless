@@ -269,7 +269,8 @@ sequenceDiagram
 
 - **It says what the rules allow, not where there is a passkey.** Otherwise a profile with a `*` rule would show an agent at
   which sites its user has accounts.
-- **It is about the session's own profile.** The call has no argument that could name another one.
+- **It is about the session's own profile.** The call has no argument that could name another one. Everybody who shares the
+  profile sees what was approved for it.
 - `other_sites` says what `*` means for all sites that are not listed. For a user of the Helm chart without rules it is
   `allowed`: every site works where they have a passkey.
 - A `request` rule counts as `not_allowed` in the container, where nobody can be asked.
@@ -295,7 +296,7 @@ sequenceDiagram
         D-->>W: policy_denied, reason
     else
         W->>B: open the page
-        B-->>W: text of the page, dropped
+        B-->>W: text of the page, not passed on
         B->>D: the page asks for a passkey: rules, audit, signature
         loop until there is a result, or time is up
             W->>D: result for this site?
@@ -307,6 +308,8 @@ sequenceDiagram
 
 - **Which requests count:** of this session's browser, for exactly this site, from a page of the site itself, and begun after
   the call. A page or frame of another site cannot make a result, nor hide one.
+- **`site` is the passkey's domain.** `www.github.com` asks for the passkey of `github.com`: the answer is then `other_site`, with
+  the name to use.
 - **`passkey_used` is not "signed in".** The daemon knows that it signed. Whether the site accepted it is on the page, and the
   answer says so.
 - **It presses no button.** If the page waits for a click, the answer is `no_passkey_request`. The agent clicks and calls again

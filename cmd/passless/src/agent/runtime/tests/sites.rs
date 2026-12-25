@@ -175,6 +175,18 @@ fn a_refused_sign_in_is_recorded_with_the_limit_of_a_ceremony() {
     assert_eq!(ask("rp.test"), (SignInState::NoRequest, None));
     assert_eq!(runtime.sign_ins.take(&session, "rp.test"), Some(None));
 
+    // The page asks for another RP ID: the agent learns that, and the name only if it is related.
+    for (asked, named) in [("no.test", None), ("www.rp.test", Some("www.rp.test"))] {
+        assert!(runtime.sign_ins.begin(&session, asked).is_none());
+        let Ok(PrincipalResponse::SignIn(status)) = runtime.sign_in_result(&session, "rp.test")
+        else {
+            panic!("no status");
+        };
+        assert_eq!(status.state, SignInState::OtherSite);
+        assert_eq!(status.asked_site.as_deref(), named);
+        assert_eq!(status.reason, None);
+    }
+
     let records = read_audit_events(&dir.join("audit"));
     let of = |rp_id: &str| {
         let denied =

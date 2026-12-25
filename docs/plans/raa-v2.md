@@ -366,7 +366,7 @@ socket: a check that cannot fail proves nothing.
 - **`passless_list_sites`** (done): the sites where the principal's profile may sign in, from the rules in force and what a
   person approved, and what holds for all others under `*`.
 - **`passless_sign_in(site)`** (done): opens the page, waits for its passkey request, and returns `passkey_used`,
-  `policy_denied` (with the reason the daemon audited), `failed` or what else happened. It does not say "signed in": only
+  `policy_denied` (with the reason the daemon audited), `failed` or what else happened, such as `other_site`. It does not say "signed in": only
   the site knows that. It does not press buttons.
 - **Browser sessions owned by the principal**, not by the connection: an agent that reconnects within the
   idle limit gets its browser back. The 2026-07-28 MCP revision gives this through a handle that stays in

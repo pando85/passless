@@ -275,7 +275,9 @@ With `--with-site-tools`, `agent mcp playwright` and `agent mcp chrome-devtools`
   `request` rule is `not_allowed`, unless a person approved it before.
 - `other_sites` says what the `*` rule means for all other sites; without one it is `not_allowed`. `localhost` is never part of `*`.
 - It says what the rules allow, not where you have a passkey or an account. It names the sites of the caller's own profile
-  only.
+  only, with those in its `deny` rules.
+- Everybody who shares a profile sees the sites that were approved for it, whoever's agent asked. Give people who should not see
+  that of each other a profile each.
 - A long list is cut, the sites in `not_allowed` first. Then `more_exist` is `true` and the note says that a site that is
   missing may have a rule too.
 
@@ -284,7 +286,8 @@ With `--with-site-tools`, `agent mcp playwright` and `agent mcp chrome-devtools`
 A page that gets no passkey does not say why. `passless_sign_in` opens the page and tells the agent what the daemon did with the
 page's request. It takes:
 
-- `site` (required): the site's domain, its RP ID, such as `github.com`;
+- `site` (required): the domain that the passkey is for, the RP ID, such as `github.com`. It is often the one without `www`. A name
+  with other letters than ASCII is given in its `xn--` form;
 - `url`: the sign-in page, `https`, on the site or a subdomain. Default: `https://<site>/`. Playwright opens it in the current
   tab, chrome-devtools-mcp in a new one;
 - `open`: `false` opens nothing and only waits for the result. Use it after a call without it, for the same site.
@@ -294,22 +297,37 @@ The result is one text item with `site`, `state`, a `message` that says what to 
 | `state` | Meaning |
 | --- | --- |
 | `passkey_used` | The daemon signed. The site may still refuse the sign-in, so the agent has to look at the page |
-| `policy_denied` | The rules, a limit or a person refused it. `reason` is the one in the [audit log](audit.md) |
-| `failed` | Another error: `reason` is `navigation_failed`, or the one in the audit log, such as `aborted` |
+| `policy_denied` | The rules, a limit or a person refused it, for exactly this name. `reason` has the name it has in the [audit log](audit.md) |
+| `failed` | Another error. `reason` is `navigation_failed`, a reason of the audit log such as `aborted`, or `internal_failure` for errors without one |
 | `waiting_for_approval` | Your answer to a prompt is missing. Call again with `open = false` |
 | `in_progress` | The daemon has not finished. Call again with `open = false` |
-| `no_passkey_request` | The page did not ask: the agent is signed in already, or has to press a button. It does that with the other tools, then calls again with `open = false` |
+| `other_site` | There was a request, but for the passkey of another domain. `asked_site` names it if one is a subdomain of the other |
+| `no_passkey_request` | The daemon saw no request for exactly this site that counts. The agent may be signed in already, or has to press a button. It does that with the other tools, then calls again with `open = false` |
 
+- **`site` has to be exact.** `https://www.github.com/` asks for the passkey of `github.com`. With `site = www.github.com` the answer is
+  `other_site` with `asked_site = github.com`, and the agent calls again with that. If only `github.com` has a rule, the answer is
+  `policy_denied` before a page is opened, and its message says to look for another name in `passless_list_sites`.
+- **What does not count as a request:** a repeated one, which gets the first one's outcome, and one that the daemon refused before
+  it looked at the rules, for example because the session had ended or too many were running.
 - **It is no other way in.** The page asks for the passkey as always, with the same rules, prompts, limits and audit records. The
   tool presses no button.
 - **A page cannot forge the result.** Only what the daemon did counts, for exactly this site, in this session's browser, after the
-  call with `open`. A page or frame of another site changes nothing, and no text of a page is in the answer. Two tabs of the same
-  site are not told apart: the newest request decides. Each result is given once.
+  call with `open`. A page of another site can at most turn `no_passkey_request` into `other_site`, and no text of a page is in the
+  answer.
+- **Two tabs of the same site are not told apart:** the newest request decides, also one of a subdomain that uses the same passkeys.
+  With chrome-devtools-mcp each call opens a new tab, and the old ones stay open until the agent closes them.
+- **It can show that there is no passkey for a site.** `reason` is then `credential_not_match` or `allow_credentials_mismatch`. The
+  site has to ask for one first, and the rules have to let the agent sign in there: a refusal or a prompt comes before the
+  passkeys are read. Each try is in the audit log.
 - A site that the rules refuse is not opened. The refusal is recorded as `policy.deny`, like that of a page, with the same limit
-  on repeated records.
-- It waits up to 60 seconds for the page, then 10 seconds for a request and 30 seconds in all for its result. One call at a time:
-  a second one gets `busy`.
+  on repeated records. A call with a wrong argument, or refused as `forbidden`, is not recorded.
+- **It answers within about 45 seconds:** up to 35 for the page, and 10 for a request. If a person has not decided by then, the answer
+  is `waiting_for_approval`, and the next call gets the result. Each result is given once, so the time limit of the MCP client for a
+  tool call has to be longer. Many clients wait 60 seconds.
+- One call at a time: a second one gets `busy`.
 - With `browser_scope = "profile"` it is refused (`forbidden`), because the browser belongs to several sessions.
+- An answer of the MCP server over 4 MiB, for example for a page with a huge title, is not inspected. It passes to the client with an
+  ID that the client never used, and `passless_sign_in` says `navigation_failed` or what the daemon did.
 
 ### Reading signed-in pages
 

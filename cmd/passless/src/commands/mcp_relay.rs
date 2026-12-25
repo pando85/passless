@@ -12,7 +12,7 @@
 //!   client's own `id` and never forwarded.
 //!
 //! The relay's only requests of its own open a page for `passless_sign_in` ([`OwnCalls`]). Their IDs are random, and
-//! their answers go to nobody. `notifications/tools/list_changed` simply passes through (the client's re-list gets the tool
+//! their answers go to nobody, unless one is over [`MAX_INSPECTED_LINE`]. `notifications/tools/list_changed` simply passes through (the client's re-list gets the tool
 //! again). A line that does not parse as JSON is forwarded unchanged; so is one over
 //! [`MAX_INSPECTED_LINE`], streamed without being held and never inspected. A batch (a JSON array)
 //! is forwarded unchanged: MCP stopped sending them.
@@ -708,8 +708,9 @@ impl<W: Write> SharedOut<W> {
     }
 }
 
-/// The relay's own calls to the server's tools, on behalf of the [`SiteTools`]. The client learns nothing
-/// about them: their answers, which hold text of a page, end here.
+/// The relay's own calls to the server's tools, on behalf of the [`SiteTools`]. Their answers, which hold text
+/// of a page, end here. The exception is one over [`MAX_INSPECTED_LINE`], which passes to the client like every
+/// such line. It has an ID that the client never used, and the call here counts as not answered.
 struct OwnCalls<W> {
     server_in: SharedOut<W>,
     /// By ID.
@@ -1023,6 +1024,7 @@ mod tests {
                 rp_id: "a.test".to_string(),
                 state,
                 reason: None,
+                asked_site: None,
             }))
         }
     }
