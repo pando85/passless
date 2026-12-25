@@ -132,6 +132,8 @@ fn serve(launcher: &Launcher, uid: u32, at_start: AtStart, started: &Mutex<Vec<T
                 if std::mem::take(&mut runs) {
                     launcher.say(killed.clone(), &[]);
                 }
+                // As a real one, it takes a moment.
+                std::thread::sleep(Duration::from_millis(100));
                 launcher.say(FromSlot::Clean, &[]);
             }
             Some((other, _)) => panic!("{other:?}"),

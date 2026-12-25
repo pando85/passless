@@ -1855,6 +1855,14 @@ fn a_hello_from_the_same_uid_is_accepted_through_so_peercred() {
     server.connect().hello(&token);
 }
 
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !is_so() {
+        assert!(Instant::now() < deadline, "waited too long until {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn the_socket_of_a_slot_is_for_its_own_browser() {
     const SLOT: u32 = 70011;
@@ -1894,10 +1902,18 @@ fn the_socket_of_a_slot_is_for_its_own_browser() {
     let mut one_more = Client::connect(&path);
     assert_eq!(one_more.next().unwrap()["code"], "busy");
     server.connect().hello(&foreign);
+    // Each that ends makes room for another.
     drop(held);
+    until("only the first is left", || {
+        served.0.open_connections.load(Ordering::SeqCst) == 1
+    });
+    Client::connect(&path).hello(&own);
 
-    // Nobody new, once the browser is gone.
+    // Nobody new, once the browser is gone, and no thread or descriptor stays behind.
+    let socket = Arc::downgrade(&served.0);
     drop(served);
+    drop(client);
+    until("the socket is closed", || socket.strong_count() == 0);
     let mut late = UnixStream::connect(&path);
     if let Ok(late) = &mut late {
         late.set_read_timeout(Some(READ_TIMEOUT)).unwrap();

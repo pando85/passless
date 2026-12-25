@@ -262,3 +262,61 @@ fn environment() -> Vec<(String, String)> {
         .chain(passed)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::agent::slots::tests::daemon;
+
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    fn browser(slot: &Arc<Slot>, events: Receiver<SlotEvent>) -> SlotBrowser {
+        SlotBrowser {
+            slot: slot.clone(),
+            events,
+            sign_socket: None,
+            ended: None,
+            over_limit: false,
+        }
+    }
+
+    #[test]
+    fn a_browser_that_the_daemon_ends_did_not_crash() {
+        let daemon = daemon();
+        let _launcher = daemon.slot(10011);
+        let (slot, events) = daemon.pool.take().unwrap();
+        let slot = Arc::new(slot);
+        let killed = || {
+            SlotEvent::Exited(Exit {
+                part: Part::Browser,
+                code: None,
+                signal: Some(9),
+            })
+        };
+
+        let (slot_says, heard) = channel();
+        let mut crashed = browser(&slot, heard);
+        assert!(crashed.is_running() && crashed.exit().is_none());
+        slot_says.send(killed()).unwrap();
+        assert_eq!(crashed.exit().unwrap().text, "signal 9");
+
+        let (slot_says, heard) = channel();
+        let mut too_large = browser(&slot, heard);
+        slot_says.send(SlotEvent::OverLimit).unwrap();
+        slot_says.send(killed()).unwrap();
+        assert!(!too_large.is_running());
+        assert!(too_large.exit().is_none());
+
+        // The daemon stops, and closes the connection to the slot.
+        let mut last = browser(&slot, events);
+        daemon.pool.stop();
+        let started = Instant::now();
+        while last.is_running() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(last.exit().is_none());
+    }
+}

@@ -24,8 +24,8 @@ const AGENT: u32 = 1234;
 const OWN_DEVICE: u64 = 7;
 
 /// A daemon that sees every connection as one of the user that the test says.
-struct Daemon {
-    pool: SlotPool,
+pub(crate) struct Daemon {
+    pub(crate) pool: SlotPool,
     path: PathBuf,
     peer: Arc<AtomicU32>,
     _dir: TempDir,
@@ -48,7 +48,7 @@ fn options(peer: &Arc<AtomicU32>) -> Options {
     }
 }
 
-fn daemon() -> Daemon {
+pub(crate) fn daemon() -> Daemon {
     daemon_with(|_| {})
 }
 
@@ -78,7 +78,7 @@ impl Daemon {
         (launcher, first)
     }
 
-    fn slot(&self, uid: u32) -> Launcher {
+    pub(crate) fn slot(&self, uid: u32) -> Launcher {
         let (launcher, first) = self.connect(uid);
         launcher.greet(first);
         self.wait_for(|table| {
