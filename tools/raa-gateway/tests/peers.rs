@@ -2,10 +2,13 @@
 //!
 //! As in `gateway.rs`, the fake server is this test binary itself, run by a small shell script.
 
+mod common;
+
+use common::write_script;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -178,8 +181,7 @@ fn write_fake_wrapper(dir: &Path) -> PathBuf {
          --nocapture --quiet --test-threads=1\n",
         exe.display()
     );
-    std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&script, &text);
     script
 }
 

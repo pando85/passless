@@ -1129,6 +1129,10 @@ enum Effect {
     Withdraw(PromptTicket),
 }
 
+/// See [`EscalationService::end_principal_session`].
+#[must_use]
+pub struct SessionEndEffects(Vec<Effect>);
+
 /// Record the account choice of an approved sign-in pre-request. A full store, or a newer choice
 /// for the same site, leaves it unrecorded; the requester's answer then says it is not in effect.
 fn record_approved_selection(pending: &PendingSelection) {
@@ -3453,6 +3457,13 @@ impl EscalationService {
     /// leave as an abort), its pre-approvals are dropped (`session_end`) and everything it asked
     /// is forgotten.
     pub fn principal_session_ended(&self, principal: &PrincipalSessionId) {
+        let ended = self.end_principal_session(principal);
+        self.finish_session_end(ended);
+    }
+
+    /// [`Self::principal_session_ended`] without its records and prompts, which may take a while:
+    /// they are left to [`Self::finish_session_end`].
+    pub fn end_principal_session(&self, principal: &PrincipalSessionId) -> SessionEndEffects {
         let now = self.clock.now();
         let epoch = self.epoch.current();
         let cooldown = self.cooldown();
@@ -3496,7 +3507,12 @@ impl EscalationService {
             }
             self.changed.notify_all();
         }
-        self.run(effects);
+        SessionEndEffects(effects)
+    }
+
+    /// Record what [`Self::end_principal_session`] did, and withdraw its prompts.
+    pub fn finish_session_end(&self, ended: SessionEndEffects) {
+        self.run(ended.0);
     }
 
     /// A browser lease of `principal` was revoked: its pre-approvals are dropped
@@ -3880,6 +3896,52 @@ pub(crate) mod test_support {
             assert!(lock_order::held_levels().is_empty());
             self.withdrawn.lock().unwrap().push(ticket.clone());
         }
+    }
+
+    /// Give `principal` a usable pre-approval, as an approved `register` pre-request does.
+    pub fn give_pre_approval(
+        service: &EscalationService,
+        profile: &ProfileId,
+        rp_id: &str,
+        principal: &PrincipalSessionId,
+    ) {
+        let expires_at = later(service.clock.now(), PRE_APPROVAL_TTL);
+        let approval = RegistrationApproval {
+            escalation_id: EscalationId::generate(),
+            profile: profile.clone(),
+            rp_id: rp_id.to_string(),
+            origin: None,
+            rule: PermittingRule::Exact,
+            session: WaiterSession::of_principal(principal),
+            source: RequestSource::PreRequest,
+            principal: Some(principal.clone()),
+            external_principal: None,
+            revoke_token: None,
+            reservation: None,
+        };
+        let token = PreApprovalToken {
+            approval,
+            principal: principal.clone(),
+            revocation_epoch: service.epoch.current(),
+            expires_at,
+        };
+        let key = EscalationKey {
+            profile: profile.clone(),
+            rp_id: rp_id.to_string(),
+            action: CeremonyAction::Register,
+            account: None,
+        };
+        let record = PreRequestRecord {
+            serial: 0,
+            waiter: None,
+            deadline: expires_at,
+            session_ends: expires_at,
+            settled_at: None,
+            status: PreStatus::Token(Box::new(token)),
+            on_approval: None,
+        };
+        let mut inner = service.lock();
+        inner.pre_requests.insert((principal.clone(), key), record);
     }
 
     /// Accepts no grant (the ceremony tests that never approve).
