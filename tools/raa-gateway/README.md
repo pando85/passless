@@ -93,8 +93,10 @@ users_of = "idp"     # whose `[[oidc.users]]` these tokens are for
 ```
 
 The audit log is rotated before it gets larger than `audit_max_bytes` (0, or at least 1 MiB): `audit.jsonl` becomes
-`audit.jsonl.1`, then `.2` and `.3`, and the oldest is deleted. The new file has the mode and group of the one before,
-0600 at first. If rotation fails, for example because the gateway may not write to the directory or another process
+`audit.jsonl.1`, then `.2` and `.3`, and the oldest is deleted. Before that, a line with the event `audit_deleted` says
+how many lines go (`null`: the file could not be read), from when, and which ten users or tokens had the most of them. In the file,
+`in_all` adds up all deletions so far, for up to 100 users: who is listed there stays. The new file has the mode and group of
+the one before, 0600 at first. If rotation fails, for example because the gateway may not write to the directory or another process
 holds the file's lock for a minute, it goes on in the same file, logs an error and tries again after ten minutes.
 A symbolic link or a device is not rotated. Set 0 if
 something else rotates the log. Lines on standard output do not depend on any of this.

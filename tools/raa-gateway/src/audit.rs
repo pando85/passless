@@ -2,17 +2,19 @@
 //! tool) and the outcome. Never the token, tool arguments or results. On request each line goes to
 //! standard output too, for a log collector ([`AuditStdout`]).
 
-use crate::logfile::LogFile;
+use crate::logfile::{self, LogFile};
 use crate::metrics::Metrics;
 use crate::refusals::{Key, Refusals, Suppressed, WINDOW};
 
-use std::io::Write;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use passless_core::audit_stdout::{AuditStdout, FLUSH_TIMEOUT, MAX_LINE, escaped_prefix};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Longest text of a client in a line on standard output that would be too long otherwise.
 const MAX_STDOUT_TEXT: usize = 400;
@@ -29,6 +31,8 @@ pub enum Event {
     Sync,
     /// A client was told to wait (HTTP 429) after repeated authentication failures.
     AuthBackoff,
+    /// The oldest file of this log is deleted, because newer lines need the space.
+    AuditDeleted,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +63,139 @@ pub struct Extra<'a> {
     /// This many events like this one were not written (see [`crate::refusals`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<u64>,
+    /// What the deleted file had.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<&'a Deleted>,
+}
+
+/// The lines of a file that is deleted: from when, and whose.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Deleted {
+    /// `None`: it could not be read.
+    lines: Option<u64>,
+    first_time: String,
+    last_time: String,
+    /// The users or tokens with the most lines, at most [`Self::MAX_USERS`].
+    users: Vec<UserLines>,
+    /// Lines of others, or of nobody.
+    other_lines: u64,
+    /// Only in the file: standard output has had the records themselves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_all: Option<DeletedInAll>,
+}
+
+/// Everything that was deleted so far. Each record takes it over from the one before, which is itself
+/// deleted later.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct DeletedInAll {
+    /// When a file was deleted first.
+    since: String,
+    lines: u64,
+    /// At most [`Self::MAX_USERS`]. Who is listed once stays, so that no later flood removes them.
+    users: Vec<UserLines>,
+    other_lines: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct UserLines {
+    token_id: String,
+    lines: u64,
+}
+
+impl Deleted {
+    /// So few that the record fits in one line of standard output.
+    const MAX_USERS: usize = 10;
+
+    /// The lines of `file`, added to what was deleted `before`.
+    fn read(file: impl BufRead, mut before: DeletedInAll) -> std::io::Result<Self> {
+        #[derive(Deserialize)]
+        struct Line {
+            time: String,
+            token_id: Option<String>,
+        }
+
+        let mut deleted = Self::default();
+        let mut lines = 0;
+        let mut users: BTreeMap<String, u64> = BTreeMap::new();
+        for line in file.split(b'\n') {
+            lines += 1;
+            let Ok(line) = serde_json::from_slice::<Line>(&line?) else {
+                continue;
+            };
+            if deleted.first_time.is_empty() {
+                deleted.first_time.clone_from(&line.time);
+            }
+            deleted.last_time = line.time;
+            if let Some(user) = line.token_id {
+                *users.entry(user).or_default() += 1;
+            }
+        }
+        let mut users: Vec<UserLines> = users
+            .into_iter()
+            .map(|(token_id, lines)| UserLines { token_id, lines })
+            .collect();
+        users.sort_by_key(|user| std::cmp::Reverse(user.lines));
+        before.add(lines, &users);
+        users.truncate(Self::MAX_USERS);
+        deleted.other_lines = lines - users.iter().map(|user| user.lines).sum::<u64>();
+        deleted.lines = Some(lines);
+        deleted.users = users;
+        deleted.in_all = Some(before);
+        Ok(deleted)
+    }
+}
+
+impl DeletedInAll {
+    const MAX_USERS: usize = 100;
+    /// A line about a deletion is among the last ones of the file that was rotated then. With this
+    /// much of the end it is there, although other processes may have written a little after it.
+    const END: u64 = 256 * 1024;
+
+    fn add(&mut self, lines: u64, users: &[UserLines]) {
+        self.lines += lines;
+        for user in users {
+            let known = self.users.iter_mut().find(|u| u.token_id == user.token_id);
+            match known {
+                Some(known) => known.lines += user.lines,
+                None if self.users.len() < Self::MAX_USERS => self.users.push(user.clone()),
+                None => {}
+            }
+        }
+        self.users.sort_by_key(|user| std::cmp::Reverse(user.lines));
+        self.other_lines = self.lines - self.users.iter().map(|user| user.lines).sum::<u64>();
+    }
+
+    /// What the newest line about a deletion says, or that this is the first one.
+    fn before(log: impl Iterator<Item = PathBuf>) -> Self {
+        #[derive(Deserialize)]
+        struct Line {
+            deleted: Before,
+        }
+        #[derive(Deserialize)]
+        struct Before {
+            in_all: DeletedInAll,
+        }
+
+        let newest = |path: PathBuf| {
+            let mut file = File::open(path).ok()?;
+            let size = file.metadata().ok()?.len();
+            file.seek(SeekFrom::Start(size.saturating_sub(Self::END)))
+                .ok()?;
+            let mut end = Vec::new();
+            file.take(Self::END).read_to_end(&mut end).ok()?;
+            end.rsplit(|byte| *byte == b'\n')
+                .find_map(|line| serde_json::from_slice::<Line>(line).ok())
+        };
+        log.filter(|path| path.is_file())
+            .find_map(newest)
+            .map_or_else(
+                || Self {
+                    since: rfc3339(SystemTime::now()),
+                    ..Self::default()
+                },
+                |line| line.deleted.in_all,
+            )
+    }
 }
 
 enum Sink {
@@ -242,18 +379,60 @@ impl Audit {
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         let result = match &mut *sink {
             Sink::Stderr => std::io::stderr().write_all(&line),
-            Sink::File(file) => file.append(&line),
+            Sink::File(file) => {
+                let path = file.path().to_path_buf();
+                file.append(&line, &mut |oldest| self.farewell(&path, oldest))
+            }
         };
         if let Err(e) = result {
             log::error!("cannot write the audit log: {e}");
         }
         drop(sink);
+        self.write_stdout(record);
+    }
+
+    fn write_stdout(&self, record: &Record<'_>) {
         if let Some(stdout) = &self.stdout {
             match stdout_line(stdout, record) {
                 Ok(line) => stdout.push(line, None),
                 Err(e) => log::error!("an audit record as a line: {e}"),
             }
         }
+    }
+
+    /// The line about the file that is deleted next, the oldest of the log at `path`. Reads the whole file:
+    /// a fraction of a second for 50 MiB, while other lines wait.
+    fn farewell(&self, path: &Path, oldest: &Path) -> Vec<u8> {
+        let before = DeletedInAll::before(logfile::files(path));
+        let deleted = File::open(oldest)
+            .and_then(|file| Deleted::read(BufReader::new(file), before.clone()))
+            .unwrap_or_else(|e| {
+                log::error!("cannot read {}, which is deleted: {e}", oldest.display());
+                Deleted {
+                    in_all: Some(before),
+                    ..Deleted::default()
+                }
+            });
+        let line = |deleted| Record {
+            time: rfc3339(SystemTime::now()),
+            event: Event::AuditDeleted,
+            token_id: None,
+            session_id: None,
+            method: None,
+            tool: None,
+            outcome: "size_limit",
+            extra: Extra {
+                deleted: Some(deleted),
+                ..Extra::default()
+            },
+        };
+        self.write_stdout(&line(&Deleted {
+            in_all: None,
+            ..deleted.clone()
+        }));
+        let mut line = serde_json::to_vec(&line(&deleted)).unwrap_or_default();
+        line.push(b'\n');
+        line
     }
 }
 
@@ -427,10 +606,11 @@ mod tests {
         }
         audit.finish();
         let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-        let tools: Vec<serde_json::Value> = text
+        let (deleted, others): (Vec<serde_json::Value>, Vec<serde_json::Value>) = text
             .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["tool"].clone())
-            .collect();
+            .map(|line| serde_json::from_str(line).unwrap())
+            .partition(|line: &serde_json::Value| line["event"] == "audit_deleted");
+        let tools: Vec<_> = others.iter().map(|line| line["tool"].clone()).collect();
         assert_eq!(
             tools,
             (0..100).map(|i| i.to_string()).collect::<Vec<String>>()
@@ -438,6 +618,102 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
         let file = std::fs::read_to_string(&path).unwrap();
         assert!(file.len() <= 1000 && file.contains("\"99\""), "{file}");
+
+        // Whatever is not in the files any more, a line says so, on standard output and in the files.
+        let kept: String = (0..=3)
+            .map(|number| match number {
+                0 => path.clone(),
+                _ => dir.path().join(format!("audit.jsonl.{number}")),
+            })
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        let gone: u64 = deleted
+            .iter()
+            .map(|line| line["deleted"]["lines"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            gone,
+            (others.len() + deleted.len() - kept.lines().count()) as u64
+        );
+        assert!(deleted.len() > 5);
+        assert_eq!(kept.matches("audit_deleted").count(), 3);
+        assert_eq!(deleted[0]["outcome"], "size_limit");
+        assert!(deleted[0]["deleted"].get("in_all").is_none());
+    }
+
+    #[test]
+    fn who_was_deleted_once_stays_in_the_newest_line_about_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = |user: &str| {
+            // Each time as after a restart.
+            let audit = Audit::file(&path).unwrap().with_max_bytes(1000);
+            audit.log(Event::Request, Some(user), None, None, None, "ok");
+        };
+        log("victim");
+        log("victim");
+        for at in 0..400 {
+            log(&format!("user{at}"));
+        }
+        let read = |path| std::fs::read_to_string(path).unwrap();
+        let kept: Vec<String> = logfile::files(&path).map(read).collect();
+        assert!(
+            !kept[1..]
+                .concat()
+                .contains("\"token_id\":\"victim\",\"session_id")
+        );
+        let newest = kept[1].lines().last().unwrap();
+        let newest: serde_json::Value = serde_json::from_str(newest).unwrap();
+        assert_eq!(newest["event"], "audit_deleted");
+        let all: DeletedInAll =
+            serde_json::from_value(newest["deleted"]["in_all"].clone()).unwrap();
+        assert_eq!(all.users[0].token_id, "victim");
+        assert_eq!(all.users[0].lines, 2);
+        assert_eq!(all.users.len(), DeletedInAll::MAX_USERS);
+        let listed: u64 = all.users.iter().map(|user| user.lines).sum();
+        assert_eq!(all.lines, listed + all.other_lines);
+        let written = kept.concat();
+        // All lines about users are there or counted, and so are those about deletions.
+        let here = |of: &str| written.lines().filter(|line| line.contains(of)).count() as u64;
+        assert!(all.lines >= 402 - here("\"request\""), "{all:?}");
+        assert!(all.since < newest["time"].as_str().unwrap().to_string());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_said_to_be_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Audit::stderr();
+        let missing = dir.path().join("audit.jsonl.3");
+        let line = audit.farewell(&dir.path().join("audit.jsonl"), &missing);
+        let line: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(line["deleted"]["lines"], serde_json::Value::Null);
+        assert_eq!(line["deleted"]["in_all"]["lines"], 0);
+    }
+
+    #[test]
+    fn a_deletion_names_who_wrote_the_most() {
+        let line =
+            |time: u32, user: &str| format!("{{\"time\":\"t{time}\",\"token_id\":{user}}}\n");
+        let mut text = line(1, "null") + "torn\n";
+        for user in 0..12 {
+            text += &line(2, &format!("\"user{user:02}\""));
+        }
+        text += &line(3, "\"user11\"").repeat(3);
+        text += &line(4, "\"user10\"");
+        let deleted = Deleted::read(text.as_bytes(), DeletedInAll::default()).unwrap();
+        assert_eq!(deleted.lines, Some(18));
+        assert_eq!(
+            (deleted.first_time.as_str(), deleted.last_time.as_str()),
+            ("t1", "t4")
+        );
+        let users: Vec<_> = deleted
+            .users
+            .iter()
+            .map(|user| (user.token_id.as_str(), user.lines))
+            .collect();
+        assert_eq!(users.len(), Deleted::MAX_USERS);
+        assert_eq!(users[..3], [("user11", 4), ("user10", 2), ("user00", 1)]);
+        assert_eq!(deleted.other_lines, 4);
     }
 
     #[test]

@@ -670,7 +670,7 @@ host or the cluster can read all that the container can.
 | Vault token | The daemon's memory, 15 minutes at most | Not | The daemon |
 | Cookies of websites | The browser's profile below `/run/passless`, in memory, until the session ends | Not | The browser and its MCP server. Firecrawl during a fetch. The agent has no tool to read them |
 | Audit of the gateway | `/data/gateway-audit.jsonl`, at most 200 MiB, then the oldest lines go | Not | Whoever has the volume. It names users, tools and results |
-| Audit of the daemon | `/data/agent-audit/`, never deleted | Not. Its records are chained, which shows damage and careless changes. Whoever controls the container can forge them: [collect them elsewhere](security.md#the-audit-on-standard-output) | Whoever has the volume. It names users and sites |
+| Audit of the daemon | `/data/agent-audit/`, at most 512 MiB, then the oldest records go | Not. Its records are chained, which shows damage and careless changes. Whoever controls the container can forge them: [collect them elsewhere](security.md#the-audit-on-standard-output) | Whoever has the volume. It names users and sites |
 | Both audits, collected | Standard output, if [turned on](security.md#the-audit-on-standard-output) | Not | Your log collector |
 | Metrics | Port 9090, if turned on | Not | Whoever reaches the port. They name nobody |
 

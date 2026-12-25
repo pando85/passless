@@ -171,6 +171,21 @@ tests:
     set: {audit.gatewayMaxBytes: 1073741824}
     asserts:
       - matchRegex: {path: 'data["gateway.toml"]', pattern: '\naudit_max_bytes = 1073741824\n'}
+  - it: Limits the daemon's audit log
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents\]\nenabled = true\naudit_path = .*\naudit_max_mib = 512\n'}
+  - it: Limits it also without the value, as after an upgrade with old ones
+    set: {audit.daemonMaxMib: null}
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\naudit_max_mib = 512\n'}
+  - it: Limits it at another size
+    set: {audit.daemonMaxMib: 2048}
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\naudit_max_mib = 2048\n'}
+  - it: Limits it not at all
+    set: {audit.daemonMaxMib: 0}
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\naudit_max_mib = 0\n'}
   - it: lists the private sites that agents may open
     set:
       gateway.allowPrivate: [10.20.0.0/16, wiki.corp.example]

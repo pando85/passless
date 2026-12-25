@@ -110,6 +110,18 @@ tests:
     set: {runSize: 2Gi}
     asserts:
       - contains: {path: spec.template.spec.volumes, content: {name: run, emptyDir: {medium: Memory, sizeLimit: 2Gi}}}
+  - it: Has no limits for the volumes on disk by default
+    template: templates/deployment.yaml
+    set: {persistence.enabled: false, persistence.keep: false}
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: data, emptyDir: {}}}
+      - contains: {path: spec.template.spec.volumes, content: {name: tmp, emptyDir: {}}}
+      - equal: {path: 'spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
+  - it: Takes a size for /data
+    template: templates/deployment.yaml
+    set: {persistence.enabled: false, persistence.keep: false, dataSize: 9Gi}
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: data, emptyDir: {sizeLimit: 9Gi}}}
   - it: Asks a lost DNS question again soon, and full names of services at once
     template: templates/deployment.yaml
     asserts:

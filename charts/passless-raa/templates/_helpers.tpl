@@ -377,6 +377,14 @@ Seconds until the pod is killed. With peers: the time to drain, and then at leas
 {{- end }}
 
 {{/*
+Limit of the daemon's audit log in MiB; 0: none. Not `default`, which takes 0 for no value.
+*/}}
+{{- define "passless-raa.auditMaxMib" -}}
+{{- $max := .Values.audit.daemonMaxMib -}}
+{{- if kindIs "invalid" $max -}}512{{- else -}}{{ int $max }}{{- end -}}
+{{- end -}}
+
+{{/*
 config.toml. A JSON string or array of strings is valid TOML. `toToml` is not used: it writes the
 integers of the values as floats, which Passless refuses.
 */}}
@@ -404,6 +412,7 @@ path = "/data/fido2"
 [agents]
 enabled = true
 audit_path = "/data/agent-audit"
+audit_max_mib = {{ include "passless-raa.auditMaxMib" . }}
 state_dir = "/data/agent-state"
 browser_path = "/usr/local/bin/chromium"
 browser_profile_mib = {{ int ($v.passless.browserProfileMib | default 128) }}

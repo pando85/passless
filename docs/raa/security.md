@@ -183,9 +183,9 @@ Two logs, both in the volume:
   tool. Failures carry the `client` address. Repeated refusals are counted instead of written, so that nobody
   fills the volume with them: `suppressed` says how many. At 50 MiB (`audit_max_bytes`) the file becomes
   `gateway-audit.jsonl.1`, and so on up to `.3`: four files, 200 MiB. A log that was larger before an upgrade
-  is kept until the third rotation after its own. Older lines are deleted. Requests that reach the browser's MCP
-  server are not limited, so whoever has a token can push out all older lines, their own and those of others, with
-  many of them. Turn on [standard output](#the-audit-on-standard-output) and collect it elsewhere to keep them.
+  is kept until the third rotation after its own. Older lines are deleted: first a line with the event `audit_deleted`
+  says how many go, from when, and which ten users or tokens had the most of them. Its `in_all` has the same for all
+  lines deleted so far, with up to 100 of them.
 
   Some answers to a user with a valid token leave no line: what the gateway is and its list of tools, for clients
   without sessions; 404 for a session that has ended, never existed or is
@@ -197,9 +197,28 @@ Two logs, both in the volume:
   browser lease and principal session ([audit](../agents/audit.md)). The gateway launches each
   session with the external principal `token:<token id>` (`oidc:<name>:<subject>` for [OIDC
   users](oidc.md)), and every record of that session carries
-  it as `external_principal` ([external principal](../agents/audit.md#external-principal)). It starts a new file
-  every 64 MiB and never deletes one, since the hash chain covers them all. When the volume is full, nothing is
-  signed any more: watch its free space.
+  it as `external_principal` ([external principal](../agents/audit.md#external-principal)). It takes 512 MiB at most
+  (`audit_max_mib`). Then the oldest 64 MiB are deleted, and a record in the same chain, `audit.delete`, says which records
+  went and [of which profiles](../agents/audit.md#deleting-old-records).
+
+```mermaid
+flowchart LR
+    u["A user or agent<br>with very many requests"] --> f["Audit files in /data<br>limited: the oldest go"]
+    f -->|"what goes, and whose it was"| r["audit_deleted, audit.delete"]
+    f -->|"each record, if turned on"| o["Standard output"] --> c["Your log collector<br>keeps everything"]
+    r --> o
+```
+
+**Only collected logs are safe from a user who floods them.** Requests are not limited for each user yet, so whoever has a
+token can push out all older records, their own and those of others. The newest record about a deletion still says how many were
+deleted of whom, since the first one, but the records are gone. Turn on [standard output](#the-audit-on-standard-output) and collect it elsewhere to keep them.
+
+**When the volume is full**, nothing is signed any more. The daemon first deletes its oldest file, also below its limit,
+and tries again. Still, watch the free space: both logs together can take 712 MiB. In Kubernetes without a volume of
+its own, `/data` is on the node's disk, and **both audit logs end with the pod**: collect them elsewhere then.
+
+**Users of one pod share its disk, memory and CPU.** A full disk of the node shows as `DiskPressure` on the node and as pods
+with the status `Evicted`, and the sessions of those pods are lost. Share a pod only between people who trust each other.
 
 So the token ID joins the two: what a client asked for in the gateway log, what it signed in the
 daemon log.

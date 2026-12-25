@@ -269,9 +269,12 @@ audit:
   ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-audit-on-standard-output
   stdout: false
   ## Bytes after which the gateway's audit log is rotated; it keeps three old files besides the current one, so
-  ## four times this on the volume. 0: never. The daemon's log is never deleted, and nothing is signed when the
-  ## volume is full.
+  ## four times this on the volume. 0: never.
   gatewayMaxBytes: 52428800
+  ## MiB that the daemon's audit log may take, 16 or more. Then the oldest records are deleted, and a record says which.
+  ## 0: no limit. Nothing is signed when the volume is full, so give `persistence.size` room for both logs and the passkeys.
+  ## A user with many requests can push out older records of others: only what `stdout` sends elsewhere is safe from that.
+  daemonMaxMib: 512
 
 ## Prometheus metrics, at /metrics on port 9090 of the pod: sessions, refused requests, durations. They name no
 ## user or site, and need no token, so the port has a Service of its own (<name>-metrics) that `service`,
@@ -339,6 +342,10 @@ shmSize: 256Mi
 ## sites. When it is full, browsers fail. What is
 ## used of it counts as memory of the pod, and it is never larger than the pod's memory limit.
 runSize: ""
+
+## Size of /data without `persistence`, for example 3Gi. Empty: no limit but those of `audit`. The kubelet ends a pod that
+## takes more, with the sessions of all users. So leave room: both logs take up to 712 MiB, an export as much again.
+dataSize: ""
 
 ## Memory that eight sessions take, with what the two volumes above hold: about 2.2 GiB with small pages, 4 GiB after two
 ## large sites in each, and 6.5 GiB after eight. The limit suggested here, for eight sessions, has room for full volumes too:
