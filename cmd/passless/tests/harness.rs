@@ -7,6 +7,11 @@
 //! - Managing temporary directories and cleanup
 //! - Waiting for the authenticator to be ready
 
+#[path = "swtpm/mod.rs"]
+mod swtpm;
+
+use swtpm::Swtpm;
+
 use soft_fido2::TransportList;
 
 use std::collections::HashMap;
@@ -264,7 +269,7 @@ impl BackendSetup for PassBackend {
 /// TPM backend setup (using swtpm)
 pub struct TpmBackend {
     temp_dir: TempDir,
-    swtpm_process: Option<Child>,
+    swtpm: Option<Swtpm>,
     device_bound: bool,
     vendor_id: Option<u16>,
     product_id: Option<u16>,
@@ -277,7 +282,7 @@ impl TpmBackend {
 
         Ok(Self {
             temp_dir,
-            swtpm_process: None,
+            swtpm: None,
             device_bound: false,
             vendor_id: None,
             product_id: None,
@@ -290,61 +295,20 @@ impl TpmBackend {
         backend.device_bound = true;
         Ok(backend)
     }
-
-    /// Start swtpm process
-    fn start_swtpm(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        // Start swtpm socket server
-        let child = Command::new("swtpm")
-            .arg("socket")
-            .arg("--tpm2")
-            .arg("--tpmstate")
-            .arg(format!("dir={}", self.temp_dir.path().display()))
-            .arg("--server")
-            .arg("type=tcp,port=2321")
-            .arg("--ctrl")
-            .arg("type=tcp,port=2322")
-            .arg("--flags")
-            .arg("not-need-init,startup-clear")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-
-        self.swtpm_process = Some(child);
-
-        // Wait for socket to be created
-        let start = std::time::Instant::now();
-        // Wait for TCP port 2321 to be open on 127.0.0.1
-        while std::net::TcpStream::connect("127.0.0.1:2321").is_err() {
-            // Check if the process is still alive
-            if let Some(ref mut process) = self.swtpm_process
-                && let Ok(Some(status)) = process.try_wait()
-            {
-                return Err(format!("swtpm exited early with status: {}", status).into());
-            }
-
-            if start.elapsed() > Duration::from_secs(5) {
-                return Err("Timeout waiting for swtpm socket".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-
-        Ok(())
-    }
 }
 
 impl BackendSetup for TpmBackend {
     fn setup(&mut self) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
         println!("🔧 Setting up TPM backend (swtpm)...");
 
-        self.start_swtpm()?;
+        let swtpm = Swtpm::new();
+        let tcti = swtpm.tcti();
+        self.swtpm = Some(swtpm);
         println!("   ✓ swtpm started");
 
         std::fs::create_dir_all(self.temp_dir.path().join("credentials"))?;
         let mut env = HashMap::new();
-        env.insert(
-            "PASSLESS_TPM_TCTI".to_string(),
-            "swtpm:host=localhost,port=2321".to_string(),
-        );
+        env.insert("PASSLESS_TPM_TCTI".to_string(), tcti);
         env.insert("PASSLESS_E2E_AUTO_ACCEPT_UV".to_string(), "1".to_string());
         env.insert(
             "PASSLESS_E2E_AUTO_ACCEPT_STORAGE".to_string(),
@@ -375,7 +339,7 @@ impl BackendSetup for TpmBackend {
             "--backend-type".to_string(),
             "tpm".to_string(),
             "--tpm-tcti".to_string(),
-            "swtpm:host=localhost,port=2321".to_string(),
+            self.swtpm.as_ref().expect("started by setup").tcti(),
             "--tpm-path".to_string(),
             self.temp_dir
                 .path()
@@ -392,9 +356,7 @@ impl BackendSetup for TpmBackend {
     }
 
     fn cleanup(&mut self) {
-        if let Some(mut process) = self.swtpm_process.take() {
-            let _ = process.kill();
-            let _ = process.wait();
+        if self.swtpm.take().is_some() {
             println!("   ✓ swtpm stopped");
         }
     }

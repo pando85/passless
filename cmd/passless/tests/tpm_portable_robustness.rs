@@ -6,120 +6,17 @@
 
 #![cfg(feature = "tpm")]
 
+mod swtpm;
+
+use swtpm::Swtpm;
+
 use passless_rs::storage::tpm::portable::{PortableParent, TpmCredentialKeyProvider};
 use passless_rs::storage::{CredentialStorage, TpmStorageAdapter};
 use passless_rs::util::atomic_write_in_dir;
 use soft_fido2::CredentialBackupState;
 use soft_fido2_ctap::key_provider::CredentialKeyProvider;
 
-use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-struct SwtpmInstance {
-    child: Child,
-    port: u16,
-    _dir: tempfile::TempDir,
-}
-
-impl SwtpmInstance {
-    fn new(port_pair: (u16, u16)) -> Self {
-        let (ctrl_port, server_port) = port_pair;
-        let dir = tempfile::tempdir().expect("create temp dir");
-
-        let flags = std::env::var("PASSLESS_TEST_SWTPM_FLAGS")
-            .unwrap_or_else(|_| "not-need-init,startup-clear".into());
-        let no_ctrl = std::env::var("PASSLESS_TEST_NO_CTRL").is_ok();
-        let use_unix = std::env::var("PASSLESS_TEST_UNIX_SOCKET").is_ok();
-
-        let mut cmd = Command::new("swtpm");
-        cmd.arg("socket")
-            .arg("--tpmstate")
-            .arg(format!("dir={}", dir.path().display()))
-            .arg("--tpm2");
-
-        if !no_ctrl {
-            cmd.arg("--ctrl")
-                .arg(format!("type=tcp,port={}", ctrl_port));
-        }
-
-        if use_unix {
-            let sock_path = dir.path().join("swtpm.sock");
-            cmd.arg("--server")
-                .arg(format!("type=unixio,path={}", sock_path.display()));
-        } else {
-            cmd.arg("--server")
-                .arg(format!("type=tcp,port={}", server_port));
-        }
-
-        if !flags.is_empty() {
-            cmd.arg("--flags").arg(&flags);
-        }
-
-        let pid_file = dir.path().join("swtpm.pid");
-        cmd.arg("--pid").arg(format!("file={}", pid_file.display()));
-
-        cmd.arg("--daemon");
-
-        let child = cmd.spawn().expect("spawn swtpm");
-
-        let mut ready = false;
-        for _ in 0..100 {
-            std::thread::sleep(Duration::from_millis(50));
-            if use_unix {
-                let sock_path = dir.path().join("swtpm.sock");
-                if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
-                    ready = true;
-                    break;
-                }
-            } else if std::net::TcpStream::connect(("127.0.0.1", server_port)).is_ok() {
-                ready = true;
-                break;
-            }
-        }
-
-        if !ready {
-            panic!("swtpm failed to start");
-        }
-
-        if !no_ctrl {
-            for _ in 0..50 {
-                std::thread::sleep(Duration::from_millis(50));
-                if std::net::TcpStream::connect(("127.0.0.1", ctrl_port)).is_ok() {
-                    break;
-                }
-            }
-        }
-
-        std::thread::sleep(Duration::from_millis(200));
-
-        Self {
-            child,
-            port: server_port,
-            _dir: dir,
-        }
-    }
-
-    fn tcti(&self) -> String {
-        let tcti_kind = std::env::var("PASSLESS_TEST_TCTI").unwrap_or_else(|_| "swtpm".into());
-        match tcti_kind.as_str() {
-            "mssim" => format!("mssim:host=127.0.0.1,port={}", self.port),
-            _ => format!("swtpm:host=127.0.0.1,port={}", self.port),
-        }
-    }
-}
-
-impl Drop for SwtpmInstance {
-    fn drop(&mut self) {
-        if let Ok(pid_str) = std::fs::read_to_string(self._dir.path().join("swtpm.pid"))
-            && let Ok(pid) = pid_str.trim().parse::<u32>()
-        {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn verify_signature(cose_pub: &[u8], message: &[u8], der_sig: &[u8]) {
     use p256::PublicKey;
@@ -167,7 +64,7 @@ fn count_transient_handles(tcti: &str) -> usize {
 fn test_5_2_concurrent_create_and_sign() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((24912, 24911));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
 
@@ -243,7 +140,7 @@ fn test_5_2_concurrent_create_and_sign() {
 fn test_5_3_transient_handle_leak() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((24922, 24921));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
 
@@ -371,7 +268,7 @@ fn test_5_4_atomic_write_power_loss_safety() {
 fn test_5_4_portable_credential_survives_failed_overwrite() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((24932, 24931));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
 
@@ -482,7 +379,7 @@ fn test_5_4_portable_credential_survives_failed_overwrite() {
 
 #[test]
 fn only_a_file_that_is_gone_is_a_credential_that_does_not_exist() {
-    let swtpm = SwtpmInstance::new((24942, 24941));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
     PortableParent::new(storage_dir.clone(), Some(swtpm.tcti()))

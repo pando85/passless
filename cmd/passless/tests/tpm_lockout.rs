@@ -3,6 +3,10 @@
 
 #![cfg(feature = "tpm")]
 
+mod swtpm;
+
+use swtpm::Swtpm;
+
 use passless_rs::pin_storage::PinStorage;
 use passless_rs::pin_storage::tpm::TpmPinStorage;
 use passless_rs::storage::{
@@ -19,51 +23,8 @@ use std::net::TcpStream;
 use std::ops::ControlFlow;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::time::Duration;
-
-use tss_esapi::Context;
-
-struct Swtpm {
-    child: Child,
-    port: u16,
-    _dir: tempfile::TempDir,
-}
 
 impl Swtpm {
-    /// The swtpm TCTI expects the control port to be `port + 1`.
-    fn new(port: u16) -> Self {
-        Self::start(port, tempfile::tempdir().expect("create temp dir"), &[])
-    }
-
-    fn start(port: u16, dir: tempfile::TempDir, args: &[&str]) -> Self {
-        let child = Command::new("swtpm")
-            .args(["socket", "--tpm2", "--tpmstate"])
-            .arg(format!("dir={}", dir.path().display()))
-            .args(["--ctrl", &format!("type=tcp,port={}", port + 1)])
-            .args(["--server", &format!("type=tcp,port={port}")])
-            .args(["--flags", "not-need-init,startup-clear"])
-            .args(args)
-            .spawn()
-            .expect("spawn swtpm");
-        let swtpm = Self {
-            child,
-            port,
-            _dir: dir,
-        };
-        for _ in 0..100 {
-            if Context::new(swtpm.tcti().parse().expect("parse TCTI")).is_ok() {
-                return swtpm;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("swtpm failed to start");
-    }
-
-    fn tcti(&self) -> String {
-        format!("swtpm:host=127.0.0.1,port={}", self.port)
-    }
-
     /// TPM2_DictionaryAttackParameters, authorized by the empty password of the lockout hierarchy.
     /// With `max_tries` 0 the TPM is in lockout, with another value it leaves it.
     fn set_max_tries(&self, max_tries: u8) {
@@ -89,13 +50,6 @@ impl Swtpm {
 
     fn pin_storage(&self, dir: &Path) -> TpmPinStorage {
         TpmPinStorage::new(dir.to_path_buf(), Some(self.tcti()))
-    }
-}
-
-impl Drop for Swtpm {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -156,7 +110,7 @@ fn readable(storage: &TpmStorageAdapter, pin_storage: &TpmPinStorage, dir: &Path
 /// A TPM and a store that v0.33.0 wrote, except for the passkey `ccdd` of v0.13.0.
 ///
 /// See `fixtures/tpm-v0.33.0/README.md`.
-fn store_of_v0_33_0(port: u16) -> (Swtpm, tempfile::TempDir) {
+fn store_of_v0_33_0() -> (Swtpm, tempfile::TempDir) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tpm-v0.33.0");
     let read = |name: &str| std::fs::read(fixture.join(name)).expect("read fixture");
 
@@ -175,12 +129,12 @@ fn store_of_v0_33_0(port: u16) -> (Swtpm, tempfile::TempDir) {
     ] {
         write_secure_file(store.path().join(name), &read(name)).expect("write old file");
     }
-    (Swtpm::start(port, state, &[]), store)
+    (Swtpm::start(state, &[]), store)
 }
 
 #[test]
 fn passkeys_and_pin_state_work_in_lockout() {
-    let swtpm = Swtpm::new(26111);
+    let swtpm = Swtpm::new();
     let dir = store_dir();
     let mut storage = swtpm.storage(dir.path());
     let pin_storage = swtpm.pin_storage(dir.path());
@@ -205,7 +159,7 @@ fn passkeys_and_pin_state_work_in_lockout() {
 
 #[test]
 fn stores_of_older_versions_stay_readable_and_are_sealed_again_when_written() {
-    let (swtpm, dir) = store_of_v0_33_0(26121);
+    let (swtpm, dir) = store_of_v0_33_0();
     let mut storage = swtpm.storage(dir.path());
     let pin_storage = swtpm.pin_storage(dir.path());
     assert_eq!(
@@ -244,7 +198,7 @@ fn stores_of_older_versions_stay_readable_and_are_sealed_again_when_written() {
 
 #[test]
 fn passkeys_sealed_without_aad_open_unless_they_were_changed() {
-    let (swtpm, dir) = store_of_v0_33_0(26141);
+    let (swtpm, dir) = store_of_v0_33_0();
     let storage = swtpm.storage(dir.path());
     let old = dir.path().join("example.com/ccdd.tpm");
     let read = storage
@@ -274,14 +228,14 @@ fn a_passkey_that_cannot_be_opened_does_not_hide_the_others() {
         id: vec![id; 4],
         ..credential()
     };
-    let other_tpm = Swtpm::new(26171);
+    let other_tpm = Swtpm::new();
     let other_dir = store_dir();
     let mut other = other_tpm.storage(other_dir.path());
     other.write_credential(&of(1)).expect("write passkey");
     let file = |dir: &Path| dir.join("example.com/01010101.tpm");
     let of_other_tpm = std::fs::read(file(other_dir.path())).expect("read file");
 
-    let swtpm = Swtpm::new(26181);
+    let swtpm = Swtpm::new();
     // The good one is read after it, or before.
     for good in [2, 0] {
         let dir = store_dir();
@@ -337,7 +291,7 @@ fn a_passkey_that_cannot_be_opened_does_not_hide_the_others() {
 /// A link to itself does not open, for root neither.
 #[test]
 fn a_site_that_can_be_listed_again_needs_no_restart() {
-    let swtpm = Swtpm::new(26191);
+    let swtpm = Swtpm::new();
     let dir = store_dir();
     let mut storage = swtpm.storage(dir.path());
     storage
@@ -367,7 +321,7 @@ fn a_site_that_can_be_listed_again_needs_no_restart() {
 /// one, and so does each access to PIN state.
 #[test]
 fn several_stores_work_on_one_tpm() {
-    let swtpm = Swtpm::new(26151);
+    let swtpm = Swtpm::new();
     let dirs = [store_dir(), store_dir(), store_dir()];
     let pin_storage = swtpm.pin_storage(dirs[0].path());
     let mut storages = vec![swtpm.storage(dirs[0].path()), swtpm.storage(dirs[1].path())];
@@ -391,7 +345,7 @@ fn several_stores_work_on_one_tpm() {
 fn a_tpm_without_p256_seals_under_the_rsa_key() {
     let profile = r#"profile={"Name":"custom:no-p256","Algorithms":"rsa,rsa-min-size=1024,tdes,tdes-min-size=128,sha1,hmac,aes,aes-min-size=128,mgf1,keyedhash,xor,sha256,sha384,sha512,null,rsassa,rsaes,rsapss,oaep,kdf2,kdf1-sp800-108,ecdsa,ecdh,kdf1-sp800-56a,ecc,ecc-min-size=384,ecc-nist,symcipher,cmac,ctr,ofb,cbc,cfb,ecb"}"#;
     let state = tempfile::tempdir().expect("create temp dir");
-    let swtpm = Swtpm::start(26161, state, &["--profile", profile]);
+    let swtpm = Swtpm::start(state, &["--profile", profile]);
     let dir = store_dir();
     let mut storage = swtpm.storage(dir.path());
     let pin_storage = swtpm.pin_storage(dir.path());
