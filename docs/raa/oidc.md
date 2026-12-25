@@ -580,14 +580,24 @@ from each refresh.
   token without the claim, none reaches the user's sessions, and these end after `idle_timeout` (15 minutes). The
   same happens when the new token matches a rule with another profile.
 
+In short, from when on somebody has no access, and gets no new browser either:
+
+| What you do | From when on |
+| --- | --- |
+| `profile disable`, below | At once. Until a restart |
+| Remove the profile from `config.toml`, then `passless agent-admin policy reload PROFILE` | At once, and it stays so ([policy reload](../agents/configuration.md#policy-reload)) |
+| Remove the user or the rule from `[[oidc]]`, or set `blocked` | When `raa-gateway` was restarted: it reads its file only then. With several gateways, when the last old one is gone |
+| Remove the scope, group or claim at the provider | With the first token that does not have it any more |
+| Only make the rules for sites tighter | They still get a browser, with the new rules |
+
 To end access at once, do not wait for the provider:
 
 ```bash
 docker compose exec raa passless agent-admin profile disable alice    # ends their sessions; until a restart
 ```
 
-This stops their agents, not their [sync](sync-server.md#when-a-user-leaves): their computers can still send passkeys, which nobody
-can use then. The next step ends both.
+This stops their agents, but not their [sync](sync-server.md#when-a-user-leaves): their computers can still send passkeys,
+which nobody can use then. Removing the profile, or the next step, ends both.
 
 To make it last, remove the subject from `[[oidc.users]]` and restart, which ends everyone's sessions. With
 passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) does it without a restart. If a rule may match

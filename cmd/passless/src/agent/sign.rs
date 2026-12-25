@@ -27,7 +27,7 @@ use super::escalation::{
 use super::granted_rules::{PermittingRule, RequestSource};
 use super::lock_order::{self, LockLevel, Tracked};
 use super::operation_audit::{AuditDeployment, AuditTarget, CeremonyAudit};
-use super::policy_engine::{PolicyRuntime, ProfilePins};
+use super::policy_engine::{PolicyRuntime, ProfilePins, epoch_holds};
 use super::register::{RegisterContext, RegisterHandler};
 use super::session::{
     AgentSession, CeremonyAction, CeremonyOutcome, CeremonyResult, ChallengeDigest, Claim,
@@ -806,17 +806,23 @@ impl SignContextRegistry {
         }
     }
 
-    /// Revoke every bearer whose session was created before `current_epoch` (a policy reload or a
-    /// revocation bumped it). In-flight requests of those bearers fail before key use because they
+    /// Revoke every bearer whose session was created under another revocation epoch than its
+    /// profile's now (a policy reload or a revocation bumped it). In-flight requests of those bearers fail before key use because they
     /// re-check the epoch; this also drops the entries so the bearers are refused up front, and
     /// remembers them so a late use is audited as `bearer_revoked`. The caller must terminate the
     /// returned leases: the bearers no longer guard them.
-    pub fn revoke_stale_sessions(&self, current_epoch: u64) -> StaleRevocation {
+    pub fn revoke_stale_sessions(&self, policy: &PolicyRuntime) -> StaleRevocation {
+        let stale = |session: &AgentSession| {
+            !epoch_holds(
+                session.revocation_epoch(),
+                policy.revocation_epoch(session.profile_id()),
+            )
+        };
         let stale_sign: Vec<(String, LeaseEntry)> = {
             let mut map = self.lock_entries();
             let keys: Vec<String> = map
                 .iter()
-                .filter(|(_, e)| e.context.session.revocation_epoch() != current_epoch)
+                .filter(|(_, e)| stale(&e.context.session))
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter()
@@ -833,7 +839,7 @@ impl SignContextRegistry {
         let stale_registration: Vec<(String, Option<String>)> = self
             .lock_registration_entries()
             .iter()
-            .filter(|(_, e)| e.context.session.revocation_epoch() != current_epoch)
+            .filter(|(_, e)| stale(&e.context.session))
             .map(|(k, e)| (k.clone(), e.lease_id.clone()))
             .collect();
         let mut revoked = revoked_signs;
@@ -1320,11 +1326,7 @@ impl Escalation<'_> {
         if let Some(timeout) = timeout {
             wait_deadline = wait_deadline.min(now + timeout);
         }
-        let still_valid = || {
-            self.session
-                .validity(self.policy_runtime.revocation_epoch(), Instant::now())
-                .is_ok()
-        };
+        let still_valid = || self.session.check(self.policy_runtime).is_ok();
         let escalation_id = waiter.escalation_id().clone();
         let outcome = waiter.wait(wait_deadline, cancelled, &still_valid, park);
         debug!("escalation {}: wait ended: {:?}", escalation_id, outcome);
@@ -1372,7 +1374,7 @@ impl Escalation<'_> {
             EscalationOutcome::Aborted => Err(aborted_error()),
             EscalationOutcome::SessionInvalid => Err(session_invalid_error(
                 self.session
-                    .validity(self.policy_runtime.revocation_epoch(), Instant::now())
+                    .check(self.policy_runtime)
                     .err()
                     .unwrap_or(SessionInvalid::Revoked),
             )),
@@ -1711,7 +1713,7 @@ impl SignHandler {
             ));
         }
         ctx.session
-            .validity(self.policy_runtime.revocation_epoch(), Instant::now())
+            .check(&self.policy_runtime)
             .map_err(|invalid| self.deny(target, session_invalid_error(invalid)))
     }
 
@@ -2127,7 +2129,7 @@ impl SignHandler {
         audit: bool,
     ) -> Result<(), ProtocolError> {
         ctx.session
-            .validity(self.policy_runtime.revocation_epoch(), Instant::now())
+            .check(&self.policy_runtime)
             .map_err(|invalid| self.deny(target, session_invalid_error(invalid)))?;
         if audit {
             self.record_policy_deny(target, PolicyDenyReason::ReplayServed);
@@ -2438,7 +2440,7 @@ impl SignHandler {
             return Err(self.deny(target, aborted_error()));
         }
         ctx.session
-            .validity(self.policy_runtime.revocation_epoch(), Instant::now())
+            .check(&self.policy_runtime)
             .map_err(|invalid| self.deny(target, session_invalid_error(invalid)))?;
         let matched =
             self.policy_runtime
@@ -2518,7 +2520,7 @@ impl SignHandler {
             owner.as_ref(),
             rp_id,
             Instant::now(),
-            self.policy_runtime.revocation_epoch(),
+            self.policy_runtime.revocation_epoch(&ctx.profile_id),
         )?;
         match rule {
             RuleIdentity::Exact(_) => Some(selection.credential_ref),
@@ -3144,10 +3146,12 @@ pub(crate) mod tests {
         let f = sign_handler_tests::TestFixture::new(true);
         let handler = Arc::new(f.make_handler());
         let profile = ProfileId::new("test-profile").unwrap();
+        let epoch = || f.policy_runtime.revocation_epoch(&profile);
         let mut stale_ctx = f.make_ctx();
-        stale_ctx.session = test_session_at(&profile, 1);
+        stale_ctx.session = test_session_at(&profile, epoch());
+        f.policy_runtime.bump_revocation_epoch(&profile);
         let mut current_ctx = f.make_ctx();
-        current_ctx.session = test_session_at(&profile, 2);
+        current_ctx.session = test_session_at(&profile, epoch());
         let stale = generate_bearer_token().unwrap();
         let current = generate_bearer_token().unwrap();
         for (token, ctx) in [(&stale, &stale_ctx), (&current, &current_ctx)] {
@@ -3158,7 +3162,7 @@ pub(crate) mod tests {
                 .bind_lease(token, format!("lease-{token}"))
                 .unwrap();
         }
-        let revoked = registry.revoke_stale_sessions(2);
+        let revoked = registry.revoke_stale_sessions(&f.policy_runtime);
         assert_eq!(revoked.revoked, 1);
         assert_eq!(revoked.lease_ids, vec![format!("lease-{stale}")]);
         assert!(registry.has_live_bearer_for_lease(&format!("lease-{current}")));
@@ -3589,7 +3593,7 @@ pub(crate) mod tests {
             profile_id: ProfileId,
             grant_id: passless_core::agent::GrantId,
             pub clock: Arc<MockClock>,
-            policy_runtime: Arc<PolicyRuntime>,
+            pub policy_runtime: Arc<PolicyRuntime>,
             storage: Arc<Mutex<Box<dyn CredentialStorage>>>,
             key_provider: Arc<RecordingKeyProvider>,
             audit_gate: Arc<AuditGate>,
@@ -3724,7 +3728,7 @@ pub(crate) mod tests {
                     active_grant_id: self.grant_id.clone(),
                     session: test_session_at(
                         &self.profile_id,
-                        self.policy_runtime.revocation_epoch(),
+                        self.policy_runtime.revocation_epoch(&self.profile_id),
                     ),
                 }
             }
@@ -3840,7 +3844,10 @@ pub(crate) mod tests {
                 lease_activation: None,
                 profile_id: f.profile_id.clone(),
                 active_grant_id: dynamic_grant(),
-                session: test_session_at(&f.profile_id, f.policy_runtime.revocation_epoch()),
+                session: test_session_at(
+                    &f.profile_id,
+                    f.policy_runtime.revocation_epoch(&f.profile_id),
+                ),
             };
             let result = f.make_handler().sign(&ctx, &req);
             assert!(result.is_ok(), "{result:?}");
@@ -4463,7 +4470,7 @@ pub(crate) mod tests {
                     active_grant_id: self.grant_id.clone(),
                     session: test_session_at(
                         &self.profile_id,
-                        self.policy_runtime.revocation_epoch(),
+                        self.policy_runtime.revocation_epoch(&self.profile_id),
                     ),
                 }
             }
@@ -5387,7 +5394,7 @@ pub(crate) mod tests {
                         approved_by_prompt,
                         selected_by: passless_core::agent::PrincipalSessionId::new(),
                         expires_at: now + lifetime,
-                        revocation_epoch: f.policy_runtime.revocation_epoch(),
+                        revocation_epoch: f.policy_runtime.revocation_epoch(&f.profile_id),
                         chosen_at: now,
                     },
                     now,
@@ -6275,7 +6282,7 @@ pub(crate) mod tests {
             ctx.session = AgentSession::new(super::super::super::session::SessionBinding {
                 profile_id: f.profile_id.clone(),
                 principal_digest: [9u8; 32],
-                revocation_epoch: f.policy_runtime.revocation_epoch(),
+                revocation_epoch: f.policy_runtime.revocation_epoch(&f.profile_id),
                 ttl: Duration::from_secs(600),
             });
             let err = f.make_handler().sign(&ctx, &f.make_req()).unwrap_err();
@@ -6296,7 +6303,7 @@ pub(crate) mod tests {
                 vec!["example.com"],
             )));
             let _hook = super::super::super::session::test_hooks::set_before_key_use(move || {
-                assert!(runtime.reload(&changed).unwrap().changed);
+                assert!(runtime.reload(&changed).unwrap().changed());
             });
             let err = handler.sign(&ctx, &f.make_req()).unwrap_err();
             assert_eq!(err.code, ErrorCode::Unauthorized);
@@ -6332,7 +6339,7 @@ pub(crate) mod tests {
             let runtime = f.policy_runtime.clone();
             let same = test_agent_config(AuditTestFixture::profile_config(&f.spec));
             let hook = super::super::super::session::test_hooks::set_before_key_use(move || {
-                assert!(!runtime.reload(&same).unwrap().changed);
+                assert!(!runtime.reload(&same).unwrap().changed());
             });
             handler
                 .sign(&ctx, &f.make_req())
@@ -6380,7 +6387,7 @@ pub(crate) mod tests {
             ctx.session = AgentSession::new(super::super::super::session::SessionBinding {
                 profile_id: f.profile_id.clone(),
                 principal_digest: [0u8; 32],
-                revocation_epoch: f.policy_runtime.revocation_epoch(),
+                revocation_epoch: f.policy_runtime.revocation_epoch(&f.profile_id),
                 ttl: Duration::ZERO,
             });
             let err = f.make_handler().sign(&ctx, &f.make_req()).unwrap_err();
@@ -6548,9 +6555,55 @@ pub(crate) mod tests {
             assert!(super::super::super::lock_order::held_levels().is_empty());
         }
 
+        /// The configuration of the fixture, and another profile with the rules `other`.
+        fn with_another_profile(other: AgentRpRule) -> passless_core::agent::AgentConfig {
+            let profile = |rule| {
+                let spec = FixtureSpec::new(vec![rule], vec!["example.com"]);
+                AuditTestFixture::profile_config(&spec)
+            };
+            let mut config = test_agent_config(profile(allow_rule("example.com")));
+            config.profiles.insert("other".to_string(), profile(other));
+            config
+        }
+
+        /// A change of another profile, between the first checks and the use of the key, does not
+        /// matter; one of this profile does.
+        #[test]
+        fn a_reload_right_before_key_use_counts_for_its_own_profile_only() {
+            let f = AuditTestFixture::default_allow();
+            let handler = f.make_handler();
+            let ctx = f.make_ctx();
+            let runtime = f.policy_runtime.clone();
+            let next = with_another_profile(allow_rule("example.com"));
+            let hook = super::super::super::session::test_hooks::set_before_key_use(move || {
+                let changed = runtime.reload(&next).unwrap().changed_profiles;
+                assert_eq!(changed, [ProfileId::new("other").unwrap()]);
+            });
+            handler.sign(&ctx, &f.make_req()).unwrap();
+            drop(hook);
+
+            let runtime = f.policy_runtime.clone();
+            let mut next = with_another_profile(allow_rule("example.com"));
+            let own = next.profiles.get_mut(f.profile_id.as_str()).unwrap();
+            own.max_operations += 1;
+            let hook = super::super::super::session::test_hooks::set_before_key_use(move || {
+                runtime.reload(&next).unwrap();
+            });
+            let err = handler
+                .sign(&ctx, &f.req_with_challenge(b"second"))
+                .unwrap_err();
+            drop(hook);
+            assert_eq!(err.code, ErrorCode::Unauthorized);
+            assert_eq!(f.key_provider.sign_calls(), 1);
+        }
+
         #[test]
         fn a_revocation_after_the_recheck_waits_for_key_use_and_then_holds() {
             let f = AuditTestFixture::default_allow();
+            let denied = test_agent_config(AuditTestFixture::profile_config(&FixtureSpec::new(
+                vec![deny_rule("example.com")],
+                vec!["example.com"],
+            )));
             let handler = f.make_handler();
             let ctx = f.make_ctx();
             let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
@@ -6567,10 +6620,13 @@ pub(crate) mod tests {
                 // The signer is inside key use, past its re-check.
                 reached_rx.recv().unwrap();
                 let session_revoke = scope.spawn(|| ctx.session.revoke());
-                let epoch_bump = scope.spawn(|| f.policy_runtime.bump_revocation_epoch());
+                let epoch_bump =
+                    scope.spawn(|| f.policy_runtime.bump_revocation_epoch(&f.profile_id));
+                let reload = scope.spawn(|| f.policy_runtime.reload(&denied).unwrap());
                 std::thread::sleep(Duration::from_millis(200));
                 assert!(!session_revoke.is_finished(), "revoke waits for key use");
                 assert!(!epoch_bump.is_finished(), "an epoch bump waits for key use");
+                assert!(!reload.is_finished(), "a reload waits for key use");
                 release_tx.send(()).unwrap();
                 signer
                     .join()
@@ -6578,6 +6634,7 @@ pub(crate) mod tests {
                     .expect("the signature that was past its re-check");
                 session_revoke.join().unwrap();
                 epoch_bump.join().unwrap();
+                assert!(reload.join().unwrap().changed());
             });
             f.key_provider.set_on_sign(None);
             // Once revoke has returned, no later key use by this session.
@@ -6895,7 +6952,7 @@ pub(crate) mod tests {
             ctx.session = AgentSession::new(super::super::super::session::SessionBinding {
                 profile_id: f.profile_id.clone(),
                 principal_digest: [0u8; 32],
-                revocation_epoch: f.policy_runtime.revocation_epoch(),
+                revocation_epoch: f.policy_runtime.revocation_epoch(&f.profile_id),
                 ttl: Duration::from_secs(600),
             });
             let ceremony = sign_on_thread(&f, &ctx, f.make_req());
@@ -6930,10 +6987,11 @@ pub(crate) mod tests {
             registry
                 .bind_lease(&token, "lease-sign".to_string())
                 .unwrap();
+            assert_eq!(registry.revoke_stale_sessions(&f.policy_runtime).revoked, 0);
             assert!(registry.lookup_revoked_sign(&token).is_none());
 
-            let epoch = f.policy_runtime.bump_revocation_epoch();
-            let stale = registry.revoke_stale_sessions(epoch);
+            f.policy_runtime.bump_revocation_epoch(&f.profile_id);
+            let stale = registry.revoke_stale_sessions(&f.policy_runtime);
             assert_eq!(stale.revoked, 1);
             assert_eq!(stale.lease_ids, vec!["lease-sign".to_string()]);
             assert!(registry.lookup_bound(&token).is_none());
@@ -6984,8 +7042,8 @@ pub(crate) mod tests {
             registry
                 .bind_lease(&token, "lease-sign".to_string())
                 .unwrap();
-            let epoch = f.policy_runtime.bump_revocation_epoch();
-            registry.revoke_stale_sessions(epoch);
+            f.policy_runtime.bump_revocation_epoch(&f.profile_id);
+            registry.revoke_stale_sessions(&f.policy_runtime);
             let revoked = registry.lookup_revoked_sign(&token).expect("remembered");
 
             let full = crate::agent::refusal_ledger::FULL_RECORDS_PER_WINDOW as usize;
@@ -7100,19 +7158,15 @@ pub(crate) mod tests {
         fn an_added_grant_bumps_only_the_grant_epoch() {
             let f = escalation_fixture();
             let ctx = f.make_ctx();
-            let revocation = f.policy_runtime.revocation_epoch();
+            let revocation = f.policy_runtime.revocation_epoch(&f.profile_id);
             let grant_epoch = f.policy_runtime.grant_epoch();
             let ceremony = sign_on_thread(&f, &ctx, f.make_req());
             f.prompter.approve(1);
             ceremony.join().unwrap().unwrap();
             assert_eq!(f.policy_runtime.grant_epoch(), grant_epoch + 1);
-            assert_eq!(f.policy_runtime.revocation_epoch(), revocation);
+            assert_eq!(f.policy_runtime.revocation_epoch(&f.profile_id), revocation);
             // Active sessions stay valid.
-            assert!(
-                ctx.session
-                    .validity(f.policy_runtime.revocation_epoch(), Instant::now())
-                    .is_ok()
-            );
+            assert!(ctx.session.check(&f.policy_runtime).is_ok());
         }
 
         #[test]
@@ -7620,7 +7674,7 @@ pub(crate) mod tests {
                 vec!["example.com"],
             )));
             let _hook = super::super::super::session::test_hooks::set_before_key_use(move || {
-                assert!(runtime.reload(&changed).unwrap().changed);
+                assert!(runtime.reload(&changed).unwrap().changed());
             });
             handler.sign(&ctx, &f.make_req()).unwrap_err();
             let terminal = only_terminal(&f);

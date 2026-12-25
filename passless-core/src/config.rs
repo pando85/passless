@@ -1654,11 +1654,14 @@ pub enum AdminPrincipalsAction {
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
     },
-    /// Revoke a session
+    /// Revoke a session, or all of them
     Revoke {
         /// Session identifier (hex)
-        #[arg(value_name = "SESSION_ID")]
-        session_id: String,
+        #[arg(value_name = "SESSION_ID", required_unless_present = "all")]
+        session_id: Option<String>,
+        /// Every session of every profile, for an emergency
+        #[arg(long, conflicts_with = "session_id")]
+        all: bool,
         /// Confirm the revocation
         #[arg(long)]
         confirm: bool,
@@ -3221,6 +3224,38 @@ mod tests {
             assert_eq!(is_principals, !expect_sessions, "{spelling}");
         }
         assert!(Args::try_parse_from(["passless", "agent", "intent", "show", "x"]).is_err());
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn test_principals_revoke_takes_one_session_or_all() {
+        let parse = |rest: &[&str]| {
+            let args = ["passless", "agent-admin", "principals", "revoke"];
+            Args::try_parse_from(args.iter().chain(rest))
+        };
+        for (rest, one) in [
+            (["abc", "--confirm"], true),
+            (["--all", "--confirm"], false),
+        ] {
+            let Some(Commands::AgentAdmin {
+                action:
+                    AgentAdminAction::Principals {
+                        action:
+                            AdminPrincipalsAction::Revoke {
+                                session_id,
+                                all,
+                                confirm: true,
+                            },
+                    },
+                ..
+            }) = parse(&rest).unwrap().command
+            else {
+                panic!("{rest:?}");
+            };
+            assert_eq!((session_id.is_some(), all), (one, !one));
+        }
+        assert!(parse(&["--confirm"]).is_err(), "neither means all");
+        assert!(parse(&["abc", "--all", "--confirm"]).is_err());
     }
 
     #[cfg(feature = "agent")]

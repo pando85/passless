@@ -329,7 +329,7 @@ impl CeremonyAudit {
                 self.deployment.key_provider.clone(),
             )
             .epochs(
-                self.policy_runtime.revocation_epoch(),
+                self.policy_runtime.revocation_epoch(&self.profile_id),
                 self.policy_runtime.grant_epoch(),
             )
             .matched(state.rule.clone(), state.grant_source)

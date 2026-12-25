@@ -969,6 +969,7 @@ fn dispatch_admin_principals(output: OutputFormat, action: &AdminPrincipalsActio
         }
         AdminPrincipalsAction::Revoke {
             session_id,
+            all: _,
             confirm,
         } => {
             if !confirm {
@@ -976,6 +977,31 @@ fn dispatch_admin_principals(output: OutputFormat, action: &AdminPrincipalsActio
                     "destructive action requires --confirm flag".to_string(),
                 ));
             }
+            let Some(session_id) = session_id else {
+                let resp = client
+                    .request(AdminRequest::RevokeAllSessions)
+                    .map_err(|e| Error::Other(e.to_string()))?;
+                let passless_core::agent::AdminResponse::AllSessionsRevoked { sessions } = resp
+                else {
+                    return Err(Error::Other("unexpected response".to_string()));
+                };
+                #[derive(Serialize)]
+                struct AllRevokedOut {
+                    sessions: u32,
+                    revoked: bool,
+                }
+                return match output {
+                    OutputFormat::Json => admin_output_json(&AllRevokedOut {
+                        sessions,
+                        revoked: true,
+                    }),
+                    OutputFormat::Plain => {
+                        println!("sessions: {}", sessions);
+                        println!("revoked: true");
+                        Ok(())
+                    }
+                };
+            };
             let req = AdminRequest::RevokeSession {
                 session_id: parse_session_id(session_id)?,
             };

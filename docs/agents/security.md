@@ -108,7 +108,8 @@ the site after local revocation; remove it there too.
 A session has a random bearer, a TTL and an operation budget. Every request is checked for RP and
 origin, current policy, credential scope, replay state and the audit gate. An identical request is
 never signed twice: a duplicate joins the one in flight, or gets the original result for 120 seconds.
-A policy reload that changes anything revokes every session.
+A policy reload revokes every session of each profile whose effective policy it changes, before it returns. So does the
+revocation of a granted rule, for the profile that had it.
 
 ## Audit
 

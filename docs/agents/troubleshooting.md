@@ -70,8 +70,8 @@ check <profile>` checks the live profile.
 - A Playwright MCP tool call fails with `WebSocket error: ws://127.0.0.1:<port>/passless/unavailable/<class>
   503 Service Unavailable` and `passless: managed browser unavailable (<class>): <hint>`: no browser
   could be handed out. The classes are `daemon_unreachable`, `session_lost`, `session_ended`,
-  `runtime_root_invalid`, `no_space`, `profile_over_limit`, `launch_failed`, `grant_limit`, `refused` and
-  `unavailable`. The MCP server's stderr (the
+  `runtime_root_invalid`, `no_space`, `profile_over_limit`, `policy_changed`, `launch_failed`, `grant_limit`,
+  `refused` and `unavailable`. The MCP server's stderr (the
   client's MCP log) has the full text; the daemon's log has the launch error:
   `journalctl --user -u passless`. A pipe-mode profile whose sessions share the browser is refused
   this way (`class` `refused`); the stderr line then reads `an MCP server cannot use a browser that
@@ -101,6 +101,8 @@ check <profile>` checks the live profile.
     `agents.browser_profile_mib`, so the daemon ended it. The next call gets a new browser. If a site
     needs that much, raise the limit. The same happens with directories nested deeper than 64 levels: then
     the daemon log says so.
+  - `class` `policy_changed`: a [policy reload](configuration.md#policy-reload) changed the rules of the profile, or a
+    granted rule was revoked, so the daemon closed the browser. The next call gets a new one, with the new rules.
   - `class` `launch_failed`: see `passless doctor --agents` and the daemon log.
   - `class` `grant_limit` (`max concurrent grants exceeded (limit: <n>)`): every `max_concurrent_grants`
     slot is held by a live browser session. Close a browser you are not using, or list and revoke stale
@@ -220,15 +222,15 @@ Every answer is a `state` ([Asking in advance](rules.md#asking-in-advance)); the
   withdraws a request still pending: use `--wait` up to 120 seconds, or call it from inside the agent's
   session.
 - A sign-in is still denied after `approved`? Approval does not sign in. The page must call WebAuthn at
-  that RP; `grants list` should show a `pre_request` grant for it. If the grant was revoked, the policy
-  was reloaded with a change (every session ends) or the browser was restarted, ask again.
+  that RP; `grants list` should show a `pre_request` grant for it. If the grant was revoked, a reload
+  changed the policy of the profile (its sessions end) or the browser was restarted, ask again.
 
 ## Authentication stops after some requests
 
 `replayed_operation` and `operation_budget_exhausted` are terminal for that operation or session
 (identical repeats get the original result for 120 seconds, then are rejected). Start a new session if
-the task still needs it; retrying in a loop does not help. A policy reload that changes anything also
-revokes sessions.
+the task still needs it; retrying in a loop does not help. A policy reload that changes a profile also
+revokes its sessions.
 
 ## Approval does not appear, or a granted rule is missing
 

@@ -666,7 +666,7 @@ removal.
 
 | Instead | Why not |
 |---|---|
-| The gateway writes `config.toml` and reloads the policy | It could then write any rule. A reload that changes anything also revokes every user's sessions |
+| The gateway writes `config.toml` and reloads the policy | It could then write any rule |
 | One profile for all, with a store per session | Rules, limits, browsers and audit are per profile: all that separates users would be built again |
 | Profiles that stay, with a list on disk or in Vault | State that pods must share, and a removal that somebody must remember |
 | All users written into the configuration | Each needs two open files and 22 kB in the daemon, connected or not. With 400 the answer to `profile list` is over the 16 KiB of a message and the container does not start; with 600, over the 1,024 open files (measured) |
