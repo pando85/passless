@@ -43,8 +43,9 @@ const INITIALIZE = { id: 1, method: 'initialize', params: {
 } };
 
 class Agent {
-  constructor(name) {
+  constructor(name, url = MCP_URL) {
     this.name = name;
+    this.url = url;
     this.requests = 0;
   }
 
@@ -57,7 +58,7 @@ class Agent {
   }
 
   async request(message, session = this.session) {
-    const res = await send(await this.token(), message, session);
+    const res = await send(await this.token(), message, session, this.url);
     const text = await res.text();
     if (!res.ok) throw Object.assign(new Error(`${this.name}: ${message.method}: ${res.status} ${text}`), { status: res.status });
     if (message.method === 'initialize') this.session = res.headers.get('mcp-session-id');
@@ -77,7 +78,7 @@ class Agent {
     await this.call('browser_navigate', { url: `${RP_ORIGIN}/login` });
   }
 
-  end() { return this.token().then(token => send(token, null, this.session)); }
+  end() { return this.token().then(token => send(token, null, this.session, this.url)); }
 
   /** Press a button of the RP's page for `username`; returns the page's status line. */
   async press(button, username) {

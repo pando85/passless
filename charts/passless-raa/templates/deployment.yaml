@@ -9,10 +9,20 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
+  {{- if include "passless-raa.peers" . }}
+  replicas: {{ include "passless-raa.replicas" . }}
+  # A new pod first: the one that it replaces takes no new sessions, and may need long to finish its own.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  {{- else }}
   # One pod serves every user: it holds the browser sessions, and the stores have a single writer.
   replicas: 1
   strategy:
     type: Recreate
+  {{- end }}
   revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
   selector:
     matchLabels:
@@ -37,7 +47,7 @@ spec:
       automountServiceAccountToken: false
       # Service variables such as PASSLESS_RAA_PORT would read as settings of the container.
       enableServiceLinks: false
-      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ include "passless-raa.gracePeriod" . }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -109,6 +119,37 @@ spec:
             - name: RAA_GATEWAY_TLS_KEY
               value: /etc/raa-gateway-tls/tls.key
             {{- end }}
+            {{- if include "passless-raa.peers" . }}
+            # Here and not in gateway.toml: the grace period, the ports and the network policy depend on them.
+            - name: RAA_GATEWAY_PEER_ADDRESS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: RAA_GATEWAY_PEER_SERVICE
+              value: {{ include "passless-raa.peersHost" . }}
+            - name: RAA_GATEWAY_PEER_CERT
+              value: /etc/raa-gateway-peers/tls.crt
+            - name: RAA_GATEWAY_PEER_KEY
+              value: /etc/raa-gateway-peers/tls.key
+            - name: RAA_GATEWAY_PEER_CA
+              value: /etc/raa-gateway-peers/ca.crt
+            - name: RAA_GATEWAY_DRAIN_TIMEOUT
+              value: {{ include "passless-raa.drainTimeout" . | quote }}
+            - name: RAA_GATEWAY_DRAIN_IDLE
+              value: {{ int (.Values.peers.drainIdle | default 300) | quote }}
+            - name: RAA_GATEWAY_HANDLE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.peers.handleKey.existingSecret }}
+                  key: {{ include "passless-raa.handleKey" . }}
+            {{- with .Values.peers.handleKey.previousKey }}
+            - name: RAA_GATEWAY_HANDLE_PREVIOUS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.peers.handleKey.existingSecret }}
+                  key: {{ . }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.caBundle.configMap }}
             - name: SSL_CERT_FILE
               value: /etc/passless-ca/{{ .Values.caBundle.key }}
@@ -143,6 +184,11 @@ spec:
             {{- if .Values.metrics.enabled }}
             - name: metrics
               containerPort: 9090
+              protocol: TCP
+            {{- end }}
+            {{- if include "passless-raa.peers" . }}
+            - name: peers
+              containerPort: 8443
               protocol: TCP
             {{- end }}
           startupProbe:
@@ -188,6 +234,11 @@ spec:
               mountPath: /etc/raa-gateway-tls
               readOnly: true
             {{- end }}
+            {{- if include "passless-raa.peers" . }}
+            - name: peers
+              mountPath: /etc/raa-gateway-peers
+              readOnly: true
+            {{- end }}
             {{- if .Values.caBundle.configMap }}
             - name: ca
               mountPath: /etc/passless-ca
@@ -228,6 +279,12 @@ spec:
             secretName: {{ . }}
             defaultMode: 0440
         {{- end }}
+        {{- if include "passless-raa.peers" . }}
+        - name: peers
+          secret:
+            secretName: {{ .Values.peers.tls.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
         {{- if .Values.caBundle.configMap }}
         - name: ca
           configMap:
@@ -257,6 +314,21 @@ spec:
       {{- with .Values.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.topologySpreadConstraints | nindent 8 }}
+      {{- else if include "passless-raa.peers" . }}
+      # Also for one pod: a change of replicaCount alone then replaces none.
+      topologySpreadConstraints:
+        - topologyKey: kubernetes.io/hostname
+          maxSkew: 1
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "passless-raa.selectorLabels" . | nindent 14 }}
+          # Without the pods of the version before, which may still finish their sessions.
+          matchLabelKeys: [pod-template-hash]
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
