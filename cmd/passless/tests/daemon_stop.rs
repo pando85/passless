@@ -4,7 +4,7 @@
 use std::fs::{self, DirBuilder};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -19,46 +19,10 @@ struct Daemon {
 impl Daemon {
     /// An agents-only daemon (no UHID device) that answers.
     fn start(log: Stdio) -> Self {
-        let dir = TempDir::new().unwrap();
-        for name in ["fido2", "audit", "state", "run", "home"] {
-            let path = dir.path().join(name);
-            DirBuilder::new().mode(0o700).create(path).unwrap();
-        }
-        let root = dir.path().display();
-        let user = Command::new("id").arg("-un").output().unwrap().stdout;
-        let user = String::from_utf8(user).unwrap();
-        let user = user.trim();
-        let config = format!(
-            r#"
-            backend_type = "local"
-            agents_only = true
-            [local]
-            path = "{root}/fido2"
-            [agents]
-            enabled = true
-            audit_path = "{root}/audit"
-            state_dir = "{root}/state"
-            browser_path = "{root}/browser"
-            [agents.profiles.remote]
-            mode = "same-user"
-            principal_user = "{user}"
-            "#
-        );
-        fs::write(dir.path().join("config.toml"), config).unwrap();
-        // A browser that hangs: it does not even end at SIGTERM.
-        let browser = format!(
-            "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo Chromium 140.0.0.0; exit; }}\n\
-             trap '' TERM\necho $$ >'{root}/new'\nmv '{root}/new' '{root}/browser.pid'\n\
-             while :; do sleep 0.1; done\n"
-        );
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(dir.path().join("browser"))
-            .unwrap()
-            .write_all(browser.as_bytes())
-            .unwrap();
+        Self::start_in(prepare(), log)
+    }
+
+    fn start_in(dir: TempDir, log: Stdio) -> Self {
         let child = command(&dir)
             .env("PASSLESS_E2E_AUTO_ACCEPT_STORAGE", "1")
             .stdout(Stdio::null())
@@ -111,6 +75,51 @@ impl Daemon {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
         self.child.wait().unwrap()
     }
+}
+
+/// The directories, the configuration and the browser of a daemon.
+fn prepare() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    for name in ["fido2", "audit", "state", "run", "home"] {
+        let path = dir.path().join(name);
+        DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let root = dir.path().display();
+    let user = Command::new("id").arg("-un").output().unwrap().stdout;
+    let user = String::from_utf8(user).unwrap();
+    let user = user.trim();
+    let config = format!(
+        r#"
+        backend_type = "local"
+        agents_only = true
+        [local]
+        path = "{root}/fido2"
+        [agents]
+        enabled = true
+        audit_path = "{root}/audit"
+        state_dir = "{root}/state"
+        browser_path = "{root}/browser"
+        [agents.profiles.remote]
+        mode = "same-user"
+        principal_user = "{user}"
+        "#
+    );
+    fs::write(dir.path().join("config.toml"), config).unwrap();
+    // A browser that hangs: it does not even end at SIGTERM.
+    let browser = format!(
+        "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo Chromium 140.0.0.0; exit; }}\n\
+         trap '' TERM\necho $$ >'{root}/new'\nmv '{root}/new' '{root}/browser.pid'\n\
+         while :; do sleep 0.1; done\n"
+    );
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(dir.path().join("browser"))
+        .unwrap()
+        .write_all(browser.as_bytes())
+        .unwrap();
+    dir
 }
 
 impl Drop for Daemon {
@@ -204,4 +213,43 @@ fn set_nonblocking(pipe: &impl AsRawFd, on: bool) {
         unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags) },
         0
     );
+}
+
+/// Whoever replaces the directory of the socket would be the daemon for the browser slots.
+#[test]
+fn a_launcher_socket_that_others_can_replace_stops_the_start() {
+    let dir = prepare();
+    let open = dir.path().join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+    let path = dir.path().join("config.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    let setting = format!(
+        "[agents]\nlauncher_socket = \"{}/slots/sock\"\n",
+        open.display()
+    );
+    fs::write(&path, config.replacen("[agents]\n", &setting, 1)).unwrap();
+    let mut child = command(&dir)
+        .env("PASSLESS_E2E_AUTO_ACCEPT_STORAGE", "1")
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(dir.path().join("log")).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let log = fs::read_to_string(dir.path().join("log")).unwrap();
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(
+        log.contains("could replace the directory of the socket"),
+        "{log}"
+    );
+    assert!(!open.join("slots").exists());
 }
