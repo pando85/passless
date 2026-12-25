@@ -1505,10 +1505,11 @@ impl Gateway {
                     session.set_protocol_version(version);
                 }
                 log::info!(
-                    "session {} started for token '{}' (profile '{}', server {}, pid {:?})",
+                    "session {} started for token '{}' (profile '{}'{}, server {}, pid {:?})",
                     short(&session.id),
                     principal.token_id,
                     principal.profile,
+                    principal.chosen_by(),
                     session.server,
                     session.pid()
                 );

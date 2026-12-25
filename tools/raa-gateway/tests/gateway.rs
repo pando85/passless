@@ -2357,7 +2357,8 @@ async fn claim_rules_share_a_profile_but_not_a_session() {
          [[users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n\
          [[users]]\nsubject = \"mallory-id\"\nblocked = true\n\
          [[rules]]\nclaims = {{ \"/realm/roles\" = [\"ops\", \"staff\"] }}\nprofile = \"team\"\nshared = true\n\
-         [[rules]]\nclaims = {{ \"/realm/roles\" = \"guest\" }}\nprofile = \"guests\"\nshared = true\n",
+         [[rules]]\nclaims = {{ \"/realm/roles\" = \"guest\" }}\nprofile = \"guests\"\nshared = true\n\
+         [[rules]]\nclaims = {{ \"/realm/roles\" = \"lead\" }}\nprofile = \"team\"\nshared = true\n",
         idp.issuer
     );
     let gateway = Gateway::start(Options {
@@ -2384,9 +2385,11 @@ async fn claim_rules_share_a_profile_but_not_a_session() {
     let (_, _, info) = gateway.initialize(&token("alice-id", &["staff"])).await;
     assert_eq!(info["argv"], "agent mcp playwright --profile alice");
 
-    // One profile, but each has their own sessions. Another role of the same rule changes nothing.
+    // One profile, but each has their own sessions. Another role of the same rule changes nothing, nor does another
+    // rule with the same profile.
     assert_eq!(list(token("erin-id", &["ops"]), dave.clone()).await, 404);
     assert_eq!(list(token("dave-id", &["ops"]), dave.clone()).await, 200);
+    assert_eq!(list(token("dave-id", &["lead"]), dave.clone()).await, 200);
     assert_eq!(list(token("erin-id", &["ops"]), erin).await, 200);
 
     // Decided again for every request: mapped to something else, or to nothing.

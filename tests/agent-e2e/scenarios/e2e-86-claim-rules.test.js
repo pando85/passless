@@ -75,6 +75,9 @@ scenario({ id: 'E2E-86', exposeModes: ['port'], title: 'raa-gateway: a claim rul
     assert.deepEqual([last.token_id, last.outcome], [`oidc:idp:${user}-id`, outcome]);
   }
 
+  assert.match(gw.log(), /started for token 'oidc:idp:erin-id' \(profile 'team' by rule 1,/);
+  assert.match(gw.log(), /started for token 'oidc:idp:alice-id' \(profile 'alice',/);
+
   // ---- the daemon's audit names each person, though they share the profile; no log has their roles.
   const signed = policyEvents(auditEvents(await stack.daemon.audit()), 'operation.terminal').filter(e => e.result === 'success');
   assert.deepEqual(signed.map(e => `${e.external_principal} ${e.action}`), [

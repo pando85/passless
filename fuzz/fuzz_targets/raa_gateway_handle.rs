@@ -22,6 +22,7 @@ fn user(subject: &str) -> Principal {
         profile: subject.to_string(),
         server: None,
         credential: Credential::Oidc { unlock_store: true },
+        rule: None,
     }
 }
 

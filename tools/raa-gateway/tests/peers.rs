@@ -438,6 +438,7 @@ fn principal(user: &str) -> Principal {
         credential: Credential::Token {
             sha256: String::new(),
         },
+        rule: None,
     }
 }
 

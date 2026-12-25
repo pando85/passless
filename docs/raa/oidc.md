@@ -78,15 +78,21 @@ subject = "c81e728d-..."
 blocked = true                     # refused, whatever the rules say
 ```
 
-- `[[oidc.users]]` comes first, then the rules in order: the first that matches decides.
+- `[[oidc.users]]` comes first, then the rules in order: the first that matches decides, also if others match too. **Put the
+  narrowest rule first,** such as the one for administrators before the one for all staff. raa-gateway does not start if a
+  rule can never decide, because one before it matches the same tokens.
+- The log says which rule decided, counted from the top of the table:
+  `session 5f0c1a2e started for token 'oidc:idp:c81e728d' (profile 'team' by rule 1, ...)`.
 - A rule matches when the token has all its claims, each with one of the values. A claim is a text or a list of
   texts, and is compared exactly: no patterns, no numbers. `scope` and `scp` may also be one text with spaces.
 - A name that begins with `/` is a JSON Pointer: `/realm_access/roles` is `roles` inside `realm_access`. Any other
   is the claim of exactly that name.
 - A missing claim never matches. Entra ID leaves out `groups` for people in more than 200: use `roles` there.
-- Use only claims that users cannot change themselves: groups, roles or scopes, not `email` or
-  `preferred_username`. With an issuer that anyone can use, such as GitHub's, the rule itself must name the owner.
-- For GitHub Actions, see [below](#github-actions).
+- **Use only claims that users cannot change themselves:** groups, roles or scopes, not `email`, `name` or
+  `preferred_username`. Otherwise a user can make a rule match that was meant for somebody else. The log warns at start of the
+  names that are known to be such. It cannot know others: at Keycloak, for example, a mapper can put any attribute of an
+  account into a claim, also one that its user may edit.
+- With an issuer that anyone can use, such as GitHub's, [the rule itself must name the owner](#public-issuers).
 - Each user keeps their own sessions, and the audit names each. The limits of the profile, such as
   `max_concurrent_sessions`, are for all of them together. With `browser_scope = "profile"` they also share one
   browser and its sign-ins, which the audit then records under the name of the user who started it.
@@ -202,8 +208,8 @@ shared = true
 ```
 
 These tokens have no scopes, so the audience is what makes them tokens for this server. Set `sole_audience`, and take
-a name that nothing else uses. With an issuer that serves more than you, such as GitHub, the rule must name what is
-yours.
+a name that nothing else uses. With an issuer that serves more than you, such as GitHub, the rule must
+[name what is yours](#public-issuers).
 
 - **Renew the token in time.** Every request is verified, also within a session. Once the token has expired, the next
   request gets a 401, though the pod or the job still runs. A session belongs to the workload and not to one token, so
@@ -286,15 +292,65 @@ curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
 Such a token lasts a few minutes: ask for a new one each time the client connects, and before it expires.
 `gh api repos/OWNER/REPO --jq .id` prints the `repository_id`.
 
-- **The rule must name the owner.** Everyone on GitHub gets tokens of this issuer, for any audience. `raa-gateway` refuses
-  to start with a rule that has none of `repository_id`, `repository_owner_id`, `repository`, `repository_owner` and `sub`. Use the
-  IDs: a name can be taken by somebody else once it is free.
+- **The rule must [name the owner](#public-issuers).** Use the ID: a name can be taken by somebody else once it is free.
 - **Without `ref`,** a workflow on any branch gets the passkeys.
 - **`ref` alone does not say who started the workflow.** `pull_request_target`, `issue_comment` and `workflow_run` run with
   the `ref` of the default branch, and strangers can cause them. If such a workflow runs their code or follows their text,
   they reach the passkeys. So match `event_name` too, or an `environment` whose protection rules ask for a review.
-- **`https://gitlab.com` is an issuer for everyone too.** There, match `project_id` or `namespace_id`, with `ref` and
-  `pipeline_source`. `raa-gateway` does not check that such a rule names the owner.
+
+### GitLab CI/CD
+
+```toml
+[[oidc]]
+name = "gitlab"
+issuer = "https://gitlab.com"                             # or your own GitLab
+audiences = ["https://raa.example.org/mcp"]
+sole_audience = true
+
+[[oidc.rules]]
+claims = { job_project_id = "12345678", ref_type = "branch", ref = "main", pipeline_source = "push" }
+profile = "ci"
+shared = true
+```
+
+The job gets its token with `id_tokens: {RAA_TOKEN: {aud: "https://raa.example.org/mcp"}}`, in the variable `RAA_TOKEN`.
+
+- **On gitlab.com the rule must [name the owner](#public-issuers).** `job_project_id` stays with the project for as long as it
+  exists. `job_namespace_id` lets in all projects of a group, also those that somebody adds later.
+- **Always match `pipeline_source` too,** as above. In a pipeline for a merge request, `ref` is the branch that the changes come
+  from. If a member runs one for a fork in your project, `job_project_id` is yours, but the code and the `ref` are the fork's.
+- **Prefer the claims with `job_`** (GitLab 18.4 or later): they always name the project that runs the job. Those without it, such
+  as `project_id`, name the project that the changes come from.
+- **Not `user_login` or `user_email`,** which users can change, and not `user_id` alone: a user's pipelines also run in the
+  projects of others.
+- **Without `ref`,** a pipeline of any branch gets the passkeys. `ref_protected = "true"` takes all protected branches and tags.
+
+### Public issuers
+
+Some issuers give a token to everyone who has an account there, often for any audience. A valid token then says nothing yet: a
+rule on `ref = "main"` alone would let in the main branches of all strangers. So `raa-gateway` does not start with
+a rule for one of these issuers that has none of the claims which say whose the token is:
+
+| Issuer | A rule needs one of |
+| --- | --- |
+| GitHub Actions, `https://token.actions.githubusercontent.com` | **`repository_id`**, **`repository_owner_id`**, `repository`, `repository_owner`, or a `sub` that begins with `repo:`, `repository:`, `repository_id:`, `repository_owner:` or `repository_owner_id:` |
+| GitLab, `https://gitlab.com` | **`job_project_id`**, **`job_namespace_id`**, `project_id`, `namespace_id`, `job_project_path`, `job_namespace_path`, `project_path`, `namespace_path`, `sub` |
+| Google, `https://accounts.google.com` | **`sub`**, `hd` (the domain of an organization), `/google/compute_engine/project_id`. Not `email`, which can change |
+| Personal Microsoft accounts, `https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0` | **`sub`**, **`oid`** |
+| HCP Terraform, `https://app.terraform.io` and `https://app.eu.terraform.io` | **`terraform_organization_id`**, **`terraform_project_id`**, **`terraform_workspace_id`**, `terraform_organization_name`, `terraform_full_workspace`, `sub` |
+| Buildkite, `https://agent.buildkite.com` | **`pipeline_id`**, **`organization_id`**, `organization_slug`, `sub` |
+
+- **Prefer those in bold.** They are IDs, which the provider gives to nobody else. A name can change, and at some providers
+  somebody else can take it once it is free.
+- **The value is yours to check.** `raa-gateway` sees that the claim is there, not that the ID in it is the one you mean.
+- **Other issuers of this kind are not in the list.** Ask yourself who can get a token there: if it is not only your
+  organization, name yours in every rule.
+- **No such trap:** an organization at Microsoft Entra ID, a workspace at Bitbucket and an organization at CircleCI have an
+  issuer of their own, with their ID or name in its URL. A GitLab or GitHub Enterprise Server that you run yourself is yours too.
+- **`https://login.microsoftonline.com/common/v2.0`** and `organizations` are not issuers. No token names them, so nobody would
+  get in: use the URL with your tenant ID.
+- **A `sub` at GitHub must begin with the repository or its owner,** also in `[[oidc.users]]`. GitHub's default does. If you
+  configured another format, add `repository_id` or `repository_owner_id` to the rule, or put `repo` first in the format.
 
 In the Helm chart, each of these issuers is an entry of `workloadIdentity`, with its own `rules` and `blocked`.
 The chart's `tests/e2e-workload.sh` tests pods in a kind cluster; GitHub's tokens are tested only with claims made like

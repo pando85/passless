@@ -158,6 +158,11 @@ docker compose up -d
   `gateway.toml` with the new release's: the Caddy digest and the seccomp profile change there.
 - **From 0.35.1 or older:** add `browser_profile_mib = 128` to `[agents]` in your `config.toml`. Without it each browser may
   take 512 MiB of `/run/passless`, which is in memory ([the space of a browser](security.md#the-space-of-a-browser)).
+- **From 0.36.0 or older:** raa-gateway may not start if an `[[oidc]]` table is for GitHub Actions, gitlab.com, Google, personal
+  Microsoft accounts, HCP Terraform or Buildkite. Strangers can get tokens there too, so each rule must now
+  [say whose the token is](oidc.md#public-issuers). The error names the claims: for example, add `repository_id` at GitHub or
+  `job_project_id` with `pipeline_source = "push"` at gitlab.com. At GitHub, a `sub` must begin with the repository or its owner,
+  also in `[[oidc.users]]`.
 - Live MCP sessions end on restart. A client's next request on its old session gets 404, and it
   must initialize a new one.
 

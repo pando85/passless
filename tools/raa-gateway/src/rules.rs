@@ -17,6 +17,21 @@ use serde_json::Value;
 /// The verified claims of a token.
 pub type Claims = serde_json::Map<String, Value>;
 
+/// Claims of an account that its user can change at many providers.
+const OWN_CLAIMS: [&str; 10] = [
+    "email",
+    "preferred_username",
+    "name",
+    "given_name",
+    "family_name",
+    "nickname",
+    "upn",
+    "unique_name",
+    // At GitLab.
+    "user_login",
+    "user_email",
+];
+
 /// One `[[oidc.rules]]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,7 +57,7 @@ pub enum Wanted {
 }
 
 impl Wanted {
-    fn values(&self) -> &[String] {
+    pub fn values(&self) -> &[String] {
         match self {
             Self::One(value) => std::slice::from_ref(value),
             Self::AnyOf(values) => values,
@@ -70,16 +85,44 @@ pub fn validate(rules: &[RuleSettings], unlock_store: bool) -> Result<(), String
     Ok(())
 }
 
-/// The first rule that `claims` match.
-pub fn first_match<'a>(rules: &'a [RuleSettings], claims: &Claims) -> Option<&'a RuleSettings> {
-    rules.iter().find(|rule| rule.matches(claims))
+/// The first rule that `claims` match, and its number, from 1.
+pub fn first_match<'a>(
+    rules: &'a [RuleSettings],
+    claims: &Claims,
+) -> Option<(usize, &'a RuleSettings)> {
+    (1..).zip(rules).find(|(_, rule)| rule.matches(claims))
+}
+
+/// Rules that somebody else than the operator may be able to match.
+pub fn warnings(rules: &[RuleSettings]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (number, rule) in (1..).zip(rules) {
+        for name in rule
+            .claims
+            .keys()
+            .filter(|name| is_one_of(name, &OWN_CLAIMS))
+        {
+            warnings.push(format!(
+                "rule {number} goes by '{name}', which users can change themselves at many providers: \
+                 use a group, a role or a scope"
+            ));
+        }
+        if rule.names_one_of(&["/kubernetes.io/serviceaccount/name"])
+            && !rule.names_one_of(&["/kubernetes.io/namespace", "sub"])
+        {
+            warnings.push(format!(
+                "rule {number} goes by the name of a service account in any namespace: name its \
+                 '/kubernetes.io/namespace' too"
+            ));
+        }
+    }
+    warnings
 }
 
 impl RuleSettings {
-    /// Whether it asks for one of these claims, none of them nested.
-    pub fn names_one_of(&self, names: &[&str]) -> bool {
-        let mut paths = self.claims.keys().map(|name| path(name));
-        paths.any(|path| matches!(path.as_slice(), [name] if names.contains(&name.as_str())))
+    /// Whether it asks for one of these claims, which are written as in a rule.
+    fn names_one_of(&self, names: &[&str]) -> bool {
+        self.claims.keys().any(|name| is_one_of(name, names))
     }
 
     fn validate(&self, unlock_store: bool) -> Result<(), String> {
@@ -161,6 +204,12 @@ fn holds(name: &str, wanted: &Wanted, claims: &Claims) -> bool {
     }
 }
 
+/// Whether `name` is one of `names`, however they are written: `a` and `/a` are the same claim.
+pub fn is_one_of(name: &str, names: &[&str]) -> bool {
+    let path = path(name);
+    names.iter().any(|other| self::path(other) == path)
+}
+
 /// The claims that hold scopes, separated by spaces when they are one text.
 fn is_scopes(name: &str) -> bool {
     matches!(name, "scope" | "scp" | "/scope" | "/scp")
@@ -228,7 +277,7 @@ mod tests {
     }
 
     fn decided<'a>(rules: &'a [RuleSettings], claims: &Value) -> Option<&'a str> {
-        first_match(rules, claims.as_object().unwrap()).map(|rule| rule.profile.as_str())
+        first_match(rules, claims.as_object().unwrap()).map(|(_, rule)| rule.profile.as_str())
     }
 
     #[test]
@@ -444,6 +493,43 @@ mod tests {
     }
 
     #[test]
+    fn warns_of_what_others_can_make_match() {
+        for (claims, expected) in [
+            (r#"{ email = "alice@example.com" }"#, Some("'email'")),
+            // Also beside a claim that is fine: whoever has that one could change this one.
+            (
+                r#"{ groups = "staff", "/preferred_username" = "alice" }"#,
+                Some("'/preferred_username'"),
+            ),
+            (
+                r#"{ "/kubernetes.io/serviceaccount/name" = "claude" }"#,
+                Some("any namespace"),
+            ),
+            (
+                r#"{ "/kubernetes.io/serviceaccount/name" = "claude", "/kubernetes.io/namespace" = "agents" }"#,
+                None,
+            ),
+            (
+                r#"{ "/kubernetes.io/serviceaccount/name" = "claude", sub = "system:serviceaccount:agents:claude" }"#,
+                None,
+            ),
+            (r#"{ groups = "staff" }"#, None),
+            // Not an account's own.
+            (r#"{ "/client/name" = "agent" }"#, None),
+        ] {
+            let warnings = warnings(&rules(&[r#"{ role = "ops" }"#, claims]));
+            match expected {
+                None => assert!(warnings.is_empty(), "{claims}: {warnings:?}"),
+                Some(text) => {
+                    assert_eq!(warnings.len(), 1, "{claims}: {warnings:?}");
+                    assert!(warnings[0].starts_with("rule 2 "), "{warnings:?}");
+                    assert!(warnings[0].contains(text), "{warnings:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn refuses_other_keys_and_values() {
         let good = "claims = { a = \"x\" }\nprofile = \"p\"\n";
         assert!(toml::from_str::<RuleSettings>(good).is_ok());
@@ -568,7 +654,7 @@ mod tests {
             }
             let claims = object(&mut rng, 2);
             let says = readable(&claims);
-            let expected = rules.iter().find(|rule| {
+            let expected = (1..).zip(&rules).find(|(_, rule)| {
                 rule.claims.iter().all(|(name, wanted)| {
                     let mut values = wanted.values().iter();
                     values.any(|value| says.contains(&(name.clone(), value.clone())))
@@ -584,7 +670,7 @@ mod tests {
             for (index, rule) in rules.iter().enumerate() {
                 if rules[..index].iter().any(|earlier| earlier.covers(rule)) {
                     dead += 1;
-                    assert_ne!(decided, Some(rule));
+                    assert_ne!(decided.map(|(number, _)| number), Some(index + 1));
                 }
             }
         }

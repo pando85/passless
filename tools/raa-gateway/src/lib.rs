@@ -20,6 +20,7 @@ pub mod metrics;
 pub mod navigation;
 pub mod oidc;
 pub mod peer;
+mod public_issuer;
 pub mod ready;
 pub mod refusals;
 pub mod resource;
