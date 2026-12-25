@@ -14,6 +14,7 @@ pub mod daemon;
 pub mod files;
 pub mod handle;
 mod logfile;
+mod lookup;
 pub mod metrics;
 pub mod navigation;
 pub mod oidc;

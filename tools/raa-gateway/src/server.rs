@@ -137,6 +137,8 @@ pub struct ServeConfig {
     /// Most sessions at once, all tokens together.
     pub max_sessions: usize,
     pub connections: connections::Limits,
+    /// The questions at once about the names of sites.
+    pub lookups: Limits,
     pub allowlists: Allowlists,
     /// Accepted `Origin` values, normalized (see [`normalize_origin`]). Requests without an
     /// `Origin` header are accepted.
@@ -432,6 +434,7 @@ struct Gateway {
     bodies: Shares,
     /// Those of users whom this gateway does not know.
     strangers: Shares,
+    lookups: Shares,
     audit: Arc<Audit>,
     backoff: Backoff,
     sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
@@ -555,6 +558,7 @@ pub async fn serve(
         )),
         bodies: Shares::new(BODIES),
         strangers: Shares::new(STRANGERS),
+        lookups: Shares::new(config.lookups),
         backoff: Backoff::new(config.backoff),
         config,
         audit: audit.into(),
@@ -2088,7 +2092,9 @@ async fn serve_here(
 
     let mut tool = None;
     if method == "tools/call" {
-        match allowlist.check_call_resolved(message.get("params")).await {
+        let place = || gateway.lookups.take(&principal.external(), 1);
+        let checked = allowlist.check_call_resolved(message.get("params"), place);
+        match checked.await {
             Ok(name) => tool = Some(name),
             Err(refusal) => {
                 audit(Event::Refusal, refusal.tool.as_deref(), refusal.outcome);

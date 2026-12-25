@@ -8,6 +8,7 @@ use super::{
     CLIENT_HEADER, DONE, Members, PATH, PeerTls, Peers, Rarely, VERDICT_HEADER, keep_alive,
 };
 
+use crate::lookup;
 use crate::share::{Full, Limits, Share, Shares};
 
 use std::cmp::Reverse;
@@ -46,7 +47,7 @@ const REFUSED: Duration = Duration::from_secs(10);
 const MAX_REFUSED: usize = 10_000;
 /// How long a list of the gateways is good, and how long to wait for one.
 const LOOKUP_AGE: Duration = Duration::from_secs(5);
-const LOOKUP_LIMIT: Duration = Duration::from_secs(2);
+const LOOKUP_LIMIT: Duration = Duration::from_secs(3);
 /// For a complete answer. Tools may take long; this only ends the wait for a gateway that is stuck but
 /// still there.
 const ANSWER_LIMIT: Duration = Duration::from_secs(3600);
@@ -255,14 +256,9 @@ impl Others {
         {
             return (addresses.clone(), *all);
         }
-        let lookup = tokio::net::lookup_host((name.as_str(), self.port));
-        let found = match tokio::time::timeout(LOOKUP_LIMIT, lookup).await {
-            Ok(Ok(found)) => Ok(found.map(|address| address.ip()).collect()),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err("no answer in time".to_string()),
-        };
+        let found = lookup::addresses(name, LOOKUP_LIMIT, || Ok(())).await;
         let all = found.is_ok();
-        let addresses: Vec<_> = found.unwrap_or_else(|e| {
+        let addresses = found.unwrap_or_else(|e| {
             if self.lookup_failed.now() {
                 log::warn!("peers: cannot look up {name}, using what was known: {e}");
             }

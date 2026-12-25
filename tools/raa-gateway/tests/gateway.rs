@@ -20,10 +20,12 @@ use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
+use raa_gateway::navigation::LOOKUPS;
 use raa_gateway::oidc::{IssuerSettings, Oidc, SyncSettings, UserSettings};
 use raa_gateway::refusals::WINDOW;
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
+use raa_gateway::share;
 use raa_gateway::token::TokenFile;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -192,6 +194,7 @@ struct Options {
     max_sessions_per_token: usize,
     max_sessions: usize,
     connections: Limits,
+    lookups: share::Limits,
     with_access_tool: bool,
     pass_env: Vec<String>,
     server: McpServer,
@@ -211,6 +214,7 @@ impl Default for Options {
             max_sessions_per_token: 1,
             max_sessions: 32,
             connections: Limits::new(64),
+            lookups: LOOKUPS,
             with_access_tool: false,
             pass_env: Vec::new(),
             server: McpServer::Playwright,
@@ -304,6 +308,7 @@ impl Gateway {
             max_sessions_per_token: options.max_sessions_per_token,
             max_sessions: options.max_sessions,
             connections: options.connections,
+            lookups: options.lookups,
             allowlists: options.allowlists,
             allowed_origins: options.allowed_origins,
             trusted_proxies: options.trusted_proxies,
@@ -1363,6 +1368,35 @@ async fn refuses_local_and_non_http_navigation_urls() {
             .unwrap()
             .contains("secret-local")
     );
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_is_refused_without_room_to_look_it_up() {
+    let gateway = Gateway::start(Options {
+        lookups: share::Limits {
+            all: 1,
+            per_user: 0,
+        },
+        ..Options::default()
+    })
+    .await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    let navigate = async |id: u64, url: &str| {
+        let navigate = call(id, "browser_navigate", json!({ "url": url }));
+        let reply = gateway.post(Some(&gateway.alice), Some(&session), &navigate);
+        reply.await.json()
+    };
+    let refused = navigate(2, "https://a.example/").await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("too many sites are being looked up"));
+    // An address needs no lookup.
+    let allowed = navigate(3, PUBLIC_URL).await;
+    assert!(allowed["error"].is_null(), "{allowed}");
+    let lines = gateway.audit_lines();
+    let refusal = lines.iter().find(|line| line["event"] == "refusal");
+    assert_eq!(refusal.unwrap()["outcome"], "lookup_limit");
     gateway.stop().await;
 }
 

@@ -14,6 +14,7 @@
 //! key can never serve as an HMAC secret.
 
 use crate::allowlist::McpServer;
+use crate::lookup;
 use crate::resource::Resource;
 use crate::rules::{self, Claims, RuleSettings};
 use crate::token::{Credential, Principal};
@@ -1205,8 +1206,12 @@ fn fetch_keys(settings: &IssuerSettings) -> Result<JwkSet, String> {
 }
 
 fn fetch<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(FETCH_TIMEOUT))
+    fetch_with(&agent(), url)
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_resolve(Some(lookup::RETRY))
         // A redirect could leave https.
         .max_redirects(0)
         .http_status_as_error(false)
@@ -1216,13 +1221,26 @@ fn fetch<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
                 .build(),
         )
         .build()
-        .into();
-    let mut response = agent
-        .get(url)
-        // The second is what keys are served as (RFC 7517), and all that the API of Kubernetes offers them as.
-        .header("accept", "application/json, application/jwk-set+json")
-        .call()
-        .map_err(|e| format!("{url}: {e}"))?;
+        .into()
+}
+
+fn fetch_with<T: serde::de::DeserializeOwned>(agent: &ureq::Agent, url: &str) -> Result<T, String> {
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let mut response = loop {
+        let answer = agent
+            .get(url)
+            .config()
+            .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
+            .build()
+            // The second is what keys are served as (RFC 7517), and all that the API of Kubernetes offers them as.
+            .header("accept", "application/json, application/jwk-set+json")
+            .call();
+        match answer {
+            // The question may be lost, and the system's resolver repeats it too late.
+            Err(ureq::Error::Timeout(ureq::Timeout::Resolve)) => {}
+            answer => break answer.map_err(|e| format!("{url}: {e}"))?,
+        }
+    };
     if response.status() != 200 {
         return Err(format!("{url} answered {}", response.status()));
     }
@@ -1240,6 +1258,8 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+    use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
     #[test]
     fn a_profile_whose_store_is_unlocked_has_one_user() {
@@ -1709,6 +1729,55 @@ mod tests {
         // The place is free again.
         assert!(key("new").await.is_err());
         drop(fetching);
+    }
+
+    /// DNS that loses the first `lost` questions, as a resolver sees it: no answer until the time is up.
+    #[derive(Debug)]
+    struct LossyDns {
+        lost: StdMutex<usize>,
+        resolver: DefaultResolver,
+    }
+
+    impl Resolver for LossyDns {
+        fn resolve(
+            &self,
+            uri: &ureq::http::Uri,
+            config: &ureq::config::Config,
+            timeout: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut lost = self.lost.lock().unwrap();
+            if *lost > 0 {
+                *lost -= 1;
+                std::thread::sleep(*timeout.after);
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            self.resolver.resolve(uri, config, timeout)
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_are_fetched_although_a_dns_question_is_lost() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/keys", listener.local_addr().unwrap());
+        let app = axum::Router::new().route("/keys", axum::routing::get(|| async { "[1]" }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let fetch = async |lost| {
+            let dns = LossyDns {
+                lost: StdMutex::new(lost),
+                resolver: DefaultResolver::default(),
+            };
+            let config = agent().config().clone();
+            let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), dns);
+            let url = url.clone();
+            let started = Instant::now();
+            let fetched = tokio::task::spawn_blocking(move || fetch_with::<Value>(&agent, &url));
+            (fetched.await.unwrap(), started.elapsed())
+        };
+        assert_eq!(fetch(1).await.0, Ok(json!([1])));
+        // Without any answer it still ends in time.
+        let (fetched, took) = fetch(usize::MAX).await;
+        assert!(fetched.is_err());
+        assert!(took < FETCH_TIMEOUT + Duration::from_secs(2), "{took:?}");
     }
 
     #[tokio::test]
