@@ -3,7 +3,7 @@
 
 use super::*;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::process::{Command, Stdio};
@@ -45,6 +45,7 @@ fn options(peer: &Arc<AtomicU32>) -> Options {
         stop_within: WAIT,
         clean_within: WAIT,
         silent_within: 6 * WAIT,
+        read_within: WAIT,
     }
 }
 
@@ -233,19 +234,49 @@ fn exit_of(events: &Receiver<SlotEvent>) -> Exit {
     }
 }
 
-fn start(slot: &Slot, part: Part) -> Result<Running, String> {
+/// The pipes of an MCP server: the ends of whoever talks to it, and its own.
+fn server_pipes() -> ((PipeWriter, PipeReader, PipeReader), [OwnedFd; 3]) {
+    let [
+        (input, our_input),
+        (our_output, output),
+        (our_errors, errors),
+    ] = std::array::from_fn(|_| std::io::pipe().unwrap());
+    let theirs = [input.into(), output.into(), errors.into()];
+    ((our_input, our_output, our_errors), theirs)
+}
+
+/// Start `part`. The browser has more than its socket.
+fn start(slot: &Slot, part: Part) -> Result<Option<Running>, String> {
+    let args = vec!["/program".to_string()];
     let env = vec![("A".to_string(), "b".to_string())];
-    slot.start(part, vec!["/program".into()], env, Vec::new())
+    match part {
+        Part::Browser => slot
+            .start_browser(args, env, Vec::new(), None, None)
+            .map(Some),
+        Part::Server => slot.start_server(args, env, server_pipes().1).map(|_| None),
+    }
 }
 
 /// Start `part` with a launcher that answers.
-fn run(slot: &Slot, launcher: &Launcher, part: Part) -> (Running, Vec<OwnedFd>) {
+fn run(slot: &Slot, launcher: &Launcher, part: Part) -> (Option<Running>, Vec<OwnedFd>) {
     thread::scope(|scope| {
         let running = scope.spawn(|| start(slot, part));
         let pipes = launcher.runs(part);
         (running.join().unwrap().unwrap(), pipes)
     })
 }
+
+/// Tell that the browser was killed.
+fn browser_ends(launcher: &Launcher) {
+    let (part, code, signal) = (Part::Browser, None, Some(9));
+    launcher.say(FromSlot::Exited { part, code, signal }, &[]);
+}
+
+const KILLED_BROWSER: Exit = Exit {
+    part: Part::Browser,
+    code: None,
+    signal: Some(9),
+};
 
 #[test]
 fn a_session_runs_its_programs_in_a_slot() {
@@ -255,14 +286,22 @@ fn a_session_runs_its_programs_in_a_slot() {
     let (slot, exits) = daemon.pool.take().unwrap();
     assert_eq!(slot.uid(), ALICE);
 
-    let (server, pipes) = run(&slot, &launcher, Part::Server);
+    let ((mut our_input, mut our_output, mut our_errors), theirs) = server_pipes();
+    let pipes = thread::scope(|scope| {
+        let started =
+            scope.spawn(|| slot.start_server(vec!["/program".into()], Vec::new(), theirs));
+        let pipes = launcher.runs(Part::Server);
+        started.join().unwrap().unwrap();
+        pipes
+    });
     let mut pipes = pipes.into_iter().map(fs::File::from);
     let (mut stdin, mut stdout, mut stderr) = (
         pipes.next().unwrap(),
         pipes.next().unwrap(),
         pipes.next().unwrap(),
     );
-    fs::File::from(server.input).write_all(b"in").unwrap();
+    our_input.write_all(b"in").unwrap();
+    drop(our_input);
     stdout.write_all(b"out").unwrap();
     stderr.write_all(b"error").unwrap();
     drop((stdout, stderr));
@@ -273,25 +312,109 @@ fn a_session_runs_its_programs_in_a_slot() {
     };
     // Every pipe also ends: the daemon keeps no copy of the slot's ends.
     assert_eq!(read(&mut stdin), "in");
-    assert_eq!(read(&mut fs::File::from(server.output)), "out");
-    assert_eq!(read(&mut fs::File::from(server.errors.unwrap())), "error");
+    assert_eq!(read(&mut our_output), "out");
+    assert_eq!(read(&mut our_errors), "error");
 
     let (browser, _pipes) = run(&slot, &launcher, Part::Browser);
-    assert!(browser.errors.is_none());
-    slot.stop_browser().unwrap();
-    launcher.hears(ToSlot::StopBrowser);
+    let number = browser.unwrap().number;
     assert!(start(&slot, Part::Browser).unwrap_err().contains("runs"));
-    let exit = |part, code, signal| FromSlot::Exited { part, code, signal };
-    launcher.say(exit(Part::Browser, None, Some(9)), &[]);
-    let expected = Exit {
-        part: Part::Browser,
-        code: None,
-        signal: Some(9),
-    };
-    assert_eq!(exit_of(&exits), expected);
+    slot.stop_browser(number).unwrap();
+    launcher.hears(ToSlot::StopBrowser);
+    browser_ends(&launcher);
+    assert_eq!(exit_of(&exits), KILLED_BROWSER);
     // Nothing is sent for a browser that is gone.
-    slot.stop_browser().unwrap();
+    slot.stop_browser(number).unwrap();
     let (_browser, _pipes) = run(&slot, &launcher, Part::Browser);
+}
+
+#[test]
+fn one_browser_after_the_other_runs_beside_the_server() {
+    let daemon = daemon();
+    let launcher = daemon.slot(ALICE);
+    let (slot, exits) = daemon.pool.take().unwrap();
+    let _server = run(&slot, &launcher, Part::Server);
+    let start =
+        |sender| slot.start_browser(vec!["/b".into()], vec![], vec![], Some(7), Some(sender));
+
+    let (sender, first_events) = mpsc::channel();
+    let first = thread::scope(|scope| {
+        let first = scope.spawn(|| start(sender));
+        launcher.runs(Part::Browser);
+        first.join().unwrap().unwrap()
+    });
+    assert!(slot.has_browser(first.number));
+    launcher.say(FromSlot::OverLimit, &[]);
+    assert_eq!(first_events.recv_timeout(WAIT), Ok(SlotEvent::OverLimit));
+
+    // The next one waits until the last one is gone.
+    slot.stop_browser(first.number).unwrap();
+    launcher.hears(ToSlot::StopBrowser);
+    let (sender, second_events) = mpsc::channel();
+    let second = thread::scope(|scope| {
+        let second = scope.spawn(|| start(sender));
+        assert!(!launcher.is_spoken_to(Duration::from_millis(300)));
+        assert!(slot.has_browser(first.number));
+        browser_ends(&launcher);
+        launcher.runs(Part::Browser);
+        second.join().unwrap().unwrap()
+    });
+    assert_eq!(exit_of(&first_events), KILLED_BROWSER);
+    assert!(!slot.has_browser(first.number));
+    assert!(slot.has_browser(second.number));
+    // Whoever had the first one has no say in the second.
+    slot.stop_browser(first.number).unwrap();
+    assert!(!launcher.is_spoken_to(Duration::from_millis(300)));
+
+    browser_ends(&launcher);
+    assert_eq!(exit_of(&second_events), KILLED_BROWSER);
+    assert!(!slot.has_browser(second.number));
+    // Whoever has the server hears of the server only.
+    assert!(!slot.is_gone());
+    let (part, code, signal) = (Part::Server, Some(1), None);
+    launcher.say(FromSlot::Exited { part, code, signal }, &[]);
+    assert_eq!(exit_of(&exits).part, Part::Server);
+}
+
+#[test]
+fn a_snapshot_comes_in_a_file_of_the_daemon() {
+    let short = Duration::from_millis(300);
+    let daemon = daemon_with(|options| options.read_within = short);
+    let launcher = daemon.slot(ALICE);
+    let (slot, _exits) = daemon.pool.take().unwrap();
+    let read = |answer: &dyn Fn(fs::File)| {
+        thread::scope(|scope| {
+            let content = scope.spawn(|| slot.read_snapshot("1Z"));
+            let (message, mut fds) = launcher.hear().unwrap();
+            let stamp = "1Z".to_string();
+            assert_eq!(message, ToSlot::ReadSnapshot { stamp });
+            assert_eq!(fds.len(), 1);
+            answer(fds.pop().unwrap().into());
+            content.join().unwrap()
+        })
+    };
+    let found = |found| launcher.say(FromSlot::Snapshot { found }, &[]);
+    let content = read(&|mut file| {
+        file.write_all(b"- button").unwrap();
+        found(true);
+    });
+    assert_eq!(content.unwrap().unwrap(), b"- button");
+    assert_eq!(read(&|_| found(false)), Ok(None));
+    // Not more than a snapshot may have, however large the slot makes it.
+    let content = read(&|file| {
+        file.set_len(1 << 40).unwrap();
+        found(true);
+    });
+    assert_eq!(content.unwrap().unwrap().len() as u64, slot::MAX_SNAPSHOT);
+
+    assert!(read(&|_| {}).unwrap_err().contains("in time"));
+    daemon.wait_until_gone(ALICE);
+
+    // An answer that nobody asked for.
+    let launcher = daemon.slot(ALICE);
+    let (_slot, _exits) = daemon.pool.take().unwrap();
+    launcher.say(FromSlot::Snapshot { found: true }, &[]);
+    assert!(launcher.hear().is_none());
+    daemon.wait_until_gone(ALICE);
 }
 
 #[test]
@@ -304,7 +427,7 @@ fn a_slot_is_not_used_again_before_it_is_clean() {
         let _running = run(&slot, &launcher, Part::Server);
         slot.end();
         assert!(start(&slot, Part::Browser).is_err());
-        assert!(slot.stop_browser().is_err());
+        assert!(slot.stop_browser(1).is_err());
         // Neither does a second end reach the launcher.
         drop(slot);
         launcher.hears(ToSlot::End);
@@ -336,9 +459,9 @@ fn the_holder_of_an_old_session_has_no_say_in_the_next_one() {
     let (new, _exits) = daemon.pool.take().unwrap();
     let _running = run(&new, &launcher, Part::Browser);
     assert!(start(&old, Part::Server).is_err());
-    assert!(old.stop_browser().is_err());
+    assert!(old.stop_browser(1).is_err());
     drop(old);
-    new.stop_browser().unwrap();
+    new.stop_browser(1).unwrap();
     // The first message since the browser's start.
     launcher.hears(ToSlot::StopBrowser);
 }
@@ -852,7 +975,7 @@ fn a_program_that_does_not_start_can_be_tried_again() {
         content: "x".repeat(slot::MAX_MESSAGE),
     };
     let args = vec!["/program".to_string()];
-    let result = slot.start(Part::Server, args, Vec::new(), vec![too_large]);
+    let result = slot.start_browser(args, Vec::new(), vec![too_large], None, None);
     assert!(result.unwrap_err().contains("over the limit"));
     let _running = run(&slot, &launcher, Part::Server);
 }
@@ -877,14 +1000,12 @@ fn a_slot_that_does_not_answer_is_lost() {
     let quick = daemon_with(|options| options.stop_within = short);
     let launcher = quick.slot(ALICE);
     let (slot, _exits) = quick.pool.take().unwrap();
-    for ends in [true, false] {
+    for (number, ends) in [(1, true), (2, false)] {
         let _running = run(&slot, &launcher, Part::Browser);
-        slot.stop_browser().unwrap();
+        slot.stop_browser(number).unwrap();
         launcher.hears(ToSlot::StopBrowser);
         if ends {
-            let part = Part::Browser;
-            let (code, signal) = (None, Some(9));
-            launcher.say(FromSlot::Exited { part, code, signal }, &[]);
+            browser_ends(&launcher);
             quick.wait_for(|table| match &table.slots[&ALICE].state {
                 State::Taken(lease) => lease.running.is_empty(),
                 _ => false,
@@ -901,7 +1022,7 @@ fn a_slot_that_does_not_answer_is_lost() {
     let launcher = quick.slot(ALICE);
     let (slot, _exits) = quick.pool.take().unwrap();
     let _running = run(&slot, &launcher, Part::Browser);
-    slot.stop_browser().unwrap();
+    slot.stop_browser(1).unwrap();
     slot.end();
     thread::sleep(short + 2 * TICK);
     launcher.hears(ToSlot::StopBrowser);
@@ -970,7 +1091,7 @@ fn only_a_browser_with_a_limit_is_over_it_and_once() {
     let start_browser = |slot: &Slot, launcher: &Launcher| {
         thread::scope(|scope| {
             let args = vec!["/program".to_string()];
-            let running = scope.spawn(|| slot.start_browser(args, Vec::new(), Vec::new(), 7));
+            let running = scope.spawn(|| slot.start_browser(args, vec![], vec![], Some(7), None));
             let (message, _pipes) = launcher.hear().unwrap();
             assert!(matches!(message, ToSlot::Start { limit: Some(7), .. }));
             let part = Part::Browser;
@@ -1292,35 +1413,34 @@ fn the_real_launcher_is_a_slot() {
     for session in 0..2 {
         daemon.wait_for(free);
         let (slot, exits) = daemon.pool.take().unwrap();
-        let script = "echo $NAME; ls /tmp; cat note; touch /tmp/left; read line; exit 3";
-        let server = slot
-            .start(
-                Part::Server,
-                ["/bin/sh", "-c", script].map(String::from).to_vec(),
-                vec![
-                    ("NAME".into(), format!("session {session}")),
-                    ("PATH".into(), "/usr/bin".into()),
-                ],
-                vec![SlotFile {
-                    path: "note".into(),
-                    content: "a note\n".into(),
-                }],
-            )
-            .unwrap();
-        let mut lines = BufReader::new(fs::File::from(server.output)).lines();
-        // Nothing of the session before is in /tmp.
-        for expected in [&format!("session {session}"), "a note"] {
-            assert_eq!(lines.next().unwrap().unwrap(), expected);
+        let script = "echo $NAME; ls /tmp; touch /tmp/left; read line; exit 3";
+        let ((mut input, output, _errors), theirs) = server_pipes();
+        let server = ["/bin/sh", "-c", script].map(String::from).to_vec();
+        let env = vec![
+            ("NAME".into(), format!("session {session}")),
+            ("PATH".into(), "/usr/bin".into()),
+        ];
+        let _listener = slot.start_server(server, env, theirs).unwrap();
+        let mut lines = BufReader::new(output).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), format!("session {session}"));
+        for content in ["a note", "another note"] {
+            let browser = ["/bin/sh", "-c", "cat note >&4; exec sleep 600"].map(String::from);
+            let note = SlotFile {
+                path: "note".into(),
+                content: format!("{content}\n"),
+            };
+            let env = vec![("PATH".into(), "/usr/bin".into())];
+            let browser = slot
+                .start_browser(browser.to_vec(), env, vec![note], None, None)
+                .unwrap();
+            let mut lines = BufReader::new(fs::File::from(browser.output)).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), content);
+            slot.stop_browser(browser.number).unwrap();
+            assert_eq!(exit_of(&exits), KILLED_BROWSER);
         }
-        let sleep = ["/bin/sh", "-c", "exec sleep 600"].map(String::from);
-        let browser = slot
-            .start(Part::Browser, sleep.to_vec(), Vec::new(), Vec::new())
-            .unwrap();
-        slot.stop_browser().unwrap();
-        let killed = exit_of(&exits);
-        assert_eq!((killed.part, killed.signal), (Part::Browser, Some(9)));
-        drop(browser);
-        fs::File::from(server.input).write_all(b"go\n").unwrap();
+        input.write_all(b"go\n").unwrap();
+        // Nothing of the session before is in /tmp.
+        assert!(lines.next().is_none());
         let ended = exit_of(&exits);
         assert_eq!((ended.part, ended.code), (Part::Server, Some(3)));
     }

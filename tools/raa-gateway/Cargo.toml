@@ -19,7 +19,7 @@ hyper-util = { version = "0.1", features = ["service", "tokio"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 libc.workspace = true
 log.workspace = true
-passless-core = { workspace = true, features = ["sync"] }
+passless-core = { workspace = true, features = ["slot", "sync"] }
 rand.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 serde.workspace = true

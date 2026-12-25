@@ -41,12 +41,13 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use passless_core::slot::RELAY_PORT;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response, ServerHandshake};
@@ -121,12 +122,54 @@ const PATH_PREFIX: &str = "/passless/";
 
 /// Whether the daemon's CDP `endpoint` is a relay's, not a browser's own.
 pub fn is_relay_endpoint(endpoint: &str) -> bool {
-    url::Url::parse(endpoint).is_ok_and(|url| url.path().starts_with(PATH_PREFIX))
+    url::Url::parse(endpoint).is_ok_and(|url| is_relay_path(url.path()))
+}
+
+pub fn is_relay_path(path: &str) -> bool {
+    path.starts_with(PATH_PREFIX)
 }
 
 /// Whether the process at the other end of a connection (its address, then the relay's) may be a
 /// client. The error is for the log.
 pub type ClientCheck = Arc<dyn Fn(SocketAddr, SocketAddr) -> Result<(), String> + Send + Sync>;
+
+/// How clients come to a relay.
+pub enum Clients {
+    /// They connect to this loopback socket.
+    At(TcpListener),
+    /// Whoever has the [`RelayDoor`] hands over their connections, which came in at [`RELAY_PORT`] of an MCP
+    /// server's own network.
+    Handed,
+}
+
+/// Where to hand over the connections of a relay's clients.
+#[derive(Clone)]
+pub struct RelayDoor {
+    path: Arc<Zeroizing<String>>,
+    clients: mpsc::SyncSender<TcpStream>,
+    shared: Arc<Shared>,
+}
+
+impl RelayDoor {
+    /// Hand over the connection of a client that asks for `path`. The relay reads all that it sent, and refuses
+    /// it if it must. The connection comes back if the relay has another path, has ended, or has too many.
+    pub fn admit(&self, path: &str, client: TcpStream) -> Result<(), TcpStream> {
+        if !constant_time_eq(path.as_bytes(), self.path.as_bytes()) || self.shared.is_over() {
+            return Err(client);
+        }
+        self.clients.try_send(client).map_err(|e| match e {
+            mpsc::TrySendError::Full(client) | mpsc::TrySendError::Disconnected(client) => client,
+        })?;
+        self.shared.wake();
+        Ok(())
+    }
+}
+
+/// Where the relay finds new connections.
+enum Knocks {
+    Listener(TcpListener),
+    Handed(mpsc::Receiver<TcpStream>),
+}
 
 /// The daemon's end of the browser's CDP pipes, as they are when the relay takes over.
 pub struct BrowserPipes {
@@ -158,6 +201,7 @@ pub struct RelayOptions {
 pub struct CdpRelay {
     endpoint: Zeroizing<String>,
     channel: DaemonChannel,
+    door: Option<RelayDoor>,
 }
 
 impl fmt::Debug for CdpRelay {
@@ -246,20 +290,29 @@ impl DaemonChannel {
 }
 
 impl CdpRelay {
-    /// Serve the browser behind `pipes` on `listener`, a loopback socket (or one in the client's
-    /// network namespace).
+    /// Serve the browser behind `pipes` to `clients`.
     pub fn start(
-        listener: TcpListener,
+        clients: Clients,
         pipes: BrowserPipes,
         options: RelayOptions,
     ) -> Result<Self, String> {
         let failed = |what: &str, e: io::Error| format!("cannot start the CDP relay: {what}: {e}");
-        let address = listener
-            .local_addr()
-            .map_err(|e| failed("listener address", e))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| failed("listener", e))?;
+        let (hand_over, handed) = mpsc::sync_channel(MAX_HANDSHAKES);
+        let (address, knocks) = match clients {
+            Clients::At(listener) => {
+                let address = listener
+                    .local_addr()
+                    .map_err(|e| failed("listener address", e))?;
+                listener
+                    .set_nonblocking(true)
+                    .map_err(|e| failed("listener", e))?;
+                (address, Knocks::Listener(listener))
+            }
+            Clients::Handed => (
+                (Ipv4Addr::LOCALHOST, RELAY_PORT).into(),
+                Knocks::Handed(handed),
+            ),
+        };
         for fd in [pipes.to_browser.as_raw_fd(), pipes.from_browser.as_raw_fd()] {
             set_nonblocking(fd).map_err(|e| failed("pipe", e))?;
         }
@@ -283,8 +336,13 @@ impl CdpRelay {
         )));
         let endpoint = Zeroizing::new(format!("ws://{address}{}", path.as_str()));
         let (commands, daemon_commands) = mpsc::channel();
+        let door = matches!(knocks, Knocks::Handed(_)).then(|| RelayDoor {
+            path: Arc::clone(&path),
+            clients: hand_over,
+            shared: Arc::clone(&shared),
+        });
         let relay = Relay {
-            listener,
+            knocks,
             address,
             path,
             shared: Arc::clone(&shared),
@@ -316,12 +374,18 @@ impl CdpRelay {
         Ok(Self {
             endpoint,
             channel: DaemonChannel { shared, commands },
+            door,
         })
     }
 
     /// `ws://<address>/<secret path>`. A secret: whoever has it may be the client.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// Where to hand over clients, if the relay has no socket of its own.
+    pub fn door(&self) -> Option<RelayDoor> {
+        self.door.clone()
     }
 
     /// False once the browser's pipes are closed or a limit ended the relay.
@@ -530,7 +594,7 @@ enum DaemonCall {
 }
 
 struct Relay {
-    listener: TcpListener,
+    knocks: Knocks,
     address: SocketAddr,
     path: Arc<Zeroizing<String>>,
     options: RelayOptions,
@@ -673,10 +737,13 @@ impl Relay {
         if !self.outgoing.is_empty() {
             fds.push(entry(self.to_browser.as_raw_fd(), libc::POLLOUT));
         }
-        let listener = self.may_accept().then(|| {
-            fds.push(entry(self.listener.as_raw_fd(), libc::POLLIN));
-            fds.len() - 1
-        });
+        let listener = match &self.knocks {
+            Knocks::Listener(listener) if self.may_accept() => {
+                fds.push(entry(listener.as_raw_fd(), libc::POLLIN));
+                Some(fds.len() - 1)
+            }
+            _ => None,
+        };
         if self.may_shake_hands() {
             for handshake in &self.handshakes {
                 fds.push(entry(handshake.fd, libc::POLLIN));
@@ -1025,25 +1092,45 @@ impl Relay {
     /// another one cannot keep the client out by saying nothing. One a turn: the check reads `/proc`,
     /// and the messages of the client go on in between.
     fn accept(&mut self) {
-        if std::mem::take(&mut self.knocked) {
+        let knocked = std::mem::take(&mut self.knocked);
+        let handed = match &self.knocks {
+            Knocks::Handed(clients) if self.may_accept() => clients
+                .try_recv()
+                .ok()
+                .and_then(|client| Some((client.peer_addr().ok()?, client))),
+            _ => None,
+        };
+        if let Some((peer, socket)) = handed {
+            // More may wait, and nothing else tells.
+            self.shared.wake();
+            self.take_connection(socket, peer);
+        } else if knocked && let Knocks::Listener(listener) = &self.knocks {
             if (self.options.descriptors_low)() {
                 self.accept_from = Instant::now() + TICK;
                 return;
             }
-            let Ok((socket, peer)) = self.listener.accept() else {
+            let Ok((socket, peer)) = listener.accept() else {
                 // The connection may still wait, for example at the system's limit of open files.
                 self.accept_from = Instant::now() + TICK;
                 return;
             };
-            if socket.set_nonblocking(true).is_err() {
-                return;
-            }
-            let _ = socket.set_nodelay(true);
-            match (self.options.user_check)(peer, self.address) {
-                Ok(()) => self.unchecked = Some((socket, peer)),
-                Err(why) => self.start_handshake(socket, Err(why)),
-            }
+            self.take_connection(socket, peer);
         }
+        self.check_connection();
+    }
+
+    fn take_connection(&mut self, socket: TcpStream, peer: SocketAddr) {
+        if socket.set_nonblocking(true).is_err() {
+            return;
+        }
+        let _ = socket.set_nodelay(true);
+        match (self.options.user_check)(peer, self.address) {
+            Ok(()) => self.unchecked = Some((socket, peer)),
+            Err(why) => self.start_handshake(socket, Err(why)),
+        }
+    }
+
+    fn check_connection(&mut self) {
         if Instant::now() >= self.check_from
             && let Some((socket, peer)) = self.unchecked.take()
         {

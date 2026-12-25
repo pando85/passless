@@ -4,12 +4,13 @@
 //! `cargo test -p raa-browser --test slot -- --ignored`: they need bubblewrap and unprivileged user
 //! namespaces.
 
+use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::size_of;
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
@@ -18,8 +19,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use passless_core::slot::{
-    self, ALIVE_EVERY, BROWSER_DIR, FromSlot, PROTOCOL, Part, SERVER_DIR, SIGN_SOCKET, SlotFile,
-    ToSlot,
+    self, ALIVE_EVERY, BROWSER_DIR, FromSlot, MAX_SNAPSHOT, PROTOCOL, Part, RELAY_PORT, SERVER_DIR,
+    SIGN_SOCKET, SNAPSHOT_DIR, SlotFile, ToSlot,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -545,6 +546,27 @@ fn program() {
                 say("done".into());
             }
         }
+        // Playwright MCP's snapshots, and what else can be in their place.
+        "snapshots" => {
+            fs::create_dir(SNAPSHOT_DIR).unwrap();
+            let path = |stamp: &str| format!("{SNAPSHOT_DIR}/page-{stamp}.yml");
+            fs::write(path("good"), "- button").unwrap();
+            fs::write(path("largest"), vec![b'x'; MAX_SNAPSHOT as usize]).unwrap();
+            let sparse = fs::File::create(path("too-large")).unwrap();
+            sparse.set_len(MAX_SNAPSHOT + 1).unwrap();
+            fs::write("secret", "secret").unwrap();
+            symlink("../secret", path("link")).unwrap();
+            fs::create_dir(path("dir")).unwrap();
+            let pipe = CString::new(path("pipe")).unwrap();
+            // SAFETY: the string outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+            say("made".into());
+            hear();
+            fs::rename(SNAPSHOT_DIR, "elsewhere").unwrap();
+            symlink("elsewhere", SNAPSHOT_DIR).unwrap();
+            say("moved".into());
+            hear();
+        }
         // Reach the daemon the way a real program does.
         "reach" => {
             say(fs::read_to_string("deep/file").unwrap());
@@ -1005,7 +1027,7 @@ fn programs_reach_the_daemon_through_the_sockets_that_it_got() {
     server.hears("for the Server");
     let relay = TcpListener::from(server.listener.take().unwrap());
     let address = relay.local_addr().unwrap();
-    assert!(address.ip().is_loopback());
+    assert_eq!(address, (Ipv4Addr::LOCALHOST, RELAY_PORT).into());
     // It is in the server's network alone, so nobody answers at this address out here.
     server.tell(&address.to_string());
     let mut text = String::new();
@@ -1203,6 +1225,58 @@ fn a_launcher_that_loses_the_daemon_ends_the_session_and_connects_again() {
     link.challenge();
     link.start(Part::Server, "look").hears("/browser: server");
     assert!(container.log().contains("closed the connection"));
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn the_daemon_gets_snapshots_and_no_other_file() {
+    let (_dir, _daemon, _container, link) = slot();
+    // The content, if the launcher says that there is one.
+    let read = |stamp: &str| {
+        // SAFETY: a plain call with a constant string; the result is new.
+        let copy = unsafe {
+            let fd = libc::memfd_create(c"snapshot".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0);
+            OwnedFd::from_raw_fd(fd)
+        };
+        let stamp = stamp.to_string();
+        link.say(&ToSlot::ReadSnapshot { stamp }, &[&copy]);
+        let (answer, _) = link.hear().unwrap();
+        let mut content = vec![0; MAX_SNAPSHOT as usize + 1];
+        let size = fs::File::from(copy).read_at(&mut content, 0).unwrap();
+        content.truncate(size);
+        match answer {
+            FromSlot::Snapshot { found: true } => Some(content),
+            FromSlot::Snapshot { found: false } => {
+                assert_eq!(size, 0);
+                None
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut server = link.start(Part::Server, "snapshots");
+    server.hears("made");
+    assert_eq!(read("good").unwrap(), b"- button");
+    assert_eq!(read("largest").unwrap().len() as u64, MAX_SNAPSHOT);
+    for stamp in [
+        "too-large",
+        "link",
+        "dir",
+        "pipe",
+        "none",
+        "",
+        "../../secret",
+    ] {
+        assert_eq!(read(stamp), None, "{stamp}");
+    }
+    server.tell("move");
+    server.hears("moved");
+    assert_eq!(read("good"), None);
+    // The daemon can ask before it hears that the server ended.
+    server.tell("end");
+    link.hears(exited(Part::Server, Some(0), None));
+    assert_eq!(read("good"), None);
+    link.end();
 }
 
 #[test]

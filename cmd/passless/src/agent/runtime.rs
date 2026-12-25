@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -67,6 +67,7 @@ mod gates;
 mod interception;
 mod launches;
 mod pre_request;
+mod slot_servers;
 
 /// Connections of all principal sockets handled at once; the administrative socket has its own
 /// ([`ADMIN_CONNECTIONS`]). A request can keep one as long as it waits (a browser launch, an
@@ -590,6 +591,8 @@ struct Slots {
     pool: SlotPool,
     /// Where the sign transport gets the socket of each of them.
     sockets: BrowserSockets,
+    /// The MCP servers that run in them.
+    servers: Mutex<slot_servers::Servers>,
 }
 
 pub struct ActiveBrowserLease {
@@ -1391,6 +1394,8 @@ pub struct AgentRuntime {
     sync: super::sync::SyncService,
     /// The browser slots, if `agents.launcher_socket` is set. Then every browser runs in one.
     slots: Option<Slots>,
+    /// The number of the next MCP server in a slot.
+    next_server: AtomicU64,
 }
 
 impl AgentRuntime {
@@ -1837,9 +1842,9 @@ impl AgentRuntime {
                 let slots = SlotPool::listen(path, daemon_uid, group, profile_uids)
                     .map_err(|e| RuntimeError::Config(format!("agents.launcher_socket: {e}")))?;
                 warn!(
-                    "agents.launcher_socket is unfinished and not for use: browsers run in the slots \
-                     that connect at {}, but with the network of the slot's container, and the MCP \
-                     servers still run next to the daemon",
+                    "agents.launcher_socket is unfinished and not for use: browsers and MCP servers run \
+                     in the slots that connect at {}, but the browsers with the network of the slot's \
+                     container",
                     path.display()
                 );
                 super::lock_order::lock(
@@ -1850,6 +1855,7 @@ impl AgentRuntime {
                 Some(Slots {
                     pool: slots,
                     sockets: browser_sockets,
+                    servers: Mutex::default(),
                 })
             }
             None => None,
@@ -1985,6 +1991,7 @@ impl AgentRuntime {
             account_selections: Arc::new(AccountSelections::default()),
             sync,
             slots,
+            next_server: AtomicU64::new(1),
         });
 
         runtime.spawn_loop("agent-accept-loop", Self::accept_loop)?;
@@ -2051,6 +2058,7 @@ impl AgentRuntime {
             }
 
             self.reap_expired_sessions();
+            self.end_servers();
             self.answer_pending_waits(false);
             // Pre-request deadlines and pre-approval TTLs (ADR 0014 amendment section 2.3).
             self.escalation.sweep_pre_requests();
@@ -2500,6 +2508,7 @@ impl AgentRuntime {
 
         // First: what follows can take longer than the daemon has.
         super::launched::LAUNCHED.end_all(super::launched::STOP_GRACE);
+        self.stop_servers();
         if let Some(slots) = &self.slots {
             slots.pool.stop();
         }
@@ -5000,7 +5009,7 @@ impl AgentRuntime {
         };
 
         turn.set_bearer(&bearer_token);
-        let started = self.start_browser(&config, profile_id, &session, &metadata, turn);
+        let started = self.start_browser(&config, profile_id, &session, &metadata, turn, None);
         let lease_id = match started {
             Ok(id) => id,
             Err(e) => {
@@ -5284,6 +5293,14 @@ impl AdminHandler for AgentRuntime {
                 cred,
                 ctx,
             ),
+            AdminRequest::StartServer {
+                session_id,
+                command,
+                env,
+            } => self.handle_start_server(session_id, command, env, ctx),
+            AdminRequest::BindServer { server, session_id } => {
+                self.handle_bind_server(*server, session_id)
+            }
             AdminRequest::TerminatePrincipal { profile_id } => {
                 self.handle_terminate_principal(profile_id)
             }

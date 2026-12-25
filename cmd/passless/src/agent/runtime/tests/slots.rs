@@ -4,7 +4,9 @@
 use super::super::super::audit::test_support::read_audit_events;
 use super::super::super::cdp_relay::tests::{Log, TestClient, call, connect, fake_browser};
 use super::super::super::identity::ProcessIdentityDigest;
+use super::super::super::ipc::{AdminRequestContext, StdioFds};
 use super::super::super::profile_size::OVER_LIMIT;
+use super::super::super::slot_link::{self, ToDaemon, ToWrapper};
 use super::super::super::slots::testing::PEER;
 use super::super::super::slots::tests::{Launcher, connect as connect_slot, hello};
 use super::super::super::slots::{NO_FREE_SLOT, NO_SLOT_CONNECTED};
@@ -12,6 +14,7 @@ use super::super::super::transport::tests::Client;
 use super::session_end::{in_own_process_with, own_process, sleeping_session, start_runtime};
 use super::*;
 
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -59,6 +62,8 @@ struct FakeSlot {
     launcher: Arc<Launcher>,
     /// What it was told to start.
     started: Arc<Mutex<Vec<ToSlot>>>,
+    /// The port that its MCP server reaches.
+    port: Arc<Mutex<Option<std::net::SocketAddr>>>,
 }
 
 impl FakeSlot {
@@ -82,14 +87,54 @@ impl FakeSlot {
         let slot = Self {
             launcher: Arc::new(launcher),
             started: Arc::default(),
+            port: Arc::default(),
         };
         let (launcher, started) = (slot.launcher.clone(), slot.started.clone());
-        std::thread::spawn(move || serve(&launcher, uid, at_start, &started));
+        let port = slot.port.clone();
+        std::thread::spawn(move || serve(&launcher, uid, at_start, &started, &port));
         slot
+    }
+
+    /// What the MCP server gets for `path`.
+    fn get(&self, path: &str) -> String {
+        let mut connection =
+            std::net::TcpStream::connect(self.port.lock().unwrap().unwrap()).unwrap();
+        connection.set_read_timeout(Some(WAIT)).unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:9222\r\n\r\n");
+        connection.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        connection.read_to_string(&mut answer).unwrap();
+        answer
+    }
+
+    /// The address of the browser, as the MCP server asks for it.
+    fn browser(&self) -> String {
+        let answer = self.get("/json/version");
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{answer}");
+        let version: Value = serde_json::from_str(body).unwrap();
+        let address = version["webSocketDebuggerUrl"].as_str().unwrap();
+        assert!(
+            address.starts_with("ws://127.0.0.1:9222/passless/"),
+            "{address}"
+        );
+        address.to_string()
+    }
+
+    /// The MCP server as a client of its browser.
+    fn client(&self, address: &str) -> Result<TestClient, (u16, String)> {
+        let port = self.port.lock().unwrap().unwrap();
+        connect(&address.replace("127.0.0.1:9222", &port.to_string()), None)
     }
 }
 
-fn serve(launcher: &Launcher, uid: u32, at_start: AtStart, started: &Mutex<Vec<ToSlot>>) {
+fn serve(
+    launcher: &Launcher,
+    uid: u32,
+    at_start: AtStart,
+    started: &Mutex<Vec<ToSlot>>,
+    port: &Mutex<Option<std::net::SocketAddr>>,
+) {
     let part = Part::Browser;
     let killed = FromSlot::Exited {
         part,
@@ -98,12 +143,34 @@ fn serve(launcher: &Launcher, uid: u32, at_start: AtStart, started: &Mutex<Vec<T
     };
     let mut extension = None;
     let mut runs = false;
+    let mut server_pipes = Vec::new();
     loop {
         if !launcher.is_spoken_to(ALIVE_EVERY / 2) {
             launcher.say(FromSlot::Alive, &[]);
             continue;
         }
         match launcher.hear() {
+            Some((
+                message @ ToSlot::Start {
+                    part: Part::Server, ..
+                },
+                pipes,
+            )) => {
+                started.lock().unwrap().push(message);
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                *port.lock().unwrap() = Some(listener.local_addr().unwrap());
+                let part = Part::Server;
+                launcher.say(FromSlot::Started { part }, &[&listener.into()]);
+                server_pipes = pipes;
+            }
+            Some((ToSlot::ReadSnapshot { stamp }, mut fds)) => {
+                let found = stamp == "1Z";
+                if found {
+                    let mut file = std::fs::File::from(fds.pop().unwrap());
+                    file.write_all(b"- button").unwrap();
+                }
+                launcher.say(FromSlot::Snapshot { found }, &[]);
+            }
             Some((message @ ToSlot::Start { .. }, pipes)) => {
                 if at_start == AtStart::Vanish {
                     return launcher.hang_up();
@@ -129,6 +196,7 @@ fn serve(launcher: &Launcher, uid: u32, at_start: AtStart, started: &Mutex<Vec<T
             }
             Some((ToSlot::End, _)) => {
                 extension = None;
+                server_pipes.clear();
                 if std::mem::take(&mut runs) {
                     launcher.say(killed.clone(), &[]);
                 }
@@ -416,6 +484,226 @@ fn a_lost_slot_ends_its_session_alone() {
         (metrics.browser_starts, metrics.browser_start_failures),
         (3, 0)
     );
+    runtime.shutdown();
+}
+
+/// The wrapper of an MCP server in a slot.
+struct Wrapper {
+    number: u64,
+    /// Whose browser the server gets.
+    asks: std::sync::mpsc::Sender<Result<String, String>>,
+    snapshots: std::sync::mpsc::Receiver<Option<String>>,
+    link: slot_link::Writer,
+    output: std::io::PipeReader,
+}
+
+impl Wrapper {
+    fn start(agent: &Agent) -> Result<Self, ProtocolError> {
+        let (their_input, _input) = std::io::pipe().unwrap();
+        let (output, their_output) = std::io::pipe().unwrap();
+        let (_errors, their_errors) = std::io::pipe().unwrap();
+        let (link, their_link) = std::os::unix::net::UnixStream::pair().unwrap();
+        let context = AdminRequestContext {
+            stdio_fds: Some(StdioFds {
+                stdin: their_input.into(),
+                stdout: their_output.into(),
+                stderr: their_errors.into(),
+            }),
+            link: Some(their_link.into()),
+        };
+        let command = ["/bin/true".to_string()];
+        let answer = agent
+            .runtime
+            .handle_start_server(&agent.session, &command, &[], &context)?;
+        let AdminResponse::ServerStarted { server: number } = answer else {
+            panic!("{answer:?}");
+        };
+        let (mut reader, link) = slot_link::split(link).unwrap();
+        let (asks, answers) = std::sync::mpsc::channel::<Result<String, String>>();
+        let (sender, snapshots) = std::sync::mpsc::channel();
+        let (_, writer) = slot_link::split(link.try_clone().unwrap()).unwrap();
+        std::thread::spawn(move || {
+            while let Ok(Some(message)) = reader.receive() {
+                match message {
+                    ToWrapper::EnsureBrowser => {
+                        let answer = match answers.recv().unwrap() {
+                            Ok(endpoint) => ToDaemon::Browser { endpoint },
+                            Err(class) => ToDaemon::NoBrowser { class },
+                        };
+                        writer.send(&answer).unwrap();
+                    }
+                    ToWrapper::Snapshot { content } => sender.send(content).unwrap(),
+                }
+            }
+        });
+        Ok(Self {
+            number,
+            asks,
+            snapshots,
+            link,
+            output,
+        })
+    }
+
+    /// The address of the browser of `agent`, which the MCP server in `slot` asks for.
+    fn browser(&self, slot: &FakeSlot, agent: &Agent) -> String {
+        self.asks.send(Ok(agent.ask(false).unwrap())).unwrap();
+        slot.browser()
+    }
+
+    fn snapshot(&self, stamp: &str) -> Option<String> {
+        let stamp = stamp.to_string();
+        self.link.send(&ToDaemon::ReadSnapshot { stamp }).unwrap();
+        self.snapshots.recv_timeout(WAIT).unwrap()
+    }
+}
+
+#[test]
+fn a_server_keeps_its_slot_from_browser_to_browser() {
+    let Some((runtime, dir)) = runtime_of("a_server_keeps_its_slot_from_browser_to_browser") else {
+        return;
+    };
+    let agent = Agent::new(&runtime);
+    assert_eq!(Wrapper::start(&agent).err().unwrap().code, ErrorCode::Busy);
+    let slot = FakeSlot::connect(&runtime, &dir, ALICE, AtStart::Run);
+    let mut wrapper = Wrapper::start(&agent).unwrap();
+    let again = Wrapper::start(&agent).err().unwrap();
+    assert_eq!(again.code, ErrorCode::Conflict, "{again:?}");
+    let full = Wrapper::start(&Agent::new(&runtime)).err().unwrap();
+    assert_eq!(full.code, ErrorCode::Busy, "{full:?}");
+    assert!(full.message.contains(NO_FREE_SLOT), "{full:?}");
+
+    let first = wrapper.browser(&slot, &agent);
+    let mut client = slot.client(&first).unwrap();
+    assert_serves(&mut client);
+    let lease = agent.lease();
+    // Both are in one slot.
+    assert_eq!(numbers(&runtime), (0, 1, 0, 0));
+    assert_eq!(wrapper.snapshot("1Z").as_deref(), Some("- button"));
+    assert_eq!(wrapper.snapshot("2Z"), None);
+    // The relay has one client, wherever it comes from.
+    assert!(slot.client(&first).is_err());
+
+    // The end of the browser is not that of its slot, and the next one has another secret.
+    agent.close();
+    assert_is_cut(&mut client);
+    let ended = expected(&[("launch", ""), ("revoke", "admin_revoked"), ("cleanup", "")]);
+    assert_eq!(records(&dir, &lease), ended);
+    assert_eq!(numbers(&runtime), (0, 1, 0, 0));
+    let second = wrapper.browser(&slot, &agent);
+    assert_ne!(first, second);
+    assert!(slot.client(&first).is_err());
+    assert_serves(&mut slot.client(&second).unwrap());
+
+    // The daemon's session expired, and the wrapper has a new one.
+    let next = Agent::new(&runtime);
+    runtime
+        .handle_bind_server(wrapper.number, &next.session)
+        .unwrap();
+    assert!(runtime.server_of(&agent.session).is_none());
+    agent.close();
+    let third = wrapper.browser(&slot, &next);
+    assert_serves(&mut slot.client(&third).unwrap());
+    assert_eq!(numbers(&runtime), (0, 1, 0, 0));
+    // Why there is no browser reaches the server as a class, and nothing else does.
+    wrapper.asks.send(Err("/home/secret".to_string())).unwrap();
+    let refused = slot.get("/json/version");
+    assert!(!refused.contains("secret"), "{refused}");
+
+    // The wrapper is killed.
+    let lease = next.lease();
+    wrapper.link.close();
+    until("the slot is free", || numbers(&runtime) == (1, 0, 0, 0));
+    let ended = expected(&[
+        ("launch", ""),
+        ("revoke", "principal_exit"),
+        ("cleanup", ""),
+    ]);
+    assert_eq!(records(&dir, &lease), ended);
+    assert_eq!(wrapper.output.read(&mut [0]).unwrap(), 0);
+    let gone = runtime.handle_bind_server(wrapper.number, &agent.session);
+    assert_eq!(gone.unwrap_err().code, ErrorCode::NotFound);
+
+    // The same session can have another server.
+    let wrapper = Wrapper::start(&next).unwrap();
+    let address = wrapper.browser(&slot, &next);
+    let mut client = slot.client(&address).unwrap();
+    assert_serves(&mut client);
+    runtime.shutdown();
+    assert_is_cut(&mut client);
+}
+
+#[test]
+fn a_server_belongs_to_one_user() {
+    let Some((runtime, dir)) = runtime_of("a_server_belongs_to_one_user") else {
+        return;
+    };
+    let _slot = FakeSlot::connect(&runtime, &dir, ALICE, AtStart::Run);
+    let agent = Agent::new(&runtime);
+    let wrapper = Wrapper::start(&agent).unwrap();
+    let other = Agent::new(&runtime);
+    let sessions = &runtime.managed_sessions[&other.profile];
+    let label = ExternalPrincipal::new("raa-token", "somebody").unwrap();
+    for session in sessions.lock().unwrap().iter_mut() {
+        if session.session_id == other.session {
+            session.external_principal = Some(label.clone());
+        }
+    }
+    let refused = runtime.handle_bind_server(wrapper.number, &other.session);
+    assert_eq!(refused.unwrap_err().code, ErrorCode::Forbidden);
+    let unknown = runtime.handle_bind_server(wrapper.number, &PrincipalSessionId::new());
+    assert_eq!(unknown.unwrap_err().code, ErrorCode::NotFound);
+    assert!(runtime.server_of(&agent.session).is_some());
+
+    // What a slot gets is a pipe, never something that others have too.
+    let null = || std::fs::File::open("/dev/null").unwrap().into();
+    let (link, _ours) = std::os::unix::net::UnixStream::pair().unwrap();
+    let context = AdminRequestContext {
+        stdio_fds: Some(StdioFds {
+            stdin: null(),
+            stdout: null(),
+            stderr: null(),
+        }),
+        link: Some(link.into()),
+    };
+    wrapper.link.close();
+    until("the slot is free", || numbers(&runtime) == (1, 0, 0, 0));
+    let command = ["/bin/true".to_string()];
+    let refused = runtime.handle_start_server(&agent.session, &command, &[], &context);
+    let refused = refused.unwrap_err();
+    assert!(refused.message.contains("not a pipe"), "{refused:?}");
+    until("the slot is free", || numbers(&runtime) == (1, 0, 0, 0));
+    runtime.shutdown();
+}
+
+#[test]
+fn a_lost_slot_ends_the_server_and_its_browser() {
+    let Some((runtime, dir)) = runtime_of("a_lost_slot_ends_the_server_and_its_browser") else {
+        return;
+    };
+    let slot = FakeSlot::connect(&runtime, &dir, ALICE, AtStart::Run);
+    let agent = Agent::new(&runtime);
+    let wrapper = Wrapper::start(&agent).unwrap();
+    let mut client = slot.client(&wrapper.browser(&slot, &agent)).unwrap();
+    let lease = agent.lease();
+    slot.launcher.hang_up();
+    assert_is_cut(&mut client);
+    until("the loss is recorded", || records(&dir, &lease).len() >= 4);
+    let kinds: Vec<_> = records(&dir, &lease)
+        .into_iter()
+        .map(|(kind, _)| kind)
+        .collect();
+    assert_eq!(kinds, ["launch", "crash", "cleanup", "quarantine"]);
+    // The wrapper hears of it.
+    until("the link is closed", || {
+        wrapper
+            .link
+            .send(&ToDaemon::NoBrowser { class: "x".into() })
+            .is_err()
+    });
+    until("the server is forgotten", || {
+        runtime.server_of(&agent.session).is_none()
+    });
     runtime.shutdown();
 }
 

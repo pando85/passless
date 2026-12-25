@@ -12,13 +12,13 @@ use crate::seccomp;
 
 use std::ffi::OsString;
 use std::io;
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
-use passless_core::slot::{self, Part, SIGN_SOCKET};
+use passless_core::slot::{self, Part, RELAY_PORT, SIGN_SOCKET};
 use serde::{Deserialize, Serialize};
 
 /// `raa-browser inner server|browser PROGRAM [ARG...]`
@@ -75,7 +75,7 @@ fn start_program(part: &str, program: &[OsString], channel: BorrowedFd) -> Resul
     let listener: OwnedFd = if part == part_name(Part::Server) {
         unshare(libc::CLONE_NEWIPC | libc::CLONE_NEWNET)?;
         loopback_up()?;
-        TcpListener::bind("127.0.0.1:0")
+        TcpListener::bind((Ipv4Addr::LOCALHOST, RELAY_PORT))
             .map_err(|e| failed("cannot listen for the relay", e))?
             .into()
     } else {

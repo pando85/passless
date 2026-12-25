@@ -32,10 +32,65 @@ const SPARE_PART: u64 = 16;
 /// What the browser gets of the daemon's environment, besides its home. All else may be a secret.
 const PASSED_ENV: [&str; 4] = ["PATH", "LANG", "LC_ALL", "TZ"];
 
+/// A slot for a browser.
+#[derive(Debug)]
+pub struct Place {
+    slot: Arc<Slot>,
+    /// `None`: the slot has the MCP server of the session too, and goes on when the browser ends.
+    events: Option<Receiver<SlotEvent>>,
+}
+
+impl Place {
+    /// A slot that the browser has for itself, and that ends with it.
+    pub fn whole((slot, events): (Slot, Receiver<SlotEvent>)) -> Self {
+        Self {
+            slot: Arc::new(slot),
+            events: Some(events),
+        }
+    }
+
+    /// The slot of an MCP server.
+    pub fn beside_server(slot: Arc<Slot>) -> Self {
+        Self { slot, events: None }
+    }
+
+    pub fn uid(&self) -> u32 {
+        self.slot.uid()
+    }
+}
+
+/// Tells when nothing of a browser runs any more.
+pub(super) struct BrowserEnd {
+    slot: Arc<Slot>,
+    /// Its number, if the slot goes on without it.
+    number: Option<u64>,
+}
+
+impl BrowserEnd {
+    /// Whether the browser is gone, or its slot is lost.
+    pub(super) fn is_over(&self) -> bool {
+        match self.number.filter(|_| !self.slot.is_gone()) {
+            Some(number) => !self.slot.has_browser(number),
+            None => self.slot.left().is_some(),
+        }
+    }
+
+    /// Whether it is known that nothing is left of the browser for another session.
+    pub(super) fn is_clean(&self) -> bool {
+        match self.number.filter(|_| !self.slot.is_gone()) {
+            // Its files go before the next one starts, or with the slot.
+            Some(number) => !self.slot.has_browser(number),
+            None => matches!(self.slot.left(), Some(Left::Clean | Left::Stopped)),
+        }
+    }
+}
+
 /// The browser of a lease, and the slot that it runs in.
 #[derive(Debug)]
 pub struct SlotBrowser {
     slot: Arc<Slot>,
+    /// Its number, if the slot has the session's MCP server too and goes on without it.
+    number: Option<u64>,
     events: Receiver<SlotEvent>,
     /// The sign transport serves it as long as the browser may sign in.
     sign_socket: Option<ServedSocket>,
@@ -45,18 +100,30 @@ pub struct SlotBrowser {
 }
 
 impl SlotBrowser {
-    pub(super) fn slot(&self) -> Arc<Slot> {
-        self.slot.clone()
+    pub(super) fn when_over(&self) -> BrowserEnd {
+        BrowserEnd {
+            slot: self.slot.clone(),
+            number: self.number,
+        }
+    }
+
+    /// Whether its slot has the session's MCP server too, which then is its CDP client.
+    pub(super) fn is_beside_server(&self) -> bool {
+        self.number.is_some()
     }
 
     pub(super) fn user(&self) -> u32 {
         self.slot.uid()
     }
 
-    /// End it, and all else in its slot. This does not wait.
+    /// End it, and the slot unless the MCP server is there too. This does not wait.
     pub(super) fn end(&mut self) {
         self.sign_socket = None;
-        self.slot.end();
+        match self.number {
+            // On an error the slot is gone.
+            Some(number) => drop(self.slot.stop_browser(number)),
+            None => self.slot.end(),
+        }
     }
 
     /// Take in what the slot said.
@@ -112,13 +179,19 @@ impl SlotBrowser {
     }
 }
 
+impl Drop for SlotBrowser {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 impl BrowserLauncher {
-    /// Start a browser in `slot`. The caller bound the bearer to the slot's user, and `sockets` accepts it
-    /// from there. On an error the slot is ended.
+    /// Start a browser at `place`. The caller bound the bearer to the slot's user, and `sockets` accepts it
+    /// from there. On an error the browser is ended, and the slot unless it has an MCP server.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_in_slot(
         &self,
-        (slot, events): (Slot, Receiver<SlotEvent>),
+        place: Place,
         sockets: &BrowserSockets,
         config: &BrowserConfig,
         profile_id: ProfileId,
@@ -138,6 +211,7 @@ impl BrowserLauncher {
         // The slot runs the same image, so what is missing here is missing there.
         let sign_proxy = self.sign_proxy()?;
         let files = files(metadata, &sign_proxy)?;
+        let Place { slot, events } = place;
         let limit = limit(config.profile_limit, slot.space());
         // The start URL waits for the extension, as in `launch`.
         let start = BrowserConfig {
@@ -152,30 +226,36 @@ impl BrowserLauncher {
 
         let lease_id = BrowserLeaseId::new();
         let now = self.clock.now();
-        let slot = Arc::new(slot);
+        let shared = events.is_none();
+        let (sender, own_events) = std::sync::mpsc::channel();
+        let sender = shared.then_some(sender);
         let running = slot
-            .start_browser(args, environment(), files, limit)
+            .start_browser(args, environment(), files, Some(limit), sender)
             .map_err(|why| match slot.is_gone() {
                 true => LaunchError::SlotLost(why),
                 false => LaunchError::SpawnFailed(why),
             })?;
+        // From here on it ends when this is dropped.
+        let mut browser = SlotBrowser {
+            slot,
+            number: shared.then_some(running.number),
+            events: events.unwrap_or(own_events),
+            sign_socket: None,
+            ended: None,
+            over_limit: false,
+        };
         let sign_socket = sockets
             .serve(running.listener, &metadata.bearer_token)
             .map_err(|e| LaunchError::SpawnFailed(format!("cannot use its sign socket: {e}")))?;
+        browser.sign_socket = Some(sign_socket);
         log::info!(
             "browser lease {lease_id}: runs in the browser slot of user {}",
-            slot.uid()
+            browser.user()
         );
         Ok(BrowserLease::new(LeaseParts {
             id: lease_id,
             profile_id,
-            process: BrowserProcess::Slot(SlotBrowser {
-                slot,
-                events,
-                sign_socket: Some(sign_socket),
-                ended: None,
-                over_limit: false,
-            }),
+            process: BrowserProcess::Slot(browser),
             manifest: None,
             runtime_dir_handle: None,
             login_deadline: now + clamp_login_timeout(config.login_timeout),

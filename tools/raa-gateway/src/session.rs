@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use passless_core::slot::EXIT_NO_SLOT;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -230,6 +231,8 @@ pub struct Session {
     child: Mutex<Option<Child>>,
     last_used: StdMutex<Instant>,
     closed: AtomicBool,
+    /// Its wrapper has ended with [`EXIT_NO_SLOT`].
+    found_no_slot: AtomicBool,
     /// The agent knows that the browser is new.
     introduced: AtomicBool,
     /// [`Self::shutdown`] has ended the wrapper.
@@ -296,6 +299,7 @@ impl Session {
             child: Mutex::new(Some(child)),
             last_used: StdMutex::new(Instant::now()),
             closed: AtomicBool::new(false),
+            found_no_slot: AtomicBool::new(false),
             // Whoever opens a browser with a call knows it.
             introduced: AtomicBool::new(purpose != Purpose::Client),
             gone: watch::Sender::new(false),
@@ -339,6 +343,11 @@ impl Session {
 
     pub fn protocol_version(&self) -> Option<&str> {
         self.protocol_version.get().map(String::as_str)
+    }
+
+    /// Whether the session has ended because no browser slot was free for it.
+    pub fn found_no_slot(&self) -> bool {
+        self.found_no_slot.load(Ordering::SeqCst)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -542,7 +551,10 @@ impl Session {
         let Some(mut child) = self.child.lock().await.take() else {
             return;
         };
-        if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+        if let Ok(status) = tokio::time::timeout(grace, child.wait()).await {
+            let code = status.ok().and_then(|status| status.code());
+            self.found_no_slot
+                .store(code == Some(EXIT_NO_SLOT), Ordering::SeqCst);
             return;
         }
         log::warn!(

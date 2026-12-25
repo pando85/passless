@@ -447,6 +447,9 @@ impl Gateway {
             "protocolVersion": SESSION_VERSION, "capabilities": {}, "clientInfo": client } });
         let answer = self.handshake(&session, message, id, None).await;
         if !answer.is_some_and(|answer| answer.get("result").is_some()) {
+            if session.found_no_slot() {
+                return Err(NotOpened::GatewayLimit);
+            }
             return Err(self.not_started());
         }
         let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });

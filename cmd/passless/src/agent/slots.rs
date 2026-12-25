@@ -16,8 +16,6 @@
 //! - **Silence is a lost slot.** The launcher says every second that it works, and only it can tell that
 //!   a browser stores too much.
 
-// TODO: only the browser of a session runs in its slot. The MCP server still runs next to the daemon.
-
 /// Lets a test play a slot: all its processes have one user.
 #[cfg(test)]
 pub(crate) mod testing {
@@ -42,7 +40,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -103,6 +101,8 @@ struct Options {
     /// How long the end of a browser may take.
     stop_within: Duration,
     clean_within: Duration,
+    /// How long it may take to read a snapshot. The launcher can be busy with a start meanwhile.
+    read_within: Duration,
     /// How long a launcher that is not starting or cleaning up may say nothing.
     silent_within: Duration,
 }
@@ -134,6 +134,7 @@ impl Options {
             start_within: Duration::from_secs(30),
             stop_within: Duration::from_secs(30),
             clean_within: Duration::from_secs(60),
+            read_within: Duration::from_secs(20),
             silent_within: Duration::from_secs(10),
         }
     }
@@ -228,6 +229,12 @@ struct Lease {
     /// The browser has a limit that it was not over yet.
     limited: bool,
     events: Sender<SlotEvent>,
+    /// How many browsers were started.
+    browsers: u64,
+    /// Who follows the last one, if that is not who has the slot.
+    browser_events: Option<Sender<SlotEvent>>,
+    /// Who waits for a snapshot.
+    reading: Option<Sender<bool>>,
     /// `End` was sent: by when the slot has to be clean.
     ending: Option<Instant>,
     left: Arc<OnceLock<Left>>,
@@ -352,6 +359,25 @@ impl SlotFd {
     }
 }
 
+impl SlotFd {
+    /// Take a connection at this socket if one comes within `time`. The slot shares the socket, so it can make
+    /// this wait for as long as it likes, until the socket is shut down.
+    pub fn accept(&self, time: Duration) -> io::Result<Option<OwnedFd>> {
+        let fd = self.as_fd().as_raw_fd();
+        if !wait_readable(fd, time) {
+            return Ok(None);
+        }
+        // SAFETY: a plain call on an open descriptor; what it returns is new.
+        unsafe {
+            let none = std::ptr::null_mut();
+            match libc::accept4(fd, none, std::ptr::null_mut(), libc::SOCK_CLOEXEC) {
+                -1 => Err(io::Error::last_os_error()),
+                connection => Ok(Some(OwnedFd::from_raw_fd(connection))),
+            }
+        }
+    }
+}
+
 impl AsFd for SlotFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_ref().expect("open until it is dropped").as_fd()
@@ -369,6 +395,16 @@ impl Drop for SlotFd {
         if let Some(fd) = self.fd.take() {
             self.closer.close(self.uid, fd);
         }
+    }
+}
+
+impl Lease {
+    fn tell(&self, part: Part, event: SlotEvent) {
+        let events = match (&self.browser_events, part) {
+            (Some(events), Part::Browser) => events,
+            _ => &self.events,
+        };
+        let _ = events.send(event);
     }
 }
 
@@ -446,17 +482,16 @@ pub enum SlotEvent {
     OverLimit,
 }
 
-/// What the daemon has of a program that runs in a slot.
+/// What the daemon has of a browser that runs in a slot.
 #[derive(Debug)]
 pub struct Running {
-    /// What the program reads: the MCP server's standard input, or the browser's CDP pipe.
+    /// Which of the slot's browsers it is.
+    pub number: u64,
+    /// The CDP pipe that the browser reads.
     pub input: OwnedFd,
-    /// What it writes: standard output, or the other CDP pipe.
+    /// The one that it writes to.
     pub output: OwnedFd,
-    /// The MCP server's standard error.
-    pub errors: Option<OwnedFd>,
-    /// Where it connects to the daemon: the MCP server to the CDP relay, the browser to the sign
-    /// transport. The slot can hold on to it and change it, `O_NONBLOCK` too.
+    /// Where it connects to the sign transport. The slot can hold on to it and change it, `O_NONBLOCK` too.
     pub listener: SlotFd,
 }
 
@@ -596,6 +631,9 @@ impl SlotPool {
             stopping: None,
             limited: false,
             events,
+            browsers: 0,
+            browser_events: None,
+            reading: None,
             ending: None,
             left: left.clone(),
         });
@@ -1051,16 +1089,22 @@ impl Shared {
                     lease.stopping = None;
                 }
                 lease.limited &= part != Part::Browser;
-                let _ = lease
-                    .events
-                    .send(SlotEvent::Exited(Exit { part, code, signal }));
+                lease.tell(part, SlotEvent::Exited(Exit { part, code, signal }));
                 Ok(())
             }
             (State::Taken(lease), FromSlot::OverLimit)
                 if lease.limited && lease.running.contains(&Part::Browser) && fds.is_empty() =>
             {
                 lease.limited = false;
-                let _ = lease.events.send(SlotEvent::OverLimit);
+                lease.tell(Part::Browser, SlotEvent::OverLimit);
+                Ok(())
+            }
+            (State::Taken(lease), FromSlot::Snapshot { found })
+                if lease.reading.is_some() && fds.is_empty() =>
+            {
+                if let Some(waiting) = lease.reading.take() {
+                    let _ = waiting.send(found);
+                }
                 Ok(())
             }
             (State::Taken(_) | State::Free { .. }, FromSlot::Alive) if fds.is_empty() => Ok(()),
@@ -1161,6 +1205,11 @@ impl Slot {
         self.space
     }
 
+    /// Close something that the slot has a say in, without waiting for it.
+    pub fn close(&self, fd: OwnedFd) {
+        drop(SlotFd::new(fd, self.link.uid, &self.shared.closer));
+    }
+
     /// Whether the slot does nothing more for this session.
     pub fn is_gone(&self) -> bool {
         self.with_lease(|_| Ok(())).is_err()
@@ -1171,57 +1220,87 @@ impl Slot {
         self.left.get().copied()
     }
 
-    /// Run the browser: [`Self::start`]. [`SlotEvent::OverLimit`] tells once that `/browser` holds more than
-    /// `limit` bytes.
+    /// Whether the browser with this number runs in the slot, or may.
+    pub fn has_browser(&self, number: u64) -> bool {
+        self.with_lease(|lease| {
+            let starting = matches!(lease.starting, Some((Part::Browser, _)));
+            let runs = starting || lease.running.contains(&Part::Browser);
+            Ok(runs && lease.browsers == number)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Run the browser: `args` in the slot, with `env` and nothing else as its environment, once `files` are
+    /// written to its directory. If the last one is being stopped, this waits for its end.
+    /// [`SlotEvent::OverLimit`] tells once that `/browser` holds more than `limit` bytes. `events` gets what
+    /// happens to this browser; without it, whoever took the slot does.
     pub fn start_browser(
         &self,
         args: Vec<String>,
         env: Vec<(String, String)>,
         files: Vec<SlotFile>,
-        limit: u64,
-    ) -> Result<Running, String> {
-        self.run(Part::Browser, args, env, files, Some(limit))
-    }
-
-    /// Run `args` in the slot, with `env` and nothing else as its environment, once `files` are written
-    /// to the directory of `part`.
-    pub fn start(
-        &self,
-        part: Part,
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-        files: Vec<SlotFile>,
-    ) -> Result<Running, String> {
-        self.run(part, args, env, files, None)
-    }
-
-    fn run(
-        &self,
-        part: Part,
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-        files: Vec<SlotFile>,
         limit: Option<u64>,
+        events: Option<Sender<SlotEvent>>,
     ) -> Result<Running, String> {
+        // It has a deadline, after which the slot is gone.
+        while self.with_lease(|lease| Ok(lease.stopping.is_some()))? {
+            thread::sleep(LOOK);
+        }
         let failed = |e: io::Error| format!("cannot make a pipe: {e}");
-        // All pipes are made here: a slot that made one could change it for the daemon too.
+        // The daemon makes the pipes: a slot that made one could change it for the daemon too.
         let (their_input, input) = std::io::pipe().map_err(failed)?;
         let (output, their_output) = std::io::pipe().map_err(failed)?;
-        let mut theirs = vec![OwnedFd::from(their_input), OwnedFd::from(their_output)];
-        let mut errors = None;
-        if part.pipes() == 3 {
-            let (ours, their_errors) = std::io::pipe().map_err(failed)?;
-            errors = Some(OwnedFd::from(ours));
-            theirs.push(their_errors.into());
-        }
         let message = ToSlot::Start {
-            part,
+            part: Part::Browser,
             args,
             env,
             files,
             limit,
         };
+        let theirs = vec![their_input.into(), their_output.into()];
+        let mut number = 0;
+        let listener = self.start(Part::Browser, &message, theirs, |lease| {
+            lease.browsers += 1;
+            lease.browser_events = events;
+            lease.limited = limit.is_some();
+            number = lease.browsers;
+        })?;
+        Ok(Running {
+            number,
+            input: input.into(),
+            output: output.into(),
+            listener,
+        })
+    }
 
+    /// Run the MCP server: `args` with `env` and nothing else as its environment. `pipes` are its standard
+    /// input, output and error. Returns the socket that it reaches at [`slot::RELAY_PORT`], which the slot can
+    /// hold on to and change, as that of the browser.
+    pub fn start_server(
+        &self,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        pipes: [OwnedFd; 3],
+    ) -> Result<SlotFd, String> {
+        let message = ToSlot::Start {
+            part: Part::Server,
+            args,
+            env,
+            files: Vec::new(),
+            limit: None,
+        };
+        self.start(Part::Server, &message, pipes.into(), |_| {})
+    }
+
+    /// Send the start of `part`, and wait for its socket. `accepted` is called before it is sent, unless the
+    /// slot runs one already.
+    fn start(
+        &self,
+        part: Part,
+        message: &ToSlot,
+        theirs: Vec<OwnedFd>,
+        accepted: impl FnOnce(&mut Lease),
+    ) -> Result<SlotFd, String> {
         let sending = self.sending();
         let (reply, answer) = mpsc::channel();
         self.with_lease(|lease| {
@@ -1229,13 +1308,11 @@ impl Slot {
                 return Err("the slot runs this program already".to_string());
             }
             lease.starting = Some((part, reply));
-            if part == Part::Browser {
-                lease.limited = limit.is_some();
-            }
+            accepted(lease);
             Ok(())
         })?;
         let fds: Vec<_> = theirs.iter().map(|fd| fd.as_fd()).collect();
-        if let Err(e) = slot::send(self.link.socket.as_fd(), &message, &fds) {
+        if let Err(e) = slot::send(self.link.socket.as_fd(), message, &fds) {
             if e.kind() == io::ErrorKind::InvalidData {
                 // It is too large, and was not sent.
                 let _ = self.with_lease(|lease| {
@@ -1250,29 +1327,64 @@ impl Slot {
         drop(sending);
         drop(fds);
         drop(theirs);
+        self.wait_for(&answer, self.shared.options.start_within)?
+    }
 
-        let listener = match answer.recv_timeout(self.shared.options.start_within) {
-            Ok(answer) => answer?,
-            Err(RecvTimeoutError::Disconnected) => return Err("the slot is gone".to_string()),
-            Err(RecvTimeoutError::Timeout) => {
+    /// Wait for the slot's answer. A slot that does not give it is lost.
+    fn wait_for<T>(&self, answer: &Receiver<T>, time: Duration) -> Result<T, String> {
+        answer.recv_timeout(time).map_err(|e| match e {
+            RecvTimeoutError::Disconnected => "the slot is gone".to_string(),
+            RecvTimeoutError::Timeout => {
                 self.link.close();
-                return Err("the slot did not answer in time".to_string());
+                "the slot did not answer in time".to_string()
             }
-        };
-        Ok(Running {
-            input: input.into(),
-            output: output.into(),
-            errors,
-            listener,
         })
     }
 
-    /// End the browser. An [`Exit`] follows, and only then can another one be started.
-    pub fn stop_browser(&self) -> Result<(), String> {
+    /// The content of a snapshot of the MCP server. `None`: there is no such one.
+    pub fn read_snapshot(&self, stamp: &str) -> Result<Option<Vec<u8>>, String> {
+        let copy = empty_file().map_err(|e| format!("cannot make a file in memory: {e}"))?;
+        let (reply, answer) = mpsc::channel();
+        {
+            let _sending = self.sending();
+            self.with_lease(|lease| {
+                if lease.reading.is_some() {
+                    return Err("the slot reads another snapshot".to_string());
+                }
+                lease.reading = Some(reply);
+                Ok(())
+            })?;
+            let stamp = stamp.to_string();
+            let message = ToSlot::ReadSnapshot { stamp };
+            slot::send(self.link.socket.as_fd(), &message, &[copy.as_fd()]).map_err(|e| {
+                self.link.close();
+                format!("cannot talk to the slot: {e}")
+            })?;
+        }
+        if !self.wait_for(&answer, self.shared.options.read_within)? {
+            return Ok(None);
+        }
+        // The slot has the file too, and its position. It may still change the content, which is its own.
+        let mut content = vec![0; slot::MAX_SNAPSHOT as usize];
+        let mut size = 0;
+        while size < content.len() {
+            match copy.read_at(&mut content[size..], size as u64) {
+                Ok(0) => break,
+                Ok(read) => size += read,
+                Err(e) => return Err(format!("cannot read a snapshot: {e}")),
+            }
+        }
+        content.truncate(size);
+        Ok(Some(content))
+    }
+
+    /// End the browser with this number, if it still runs. An [`Exit`] follows, and only then can another one
+    /// be started.
+    pub fn stop_browser(&self, number: u64) -> Result<(), String> {
         let _sending = self.sending();
         let until = Instant::now() + self.shared.options.stop_within;
         let runs = self.with_lease(|lease| {
-            let runs = lease.running.contains(&Part::Browser);
+            let runs = lease.running.contains(&Part::Browser) && lease.browsers == number;
             if runs {
                 lease.stopping.get_or_insert(until);
             }
@@ -1333,6 +1445,18 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.end();
+    }
+}
+
+/// A file that is only in memory.
+fn empty_file() -> io::Result<fs::File> {
+    // SAFETY: a plain call with a constant string; the result is new.
+    unsafe {
+        let fd = libc::memfd_create(c"snapshot".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fs::File::from_raw_fd(fd))
     }
 }
 

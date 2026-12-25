@@ -274,8 +274,8 @@ impl BrowserSockets {
             .name("agent-sign-slot".to_string())
             .spawn(move || {
                 while !socket.closed.load(Ordering::SeqCst) {
-                    match socket.accept() {
-                        Ok(Some(stream)) => shared.admit(stream, Some(socket.clone())),
+                    match socket.listener.accept(Duration::from_millis(200)) {
+                        Ok(Some(stream)) => shared.admit(stream.into(), Some(socket.clone())),
                         Ok(None) => {}
                         Err(e) => {
                             debug!("sign transport: the socket of a browser slot: {e}");
@@ -286,31 +286,6 @@ impl BrowserSockets {
                 }
             })?;
         Ok(served)
-    }
-}
-
-impl BrowserSocket {
-    fn accept(&self) -> std::io::Result<Option<UnixStream>> {
-        let mut poll = libc::pollfd {
-            fd: self.listener.as_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: a valid pollfd, and plain calls on an open descriptor. What `accept4` returns is new.
-        unsafe {
-            if libc::poll(&mut poll, 1, 200) != 1 {
-                return Ok(None);
-            }
-            match libc::accept4(
-                poll.fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                libc::SOCK_CLOEXEC,
-            ) {
-                -1 => Err(std::io::Error::last_os_error()),
-                fd => Ok(Some(UnixStream::from(OwnedFd::from_raw_fd(fd)))),
-            }
-        }
     }
 }
 

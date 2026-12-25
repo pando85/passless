@@ -25,11 +25,11 @@ use crate::agent::audit_events::{
 };
 use crate::agent::browser::{
     BrowserConfig, CdpError, INTERCEPTION_ATTACH_TIMEOUT, InterceptionState, LaunchError,
-    LeaseState, await_interception,
+    LeaseState, Place, await_interception,
 };
 use crate::agent::capacity::descriptors_low;
 use crate::agent::cdp_owner::{check_client_process, check_client_user};
-use crate::agent::cdp_relay::{Limits, RelayOptions};
+use crate::agent::cdp_relay::{ClientCheck, Limits, RelayOptions};
 use crate::agent::cookies;
 use crate::agent::identity::ProcessIdentityDigest;
 use crate::agent::lock_order::{LockLevel, Tracked, lock};
@@ -161,8 +161,15 @@ impl AgentRuntime {
                 if !relayed {
                     return Ok(endpoint);
                 }
-                self.serve_cdp_relay(lease_id, profile_id, external_principal, client_roots)
-                    .map(Some)
+                {
+                    let relay = self.serve_cdp_relay(
+                        lease_id,
+                        (profile_id, session_id),
+                        external_principal,
+                        client_roots,
+                    );
+                    relay.map(Some)
+                }
             })
         };
 
@@ -360,7 +367,14 @@ impl AgentRuntime {
             socket_path: sign_socket.to_string_lossy().into_owned(),
             bearer_token: bearer_token.clone(),
         };
-        let started = self.start_browser(&config, profile_id, &session, &metadata, &turn);
+        let started = self.start_browser(
+            &config,
+            profile_id,
+            &session,
+            &metadata,
+            &turn,
+            Some(session_id),
+        );
         let lease_id = match started {
             Ok(id) => id,
             Err(e) => {
@@ -525,19 +539,27 @@ impl AgentRuntime {
         session: &AgentSession,
         metadata: &crate::agent::browser::AgentEndpointMetadata,
         turn: &LaunchTurn<'_>,
+        session_id: Option<&PrincipalSessionId>,
     ) -> Result<BrowserLeaseId, LaunchError> {
         let launcher = self.manager().launcher();
         let cancelled = || turn.is_cancelled() || self.shutdown.load(Ordering::Acquire);
         let launched = match &self.slots {
             Some(slots) => {
+                let server = session_id.and_then(|session_id| self.server_of(session_id));
                 let start = || {
-                    let taken = slots
-                        .pool
-                        .wait_for_slot(&cancelled)
-                        .map_err(|why| no_slot(why, self.manager().next_expiry()))?;
-                    session.bind_browser_uid(taken.0.uid());
+                    let place = match &server {
+                        Some(server) => Place::beside_server(server.slot()),
+                        None => {
+                            let taken = slots
+                                .pool
+                                .wait_for_slot(&cancelled)
+                                .map_err(|why| no_slot(why, self.manager().next_expiry()))?;
+                            Place::whole(taken)
+                        }
+                    };
+                    session.bind_browser_uid(place.uid());
                     launcher.launch_in_slot(
-                        taken,
+                        place,
                         &slots.sockets,
                         config,
                         profile_id.clone(),
@@ -546,7 +568,8 @@ impl AgentRuntime {
                     )
                 };
                 match start() {
-                    Err(LaunchError::SlotLost(why)) => {
+                    // With the slot of its MCP server, the whole session is lost.
+                    Err(LaunchError::SlotLost(why)) if server.is_none() => {
                         log::warn!("profile '{profile_id}': {why}; trying another browser slot");
                         start()
                     }
@@ -604,10 +627,11 @@ impl AgentRuntime {
     fn serve_cdp_relay(
         &self,
         lease_id: &BrowserLeaseId,
-        profile_id: &ProfileId,
+        (profile_id, session_id): (&ProfileId, &PrincipalSessionId),
         external_principal: Option<&ExternalPrincipal>,
         client_roots: &[u32],
     ) -> Result<String, ProtocolError> {
+        let server = self.server_of(session_id);
         let options = || {
             let roots: Arc<[u32]> = client_roots.into();
             let users_of = Arc::clone(&roots);
@@ -616,14 +640,18 @@ impl AgentRuntime {
             let lease = lease_id.clone();
             let external_principal = external_principal.cloned();
             let audited = std::cell::Cell::new(0u32);
+            let (user_check, client_check): (ClientCheck, ClientCheck) = match &server {
+                // Only the session's own MCP server reaches the port where its clients come in.
+                Some(_) => (Arc::new(|_, _| Ok(())), Arc::new(|_, _| Ok(()))),
+                None => (
+                    Arc::new(move |client, relay| check_client_user(client, relay, &users_of)),
+                    Arc::new(move |client, relay| check_client_process(client, relay, &roots)),
+                ),
+            };
             RelayOptions {
                 label: format!("browser lease {lease_id}"),
-                user_check: Arc::new(move |client, relay| {
-                    check_client_user(client, relay, &users_of)
-                }),
-                client_check: Arc::new(move |client, relay| {
-                    check_client_process(client, relay, &roots)
-                }),
+                user_check,
+                client_check,
                 on_refused: Box::new(move |method| {
                     if audited.get() >= MAX_AUDITED_REFUSALS {
                         return;
@@ -648,7 +676,7 @@ impl AgentRuntime {
         if !manager.lease_is_relayed(lease_id) {
             check_descriptors()?;
         }
-        manager
+        let endpoint = manager
             .serve_cdp_relay(lease_id, options)
             .map_err(|e| match e {
                 CdpError::Busy => ProtocolError::new(
@@ -661,7 +689,13 @@ impl AgentRuntime {
                     format!("the browser cannot be served to an MCP server: {e}"),
                     RecommendedAction::RetryWithBackoff,
                 ),
-            })
+            })?;
+        if let Some(server) = &server
+            && let Some(door) = manager.relay_door(lease_id)
+        {
+            server.set_relay(door);
+        }
+        Ok(endpoint)
     }
 
     /// The cookies the session's browser would send to `url`, for `passless_scrape` on a relayed
@@ -987,7 +1021,7 @@ pub(super) fn lease_cdp_access(
 
 /// Why a session gets no browser, and when it is worth asking again: `next_expiry` is how long the
 /// browser runs at most that ends first.
-fn no_slot(why: NoSlot, next_expiry: Option<Duration>) -> LaunchError {
+pub(super) fn no_slot(why: NoSlot, next_expiry: Option<Duration>) -> LaunchError {
     LaunchError::NoSlot(match why {
         NoSlot::Cancelled => return LaunchError::Cancelled,
         NoSlot::NotConnected => format!(

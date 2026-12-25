@@ -1540,6 +1540,9 @@ impl Gateway {
                 }
                 response
             }
+            None if session.found_no_slot() => {
+                return Err(Unserved::NotOpened(NotOpened::GatewayLimit));
+            }
             None => plain(StatusCode::BAD_GATEWAY, "the MCP server did not initialize"),
         })
     }

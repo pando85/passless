@@ -13,7 +13,7 @@ use crate::sandbox::{self, Report, part_name};
 use crate::volumes::Volumes;
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -21,7 +21,10 @@ use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use passless_core::slot::{self, ALIVE_EVERY, FromSlot, PROTOCOL, Part, SlotFile, ToSlot};
+use passless_core::slot::{
+    self, ALIVE_EVERY, FromSlot, MAX_SNAPSHOT, PROTOCOL, Part, SERVER_DIR, SNAPSHOT_DIR, SlotFile,
+    ToSlot,
+};
 
 /// How long to wait before the next try to connect.
 const RETRY: Duration = Duration::from_secs(1);
@@ -418,6 +421,13 @@ impl Slot {
                 ToSlot::StopBrowser if busy => {
                     processes::kill_children_but(self.server, &mut self.ended)?;
                 }
+                // The server may have ended just before.
+                ToSlot::ReadSnapshot { stamp } if busy && fds.len() == 1 => {
+                    let copy = fds.into_iter().next().map(fs::File::from);
+                    let found =
+                        copy.is_some_and(|copy| copy_snapshot(&stamp, copy).unwrap_or(false));
+                    say(FromSlot::Snapshot { found }, &[])?;
+                }
                 ToSlot::End if greeted => {
                     self.clean()?;
                     busy = false;
@@ -617,6 +627,38 @@ impl Slot {
         };
         self.clean()?;
         result
+    }
+}
+
+/// Copy a snapshot of the MCP server to `copy`. `false`: there is none that may be read. The server can put
+/// anything in its place meanwhile, so nothing here follows a link or waits.
+fn copy_snapshot(stamp: &str, mut copy: fs::File) -> io::Result<bool> {
+    let Some(name) = slot::snapshot_file(stamp) else {
+        return Ok(false);
+    };
+    let root = open_below(None, SERVER_DIR, libc::O_DIRECTORY)?;
+    let dir = open_below(Some(&root), SNAPSHOT_DIR, libc::O_DIRECTORY)?;
+    let file = open_below(Some(&dir), &name, libc::O_NONBLOCK)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT {
+        return Ok(false);
+    }
+    io::copy(&mut file.take(MAX_SNAPSHOT), &mut copy)?;
+    Ok(true)
+}
+
+/// Open `name` in `dir` to read, or an absolute path, unless it is a link.
+fn open_below(dir: Option<&fs::File>, name: &str, flags: libc::c_int) -> io::Result<fs::File> {
+    let name = std::ffi::CString::new(name)?;
+    let dir = dir.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | flags;
+    // SAFETY: the string is terminated and outlives the call; the result is new.
+    unsafe {
+        let fd = libc::openat(dir, name.as_ptr(), flags);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fs::File::from_raw_fd(fd))
     }
 }
 

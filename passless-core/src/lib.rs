@@ -6,6 +6,8 @@ pub mod error;
 pub mod metrics;
 #[cfg(feature = "slot")]
 pub mod slot;
+#[cfg(feature = "slot")]
+pub mod snapshot;
 #[cfg(feature = "sync")]
 pub mod sync;
 

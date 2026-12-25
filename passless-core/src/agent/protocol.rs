@@ -432,6 +432,20 @@ pub enum AdminRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         external_principal: Option<ExternalPrincipal>,
     },
+    /// Run an MCP server in a browser slot (docs/raa/slots.md), for the client that launched this session.
+    /// Four descriptors come with it: the server's standard input, output and error, each a pipe, and the
+    /// client's end of the link that says how long the server is wanted.
+    StartServer {
+        session_id: PrincipalSessionId,
+        command: Vec<String>,
+        /// All of its environment.
+        env: Vec<(String, String)>,
+    },
+    /// The browsers of this session belong to the MCP server from now on. The one before it has ended.
+    BindServer {
+        server: u64,
+        session_id: PrincipalSessionId,
+    },
     TerminatePrincipal {
         profile_id: ProfileId,
     },
@@ -618,6 +632,8 @@ pub enum AdminResponse {
     DelegationList(GrantList),
     DelegationRevoked,
     PrincipalLaunched(PrincipalLaunchedResponse),
+    ServerStarted { server: u64 },
+    ServerBound,
     BrowserLaunched(BrowserLaunchedResponse),
     PrincipalTerminated,
     ProfileUnlocked { credentials: u32 },
@@ -1605,6 +1621,31 @@ fn check_str(s: &str, field: &str, max_len: usize, errors: &mut Vec<String>) {
     }
 }
 
+fn check_command(request: &str, command: &[String], errors: &mut Vec<String>) {
+    if command.is_empty() {
+        errors.push(format!("{request}: command must not be empty"));
+    }
+    if command.len() > MAX_ARGV_COUNT {
+        errors.push(format!(
+            "{request}: command exceeds maximum arg count {MAX_ARGV_COUNT} (got {})",
+            command.len()
+        ));
+    }
+    for (i, arg) in command.iter().enumerate() {
+        if arg.contains('\0') {
+            errors.push(format!(
+                "{request}: command[{i}] must not contain null bytes"
+            ));
+        }
+        if arg.len() > MAX_ARGV_LEN {
+            errors.push(format!(
+                "{request}: command[{i}] exceeds maximum length {MAX_ARGV_LEN} (got {})",
+                arg.len()
+            ));
+        }
+    }
+}
+
 impl Validate for AdminRequest {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = Vec::new();
@@ -1673,33 +1714,23 @@ impl Validate for AdminRequest {
                 {
                     errors.push(format!("launch_principal: external_principal: {e}"));
                 }
-                if command.is_empty() {
-                    errors.push("launch_principal: command must not be empty".into());
-                }
-                if command.len() > MAX_ARGV_COUNT {
+                check_command("launch_principal", command, &mut errors);
+            }
+            Self::StartServer { command, env, .. } => {
+                check_command("start_server", command, &mut errors);
+                if env.len() > MAX_ARGV_COUNT {
                     errors.push(format!(
-                        "launch_principal: command exceeds maximum arg count {} (got {})",
-                        MAX_ARGV_COUNT,
-                        command.len()
+                        "start_server: env exceeds maximum count {MAX_ARGV_COUNT} (got {})",
+                        env.len()
                     ));
                 }
-                for (i, arg) in command.iter().enumerate() {
-                    if arg.contains('\0') {
-                        errors.push(format!(
-                            "launch_principal: command[{}] must not contain null bytes",
-                            i
-                        ));
-                    }
-                    if arg.len() > MAX_ARGV_LEN {
-                        errors.push(format!(
-                            "launch_principal: command[{}] exceeds maximum length {} (got {})",
-                            i,
-                            MAX_ARGV_LEN,
-                            arg.len()
-                        ));
+                for (name, value) in env {
+                    if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+                        errors.push(format!("start_server: env: invalid variable {name:?}"));
                     }
                 }
             }
+            Self::BindServer { .. } => {}
             Self::TerminatePrincipal { .. } | Self::LockProfile { .. } => {}
             Self::UnlockProfile { user_token, .. } => check_str(
                 user_token.expose(),
@@ -3455,6 +3486,24 @@ mod tests {
         };
         let errs = req.validate().unwrap_err();
         assert!(errs.0.iter().any(|e| e.contains("null")));
+    }
+
+    #[test]
+    fn validate_start_server() {
+        let request = |command: &str, name: &str, value: &str| AdminRequest::StartServer {
+            session_id: PrincipalSessionId::new(),
+            command: vec![command.into()],
+            env: vec![(name.into(), value.into())],
+        };
+        assert!(request("/bin/true", "A", "b=c").validate().is_ok());
+        for (command, name, value) in [
+            ("/bin/true\0", "A", "b"),
+            ("/bin/true", "", "b"),
+            ("/bin/true", "A=B", "b"),
+            ("/bin/true", "A", "\0"),
+        ] {
+            assert!(request(command, name, value).validate().is_err());
+        }
     }
 
     #[test]

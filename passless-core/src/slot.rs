@@ -13,6 +13,8 @@
 //!          ── Started + one listening socket ────────▶
 //!          ── Alive ─────────────────────────────────▶  every second, from Hello on
 //!          ── Exited, OverLimit ─────────────────────▶
+//!          ◀─ ReadSnapshot + an empty file ───────────
+//!          ── Snapshot ──────────────────────────────▶  the file has the content
 //!          ◀─ End ────────────────────────────────────
 //!          ── Clean ─────────────────────────────────▶  the slot is free again
 //! ```
@@ -49,12 +51,33 @@ pub const BROWSER_DIR: &str = "/browser/browser";
 /// The sign transport's socket, in [`BROWSER_DIR`].
 pub const SIGN_SOCKET: &str = "/browser/browser/sign.sock";
 
+/// Where the MCP server reaches the daemon, on the loopback of its own network namespace, in which nothing
+/// else listens.
+pub const RELAY_PORT: u16 = 9222;
+/// Where Playwright MCP puts its snapshots, in [`SERVER_DIR`].
+pub const SNAPSHOT_DIR: &str = ".playwright-mcp";
+/// The largest snapshot that is read.
+pub const MAX_SNAPSHOT: u64 = 4 * 1024 * 1024;
+
+/// The exit code of `passless agent mcp` when no slot is free for its MCP server (`EX_TEMPFAIL`).
+pub const EXIT_NO_SLOT: i32 = 75;
+
+/// The name of a snapshot's file in [`SNAPSHOT_DIR`]. `None`: Playwright MCP writes no such `stamp`. It
+/// cannot lead to another directory.
+pub fn snapshot_file(stamp: &str) -> Option<String> {
+    let fits = (1..=64).contains(&stamp.len())
+        && stamp
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    fits.then(|| format!("page-{stamp}.yml"))
+}
+
 /// A program that the launcher runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Part {
     /// The MCP server. `Start` brings its standard input, output and error; `Started` brings a TCP
-    /// socket that listens on the loopback of its network namespace, for the CDP relay.
+    /// socket that listens at [`RELAY_PORT`] of its network namespace, for the CDP relay.
     Server,
     /// Chromium. `Start` brings the pipe it reads CDP from and the one it writes to, which it gets
     /// as descriptors 3 and 4; `Started` brings the listening Unix socket at [`SIGN_SOCKET`].
@@ -117,6 +140,9 @@ pub enum ToSlot {
     },
     /// Kill the browser. The answer is `Exited`.
     StopBrowser,
+    /// Copy the MCP server's [`snapshot_file`] of this `stamp` into the empty file that comes with this.
+    /// The answer is `Snapshot`.
+    ReadSnapshot { stamp: String },
     /// The session is over: kill everything and empty the volumes. The answer is `Clean`.
     End,
 }
@@ -129,6 +155,7 @@ impl std::fmt::Debug for ToSlot {
             ToSlot::Refused { .. } => "Refused",
             ToSlot::Start { part, .. } => return write!(f, "Start({part:?})"),
             ToSlot::StopBrowser => "StopBrowser",
+            ToSlot::ReadSnapshot { .. } => "ReadSnapshot",
             ToSlot::End => "End",
         })
     }
@@ -181,6 +208,8 @@ pub enum FromSlot {
         code: Option<i32>,
         signal: Option<i32>,
     },
+    /// Whether there is such a snapshot, and all of it is in the file that came with `ReadSnapshot`.
+    Snapshot { found: bool },
     /// The browser's files take more than the limit that it was started with. Said once for each start.
     OverLimit,
     /// The launcher works. Said every [`ALIVE_EVERY`], unless it is starting or cleaning up.
@@ -444,6 +473,25 @@ mod tests {
             recv(b.as_fd()).unwrap(),
             Some((FromSlot::Clean, fds)) if fds.is_empty()
         ));
+    }
+
+    #[test]
+    fn a_snapshot_has_one_kind_of_name() {
+        let name = snapshot_file("2026-12-25T10-11-12-345Z");
+        assert_eq!(name.as_deref(), Some("page-2026-12-25T10-11-12-345Z.yml"));
+        for stamp in [
+            "",
+            ".",
+            "../x",
+            "a/b",
+            "a.b",
+            "a b",
+            "é",
+            "a\0",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(snapshot_file(stamp), None, "{stamp:?}");
+        }
     }
 
     #[test]

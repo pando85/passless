@@ -33,10 +33,12 @@ use super::firecrawl::{SCRAPE_TOOL_NAME, scrape_tool_definition};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use passless_core::snapshot::inline_snapshot;
 
 use passless_core::agent::protocol::{
     AccessRequestState, AccessRequestStatus, GrantAction, MAX_ACCESS_WAIT_MS,
@@ -53,6 +55,8 @@ pub const LIST_TOOL_NAME: &str = "passless_list_accounts";
 const MAX_ACCOUNT_CHARS: usize = 256;
 /// The longest RP ID the tools accept, in characters.
 const MAX_RP_ID_CHARS: usize = 253;
+/// What is in each line with a link to a snapshot.
+const SNAPSHOT_LINK: &str = "- [Snapshot](";
 /// Lines longer than this are forwarded without being parsed.
 pub const MAX_INSPECTED_LINE: usize = 4 * 1024 * 1024;
 /// Tool calls the relay runs at once; the next one is answered `busy`.
@@ -89,6 +93,12 @@ pub trait ScrapeTool: Send + Sync + 'static {
     fn scrape(&self, arguments: &Value) -> Result<String, String>;
 }
 
+/// Reads the snapshots of a Playwright MCP that runs where its client cannot open its files.
+pub trait Snapshots: Send + Sync + 'static {
+    /// The content of the snapshot with this stamp (`passless_core::slot::snapshot_file`).
+    fn read(&self, stamp: &str) -> Option<String>;
+}
+
 /// The tools a relay adds, each on its own condition.
 #[derive(Clone, Default)]
 pub struct Tools {
@@ -96,6 +106,8 @@ pub struct Tools {
     pub access: Option<Arc<dyn AccessTool>>,
     /// [`SCRAPE_TOOL_NAME`] (`[agents.firecrawl]`).
     pub scrape: Option<Arc<dyn ScrapeTool>>,
+    /// Puts the content of a snapshot in the place of its link.
+    pub snapshots: Option<Arc<dyn Snapshots>>,
 }
 
 impl Tools {
@@ -380,9 +392,16 @@ impl Relay {
         }
     }
 
-    /// A server line that answers a recorded `tools/list`: the same message with the tool
-    /// appended. `None`: forward the line as it is.
+    /// A server line that links to a snapshot: the same message with its content. One that answers a recorded
+    /// `tools/list`: the same message with the tool appended. `None`: forward the line as it is.
     pub fn amend_server_line(&self, line: &[u8]) -> Option<Vec<u8>> {
+        if let Some(snapshots) = &self.tools.snapshots
+            && std::str::from_utf8(line).is_ok_and(|line| line.contains(SNAPSHOT_LINK))
+        {
+            let mut message: Value = serde_json::from_slice(line).ok()?;
+            inline_snapshot(&mut message, |stamp| snapshots.read(stamp));
+            return serde_json::to_vec(&message).ok();
+        }
         // Cheap test first: the hot path is every other message.
         if lock(&self.lists).is_empty() {
             return None;
@@ -667,9 +686,20 @@ impl<W: Write> ClientOut<W> {
 /// client.
 pub struct RelayHandle {
     server_pump: JoinHandle<()>,
+    client_left: Arc<AtomicBool>,
 }
 
 impl RelayHandle {
+    /// Whether the client has closed its side, so that the server is expected to end.
+    pub fn has_client_left(&self) -> bool {
+        self.client_left.load(Ordering::SeqCst)
+    }
+
+    /// Whether the server has closed its output, and the client has all of it.
+    pub fn is_over(&self) -> bool {
+        self.server_pump.is_finished()
+    }
+
     /// Wait (briefly) for the server's output to drain: the server has exited, so its end of the
     /// pipe is closed and the pump ends by itself.
     pub fn finish(self) {
@@ -700,12 +730,15 @@ where
     let relay = Arc::new(Relay::new(tools));
     let out = Arc::new(ClientOut::new(client_out));
 
+    let client_left = Arc::new(AtomicBool::new(false));
+
     let client_pump = {
+        let client_left = Arc::clone(&client_left);
         let relay = Arc::clone(&relay);
         let out = Arc::clone(&out);
         move || {
             let mut server_in = server_in;
-            let _ = split_lines(client_in, |piece| match &piece {
+            let ended = split_lines(client_in, |piece| match &piece {
                 Piece::Line { bytes, newline } => match relay.classify_client_line(bytes) {
                     ClientLine::Forward => {
                         server_in.write_all(bytes)?;
@@ -752,6 +785,7 @@ where
                     server_in.flush()
                 }
             });
+            client_left.store(ended.is_ok(), Ordering::SeqCst);
             // The client is gone (or the server): dropping `server_in` closes its stdin.
         }
     };
@@ -780,7 +814,10 @@ where
         .name("passless-mcp-relay-out".to_string())
         .spawn(server_pump)
         .expect("spawn the relay's server pump");
-    RelayHandle { server_pump }
+    RelayHandle {
+        server_pump,
+        client_left,
+    }
 }
 
 /// Spawn `command` (an MCP server) with its stdin and stdout piped to a relay that talks to this

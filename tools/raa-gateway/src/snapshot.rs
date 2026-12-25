@@ -1,74 +1,25 @@
-//! Playwright MCP writes the snapshot taken after an action (`browser_navigate`,
-//! `browser_click`, ...) to a file in its working directory and answers with a link to it, which
-//! a remote client cannot open. The gateway puts the file's content in the place of the link.
+//! The snapshots that Playwright MCP leaves in the working directory of its session
+//! ([`passless_core::snapshot`]). There are none if it runs in a browser slot: its wrapper has replaced the
+//! links already.
 
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use passless_core::slot::{MAX_SNAPSHOT, SNAPSHOT_DIR, snapshot_file};
+use passless_core::snapshot::inline_snapshot;
 use serde_json::Value;
 
-/// Largest snapshot put in a response; a larger one stays a link (`browser_snapshot` returns it).
-const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Replace the snapshot links in a `tools/call` response with the content of the files under
-/// `workdir`.
+/// Replace the snapshot link in a `tools/call` response with the content of the file under `workdir`. A
+/// larger one than [`MAX_SNAPSHOT`] stays a link (`browser_snapshot` returns it).
 pub fn inline_snapshots(response: &mut Value, workdir: &Path) {
-    let Some(content) = response
-        .pointer_mut("/result/content")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    for item in content {
-        if let Some(Value::String(text)) = item.get_mut("text")
-            && let Some(inlined) = inline(text, workdir)
-        {
-            *text = inlined;
-        }
-    }
+    inline_snapshot(response, |stamp| {
+        read(&workdir.join(SNAPSHOT_DIR).join(snapshot_file(stamp)?))
+    });
 }
 
-/// `text` with its snapshot links inlined, or `None` if there is none to inline. Only the line
-/// under a `### Snapshot` heading counts.
-fn inline(text: &str, workdir: &Path) -> Option<String> {
-    let mut changed = false;
-    let mut heading = false;
-    let lines: Vec<String> = text
-        .split('\n')
-        .map(|line| {
-            let snapshot = heading
-                .then(|| linked_file(line))
-                .flatten()
-                .and_then(|file| read(&workdir.join(file)));
-            heading = line == "### Snapshot" || line.starts_with("### Snapshot r");
-            match snapshot {
-                Some(snapshot) => {
-                    changed = true;
-                    format!("```yaml\n{}\n```", snapshot.trim_end())
-                }
-                None => line.to_string(),
-            }
-        })
-        .collect();
-    changed.then(|| lines.join("\n"))
-}
-
-/// The file of a `- [Snapshot](.playwright-mcp/page-<timestamp>.yml)` line. No other name is
-/// read, so a link cannot reach outside that directory.
-fn linked_file(line: &str) -> Option<&str> {
-    let file = line.strip_prefix("- [Snapshot](")?.strip_suffix(')')?;
-    let stamp = file
-        .strip_prefix(".playwright-mcp/page-")?
-        .strip_suffix(".yml")?;
-    stamp
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        .then_some(file)
-}
-
-/// A regular file of at most [`MAX_SNAPSHOT_BYTES`], not reached through a symlink.
+/// A regular file of at most [`MAX_SNAPSHOT`], not reached through a symlink.
 fn read(path: &Path) -> Option<String> {
     let file = OpenOptions::new()
         .read(true)
@@ -76,13 +27,11 @@ fn read(path: &Path) -> Option<String> {
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_BYTES {
+    if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT {
         return None;
     }
     let mut content = String::new();
-    file.take(MAX_SNAPSHOT_BYTES)
-        .read_to_string(&mut content)
-        .ok()?;
+    file.take(MAX_SNAPSHOT).read_to_string(&mut content).ok()?;
     Some(content)
 }
 

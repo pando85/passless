@@ -57,6 +57,16 @@ impl EnsureError {
             None => classify_ensure_error(&self.message),
         }
     }
+
+    /// The class alone, for the MCP server. The answer to it never carries the daemon's message: that may
+    /// hold paths or policy details. The wrapper's stderr gets the full text (the `agent` client
+    /// subcommands run before logging is initialised, so a `log::` call would be dropped there); the
+    /// daemon's own log has the refusal or the launch error from its side.
+    pub fn report(&self) -> &'static str {
+        let (class, _hint) = self.classify();
+        report_to_wrapper_stderr(&bootstrap_failure_message(class, &self.message));
+        class
+    }
 }
 
 impl From<String> for EnsureError {
@@ -105,7 +115,7 @@ impl CdpBootstrap {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
-        let ensure_browser = Arc::new(ensure_browser);
+        let ensure_browser = Arc::new(move || ensure_browser().map_err(|e| e.report()));
         let active = Arc::new(AtomicUsize::new(0));
 
         let join = thread::Builder::new()
@@ -128,7 +138,7 @@ impl CdpBootstrap {
                                     let _guard = ConnectionGuard(active_worker);
                                     if let Err(e) = handle_connection(
                                         stream,
-                                        &token_worker,
+                                        Some(&token_worker),
                                         ensure_worker.as_ref(),
                                     ) {
                                         log::debug!("CDP bootstrap request failed: {e}");
@@ -194,13 +204,15 @@ impl Drop for ConnectionGuard {
     }
 }
 
-fn handle_connection<F>(
+/// Answer one request. `token`: what the caller has to know, unless nobody else can reach this. An error of
+/// `ensure_browser` is a class.
+pub(super) fn handle_connection<F>(
     mut stream: TcpStream,
-    token: &str,
+    token: Option<&str>,
     ensure_browser: &F,
 ) -> Result<(), std::io::Error>
 where
-    F: Fn() -> Result<String, EnsureError> + ?Sized,
+    F: Fn() -> Result<String, &'static str> + ?Sized,
 {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -267,14 +279,7 @@ where
                         &[],
                     )
                 }
-                Err(e) => {
-                    // The answer carries the failure's class and a fixed hint, never the
-                    // daemon's message: that may hold paths or policy details. The wrapper's
-                    // stderr gets the full text (the `agent` client subcommands run before
-                    // logging is initialised, so a `log::` call would be dropped there); the
-                    // daemon's own log has the refusal or the launch error from its side.
-                    let (class, _hint) = e.classify();
-                    report_to_wrapper_stderr(&bootstrap_failure_message(class, &e.message));
+                Err(class) => {
                     let local = stream.local_addr()?;
                     let body = serde_json::json!({
                         "Browser": "Passless managed browser (unavailable)",
@@ -349,6 +354,19 @@ const KNOWN_CLASSES: &[&str] = &[
     "refused",
     "unavailable",
 ];
+
+/// Whether `path` is that of a browser that there is not.
+pub(super) fn is_unavailable_path(path: &str) -> bool {
+    path.starts_with(UNAVAILABLE_PATH)
+}
+
+/// The class that `name` names.
+pub(super) fn known_class(name: &str) -> &'static str {
+    KNOWN_CLASSES
+        .iter()
+        .find(|class| **class == name)
+        .unwrap_or(&"unavailable")
+}
 
 /// The fixed, secret-free hint of a class: what happened and where to look.
 fn hint_for(class: &str) -> String {
@@ -483,7 +501,10 @@ fn classify_ensure_error(error: &str) -> (&'static str, String) {
 }
 
 /// Whether `request` carries the bootstrap's bearer.
-fn authorized(request: &HttpRequest, token: &str) -> bool {
+fn authorized(request: &HttpRequest, token: Option<&str>) -> bool {
+    let Some(token) = token else {
+        return true;
+    };
     let Some(auth) = request.header("authorization") else {
         return false;
     };

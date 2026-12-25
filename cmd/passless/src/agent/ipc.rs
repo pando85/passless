@@ -772,8 +772,20 @@ fn send_error_responses(
     send_response(fd, &response)
 }
 
+#[derive(Default)]
 pub struct AdminRequestContext {
     pub stdio_fds: Option<StdioFds>,
+    /// The link that comes with `StartServer`.
+    pub link: Option<OwnedFd>,
+}
+
+/// How many descriptors come with a request: the standard streams, and the link of `StartServer`.
+fn expected_fds(request: &AdminRequest) -> usize {
+    match request {
+        AdminRequest::LaunchPrincipal { .. } => 3,
+        AdminRequest::StartServer { .. } => 4,
+        _ => 0,
+    }
 }
 
 pub struct StdioFds {
@@ -843,7 +855,7 @@ impl PendingWait {
     /// Ask `handler` again. Answers the client and returns `None` once the session ended, the
     /// wait is over, or `last` is set; otherwise returns the wait.
     pub fn poll<A: AdminHandler>(self, handler: &A, last: bool) -> Option<Self> {
-        let ctx = AdminRequestContext { stdio_fds: None };
+        let ctx = AdminRequestContext::default();
         let result = handler.handle_admin(&self.request, &self.cred, &ctx);
         if is_running(&result) && !last && Instant::now() < self.deadline {
             return Some(self);
@@ -1062,9 +1074,9 @@ impl IpcServer {
 
         await_request(raw_fd, ADMIN_REQUEST_TIMEOUT, &self.cancel)?;
 
-        const EXPECTED_STDIO_FDS: usize = 3;
+        const MOST_FDS: usize = 4;
         let (frame, received_fds): (RequestFrame, Vec<RawFd>) =
-            match SeqpacketCodec::recv_msg_with_fds(raw_fd, EXPECTED_STDIO_FDS) {
+            match SeqpacketCodec::recv_msg_with_fds(raw_fd, MOST_FDS) {
                 Ok(result) => result,
                 Err(e) => {
                     let _ = send_error_responses(
@@ -1081,40 +1093,22 @@ impl IpcServer {
                 }
             };
 
-        let is_launch = matches!(
-            &frame,
-            RequestFrame::Admin(AdminRequestFrame {
-                action: AdminRequest::LaunchPrincipal { .. },
-                ..
-            })
-        );
-
-        if !is_launch && !received_fds.is_empty() {
+        let expected = match &frame {
+            RequestFrame::Admin(frame) => expected_fds(&frame.action),
+            _ => 0,
+        };
+        if received_fds.len() != expected {
             for fd in &received_fds {
                 unsafe { libc::close(*fd) };
             }
-            let pe = ProtocolError::new(
-                ErrorCode::BadRequest,
-                "ancillary fds not allowed on this action",
-                RecommendedAction::FixRequest,
-            );
-            let _ = send_error_responses(raw_fd, Role::Admin, frame.seq(), pe.clone());
-            return Err(IpcError::ValidationFailed(pe));
-        }
-
-        if is_launch && received_fds.len() != EXPECTED_STDIO_FDS {
-            for fd in &received_fds {
-                unsafe { libc::close(*fd) };
-            }
-            let pe = ProtocolError::new(
-                ErrorCode::BadRequest,
-                format!(
-                    "LaunchPrincipal requires exactly {} stdio fds, got {}",
-                    EXPECTED_STDIO_FDS,
+            let why = match expected {
+                0 => "ancillary fds not allowed on this action".to_string(),
+                _ => format!(
+                    "this action requires exactly {expected} fds, got {}",
                     received_fds.len()
                 ),
-                RecommendedAction::FixRequest,
-            );
+            };
+            let pe = ProtocolError::new(ErrorCode::BadRequest, why, RecommendedAction::FixRequest);
             let _ = send_error_responses(raw_fd, Role::Admin, frame.seq(), pe.clone());
             return Err(IpcError::ValidationFailed(pe));
         }
@@ -1165,20 +1159,20 @@ impl IpcServer {
             return Err(IpcError::ValidationFailed(pe));
         }
 
-        let ctx = if received_fds.len() == EXPECTED_STDIO_FDS {
-            let mut fds = received_fds.into_iter();
-            let stdin = unsafe { OwnedFd::from_raw_fd(fds.next().unwrap()) };
-            let stdout = unsafe { OwnedFd::from_raw_fd(fds.next().unwrap()) };
-            let stderr = unsafe { OwnedFd::from_raw_fd(fds.next().unwrap()) };
-            AdminRequestContext {
+        let mut fds = received_fds
+            .into_iter()
+            // SAFETY: each is new, and nothing else owns it.
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let ctx = match (fds.next(), fds.next(), fds.next()) {
+            (Some(stdin), Some(stdout), Some(stderr)) => AdminRequestContext {
                 stdio_fds: Some(StdioFds {
                     stdin,
                     stdout,
                     stderr,
                 }),
-            }
-        } else {
-            AdminRequestContext { stdio_fds: None }
+                link: fds.next(),
+            },
+            _ => AdminRequestContext::default(),
         };
 
         let _unreserved = if is_reserved(&admin_frame.action) {

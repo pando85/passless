@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use passless_core::agent::protocol::{
@@ -437,6 +437,14 @@ impl AdminClient {
     }
 
     pub fn request(&mut self, action: AdminRequest) -> Result<AdminResponse, ClientError> {
+        self.request_with_fds(action, &[])
+    }
+
+    fn request_with_fds(
+        &mut self,
+        action: AdminRequest,
+        fds: &[RawFd],
+    ) -> Result<AdminResponse, ClientError> {
         action
             .validate()
             .map_err(|ve| ClientError::Protocol(ProtocolError::malformed(ve.to_string())))?;
@@ -447,7 +455,10 @@ impl AdminClient {
         let seq = self.seq;
 
         let frame = RequestFrame::Admin(AdminRequestFrame::new(seq, action));
-        SeqpacketCodec::send_msg(self.fd.as_raw_fd(), &frame)?;
+        match fds {
+            [] => SeqpacketCodec::send_msg(self.fd.as_raw_fd(), &frame)?,
+            fds => SeqpacketCodec::send_msg_with_fds(self.fd.as_raw_fd(), &frame, fds)?,
+        }
 
         let response: ResponseFrame = SeqpacketCodec::recv_msg(self.fd.as_raw_fd())?;
         validate_response_frame(&response, Role::Admin, seq)?;
@@ -462,29 +473,37 @@ impl AdminClient {
         profile_id: &ProfileId,
         command: Vec<String>,
         external_principal: Option<&ExternalPrincipal>,
-        [stdin_fd, stdout_fd, stderr_fd]: [std::os::unix::io::RawFd; 3],
+        stdio: [RawFd; 3],
     ) -> Result<AdminResponse, ClientError> {
         let action = AdminRequest::LaunchPrincipal {
             profile_id: profile_id.clone(),
             command,
             external_principal: external_principal.cloned(),
         };
-        action
-            .validate()
-            .map_err(|ve| ClientError::Protocol(ProtocolError::malformed(ve.to_string())))?;
+        self.request_with_fds(action, &stdio)
+    }
 
-        self.seq = self.seq.checked_add(1).ok_or_else(|| {
-            ClientError::Protocol(ProtocolError::malformed("sequence number overflow"))
-        })?;
-        let seq = self.seq;
-
-        let frame = RequestFrame::Admin(AdminRequestFrame::new(seq, action));
-        let fds = [stdin_fd, stdout_fd, stderr_fd];
-        SeqpacketCodec::send_msg_with_fds(self.fd.as_raw_fd(), &frame, &fds)?;
-
-        let response: ResponseFrame = SeqpacketCodec::recv_msg(self.fd.as_raw_fd())?;
-        validate_response_frame(&response, Role::Admin, seq)?;
-        extract_admin_response(response)
+    /// Run an MCP server in a browser slot. `env` is all of its environment; `stdio` are pipes, and `link` is
+    /// the daemon's end of the link (`slot_link.rs`). The answer is the server's number.
+    pub fn start_server(
+        &mut self,
+        session_id: &passless_core::agent::PrincipalSessionId,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        [stdin, stdout, stderr]: [RawFd; 3],
+        link: RawFd,
+    ) -> Result<u64, ClientError> {
+        let action = AdminRequest::StartServer {
+            session_id: session_id.clone(),
+            command,
+            env,
+        };
+        match self.request_with_fds(action, &[stdin, stdout, stderr, link])? {
+            AdminResponse::ServerStarted { server } => Ok(server),
+            _ => Err(ClientError::Protocol(ProtocolError::malformed(
+                "the daemon answered the start of an MCP server with something else",
+            ))),
+        }
     }
 
     pub fn wait_principal(

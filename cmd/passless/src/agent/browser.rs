@@ -1,5 +1,7 @@
 mod slot;
 
+pub use self::slot::Place;
+
 use self::slot::SlotBrowser;
 
 use std::collections::HashMap;
@@ -33,7 +35,9 @@ use serde_json;
 use super::cdp_filter::{
     ExtensionCdpFilter, Inbound, LookedUp, NO_TARGET, RequestVerdict, TARGET_DENIED,
 };
-use super::cdp_relay::{BrowserPipes, CdpRelay, DaemonChannel, EndingRelay, RelayOptions};
+use super::cdp_relay::{
+    BrowserPipes, CdpRelay, Clients, DaemonChannel, EndingRelay, RelayDoor, RelayOptions,
+};
 use super::containment::{ContainmentPlan, ContainmentPolicy, refuse_if_hidraw_accessible};
 use super::launched::{LAUNCHED, Launched, is_running};
 use super::launcher::{
@@ -42,7 +46,6 @@ use super::launcher::{
 };
 use super::profile_size::{OpenProfile, space_args, volume_is_full};
 use super::safe_fs::{Dir, chown_file};
-use super::slots::{Left, Slot};
 use super::transport::{BearerReadiness, ReadinessRegistry};
 
 const RUNTIME_DIR_MODE: u32 = 0o700;
@@ -980,13 +983,13 @@ pub fn stop_browsers<'a>(
     const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
     let start = Instant::now();
-    let mut slots: Vec<Arc<Slot>> = Vec::new();
+    let mut slots: Vec<slot::BrowserEnd> = Vec::new();
     // `None`: no browser to stop, or it is reaped.
     let mut stops: Vec<(Option<u32>, TerminateResult)> = leases
         .into_iter()
         .map(|lease| {
             lease.ask_to_end();
-            slots.extend(lease.in_slot().map(SlotBrowser::slot));
+            slots.extend(lease.in_slot().map(SlotBrowser::when_over));
             let pid = lease.child_pid();
             if pid.is_some() {
                 lease.process = None;
@@ -1036,7 +1039,7 @@ pub fn stop_browsers<'a>(
         std::thread::sleep(POLL_INTERVAL);
     }
     let deadline = start + timeouts.sigterm + timeouts.sigkill;
-    while Instant::now() < deadline && slots.iter().any(|slot| slot.left().is_none()) {
+    while Instant::now() < deadline && slots.iter().any(|slot| !slot.is_over()) {
         std::thread::sleep(POLL_INTERVAL);
     }
     stops.into_iter().map(|(_, result)| result).collect()
@@ -1045,8 +1048,8 @@ pub fn stop_browsers<'a>(
 /// Remove the directory of a lease whose browser ended. A slot has cleaned up itself.
 pub fn clean_up_lease(lease: &BrowserLease) -> CleanupSafety {
     let Some(manifest) = &lease.manifest else {
-        return match lease.in_slot().map(|browser| browser.slot().left()) {
-            Some(Some(Left::Clean | Left::Stopped)) => CleanupSafety::Clean,
+        return match lease.in_slot().map(SlotBrowser::when_over) {
+            Some(end) if end.is_clean() => CleanupSafety::Clean,
             _ => CleanupSafety::SlotNotClean,
         };
     };
@@ -2312,8 +2315,13 @@ impl BrowserProcessManager {
             return Err(CdpError::Busy);
         }
         let failed = |e: io::Error| CdpError::WriteFailed(format!("CDP relay listener: {e}"));
-        let listener =
-            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(failed)?;
+        let clients = match entry.in_slot().is_some_and(SlotBrowser::is_beside_server) {
+            true => Clients::Handed,
+            false => {
+                let own = (std::net::Ipv4Addr::LOCALHOST, 0);
+                Clients::At(std::net::TcpListener::bind(own).map_err(failed)?)
+            }
+        };
         let cdp = entry.cdp.take().ok_or(CdpError::NoCdpEndpoints)?;
         // Messages kept for `browser-control` have no reader any more, but the relay detaches the
         // sessions they opened.
@@ -2325,7 +2333,7 @@ impl BrowserProcessManager {
             ExtensionCdpFilter::new(AGENT_EXTENSION_ID),
         );
         let relay = CdpRelay::start(
-            listener,
+            clients,
             BrowserPipes {
                 to_browser: cdp.to_browser,
                 from_browser: cdp.from_browser,
@@ -2354,6 +2362,11 @@ impl BrowserProcessManager {
         self.leases
             .get(lease_id)
             .is_some_and(|lease| lease.relay.is_some())
+    }
+
+    /// Where to hand over the clients of the lease's relay, if it has no socket of its own.
+    pub fn relay_door(&self, lease_id: &BrowserLeaseId) -> Option<RelayDoor> {
+        self.leases.get(lease_id)?.relay.as_ref()?.door()
     }
 
     /// The daemon's own way to a relayed browser, `None` when the lease has no running relay.

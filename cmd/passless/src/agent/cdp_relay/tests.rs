@@ -130,7 +130,7 @@ fn start_for(
     let refused: Arc<Mutex<Vec<String>>> = Arc::default();
     let on_refused = Arc::clone(&refused);
     let relay = CdpRelay::start(
-        listener,
+        Clients::At(listener),
         BrowserPipes {
             to_browser,
             from_browser,
@@ -579,7 +579,7 @@ fn the_rest_of_an_unwanted_message_is_skipped() {
         fake_browser(from_daemon, to_daemon, Log::default());
     });
     let relay = CdpRelay::start(
-        TcpListener::bind("127.0.0.1:0").unwrap(),
+        Clients::At(TcpListener::bind("127.0.0.1:0").unwrap()),
         BrowserPipes {
             to_browser,
             from_browser,

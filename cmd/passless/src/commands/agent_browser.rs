@@ -406,16 +406,18 @@ fn resolve_npx(explicit: Option<&Path>) -> Result<PathBuf> {
 /// `node` by name, and a node installed next to it (nvm, fnm, a prefix) is not on the daemon's
 /// `PATH`, which a principal session inherits.
 pub(super) fn prepend_path_dir(command: &mut Command, dir: Option<&Path>) {
-    let Some(dir) = dir.filter(|dir| dir.is_absolute()) else {
-        return;
-    };
+    if let Some(path) = path_with(dir) {
+        command.env("PATH", path);
+    }
+}
+
+pub(super) fn path_with(dir: Option<&Path>) -> Option<std::ffi::OsString> {
+    let dir = dir.filter(|dir| dir.is_absolute())?;
     let mut paths = vec![dir.to_path_buf()];
     if let Some(existing) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&existing));
     }
-    if let Ok(joined) = std::env::join_paths(paths) {
-        command.env("PATH", joined);
-    }
+    std::env::join_paths(paths).ok()
 }
 
 /// The npx command line of an adapter: `npx --yes <package> <args...>`. `--yes` because the
@@ -659,20 +661,22 @@ pub fn dispatch_mcp(
         // Resolve npx here: the principal session runs with the daemon's environment, whose PATH
         // need not have it.
         let npx = resolve_npx(npx.as_deref())?;
-        if kind == McpAdapterKind::Playwright {
-            // This process keeps the MCP stdio and runs the server; a principal session of its
-            // own (re-established after a daemon restart) answers the discovery requests.
-            let package = package.as_deref().unwrap_or(PLAYWRIGHT_PACKAGE);
-            let command = npx_command(&npx, package, extra);
-            if let Some(()) = super::mcp_session::run_playwright(
-                profile,
-                url.as_deref(),
-                &command,
-                with_access_tool,
-                external_principal,
-            )? {
-                return Ok(());
-            }
+        // This process keeps the MCP stdio and runs the server; a principal session of its own
+        // (re-established after a daemon restart) answers the discovery requests.
+        let default_package = match kind {
+            McpAdapterKind::Playwright => PLAYWRIGHT_PACKAGE,
+            McpAdapterKind::ChromeDevtools => CHROME_DEVTOOLS_PACKAGE,
+        };
+        let command = npx_command(&npx, package.as_deref().unwrap_or(default_package), extra);
+        if let Some(()) = super::mcp_session::run_server(
+            kind,
+            profile,
+            url.as_deref(),
+            &command,
+            with_access_tool,
+            external_principal,
+        )? {
+            return Ok(());
         }
         let mut args = vec![
             "agent".to_string(),

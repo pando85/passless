@@ -45,7 +45,9 @@
 //!   ceremonies. The wrapper sends it only for the opt-in `--with-access-tool` relay
 //!   ([`super::mcp_relay`]), which is otherwise absent: without the flag the Playwright MCP server
 //!   inherits the client's stdio and the holder never sees that request;
-//! - this applies only when the session runs as the wrapper's own Unix user. A profile whose
+//! - if browsers run in slots (docs/raa/slots.md), the MCP server runs in one too, and this process
+//!   relays its stdio ([`super::mcp_slot`]). Its session may then run as any Unix user;
+//! - otherwise this applies only when the session runs as the wrapper's own Unix user. A profile whose
 //!   sessions run as another user needs the MCP server to run as that user, inside the session, so
 //!   the wrapper falls back to the in-session server, which does not survive a restart.
 
@@ -66,7 +68,7 @@ use passless_core::agent::{
     BrowserCookie, ExternalPrincipal, PrincipalRequest, PrincipalResponse, PrincipalSessionId,
     ProfileId, SessionEndReason,
 };
-use passless_core::{Error, Result};
+use passless_core::{Error, McpAdapterKind, Result};
 
 use serde::{Deserialize, Serialize};
 
@@ -99,7 +101,7 @@ const ACCESS_MARGIN: Duration = Duration::from_secs(30);
 /// shutting down stops answering within this time; one that keeps answering ended the session.
 const LOST_GRACE: Duration = Duration::from_secs(10);
 /// How often the wrapper checks its session, and the holder its parent.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the Playwright MCP server gets to exit after SIGTERM.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// The longest line either side accepts.
@@ -719,6 +721,14 @@ impl<D: Daemon> SessionKeeper<D> {
         Err(unavailable("the session could not be re-established"))
     }
 
+    /// The session that runs now.
+    fn session(&self) -> Option<&D::Session> {
+        match &self.state {
+            State::Live { session, .. } => Some(session),
+            _ => None,
+        }
+    }
+
     /// Notice a lost session between requests (the wrapper polls this), and tell whether the
     /// live daemon ended it for good.
     pub(crate) fn poll(&mut self) -> Health {
@@ -937,9 +947,52 @@ pub(crate) struct AdminDaemon {
     external_principal: Option<ExternalPrincipal>,
     /// The agent runtime directory; `None` resolves it on every call, as every client does.
     base: Option<PathBuf>,
+    /// The MCP server runs in a browser slot, as a user of the slot's: that of the session is no matter.
+    slots: bool,
+    /// The number of that server. Each new session gets it.
+    server: Option<u64>,
 }
 
 impl AdminDaemon {
+    /// Whether the browsers of this daemon run in slots. An older one knows none, and does not know the
+    /// question. Any other error is one: where the MCP server runs is never guessed.
+    fn has_slots(&self) -> std::result::Result<bool, ClientError> {
+        match self.connect(ADMIN_TIMEOUT)?.request(AdminRequest::Metrics) {
+            Ok(AdminResponse::Metrics(metrics)) => Ok(metrics.browser_slots.is_some()),
+            Err(ClientError::Protocol(e))
+                if matches!(e.code, ErrorCode::MalformedMessage | ErrorCode::BadRequest) =>
+            {
+                Ok(false)
+            }
+            Ok(_) => Err(ClientError::Protocol(ProtocolError::malformed(
+                "the daemon answered the question for its metrics with something else",
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Give the MCP server to a new session: its browsers belong into the same slot.
+    fn bind_server(&self, session: &PrincipalSessionId) -> std::result::Result<(), LaunchError> {
+        let Some(server) = self.server else {
+            return Ok(());
+        };
+        let bound = self.connect(ADMIN_TIMEOUT).and_then(|mut client| {
+            client.request(AdminRequest::BindServer {
+                server,
+                session_id: session.clone(),
+            })
+        });
+        match bound {
+            Ok(_) => Ok(()),
+            Err(ClientError::Protocol(e)) => Err(LaunchError::Refused {
+                // The daemon was started again, for example, and has ended all servers.
+                fatal: matches!(e.code, ErrorCode::NotFound | ErrorCode::Forbidden),
+                message: format!("the MCP server cannot go on in a new session: {e}"),
+            }),
+            Err(e) => Err(LaunchError::Unreachable(e.to_string())),
+        }
+    }
+
     fn connect(&self, timeout: Duration) -> std::result::Result<AdminClient, ClientError> {
         let base = match &self.base {
             Some(base) => base.clone(),
@@ -948,6 +1001,27 @@ impl AdminDaemon {
         let client = AdminClient::connect(&base)?;
         client.set_timeout(timeout)?;
         Ok(client)
+    }
+}
+
+impl SessionKeeper<AdminDaemon> {
+    /// Run an MCP server in a browser slot, for this session and those that replace it.
+    pub(super) fn start_server(
+        &mut self,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        stdio: [RawFd; 3],
+        link: RawFd,
+    ) -> std::result::Result<(), ClientError> {
+        let session = self
+            .session()
+            .ok_or(ClientError::Protocol(ProtocolError::malformed(
+                "the session has ended",
+            )))?;
+        let mut client = self.daemon.connect(ENSURE_TIMEOUT)?;
+        let server = client.start_server(session, command, env, stdio, link)?;
+        self.daemon.server = Some(server);
+        Ok(())
     }
 }
 
@@ -999,7 +1073,9 @@ impl Daemon for AdminDaemon {
             .map_err(|_| LinkLost::Broken)
             .and_then(|mut link| link.hello(HELLO_TIMEOUT).map(|hello| (link, hello)));
         match hello {
-            Ok((link, hello)) => match check_hello(hello, own_ids()) {
+            Ok((link, hello)) => match check_hello(hello, (!self.slots).then(own_ids))
+                .and_then(|()| self.bind_server(&session))
+            {
                 Ok(()) => Ok(Launched {
                     link,
                     instance,
@@ -1223,12 +1299,12 @@ impl Link for HolderLink {
 }
 
 /// Whether a holder's hello (protocol, uid, gid) is one this wrapper can use: its own protocol,
-/// and the wrapper's own Unix user. A holder of another protocol (passless was upgraded under a
+/// and `own`, the wrapper's Unix user, if the MCP server runs as the wrapper's child. A holder of another protocol (passless was upgraded under a
 /// running MCP server, in either direction) is refused for good: restarting the MCP server is the
 /// fix.
 fn check_hello(
     (protocol, uid, gid): (u32, u32, u32),
-    own: (u32, u32),
+    own: Option<(u32, u32)>,
 ) -> std::result::Result<(), LaunchError> {
     if protocol != HOLDER_PROTOCOL {
         return Err(LaunchError::Refused {
@@ -1239,7 +1315,7 @@ fn check_hello(
             fatal: true,
         });
     }
-    if (uid, gid) != own {
+    if own.is_some_and(|own| own != (uid, gid)) {
         return Err(LaunchError::ForeignUser { uid, gid });
     }
     Ok(())
@@ -1259,10 +1335,12 @@ fn lost_by(error: &std::io::Error) -> LinkLost {
 // The wrapper.
 // ---------------------------------------------------------------------------------------------
 
-/// Run `agent mcp playwright` for an MCP client outside a principal session (see the module
-/// documentation). `Ok(None)`: the profile's sessions run as another Unix user; the caller runs the
-/// server inside a session instead.
-pub(super) fn run_playwright(
+/// Run `agent mcp playwright` or `agent mcp chrome-devtools` for an MCP client outside a principal session
+/// (see the module documentation). `Ok(None)`: the caller runs the server inside a session instead, because
+/// the profile's sessions run as another Unix user, or because chrome-devtools-mcp, which needs a browser
+/// before it starts, has no slot to run in.
+pub(super) fn run_server(
+    kind: McpAdapterKind,
     profile: &str,
     url: Option<&str>,
     command: &[PathBuf],
@@ -1270,12 +1348,19 @@ pub(super) fn run_playwright(
     external_principal: Option<&ExternalPrincipal>,
 ) -> Result<Option<()>> {
     let executable = super::playwright_mcp::check_command(command)?;
-    let daemon = AdminDaemon {
+    let mut daemon = AdminDaemon {
         profile: ProfileId::new(profile).map_err(|e| Error::Other(e.to_string()))?,
         argv: holder_argv(&holder_executable()?, profile, url),
         external_principal: external_principal.cloned(),
         base: None,
+        slots: false,
+        server: None,
     };
+    daemon.slots = daemon.has_slots().map_err(client_error)?;
+    let slots = daemon.slots;
+    if !slots && kind == McpAdapterKind::ChromeDevtools {
+        return Ok(None);
+    }
     let keeper = match SessionKeeper::start(daemon, LOST_GRACE) {
         Ok(keeper) => keeper,
         Err(LaunchError::ForeignUser { uid, gid }) => {
@@ -1291,6 +1376,24 @@ pub(super) fn run_playwright(
         }
     };
     let keeper = Arc::new(Mutex::new(keeper));
+    // The relay, when a tool is enabled (`--with-access-tool`, `[agents.firecrawl]`): the server's
+    // stdio goes through it; otherwise the server inherits the client's.
+    let for_scrape = Arc::clone(&keeper);
+    let tools = Tools {
+        access: with_access_tool.then(|| {
+            Arc::new(KeeperTool {
+                keeper: Arc::clone(&keeper),
+            }) as Arc<dyn AccessTool>
+        }),
+        scrape: (kind == McpAdapterKind::Playwright)
+            .then(|| SignedInScrape::configured(profile, KeeperTool { keeper: for_scrape }))
+            .flatten()
+            .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
+        snapshots: None,
+    };
+    if slots {
+        return super::mcp_slot::run(kind, command, &keeper, tools).map(Some);
+    }
     let token = super::playwright_mcp::bootstrap_token()?;
     let for_bootstrap = Arc::clone(&keeper);
     let bootstrap = CdpBootstrap::start(token.clone(), move || lock(&for_bootstrap).ensure())
@@ -1302,18 +1405,6 @@ pub(super) fn run_playwright(
         &token,
         false,
     );
-    // The relay, when a tool is enabled (`--with-access-tool`, `[agents.firecrawl]`): the server's
-    // stdio goes through it; otherwise the server inherits the client's.
-    let for_scrape = Arc::clone(&keeper);
-    let tools = Tools {
-        access: with_access_tool.then(|| {
-            Arc::new(KeeperTool {
-                keeper: Arc::clone(&keeper),
-            }) as Arc<dyn AccessTool>
-        }),
-        scrape: SignedInScrape::configured(profile, KeeperTool { keeper: for_scrape })
-            .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
-    };
     let result = supervise(child_command, executable, &keeper, tools.any());
     drop(bootstrap);
     result.map(Some)
@@ -1392,12 +1483,7 @@ fn supervise<D: Daemon>(
     keeper: &Mutex<SessionKeeper<D>>,
     relay: Option<Tools>,
 ) -> Result<()> {
-    let stop = Arc::new(AtomicBool::new(false));
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        signal_hook::flag::register(signal, Arc::clone(&stop))
-            .map_err(|e| Error::Other(format!("failed to register a signal handler: {e}")))?;
-    }
-    let parent = unsafe { libc::getppid() };
+    let stop = StopRequest::register()?;
     let spawned = match relay {
         Some(tools) => super::mcp_relay::spawn_relayed(&mut child_command, tools)
             .map(|(child, handle)| (child, Some(handle))),
@@ -1429,20 +1515,14 @@ fn supervise<D: Daemon>(
                 )));
             }
         }
-        if stop.load(Ordering::SeqCst) || unsafe { libc::getppid() } != parent {
+        if stop.is_made() {
             stop_child(&mut child);
             shutdown(keeper, true);
             return Err(Error::Other("terminated by signal".to_string()));
         }
         if last_poll.elapsed() >= POLL_INTERVAL {
             last_poll = Instant::now();
-            // A discovery in progress holds the keeper; it notices a lost session itself.
-            let health = match keeper.try_lock() {
-                Ok(mut keeper) => keeper.poll(),
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().poll(),
-                Err(TryLockError::WouldBlock) => Health::Running,
-            };
-            if let Health::Ended(message) = health {
+            if let Health::Ended(message) = poll(keeper) {
                 stop_child(&mut child);
                 shutdown(keeper, false);
                 return Err(Error::Other(format!("{message}; stopped Playwright MCP")));
@@ -1452,7 +1532,40 @@ fn supervise<D: Daemon>(
     }
 }
 
-fn shutdown<D: Daemon>(keeper: &Mutex<SessionKeeper<D>>, revoke: bool) {
+/// Tells when this process has to stop: a signal asked for it, or its parent is gone.
+pub(super) struct StopRequest {
+    signalled: Arc<AtomicBool>,
+    parent: libc::pid_t,
+}
+
+impl StopRequest {
+    pub(super) fn register() -> Result<Self> {
+        let signalled = Arc::new(AtomicBool::new(false));
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            signal_hook::flag::register(signal, Arc::clone(&signalled))
+                .map_err(|e| Error::Other(format!("failed to register a signal handler: {e}")))?;
+        }
+        // SAFETY: a plain getter.
+        let parent = unsafe { libc::getppid() };
+        Ok(Self { signalled, parent })
+    }
+
+    pub(super) fn is_made(&self) -> bool {
+        // SAFETY: a plain getter.
+        self.signalled.load(Ordering::SeqCst) || unsafe { libc::getppid() } != self.parent
+    }
+}
+
+/// How the session is. A request in progress holds the keeper; it notices a lost session itself.
+pub(super) fn poll<D: Daemon>(keeper: &Mutex<SessionKeeper<D>>) -> Health {
+    match keeper.try_lock() {
+        Ok(mut keeper) => keeper.poll(),
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().poll(),
+        Err(TryLockError::WouldBlock) => Health::Running,
+    }
+}
+
+pub(super) fn shutdown<D: Daemon>(keeper: &Mutex<SessionKeeper<D>>, revoke: bool) {
     // Never wait for a discovery in progress: this process's exit closes the link anyway.
     match keeper.try_lock() {
         Ok(mut keeper) => keeper.shutdown(revoke),
@@ -1480,7 +1593,7 @@ fn stop_child(child: &mut Child) {
 // Helpers.
 // ---------------------------------------------------------------------------------------------
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -2132,6 +2245,8 @@ mod tests {
             argv: holder_argv(Path::new("/usr/bin/passless"), "agent", None),
             external_principal: None,
             base: Some(dir.path().to_path_buf()),
+            slots: false,
+            server: None,
         };
         let started = Instant::now();
         assert!(matches!(daemon.launch(), Err(LaunchError::Unreachable(_))));
@@ -2213,6 +2328,8 @@ mod tests {
             argv: holder_argv(Path::new("/usr/bin/passless"), "agent", None),
             external_principal: Some(label.clone()),
             base: Some(dir.path().to_path_buf()),
+            slots: false,
+            server: None,
         };
         for _ in 0..2 {
             assert!(matches!(

@@ -59,6 +59,8 @@ pub enum LockLevel {
     TransportConnection = 74,
     /// A transport connection's write mutex (one frame at a time). A leaf.
     TransportWrite = 76,
+    /// The MCP servers that run in browser slots (`runtime::Slots::servers`). A leaf.
+    SlotServers = 75,
     /// The right to send to the launcher of a browser slot (`slots::Link::sending`).
     SlotSend = 77,
     /// The table of browser slots (`slots::Shared::table`). A leaf.
@@ -90,6 +92,7 @@ impl LockLevel {
                 | Self::TransportReadiness
                 | Self::TransportConnection
                 | Self::TransportWrite
+                | Self::SlotServers
                 | Self::Slots
                 | Self::Escalation
                 | Self::PromptDriver

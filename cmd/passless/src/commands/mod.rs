@@ -20,6 +20,8 @@ pub mod mcp_relay;
 #[cfg(feature = "agent")]
 pub mod mcp_session;
 #[cfg(feature = "agent")]
+pub mod mcp_slot;
+#[cfg(feature = "agent")]
 pub mod playwright_mcp;
 #[cfg(feature = "sync")]
 pub mod sync;
