@@ -18,6 +18,7 @@ use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
+use raa_gateway::navigation::LOOKUPS;
 use raa_gateway::oidc::{IssuerSettings, Oidc, SyncSettings, UserSettings};
 use raa_gateway::peer::forward::{Forwards, Others};
 use raa_gateway::peer::{
@@ -299,6 +300,7 @@ impl Group {
             max_sessions_per_token: 4,
             max_sessions: options.max_sessions.unwrap_or(32),
             connections: options.connections.unwrap_or(Limits::new(1024)),
+            lookups: LOOKUPS,
             allowlists: Allowlists::new(BTreeMap::from([(McpServer::Playwright, tools)])),
             allowed_origins: Vec::new(),
             trusted_proxies: TrustedProxies::default(),

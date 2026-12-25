@@ -11,6 +11,7 @@ use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
 use raa_gateway::connections::Limits;
 use raa_gateway::handle::Handles;
+use raa_gateway::navigation::LOOKUPS;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::server::{ServeConfig, serve};
 use raa_gateway::session::Wrapper;
@@ -158,6 +159,7 @@ impl Gateway {
             max_sessions_per_token: 1,
             max_sessions: 1,
             connections: Limits::new(64),
+            lookups: LOOKUPS,
             allowlists: Allowlists::default(),
             allowed_origins: Vec::new(),
             trusted_proxies: TrustedProxies::default(),

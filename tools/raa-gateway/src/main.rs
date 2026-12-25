@@ -19,7 +19,7 @@ use raa_gateway::daemon::Daemon;
 use raa_gateway::files::{open_files, raise_limit, restore_limit};
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
-use raa_gateway::navigation::PrivateSite;
+use raa_gateway::navigation::{LOOKUPS, PrivateSite};
 use raa_gateway::peer::{DEFAULT_RELOAD, Members, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
@@ -462,6 +462,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         max_sessions_per_token: resolved.max_sessions_per_token,
         max_sessions: resolved.max_sessions,
         connections: Limits::new(resolved.max_connections),
+        lookups: LOOKUPS,
         allowlists: resolved.allowlists,
         allowed_origins: resolved.allowed_origins,
         trusted_proxies: resolved.trusted_proxies,

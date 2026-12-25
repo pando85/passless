@@ -5,6 +5,7 @@
 //! arguments it checks (see [`crate::navigation`]).
 
 use crate::navigation::{AllowPrivate, UrlRefusal, check_name, check_url};
+use crate::share::Full;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -204,7 +205,7 @@ pub struct Refusal {
     /// The requested tool name, shortened, if one was given.
     pub tool: Option<String>,
     pub message: String,
-    /// The audited outcome: `refused` (tool or argument) or `url_refused`.
+    /// The audited outcome: `refused` (tool or argument), `url_refused` or `lookup_limit`.
     pub outcome: &'static str,
 }
 
@@ -263,8 +264,13 @@ impl Allowlist {
         self.denied_arguments.get(tool)
     }
 
-    /// [`Self::check_call`], then the addresses that the host names in its URL arguments resolve to.
-    pub async fn check_call_resolved(&self, params: Option<&Value>) -> Result<String, Refusal> {
+    /// [`Self::check_call`], then the addresses that the host names in its URL arguments resolve to. Each
+    /// question to the resolver takes a `place`.
+    pub async fn check_call_resolved<P: Send + 'static>(
+        &self,
+        params: Option<&Value>,
+        place: impl Fn() -> Result<P, Full>,
+    ) -> Result<String, Refusal> {
         let tool = self.check_call(params)?;
         let arguments = params
             .and_then(|params| params.get("arguments"))
@@ -278,7 +284,7 @@ impl Allowlist {
             };
             let refused = |refusal| url_refusal(&tool, argument, refusal);
             for name in check_url(url, &self.allow_private).map_err(refused)? {
-                check_name(&name, &self.allow_private)
+                check_name(&name, &self.allow_private, &place)
                     .await
                     .map_err(refused)?;
             }
@@ -431,7 +437,7 @@ fn url_refusal(tool: &str, argument: &str, refusal: UrlRefusal) -> Refusal {
             shorten(tool),
             refusal.reason()
         ),
-        outcome: "url_refused",
+        outcome: refusal.outcome(),
     }
 }
 
