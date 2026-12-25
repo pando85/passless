@@ -8,6 +8,15 @@ passless client pin set 1234
 passless client pin change 1234 5678
 ```
 
+Passless asks for a click before the first PIN is set, whatever the settings, also when a browser sets it.
+Refuse if you did not start this: who knows the PIN can use, change and delete your passkeys without a click.
+To change the PIN you need the old one, and no click.
+
+**Without a desktop** there is no notification, and Passless refuses to set a PIN. Start it with
+`PASSLESS_INTERACTION_MODE=automatic`, set the PIN, and restart it without that variable. In that mode
+Passless [answers these questions itself](../README.md#headless-automatic-interaction). Unless you run it that
+way on purpose, use it only for this moment.
+
 ## What it does and what it does not
 
 - It controls the **use** of your passkeys. It helps when somebody uses your open browser for a moment,
@@ -20,7 +29,7 @@ passless client pin change 1234 5678
 
 ## When it is asked for
 
-Without a PIN, a click is always enough. With a PIN:
+Without a PIN, a click is enough. With a PIN:
 
 | `security.always_uv` | `pin.enforcement` | What you need |
 |----------------------|-------------------|---------------|
@@ -29,6 +38,27 @@ Without a PIN, a click is always enough. With a PIN:
 | `false` | `optional` (default) or `never` | The PIN when the site asks to verify you, when it asks for a discoverable passkey (most sites that say "passkey" do), and to sign in with a [protected](CRED_PROTECT.md) passkey. Else a click |
 
 `passless client` also asks for the PIN, for example to list or delete passkeys.
+
+### Without a click
+
+With `always_uv = false`, two settings in `[security]` can turn off the click, with or without a PIN:
+
+| Setting | With `false`, nobody is asked before |
+|---------|--------------------------------------|
+| `user_verification_registration` | a new passkey that is not discoverable, such as an `ed25519-sk` SSH key |
+| `user_verification_authentication` | a sign-in where the site does not ask to verify you |
+
+Each setting is for its own operation only. Any program that can reach the security key can then do the same without your knowledge.
+
+No setting turns off the question for the rest: to list, rename, delete or export passkeys and to lower their
+[protection level](CRED_PROTECT.md) you type the PIN, or click if there is none. A reset, which deletes all
+passkeys and the PIN, always needs a click, also with a PIN.
+
+With `PASSLESS_INTERACTION_MODE=automatic`, Passless answers its own questions, so nobody is asked, not even
+before a reset. Only lowering the protection level without a PIN is refused there.
+
+Whatever the settings, a program can ask for a signature that says "nobody was present" (`up=false`), without
+a click. Websites refuse it as a sign-in. Browsers use it to find out whether you have a passkey for a site.
 
 `optional` and `never` differ in one rare case: Git brings in a PIN from another computer in the middle of
 a request. `never` then still accepts a click for that request, `optional` only with `always_uv = false`.

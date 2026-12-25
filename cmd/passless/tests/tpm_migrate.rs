@@ -2,9 +2,9 @@
 
 #![cfg(feature = "tpm")]
 
-use passless_rs::storage::TpmStorageAdapter;
-use passless_rs::storage::tpm::migrate::migrate_credentials;
+use passless_rs::storage::tpm::migrate::{check, migrate_credentials};
 use passless_rs::storage::tpm::portable::{PortableParent, TpmCredentialKeyProvider};
+use passless_rs::storage::{CANNOT_OPEN, CredentialStorage, TpmStorageAdapter};
 
 use soft_fido2::CredentialBackupState;
 use soft_fido2_ctap::SecBytes;
@@ -726,6 +726,9 @@ fn test_tpm_migrate_eddsa_not_migratable() {
                 .any(|(_, r)| r.contains("not migratable")),
         "EdDSA must be reported as skipped/not-migratable"
     );
+    // It does not open with `portable = true`, which the user may set now.
+    assert!(report.outcome(false).is_err());
+    assert!(report.outcome(true).is_ok());
 
     let legacy_adapter =
         TpmStorageAdapter::new_with_options(storage_dir.clone(), tcti.clone(), true)
@@ -746,4 +749,119 @@ fn test_tpm_migrate_eddsa_not_migratable() {
         "EdDSA credential must remain software (untouched)"
     );
     assert_eq!(eddsa_read.alg, -8);
+}
+
+/// Before the migration took the lock of the daemon, one that ran could write an old record again.
+#[test]
+fn an_old_record_after_the_migration_is_reported_and_migrated_again() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let swtpm = SwtpmInstance::new((26202, 26201));
+    let dir = tempfile::tempdir().unwrap();
+    let storage_dir = dir.path().to_path_buf();
+    let tcti = Some(swtpm.tcti());
+    let (signed, idle) = ([1u8; 4], [3u8; 4]);
+    for id in [&signed, &idle] {
+        let credential = make_legacy_cred(id, "example.com", &TEST_SCALAR_A);
+        write_legacy(&storage_dir, &tcti, &credential);
+    }
+    provision_parent(&storage_dir, &tcti);
+    let legacy = || TpmStorageAdapter::new_with_options(storage_dir.clone(), tcti.clone(), true);
+    let portable = || TpmStorageAdapter::new_portable(storage_dir.clone(), tcti.clone(), true);
+    let path = Some(storage_dir.display().to_string());
+    let migrate =
+        || migrate_credentials(None, true, false, None, path.clone(), tcti.clone()).unwrap();
+
+    // A sign-in reads the passkey, waits for the user, and saves the counter.
+    let mut daemon = legacy().unwrap();
+    let mut waiting = daemon.read(&signed).unwrap();
+    let mut report = migrate();
+    assert_eq!((report.migrated.len(), report.failed.len()), (2, 0));
+    assert!(report.outcome(false).is_ok());
+    waiting.sign_count = 7;
+    daemon.write_credential(&waiting).unwrap();
+
+    assert_eq!(daemon.read(&idle).err(), Some(CANNOT_OPEN));
+    let reason = daemon.reason_to_keep(&idle).unwrap();
+    assert!(reason.contains("Start Passless with `portable = true`"));
+    drop(daemon);
+
+    let index = passless_rs::storage::index::load_credential_paths(&storage_dir, "tpm").unwrap();
+    let paths: Vec<_> = index
+        .id
+        .values()
+        .map(|path| path.to_path(&storage_dir))
+        .collect();
+    check(&storage_dir, &tcti, &paths, &mut report).unwrap();
+    assert_eq!(report.migrated, [hex::encode(idle)]);
+    assert!(report.outcome(false).is_err());
+    let [(failed, why)] = &report.failed[..] else {
+        panic!("{:?}", report.failed);
+    };
+    assert_eq!(*failed, hex::encode(signed));
+    assert!(why.contains("Run the migration again"), "{why}");
+
+    let mut adapter = portable().unwrap();
+    assert_eq!(adapter.read(&signed).err(), Some(CANNOT_OPEN));
+    let reason = adapter.reason_to_keep(&signed).unwrap();
+    assert!(reason.contains("passless tpm migrate"), "{reason}");
+    drop(adapter);
+
+    let report = migrate();
+    assert_eq!(report.migrated, [hex::encode(signed)]);
+    assert_eq!(report.already_portable_count(), 1);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let repaired = portable().unwrap().read(&signed).unwrap();
+    assert_eq!(repaired.sign_count, 7);
+    let provider = TpmCredentialKeyProvider::new(storage_dir.clone(), tcti.clone()).unwrap();
+    let signature = provider.sign(&repaired.key, -7, b"repaired").unwrap();
+    verify_sig(&compute_cose_pub(&TEST_SCALAR_A), b"repaired", &signature);
+}
+
+#[test]
+fn a_record_of_another_seed_is_kept_but_not_a_damaged_one() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let swtpm = SwtpmInstance::new((26212, 26211));
+    let dir = tempfile::tempdir().unwrap();
+    let storage_dir = dir.path().to_path_buf();
+    let tcti = Some(swtpm.tcti());
+    let ids = [[1u8; 4], [2; 4], [3; 4]];
+    for id in &ids {
+        let credential = make_legacy_cred(id, "example.com", &TEST_SCALAR_A);
+        write_legacy(&storage_dir, &tcti, &credential);
+    }
+    provision_parent(&storage_dir, &tcti);
+    let path = Some(storage_dir.display().to_string());
+    let migrate =
+        || migrate_credentials(None, true, false, None, path.clone(), tcti.clone()).unwrap();
+    assert_eq!(migrate().migrated.len(), 3);
+
+    let file = |id: &[u8]| storage_dir.join(format!("example.com/{}.tpm", hex::encode(id)));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file(&ids[1])).unwrap()).unwrap();
+    let data = record["encrypted_data"].as_array_mut().unwrap();
+    data[0] = (data[0].as_u64().unwrap() ^ 1).into();
+    std::fs::write(file(&ids[1]), record.to_string()).unwrap();
+    std::fs::write(file(&ids[2]), "{}").unwrap();
+
+    let reasons = || {
+        let mut adapter =
+            TpmStorageAdapter::new_portable(storage_dir.clone(), tcti.clone(), true).unwrap();
+        ids.map(|id| {
+            let opens = adapter.read(&id).is_ok();
+            (opens, adapter.reason_to_keep(&id))
+        })
+    };
+    assert_eq!(reasons(), [(true, None), (false, None), (false, None)]);
+    assert_eq!(migrate().failed.len(), 2);
+
+    let parent = PortableParent::new(storage_dir.clone(), tcti.clone()).unwrap();
+    parent.remove().unwrap();
+    std::fs::remove_file(storage_dir.join("portable_parent.json")).unwrap();
+    parent.provision(&[0x43; 32]).unwrap();
+    for (opens, reason) in &reasons()[..2] {
+        assert!(!opens);
+        assert!(reason.unwrap().contains("another recovery seed"));
+    }
+    let report = migrate();
+    assert_eq!((report.migrated.len(), report.failed.len()), (0, 3));
 }

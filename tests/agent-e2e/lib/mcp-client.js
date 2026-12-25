@@ -11,6 +11,7 @@ const { spawn } = require('node:child_process');
 const { HARNESS_ROOT } = require('./paths');
 
 const PROTOCOL_VERSION = '2025-06-18';
+const STATELESS_VERSION = '2026-07-28';
 
 class McpClient {
   constructor(child) {
@@ -152,9 +153,24 @@ class HttpMcpClient {
   }
 }
 
+/** The revision without sessions: no `initialize`, and each request says what it is, in `_meta` and in its headers. */
+class StatelessMcpClient extends HttpMcpClient {
+  async request(method, params, timeoutMs = 60000) {
+    const id = this.nextId++;
+    const meta = 'io.modelcontextprotocol/';
+    const _meta = { [`${meta}protocolVersion`]: STATELESS_VERSION, [`${meta}clientInfo`]: { name: 'passless-agent-e2e', version: '0.0.0' }, [`${meta}clientCapabilities`]: {} };
+    const headers = { 'mcp-protocol-version': STATELESS_VERSION, 'mcp-method': method, 'mcp-name': params.name };
+    const res = await this.raw('POST', { body: { jsonrpc: '2.0', id, method, params: { ...params, _meta } }, headers, timeoutMs });
+    if (res.json?.error) throw Object.assign(new Error(res.json.error.message), { rpc: res.json.error, status: res.status });
+    if (res.status !== 200 || res.json?.id !== id) throw Object.assign(new HttpStatusError(`MCP ${method}: HTTP ${res.status}: ${res.text.slice(0, 300)}`), { status: res.status });
+    if (res.json.result.resultType !== 'complete') throw new Error(`MCP ${method}: no resultType: ${res.text.slice(0, 300)}`);
+    return res.json.result;
+  }
+}
+
 /** Command line for the pinned local `@playwright/mcp` (see package.json / package-lock.json). */
 function playwrightMcpCommand({ cdpUrl, extraArgs = [] }) {
   return { command: process.execPath, args: [path.join(HARNESS_ROOT, 'node_modules', '@playwright', 'mcp', 'cli.js'), '--cdp-endpoint', cdpUrl, ...extraArgs] };
 }
 
-module.exports = { McpClient, HttpMcpClient, HttpStatusError, playwrightMcpCommand };
+module.exports = { McpClient, HttpMcpClient, StatelessMcpClient, HttpStatusError, playwrightMcpCommand };

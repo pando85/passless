@@ -11,7 +11,7 @@ const { spawn, execFileSync } = require('node:child_process');
 
 const { ensureBuilt } = require('./build');
 const { descendants, processesMentioning } = require('./env');
-const { HttpMcpClient } = require('./mcp-client');
+const { HttpMcpClient, StatelessMcpClient } = require('./mcp-client');
 const { npxOnPath, toolText, holderProcesses, browserProcesses } = require('./adapters');
 const { auditEvents, waitFor } = require('./helpers');
 const { REPO_ROOT } = require('./paths');
@@ -86,6 +86,8 @@ async function startGateway(stack, o = {}) {
     },
     /** An HTTP MCP client for `token` (a raw string; `null` sends no Authorization header). */
     client(token) { return new HttpMcpClient({ url: gw.url, token }); },
+    /** The same for the MCP revision without sessions. */
+    statelessClient(token) { return new StatelessMcpClient({ url: gw.url, token }); },
     /** The gateway's audit log: one object per line. */
     audit() {
       if (!fs.existsSync(auditPath)) return [];

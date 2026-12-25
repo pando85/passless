@@ -33,6 +33,7 @@ use crate::agent::cdp_relay::{Limits, RelayOptions};
 use crate::agent::cookies;
 use crate::agent::identity::ProcessIdentityDigest;
 use crate::agent::lock_order::{LockLevel, Tracked, lock};
+use crate::agent::profile_size::OVER_LIMIT;
 use crate::agent::sign::BrowserLeaseActivation;
 use crate::storage::{CredentialFilter, CredentialStorage, for_each_readable, passed_over};
 
@@ -143,6 +144,7 @@ impl AgentRuntime {
         let profile_config = &live_config;
         let mode = profile_config.browser_cdp_expose.unwrap_or_default();
         gates::check_ensure_browser_mode(mode, direct_cdp, profile_config.browser_scope)?;
+        self.report_browser_over_limit(profile, session_id)?;
         let relayed = direct_cdp && mode == CdpExposeMode::Pipe;
         // The endpoint for this caller, of a lease that is in the bookkeeping.
         let endpoint_for_caller = |lease_id: &BrowserLeaseId, endpoint: Option<String>| {
@@ -191,6 +193,7 @@ impl AgentRuntime {
                                 ActiveBrowserLease {
                                     lease_id: lease_id.clone(),
                                     session_id: session_id.clone(),
+                                    over_limit: false,
                                 },
                             );
                         Ok(())
@@ -291,6 +294,7 @@ impl AgentRuntime {
             // parent-death signal fires only when the daemon dies (defect B1); revocation,
             // expiry and session end terminate it explicitly.
             bind_parent_death: true,
+            profile_limit: self.browser_profile_limit(),
         };
 
         // The browser's relay must be able to reach a sign socket of its own UID; refuse up front
@@ -397,6 +401,24 @@ impl AgentRuntime {
         Ok(ensured)
     }
 
+    /// Tell the session once that its last browser was ended because of the space its profile took;
+    /// otherwise the agent would only find its pages gone.
+    fn report_browser_over_limit(
+        &self,
+        profile: &ProfileRuntime,
+        session_id: &PrincipalSessionId,
+    ) -> Result<(), ProtocolError> {
+        let mut active = profile
+            .active_browser
+            .lock()
+            .map_err(|_| poisoned("active browser"))?;
+        if !active.get(session_id).is_some_and(|lease| lease.over_limit) {
+            return Ok(());
+        }
+        active.remove(session_id);
+        Err(browser_over_limit())
+    }
+
     pub(super) fn manager(
         &self,
     ) -> Tracked<std::sync::MutexGuard<'_, crate::agent::browser::BrowserProcessManager>> {
@@ -496,9 +518,11 @@ impl AgentRuntime {
         turn: &LaunchTurn<'_>,
     ) -> Result<BrowserLeaseId, crate::agent::browser::LaunchError> {
         let launcher = self.manager().launcher();
-        let mut lease = launcher.launch(config, profile_id.clone(), Some(metadata), &|| {
-            turn.is_cancelled() || self.shutdown.load(Ordering::Acquire)
-        })?;
+        let mut lease = launcher
+            .launch(config, profile_id.clone(), Some(metadata), &|| {
+                turn.is_cancelled() || self.shutdown.load(Ordering::Acquire)
+            })
+            .map_err(|e| e.or_no_space(&config.runtime_root))?;
         lease.set_external_principal(external_principal);
         self.audit_launch(&lease.id, profile_id, config, external_principal);
         let lease_id = self.manager().adopt(lease);
@@ -706,6 +730,7 @@ impl AgentRuntime {
             INTERCEPTION_ATTACH_TIMEOUT,
         )
         .map_err(|e| {
+            let e = e.or_no_space(&config.runtime_root);
             log::warn!("browser launch for profile={profile_id} failed: {e}");
             ProtocolError::new(
                 ErrorCode::Internal,
@@ -865,6 +890,7 @@ impl AgentRuntime {
                     ActiveBrowserLease {
                         lease_id: lease_id.clone(),
                         session_id: session_id.clone(),
+                        over_limit: false,
                     },
                 );
 
@@ -917,6 +943,18 @@ fn session_ended() -> ProtocolError {
         ErrorCode::Unauthorized,
         "the principal session ended or its profile was disabled",
         RecommendedAction::Abort,
+    )
+}
+
+/// The answer to a session whose browser was ended by [`AgentRuntime::close_over_limit`].
+pub(super) fn browser_over_limit() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        format!(
+            "{OVER_LIMIT} (agents.browser_profile_mib). Its pages and sign-ins are gone; the next \
+             request for a browser starts a new one"
+        ),
+        RecommendedAction::Retry,
     )
 }
 

@@ -1590,8 +1590,8 @@ pub(crate) fn cannot_open(rp_id: &str) -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Internal,
         format!(
-            "there is a passkey for {rp_id}, but it cannot be opened: it is damaged, or encrypted \
-             with a key that this daemon does not have"
+            "there is a passkey for {rp_id}, but it cannot be opened: it is damaged, encrypted with a \
+             key that this daemon does not have, or made for another setup of its TPM store"
         ),
         RecommendedAction::Abort,
     )
@@ -3558,6 +3558,7 @@ pub(crate) mod tests {
                 state_dir: None,
                 escalation_timeout: None,
                 escalation_cooldown: 600,
+                browser_profile_mib: 512,
                 allow_automatic_human_path: false,
                 browser_path: None,
                 firecrawl: None,

@@ -7,13 +7,15 @@ use soft_fido2_ctap::key_provider::CredentialKeyProvider;
 
 use std::path::{Path, PathBuf};
 
-use log::{debug, info};
+use log::info;
 use zeroize::Zeroizing;
 
 use passless_core::config::tpm_path;
 use passless_core::{Error, Result};
 
 const COSE_ALG_ES256: i32 = -7;
+const SELF_TEST: &[u8] = b"passless-migrate-self-test";
+const ALREADY: &str = "already portable";
 
 #[derive(Debug, Default)]
 pub struct MigrationReport {
@@ -24,17 +26,27 @@ pub struct MigrationReport {
 
 impl MigrationReport {
     pub fn already_portable_count(&self) -> usize {
-        self.skipped
-            .iter()
-            .filter(|(_, r)| r == "already portable")
-            .count()
+        self.skipped.iter().filter(|(_, r)| r == ALREADY).count()
     }
 
     pub fn non_es256_skip_count(&self) -> usize {
-        self.skipped
-            .iter()
-            .filter(|(_, r)| r != "already portable")
-            .count()
+        self.skipped.iter().filter(|(_, r)| r != ALREADY).count()
+    }
+
+    /// An error if a passkey does not open with `portable = true` now. A dry run only counts those that
+    /// failed: it is the way to see what cannot be migrated.
+    pub fn outcome(&self, dry_run: bool) -> Result<()> {
+        let unchanged = match dry_run {
+            true => 0,
+            false => self.non_es256_skip_count(),
+        };
+        match self.failed.len() + unchanged {
+            0 => Ok(()),
+            count => Err(Error::Storage(format!(
+                "{count} passkey(s) are not portable and do not open with `portable = true`, see above. Do \
+                 not delete them. The old records of those that were migrated are in the backup directory"
+            ))),
+        }
     }
 }
 
@@ -110,23 +122,17 @@ pub fn migrate_credentials(
 
         let cred = match legacy_adapter.read_credential_from_path_no_cache(cred_path) {
             Ok(c) => c,
+            // The check at the end tells whether it is a portable one.
             Err(_) => {
-                debug!(
-                    "Skipping {} (cannot unseal with legacy adapter, likely already portable)",
-                    cred_id_hex
-                );
-                report
-                    .skipped
-                    .push((cred_id_hex, "already portable".to_string()));
+                report.skipped.push((cred_id_hex, ALREADY.to_string()));
                 continue;
             }
         };
 
         if !cred.key.provider.is_software() {
-            debug!("Skipping {} (already has key provider)", cred_id_hex);
-            report
-                .skipped
-                .push((cred_id_hex, "already portable".to_string()));
+            // A portable one does not open here.
+            let reason = "not migratable (its key cannot leave this TPM)";
+            report.skipped.push((cred_id_hex, reason.to_string()));
             continue;
         }
 
@@ -162,8 +168,66 @@ pub fn migrate_credentials(
             }
         }
     }
+    drop(legacy_adapter);
+    let planned = match dry_run {
+        true => std::mem::take(&mut report.migrated),
+        false => Vec::new(),
+    };
+    check(&storage_dir, &tcti_str, &candidate_paths, &mut report)?;
+    report.migrated.extend(planned);
 
     Ok(report)
+}
+
+/// Read back what `report` says is portable, and sign with it: another program can have written an old
+/// record again. What is not portable is moved to the failed ones.
+pub fn check(
+    storage_dir: &Path,
+    tcti: &Option<String>,
+    paths: &[PathBuf],
+    report: &mut MigrationReport,
+) -> Result<()> {
+    let provider = TpmCredentialKeyProvider::new(storage_dir.to_path_buf(), tcti.clone())
+        .map_err(|_| Error::Other("Failed to create TPM key provider".to_string()))?;
+    let adapter = TpmStorageAdapter::new_portable(storage_dir.to_path_buf(), tcti.clone(), true)
+        .map_err(|_| Error::Other("Failed to create portable TPM adapter".to_string()))?;
+    for path in paths {
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let is_skipped = |(skipped, why): &(String, String)| skipped == id && why == ALREADY;
+        if !report.migrated.iter().any(|migrated| migrated == id)
+            && !report.skipped.iter().any(is_skipped)
+        {
+            continue;
+        }
+        let problem = match adapter.read_credential_from_path_no_cache(path) {
+            Ok(credential) if credential.key.provider.is_software() => {
+                Some("its key is not in the TPM".to_string())
+            }
+            Ok(credential) => provider
+                .sign(&credential.key, credential.alg, SELF_TEST)
+                .err()
+                .map(|e| format!("the TPM cannot sign with it: {e:?}")),
+            Err(_) => Some(match adapter.reason_to_keep_file(path) {
+                Some(super::MADE_FOR_THIS_TPM) => {
+                    "the file has an old record that this TPM does not open, or that another program \
+                     wrote during the migration. Run the migration again"
+                        .to_string()
+                }
+                Some(reason) => format!("it {reason}"),
+                None => "it cannot be opened: it is damaged, or the TPM does not answer".to_string(),
+            }),
+        };
+        if let Some(problem) = problem {
+            report.migrated.retain(|migrated| migrated != id);
+            report.skipped.retain(|entry| !is_skipped(entry));
+            report
+                .failed
+                .push((id.to_string(), format!("not portable: {problem}")));
+        }
+    }
+    Ok(())
 }
 
 fn migrate_one(
@@ -196,12 +260,11 @@ fn migrate_one(
         ));
     }
 
-    let test_message = b"passless-migrate-self-test";
     let signature = provider
-        .sign(&imported.key, COSE_ALG_ES256, test_message)
+        .sign(&imported.key, COSE_ALG_ES256, SELF_TEST)
         .map_err(|e| Error::Other(format!("Self-test signing failed: {:?}", e)))?;
 
-    verify_signature_with_public(&imported.cose_public_key, test_message, &signature)?;
+    verify_signature_with_public(&imported.cose_public_key, SELF_TEST, &signature)?;
 
     let backup_path = resolve_backup_dir(storage_dir, backup_dir);
     std::fs::create_dir_all(&backup_path).map_err(|e| {

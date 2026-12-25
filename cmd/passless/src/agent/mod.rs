@@ -33,6 +33,7 @@ pub mod lock_order;
 pub mod mcp_clients;
 pub mod operation_audit;
 pub mod policy_engine;
+pub mod profile_size;
 pub mod prompt;
 pub mod refusal_ledger;
 pub mod register;

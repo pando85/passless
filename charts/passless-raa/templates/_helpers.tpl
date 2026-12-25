@@ -286,6 +286,7 @@ enabled = true
 audit_path = "/data/agent-audit"
 state_dir = "/data/agent-state"
 browser_path = "/usr/local/bin/chromium"
+browser_profile_mib = {{ int ($v.passless.browserProfileMib | default 128) }}
 {{- with $registering }}
 acknowledge_same_user_registration = {{ toJson . }}
 {{- end }}

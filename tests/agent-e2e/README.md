@@ -201,6 +201,7 @@ whether a human node appeared anyway.
 | E2E-83 | `PASSLESS_ENCRYPTION_KEY` with a profile's own `local` store: the passkey file is ciphertext without the account name; no process has the key in its environment; it signs in after a daemon restart; with another key the daemon refuses to start |
 | E2E-84 | Multi-user sign-in with `storage.vault`: a real Vault (`vault` binary, else skipped), an identity provider and two users with only their OIDC tokens through `raa-gateway`. Each creates a passkey, which lands encrypted in their own Vault folder; after a daemon restart each signs in with their own; a repeated sign-in reads nothing from Vault; the store locks with the last session; a user unknown to Vault gets no session; no process has the key and no log has a token. `/two-daemons`: two daemons and gateways on one Vault sign in with one passkey, in turns and at once, and never use a counter twice |
 | E2E-86 | Claim rules of `raa-gateway` (`[[oidc.rules]]`), with a stand-in identity provider: two people of a group share the profile `team`; one creates its passkey and both sign in with it, each in their own session and under their own name in the daemon's audit; a listed user of that group keeps their own profile and cannot use the team's passkey, nor the team hers; without the claim, blocked, or with another's session nobody gets in |
+| E2E-91 | `agents.browser_profile_mib` with two browsers. One site is refused more than half of the limit (`QuotaExceededError`) and the browser goes on; three sites together take it over the limit, and the daemon ends it alone (`browser_lease.revoke`, `profile_over_limit`), removes its profile and tells its agent why; the next call gets a new browser. The other browser keeps its page all the time |
 | E2E-89 | `[sync]` of `raa-gateway`: a passkey registered elsewhere is sealed for the daemon (`lib/sync.js`, HPKE of its own, as a check of the format) and sent through the gateway with a token for the sync. It is `created`, then `unchanged`; the user's agent signs in with it and the counter rises. With another user's token it does not open; one sealed 700 s ago is `clock`; the agent's token does not open `/sync/v1`, nor the sync token `/mcp`; a passkey that an agent registered is `not_synced` and stays. Both audits name the user, no log has a token or the ID. `/vault`: the same with `storage.vault` (`vault` binary, else skipped) |
 
 ## Agent-browser easy path (P10b)
@@ -256,8 +257,14 @@ E2E-85: tokens `alice` and `bob` with the same `request` rules, in one daemon an
 `bob` sign in, and his requests get prompts and answers of their own; his deny, his cooldown and the end of his session leave
 her pending request alone; his registration does not use the one she holds an approval for; his token with her session ID asks for
 nothing. E2E-85/revoke: both hold a grant for the same site; revoking one leaves the other signing in without a prompt, both ways.
+E2E-90: a client of MCP 2026-07-28, which has no sessions, in front of both real MCP servers: the agent opens a browser with
+`passless_open_browser` and names it in every call, creates a passkey and signs in with it, has a second browser that is not signed in, and is
+told to open one after its browser has ended.
 E2E-88: `passless client list` and `rename` wait for a verification prompt that is answered after 600 ms, while the daemon sends
 CTAPHID keepalives.
+E2E-92: the question before the first PIN, with `passless client pin set` and in Chromium's own dialog. Refused or closed, it sets
+no PIN, and the next request is served, also after a client that was killed. Without notifications the PIN is refused, and in
+automatic mode nobody is asked.
 
 ## Expected failures
 

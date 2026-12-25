@@ -20,6 +20,7 @@ audit_path = "/home/alice/.local/state/passless/agent-audit"
 | `enabled` | Master switch (default `false`). |
 | `audit_path` | Required when enabled. Owner-only directory for audit records; must not overlap any storage root. The top-level `audit_stdout = true` also writes them to standard output ([Audit](audit.md#collected-lines)). |
 | `browser_path` | Browser binary for profiles that set no `browser_command`. Unset, Passless detects one ([Containment](containment.md#supported-browsers)). |
+| `browser_profile_mib` | MiB that the profile of each managed browser may take, with its cache and what websites store in it: 64 to 65536, default 512. See [The space of a browser](#the-space-of-a-browser). A policy reload applies it to new browsers. |
 | `notify_user` | The user whose session bus receives escalation prompts. A root daemon needs it for `request` rules and it must differ from every `principal_user` and `browser_user`; a non-root daemon may only name its own user. Restart-only. |
 | `state_dir` | Absolute path for persistent agent state, such as granted rules. Default `$XDG_STATE_HOME/passless/agent`, or `/var/lib/passless-agent` for a root daemon. Restart-only. |
 | `escalation_timeout` | Seconds (1 to 72000) capping how long a request waits for a decision. Unset, the page's own timeout applies (up to 20 hours). Set it so a prompt nobody can answer, such as a closed or hidden dialog, ends in minutes. The human `security.notification_timeout` does not apply to agent prompts. |
@@ -70,6 +71,30 @@ It is read by the MCP wrapper, on every call; a change of `sites` needs no resta
 
 The API key, when the server wants one, comes from the environment of `passless agent mcp`:
 `PASSLESS_FIRECRAWL_API_KEY`. The MCP server and the browser do not inherit it.
+
+### The space of a browser
+
+A browser's profile is in `browser_runtime_root`, usually in memory. `agents.browser_profile_mib` is the most it may take:
+
+- Chromium gets a sixteenth of it for its cache, at most 32 MiB. It has another one of that size for compiled scripts, and
+  small files take more on the disk. One site can store at most half of it; then it
+  gets `QuotaExceededError`, as on a computer whose disk is full.
+- Several sites together can store more than the limit. The daemon then ends this browser, deletes its profile and
+  writes `browser_lease.revoke` with the reason `profile_over_limit` to the [audit](audit.md#other-records). The agent is told
+  so when it asks for a browser again, and gets a new one with the request after that.
+- A profile may also have one file for each 8 KiB of the limit, and at most 65536: 16384 at 128 MiB. Files that are deleted
+  but still open count too.
+
+The default of 512 MiB is new in 0.36.0; before, a profile had no limit. At 128 MiB, as in the RAA image and the Helm chart, one
+site can store about 47 MiB in IndexedDB (never more than 64 MiB). That fits together with a long session at a hundred other sites:
+102 MiB in a test. Two sites that each store that much fit in a short session, but after a long one the browser is ended.
+
+The volume needs the limit for each browser that runs at the same time: with the default, 2 GiB for four. A browser that
+finds it full does not start. One takes about 3 MiB for a small page and 50 MiB after eight large sites. If your agents use a
+site that keeps a lot offline, such as a map or a mail program, choose a higher limit.
+
+`--disk-cache-size` in a profile's `browser_command` wins over the daemon's. `--enable-features` there is joined with the
+daemon's, but one in `chromium-flags.conf` has no effect in these browsers: Chromium reads only the last.
 
 ## Profiles
 

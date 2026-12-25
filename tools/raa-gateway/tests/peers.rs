@@ -6,11 +6,12 @@ mod common;
 
 use common::write_script;
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use raa_gateway::peer::forward::{Forwards, Others};
 use raa_gateway::peer::{
     CLIENT_HEADER, DONE, Members, PATH, PeerFiles, PeerTls, Peers, VERDICT_HEADER, ends, limits,
 };
-use raa_gateway::server::{ServeConfig, serve};
+use raa_gateway::server::{REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::token::{Credential, Principal, TokenFile};
 use rustls::pki_types::pem::PemObject;
@@ -40,19 +41,46 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio_rustls::TlsConnector;
 
+#[path = "stateless/mod.rs"]
+mod requests;
+#[path = "peers/stateless.rs"]
+mod stateless;
+
 /// The name in the peers' certificate.
 const NAME: &str = "raa-peers.test";
 /// Of the client whose requests a peer passes on.
 const CLIENT: &str = "203.0.113.7";
 
-/// Answers every request; `fake_wait` after so many milliseconds, or once a file is there. Logs each tool call beside
-/// the script.
+/// The bytes that this process has allocated.
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+// SAFETY: everything is passed on to `System`.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
+        ALLOCATED.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(memory, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Answers every request; `fake_wait` after so many milliseconds, or once a file is there, and `tools/list` once no
+/// `.slow-list` is there any more. Logs each tool call beside the script.
 #[test]
 fn fake_mcp_child() {
     if std::env::var("RAA_FAKE_MCP").as_deref() != Ok("1") {
         return;
     }
     let log = std::env::var("RAA_FAKE_CALLS").unwrap();
+    let slow_list = PathBuf::from(&log).with_extension("slow-list");
     let mut log = std::fs::File::options()
         .append(true)
         .create(true)
@@ -85,7 +113,12 @@ fn fake_mcp_child() {
                 }
                 json!({ "content": [{ "type": "text", "text": format!("did {tool}") }] })
             }
-            _ => json!({ "tools": [] }),
+            method => {
+                while method == "tools/list" && slow_list.exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                json!({ "tools": [] })
+            }
         };
         let answer = json!({ "jsonrpc": "2.0", "id": id, "result": result });
         println!("\n{answer}");
@@ -319,6 +352,8 @@ impl Group {
             server: McpServer::Playwright,
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 4,
+            replace_after: REPLACE_AFTER,
+            start_limit: START_LIMIT,
             max_sessions: options.max_sessions.unwrap_or(32),
             connections: options.connections.unwrap_or(Limits::new(1024)),
             lookups: LOOKUPS,
@@ -2950,7 +2985,7 @@ async fn users_whom_the_gateway_does_not_know_get_little_memory() {
     assert!(answer(large).await.starts_with("HTTP/1.1 413 "));
     // As much as they all may have.
     let mut stalled = Vec::new();
-    for (strangers, sent) in [(0..25, 65_535), (25..30, 1)] {
+    for (strangers, sent) in [(0..28, 65_535), (28..33, 1)] {
         for n in strangers {
             let token = idp.token(&format!("stranger{n}"));
             stalled.push(begin(gateway.addr, &token, 65_536, sent).await);

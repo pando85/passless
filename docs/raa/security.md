@@ -34,6 +34,35 @@ The compose file runs the container with no capabilities, `no-new-privileges`, a
 file system and a seccomp profile that adds only what Chromium's sandbox needs. Only Caddy publishes
 ports; the gateway's plain HTTP stays on the compose network.
 
+## The space of a browser
+
+What websites store, and the cache, are in the browser's profile below `/run/passless`. Each browser may take
+`agents.browser_profile_mib` for it: 128 in the image's configuration and in the Helm chart. One site can then store about
+47 MiB; two that each do so can take the browser over the limit ([details](../agents/configuration.md#the-space-of-a-browser)).
+
+```mermaid
+flowchart LR
+    P[Page] -->|stores data| C[Chromium]
+    C -->|a site has half of the limit| Q[QuotaExceededError]
+    C -->|its cache has a sixteenth, at most 32 MiB| V[(Volume of the profiles)]
+    C --> V
+    D[Daemon] -->|looks every 25 ms whether more is used| V
+    D -->|over the limit: ends this browser| C
+    D -->|profile_over_limit| A[Audit, and the agent]
+```
+
+Give the volume at least this limit for each session that `raa-gateway` allows. The chart gives it exactly this limit for
+each session, for at least eight. A browser that finds no space does not start (`no_space`).
+
+The daemon notices afterwards that a browser is over its limit, so this is not a hard limit of the volume:
+
+- **One page** does not get far. Chromium gives each site at most half of the limit, and the daemon ends the browser when
+  several sites in it store too much. In our tests a page that used 20 to 80 sites for this took at most 295 MiB of the
+  volume before its browser was gone; the chart's volume has 1024 MiB.
+- **One user with four sessions** that all write at full speed can fill the volume for a moment, until the browsers are
+  closed. Browsers of other users may then not start (`no_space`), and those that run can end. A larger volume (`runSize` in
+  the chart) makes this less likely.
+
 ## What the shared user exposes
 
 Web pages are untrusted, and Chromium's sandbox is what keeps one from the rest of the container. The MCP
@@ -156,8 +185,9 @@ Two logs, both in the volume:
   server are not limited, so whoever has a token can push out all older lines, their own and those of others, with
   many of them. Turn on [standard output](#the-audit-on-standard-output) and collect it elsewhere to keep them.
 
-  Some answers to a user with a valid token leave no line: 404 for a session that has ended, never existed or is
-  someone else's; 503 for too many or too large requests at once; 408 and 413; and 400, except for a message without a
+  Some answers to a user with a valid token leave no line: what the gateway is and its list of tools, for clients
+  without sessions; 404 for a session that has ended, never existed or is
+  someone else's, or the tool error that says so to clients without sessions; 503 for too many or too large requests at once; 408 and 413; and 400, except for a message without a
   method in a session. (At `/sync/v1` they do leave one, except for 404.) The [metrics](metrics.md) count them by status code, without the user. A connection that is
   closed before its request has arrived leaves no line either, nor does the 503 at the
   [limit of connections](../../tools/raa-gateway/README.md#connections), which can come before the token is checked.

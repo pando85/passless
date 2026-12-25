@@ -70,7 +70,8 @@ check <profile>` checks the live profile.
 - A Playwright MCP tool call fails with `WebSocket error: ws://127.0.0.1:<port>/passless/unavailable/<class>
   503 Service Unavailable` and `passless: managed browser unavailable (<class>): <hint>`: no browser
   could be handed out. The classes are `daemon_unreachable`, `session_lost`, `session_ended`,
-  `runtime_root_invalid`, `launch_failed`, `grant_limit`, `refused` and `unavailable`. The MCP server's stderr (the
+  `runtime_root_invalid`, `no_space`, `profile_over_limit`, `launch_failed`, `grant_limit`, `refused` and
+  `unavailable`. The MCP server's stderr (the
   client's MCP log) has the full text; the daemon's log has the launch error:
   `journalctl --user -u passless`. A pipe-mode profile whose sessions share the browser is refused
   this way (`class` `refused`); the stderr line then reads `an MCP server cannot use a browser that
@@ -94,6 +95,11 @@ check <profile>` checks the live profile.
   - `class` `session_ended`: the running daemon ended the server's principal session on purpose
     (`agent-admin principals revoke`, or its profile disabled or removed), or cannot say why (an older
     daemon). The server exits; restart it in the MCP client. Expiry (`max_session_ttl`) is not final.
+  - `class` `no_space`: the volume with the profiles of all browsers is full. Close browsers, make the volume
+    larger, or give each browser less ([The space of a browser](configuration.md#the-space-of-a-browser)).
+  - `class` `profile_over_limit`: the websites in the agent's browser stored more than
+    `agents.browser_profile_mib`, so the daemon ended it. The next call gets a new browser. If a site
+    needs that much, raise the limit.
   - `class` `launch_failed`: see `passless doctor --agents` and the daemon log.
   - `class` `grant_limit` (`max concurrent grants exceeded (limit: <n>)`): every `max_concurrent_grants`
     slot is held by a live browser session. Close a browser you are not using, or list and revoke stale

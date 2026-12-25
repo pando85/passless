@@ -41,8 +41,8 @@ the command.
 
 - **PIN set:** typing the PIN is the consent. No built-in UV token is issued while a PIN is set,
   so there is no extra prompt.
-- **No PIN, lowering:** the built-in UV prompt for the token is generic ("User Verification
-  Required, Credential Management") and does not say what it buys, so the authenticator asks a
+- **No PIN, lowering:** the built-in UV prompt for the token says only "Manage and delete
+  passkeys", not which passkeys or what changes, so the authenticator asks a
   second, dedicated question built from its own storage after it has read the credentials and
   before it writes anything: "Lower credential protection: N credential(s) for ssh:: 3 -> 1
   (presence only)". Deny, close, timeout or a failure to show it refuses the change.

@@ -11,11 +11,12 @@
 use crate::allowlist::{McpServer, error_response};
 use crate::files::restore_limit;
 use crate::handle::Handle;
-use crate::share::Share;
+use crate::share::{Full, Share};
 use crate::token::Principal;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::Permissions;
+use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -130,10 +131,82 @@ pub enum BridgeError {
     BrokeOff,
     /// A line from the wrapper exceeded the size bound while a response was awaited.
     TooLarge,
+    /// Nobody waited for the answer any more when the request's turn came: it was not written.
+    GivenUp,
+    /// There is no room for its text: it was not written.
+    Full(Full),
+    /// The same call was made before, and whoever asked for it did not get its answer: not written.
+    Repeated,
 }
+
+/// `message` as the wrapper reads it.
+fn line(message: &Value) -> Result<Vec<u8>, BridgeError> {
+    // Re-serialized compact JSON never contains a raw newline.
+    let mut line = serde_json::to_vec(message).map_err(|_| BridgeError::Lost)?;
+    line.push(b'\n');
+    line.shrink_to_fit();
+    Ok(line)
+}
+
+/// What a session was opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// The `initialize` of a client, which names it in a header.
+    Client,
+    /// A call that opens a browser. Agents name it in their calls.
+    Browser,
+    /// To read the list of tools: it ends at once.
+    List,
+}
+
+/// How long after a call whose answer was lost others can still be repetitions, by the client, of calls that were
+/// lost with it. Later ones come from the agent, which has gone on.
+const RESENT_WITHIN: Duration = Duration::from_secs(10);
 
 struct Reader {
     stdout: BufReader<ChildStdout>,
+    unheard: Unheard,
+}
+
+/// The calls that ended when whoever asked for them was gone.
+#[derive(Default)]
+struct Unheard(Vec<Lost>);
+
+struct Lost {
+    key: u64,
+    /// When it ended or, once its repetition was refused, when that was.
+    since: Instant,
+    /// A repetition was refused, so the agent knows.
+    told: bool,
+}
+
+impl Unheard {
+    fn remember(&mut self, key: u64, since: Instant) {
+        self.0.push(Lost {
+            key,
+            since,
+            told: false,
+        });
+    }
+
+    /// Whether the call with this `key`, which arrived at `arrived`, repeats one of these.
+    fn is_repeated(&mut self, key: Option<u64>, arrived: Instant, now: Instant) -> bool {
+        if let Some(at) = self.0.iter().position(|lost| key == Some(lost.key)) {
+            let lost = &mut self.0[at];
+            if !lost.told {
+                (lost.told, lost.since) = (true, now);
+                return true;
+            }
+            // What waited for its turn when the agent was told says nothing about what it wants.
+            if arrived <= lost.since {
+                return true;
+            }
+            self.0.remove(at);
+        }
+        // Not a repetition, so the agent has gone on.
+        self.0.retain(|lost| arrived <= lost.since + RESENT_WITHIN);
+        false
+    }
 }
 
 pub struct Session {
@@ -144,6 +217,7 @@ pub struct Session {
     pub principal: Principal,
     /// The browser MCP server the wrapper runs.
     pub server: McpServer,
+    pub purpose: Purpose,
     /// The protocol version the wrapper answered `initialize` with.
     protocol_version: OnceLock<String>,
     pid: Option<u32>,
@@ -156,6 +230,8 @@ pub struct Session {
     child: Mutex<Option<Child>>,
     last_used: StdMutex<Instant>,
     closed: AtomicBool,
+    /// The agent knows that the browser is new.
+    introduced: AtomicBool,
     /// [`Self::shutdown`] has ended the wrapper.
     gone: watch::Sender<bool>,
 }
@@ -173,6 +249,7 @@ impl Session {
         handle: Handle,
         principal: Principal,
         server: McpServer,
+        purpose: Purpose,
         wrapper: &Wrapper,
         max_line: usize,
     ) -> std::io::Result<Self> {
@@ -206,17 +283,21 @@ impl Session {
             handle: handle.text,
             principal,
             server,
+            purpose,
             protocol_version: OnceLock::new(),
             pid: child.id(),
             workdir: StdMutex::new(Some(workdir)),
             max_line,
             turn: Mutex::new(Reader {
                 stdout: BufReader::new(stdout),
+                unheard: Unheard::default(),
             }),
             stdin: Mutex::new(stdin),
             child: Mutex::new(Some(child)),
             last_used: StdMutex::new(Instant::now()),
             closed: AtomicBool::new(false),
+            // Whoever opens a browser with a call knows it.
+            introduced: AtomicBool::new(purpose != Purpose::Client),
             gone: watch::Sender::new(false),
         })
     }
@@ -299,39 +380,71 @@ impl Session {
 
     /// Forward a notification (or a client response): only the write is serialized, so it does
     /// not wait for a request in flight.
-    pub async fn notify(&self, message: &Value) -> Result<(), BridgeError> {
+    pub async fn notify(&self, message: Value) -> Result<(), BridgeError> {
         if self.is_closed() {
             return Err(BridgeError::Lost);
         }
         self.touch();
-        self.write(message).await
+        let line = line(&message)?;
+        drop(message);
+        self.write(line).await
     }
 
-    /// Send a request and wait for the response with the same `id`. The message, and its share of the `memory`, are
-    /// given back as soon as the server has it: a call that hangs does not keep them.
+    /// Whether the agent has to be told that the browser is new. True once.
+    pub fn introduce(&self) -> bool {
+        !self.introduced.swap(true, Ordering::SeqCst)
+    }
+
+    /// Send a request and wait for the response with the same `id`. If it is `given_up` before its turn comes,
+    /// it is not sent. If it is after that, nobody hears the answer, and a repetition with the same `key` is not
+    /// sent either, until the agent was told so or has gone on with something else.
+    ///
+    /// The message, and its share of the `memory`, are given back as soon as the server has it, or when it is not sent:
+    /// a call that hangs does not keep them. While it waits, only its text is there: a message can take many times
+    /// that. The text can be longer than the one that came, as some numbers are written in full.
     pub async fn request(
         &self,
         message: Value,
         id: &Value,
-        memory: Option<Share>,
+        mut memory: Option<Share>,
+        key: Option<u64>,
+        given_up: impl Future<Output = ()>,
     ) -> Result<Value, BridgeError> {
-        let mut reader = self.turn.lock().await;
+        let arrived = Instant::now();
+        let line = line(&message)?;
+        drop(message);
+        if let Some(memory) = &mut memory {
+            memory.grow_to(line.len()).map_err(BridgeError::Full)?;
+        }
+        let mut given_up = std::pin::pin!(given_up);
+        let mut reader = tokio::select! {
+            biased;
+            () = &mut given_up => return Err(BridgeError::GivenUp),
+            reader = self.turn.lock() => reader,
+        };
         if self.is_closed() {
             return Err(BridgeError::Lost);
         }
         self.touch();
+        if reader.unheard.is_repeated(key, arrived, Instant::now()) {
+            return Err(BridgeError::Repeated);
+        }
         // If this fails, the server has no whole line.
-        self.write(&message).await?;
-        drop((message, memory));
+        self.write(line).await?;
+        drop(memory);
         let result = self.read_response(&mut reader, id).await;
         self.touch();
+        tokio::select! {
+            biased;
+            () = given_up => if let Some(key) = key {
+                reader.unheard.remember(key, Instant::now());
+            },
+            () = std::future::ready(()) => {}
+        }
         result
     }
 
-    async fn write(&self, message: &Value) -> Result<(), BridgeError> {
-        // Re-serialized compact JSON never contains a raw newline.
-        let mut line = serde_json::to_vec(message).map_err(|_| BridgeError::Lost)?;
-        line.push(b'\n');
+    async fn write(&self, line: Vec<u8>) -> Result<(), BridgeError> {
         let mut stdin = self.stdin.lock().await;
         let stdin = stdin.as_mut().ok_or(BridgeError::Lost)?;
         stdin
@@ -380,7 +493,9 @@ impl Session {
                             "The MCP gateway does not relay server requests",
                         )
                     };
-                    self.write(&reply).await?;
+                    // The request itself was written before.
+                    let written = self.write(line(&reply)?).await;
+                    written.map_err(|_| BridgeError::BrokeOff)?;
                 }
                 (Some(method), None) => log::debug!(
                     "session {}: dropped wrapper notification '{}'",
@@ -697,6 +812,74 @@ mod tests {
         assert!(check_pass_env("HTTPS_PROXY").is_ok());
         for bad in ["", "A=B", "A\0", EXTERNAL_PRINCIPAL_ENV] {
             assert!(check_pass_env(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_lost_call_is_refused_until_the_agent_knows_or_has_gone_on() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let (click, other, look) = (Some(1), Some(2), None);
+        // Each step: the call, when it arrived, when its turn came, and whether it is refused.
+        type Step = (Option<u64>, u64, u64, bool);
+        let check = |keys: &[u64], steps: &[Step]| {
+            // The first was lost at 100, the second at 105.
+            let mut unheard = Unheard::default();
+            for (key, since) in keys.iter().zip([100, 105]) {
+                unheard.remember(*key, at(since));
+            }
+            for (key, arrived, now, refused) in steps {
+                let is_repeated = unheard.is_repeated(*key, at(*arrived), at(*now));
+                assert_eq!(is_repeated, *refused, "{key:?} at {arrived} of {steps:?}");
+            }
+        };
+        // Refused once, however late it comes, then it is meant.
+        check(
+            &[1],
+            &[
+                (click, 101, 101, true),
+                (click, 102, 102, false),
+                (click, 103, 103, false),
+            ],
+        );
+        check(&[1], &[(click, 900, 900, true), (click, 901, 901, false)]);
+        // What was sent before the agent was told is refused as well. It does not prolong that.
+        check(
+            &[1],
+            &[
+                (click, 101, 105, true),
+                (click, 104, 106, true),
+                (click, 106, 107, false),
+            ],
+        );
+        // Others that waited, or were lost with it, do not let it through.
+        check(
+            &[1],
+            &[
+                (other, 90, 101, false),
+                (other, 102, 102, false),
+                (look, 103, 103, false),
+                (click, 104, 104, true),
+            ],
+        );
+        // Once the agent has gone on it is a new call.
+        check(&[1], &[(look, 111, 111, false), (click, 112, 112, false)]);
+        // Each lost call is remembered, and the repetition of one says nothing about the others.
+        check(
+            &[1, 2],
+            &[
+                (other, 113, 113, true),
+                (click, 114, 114, true),
+                (other, 115, 115, false),
+                (click, 116, 116, false),
+            ],
+        );
+        // Also one that is lost a second time.
+        let mut unheard = Unheard::default();
+        for ended in [100, 110] {
+            unheard.remember(1, at(ended));
+            assert!(unheard.is_repeated(click, at(ended + 1), at(ended + 1)));
+            assert!(!unheard.is_repeated(click, at(ended + 2), at(ended + 2)));
         }
     }
 }

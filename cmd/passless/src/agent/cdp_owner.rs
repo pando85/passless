@@ -210,7 +210,7 @@ fn parse_ppid(stat: &str) -> Option<u32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-fn numeric_proc_entries() -> Vec<u32> {
+pub(super) fn numeric_proc_entries() -> Vec<u32> {
     fs::read_dir("/proc")
         .map(|entries| {
             entries

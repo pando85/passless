@@ -11,6 +11,7 @@ use crate::credential_protection::{
     MIN_CRED_PROTECT_LEVEL, effective_level, encode_request, level_name, parse_response,
     set_cred_protect_auth_data,
 };
+use crate::storage::MADE_FOR_ANOTHER_SETUP;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -491,10 +492,14 @@ fn acquire_credential_management_token<D: CredMgmtAuthenticator>(
 const CANNOT_BE_OPENED: &str = "a stored credential cannot be opened: it is damaged, or encrypted with \
      a key that Passless does not have. When you sign in at its site, Passless shows how to delete it";
 
+const MADE_FOR_ANOTHER: &str = "a stored credential was made for another setup of the TPM store, such as \
+     `portable = true` or another recovery seed. Do not delete it: the log of the daemon tells what to do";
+
 /// Whether the credentials of a site cannot be opened, or their files not be read.
 fn is_about_stored(error: &soft_fido2::Error) -> bool {
     let codes = [
         soft_fido2::StatusCode::IntegrityFailure as u8,
+        MADE_FOR_ANOTHER_SETUP as u8,
         soft_fido2::StatusCode::Other as u8,
     ];
     matches!(error, soft_fido2::Error::CtapError(code) if codes.contains(code))
@@ -532,6 +537,9 @@ fn credential_management_failure(
         }
         if code == StatusCode::IntegrityFailure as u8 {
             return passless_core::Error::Other(format!("{what}: {CANNOT_BE_OPENED}"));
+        }
+        if code == MADE_FOR_ANOTHER_SETUP as u8 {
+            return passless_core::Error::Other(format!("{what}: {MADE_FOR_ANOTHER}"));
         }
         if code == StatusCode::Other as u8 {
             return passless_core::Error::Other(format!(
@@ -571,6 +579,22 @@ fn pin_state_failure(what: &str, error: &soft_fido2::Error) -> passless_core::Er
         return passless_core::Error::Other(format!("{what}: {error:?}"));
     };
     passless_core::Error::Other(format!("{what}: {reason}"))
+}
+
+/// Why the first PIN was not set. Passless asks the user before.
+fn first_pin_failure(error: &soft_fido2::Error) -> passless_core::Error {
+    use soft_fido2::StatusCode;
+
+    let is = |status: StatusCode| matches!(error, soft_fido2::Error::CtapError(code) if *code == status as u8);
+    let reason = if is(StatusCode::OperationDenied) {
+        "the question on the desktop was refused, closed or not answered in time"
+    } else if is(StatusCode::NotAllowed) {
+        "Passless could not ask you, because it cannot show a notification. \
+         https://github.com/pando85/passless/blob/master/docs/PIN.md says how to set a PIN without a desktop"
+    } else {
+        return pin_state_failure("Failed to set PIN", error);
+    };
+    passless_core::Error::Other(format!("Failed to set PIN: {reason}"))
 }
 
 /// Check if a soft_fido2 error represents a UV-blocked condition
@@ -1803,6 +1827,8 @@ fn set_cred_protect_error(error: &soft_fido2::Error) -> String {
         "credential not found".to_string()
     } else if code == StatusCode::IntegrityFailure as u8 {
         format!("{CANNOT_BE_OPENED}; nothing was changed")
+    } else if code == MADE_FOR_ANOTHER_SETUP as u8 {
+        format!("{MADE_FOR_ANOTHER}; nothing was changed")
     } else if code == StatusCode::PuatRequired as u8
         || code == StatusCode::PinAuthInvalid as u8
         || code == StatusCode::UnauthorizedPermission as u8
@@ -2299,7 +2325,7 @@ pub fn pin_set(output: OutputFormat, device: Option<&str>, pin: &str) -> Result<
 
     encapsulation
         .set_pin(&mut transport, pin)
-        .map_err(|e| pin_state_failure("Failed to set PIN", &e))?;
+        .map_err(|e| first_pin_failure(&e))?;
 
     match output {
         OutputFormat::Plain => {
@@ -3442,6 +3468,9 @@ mod tests {
         assert!(puat.contains("did not accept"), "{puat}");
         assert!(puat.contains("nothing was deleted"), "{puat}");
         assert!(text(StatusCode::NoCredentials).contains("credential not found"));
+        let kept = text(MADE_FOR_ANOTHER_SETUP);
+        assert!(kept.contains("Do not delete it"), "{kept}");
+        assert!(is_about_stored(&ctap(MADE_FOR_ANOTHER_SETUP)));
         // (A blocked UV keeps its long-standing message, which shows the status next to the hint.)
         for status in [
             StatusCode::OperationDenied,

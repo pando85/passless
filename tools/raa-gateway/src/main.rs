@@ -23,7 +23,7 @@ use raa_gateway::metrics;
 use raa_gateway::navigation::{LOOKUPS, PrivateSite};
 use raa_gateway::peer::{DEFAULT_REACH, Members, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
-use raa_gateway::server::{DEFAULT_MAX_LINE, ServeConfig, serve};
+use raa_gateway::server::{DEFAULT_MAX_LINE, REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::tls::{CertFiles, DEFAULT_RELOAD, ServerTls};
 use raa_gateway::token::TokenFile;
@@ -498,6 +498,8 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
         max_sessions_per_token: resolved.max_sessions_per_token,
+        replace_after: REPLACE_AFTER,
+        start_limit: START_LIMIT,
         max_sessions: resolved.max_sessions,
         connections: Limits::new(resolved.max_connections),
         lookups: LOOKUPS,

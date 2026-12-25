@@ -36,6 +36,7 @@ use super::launcher::{
     DEFAULT_RLIMIT_CORE, HardenedChildSetup, bind_parent_death, cloexec_except,
     spawn_on_launcher_thread,
 };
+use super::profile_size::{OpenProfile, space_args, volume_is_full};
 use super::safe_fs::{Dir, chown_file};
 use super::transport::{BearerReadiness, ReadinessRegistry};
 
@@ -268,6 +269,8 @@ pub struct BrowserConfig {
     pub cdp_expose: CdpExposeMode,
     pub cdp_port: u16,
     pub bind_parent_death: bool,
+    /// Bytes that the profile may take (`agents.browser_profile_mib`).
+    pub profile_limit: u64,
 }
 
 /// Removes a lease's runtime directory (which holds `worker.js` with the bearer token) when a launch
@@ -539,6 +542,34 @@ pub enum LaunchError {
         port: u16,
         reason: String,
     },
+    /// The volume of the browsers' profiles is full.
+    NoSpace {
+        volume: String,
+        cause: String,
+    },
+}
+
+impl LaunchError {
+    /// This error of a launch below `runtime_root`, as [`LaunchError::NoSpace`] if its volume is full:
+    /// a browser that finds no space ends without saying why.
+    pub fn or_no_space(self, runtime_root: &Path) -> Self {
+        let cause = self.to_string();
+        let no_space = [libc::ENOSPC, libc::EDQUOT]
+            .iter()
+            .any(|errno| cause.contains(&format!("(os error {errno})")));
+        match self {
+            LaunchError::Cancelled | LaunchError::NoSpace { .. } => self,
+            _ if no_space || volume_is_full(runtime_root) => Self::no_space(runtime_root, cause),
+            _ => self,
+        }
+    }
+
+    fn no_space(runtime_root: &Path, cause: String) -> Self {
+        LaunchError::NoSpace {
+            volume: runtime_root.display().to_string(),
+            cause,
+        }
+    }
 }
 
 /// The fix for a fixed `browser_cdp_port` that someone else holds.
@@ -614,6 +645,11 @@ impl fmt::Display for LaunchError {
                 msg
             ),
             LaunchError::ContainmentRefused(msg) => f.write_str(msg),
+            LaunchError::NoSpace { volume, cause } => write!(
+                f,
+                "no space left for the browser's profile in {volume}, the volume of all browsers \
+                 ({cause}). It needs agents.browser_profile_mib for each browser that runs"
+            ),
             LaunchError::CdpPortInUse { port, holder } => write!(
                 f,
                 "browser_cdp_port {port} on 127.0.0.1 is already in use ({holder}); the managed \
@@ -1061,7 +1097,9 @@ pub struct BrowserLease {
     launching: bool,
     /// The lease directory, pinned when it was created: the daemon's later writes into it (the
     /// `cdp-endpoint` file) go through this handle, never through the path (review H1).
-    runtime_dir_handle: Option<Dir>,
+    runtime_dir_handle: Option<Arc<Dir>>,
+    /// Bytes that the profile may take.
+    profile_limit: u64,
     pub cdp: Option<DaemonCdpEndpoints>,
     pub cdp_buffer: VecDeque<String>,
     pub cdp_read_buf: Vec<u8>,
@@ -1491,6 +1529,12 @@ impl BrowserLauncher {
             LaunchError::RuntimeRootInvalid(format!("{}: {}", config.runtime_root.display(), e))
         })?;
 
+        // Chromium would not say so, but hang or end.
+        if volume_is_full(&config.runtime_root) {
+            let cause = "it is full".to_string();
+            return Err(LaunchError::no_space(&config.runtime_root, cause));
+        }
+
         let lease_name = format!("lease-{}", lease_id.as_str());
         let runtime_dir = config.runtime_root.join(&lease_name);
         let profile_dir = runtime_dir.join("profile");
@@ -1777,7 +1821,8 @@ impl BrowserLauncher {
             asked_to_end: false,
             revoked_grants: Vec::new(),
             launching: true,
-            runtime_dir_handle: Some(lease_dir),
+            runtime_dir_handle: Some(Arc::new(lease_dir)),
+            profile_limit: config.profile_limit,
             cdp: daemon_endpoints,
             cdp_buffer: VecDeque::new(),
             cdp_read_buf: Vec::with_capacity(CDP_READ_BUF_SIZE),
@@ -2019,6 +2064,22 @@ impl BrowserProcessManager {
             .ok_or(TransitionError::NotFound)?;
         let mut results = stop_browsers([lease], timeouts);
         Ok(results.remove(0))
+    }
+
+    /// The profiles of the browsers that run.
+    pub fn open_profiles(&self) -> Vec<OpenProfile> {
+        self.leases
+            .values()
+            .filter(|lease| !lease.state.is_terminal())
+            .filter_map(|lease| {
+                Some(OpenProfile {
+                    lease_id: lease.id.clone(),
+                    dir: lease.runtime_dir_handle.clone()?,
+                    pid: lease.child.as_ref()?.id(),
+                    limit: lease.profile_limit,
+                })
+            })
+            .collect()
     }
 
     /// How long [`stop_browsers`] gives a browser.
@@ -3426,9 +3487,7 @@ fn build_browser_command_inner(
         }
     }
 
-    for arg in &config.extra_args {
-        cmd.arg(arg);
-    }
+    cmd.args(space_args(config.profile_limit, &config.extra_args));
 
     if let Some(ref url) = config.start_url {
         cmd.arg(url);
@@ -4740,6 +4799,7 @@ mod tests {
             cdp_expose: CdpExposeMode::default(),
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         }
     }
 
@@ -6600,6 +6660,7 @@ mod tests {
             cdp_expose: CdpExposeMode::default(),
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
 
         let result = mgr.launch(&config, test_profile_id());
@@ -6631,6 +6692,7 @@ mod tests {
             cdp_expose: CdpExposeMode::default(),
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
 
         let result = mgr.launch(&config, test_profile_id());
@@ -9277,6 +9339,7 @@ mod tests {
             cdp_expose: CdpExposeMode::Pipe,
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
 
         let cmd = build_browser_command_unverified(&config, dir.path()).unwrap();
@@ -9318,6 +9381,7 @@ mod tests {
             cdp_expose: CdpExposeMode::Port,
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
 
         let cmd = build_browser_command_unverified(&config, dir.path()).unwrap();
@@ -9354,6 +9418,7 @@ mod tests {
             cdp_expose: CdpExposeMode::Pipe,
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
 
         let result = build_browser_command(&config, dir.path());
@@ -9379,6 +9444,7 @@ mod tests {
             cdp_expose: CdpExposeMode::Pipe,
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
 
         let result = build_browser_command(&config, dir.path());
@@ -9404,6 +9470,7 @@ mod tests {
             cdp_expose: CdpExposeMode::Pipe,
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
 
         let result = build_browser_command(&config, dir.path());
@@ -9427,6 +9494,7 @@ mod tests {
             cdp_expose: CdpExposeMode::Pipe,
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         }
     }
 
@@ -9521,6 +9589,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_launch_that_found_no_space_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let failed = |cause: &str| LaunchError::ExtensionSetupFailed(cause.to_string());
+        let full = failed("create manifest.json: No space left on device (os error 28)");
+        let LaunchError::NoSpace { volume, cause } = full.clone().or_no_space(&root) else {
+            panic!("another error");
+        };
+        assert_eq!(volume, root.display().to_string());
+        assert_eq!(cause, full.to_string());
+
+        let other = failed("create manifest.json: Permission denied (os error 13)");
+        assert_eq!(other.clone().or_no_space(&root), other);
+        assert_eq!(
+            LaunchError::Cancelled.or_no_space(&root),
+            LaunchError::Cancelled
+        );
+    }
+
+    #[test]
     fn test_build_browser_command_allows_unrelated_extra_args() {
         let dir = tempfile::tempdir().unwrap();
         let config = BrowserConfig {
@@ -9542,6 +9630,7 @@ mod tests {
             cdp_expose: CdpExposeMode::Pipe,
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
         assert!(build_browser_command_unverified(&config, dir.path()).is_ok());
     }
@@ -10162,6 +10251,7 @@ mod tests {
             cdp_expose: CdpExposeMode::Pipe,
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
 
         let cmd = build_browser_command(&config, &profile_dir).unwrap();
