@@ -138,13 +138,13 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 12; readers accept every version
+Every record carries its schema version as `v`. This is version 13; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
 and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
 `headless` deny reason, version 7 `external_principal` and the `principal.launch` and
 `principal.exit` records, version 8 the `sync.*` records, version 9 the revocation reason
-`profile_over_limit`, version 10 `browser_cookies.read`, version 12 [`audit.delete`](#deleting-old-records). Version 11 is not in
-use yet.
+`profile_over_limit`, version 10 `browser_cookies.read`, version 12 [`audit.delete`](#deleting-old-records), version 13
+`browser_lease.relay`. Version 11 is not in use yet.
 
 ## External principal
 
@@ -262,6 +262,11 @@ either a record or part of a count. `suppressed` is null on every other record.
   progress, writes no record. Of the same refusals of a profile within a minute only the first is recorded;
   `suppressed` in the next record says how many followed it. That number is lost if the daemon stops. While
   the audit cannot be written, the daemon changes nothing.
+- An MCP server that gets a pipe-mode browser (schema 13): `browser_lease.relay`, once for each browser, with
+  `lease_id`, `profile_id` and `principal_session_id_hash`. It is written before the daemon's
+  [relay](browser-tools.md#pipe-mode) starts; if that fails, there is no relay. From then on, only commands that the
+  daemon refuses are recorded (`browser_control.request`, the first 64). A pipe-mode browser without this record was only driven
+  with `browser-control`, where each command is a record.
 - Cookies of a relayed browser (schema 10): `browser_cookies.read` each time the daemon is asked for the
   cookies of a site, which `passless_scrape` does in pipe mode ([Pipe mode](browser-tools.md#pipe-mode)).
   It has `principal_session_id_hash`, `profile_id`, `host` (null if the request held no web address) and

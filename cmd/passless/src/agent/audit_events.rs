@@ -52,12 +52,14 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 ///   daemon is asked for the cookies of a site in a session's browser, before it answers.
 /// - 12: `audit.delete`, for each file of old records that `agents.audit_max_mib` or a full disk made
 ///   the daemon delete.
+/// - 13: new kind `browser_lease.relay`, written once for a pipe-mode browser, before the daemon serves it
+///   to an MCP server.
 ///
 /// A version is never used for two things, but versions may be released in another order than their
 /// numbers: 11 is taken by work that is not released yet. Nothing compares versions.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 12;
+pub const AUDIT_SCHEMA_VERSION: u32 = 13;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -296,6 +298,10 @@ const SECTION_12_OTHER_RECORD_FIELDS: &[(&str, &[&str])] = &[
         "browser_cookies.read",
         &["principal_session_id_hash", "profile_id", "host", "outcome"],
     ),
+    (
+        "browser_lease.relay",
+        &["lease_id", "profile_id", "principal_session_id_hash"],
+    ),
 ];
 
 /// The envelope fields a record of any kind may carry besides `v`, `ts` and `kind`: the external
@@ -525,6 +531,11 @@ pub enum AuditPayload {
     /// detached past the grace period) or re-attached (plan D6 layer 1). One record per change.
     #[serde(rename = "browser_lease.interception")]
     BrowserLeaseInterception(BrowserLeaseInterceptionMeta),
+    /// The daemon is about to serve the browser's CDP to an MCP server of the session, through the relay.
+    /// Of the commands that then pass, only refused ones are recorded, so this says that there may have been
+    /// others. Without this record there is no relay.
+    #[serde(rename = "browser_lease.relay")]
+    BrowserLeaseRelay(BrowserLeaseRelayMeta),
 
     #[serde(rename = "browser_control.request")]
     BrowserControlRequest(BrowserControlRequestMeta),
@@ -723,6 +734,7 @@ impl AuditPayload {
             Self::BrowserLeaseCleanup(_) => "browser_lease.cleanup",
             Self::BrowserLeaseQuarantine(_) => "browser_lease.quarantine",
             Self::BrowserLeaseInterception(_) => "browser_lease.interception",
+            Self::BrowserLeaseRelay(_) => "browser_lease.relay",
             Self::BrowserControlRequest(_) => "browser_control.request",
             Self::BrowserCookiesRead(_) => "browser_cookies.read",
             Self::IntentCreate(_) => "intent.create",
@@ -1154,6 +1166,13 @@ pub struct BrowserLeaseInterceptionMeta {
     lease_id: BrowserLeaseId,
     profile_id: ProfileId,
     state: InterceptionAuditState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserLeaseRelayMeta {
+    lease_id: BrowserLeaseId,
+    profile_id: ProfileId,
+    principal_session_id_hash: String,
 }
 
 /// The interception state a `browser_lease.interception` record reports.
@@ -2713,6 +2732,34 @@ impl BrowserControlRequestBuilder {
     }
 }
 
+pub struct BrowserLeaseRelayBuilder {
+    lease_id: BrowserLeaseId,
+    profile_id: ProfileId,
+    principal_session_id_hash: String,
+}
+
+impl BrowserLeaseRelayBuilder {
+    pub fn new(
+        lease_id: BrowserLeaseId,
+        profile_id: ProfileId,
+        session: &PrincipalSessionId,
+    ) -> Self {
+        Self {
+            lease_id,
+            profile_id,
+            principal_session_id_hash: principal_session_id_hash(session),
+        }
+    }
+
+    pub fn build(self) -> AuditEvent {
+        AuditEvent::new(AuditPayload::BrowserLeaseRelay(BrowserLeaseRelayMeta {
+            lease_id: self.lease_id,
+            profile_id: self.profile_id,
+            principal_session_id_hash: self.principal_session_id_hash,
+        }))
+    }
+}
+
 pub struct BrowserCookiesReadBuilder {
     principal_session_id_hash: String,
     profile_id: ProfileId,
@@ -4135,6 +4182,7 @@ mod tests {
             historic_endpoint_event("endpoint.fail", &pid),
             PrincipalLaunchBuilder::new(&sid, pid.clone(), 1000).build(),
             PrincipalDenyBuilder::new(sid.clone(), pid.clone(), DenyReason::PolicyDenied).build(),
+            BrowserLeaseRelayBuilder::new(lid.clone(), pid.clone(), &sid).build(),
             BrowserCookiesReadBuilder::new(
                 &sid,
                 pid.clone(),
@@ -4396,7 +4444,10 @@ mod tests {
 
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
-        assert_eq!(AUDIT_SCHEMA_VERSION, 12, "`audit.delete`");
+        assert_eq!(
+            AUDIT_SCHEMA_VERSION, 13,
+            "`browser_lease.relay` records that an MCP server was given a pipe-mode browser"
+        );
     }
 
     fn external() -> ExternalPrincipal {
@@ -5082,6 +5133,7 @@ mod tests {
             "browser_lease.cleanup",
             "browser_lease.quarantine",
             "browser_lease.interception",
+            "browser_lease.relay",
             "browser_cookies.read",
             "intent.create",
             "intent.approve",

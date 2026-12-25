@@ -92,6 +92,60 @@ fn runs(pid: libc::pid_t) -> bool {
 }
 
 #[test]
+fn a_browser_that_an_mcp_server_gets_is_on_the_record_once() {
+    const NAME: &str = "agent::runtime::tests::over_limit::a_browser_that_an_mcp_server_gets_is_on_the_record_once";
+    let Some((_, dir)) = own_process() else {
+        in_own_process(NAME, "record").unwrap_or_else(|output| panic!("{output}"));
+        return;
+    };
+    let (runtime, _) = start_runtime(&dir);
+    *runtime.manager() = BrowserProcessManager::with_spawner(
+        Arc::new(SystemClock),
+        Arc::new(super::super::super::browser::DirectExecSpawner),
+    );
+    let profile = ProfileId::new("one").unwrap();
+    let session = PrincipalSessionId::new();
+    let external = ExternalPrincipal::new("token:laptop").unwrap();
+    let memory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let config = sleeping_browser(memory.path());
+    let launch = || {
+        let mut manager = runtime.manager();
+        let lease = manager.launch(&config, profile.clone()).unwrap();
+        let pipes = manager.set_silent_cdp(&lease);
+        (lease, pipes)
+    };
+    let (lease, _pipes) = launch();
+    let (ended, _other_pipes) = launch();
+    let serve = |lease: &BrowserLeaseId| {
+        runtime.serve_cdp_relay(lease, &profile, &session, Some(&external), &[])
+    };
+    let relays = || {
+        let records = read_audit_events(&dir.join("audit"));
+        let relay = |record: &serde_json::Value| record["kind"] == "browser_lease.relay";
+        records.into_iter().filter(relay).collect::<Vec<_>>()
+    };
+    assert!(relays().is_empty());
+    let endpoint = serve(&lease).unwrap();
+    assert_eq!(serve(&lease).unwrap(), endpoint);
+    let records = relays();
+    let [record] = records.as_slice() else {
+        panic!("{records:?}");
+    };
+    assert_eq!(record["lease_id"], lease.as_str());
+    assert_eq!(record["profile_id"], "one");
+    let session_hash = super::super::super::audit_events::principal_session_id_hash(&session);
+    assert_eq!(record["principal_session_id_hash"], session_hash);
+    assert_eq!(record["external_principal"], "token:laptop");
+    assert!(!record.to_string().contains(&endpoint));
+
+    // There is none for a browser that has ended.
+    runtime.close_leases(std::slice::from_ref(&ended), RevokeReason::AdminRevoked);
+    assert!(serve(&ended).is_err());
+    assert_eq!(relays().len(), 1);
+    runtime.shutdown();
+}
+
+#[test]
 fn a_relayed_browser_over_its_limit_is_ended_alone_and_its_agent_is_told() {
     const NAME: &str = "agent::runtime::tests::over_limit::a_relayed_browser_over_its_limit_is_ended_alone_and_its_agent_is_told";
     let Some((_, dir)) = own_process() else {

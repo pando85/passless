@@ -1172,6 +1172,10 @@ started. (Version 6 added the `headless` deny reason of an agents-only daemon.)
 *Amendment (schema version 10, CDP relay).* New kind `browser_cookies.read` (§4.3) with
 `principal_session_id_hash`, `profile_id`, `host` and `outcome` (`granted`, `refused` or `error`).
 
+*Amendment (schema version 13, start of a relay).* New kind `browser_lease.relay` with `lease_id`,
+`profile_id` and `principal_session_id_hash`, written once for a lease before its relay (§4.3) starts. The
+relay's forwarded commands are not recorded, so the log has to say when a browser was driven this way.
+
 **Coalesced refusals** (final security review M2). Every record is fsynced, and a page can loop a
 refused request, so refusals are coalesced per `(session, RP ID, action, reason)` rather than
 written one for one. The first 16 of a key in a 60 second window are written in full, as above.
