@@ -33,6 +33,8 @@ pub const PROTOCOL: u32 = 1;
 pub const MAX_MESSAGE: usize = 128 * 1024;
 /// The most descriptors that a message carries.
 pub const MAX_FDS: usize = 3;
+/// `SCM_MAX_FD`: the kernel sends no message with more.
+const MOST_FDS: usize = 253;
 
 /// Where a slot keeps the files of the MCP server: its home and working directory.
 pub const SERVER_DIR: &str = "/browser/server";
@@ -231,8 +233,8 @@ pub fn recv<T: DeserializeOwned>(socket: BorrowedFd) -> io::Result<Option<(T, Ve
     Ok(recv_into(socket, &mut fds)?.map(|message| (message, fds)))
 }
 
-/// [`recv`] that adds the descriptors to `fds`, also when it fails. Closing one can block for as long as
-/// its sender likes (`SO_LINGER`), so where and when is up to the caller.
+/// [`recv`] that adds the descriptors to `fds`, also when it fails, and all that were sent. Closing one can
+/// block for as long as its sender likes (`SO_LINGER`), so where and when is up to the caller.
 pub fn recv_into<T: DeserializeOwned>(
     socket: BorrowedFd,
     fds: &mut Vec<OwnedFd>,
@@ -242,15 +244,21 @@ pub fn recv_into<T: DeserializeOwned>(
         iov_base: bytes.as_mut_ptr().cast(),
         iov_len: bytes.len(),
     };
-    let mut control = ControlBuffer::default();
+    // The kernel closes what does not fit, and would block here.
+    let mut control = [0u64; 130];
+    const {
+        // SAFETY: plain arithmetic.
+        let most = unsafe { libc::CMSG_SPACE((MOST_FDS * size_of::<RawFd>()) as libc::c_uint) };
+        assert!(most as usize <= size_of::<[u64; 130]>());
+    }
     // SAFETY: as in `send`. Every descriptor in the control data is new and owned by nobody else;
     // all of them are taken before anything can fail, so none leaks.
     let (received, flags) = unsafe {
         let mut header: libc::msghdr = std::mem::zeroed();
         header.msg_iov = &mut iov;
         header.msg_iovlen = 1;
-        header.msg_control = control.0.as_mut_ptr().cast();
-        header.msg_controllen = libc::CMSG_SPACE((MAX_FDS * size_of::<RawFd>()) as _) as _;
+        header.msg_control = control.as_mut_ptr().cast();
+        header.msg_controllen = size_of_val(&control) as _;
         let received =
             retry(|| libc::recvmsg(socket.as_raw_fd(), &mut header, libc::MSG_CMSG_CLOEXEC))?;
         let mut cmsg = libc::CMSG_FIRSTHDR(&header);
@@ -266,7 +274,6 @@ pub fn recv_into<T: DeserializeOwned>(
         }
         (received, header.msg_flags)
     };
-    // The buffer is rounded up, so one more than allowed can fit.
     if flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 || fds.len() > MAX_FDS {
         return Err(invalid(
             "a message is too large or has too many descriptors",
@@ -368,12 +375,12 @@ mod tests {
 
     /// Send raw bytes with any number of descriptors, as a hostile peer could.
     fn send_raw(socket: &OwnedFd, bytes: &[u8], fds: &[RawFd]) {
-        let mut control = [0u64; 32];
+        let mut control = [0u64; 130];
         let mut iov = libc::iovec {
             iov_base: bytes.as_ptr() as *mut _,
             iov_len: bytes.len(),
         };
-        // SAFETY: as in `send`; 32 words are enough for the 16 descriptors used here.
+        // SAFETY: as in `send`; the words are enough for `MOST_FDS` descriptors.
         let sent = unsafe {
             let mut header: libc::msghdr = std::mem::zeroed();
             header.msg_iov = &mut iov;
@@ -405,15 +412,20 @@ mod tests {
         for (bytes, fds) in [
             (clean.clone(), MAX_FDS + 1),
             (clean.clone(), 16),
+            (clean.clone(), MOST_FDS),
             (vec![b' '; MAX_MESSAGE + 1], 1),
             (b"{\"clean\":1}".to_vec(), 1),
             (b"\"unknown\"".to_vec(), 2),
             (b"\xff".to_vec(), 0),
         ] {
             send_raw(&a, &bytes, &vec![a.as_raw_fd(); fds]);
-            assert!(recv::<FromSlot>(b.as_fd()).is_err(), "{fds} descriptors");
+            let mut received = Vec::new();
+            let result = recv_into::<FromSlot>(b.as_fd(), &mut received);
+            assert!(result.is_err(), "{fds} descriptors");
+            // The caller gets all of them, and closes them where it likes.
+            assert_eq!(received.len(), fds);
         }
-        // Other tests open descriptors meanwhile; 25 leaked ones would still show.
+        // Other tests open descriptors meanwhile; hundreds of leaked ones would still show.
         assert!(open_fds() < before + 20);
         send_raw(&a, &clean, &[]);
         assert!(matches!(

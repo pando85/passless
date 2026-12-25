@@ -19,14 +19,13 @@
 #[cfg(test)]
 mod tests;
 
-use super::ipc::{accept_nonblocking, create_seqpacket_listener};
+use super::ipc::{IpcError, accept_nonblocking, create_seqpacket_listener};
 use super::lock_order::{self, LockLevel, Tracked};
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::mem::ManuallyDrop;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -124,8 +123,13 @@ struct Shared {
 /// Closes what came from slots.
 #[derive(Default)]
 struct Closer {
-    /// How many are being closed, by the user they came from.
+    /// How many are being closed or wait for it, by the user they came from.
     closing: Mutex<BTreeMap<u32, usize>>,
+    /// Those for which no thread could be started.
+    waiting: Mutex<Vec<(u32, OwnedFd)>>,
+    /// As if no thread can be started.
+    #[cfg(test)]
+    no_threads: std::sync::atomic::AtomicBool,
 }
 
 /// A descriptor that a slot has a say in: one that it sent, or a connection to it, which may hold more
@@ -200,23 +204,51 @@ impl Closer {
 
     fn close(self: &Arc<Self>, uid: u32, fd: OwnedFd) {
         *self.closing().entry(uid).or_default() += 1;
-        // Without a thread it stays open: this one must not be the one that waits.
-        let fd = ManuallyDrop::new(fd);
-        let closer = self.clone();
-        let started = thread::Builder::new()
-            .name("agent-slot-close".to_string())
-            .spawn(move || {
-                drop(ManuallyDrop::into_inner(fd));
-                let mut closing = closer.closing();
-                if let Some(count) = closing.get_mut(&uid) {
-                    *count -= 1;
-                    if *count == 0 {
-                        closing.remove(&uid);
-                    }
-                }
-            });
-        if let Err(e) = started {
+        if let Err(e) = self.start(uid, fd) {
             warn!("cannot start a thread to close what a browser slot sent: {e}");
+        }
+    }
+
+    /// Close `fd`, which is counted, on a thread of its own. Without one it has to wait for `retry`.
+    fn start(self: &Arc<Self>, uid: u32, fd: OwnedFd) -> io::Result<()> {
+        let fd = fd.into_raw_fd();
+        // SAFETY: it was open and had this one owner, and is used only once.
+        let owned = move || unsafe { OwnedFd::from_raw_fd(fd) };
+        let closer = self.clone();
+        let close = move || {
+            drop(owned());
+            let mut closing = closer.closing();
+            if let Some(count) = closing.get_mut(&uid) {
+                *count -= 1;
+                if *count == 0 {
+                    closing.remove(&uid);
+                }
+            }
+        };
+        self.spawn(close)
+            .inspect_err(|_| self.waiting().push((uid, owned())))
+    }
+
+    fn spawn(&self, close: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        #[cfg(test)]
+        if self.no_threads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        thread::Builder::new()
+            .name("agent-slot-close".to_string())
+            .spawn(close)
+            .map(drop)
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Vec<(u32, OwnedFd)>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Close what had to wait for a thread.
+    fn retry(self: &Arc<Self>) {
+        let waiting = std::mem::take(&mut *self.waiting());
+        for (uid, fd) in waiting {
+            let _ = self.start(uid, fd);
         }
     }
 
@@ -227,8 +259,14 @@ impl Closer {
             .is_some_and(|count| *count >= MAX_CLOSING)
     }
 
-    fn is_full(&self) -> bool {
-        self.closing().values().sum::<usize>() >= MAX_CLOSING_ALL
+    /// If too much of all users is stuck: the user with the most.
+    fn is_full(&self) -> Option<u32> {
+        let closing = self.closing();
+        if closing.values().sum::<usize>() < MAX_CLOSING_ALL {
+            return None;
+        }
+        let most = closing.iter().max_by_key(|(_, count)| **count)?;
+        Some(*most.0)
     }
 }
 
@@ -334,6 +372,10 @@ impl SlotPool {
         group: u32,
         profile_uids: Vec<u32>,
     ) -> Result<Self, String> {
+        // Tests have their directories in /tmp.
+        if !cfg!(test) {
+            check_parents(path, own_uid)?;
+        }
         Self::listen_with(path, group, Options::production(own_uid, profile_uids))
     }
 
@@ -341,7 +383,7 @@ impl SlotPool {
         // SAFETY: a plain getter.
         let owner = unsafe { libc::geteuid() };
         let dir = take_dir(path, owner, group)?;
-        let listener = create_seqpacket_listener(path, owner, group, SOCKET_MODE)
+        let listener = listen_for(path, owner, group)
             .map_err(|e| format!("cannot listen at {}: {e}", path.display()))?;
         let shared = Arc::new(Shared {
             options,
@@ -446,6 +488,34 @@ impl Drop for SlotPool {
     }
 }
 
+/// Whoever can write to a directory above that of the socket can put another one in its place, and is the
+/// daemon for the slots then. A sticky one does not do: before the daemon starts, anybody can take the name.
+fn check_parents(socket: &Path, owner: u32) -> Result<(), String> {
+    let above = socket.parent().and_then(Path::parent);
+    let above = above.ok_or("the path has no directory of its own")?;
+    let failed = |path: &Path, e: io::Error| format!("cannot read {}: {e}", path.display());
+    // A link can be replaced too, wherever it is.
+    let real = fs::canonicalize(above).map_err(|e| failed(above, e))?;
+    if real != above {
+        return Err(format!(
+            "the path of the socket leads over a link: write {} instead of {}",
+            real.display(),
+            above.display()
+        ));
+    }
+    for path in above.ancestors() {
+        let metadata = fs::metadata(path).map_err(|e| failed(path, e))?;
+        if ![0, owner].contains(&metadata.uid()) || metadata.mode() & 0o022 != 0 {
+            return Err(format!(
+                "others than root and the daemon's user can write to {}, and could replace the \
+                 directory of the socket: put it elsewhere, such as below /run",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Take the directory of the socket: it is this daemon's as long as the file is open. The slots mount
 /// it, so nothing else may be in it, and nobody else may write to it: a browser that replaces the
 /// socket would be the daemon for the other slots.
@@ -500,6 +570,17 @@ fn take_dir(socket: &Path, owner: u32, group: u32) -> Result<fs::File, String> {
     Ok(dir)
 }
 
+/// The socket at `path`, which `group` can reach. The daemon can give it away without being root if it is a
+/// member of that group: the kernel decides.
+fn listen_for(path: &Path, owner: u32, group: u32) -> Result<OwnedFd, IpcError> {
+    // SAFETY: a plain getter.
+    let own_group = unsafe { libc::getgid() };
+    let listener = create_seqpacket_listener(path, owner, own_group, 0o600)?;
+    std::os::unix::fs::lchown(path, None, Some(group))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_MODE))?;
+    Ok(listener)
+}
+
 impl Shared {
     fn table(&self) -> Tracked<MutexGuard<'_, Table>> {
         lock_order::lock(&self.table, LockLevel::Slots)
@@ -515,14 +596,16 @@ impl Shared {
         let start = Instant::now();
         let mut full = false;
         while !self.table().stopping {
+            self.closer.retry();
             if start.elapsed() < self.options.quiet {
                 thread::sleep(TICK.min(self.options.quiet));
                 continue;
             }
-            if self.closer.is_full() {
+            if let Some(uid) = self.closer.is_full() {
                 if !full {
                     warn!(
-                        "browser slots keep the daemon from closing what they sent: none can connect"
+                        "browser slots keep the daemon from closing what they sent, most of all that of \
+                         user {uid}: no slot can connect until that ends, or until its container does"
                     );
                 }
                 full = true;
@@ -588,15 +671,15 @@ impl Shared {
         drop(table);
 
         let shared = self.clone();
+        let theirs = link.clone();
         let started = thread::Builder::new()
             .name(format!("agent-slot-{uid}"))
             .spawn(move || {
-                let end = shared.talk(&link, nonce);
-                shared.forget(&link, &end);
+                let end = shared.talk(&theirs, nonce);
+                shared.forget(&theirs, &end);
             });
         if let Err(e) = started {
-            warn!("cannot start a thread for a browser slot: {e}");
-            self.table().slots.remove(&uid);
+            self.forget(&link, &format!("cannot start a thread for it: {e}"));
         }
     }
 
@@ -963,6 +1046,8 @@ impl Slot {
         let until = Instant::now() + self.shared.options.clean_within;
         let ended = self.with_lease(|lease| {
             lease.ending = Some(until);
+            // The end has a deadline of its own.
+            lease.stopping = None;
             Ok(())
         });
         if ended.is_ok() {

@@ -1209,6 +1209,18 @@ fn sigterm_ends_a_free_slot_at_once() {
     assert!(link.hear().is_none());
 }
 
+/// compose and Kubernetes stop both containers at once.
+#[test]
+#[ignore = "needs bubblewrap"]
+fn sigterm_ends_a_free_slot_whose_daemon_just_went() {
+    let (_dir, _daemon, mut container, link) = slot();
+    container.signal(libc::SIGSTOP);
+    drop(link);
+    container.signal(libc::SIGTERM);
+    container.signal(libc::SIGCONT);
+    assert!(container.wait().success());
+}
+
 #[test]
 #[ignore = "needs bubblewrap"]
 fn sigterm_lets_a_session_finish() {

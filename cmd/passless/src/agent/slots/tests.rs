@@ -5,7 +5,6 @@ use super::*;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::os::fd::FromRawFd;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -503,6 +502,128 @@ fn stuck() -> (OwnedFd, TcpStream) {
     (socket.into(), peer)
 }
 
+/// Send a message with more descriptors than the protocol has.
+fn say_with_many(launcher: &Launcher, message: &FromSlot, fds: &[RawFd]) {
+    let bytes = serde_json::to_vec(message).unwrap();
+    let mut control = [0u64; 32];
+    // SAFETY: all pointers are to values that outlive the call, and `control` has room for 16 descriptors.
+    let sent = unsafe {
+        assert!(fds.len() <= 16);
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_ptr() as *mut _,
+            iov_len: bytes.len(),
+        };
+        let mut header: libc::msghdr = std::mem::zeroed();
+        header.msg_iov = &mut iov;
+        header.msg_iovlen = 1;
+        let len = size_of_val(fds) as libc::c_uint;
+        header.msg_control = control.as_mut_ptr().cast();
+        header.msg_controllen = libc::CMSG_SPACE(len) as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&header);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(len) as _;
+        std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(cmsg).cast(), fds.len());
+        libc::sendmsg(launcher.0.as_raw_fd(), &header, 0)
+    };
+    assert_eq!(sent, bytes.len() as isize);
+}
+
+#[test]
+fn a_session_hears_that_a_slot_with_too_many_descriptors_is_gone() {
+    let daemon = daemon();
+    let launcher = daemon.slot(ALICE);
+    let (_slot, exits) = daemon.pool.take().unwrap();
+    let (socket, _peer) = stuck();
+    let mut fds = vec![launcher.0.as_raw_fd(); 8];
+    fds.push(socket.as_raw_fd());
+    {
+        let _table = daemon.pool.shared.table();
+        say_with_many(&launcher, &FromSlot::Clean, &fds);
+        // The daemon has the last one: it is closed only there.
+        thread::spawn(move || drop(socket));
+    }
+    assert_eq!(
+        exits.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    daemon.wait_until_gone(ALICE);
+}
+
+#[test]
+fn what_no_thread_can_close_is_closed_later() {
+    let daemon = daemon();
+    let closer = &daemon.pool.shared.closer;
+    closer.no_threads.store(true, Ordering::SeqCst);
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    for _ in 0..MAX_CLOSING {
+        drop(SlotFd::new(ours.try_clone().unwrap().into(), ALICE, closer));
+    }
+    drop(ours);
+    assert!(closer.is_stuck(ALICE));
+    theirs
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    assert!((&theirs).read(&mut [0]).is_err(), "it is closed already");
+    closer.no_threads.store(false, Ordering::SeqCst);
+    theirs.set_read_timeout(Some(WAIT)).unwrap();
+    assert_eq!((&theirs).read(&mut [0]).unwrap(), 0);
+    let begin = Instant::now();
+    while closer.is_stuck(ALICE) {
+        assert!(begin.elapsed() < WAIT, "its user stays locked out");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_log_names_who_keeps_the_others_out() {
+    let closer = Arc::new(Closer::default());
+    let set = |uid, count| closer.closing().insert(uid, count);
+    set(ALICE, MAX_CLOSING_ALL - 2);
+    set(BOB, 1);
+    assert_eq!(closer.is_full(), None);
+    set(BOB, 2);
+    assert_eq!(closer.is_full(), Some(ALICE));
+}
+
+#[test]
+fn nobody_else_can_write_above_the_directory_of_the_socket() {
+    // SAFETY: a plain getter.
+    let own = unsafe { libc::geteuid() };
+    check_parents(Path::new("/usr/slots/sock"), own).unwrap();
+    // Neither is sticky enough: whoever comes first has the name.
+    let why = check_parents(Path::new("/tmp/slots/sock"), own).unwrap_err();
+    assert!(why.contains("can write to /tmp"), "{why}");
+    assert!(check_parents(Path::new("/usr/no-such-dir/slots/sock"), own).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let open = dir.join("open");
+    let deep = open.join("closed");
+    fs::create_dir_all(&deep).unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&deep, &link).unwrap();
+    for bits in [0o775, 0o757, 0o1777] {
+        fs::set_permissions(&open, fs::Permissions::from_mode(bits)).unwrap();
+        for path in [open.join("slots/sock"), deep.join("slots/sock")] {
+            let why = check_parents(&path, own).unwrap_err();
+            let named = format!("can write to {}, and", open.display());
+            assert!(why.contains(&named), "{why}");
+        }
+    }
+    let why = check_parents(&link.join("slots/sock"), own).unwrap_err();
+    assert!(
+        why.contains(&format!("write {} instead", deep.display())),
+        "{why}"
+    );
+    // Nor may another user own one.
+    let why = check_parents(&deep.join("slots/sock"), own + 1).unwrap_err();
+    assert!(
+        why.contains(&format!("can write to {}, and", deep.display())),
+        "{why}"
+    );
+}
+
 #[test]
 fn a_descriptor_that_blocks_its_close_holds_up_nobody() {
     let daemon = daemon();
@@ -755,6 +876,22 @@ fn a_slot_that_does_not_answer_is_lost() {
     assert!(launcher.hear().is_none());
     quick.wait_until_gone(ALICE);
 
+    // The end of the session has more time.
+    let quick = daemon_with(|options| options.stop_within = short);
+    let launcher = quick.slot(ALICE);
+    let (slot, _exits) = quick.pool.take().unwrap();
+    let _running = run(&slot, &launcher, Part::Browser);
+    slot.stop_browser().unwrap();
+    slot.end();
+    thread::sleep(short + 2 * TICK);
+    launcher.hears(ToSlot::StopBrowser);
+    launcher.hears(ToSlot::End);
+    launcher.say(FromSlot::Clean, &[]);
+    quick.wait_for(|table| {
+        let slot = table.slots.get(&ALICE).expect("it is not lost");
+        matches!(slot.state, State::Free { .. })
+    });
+
     let quick = daemon_with(|options| options.clean_within = short);
     let launcher = quick.slot(ALICE);
     drop(quick.pool.take().unwrap());
@@ -890,6 +1027,35 @@ fn only_a_directory_of_the_daemon_is_taken_for_the_socket() {
     assert!(listen(&socket).is_err());
     assert_eq!(fs::read_to_string(&socket).unwrap(), "a file");
     assert!(listen(&dir.path().join("no/such/sock")).is_err());
+}
+
+#[test]
+fn the_socket_is_for_a_group_that_the_daemon_is_a_member_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = Arc::new(AtomicU32::new(ALICE));
+    let socket = dir.path().join("slots/sock");
+    let listen = |group| SlotPool::listen_with(&socket, group, options(&peer));
+    let mut groups = [0; 64];
+    // SAFETY: plain getters, and the buffer has the size that is said.
+    let (own, count, is_root) = unsafe {
+        let count = libc::getgroups(groups.len() as _, groups.as_mut_ptr());
+        (libc::getgid(), count, libc::geteuid() == 0)
+    };
+    let groups = &groups[..count.try_into().expect("fewer groups")];
+    if let Some(group) = groups.iter().find(|group| **group != own) {
+        let _pool = listen(*group).unwrap();
+        for (path, mode) in [(socket.parent().unwrap(), 0o710), (&*socket, 0o660)] {
+            let metadata = fs::metadata(path).unwrap();
+            assert_eq!((metadata.gid(), metadata.mode() & 0o777), (*group, mode));
+        }
+    } else {
+        eprintln!("not tested: this user has one group only");
+    }
+    if !is_root {
+        // Nobody is a member of this one.
+        assert!(listen(3_999_999_999).is_err());
+        assert!(!socket.exists());
+    }
 }
 
 /// The real launcher in a container made with bubblewrap. `cargo build -p raa-browser` first, or name

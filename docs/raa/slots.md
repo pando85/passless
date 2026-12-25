@@ -1,8 +1,9 @@
 # Browser slots
 
-**In development: no session runs in a slot yet**, and there is no setting that changes this. The launcher is in the
-repository, but not in the image. This page is for people who work on RAA or review it. What there is today, and its
-limits, is in the [architecture](architecture.md) and in [security](security.md).
+**In development: no session runs in a slot yet.** The setting `agents.launcher_socket` does not change this: with it the
+daemon only listens for launchers and keeps a list of the free slots. The launcher is in the repository, but not in the
+image. This page is for people who work on RAA or review it. What there is today, and its limits, is in the
+[architecture](architecture.md) and in [security](security.md).
 
 Today the browsers, the gateway and the daemon are processes of one container with one user. A page that takes over its
 browser, sandbox included, has everything in that container. With slots it has its own session and nothing else. The
@@ -162,6 +163,9 @@ stateDiagram-v2
 - **A slot cannot hold up the daemon.** Each connection has a thread of its own that reads it, every answer has a time limit, and so
   has every message to it. A socket can also make whoever closes it wait. So the daemon closes what a slot sent on
   a thread of its own, and refuses a user with more than a few that are stuck.
+- **What a launcher that lies can do.** The launcher is trusted, and no session gets at it. One that was replaced could make the daemon
+  wait with so many closes that no new slot can connect, until its container is stopped. The log names its user. Slots that are
+  connected go on.
 - **The daemon makes all pipes.** If a slot made one, it could change how the daemon's end behaves.
 
 ## Who can connect
@@ -186,7 +190,11 @@ flowchart LR
   "Unknown" is a user of another user namespace, which the kernel does not name.
 - **The directory of the socket** belongs to the daemon's user and holds nothing but the socket, since the slots mount it. The daemon sets
   its group and mode, and locks it, so that no second daemon takes the socket over. It creates the directory if only
-  that is missing. A volume whose root belongs to root, as in Kubernetes, needs a directory inside of it.
+  that is missing.
+- **Nobody but root and the daemon's user may write to a directory above it**, or they could put another directory in its place. `/tmp` does
+  not do, and neither does a path that leads over a link. The daemon checks this at its start. In Kubernetes everybody can
+  write to the root of an `emptyDir`. So an init container with the daemon's user makes a directory in it, and all
+  containers mount only that one (`subPath`).
 - **The daemon does not start** if one of this cannot be had.
 - **Mount the directory read-only** in the slots: a browser that replaces the socket would be the daemon for the other slots.
 

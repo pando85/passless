@@ -324,12 +324,14 @@ impl Slot {
                     libc::SIGTERM if busy && !self.leaving => {
                         self.leaving = true;
                         log("stopping when the session is over");
-                        say(FromSlot::Leaving, &[])?;
+                        // If the daemon is gone, the next look at the connection tells.
+                        let _ = say(FromSlot::Leaving, &[]);
                     }
                     _ => {
                         // So that the daemon does not take it for a slot that was lost.
                         if greeted && !busy {
-                            say(FromSlot::Leaving, &[])?;
+                            // The daemon may stop at the same time. This signal comes only once.
+                            let _ = say(FromSlot::Leaving, &[]);
                         }
                         return Ok(End::Leave);
                     }
