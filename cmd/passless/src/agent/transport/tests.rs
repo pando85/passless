@@ -1,5 +1,7 @@
 //! Tests of the framed sign transport, the request parse and the response JSON.
 
+use std::net::TcpStream;
+use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -28,6 +30,7 @@ use crate::agent::audit::test_support::read_audit_events;
 use crate::agent::capacity::RequestLimiter;
 use crate::agent::grant::GrantRequestParams;
 use crate::agent::identity;
+use crate::agent::peer_fd::tests::{lingering, send_with};
 use crate::agent::policy_engine::PolicyRuntime;
 use crate::agent::register::{RegisterContext, RegisterHandler};
 use crate::agent::session::{AgentSession, SessionBinding};
@@ -50,6 +53,7 @@ use soft_fido2::{
 pub(crate) const ORIGIN: &str = "https://example.com";
 pub(crate) const RP_ID: &str = "example.com";
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const OTHER_UID: u32 = 4242;
 
 // --- fixture ---------------------------------------------------------------------------------
 
@@ -287,6 +291,8 @@ impl Fixture {
 
 pub(crate) struct TestServer {
     pub sock: PathBuf,
+    /// The socket of a browser with a user of its own.
+    pub other_sock: PathBuf,
     pub readiness: Arc<ReadinessRegistry>,
     pub limiter: Arc<RequestLimiter>,
     shutdown: Arc<AtomicBool>,
@@ -330,7 +336,10 @@ impl TestServer {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("sign").join("sock");
         let shutdown = Arc::new(AtomicBool::new(false));
-        let mut server = SignTransportServer::bind(sock.clone(), shutdown.clone()).unwrap();
+        let other_sock = dir.path().join("other-sock");
+        let mut server = SignTransportServer::bind(sock.clone(), shutdown.clone())
+            .unwrap()
+            .with_uid_socket(OTHER_UID, other_sock.clone());
         if let Some(peer_uid) = peer_uid {
             server = server.with_peer_uid_source(peer_uid);
         }
@@ -339,6 +348,7 @@ impl TestServer {
         let handle = server.serve(registry, limiter.clone(), readiness.clone(), options);
         Self {
             sock,
+            other_sock,
             readiness,
             limiter,
             shutdown,
@@ -1169,6 +1179,104 @@ fn connections_over_the_connection_cap_are_answered_busy() {
             })
             .collect();
     assert!(operation_records.is_empty(), "{operation_records:?}");
+}
+
+fn one_request_at_a_time() -> AgentRequestLimits {
+    AgentRequestLimits {
+        max_concurrent_requests: 1,
+        max_requests_per_profile: 1,
+        max_requests_per_connection: 1,
+        max_requests_per_session: 1,
+    }
+}
+
+/// Send the first byte of a frame with a socket that takes its time to close, as long as the result
+/// is there. Then only the daemon has it. `None`: the daemon had closed the connection already.
+fn send_stuck(client: &Client, flags: libc::c_int) -> Option<TcpStream> {
+    let (stuck, deaf) = lingering();
+    if send_with(&client.stream, &[1], stuck.as_fd(), flags).is_err() {
+        // First, or this waits for the socket itself.
+        drop(deaf);
+        return None;
+    }
+    Some(deaf)
+}
+
+/// Say hello until the daemon has room for it.
+fn hello_until_served(server: &TestServer, bearer: &str) {
+    let started = Instant::now();
+    loop {
+        let mut client = server.connect();
+        if client.hello_with(bearer, true)["type"] == "hello" {
+            return;
+        }
+        assert!(started.elapsed() < READ_TIMEOUT, "it stays busy");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn descriptors_from_one_browser_take_no_connection_from_the_others() {
+    let f = Fixture::new(true);
+    for flags in [0, libc::MSG_OOB] {
+        let limits = one_request_at_a_time();
+        let server =
+            TestServer::start_with(f.registry.clone(), limits, TransportOptions::default());
+        let sent: Vec<_> = (0..server.limiter.max_connections())
+            .map(|_| {
+                let mut client = Client::connect(&server.other_sock);
+                let deaf = send_stuck(&client, flags);
+                // After urgent data, which a plain read passes over.
+                let _ = std::io::Write::write(&mut client.stream, &[0]);
+                (client, deaf.expect("nothing closed it before"))
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(500));
+        hello_until_served(&server, &f.bearer(Some("lease")));
+        // Their own listener takes nobody until some of them are closed.
+        let mut waiting = Client::connect(&server.other_sock);
+        let quick = Some(Duration::from_millis(500));
+        waiting.stream.set_read_timeout(quick).unwrap();
+        waiting.send(json!({"type": "keepalive"}));
+        assert!(waiting.next().is_err());
+        waiting.stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        let mut sent = sent;
+        sent.truncate(1);
+        assert_eq!(waiting.next().unwrap()["code"], "unauthorized");
+        // The daemon stops without waiting for the last one.
+        let started = Instant::now();
+        drop(server);
+        assert!(started.elapsed() < READ_TIMEOUT);
+    }
+}
+
+#[test]
+fn a_refused_connection_does_not_hold_up_the_next_one() {
+    let f = Fixture::new(true);
+    let limits = one_request_at_a_time();
+    let server = TestServer::start_with(f.registry.clone(), limits, TransportOptions::default());
+    let idle: Vec<Client> = (0..server.limiter.max_connections())
+        .map(|_| server.connect())
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+    let over: Vec<_> = (0..3)
+        .map(|_| {
+            let client = Client::connect(&server.other_sock);
+            let deaf = send_stuck(&client, 0);
+            (client, deaf)
+        })
+        .collect();
+    assert!(over.iter().any(|(_, deaf)| deaf.is_some()));
+    thread::sleep(Duration::from_millis(300));
+    drop(idle);
+    let (done, served) = mpsc::channel();
+    let bearer = f.bearer(Some("lease"));
+    thread::spawn(move || {
+        hello_until_served(&server, &bearer);
+        drop(server);
+        let _ = done.send(());
+    });
+    assert_eq!(served.recv_timeout(2 * READ_TIMEOUT), Ok(()));
 }
 
 // --- the daemon's own parse, clientDataJSON and responseJson ---------------------------------
