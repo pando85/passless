@@ -147,16 +147,17 @@ impl Deleted {
 
 impl DeletedInAll {
     const MAX_USERS: usize = 100;
-    /// A line about a deletion is among the last ones of the file that was rotated then. With this
-    /// much of the end it is there, although other processes may have written a little after it.
-    const END: u64 = 256 * 1024;
+    /// A line about a deletion is among the last ones of the file that was rotated then or, if the disk
+    /// was full, among the first ones of the next file. With this much of both it is there, although
+    /// other processes may have written a little too.
+    const PART: u64 = 256 * 1024;
 
     fn add(&mut self, lines: u64, users: &[UserLines]) {
         self.lines += lines;
         for user in users {
-            let known = self.users.iter_mut().find(|u| u.token_id == user.token_id);
+            let known = self.users.iter().position(|u| u.token_id == user.token_id);
             match known {
-                Some(known) => known.lines += user.lines,
+                Some(at) => self.users[at].lines += user.lines,
                 None if self.users.len() < Self::MAX_USERS => self.users.push(user.clone()),
                 None => {}
             }
@@ -179,12 +180,18 @@ impl DeletedInAll {
         let newest = |path: PathBuf| {
             let mut file = File::open(path).ok()?;
             let size = file.metadata().ok()?.len();
-            file.seek(SeekFrom::Start(size.saturating_sub(Self::END)))
-                .ok()?;
-            let mut end = Vec::new();
-            file.take(Self::END).read_to_end(&mut end).ok()?;
-            end.rsplit(|byte| *byte == b'\n')
-                .find_map(|line| serde_json::from_slice::<Line>(line).ok())
+            [size.saturating_sub(Self::PART), 0]
+                .into_iter()
+                .find_map(|start| {
+                    file.seek(SeekFrom::Start(start)).ok()?;
+                    let mut part = Vec::new();
+                    Read::by_ref(&mut file)
+                        .take(Self::PART)
+                        .read_to_end(&mut part)
+                        .ok()?;
+                    part.rsplit(|byte| *byte == b'\n')
+                        .find_map(|line| serde_json::from_slice::<Line>(line).ok())
+                })
         };
         log.filter(|path| path.is_file())
             .find_map(newest)
@@ -426,10 +433,11 @@ impl Audit {
                 ..Extra::default()
             },
         };
-        self.write_stdout(&line(&Deleted {
+        let short = Deleted {
             in_all: None,
             ..deleted.clone()
-        }));
+        };
+        self.write_stdout(&line(&short));
         let mut line = serde_json::to_vec(&line(&deleted)).unwrap_or_default();
         line.push(b'\n');
         line
@@ -676,7 +684,36 @@ mod tests {
         // All lines about users are there or counted, and so are those about deletions.
         let here = |of: &str| written.lines().filter(|line| line.contains(of)).count() as u64;
         assert!(all.lines >= 402 - here("\"request\""), "{all:?}");
-        assert!(all.since < newest["time"].as_str().unwrap().to_string());
+        assert!(all.since.as_str() < newest["time"].as_str().unwrap());
+    }
+
+    /// After a full disk the line about a deletion is the first one of the next file.
+    #[test]
+    fn the_newest_totals_count_wherever_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let about = |lines: u64| {
+            let all = DeletedInAll {
+                lines,
+                ..DeletedInAll::default()
+            };
+            serde_json::json!({ "deleted": { "in_all": all } }).to_string() + "\n"
+        };
+        let others = "{\"event\":\"request\"}\n".repeat(DeletedInAll::PART as usize / 10);
+        let write = |number: &str, text: String| {
+            std::fs::write(dir.path().join(format!("audit.jsonl{number}")), text).unwrap();
+        };
+        let lines = || DeletedInAll::before(logfile::files(&path)).lines;
+        write(".2", others.clone() + &about(1));
+        write(".1", others.clone());
+        write("", others.clone());
+        assert_eq!(lines(), 1);
+        write(".1", about(2) + &others);
+        assert_eq!(lines(), 2);
+        write("", about(3) + &others);
+        assert_eq!(lines(), 3);
+        write("", about(3) + &others + &about(4));
+        assert_eq!(lines(), 4);
     }
 
     #[test]
