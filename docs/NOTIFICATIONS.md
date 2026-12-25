@@ -5,11 +5,34 @@ Passless uses desktop notifications for local user interaction during FIDO2 cere
 When the browser cancels the request, for example because you used another security key or closed its dialog, the
 notification goes away. Nothing is used or saved then, and it does not count as a refusal.
 
+## How you answer
+
+This is about the prompts for your own passkeys. For the prompts of agents see
+[Supported notification servers](#supported-notification-servers).
+
+| Server | Yes | No |
+| --- | --- | --- |
+| GNOME Shell, KDE Plasma and others that show actions as buttons | **Accept** | **Deny**, or close it |
+| notify-osd (Ubuntu) | **Accept** | **Deny**. It adds **OK** and **Cancel** to every dialog: both refuse, and the prompt says so |
+| Dunst, presence | Its action, by default a middle click | Close it |
+| Dunst, verification and other questions | Accept in its menu, such as `dunstctl context` | Deny there, or close it |
+| mako and quickshell | **A click on the notification** | Close it, in mako by default with a right click |
+
+With mako and quickshell there is no button to read first, so look at the text before you click. What a click does in
+quickshell depends on your own shell configuration.
+
+Passless takes an answer only from the notification server that shows the prompt. If that server ends or another one
+takes its place while a prompt is open, the request is refused, and you can start it again.
+
+This does not protect you from a program that already runs in your desktop session. With mako and quickshell, such a
+program can put another text into an open prompt, and your click is then still the yes. On any desktop it could also
+replace the notification server itself.
+
 ## Dunst
 
 Dunst supports notification actions, but normally exposes them through its own interaction model instead of inline `Accept` / `Deny` buttons.
 
-For **CTAP user presence (UP)**, Passless sends a single default action on Dunst. Invoke the action on the Passless notification to confirm presence; Dunst uses middle-click for the default action by default, or you can use your configured `do_action` binding. Closing or dismissing the notification refuses the request.
+For **CTAP user presence (UP)**, Passless sends a single action on Dunst. Invoke the action on the Passless notification to confirm presence; Dunst uses middle-click for the default action by default, or you can use your configured `do_action` binding. Closing or dismissing the notification refuses the request.
 
 For **user verification (UV)** and ordinary yes/no prompts, Passless keeps explicit actions instead of treating notification activation as approval. If Dunst does not render those actions visibly, use its action/context mechanism (for example `dunstctl context`) to choose the intended action.
 
@@ -21,8 +44,8 @@ notify-osd (Ubuntu) does not advertise the `actions` capability, but it shows a 
 
 notify-osd cannot close the dialog on Passless's behalf. When an escalation is withdrawn (the page aborted, the request timed out) its dialog may stay on screen; clicking it then does nothing. Every escalation prompt has its own action keys, so its old dialog never answers a newer one.
 
-The prompts of your own authenticator stay there after the browser cancelled, and Passless waits until you answer them. The
-answer does nothing then.
+The same is true for the prompts of your own passkeys: when the browser cancels, the dialog stays, and does nothing any more.
+A page that starts and cancels many requests can leave many such dialogs.
 
 Only a mouse click on **Allow always**, **Register once**, **Allow this session** or **Deny** answers a prompt. A keypress that lands on the dialog (Enter or space on the focused button, Escape, the window's close button, **Cancel**, or notify-osd's own **OK**) closes it and is treated as a dismissal: the request is denied, and the denial puts it in the escalation cooldown. A keypress never approves. The dialog takes focus when it opens, so Enter typed in another window at that moment can dismiss it.
 
@@ -156,8 +179,7 @@ audited; `allow` and `deny` rules never need one.
 | Server | Escalation prompts | Why |
 |---|---|---|
 | dunst | Supported | Advertises `actions`. Actions are chosen through its action/context mechanism (see [Dunst](#dunst)). |
-| mako, any version that is not `0.0.0` | Supported if it advertises `actions` | Passes the capability gate. |
-| mako reporting version `0.0.0` | **Rejected** | Known to collapse distinct actions into one default action. |
+| mako | **Rejected** | It reports the version `0.0.0`, also in its newest releases (1.11), and a click on a notification only knows one default action. See [below](#agents-with-mako-or-quickshell). |
 | notify-osd 1.0 (Ubuntu) | Supported, through its fallback dialog | No `actions` capability, but a dialog with one button per action, which keeps the keys distinct ([notify-osd](#notify-osd)). Another notify-osd version is not assumed to behave the same. |
 | GNOME Shell, KDE Plasma | Supported if the shell advertises `actions` | Passes the capability gate; not exercised by the project's tests. |
 | quickshell (reporting an empty version) | **Rejected** | Known to collapse distinct actions into one default action. |
@@ -166,6 +188,18 @@ audited; `allow` and `deny` rules never need one.
 The gate is `server_support` in `cmd/passless/src/agent/escalation_prompt.rs`. A rejected server is not
 a bug in the prompt: install a supported one (dunst is the simplest standalone choice) and
 `passless doctor --agents` will show `notification_bus` passing.
+
+### Agents with mako or quickshell
+
+`request` rules do not work there: every request is denied at once. This also holds for asking in advance
+(`passless agent request-access`), which needs the same prompt, and no command can approve in its place. You can:
+
+- run another notification server, such as Dunst, or
+- write an `allow` rule for the exact site and run `passless agent-admin policy reload`. The agent can then sign in there
+  without asking you, every time, so do this only for sites where you want that.
+
+Grants that you gave earlier through another server stay valid (`passless agent-admin grants list`). The prompts for
+your own passkeys work with both.
 
 An agent that runs as your Unix user can drive your notification server and approve its own prompt:
 see [Containment](agents/containment.md#same-user-and-different-user).

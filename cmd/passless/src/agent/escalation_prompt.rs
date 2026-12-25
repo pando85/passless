@@ -553,8 +553,8 @@ pub fn render_prompt(fields: &PromptFields) -> Result<(String, String), String> 
         }
         PromptVerb::Register => return Ok(render_registration(fields, &rp_id, &origin)),
     };
-    // A pre-request adds one daemon-derived line (amendment section 5.3): seven in all, which
-    // still fits notify-osd's fallback dialog.
+    // A pre-request adds one daemon-derived line (amendment section 5.3): seven in all. On
+    // notify-osd the hint about its OK button follows them.
     let requested_by = if fields.requested_in_advance {
         format!("Requested by: {REQUESTED_IN_ADVANCE}\n")
     } else {
@@ -797,6 +797,12 @@ async fn capability_gate(
     }
 }
 
+/// notify-osd adds OK and Cancel to every dialog, and its OK would look like a yes.
+fn fallback_dialog_hint(actions: &[(String, String)]) -> String {
+    let labels: Vec<&str> = actions.iter().map(|(_, label)| label.as_str()).collect();
+    format!("\nChoose {}. OK does not accept.", labels.join(" or "))
+}
+
 async fn subscribe(conn: &Connection, owner: &str) -> zbus::Result<(MessageStream, MessageStream)> {
     let max_queued = NonZeroUsize::new(MAX_QUEUED_SIGNALS);
     let notifications = MatchRule::builder()
@@ -964,6 +970,10 @@ async fn run_prompt<W: Write>(inbox: &Inbox, output: &mut W, bus_address: Option
         };
         actions.extend([wire, label.as_str()]);
     }
+    let mut body = request.body.clone();
+    if support == ServerSupport::FallbackDialog {
+        body.push_str(&fallback_dialog_hint(&request.actions));
+    }
     let mut hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
     hints.insert("urgency", zbus::Variant::U8(URGENCY_CRITICAL));
     let id = match call(
@@ -977,7 +987,7 @@ async fn run_prompt<W: Write>(inbox: &Inbox, output: &mut W, bus_address: Option
             0u32,
             APP_ICON,
             request.summary.as_str(),
-            request.body.as_str(),
+            body.as_str(),
             actions,
             hints,
             0i32,
@@ -1160,7 +1170,7 @@ mod tests {
             body.lines().nth(2),
             Some("Action: sign in with a passkey as bob@example.org")
         );
-        // Still seven lines: notify-osd's fallback dialog has room for them.
+        // Still seven lines.
         assert_eq!(body.lines().count(), 7);
 
         // A hostile user name (the RP wrote it at registration) stays on its line, bounded.
@@ -1241,7 +1251,6 @@ mod tests {
              Approving allows this one registration, then lets the agent sign in here without asking.\n\
              Requested by: a page now, principal user alice"
         );
-        // notify-osd's fallback dialog has room for seven lines.
         assert!(body.lines().count() <= 7);
         assert!(!body.contains("Allow always"));
     }
