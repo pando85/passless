@@ -91,3 +91,24 @@ tests:
     asserts:
       - contains: {path: spec.template.spec.volumes, content: {name: data, persistentVolumeClaim: {claimName: old}}}
       - contains: {path: spec.template.spec.volumes, content: {name: config, configMap: {name: mine}}}
+  - it: Asks a lost DNS question again soon, and full names of services at once
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.dnsConfig
+          value: {options: [{name: ndots, value: "4"}, {name: timeout, value: "1"}, {name: attempts, value: "4"}]}
+  - it: Leaves DNS to the cluster if the options are empty
+    template: templates/deployment.yaml
+    set: {dnsConfig.options: []}
+    asserts: [{notExists: {path: spec.template.spec.dnsConfig}}]
+  - it: Leaves DNS to the cluster without the values, as after an upgrade with old ones
+    template: templates/deployment.yaml
+    set: {dnsConfig: null}
+    asserts: [{notExists: {path: spec.template.spec.dnsConfig}}]
+  - it: Takes other DNS settings
+    template: templates/deployment.yaml
+    set: {dnsConfig: {searches: [corp.example], options: [{name: ndots, value: "5"}, {name: use-vc}]}}
+    asserts:
+      - equal:
+          path: spec.template.spec.dnsConfig
+          value: {searches: [corp.example], options: [{name: ndots, value: "5"}, {name: use-vc}]}

@@ -91,6 +91,10 @@ loopback. For a private CA, set `SSL_CERT_FILE` to its certificate. That file
 replaces the system's certificates for every service that passless calls: it must hold the CA of Vault, of the
 identity provider and of Firecrawl, if you use it.
 
+For a Vault in the same Kubernetes cluster, use its full name, such as `https://vault.vault.svc.cluster.local:8200`, and
+have that name in its certificate. RAA looks the name up for every request, and
+[a shorter one costs more DNS questions](../../charts/passless-raa/README.md#names-inside-the-cluster).
+
 Keep the Vault role's `token_ttl` at 10 minutes or more: an active user's store is opened again about every
 five. Each profile belongs to one user: the gateway refuses to start if two share one, and
 refuses static tokens for them.

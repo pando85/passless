@@ -227,3 +227,6 @@ tests:
   - it: Refuses unknown values
     set: {gateway.idleTimout: 5}
     asserts: [{failedTemplate: {errorPattern: "idleTimout"}}]
+  - it: Refuses a DNS option that is a number, as Kubernetes does
+    set: {dnsConfig.options: [{name: ndots, value: 4}]}
+    asserts: [{failedTemplate: {errorPattern: "dnsConfig.*value"}}]

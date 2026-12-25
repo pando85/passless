@@ -166,7 +166,7 @@ pass:
 firecrawl:
   enabled: false
   ## Its REST API, not its MCP server: https://, or http:// inside the cluster, e.g.
-  ## http://firecrawl-api.firecrawl.svc:3002
+  ## http://firecrawl-api.firecrawl.svc.cluster.local:3002
   url: ""
   ## Domains whose session may be sent there, each with its subdomains. No "*". The user also needs a rule
   ## that lets them sign in there.
@@ -415,6 +415,17 @@ runtimeClassName: ""
 nodeSelector: {}
 tolerations: []
 affinity: {}
+## How the pod looks up names, as in a pod's `dnsConfig`. The system's resolver repeats a lost question after 5 seconds,
+## about as long as a request may take; here after 1. With `ndots` 4 the full name of a service
+## (vault.vault.svc.cluster.local, with the usual cluster domain) is found without trying the search domains first. Keep it
+## at 4 or more: with less, shorter names of services are asked outside the cluster first.
+## If you change one option, repeat the others. An empty list, `options: []`, gives back the cluster's defaults
+## (`dnsConfig: {}` changes nothing).
+dnsConfig:
+  options:
+    - {name: ndots, value: "4"}
+    - {name: timeout, value: "1"}
+    - {name: attempts, value: "4"}
 
 startupProbe:
   periodSeconds: 2
