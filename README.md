@@ -1,384 +1,227 @@
 <h1 align="center">
-  <br>
-  <img src="https://raw.githubusercontent.com/pando85/passless/master/assets/logo.svg" alt="logo" width="200">
-  <br>
-  passless
-  <br>
-  <br>
+  <img src="https://raw.githubusercontent.com/pando85/passless/master/assets/logo.svg" alt="Passless logo" width="160">
+  <br>Passless
 </h1>
 
-![Build status](https://img.shields.io/github/actions/workflow/status/pando85/passless/rust.yml?branch=master)
-![passless license](https://img.shields.io/github/license/pando85/passless)
+<p align="center">
+  <a href="https://github.com/pando85/passless/actions/workflows/rust.yml"><img src="https://img.shields.io/github/actions/workflow/status/pando85/passless/rust.yml?branch=master" alt="Build status"></a>
+  <a href="https://github.com/pando85/passless/releases/latest"><img src="https://img.shields.io/github/v/release/pando85/passless" alt="Latest release"></a>
+  <a href="https://crates.io/crates/passless-rs"><img src="https://img.shields.io/crates/v/passless-rs" alt="crates.io version"></a>
+  <a href="https://aur.archlinux.org/packages/passless-bin"><img src="https://img.shields.io/aur/version/passless-bin" alt="AUR version"></a>
+  <a href="https://github.com/pando85/passless/blob/master/LICENSE"><img src="https://img.shields.io/github/license/pando85/passless" alt="License"></a>
+</p>
 
-Passless is a software FIDO2 authenticator that emulates hardware security keys. Built with
-[soft-fido2](https://github.com/pando85/soft-fido2), it runs as a virtual UHID device on Linux.
+**Use passkeys on Linux without a hardware key, and let your AI agents sign in too: through MCP, on your computer or on
+a server. You decide which sites they can access, and they never see your keys.**
 
-It also includes client capabilities for interacting with any FIDO2 authenticator. Experimental
-agent mode can broker policy-controlled WebAuthn for explicitly configured local automation without
-exposing credential private keys to the agent.
+- **Nothing to buy.** To your browser, Passless looks like a USB security key.
+- **Your passkeys stay yours.** They are in your own password store, in the TPM chip of your computer or in encrypted
+  files. There is no account to create.
+- **Your agents can sign in for you.** For each site you choose: allow, ask me first, or deny.
 
-> [!IMPORTANT]
->
-> **Client compatibility:** Sandboxed environments (Flatpak, Snap) and some Electron applications
-> may not be able to communicate with the authenticator out of the box. The
-> [Credentials for Linux](https://github.com/linux-credentials/credentialsd) project is developing
-> a system credential service and browser integrations that may provide a portal-style path for
-> confined applications. Current integrations are experimental and do not automatically enable
-> arbitrary Electron, Flatpak, or Snap applications. See
-> [docs/CLIENT_COMPATIBILITY.md](docs/CLIENT_COMPATIBILITY.md) for details on compatibility
-> boundaries, troubleshooting, and credentialsd integration.
+```mermaid
+flowchart LR
+    you["You"] --> browser["Your browser"]
+    agent["AI agent"] -->|"MCP"| managed["Browser started<br/>by Passless"]
+    subgraph passless["Passless"]
+        confirm{"Your click<br/>or PIN"}
+        rules{"Your rule<br/>for this site"}
+        ask{"Passless<br/>asks you"}
+        sign["Sign in"]
+        no["Refused"]
+    end
+    browser -->|"virtual USB key"| confirm
+    managed --> rules
+    confirm --> sign
+    rules -->|"allow"| sign
+    rules -->|"ask first"| ask
+    ask -->|"yes"| sign
+    rules -->|"deny"| no
+    ask -->|"no"| no
+    sign --- keys[("Your passkeys:<br/>pass, TPM or<br/>encrypted files")]
+```
 
-## ⚠️ Security Warning <!-- omit in toc -->
+**Before you start:** a software key is [less isolated](#security) than a hardware key. Everything for agents is
+**experimental** and not yet validated for production use.
 
-**Passless is a software FIDO2 authenticator and does not provide the same hardware-backed isolation
-as dedicated security keys.** While Passless applies multiple hardening measures (GPG encryption,
-memory protection, core dump prevention), credentials stored in software remain more exposed to
-system-level compromise than non-exportable keys protected by secure hardware.
+## What you get
 
-For many users, this trade-off is acceptable in exchange for better availability, usability, and
-Linux-native integration. However, hardware FIDO2 authenticators offer stronger guarantees against
-credential exfiltration and OS-level compromise, and remain the recommended option for high-value
-accounts or stricter threat models.
+**For you**
 
-Users should choose the solution that best fits their own security and practicality requirements.
+- Sign in with passkeys in Firefox, Chromium and other browsers. [SSH keys](docs/CLIENT_COMPATIBILITY.md#openssh-security-keys--sk) work too.
+- Confirm with a click on a desktop notification, or with a [PIN](docs/PIN.md).
+- Have the same passkeys on several computers and on your [Android phone](#android), through your own Git repository.
+- List, rename and delete passkeys with `passless client`, also those on hardware keys.
+- Make encrypted [backups](docs/CREDENTIAL_BACKUP.md), and [check your store](docs/security/crypto-audit.md) for weak points.
 
-- [Features](#features)
-- [Agent authentication (experimental)](#agent-authentication-experimental)
-- [Android](#android)
-- [Configuration](#configuration)
-- [Installation](#installation)
-  - [Cargo](#cargo)
-  - [Arch Linux](#arch-linux)
-  - [First-run setup](#first-run-setup)
-- [Permissions and Hardening](#permissions-and-hardening)
-- [Acknowledgements](#acknowledgements)
+**For your AI agents** (experimental)
 
-## Features
+- They sign in with [your passkeys](docs/agents/same-user.md), or with [passkeys of their own](docs/agents/isolated.md).
+- They work on your computer, or [on a server](docs/raa/README.md) for one or several people.
+- You set [rules for each site](docs/agents/rules.md), and read in the [audit log](docs/agents/audit.md) what they signed in to.
 
-- FIDO2/WebAuthn authentication without hardware tokens
-- Passkey support (resident credentials)
-- User verification via desktop notifications or PIN
-- Optional [PIN](docs/PIN.md) with limited attempts
-- Storage backends:
-  - [pass](https://www.passwordstore.org/) (encrypted, git-synced)
-  - TPM 2.0 (Experimental), including a [portable TPM backend](docs/TPM_PORTABLE.md)
-    with TPM-resident non-exportable keys syncable across devices via a recovery seed, and
-    [device-bound keys](docs/TPM_DEVICE_BOUND.md) that never leave one TPM
-  - Local filesystem (testing only)
-- Security hardening (memory locking, core dump prevention)
-- Credential management via CTAP commands
-- Encrypted credential [backup and restore](docs/CREDENTIAL_BACKUP.md) (software credentials)
-- [Signature counters](docs/SIGNATURE_COUNTER.md) that follow the clock, so that several copies of a passkey can sign in
-- [Send copies of chosen passkeys](docs/raa/sync.md) to your agents on a server (experimental)
-- Change a credential's [credProtect level](docs/CRED_PROTECT.md), for example for SSH keys after `always_uv = false`
+## Quick start
 
-## Agent authentication (experimental)
+### Install
 
-> [!WARNING]
->
-> Agent mode is implemented but **not yet validated for production use**. Interfaces,
-> configuration fields, and behavior may change without notice.
-
-Passless can broker WebAuthn authentication for explicitly configured local agents while keeping
-credential private keys inside the Passless daemon and configured backend/key provider. The agent
-receives a bounded authentication capability, not raw signing-key material.
-
-Two identity modes are available:
-
-- **`isolated`** — recommended for unattended automation. The agent has its own credential
-  namespace and RP identity and cannot enumerate or sign with the human credential namespace.
-- **`same-user`** — privileged delegation of the existing human WebAuthn identity. The daemon uses
-  the human credential backend, so an autonomous profile can authenticate as the human within its
-  configured RP and action policy.
-
-For every intercepted ceremony, the daemon re-evaluates the browser-derived origin and RP,
-credential scope, current policy generation, session bounds, operation budget, replay state, and
-audit requirements before credential use.
-
-This boundary controls **authentication authority**, not the actions available after login. Once a
-WebAuthn ceremony succeeds, an agent controlling the managed browser can exercise whatever
-application authority that authenticated RP session provides. Passless is therefore not an
-application-level authorization proxy.
-
-For unattended automation, prefer RP-native scoped mechanisms such as OAuth, application
-installations, service accounts, or workload identity when they are available. Agent mode is most
-useful when a workflow genuinely needs to authenticate through WebAuthn.
-
-To let an agent sign in through Playwright MCP, follow the [agent quick start](docs/agents/quick-start.md).
-See the [agent-mode overview](docs/agents/README.md) for configuration and threat-model guidance,
-and read the [agent security model](docs/agents/security.md) before enabling autonomous
-authentication. For agents on other machines, deploy the
-[remote agent access container](docs/raa/README.md); its [architecture](docs/raa/architecture.md) is explained
-with diagrams.
-
-## Android
-
-[Password Store (Passkey Edition)](https://github.com/pando85/Android-Password-Store) is the
-Android companion application for managing passkeys on mobile devices. It extends the well-known
-[`pass`](https://www.passwordstore.org/) password manager with full FIDO2/WebAuthn credential
-support.
-
-### Credential Provider
-
-Password Store registers as an Android Credential Manager provider, allowing supported applications
-and browsers to request WebAuthn passkey operations directly from the device. This enables
-passwordless authentication on Android using the same credentials managed by Passless on desktop.
-
-### Interoperability
-
-Passkeys created by Passless can be imported and used on Android, and passkeys created on Android
-can be used by Passless on desktop. Both tools share the same encrypted CBOR credential format and
-operate on the same `pass`-compatible directory structure, so credentials synchronize seamlessly
-through the existing git-backed `pass` store.
-
-### Installation
-
-Password Store (Passkey Edition) is available from:
-
-- [GitHub Releases](https://github.com/pando85/Android-Password-Store/releases)
-- [F-Droid](https://f-droid.org/packages/app.passwordstore.pando85/)
-
-## PIN Support
-
-With a PIN, you type it in the browser instead of clicking a notification:
+**Arch Linux**, from the AUR: `passless-bin` is the release binary, `passless` builds from source.
 
 ```bash
-passless client pin set 1234
-passless client pin change 1234 5678
+yay -S tpm2-tss passless-bin
 ```
 
-By default (`security.always_uv = true`) every sign-in and every new passkey needs it, and it is blocked
-after 8 wrong attempts:
-
-```toml
-[pin]
-max_retries = 8
-```
-
-See [docs/PIN.md](docs/PIN.md) for what it protects, and for what to do when it is forgotten, blocked or
-can't be read.
-
-Note: For enhanced security with hardware-backed protection, consider using the TPM backend
-which seals credentials to the TPM hardware. The experimental
-[portable TPM backend](docs/TPM_PORTABLE.md) goes further: signing keys are generated inside
-the TPM and never exposed to host memory, and credential blobs can be synchronized across
-multiple TPMs provisioned from the same recovery seed.
-
-## Credential protection level
-
-New credentials default to credProtect level 2 (UV optional with the credential ID list).
-Credentials created by earlier versions, such as `ed25519-sk` SSH keys, can be stored with
-level 3, which needs a PIN or UV for every use. To change the level of your own
-credentials, authorized by your PIN or the verification prompt:
+**Other distributions**, with the binary for `x86_64` (there is one for `aarch64` too). It needs the libraries of
+`tpm2-tss` and `libudev`. On Debian 13: `libtss2-esys-3.0.2-0t64 libtss2-tctildr0t64 libtss2-mu-4.0.1-0t64 libudev1`.
 
 ```bash
-passless client set-cred-protect --rp ssh: --level 1   # lists the keys, asks, then lowers them
-passless client set-cred-protect --id <CREDENTIAL_ID> --level 3
+version=0.35.0   # the latest release
+git clone --depth 1 --branch "v$version" https://github.com/pando85/passless.git && cd passless
+file=passless-$version-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO "https://github.com/pando85/passless/releases/download/v$version/$file" -fLO "https://github.com/pando85/passless/releases/download/v$version/$file.sha256"
+sha256sum -c "$file.sha256" && sudo tar -xzf "$file" --no-same-owner -C /usr/local/bin
+make install-sysusers install-udev install-modules install-systemd
 ```
 
-See [SSH keys and always_uv](docs/CRED_PROTECT.md#ssh-keys-and-always_uv) before lowering a
-level: level 1 means user presence only for that key, which with
-`security.user_verification_authentication = false` is silent signing for any process with hidraw
-access, and lowering has no effect while `always_uv = true`.
-
-## Configuration
-
-Passless can be configured using a TOML configuration file. By default, the configuration file is
-located at `~/.config/passless/config.toml`.
-
-To generate a default configuration file:
-
-```bash
-mkdir -p ~/.config/passless
-passless config print > ~/.config/passless/config.toml
-```
-
-You can then edit this file to customize the storage backend, security settings, and other options.
-Command-line arguments will override settings from the configuration file.
-
-### Externally managed password stores
-
-If you use [pass-tomb](https://github.com/roddhjav/pass-tomb) or
-[pass-coffin](https://github.com/ayushnix/pass-coffin), set the availability policy so Passless
-waits for the store to be opened instead of offering to initialize it:
-
-```toml
-[pass]
-availability = "tomb" # or "coffin", "mounted"
-```
-
-See [docs/PASS_AVAILABILITY.md](docs/PASS_AVAILABILITY.md) for details and limitations.
-
-### Password-store Git synchronization
-
-By default, the `pass` backend pulls changes, creates local Git commits, and pushes those commits
-when a remote is configured. To retain automatic pulls and local commits but **disable automatic
-pushes**, configure:
-
-```toml
-[pass]
-git_sync = true
-git_auto_push = false
-```
-
-The default is `git_auto_push = true` when the setting is omitted, preserving existing behavior.
-You can also use `--pass-git-auto-push=false` or `PASSLESS_PASS_GIT_AUTO_PUSH=false`.
-With automatic pushes disabled, use `git -C ~/.password-store push` when you want to publish
-local commits. Setting `git_sync = false` instead disables automatic pull and commit as well.
-
-**Agent profiles use separate Git settings.** An isolated agent with a `pass` backend
-uses `[agents.profiles.<id>.storage.pass]` with its own `git_sync` and
-`git_auto_push` settings (both default to `true`); it does not inherit the global
-`[pass]` values. For example:
-
-```toml
-[pass]
-git_auto_push = false  # Human backend only
-
-[agents.profiles.release-bot.storage.pass]
-store_path = "/home/user/.password-store-agents"
-path = "fido2"
-pin_path = "pin"
-git_auto_push = true  # This isolated agent still pushes
-```
-
-A `same-user` agent shares the human backend and follows `[pass]`. See
-[agent storage configuration](docs/agents/configuration.md#same-user-and-isolated-storage) for details.
-Because a Git push publishes all reachable commits, use **separate Git repositories**
-for human and isolated-agent stores when you need strict push isolation.
-
-### Headless automatic interaction
-
-By default, Passless uses the desktop notification service when a WebAuthn operation needs local
-user-presence or notification-based user-verification confirmation. A trusted headless deployment
-can explicitly replace those confirmation prompts with automatic approval:
-
-```bash
-PASSLESS_INTERACTION_MODE=automatic passless
-```
-
-For a systemd service, set the same variable in the service environment, for example:
-
-```ini
-Environment=PASSLESS_INTERACTION_MODE=automatic
-```
-
-> [!WARNING]
->
-> `automatic` deliberately removes the human confirmation boundary for WebAuthn prompts that would
-> otherwise use desktop notifications. It can therefore satisfy user presence and notification-based
-> user verification without a human gesture. Use it only when the host and all processes able to
-> reach the authenticator are inside the intended trust boundary.
-
-The default is `desktop`. An unknown `PASSLESS_INTERACTION_MODE` value is rejected rather than
-falling back to automatic approval. Likewise, an unavailable or broken D-Bus notification service
-never enables automatic approval implicitly.
-
-This setting only changes WebAuthn UP/UV confirmation. General yes/no prompts used for storage
-initialization or key selection remain interactive, and PIN policies that require PIN verification
-are still evaluated before the notification fallback path is reached.
-
-## Installation
-
-### Cargo
-
-Install from source with full system integration. See [DEVELOPMENT.md](DEVELOPMENT.md#prerequisites)
-for required dependencies.
-
-```bash
-# Clone the repository
-git clone https://github.com/pando85/passless.git
-cd passless
-
-# Install everything (binary, systemd service, udev rules, sysusers config)
-make install
-
-# Follow the post-install instructions to:
-# 1. Add yourself to the fido group
-# 2. Load the uhid kernel module
-# 3. Log out and back in
-# 4. Enable the systemd service
-```
-
-### Arch Linux
-
-```bash
-yay -S passless
-```
-
-or the binary from AUR:
-
-```bash
-yay -S passless-bin
-```
+**From source**, with [these dependencies](DEVELOPMENT.md#prerequisites): run `make install` in a clone. This build has
+no TPM backend.
 
 ### First-run setup
 
-Both AUR packages (`passless` and `passless-bin`), as well as `make install`,
-install the `fido` group definition, the `/dev/uhid` udev rule, the persistent
-`uhid` module-loading configuration, and the `passless.service` **systemd user
-unit**. You still need to grant your account access to the device and start the
-service yourself.
-
 ```bash
-# Grant your login user read/write access to /dev/uhid via the fido group.
-sudo usermod -aG fido "$USER"
-
-# Load the uhid module now (the packaged configuration loads it on future boots).
-sudo modprobe uhid
+sudo usermod -aG fido "$USER"   # lets your user create the virtual key
+sudo modprobe uhid              # needed only now, later it is loaded at boot
 ```
 
-**Log out and log back in** so the new group membership takes effect. Then
-verify device access:
+**Log out and in again**, so that the new group counts. Then start Passless as your own user, without `sudo`. It keeps
+passkeys in `pass` by default, so create a password store first if you have none:
 
 ```bash
-id -nG | grep -qw fido && echo "fido group OK"
-test -r /dev/uhid && test -w /dev/uhid && echo "UHID access OK"
-```
-
-Before starting Passless, make sure your chosen storage backend is ready.
-The default `pass` backend requires an initialized password store and an
-available GPG key; see [Configuration](#configuration) and
-[backend permissions](docs/PERMISSIONS.md#optional-backend-specific-access).
-
-```bash
-# Enable the authenticator for your user session and start it now.
+pass init <your-gpg-key-id>     # only without a store. gpg --full-generate-key makes a key
 systemctl --user enable --now passless.service
-
-# Check startup errors if it does not stay running.
-systemctl --user status passless.service
-journalctl --user -u passless.service -n 50
+passless client info            # shows the virtual key
 ```
 
-Use `systemctl --user` without `sudo`: Passless runs as your regular user,
-not as a system-wide root service. The user unit is optional if you prefer to
-start `passless` manually. If device access checks fail, see the
-[udev and group troubleshooting steps](docs/PERMISSIONS.md#permission-denied-on-devuhid).
+Something wrong? See [permissions and troubleshooting](docs/PERMISSIONS.md#troubleshooting).
 
-## Permissions and Hardening
+### First sign-in
 
-Passless runs as an unprivileged user and requires only regular-user read/write access to
-`/dev/uhid`. Root is neither required nor recommended.
+1. Open [webauthn.io](https://webauthn.io), a public test site. Browsers from Flatpak or Snap, and some Electron apps,
+   [may not reach the key](docs/CLIENT_COMPATIBILITY.md#flatpak-and-snap-packages).
+2. Type any name and choose **Register**. If the browser asks where to save the passkey, choose the security key.
+3. Accept the notification from Passless. Then choose **Authenticate** and accept again. You are signed in.
 
-For detailed setup instructions, backend-specific permissions, hardened systemd service examples,
-and troubleshooting, see [docs/PERMISSIONS.md](docs/PERMISSIONS.md).
+### Settings
 
-## Single-Instance Enforcement
+Settings are in `~/.config/passless/config.toml`. `passless config print` shows all of them with their defaults: save the
+output as that file and edit it. `passless config check` finds mistakes. Restart the service afterwards. Command-line
+options win over the file.
 
-Only one Passless daemon may own a given backend state directory at a time. Starting a second
-daemon against the same backend fails immediately with a clear error. Multiple daemons are
-supported only when each uses a different backend state path.
+## Where your passkeys are kept
 
-Client commands (`passless client ...`, `passless config print`) do not acquire the daemon lock
-and work normally while the authenticator is running.
+| Storage | What it does | State |
+| --- | --- | --- |
+| [`pass`](docs/PASS_AVAILABILITY.md) | GPG-encrypted files, synced with Git if you want. Works with pass-tomb and pass-coffin | Stable, the default |
+| [`local`](docs/ENCRYPTED_LOCAL_STORE.md) | Files in a folder, encrypted with a key that you create | **Set the key.** Without it the files are plain text, for testing only |
+| `tpm` | Files sealed by the TPM of this computer. The keys can also be made in the TPM: [portable](docs/TPM_PORTABLE.md) to other computers with a recovery seed, or [device-bound](docs/TPM_DEVICE_BOUND.md), without any backup | Experimental |
+
+How this compares:
+
+| | Hardware security key | Password manager that syncs | Passless with `pass` |
+| --- | --- | --- | --- |
+| Where the private key is | On the device. It [can't be copied](https://www.yubico.com/resources/glossary/what-is-a-passkey/) | With the provider, which [can sync it](https://passkeys.dev/docs/reference/terms/) to your devices | In your GPG-encrypted store |
+| A second computer | Plug the key in | Through the provider | Through your own Git remote |
+| If you lose it | Use a second key that you registered before | The provider can restore it | Clone the store. You need your GPG key |
+
+## AI agents
+
+> [!WARNING]
+> Agent mode and remote agent access are **experimental and not yet validated for production use**. Settings and
+> behavior may change without notice.
+
+There are three ways to use it:
+
+| | Whose passkeys | Good for |
+| --- | --- | --- |
+| On your computer, [`same-user`](docs/agents/same-user.md) | Yours. The agent signs in as you | An assistant that works for you |
+| On your computer, [`isolated`](docs/agents/isolated.md) | Its own. Passless gives it no access to yours | Automation with an account of its own |
+| On a server, [remote agent access](docs/raa/README.md) | Those in the server's store | Agents on other machines, several users |
+
+In all of them, Passless starts a browser, and your agent drives it with the tools of
+[Playwright MCP or chrome-devtools-mcp](docs/agents/browser-tools.md). When a site asks for a passkey, Passless checks
+your rule, signs in and writes the audit log. This is a rule in `~/.config/passless/config.toml`:
+
+```toml
+[[agents.profiles.coding.rules]]
+rp_id = "github.com"       # this site only
+authenticate = "request"   # sign in: "allow", "request" (ask me first) or "deny"
+register = "deny"          # create a passkey: the same three
+```
+
+One command adds the MCP server to Claude Code. Without `--yes` it only shows the change:
+
+```bash
+passless agent mcp install --client claude-code --user --profile coding --yes
+```
+
+The [agent quick start](docs/agents/quick-start.md) has the whole setup, also for opencode, Cursor and VS Code.
+
+- **Sites:** a site without a rule is refused. A rule for all sites (`*`) needs an extra setting.
+- **Asking:** you get a notification. **Allow always** is remembered for that site until you
+  [revoke it](docs/agents/rules.md#granted-rules). For a new passkey you can be asked each time.
+- **Accounts:** you can limit an agent to [some of your passkeys](docs/agents/same-user.md#credential-scope).
+- **Limits:** a session has a maximum time (`max_session_ttl`) and a maximum number of sign-ins (`max_operations`).
+- **Extra tools with Playwright MCP, off by default:** `passless_request_access` asks you
+  [before the agent opens a site](docs/agents/browser-tools.md#asking-before-navigating), `passless_list_accounts` shows which
+  accounts it may choose, and `passless_scrape` [reads signed-in pages](docs/agents/browser-tools.md#reading-signed-in-pages) through Firecrawl.
+
+Rules decide where an agent signs in, **not what it does afterwards**. An agent that runs as your own Linux user
+could also read your files or answer the notification itself: [give it a user of its own](docs/agents/containment.md#same-user-and-different-user)
+if that matters. Read the [security model](docs/agents/security.md) first. If a site offers scoped tokens or service
+accounts, [prefer them](docs/agents/README.md#prefer-these-where-available).
+
+**On a server**, remote agent access (RAA) runs as a container, with a [Helm chart](charts/passless-raa/README.md) or
+[Docker Compose](docs/raa/deploy.md). Agents connect with a token, or users log in through your
+[identity provider](docs/raa/oidc.md). Passkeys can be in [HashiCorp Vault](docs/raa/vault.md), and your computer can
+[send copies](docs/raa/sync.md) of those you choose. A server can't
+ask you, so its rules only allow or deny. Write them first: without any, the Helm chart lets agents sign in at every site
+that has a passkey. How it works: [architecture](docs/raa/architecture.md).
+
+## Android
+
+[Password Store (Passkey Edition)](https://github.com/pando85/Android-Password-Store) uses the same `pass` store and
+the same passkey format. A passkey made on one side works on the other, and Git carries it. The app is a provider for
+Android's Credential Manager, so browsers and apps that support this can use your passkeys. Get it from
+[F-Droid](https://f-droid.org/packages/app.passwordstore.pando85/) or
+[GitHub](https://github.com/pando85/Android-Password-Store/releases).
+
+## Security
+
+**Passless does not isolate your keys as a hardware security key does.** Your passkeys are encrypted (with `pass`, a TPM or
+a key that you set), and Passless turns off core dumps and tries to keep secrets out of swap. But somebody who takes over
+your computer can get at software keys more easily than at keys in secure hardware. For many people that is fine, as the
+key is always at hand and fits into Linux. For accounts of high value, or a stricter threat model, use a hardware key.
+
+Passless runs as a normal user and needs only `/dev/uhid`, not root. See
+[permissions and hardening](docs/PERMISSIONS.md).
+
+## Documentation
+
+- **Daily use:** [PIN](docs/PIN.md), [notifications](docs/NOTIFICATIONS.md), [browsers and apps](docs/CLIENT_COMPATIBILITY.md), [backup](docs/CREDENTIAL_BACKUP.md), [permissions](docs/PERMISSIONS.md)
+- **Storage:** [`pass` and Git](docs/PASS_AVAILABILITY.md), [encrypted files](docs/ENCRYPTED_LOCAL_STORE.md), [portable TPM](docs/TPM_PORTABLE.md), [device-bound TPM](docs/TPM_DEVICE_BOUND.md)
+- **Details:** [SSH and protection levels](docs/CRED_PROTECT.md), [signature counter](docs/SIGNATURE_COUNTER.md), [machines without a desktop](docs/NOTIFICATIONS.md#without-a-desktop-automatic-approval)
+- **Agents:** [overview](docs/agents/README.md), [quick start](docs/agents/quick-start.md), [rules](docs/agents/rules.md), [remote access](docs/raa/README.md)
+- **Changes:** [changelog](CHANGELOG.md)
+
+## Contributing and license
+
+Bug reports and ideas are welcome in the [issues](https://github.com/pando85/passless/issues), questions in the
+[discussions](https://github.com/pando85/passless/discussions). [DEVELOPMENT.md](DEVELOPMENT.md) explains how to build
+and test. Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/).
+
+Passless is a FIDO2/WebAuthn authenticator written in Rust, on top of [soft-fido2](https://github.com/pando85/soft-fido2).
+The license is [GPL-3.0](LICENSE).
 
 ## Acknowledgements
 
-A big thank you to the [PassKeeZ](https://github.com/Zig-Sec/PassKeeZ) project for being such a
-great source of inspiration. Their work on a FIDO2 / Passkey-compatible Linux authenticator gave
-this project both motivation and direction.
-
-## Cryptographic audit
-
-Inspect the configured human store and get security recommendations with `passless crypto audit`.
-See [the crypto audit guide](docs/security/crypto-audit.md) for explicit credential inspection, privacy boundaries, and safe passkey replacement.
+A big thank you to [PassKeeZ](https://github.com/Zig-Sec/PassKeeZ), a FIDO2 authenticator for Linux. It gave this
+project motivation and direction.

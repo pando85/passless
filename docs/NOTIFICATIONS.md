@@ -126,3 +126,33 @@ a bug in the prompt: install a supported one (dunst is the simplest standalone c
 
 An agent that runs as your Unix user can drive your notification server and approve its own prompt:
 see [Containment](agents/containment.md#same-user-and-different-user).
+
+## Without a desktop: automatic approval
+
+When a passkey operation needs your presence or a verification by notification, Passless asks through the desktop
+notification service. A trusted machine without a desktop can approve these prompts automatically instead:
+
+```bash
+PASSLESS_INTERACTION_MODE=automatic passless
+```
+
+For a systemd service, set the variable in its environment:
+
+```ini
+[Service]
+Environment=PASSLESS_INTERACTION_MODE=automatic
+```
+
+> [!WARNING]
+>
+> `automatic` removes the human confirmation on purpose. User presence and verification by notification then succeed
+> without anybody there. Use it only when you trust the host and every process that can reach the authenticator.
+
+- The default is `desktop`. An unknown value is refused and never means automatic approval.
+- A missing or broken notification service never turns on automatic approval.
+- It changes only the confirmation of passkey operations. Yes/no questions, such as those for setting up a store or
+  choosing a key, stay interactive. If a [PIN](PIN.md) is required, it is still required.
+- It never lowers the [protection level](CRED_PROTECT.md#authorization-and-consent) of a passkey.
+- Agents don't need it: their [rules](agents/rules.md) decide, and they may even
+  [refuse to start](agents/containment.md#automatic-interaction-mode) with it. For a server, see
+  [remote agent access](raa/README.md).

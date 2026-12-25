@@ -1,4 +1,42 @@
-# Externally managed password stores
+# The `pass` backend
+
+Passless keeps passkeys in your [password store](https://www.passwordstore.org/), one GPG-encrypted file for each,
+under `fido2/` (`pass.path`). It needs an initialized store and a GPG key: see [permissions](PERMISSIONS.md#pass-backend).
+
+## Git synchronization
+
+If the store is a Git repository, Passless pulls changes and commits its own. With a remote it also pushes them.
+To keep pulls and local commits but **turn off the automatic push**:
+
+```toml
+[pass]
+git_sync = true
+git_auto_push = false   # default: true
+```
+
+You can also use `--pass-git-auto-push=false` or `PASSLESS_PASS_GIT_AUTO_PUSH=false`. Publish your commits
+yourself with `git -C ~/.password-store push`. `git_sync = false` turns off the automatic pull and commit as well.
+
+**Agent profiles have their own Git settings.** An `isolated` agent with a `pass` backend uses `git_sync` and
+`git_auto_push` of `[agents.profiles.<id>.storage.pass]`. Both default to `true`, whatever `[pass]` says:
+
+```toml
+[pass]
+git_auto_push = false  # your own store only
+
+[agents.profiles.release-bot.storage.pass]
+store_path = "/home/user/.password-store-agents"
+path = "fido2"
+pin_path = "pin"
+git_auto_push = true  # this isolated agent still pushes
+```
+
+A `same-user` agent shares your store and follows `[pass]`. See
+[agent storage](agents/configuration.md#same-user-and-isolated-storage).
+A Git push publishes all reachable commits, so use **separate Git repositories** for your store and the
+agents' stores if one must not publish the other's changes.
+
+## Externally managed password stores
 
 If you use [pass-tomb](https://github.com/roddhjav/pass-tomb) or
 [pass-coffin](https://github.com/ayushnix/pass-coffin), configure the availability
@@ -14,7 +52,7 @@ same password-store directory used by the extension if you do not use the defaul
 `~/.password-store`. You can also use `--pass-availability=tomb` or
 `PASSLESS_PASS_AVAILABILITY=coffin`.
 
-## Policies
+### Policies
 
 - `standard` (default): no availability filesystem probes. Passless offers to
   initialize a missing store only at startup, never while running.
@@ -28,7 +66,7 @@ same password-store directory used by the extension if you do not use the defaul
   throughout opening and closing; `.coffin/coffin.tar.gpg` indicates a closed
   vault. This is compatible with the standard pass-coffin 1.2.x layout.
 
-## Behavior
+### Behavior
 
 Initialize the underlying password store using the extension and `pass init`
 before using managed mode. Passless never initializes or unlocks a managed
@@ -48,7 +86,7 @@ When an operation is refused because the store is closed, Passless shows one des
 notification and logs the reason. It notifies again only after the store has been used
 successfully.
 
-## Limitations
+### Limitations
 
 The daemon must see the same mounts as `pass open` / `pass close`. A service
 mount namespace or an over-restrictive systemd sandbox can prevent that.

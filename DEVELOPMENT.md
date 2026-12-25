@@ -30,7 +30,7 @@ sudo pacman -S systemd-libs tpm2-tss
 
 ```bash
 # Clone the repository
-git clone https://github.com/arunanshub/passless.git
+git clone https://github.com/pando85/passless.git
 cd passless
 
 # Standard debug build
