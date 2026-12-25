@@ -3,8 +3,8 @@ name: passless-raa
 description: Passkeys for remote AI agents, through an authenticated MCP gateway
 type: application
 # Both are replaced by the release's version when the chart is published (.ci/package-chart.sh).
-version: "0.35.0"
-appVersion: "0.35.0"
+version: "0.35.1"
+appVersion: "0.35.1"
 kubeVersion: ">=1.29.0-0"
 home: https://github.com/pando85/passless
 icon: https://raw.githubusercontent.com/pando85/passless/master/assets/logo.svg
@@ -28,7 +28,7 @@ annotations:
       url: https://github.com/pando85/passless/blob/master/docs/raa/README.md
   artifacthub.io/images: |
     - name: passless-raa
-      image: ghcr.io/pando85/passless-raa:0.35.0
+      image: ghcr.io/pando85/passless-raa:0.35.1
       platforms:
         - linux/amd64
         - linux/arm64
