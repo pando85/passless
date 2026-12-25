@@ -32,6 +32,7 @@ pub mod launcher;
 pub mod lock_order;
 pub mod mcp_clients;
 pub mod operation_audit;
+pub mod peer_fd;
 pub mod policy_engine;
 pub mod profile_size;
 pub mod prompt;

@@ -19,6 +19,8 @@
 //! - writes go through one write mutex (a leaf lock) with a 5 s timeout; a write that fails or
 //!   times out closes the connection;
 //! - a keepalive is written at most every [`KEEPALIVE_INTERVAL`];
+//! - a peer that sends descriptors is cut off, and no connection is closed on a thread that others
+//!   wait for ([`super::peer_fd`]);
 //! - EOF, a read error or a write failure cancels every in-flight request of the connection (the
 //!   `cancelled` closure of `sign_with` / `register_with` returns true) and no result is written.
 
@@ -52,6 +54,7 @@ use super::capacity::{
     try_increment,
 };
 use super::lock_order::{self, LockLevel};
+use super::peer_fd::{Closer, PeerFd, PlainReader};
 use super::session::{MAX_CEREMONY_TIMEOUT, MIN_TRANSPORT_CEREMONY_TIMEOUT};
 use super::sign::{BearerEntry, SignContextRegistry, dom_exception_name};
 
@@ -208,10 +211,17 @@ pub fn peer_uid_from_socket(stream: &UnixStream) -> Option<u32> {
     (ret == 0).then_some(cred.uid)
 }
 
+/// A listening socket, for the browsers of one user.
+struct Listener {
+    socket: PeerFd<UnixListener>,
+    path: PathBuf,
+    closer: Arc<Closer>,
+}
+
 /// The listening sockets of the sign transport: the daemon-UID socket, plus one socket per
 /// browser UID that differs from the daemon's (`add_uid_socket`).
 pub struct SignTransportServer {
-    listeners: Vec<(UnixListener, PathBuf)>,
+    listeners: Vec<Listener>,
     socket_path: PathBuf,
     /// The sign directory, opened without following a symlink and owned by the daemon.
     sign_dir: crate::agent::safe_fs::Dir,
@@ -237,7 +247,7 @@ impl SignTransportServer {
                 .map_err(|e| format!("create the sign directory {}: {e}", sign_path.display()))?;
         let listener = bind_socket(&socket_path)?;
         Ok(Self {
-            listeners: vec![(listener, socket_path.clone())],
+            listeners: vec![listener],
             sign_dir,
             socket_path,
             shutdown,
@@ -253,6 +263,13 @@ impl SignTransportServer {
     #[cfg(test)]
     pub fn with_peer_uid_source(mut self, source: PeerUidSource) -> Self {
         self.peer_uid = source;
+        self
+    }
+
+    /// Test hook: [`Self::add_uid_socket`] without the rights that it needs.
+    #[cfg(test)]
+    pub fn with_uid_socket(mut self, _uid: u32, path: PathBuf) -> Self {
+        self.listeners.push(bind_socket(&path).unwrap());
         self
     }
 
@@ -308,7 +325,7 @@ impl SignTransportServer {
         pinned
             .chown(uid, gid)
             .map_err(|e| format!("chown {} to {uid}:{gid}: {e}", uid_dir.display()))?;
-        self.listeners.push((listener, socket_path.clone()));
+        self.listeners.push(listener);
         Ok(socket_path)
     }
 
@@ -337,16 +354,20 @@ impl SignTransportServer {
             open_connections: AtomicUsize::new(0),
         });
         thread::spawn(move || {
-            for (listener, _) in &listeners {
-                listener.set_nonblocking(true).expect("set_nonblocking");
+            for listener in &listeners {
+                let nonblocking = listener.socket.set_nonblocking(true);
+                nonblocking.expect("set_nonblocking");
             }
             while !shutdown.load(Ordering::Relaxed) {
                 let mut idle = true;
-                for (listener, _) in &listeners {
-                    match listener.accept() {
+                for listener in &listeners {
+                    if listener.closer.is_stuck() {
+                        continue;
+                    }
+                    match listener.socket.accept() {
                         Ok((stream, _addr)) => {
                             idle = false;
-                            shared.admit(stream);
+                            shared.admit(PeerFd::new(stream, &listener.closer));
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(e) => warn!("sign transport accept error: {}", e),
@@ -357,8 +378,8 @@ impl SignTransportServer {
                 }
             }
             shared.close_all();
-            for (_, path) in &listeners {
-                let _ = std::fs::remove_file(path);
+            for listener in &listeners {
+                let _ = std::fs::remove_file(&listener.path);
             }
         })
     }
@@ -366,18 +387,23 @@ impl SignTransportServer {
 
 impl Drop for SignTransportServer {
     fn drop(&mut self) {
-        for (_, path) in &self.listeners {
-            let _ = std::fs::remove_file(path);
+        for listener in &self.listeners {
+            let _ = std::fs::remove_file(&listener.path);
         }
     }
 }
 
-fn bind_socket(path: &Path) -> Result<UnixListener, String> {
+fn bind_socket(path: &Path) -> Result<Listener, String> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path).map_err(|e| format!("bind failed: {}", e))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("set socket permissions: {}", e))?;
-    Ok(listener)
+    let closer = Arc::default();
+    Ok(Listener {
+        socket: PeerFd::new(listener, &closer),
+        path: path.to_path_buf(),
+        closer,
+    })
 }
 
 fn chown(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
@@ -425,7 +451,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn admit(self: &Arc<Self>, stream: UnixStream) {
+    fn admit(self: &Arc<Self>, stream: PeerFd<UnixStream>) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_write_timeout(Some(self.options.write_timeout));
         if descriptors_low()
@@ -460,10 +486,7 @@ impl Shared {
     }
 
     /// The reader loop of one connection.
-    fn serve_connection(self: &Arc<Self>, stream: UnixStream) {
-        let (Ok(mut reader), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
-            return;
-        };
+    fn serve_connection(self: &Arc<Self>, stream: PeerFd<UnixStream>) {
         let peer_uid = (self.peer_uid)(&stream);
         // One absolute deadline from accept to a complete hello frame (a peer that trickles
         // bytes does not extend it); after the hello, the idle timeout applies per read.
@@ -471,12 +494,19 @@ impl Shared {
         let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
         let connection = Arc::new(Connection {
             id,
-            writer: Mutex::new(writer),
-            control: stream,
+            stream,
+            writing: Mutex::new(()),
             closed: AtomicBool::new(false),
             in_flight: Mutex::new(HashMap::new()),
             slots: ConnectionSlots::new(),
         });
+        let mut reader = match PlainReader::new(&connection.stream) {
+            Ok(reader) => reader,
+            Err(e) => {
+                warn!("sign transport: cannot set up a connection: {e}");
+                return;
+            }
+        };
         self.lock_connections().insert(id, connection.clone());
 
         let mut peer: Option<Peer> = None;
@@ -485,7 +515,8 @@ impl Shared {
         loop {
             let read = if peer.is_none() {
                 read_frame(&mut DeadlineReader {
-                    stream: &mut reader,
+                    stream: &connection.stream,
+                    reader: &mut reader,
                     deadline: hello_deadline,
                 })
             } else {
@@ -508,7 +539,8 @@ impl Shared {
                 ("hello", None) => match self.first_hello(&connection, &frame, peer_uid) {
                     Ok(authenticated) => {
                         peer = Some(authenticated);
-                        let _ = reader.set_read_timeout(Some(self.options.idle_read_timeout));
+                        let idle = Some(self.options.idle_read_timeout);
+                        let _ = connection.stream.set_read_timeout(idle);
                         keepalive_stop = Some(self.start_keepalive(&connection));
                         Ok(())
                     }
@@ -872,19 +904,20 @@ fn hold_until_cancelled(state: &RequestState, hold: Duration) -> bool {
 
 /// Reads with every `read` bounded by what is left until `deadline`, so a whole frame, not each
 /// read, must arrive before it.
-struct DeadlineReader<'a> {
-    stream: &'a mut UnixStream,
+struct DeadlineReader<'a, 's> {
+    stream: &'a UnixStream,
+    reader: &'a mut PlainReader<'s>,
     deadline: Instant,
 }
 
-impl Read for DeadlineReader<'_> {
+impl Read for DeadlineReader<'_, '_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
         self.stream.set_read_timeout(Some(remaining))?;
-        self.stream.read(buf)
+        self.reader.read(buf)
     }
 }
 
@@ -906,10 +939,10 @@ struct RequestState {
 
 struct Connection {
     id: u64,
+    /// Shutting it down also unblocks the reader.
+    stream: PeerFd<UnixStream>,
     /// Frames are written whole under this mutex (a leaf lock, `LockLevel::TransportWrite`).
-    writer: Mutex<UnixStream>,
-    /// Used to shut the socket down, which also unblocks the reader.
-    control: UnixStream,
+    writing: Mutex<()>,
     /// Set under the write mutex; nothing is written once it is set.
     closed: AtomicBool,
     /// In-flight requests by wire id (a leaf lock, `LockLevel::TransportConnection`).
@@ -928,17 +961,17 @@ impl Connection {
         let Ok(payload) = serde_json::to_vec(frame) else {
             return false;
         };
-        let mut writer = lock_order::lock(&self.writer, LockLevel::TransportWrite);
+        let writing = lock_order::lock(&self.writing, LockLevel::TransportWrite);
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
-        if let Err(e) = write_frame(&mut *writer, &payload) {
+        if let Err(e) = write_frame(&mut &*self.stream, &payload) {
             debug!(
                 "sign transport: write failed, closing the connection: {}",
                 e
             );
             self.closed.store(true, Ordering::Release);
-            drop(writer);
+            drop(writing);
             self.after_close();
             return false;
         }
@@ -948,24 +981,24 @@ impl Connection {
     /// Close the connection, first sending `error{code}` when given. Cancels every in-flight
     /// request; none of them writes a result afterwards.
     fn close(&self, code: Option<&str>) {
-        let mut writer = lock_order::lock(&self.writer, LockLevel::TransportWrite);
+        let writing = lock_order::lock(&self.writing, LockLevel::TransportWrite);
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
         if let Some(code) = code {
             let _ = write_frame(
-                &mut *writer,
+                &mut &*self.stream,
                 json!({ "type": "error", "code": code })
                     .to_string()
                     .as_bytes(),
             );
         }
-        drop(writer);
+        drop(writing);
         self.after_close();
     }
 
     fn after_close(&self) {
-        let _ = self.control.shutdown(std::net::Shutdown::Both);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
         let in_flight: Vec<Arc<RequestState>> = self.lock_in_flight().values().cloned().collect();
         debug!(
             "sign transport: connection {} closed; cancelling {} in-flight request(s)",
@@ -1098,10 +1131,9 @@ fn reported_version(value: Option<&Value>) -> Option<String> {
 }
 
 /// Answer a connection the daemon will not serve, then close it.
-fn reject_connection(stream: UnixStream, code: &str) {
-    let mut stream = stream;
+fn reject_connection(stream: PeerFd<UnixStream>, code: &str) {
     let _ = write_frame(
-        &mut stream,
+        &mut &*stream,
         json!({ "type": "error", "code": code })
             .to_string()
             .as_bytes(),

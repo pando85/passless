@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
 use std::io;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::io::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,6 +18,7 @@ use passless_core::agent::protocol::{
 
 use super::deployment::{PrincipalUidError, validate_principal_uid};
 use super::launcher::{PeerIdentity, capture_peer_identity_double_read};
+use super::peer_fd::{Closer, PeerFd, peek};
 use super::safe_fs::Dir;
 
 const ADMIN_DIR_NAME: &str = "admin";
@@ -916,6 +917,12 @@ impl Drop for ConnectionGuard<'_> {
     }
 }
 
+/// The socket of a profile's agents, which are not trusted.
+struct PrincipalListener {
+    socket: PeerFd<OwnedFd>,
+    closer: Arc<Closer>,
+}
+
 pub struct IpcServer {
     _runtime_dir: Option<RuntimeDir>,
     #[cfg(test)]
@@ -923,7 +930,7 @@ pub struct IpcServer {
     #[cfg(test)]
     principal_root: PathBuf,
     admin_listener: OwnedFd,
-    principal_listeners: BTreeMap<String, OwnedFd>,
+    principal_listeners: BTreeMap<String, PrincipalListener>,
     daemon_uid: u32,
     profile_access: BTreeMap<String, ProfileAccess>,
     cancel: Arc<AtomicBool>,
@@ -1000,7 +1007,12 @@ impl IpcServer {
                 access.expected_gid,
                 PROFILE_SOCK_MODE,
             )?;
-            principal_listeners.insert(id_str.clone(), fd);
+            let closer = Arc::default();
+            let listener = PrincipalListener {
+                socket: PeerFd::new(fd, &closer),
+                closer,
+            };
+            principal_listeners.insert(id_str.clone(), listener);
         }
 
         #[cfg(test)]
@@ -1223,7 +1235,7 @@ impl IpcServer {
 
     pub fn handle_one_principal<P: PrincipalHandler>(
         &self,
-        client_fd: OwnedFd,
+        client_fd: impl AsRawFd,
         profile_id: &ProfileId,
         handler: &P,
     ) -> Result<(), IpcError> {
@@ -1232,7 +1244,7 @@ impl IpcServer {
 
     fn handle_one_principal_inner<P: PrincipalHandler>(
         &self,
-        client_fd: OwnedFd,
+        client_fd: impl AsRawFd,
         profile_id: &ProfileId,
         handler: &P,
     ) -> Result<(), IpcError> {
@@ -1280,7 +1292,12 @@ impl IpcServer {
 
         await_request(raw_fd, PEER_TIMEOUT, &self.cancel)?;
 
-        let frame: RequestFrame = match SeqpacketCodec::recv_msg(raw_fd) {
+        // SAFETY: `client_fd` keeps it open.
+        let plain = peek(unsafe { BorrowedFd::borrow_raw(raw_fd) }, &mut [0]);
+        let received = plain
+            .map_err(CodecError::Io)
+            .and_then(|_| SeqpacketCodec::recv_msg(raw_fd));
+        let frame: RequestFrame = match received {
             Ok(f) => f,
             Err(e) => {
                 let _ = send_error_responses(
@@ -1366,7 +1383,7 @@ impl IpcServer {
     pub fn accept_principal_connection(
         &self,
         profile_id: &ProfileId,
-    ) -> Result<Option<OwnedFd>, IpcError> {
+    ) -> Result<Option<PeerFd<OwnedFd>>, IpcError> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(IpcError::Shutdown);
         }
@@ -1379,7 +1396,11 @@ impl IpcServer {
                     format!("no listener for profile: {}", profile_id),
                 ))
             })?;
-        accept_nonblocking(listener)
+        if listener.closer.is_stuck() {
+            return Ok(None);
+        }
+        let accepted = accept_nonblocking(&listener.socket)?;
+        Ok(accepted.map(|fd| PeerFd::new(fd, &listener.closer)))
     }
 
     #[cfg(test)]
@@ -1395,6 +1416,11 @@ impl IpcServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::agent::peer_fd::tests::{connect_seqpacket, lingering, send_with, stick};
+
+    use std::os::fd::AsFd;
+
     use passless_core::agent::protocol::{
         AdminRequestFrame, AdminResponseFrame, CAPABILITY_PROOF_BYTES, CURRENT_VERSION,
         MAX_MESSAGE_SIZE, PrincipalCapabilityProof, PrincipalRequestFrame, PrincipalResponseFrame,
@@ -1751,6 +1777,52 @@ mod tests {
                 assert_eq!(*action, PrincipalResponse::Pong);
             }
             _ => panic!("expected Principal Ok"),
+        }
+    }
+
+    #[test]
+    fn an_agent_that_sends_a_descriptor_keeps_no_worker() {
+        let (server, _cancel, _dir) = make_test_server(&[("one", my_uid(), my_gid())]);
+        let (client_fd, server_fd) = create_seqpacket_pair();
+        let (stuck, deaf) = lingering();
+        let ping = RequestFrame::Principal(PrincipalRequestFrame::new(
+            1,
+            PrincipalRequest::Ping,
+            test_capability_proof(),
+        ));
+        let ping = serde_json::to_vec(&ping).unwrap();
+        send_with(&client_fd, &ping, stuck.as_fd(), 0).unwrap();
+        // The daemon has the last one now.
+        drop(stuck);
+
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let server_fd = PeerFd::new(server_fd, &Arc::default());
+            let result = server.handle_one_principal(server_fd, &pid("one"), &TestPrincipalHandler);
+            let _ = done.send(result.is_err());
+        });
+        let refused = ended.recv_timeout(Duration::from_secs(10));
+        assert_eq!(refused, Ok(true), "the worker waits, or the request passed");
+        drop(deaf);
+    }
+
+    #[test]
+    fn stuck_connections_of_one_profile_do_not_stop_another_one() {
+        let access = |name| (name, my_uid(), my_gid());
+        let (server, _cancel, _dir) = make_test_server(&[access("one"), access("two")]);
+        let deaf = stick(&server.principal_listeners["one"].closer);
+        let _clients = ["one", "two"].map(|name| {
+            let path = server.principal_socket_path(&pid(name)).unwrap();
+            connect_seqpacket(&path)
+        });
+        let accepted = |name| server.accept_principal_connection(&pid(name)).unwrap();
+        assert!(accepted("one").is_none());
+        assert!(accepted("two").is_some());
+        drop(deaf);
+        let started = Instant::now();
+        while accepted("one").is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
