@@ -1507,6 +1507,8 @@ mod dbus_tests {
         let answer = match question.as_str() {
             "presence" => prompts.user_presence("Sign in", site, None, LIMIT),
             "verification" => prompts.user_verification("Sign in", site, None, LIMIT),
+            #[cfg(feature = "sync")]
+            "sync" => crate::notification::show_sync_question("Send passkeys?", "To", &|| true),
             _ => prompts.confirm_credential_change("Delete the passkey?", "", LIMIT),
         };
         let answer = answer.unwrap();
@@ -1643,6 +1645,8 @@ mod dbus_tests {
             ("mako", "presence", &["default"]),
             ("mako", "verification", &["default"]),
             ("quickshell", "change", &["default"]),
+            ("GNOME Shell", "sync", &["approve:", "deny:"]),
+            ("mako", "sync", &["default"]),
         ] {
             let bus = PrivateBus::start();
             let yes = match expected[0] {

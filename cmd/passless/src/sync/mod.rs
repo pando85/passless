@@ -75,6 +75,11 @@ impl Sites {
         login.extend(host(page));
     }
 
+    pub fn login_hosts(&self) -> Vec<String> {
+        let login = self.login.read().unwrap_or_else(PoisonError::into_inner);
+        login.iter().cloned().collect()
+    }
+
     /// The hosts of the login provider that `*` leaves out.
     pub fn left_out(&self) -> Vec<String> {
         let login = self.login.read().unwrap_or_else(PoisonError::into_inner);
@@ -96,11 +101,16 @@ impl Sites {
     /// Whether a passkey of `rp_id` can sign in at the login provider.
     pub fn is_login(&self, rp_id: &str) -> bool {
         let login = self.login.read().unwrap_or_else(PoisonError::into_inner);
-        login.iter().any(|host| {
-            host.strip_suffix(rp_id)
-                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-        })
+        is_site_of(rp_id, &*login)
     }
+}
+
+/// Whether a passkey of `rp_id` can be used at one of the hosts.
+fn is_site_of<'a>(rp_id: &str, hosts: impl IntoIterator<Item = &'a String>) -> bool {
+    hosts.into_iter().any(|host| {
+        host.strip_suffix(rp_id)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
 }
 
 fn host(url: &str) -> Option<String> {

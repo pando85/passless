@@ -7,10 +7,11 @@ use super::login::{
 };
 use super::page::{Desk, Desktop, browser_command, is_due};
 use super::remote::{Failure, Notice, Remote, Stop};
-use super::state::{StateFile, Status};
+use super::state::{Destination, StateFile, Status};
 use super::tests::{LISTED, passkey, settings, wait_for};
 use super::*;
 
+use crate::notification::NotificationResult;
 use crate::storage::local::LocalStorageAdapter;
 use crate::storage::{credential_ref, unix_seconds};
 
@@ -18,6 +19,7 @@ use passless_core::sync::record::SyncRecordV1;
 use passless_core::sync::seal::ServerKey;
 use passless_core::sync::{SyncError, encode_id};
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::unix::fs::PermissionsExt;
@@ -127,7 +129,13 @@ struct TestDesktop {
     looks: Arc<Mutex<Duration>>,
     /// The user logs in on each page, at [`Fake`].
     logs_in: Arc<AtomicBool>,
+    questions: Arc<Mutex<Vec<String>>>,
+    /// What the user answers to the next questions, and then nothing until they are withdrawn.
+    /// Without it, they accept.
+    answers: Arc<Mutex<Option<Answers>>>,
 }
+
+type Answers = VecDeque<Result<NotificationResult, String>>;
 
 impl TestDesktop {
     fn visible() -> Self {
@@ -148,6 +156,25 @@ impl TestDesktop {
 impl Desktop for TestDesktop {
     fn is_visible(&self) -> bool {
         self.visible.load(Ordering::SeqCst)
+    }
+
+    fn ask(
+        &self,
+        _title: &str,
+        question: &str,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<NotificationResult, String> {
+        self.questions.lock().unwrap().push(question.to_string());
+        let answer = match self.answers.lock().unwrap().as_mut() {
+            None => return Ok(NotificationResult::Accepted),
+            Some(answers) => answers.pop_front(),
+        };
+        answer.unwrap_or_else(|| {
+            while is_wanted() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(NotificationResult::Dismissed)
+        })
     }
 
     fn open(&self, url: &str) -> Result<(), String> {
@@ -1132,9 +1159,80 @@ fn each_lost_login_has_a_button_of_its_own() {
     );
 }
 
+fn to(sites: &[&str]) -> Destination {
+    Destination {
+        server: "https://passless.example.org".to_string(),
+        key: "1".to_string(),
+        sites: sites.iter().map(|site| site.to_string()).collect(),
+        exclude: Vec::new(),
+        login: None,
+    }
+}
+
+/// Lets the desk ask, as the engine does. Returns when the question was shown `count` times.
+fn ask_where(desk: &Arc<Desk>, desktop: &TestDesktop, to: &Destination, count: usize) {
+    desk.set_question(Some(to));
+    let question = Notice::Question {
+        to: to.clone(),
+        before: None,
+        deletions: 0,
+    };
+    desk.tell(question);
+    wait_for("question", || {
+        desktop.questions.lock().unwrap().len() == count
+    });
+}
+
+#[test]
+fn only_a_yes_to_the_question_that_waits_counts() {
+    let machine = Machine::new();
+    let desktop = TestDesktop::default();
+    let answers = |answers: &[Result<NotificationResult, String>]| {
+        *desktop.answers.lock().unwrap() = Some(answers.iter().cloned().collect());
+    };
+    let desk = machine.desk(&desktop);
+    let (one, two) = (to(&[LISTED]), to(&["*"]));
+
+    // Refused or closed: only the engine asks again.
+    answers(&[
+        Ok(NotificationResult::Denied),
+        Ok(NotificationResult::Dismissed),
+    ]);
+    for count in [1, 2] {
+        ask_where(&desk, &desktop, &one, count);
+        a_while();
+        assert_eq!(desk.take_yes(), None);
+        assert_eq!(desktop.questions.lock().unwrap().len(), count);
+    }
+    // Nobody answers: the same question is not shown twice, and another one takes its place.
+    ask_where(&desk, &desktop, &one, 3);
+    ask_where(&desk, &desktop, &one, 3);
+    a_while();
+    assert_eq!(desktop.questions.lock().unwrap().len(), 3);
+    answers(&[Ok(NotificationResult::Accepted)]);
+    ask_where(&desk, &desktop, &two, 4);
+    wait_for("yes", || desk.take_yes() == Some(two.clone()));
+    // A desktop that starts later is asked again.
+    answers(&[
+        Err("no notification server".to_string()),
+        Err("no notification server".to_string()),
+        Ok(NotificationResult::Accepted),
+    ]);
+    ask_where(&desk, &desktop, &one, 7);
+    wait_for("yes", || desk.take_yes() == Some(one.clone()));
+    // Without a question, nothing is asked any more.
+    answers(&[]);
+    ask_where(&desk, &desktop, &two, 8);
+    desk.set_question(None);
+    a_while();
+    assert_eq!(desk.take_yes(), None);
+    assert!(desktop.texts().is_empty(), "{:?}", desktop.texts());
+}
+
 // All of it, in the thread
 
 struct Running {
+    desktop: TestDesktop,
     machine: Machine,
     store: SharedStorage,
     files: Files,
@@ -1142,6 +1240,10 @@ struct Running {
 
 impl Running {
     fn start(machine: Machine) -> Self {
+        Self::start_at(machine, TestDesktop::default())
+    }
+
+    fn start_at(machine: Machine, desktop: TestDesktop) -> Self {
         let store = machine.dir.path().join("store");
         let backend = BackendConfig::Local {
             path: store.to_str().unwrap().to_string(),
@@ -1157,15 +1259,12 @@ impl Running {
         // `share` has the desktop of the user, which tests must not touch.
         let config = &machine.config;
         let (store, dir) = share_with(inner, config, &backend, Some(&home), |files| {
-            let desk = Desk::new(
-                Box::new(TestDesktop::default()),
-                config.clone(),
-                files.clone(),
-            );
+            let desk = Desk::new(Box::new(desktop.clone()), config.clone(), files.clone());
             (Box::new(Client::new(config.clone(), files)), desk)
         });
         assert_eq!(dir.unwrap(), files.dir());
         Self {
+            desktop,
             machine,
             store,
             files,
@@ -1228,6 +1327,41 @@ fn a_passkey_is_sent_renamed_deleted_and_the_copies_go_with_the_logout() {
     assert_eq!(running.copies(), 0);
     let state = StateFile::read(running.files.dir()).unwrap();
     assert!(state.items.is_empty());
+}
+
+#[test]
+fn nothing_is_requested_before_the_yes_and_the_store_goes_on() {
+    let desktop = TestDesktop::default();
+    let answers = VecDeque::from([Ok(NotificationResult::Denied)]);
+    *desktop.answers.lock().unwrap() = Some(answers);
+    let running = Running::start_at(Machine::new(), desktop);
+    running.write(1);
+    wait_for("mark", || {
+        let state = StateFile::read(running.files.dir()).unwrap();
+        state.items.contains_key(&key(1))
+    });
+    let now = || Action::Now {
+        confirmed: Confirmed::default(),
+    };
+    let why = running.ask(now()).unwrap();
+    assert!(why.contains("waiting for your yes"), "{why}");
+    // The command showed the question again, and nobody answers this one.
+    wait_for("question", || {
+        running.desktop.questions.lock().unwrap().len() == 2
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(running.machine.fake.log(), [] as [String; 0]);
+    let text = running.desktop.questions.lock().unwrap()[1].clone();
+    assert!(text.contains(&running.machine.config.server), "{text}");
+    assert!(text.contains(&running.machine.pins().key.id), "{text}");
+    running.machine.fake.log();
+    drop(running);
+
+    // With a yes it goes on by itself.
+    let running = Running::start(Machine::new());
+    running.write(1);
+    wait_for("copy", || running.copies() == 1);
+    assert_eq!(running.desktop.questions.lock().unwrap().len(), 1);
 }
 
 #[test]

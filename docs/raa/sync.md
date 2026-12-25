@@ -72,11 +72,12 @@ passless sync login
 passless sync status
 ```
 
-After the login, passless asks two questions, and sends nothing before you say yes to both:
+After the login, passless asks three questions, and sends nothing before you say yes to all:
 
 1. **Is this your account?** Your browser may have been logged in as somebody else. passless shows your name if the provider tells it,
    and otherwise the server's name for your store.
 2. **Send these passkeys?** It shows the server, its key, the sites, and how many passkeys they have.
+3. **Send passkeys to this server?** This one comes [as a message on your desktop](#the-question-on-the-desktop): choose **Accept**.
 
 ## What is sent, and when
 
@@ -85,7 +86,7 @@ After the login, passless asks two questions, and sends nothing before you say y
 | Register a passkey at a listed site | The passkey is added, a few seconds later |
 | Rename it, or change its [protection level](../CRED_PROTECT.md) | The copy is changed |
 | Sign in | Nothing is sent |
-| Add a site to the list | Its passkeys are sent, after a restart of passless |
+| Add a site to the list | Its passkeys are sent, after a restart of passless and [your yes](#the-question-on-the-desktop) |
 | Register a passkey at a site that is not listed | Nothing |
 | Delete a passkey, or take a site off the list | [What is deleted when](#a-deletion) |
 
@@ -94,7 +95,7 @@ for it. So it finds what changed in other ways, such as a `git pull`.
 
 ### The first login
 
-You allow the sync once, in your browser. Look at the two questions near the end: nothing is sent before you say yes.
+You allow the sync once, in your browser. Look at the three questions near the end: nothing is sent before you say yes.
 
 ```mermaid
 sequenceDiagram
@@ -116,6 +117,8 @@ sequenceDiagram
     P->>U: server, key, sites, number of passkeys: send them?
     U->>P: yes
     P->>P: remember the server and its key
+    P->>U: message on the desktop: send passkeys to this server?
+    U->>P: Accept
     loop each passkey of a listed site
         P->>P: seal it for the server's key
         P->>G: PUT /sync/v1/passkeys/ID
@@ -125,6 +128,37 @@ sequenceDiagram
 
 The key is remembered from this first contact. To be sure that nobody is in between, compare the fingerprint that you see
 with the one that the server's operator gets from `passless agent-admin --output plain sync key`.
+
+### The question on the desktop
+
+passless asks on the desktop before passkeys go where they did not go before: to another server, to another key of the server, or
+those of more sites. A site that you take off `exclude` counts as one more, and so does a site of your login provider that `*` left out before. The
+message marks what is new.
+
+```mermaid
+flowchart TD
+    A[passless starts, or you log in] --> B{Another server, another key<br/>or more sites than you accepted?}
+    B -->|no| S[It sends]
+    B -->|yes| Q[Message on the desktop]
+    Q -->|Accept| S
+    Q -->|Deny, or you close it| W[It sends nothing. The rest of passless works as usual]
+    W -->|next start, or passless sync now| Q
+```
+
+- **While it waits,** nothing is sent and nothing is deleted at the server, also not for the sites that you accepted before. passless
+  remembers what you change, and does it after your yes. `passless sync status` says "waiting for your yes".
+- **New passkeys** of a listed site, renames and deletions need no question.
+- **You changed nothing yourself?** Choose **Deny** or close the message, and look at `[sync]` in your configuration.
+- **Without a desktop,** for example over SSH, passless tries every minute to show the message, and sends nothing. On a machine that
+  never has one, start passless with
+  [`PASSLESS_INTERACTION_MODE=automatic`](../NOTIFICATIONS.md#without-a-desktop-automatic-approval): it then sends without this
+  question, and answers its other questions by itself too.
+
+**The log tells where your passkeys go,** at each start, after each login and after each yes:
+
+```bash
+journalctl --user -u passless | grep "sends passkeys of"
+```
 
 ### A change
 
@@ -316,7 +350,7 @@ new ones.
 | A recording of the traffic behind the proxy, if that is plain HTTP, and later the server's encryption key, even a retired one | Open every passkey in it. Replace them at the sites | |
 | The proxy, during your **first** login | Give you a false key, and read what you send | Do so if you compare the fingerprint |
 | Control of an agent | What its rules allow | Reach the sync, which has no tool and needs another token |
-| A program that runs as you on your computer | Read a store that is not encrypted. Change the configuration and the files of the sync, and so send your passkeys to a server of their own, **also without a question or a notification**. With a GPG key on a smartcard that needs a touch, get each passkey as you use it | |
+| A program that runs as you on your computer | Read a store that is not encrypted. Change the configuration and the files of the sync, and so send your passkeys to a server of their own, **also without a question or a notification**. With a GPG key on a smartcard that needs a touch, get each passkey as you use it | Change what the system's journal already says, for example [where your passkeys went](#the-question-on-the-desktop), unless it can become root. It can add lines, and so many that old ones are deleted. It can also keep passless from writing there, so a missing line proves nothing |
 
 **Against a program that runs as you,** it helps to run what you do not trust as another user, as for
 [agents](../agents/isolated.md). A smartcard that needs a touch limits such a program to the passkeys that you use while it
@@ -376,6 +410,7 @@ provider's page opens in your browser.
 | Reason or message | What to do |
 | --- | --- |
 | "not logged in", "the login has ended" | `passless sync login` |
+| "waiting for your yes" | Answer [the question on the desktop](#the-question-on-the-desktop). `passless sync now` shows it again |
 | "\[sync\] names another server or login provider", "another store for you than before" | `passless sync logout`, then `passless sync login`. Ask the operator first if you changed nothing |
 | "the clock of this computer is …" | Set the wrong clock right. More than 10 minutes apart, the server refuses everything; passless tries again every 15 minutes |
 | `sync login`: "`https://…` answered 401" | The server refuses your login. The operator has to look: [`unauthorized`](sync-server.md#what-the-refusals-mean) |

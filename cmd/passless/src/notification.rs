@@ -42,7 +42,7 @@ pub enum YesNoResult {
 enum PromptKind {
     UserPresence,
     UserVerification,
-    /// A dedicated consent prompt for lowering credential protection. Never auto-approved.
+    /// A dedicated consent prompt. Its function says what happens without a user.
     CredentialProtection,
     YesNo,
     /// Tells something, and its button approves nothing.
@@ -447,6 +447,28 @@ pub fn show_sync_notification(text: &str, action: Option<SyncAction<'_>>) -> Res
     let question = Question::show(server, &mut notification, None, answers, (label, None))?;
     let answer = question.wait(LOOK_AGAIN, makes_sense)?;
     Ok(answer == NotificationResult::Accepted)
+}
+
+/// Ask whether passkeys may be sent somewhere, with Accept and Deny. It has no time limit, as nothing waits
+/// for it but the sync. It is closed when `is_wanted` does not hold any more.
+#[cfg(feature = "sync")]
+pub fn show_sync_question(
+    title: &str,
+    question: &str,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<NotificationResult, String> {
+    const LOOK_AGAIN: Duration = Duration::from_secs(2);
+    if configured_interaction_mode()? == InteractionMode::Automatic {
+        warn!("{INTERACTION_MODE_ENV}=automatic: sending passkeys without asking");
+        return Ok(NotificationResult::Accepted);
+    }
+    let (server, answers) = find_server(PromptKind::CredentialProtection)?;
+    let mut notification = new_notification(title, question, server.capabilities.as_deref());
+    notification.icon("security-high").timeout(Timeout::Never);
+    let labels = ("Accept", Some("Deny"));
+    let urgency = Some(Urgency::Critical);
+    let question = Question::show(server, &mut notification, urgency, answers, labels)?;
+    question.wait(LOOK_AGAIN, is_wanted)
 }
 
 /// Tell why a request fails, and wait until the user closes that, for `timeout_seconds` at most and while

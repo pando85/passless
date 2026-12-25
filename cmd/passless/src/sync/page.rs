@@ -8,8 +8,9 @@ use super::client::{Http, HttpRequest, read_info, server_url};
 use super::files::{Endpoints, Files, LostLogin, Pins, Secret};
 use super::login::{Attempt, LOGIN_TIMEOUT, discover};
 use super::remote::{Failure, Notice, Stop};
+use super::state::{Destination, question};
 
-use crate::notification::show_sync_notification;
+use crate::notification::{NotificationResult, show_sync_notification, show_sync_question};
 use crate::storage::unix_seconds;
 
 use passless_core::config::SyncConfig;
@@ -36,6 +37,13 @@ pub trait Desktop: Send + Sync {
     /// With `is_lost`, offer to log in, and wait until the user closes it or the login is not lost any
     /// more. Returns whether the user wants to log in.
     fn show(&self, text: &str, is_lost: Option<&dyn Fn() -> bool>) -> Result<bool, String>;
+    /// Ask for a yes, and wait until the user answers or closes it, or `is_wanted` does not hold any more.
+    fn ask(
+        &self,
+        title: &str,
+        question: &str,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<NotificationResult, String>;
 }
 
 pub struct UserDesktop;
@@ -78,6 +86,23 @@ impl Desktop for UserDesktop {
         }
         show_sync_notification(text, is_lost.map(|is_lost| ("Log in", is_lost)))
     }
+
+    fn ask(
+        &self,
+        title: &str,
+        question: &str,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<NotificationResult, String> {
+        if cfg!(test) {
+            return Err("tests leave the desktop alone".to_string());
+        }
+        // As for the other prompts, the E2E tests accept it.
+        #[cfg(debug_assertions)]
+        if std::env::var("PASSLESS_E2E_AUTO_ACCEPT_UV").is_ok() {
+            return Ok(NotificationResult::Accepted);
+        }
+        show_sync_question(title, question, is_wanted)
+    }
 }
 
 /// Not as a child: the browser would have the limits of the daemon, and end with its service. The desktop
@@ -118,8 +143,12 @@ struct Current(Mutex<Option<String>>);
 
 impl Current {
     fn get(&self) -> MutexGuard<'_, Option<String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub struct Desk {
@@ -131,6 +160,11 @@ pub struct Desk {
     page_waits: Current,
     /// The user is asked to log in again.
     asks: Current,
+    /// The user is asked where passkeys may go.
+    asks_where: Current,
+    /// What the sync waits for now, and the last yes of the user.
+    question: Mutex<Option<Destination>>,
+    yes: Mutex<Option<Destination>>,
     /// The number of the last attempt. It ends the ones before.
     attempt: AtomicUsize,
     look_again: Duration,
@@ -145,6 +179,9 @@ impl Desk {
             threads: AtomicUsize::new(0),
             page_waits: Current::default(),
             asks: Current::default(),
+            asks_where: Current::default(),
+            question: Mutex::default(),
+            yes: Mutex::default(),
             attempt: AtomicUsize::new(0),
             look_again: LOOK_AGAIN,
         }
@@ -156,13 +193,36 @@ impl Desk {
         self
     }
 
+    /// A question that is not this one is withdrawn.
+    pub fn set_question(&self, question: Option<&Destination>) {
+        let mut current = lock(&self.question);
+        if current.as_ref() != question {
+            *current = question.cloned();
+        }
+    }
+
+    pub fn take_yes(&self) -> Option<Destination> {
+        lock(&self.yes).take()
+    }
+
     /// Never waits.
     pub fn tell(self: &Arc<Self>, notice: Notice) {
-        match &notice {
-            Notice::Destination(_) => info!("Sync: {notice}"),
-            _ => warn!("Sync: {notice}"),
-        }
+        warn!("Sync: {notice}");
         let text = notice.to_string();
+        if let Notice::Question {
+            to,
+            before,
+            deletions,
+        } = notice
+        {
+            // If the same question is open already, that one is enough.
+            self.start_once(
+                |desk| &desk.asks_where,
+                &format!("{to:?}"),
+                move |desk, _| desk.ask_where(to, before.as_ref(), deletions),
+            );
+            return;
+        }
         let is_lost = matches!(&notice, Notice::Stopped { why, .. } if *why == Stop::LoginLost);
         let mut is_asked = false;
         if is_lost && let Ok(Some(token)) = self.files.token() {
@@ -229,6 +289,37 @@ impl Desk {
     fn show(&self, text: &str) {
         if let Err(e) = self.desktop.show(text, None) {
             debug!("Sync: {e}");
+        }
+    }
+
+    /// Ask whether passkeys may go `to`. A desktop that cannot ask yet, as after the start of the
+    /// computer, is tried again.
+    fn ask_where(&self, to: Destination, before: Option<&Destination>, deletions: usize) {
+        let is_wanted = || lock(&self.question).as_ref() == Some(&to);
+        let (title, text) = question(&to, before, deletions);
+        let mut is_told = false;
+        while is_wanted() {
+            match self.desktop.ask(&title, &text, &is_wanted) {
+                _ if !is_wanted() => {}
+                Ok(NotificationResult::Accepted) => {
+                    info!("Sync: you said yes");
+                    *lock(&self.yes) = Some(to);
+                    return;
+                }
+                Ok(NotificationResult::Denied | NotificationResult::Dismissed) => {
+                    warn!(
+                        "Sync: you did not say yes, so nothing is sent. The next start asks again, and \
+                         `passless sync now`"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    if !std::mem::replace(&mut is_told, true) {
+                        warn!("Sync: cannot ask on the desktop yet, and tries again: {e}");
+                    }
+                    std::thread::sleep(self.look_again);
+                }
+            }
         }
     }
 

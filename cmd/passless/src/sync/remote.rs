@@ -3,7 +3,6 @@
 use super::files::Pins;
 use super::state::Destination;
 
-use passless_core::config::SyncConfig;
 use passless_core::sync::SyncError;
 use passless_core::sync::record::SyncRecordV1;
 
@@ -57,6 +56,10 @@ pub enum Failure {
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Stop {
     NotLoggedIn,
+    /// Passkeys would go to another server or key, or those of more sites. The user is asked before.
+    WaitsForYes {
+        to: Destination,
+    },
     /// The provider ended the login.
     LoginLost,
     /// The login is for another server or provider than the configuration.
@@ -90,6 +93,10 @@ impl std::fmt::Display for Stop {
         let login = "run `passless sync login`";
         match self {
             Self::NotLoggedIn => write!(f, "not logged in: {login}"),
+            Self::WaitsForYes { .. } => write!(
+                f,
+                "waiting for your yes: answer the question on the desktop. `passless sync now` shows it again"
+            ),
             Self::LoginLost => write!(f, "the login has ended: {login}"),
             Self::OtherServer => write!(
                 f,
@@ -166,8 +173,13 @@ pub enum Notice {
     LongOutage,
     /// So many copies stay at the server that the user wanted to be deleted.
     NotDeleted(usize),
-    /// Another server or key than before, or more sites.
-    Destination(Destination),
+    /// Whether passkeys may go to another server or key than `before`, or those of more sites.
+    Question {
+        to: Destination,
+        before: Option<Destination>,
+        /// So many deletions wait for the yes.
+        deletions: usize,
+    },
 }
 
 impl std::fmt::Display for Notice {
@@ -213,17 +225,12 @@ impl std::fmt::Display for Notice {
                  came through the sync. Remove them at their sites, or ask its operator to delete them \
                  (in Vault: `vault kv metadata delete`)."
             ),
-            Self::Destination(to) => write!(
-                f,
-                "Passkeys of {} go to {}. Its key is {}.",
-                match to.sites.iter().any(|site| site == SyncConfig::ALL_SITES) {
-                    true => "all sites".to_string(),
-                    false if to.sites.len() == 1 => "1 site".to_string(),
-                    false => format!("{} sites", to.sites.len()),
-                },
-                to.server,
-                to.key
-            ),
+            Self::Question { to, .. } => {
+                write!(
+                    f,
+                    "Nothing is sent before you say yes to this: passkeys of {to}."
+                )
+            }
         }
     }
 }

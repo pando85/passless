@@ -233,6 +233,7 @@ Environment=PASSLESS_INTERACTION_MODE=automatic
 - Without a PIN, it lowers no [protection level](CRED_PROTECT.md#authorization-and-consent) and
   [exports](CREDENTIAL_BACKUP.md#without-a-desktop) no passkey. Set the PIN before you start this mode: in it, any program
   that can reach the security key can set the first one, and then do both.
+- The [sync](raa/sync.md#the-question-on-the-desktop) sends passkeys to a new server without asking.
 - Agents don't need it: their [rules](agents/rules.md) decide, and they may even
   [refuse to start](agents/containment.md#automatic-interaction-mode) with it. For a server, see
   [remote agent access](raa/README.md).

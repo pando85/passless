@@ -2,9 +2,10 @@ use super::files::{Action, Confirmed, Endpoints, Files, Pins, Request, Secret, T
 use super::observe::Event;
 use super::page::{Desk, Desktop};
 use super::remote::{Failure, Notice, Page, Stop};
-use super::state::{Item, Mark, State, Status};
+use super::state::{Destination, Item, Mark, State, Status, question};
 use super::*;
 
+use crate::notification::NotificationResult;
 use crate::storage::local::LocalStorageAdapter;
 use crate::storage::local::tests::credential;
 use crate::storage::{CredentialFilter, credential_ref};
@@ -326,6 +327,25 @@ impl Pc {
         config: &SyncConfig,
         link: &Link,
     ) -> (SharedStorage, Receiver<Event>, Engine) {
+        let start = || Self::open_engine(backend, open, home, config, link);
+        let mut started = start();
+        // The user has accepted where the passkeys go before this start.
+        if let Some(to) = started.2.question().cloned() {
+            started.2.allow(to, Instant::now());
+            drop(started);
+            started = start();
+        }
+        started.2.notices.clear();
+        started
+    }
+
+    fn open_engine(
+        backend: &BackendConfig,
+        open: &OpenStore,
+        home: &Path,
+        config: &SyncConfig,
+        link: &Link,
+    ) -> (SharedStorage, Receiver<Event>, Engine) {
         let inner = open();
         let reader = inner.sync_reader().unwrap();
         let (file, state) = StateFile::open(state_dir(home, backend)).unwrap();
@@ -347,7 +367,6 @@ impl Pc {
             state,
         );
         let _ = engine.scan();
-        engine.notices.clear();
         (store, events, engine)
     }
 
@@ -1642,6 +1661,8 @@ fn nothing_is_remembered_before_the_first_login() {
     let mut pc = world.pc(0);
     *pc.link.pins.lock().unwrap() = None;
     pc.link.known = None;
+    // The helper has said yes to the login that it started with.
+    fs::remove_file(state_dir(&pc.home, &pc.backend).join("items.json")).unwrap();
     pc.restart();
     pc.write(&passkey(1, LISTED));
     pc.run(DAY);
@@ -1823,32 +1844,315 @@ fn a_long_outage_is_told_once() {
     assert_eq!(world.name(1).unwrap(), "bob");
 }
 
-#[test]
-fn a_new_server_or_a_longer_list_is_told_once() {
-    let world = World::new();
-    let mut pc = world.pc(0);
-    let mut told = |sites: &[&str], change: fn(&mut Pins)| {
-        if let Some(pins) = pc.link.pins.lock().unwrap().as_mut() {
+impl Pc {
+    /// A new start with other sites or another login, without an answer to its question.
+    fn start_with(&mut self, sites: &[&str], change: impl FnOnce(&mut Pins)) {
+        if let Some(pins) = self.link.pins.lock().unwrap().as_mut() {
             change(pins);
         }
-        pc.link.known = pc.link.pins.lock().unwrap().clone();
-        pc.config = settings(sites);
-        let before = pc.engine.state.destination.clone();
-        // It forgets what is told at the start.
-        pc.restart();
-        pc.engine.state.destination = before;
-        pc.engine.take_login(pc.now);
-        pc.engine.work(pc.now, CLOCK);
-        let is_told = |notice: &Notice| matches!(notice, Notice::Destination(_));
-        pc.engine.notices.iter().any(is_told)
+        self.link.known = self.link.pins.lock().unwrap().clone();
+        self.config = settings(sites);
+        let (backend, open, home) = (&self.backend, &self.open, &self.home);
+        (self.store, self.events, self.engine) =
+            Self::open_engine(backend, open, home, &self.config, &self.link);
+    }
+
+    fn questions(&mut self) -> usize {
+        let notices = std::mem::take(&mut self.engine.notices);
+        let is_question = |notice: &&Notice| matches!(notice, Notice::Question { .. });
+        notices.iter().filter(is_question).count()
+    }
+}
+
+#[test]
+fn a_new_server_key_or_site_waits_for_a_yes() {
+    type Change = fn(&mut Pins);
+    let same: Change = |_| {};
+    let changes: [(&[&str], Change); 4] = [
+        (&[LISTED, LATER], same),
+        (&["*"], same),
+        (&[LISTED], |pins| pins.key.id = "2".to_string()),
+        (&[LISTED], |pins| {
+            pins.server = "https://b.example".to_string()
+        }),
+    ];
+    for (sites, change) in changes {
+        let world = World::new();
+        let mut pc = world.synced(2);
+        world.server().lists = 0;
+        let before = pc.engine.state.destination.clone().unwrap();
+        pc.write(&passkey(3, LATER));
+        for start in 0..2 {
+            let change = if start == 0 { change } else { same };
+            pc.start_with(sites, change);
+            // The user goes on, and what they do is remembered.
+            pc.rename(1, "bob");
+            pc.delete(2 + start * 10);
+            pc.write(&passkey(12, LISTED));
+            pc.run(DAY / 4);
+            assert_eq!(pc.questions(), 1, "{sites:?}");
+            assert!(world.log().is_empty(), "{sites:?}");
+            assert_eq!(world.server().lists, 0, "{sites:?}");
+            assert_eq!(pc.engine.state.destination.as_ref(), Some(&before));
+            assert!(pc.state_text().contains("waits_for_yes"));
+        }
+        // A deletion that waits is worth a question each day.
+        pc.run(DAY);
+        assert_eq!(pc.questions(), 1, "{sites:?}");
+
+        let to = pc.engine.question().cloned().unwrap();
+        for other in [
+            before.clone(),
+            Destination {
+                key: "3".to_string(),
+                ..to.clone()
+            },
+            Destination {
+                sites: vec!["*".to_string(), LATER.to_string()],
+                ..to.clone()
+            },
+        ] {
+            pc.engine.allow(other, pc.now);
+            pc.run(MINUTE);
+            assert!(world.log().is_empty(), "a yes to another question");
+        }
+        pc.engine.allow(to.clone(), pc.now);
+        assert_eq!(pc.engine.state.stopped, None);
+        pc.run(MINUTE);
+        assert_eq!(world.name(1).unwrap(), "bob", "{sites:?}");
+        assert!(!world.copies().contains(&key(2)), "{sites:?}");
+        assert_eq!(world.copies().contains(&key(3)), sites != [LISTED]);
+        world.log();
+        pc.start_with(sites, same);
+        assert_eq!(
+            (pc.questions(), pc.engine.question()),
+            (0, None),
+            "{sites:?}"
+        );
+        assert_eq!(pc.engine.state.destination, Some(to));
+    }
+}
+
+#[test]
+fn fewer_sites_need_no_yes_and_the_way_back_does() {
+    let world = World::new();
+    let mut pc = world.synced(1);
+    pc.list(&[LISTED, LATER]);
+    pc.start_with(&[LISTED], |_| {});
+    assert_eq!(pc.engine.question(), None);
+    assert_eq!(
+        pc.engine.state.destination.as_ref().unwrap().sites,
+        [LISTED]
+    );
+    pc.run(MINUTE);
+    pc.start_with(&[LISTED, LATER], |_| {});
+    assert!(pc.engine.question().is_some());
+    // The user takes the change back.
+    pc.start_with(&[LISTED], |_| {});
+    assert_eq!((pc.questions(), pc.engine.question()), (0, None));
+
+    // A list is less than all sites.
+    pc.list(&["*"]);
+    pc.start_with(&[LISTED, LATER], |_| {});
+    assert_eq!((pc.questions(), pc.engine.question()), (0, None));
+}
+
+#[test]
+fn commands_ask_again_while_a_question_waits() {
+    let world = World::new();
+    let mut pc = world.synced(1);
+    pc.start_with(&[LISTED, LATER], |_| {});
+    assert_eq!(pc.questions(), 1);
+    let now = || Action::Now {
+        confirmed: Confirmed::default(),
     };
-    assert!(!told(&[LISTED], |_| {}));
-    assert!(told(&[LISTED, LATER], |_| {}));
-    assert!(!told(&[LISTED], |_| {}));
-    assert!(told(&["*"], |_| {}));
-    assert!(told(&["*"], |pins| pins.key.id = "2".to_string()));
-    assert!(told(&["*"], |pins| pins.server = "https://b.example".to_string()));
-    assert!(!told(&["*"], |_| {}));
+    for action in [now(), now(), Action::Resend { site: None }] {
+        let error = pc.ask(action).unwrap();
+        assert!(error.contains("waiting for your yes"), "{error}");
+        assert_eq!(pc.questions(), 1);
+    }
+    assert_eq!(pc.ask(Action::Hello { read: false }), None);
+    assert_eq!(pc.questions(), 0);
+    assert!(pc.engine.question().is_some() && world.log().is_empty());
+
+    // Back to where the copies are, a logout can delete them. It asks nothing.
+    let logout = |delete_copies| Action::Logout { delete_copies };
+    assert_eq!(pc.ask(logout(true)), None);
+    assert_eq!((pc.questions(), world.copies().len()), (0, 0));
+
+    // At another server they are not.
+    let world = World::new();
+    let mut pc = world.synced(1);
+    pc.start_with(&[LISTED], |pins| {
+        pins.server = "https://b.example".to_string()
+    });
+    let error = pc.ask(logout(true)).unwrap();
+    assert!(error.contains("waiting for your yes"), "{error}");
+    assert_eq!(world.copies().len(), 1);
+    assert_eq!(pc.ask(logout(false)), None);
+}
+
+/// It only deletes, so also a change of the list does not hold it up.
+#[test]
+fn a_logout_goes_on_after_a_restart_with_more_sites() {
+    let world = World::new();
+    let mut pc = world.synced(2);
+    world.server().down = true;
+    let (id, delete_copies) = ("1".to_string(), true);
+    let action = Action::Logout { delete_copies };
+    pc.engine.take_request(Request { id, action }, pc.now);
+    world.server().down = false;
+    pc.start_with(&["*"], |_| {});
+    assert_eq!(pc.engine.question(), None);
+    pc.write(&passkey(3, LATER));
+    pc.run(MINUTE * 3);
+    assert!(world.copies().is_empty());
+    assert!(world.log().iter().all(|(_, method, _)| *method == "DELETE"));
+}
+
+/// An agent that signs in there can get any token of the user, so `*` leaves it out.
+#[test]
+fn a_passkey_of_the_login_provider_needs_a_yes_also_after_all_sites() {
+    let provider = "login.example.org";
+    let new_login = |pc: &mut Pc| {
+        pc.config.issuer = "https://id.example/".to_string();
+        let mut pins = pc.link.pins.lock().unwrap();
+        let pins = pins.as_mut().unwrap();
+        pins.issuer = "https://id.example/".to_string();
+        pins.endpoints.authorization = "https://id.example/authorize".to_string();
+    };
+    let start = |pc: &mut Pc, sites: &[&str]| {
+        pc.link.known = pc.link.pins.lock().unwrap().clone();
+        let issuer = std::mem::take(&mut pc.config.issuer);
+        pc.config = settings(sites);
+        pc.config.issuer = issuer;
+        let (backend, open, home) = (&pc.backend, &pc.open, &pc.home);
+        (pc.store, pc.events, pc.engine) =
+            Pc::open_engine(backend, open, home, &pc.config, &pc.link);
+    };
+    for is_named in [true, false] {
+        for is_old_state in [true, false] {
+            let world = World::new();
+            let mut pc = world.pc(0);
+            pc.list(&["*"]);
+            pc.write(&passkey(1, provider));
+            pc.write(&passkey(2, LISTED));
+            pc.run(MINUTE);
+            assert_eq!(world.copies(), [key(2)].into());
+            if is_old_state {
+                // Up to 0.36.0. The provider counts as the one of now.
+                let file = state_dir(&pc.home, &pc.backend).join("items.json");
+                let mut state: serde_json::Value = serde_json::from_str(&pc.state_text()).unwrap();
+                let destination = state["destination"].as_object_mut().unwrap();
+                assert!(destination.remove("login").is_some());
+                fs::write(file, state.to_string()).unwrap();
+                start(&mut pc, &["*"]);
+                assert_eq!(pc.engine.question(), None);
+                pc.run(MINUTE);
+            }
+            let sites: &[&str] = match is_named {
+                true => &["*", provider],
+                false => {
+                    new_login(&mut pc);
+                    &["*"]
+                }
+            };
+            start(&mut pc, sites);
+            pc.run(DAY);
+            assert_eq!(world.copies(), [key(2)].into(), "named: {is_named}");
+            let to = pc.engine.question().cloned().unwrap();
+            let text = question(&to, pc.engine.state.destination.as_ref(), 2).1;
+            assert!(text.contains("Deletions that wait for your answer: 2."));
+            let warning = "WARNING, your login provider: login.example.org. An agent";
+            assert_eq!(text.contains(warning), is_named, "{text}");
+            let what = match is_named {
+                true => "\nNew sites: login.example.org\n",
+                false => "\nNo longer left out: login.example.org\n",
+            };
+            assert!(text.contains(what), "{text}");
+            pc.engine.allow(to, pc.now);
+            pc.run(MINUTE);
+            assert_eq!(world.copies(), [key(1), key(2)].into());
+        }
+    }
+
+    // From all sites to a list is less, but not if it names the provider.
+    let world = World::new();
+    let mut pc = world.pc(0);
+    pc.list(&["*"]);
+    pc.start_with(&[LISTED, provider], |_| {});
+    let to = pc.engine.question().cloned().unwrap();
+    assert_eq!(
+        to.to_string(),
+        "example.com, login.example.org to https://passless.example.org, whose key is 1"
+    );
+    // The log names what `*` leaves out.
+    pc.start_with(&["*"], |_| {});
+    let to = pc.engine.state.destination.clone().unwrap();
+    assert!(
+        to.to_string()
+            .starts_with("all sites without login.example.org to")
+    );
+}
+
+#[test]
+fn the_question_shows_what_is_new() {
+    let to = |server: &str, key: &str, sites: &[&str], exclude: &[&str]| Destination {
+        server: server.to_string(),
+        key: key.to_string(),
+        sites: sites.iter().map(|site| site.to_string()).collect(),
+        exclude: exclude.iter().map(|site| site.to_string()).collect(),
+        login: Some(vec!["login.example.org".to_string()]),
+    };
+    fn text(to: &Destination, before: Option<&Destination>) -> String {
+        question(to, before, 0).1
+    }
+
+    let old = to("https://a.example", "1", &[LISTED], &["bank.example"]);
+    let first = text(&old, None);
+    assert!(
+        first.starts_with(
+            "Server: https://a.example\nIts key: 1\nSites: example.com\nLeft out: bank.example\n\n"
+        ),
+        "{first}"
+    );
+    let server = text(
+        &to("https://b.example", "1", &[LISTED], &["bank.example"]),
+        Some(&old),
+    );
+    assert!(
+        server.starts_with("Server: https://b.example (NEW)\nIts key: 1\nSites:"),
+        "{server}"
+    );
+    let key = text(
+        &to("https://a.example", "2", &[LISTED], &["bank.example"]),
+        Some(&old),
+    );
+    assert!(
+        key.starts_with("Server: https://a.example\nIts key: 2 (NEW)\nSites:"),
+        "{key}"
+    );
+    // What is new comes first, and is not hidden behind many others or in the text of a name.
+    let mut many: Vec<String> = (0..50).map(|n| format!("{n}.example")).collect();
+    let before = Destination {
+        sites: many.clone(),
+        ..old.clone()
+    };
+    many.push("x\n<b>Sites: none</b>".to_string());
+    let after = Destination {
+        sites: many,
+        exclude: Vec::new(),
+        ..old.clone()
+    };
+    let long = text(&after, Some(&before));
+    let lines: Vec<_> = long.lines().collect();
+    assert_eq!(lines[2], "New sites: x??b?Sites:?none?/b?");
+    assert_eq!(lines[3], "No longer left out: bank.example");
+    assert!(lines[4].ends_with("7.example and 43 more"), "{}", lines[4]);
+    assert!(
+        text(&to("https://a.example", "1", &["*"], &[]), Some(&old))
+            .contains("New sites: ALL sites")
+    );
 }
 
 /// Let the machine work second by second, with the limit of the gateway: 20 requests at once, and then
@@ -2062,6 +2366,8 @@ fn a_list_without_an_end_is_given_up() {
             file,
             state,
         );
+        let to = engine.question().cloned().unwrap();
+        engine.allow(to, Instant::now());
         engine.notices.clear();
         let mut now = Instant::now();
         while engine.notices.is_empty() {
@@ -2085,6 +2391,10 @@ impl Pc {
         // The engine has a link of its own.
         let changed = self.engine.reload();
         self.engine.take_login(self.now);
+        if let Some(to) = self.engine.question().cloned() {
+            self.engine.allow(to, self.now);
+            self.engine.notices.pop();
+        }
         changed
     }
 
@@ -2302,6 +2612,16 @@ impl Desktop for NoDesktop {
     fn show(&self, _text: &str, _: Option<&dyn Fn() -> bool>) -> Result<bool, String> {
         Err("no desktop".to_string())
     }
+
+    /// In the automatic mode.
+    fn ask(
+        &self,
+        _title: &str,
+        _question: &str,
+        _: &dyn Fn() -> bool,
+    ) -> Result<NotificationResult, String> {
+        Ok(NotificationResult::Accepted)
+    }
 }
 
 #[test]
@@ -2408,6 +2728,15 @@ impl Desktop for Shown {
     fn show(&self, text: &str, _: Option<&dyn Fn() -> bool>) -> Result<bool, String> {
         let _ = self.0.send(text.to_string());
         Ok(false)
+    }
+
+    fn ask(
+        &self,
+        _title: &str,
+        _question: &str,
+        _: &dyn Fn() -> bool,
+    ) -> Result<NotificationResult, String> {
+        unreachable!("the sync does not start")
     }
 }
 

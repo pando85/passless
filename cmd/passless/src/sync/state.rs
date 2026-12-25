@@ -1,11 +1,14 @@
 //! What this machine knows about the copies of its passkeys: `items.json`. It holds no key, no name of
 //! an account and no counter.
 
+use super::is_site_of;
 use super::remote::Stop;
 
+use crate::prompt_text::{display_rp_id, sanitize_line};
 use crate::storage::{Credential, Stamp};
 use crate::util::{atomic_write_in_dir, create_secure_dir_all, remove_interrupted_writes};
 
+use passless_core::config::SyncConfig;
 use passless_core::sync::SyncError;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -135,7 +138,7 @@ pub struct State {
     pub not_synced: usize,
 }
 
-/// Where the passkeys go. The user is told when it changes.
+/// Where the passkeys go, as the user allowed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Destination {
     pub server: String,
@@ -143,21 +146,139 @@ pub struct Destination {
     pub key: String,
     pub sites: Vec<String>,
     pub exclude: Vec<String>,
+    /// The hosts of the login provider, whose sites `*` leaves out. Up to 0.36.0 they were not saved.
+    #[serde(default)]
+    pub login: Option<Vec<String>>,
 }
 
 impl Destination {
+    /// Whether what was sent `before` is there.
+    pub fn is_at(&self, before: Option<&Self>) -> bool {
+        before.is_some_and(|before| self.server == before.server && self.key == before.key)
+    }
+
     /// Whether passkeys can go where they did not go `before`.
     pub fn is_more_than(&self, before: Option<&Self>) -> bool {
         before.is_none_or(|before| {
             self.server != before.server
                 || self.key != before.key
-                || self.sites.iter().any(|site| !before.sites.contains(site))
-                || before
-                    .exclude
-                    .iter()
-                    .any(|site| !self.exclude.contains(site))
+                || !self.new_sites(before).is_empty()
+                || !self.no_longer_left_out(before).is_empty()
         })
     }
+
+    fn names(&self, site: &str) -> bool {
+        self.sites.iter().any(|named| named == site)
+    }
+
+    fn is_all(&self) -> bool {
+        self.names(SyncConfig::ALL_SITES)
+    }
+
+    fn login(&self) -> &[String] {
+        self.login.as_deref().unwrap_or_default()
+    }
+
+    fn new_sites<'a>(&'a self, before: &Self) -> Vec<&'a String> {
+        let login = before.login.as_deref().unwrap_or(self.login());
+        let had = |site: &str| before.names(site) || (before.is_all() && !is_site_of(site, login));
+        self.sites.iter().filter(|site| !had(site)).collect()
+    }
+
+    /// Also a former login provider, which `*` leaves out no more.
+    fn no_longer_left_out<'a>(&self, before: &'a Self) -> Vec<&'a String> {
+        let both_all = self.is_all() && before.is_all();
+        let login = before.login().iter();
+        let login = login.filter(|host| both_all && !self.login().contains(host));
+        let excluded = before.exclude.iter();
+        let excluded = excluded.filter(|site| !self.exclude.contains(site));
+        login.chain(excluded).collect()
+    }
+
+    /// The hosts of the login provider first.
+    fn left_out(&self) -> Vec<&String> {
+        let login = self.login().iter();
+        let login = login.filter(|host| self.is_all() && !self.names(host));
+        login.chain(&self.exclude).collect()
+    }
+}
+
+impl std::fmt::Display for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |sites: Vec<&String>| {
+            let sites = sites.into_iter().map(|site| match site.as_str() {
+                SyncConfig::ALL_SITES => "all sites",
+                site => site,
+            });
+            sites.collect::<Vec<_>>().join(", ")
+        };
+        write!(f, "{}", list(self.sites.iter().collect()))?;
+        let left_out = self.left_out();
+        if !left_out.is_empty() {
+            write!(f, " without {}", list(left_out))?;
+        }
+        write!(f, " to {}, whose key is {}", self.server, self.key)
+    }
+}
+
+/// Title and text of the question whether passkeys may go `to`, where they did not go `before`. So many
+/// `deletions` wait for the answer.
+pub fn question(
+    to: &Destination,
+    before: Option<&Destination>,
+    deletions: usize,
+) -> (String, String) {
+    const MAX_SITES: usize = 8;
+    const MAX_BYTES: usize = 200;
+
+    let list = |what: &str, sites: Vec<&String>| {
+        let shown = sites.iter().take(MAX_SITES);
+        let shown = shown.map(|site| match site.as_str() {
+            SyncConfig::ALL_SITES => "ALL sites".to_string(),
+            site => display_rp_id(site),
+        });
+        let mut line = format!("{what}: {}", shown.collect::<Vec<_>>().join(", "));
+        if sites.len() > MAX_SITES {
+            line.push_str(&format!(" and {} more", sites.len() - MAX_SITES));
+        }
+        (!sites.is_empty()).then_some(line)
+    };
+    let is_new = |differs: fn(&Destination, &Destination) -> bool| match before {
+        Some(before) if differs(to, before) => " (NEW)",
+        _ => "",
+    };
+    let server = sanitize_line(&to.server, MAX_BYTES);
+    let key = sanitize_line(&to.key, MAX_BYTES);
+    let mut lines = vec![
+        format!("Server: {server}{}", is_new(|a, b| a.server != b.server)),
+        format!("Its key: {key}{}", is_new(|a, b| a.key != b.key)),
+    ];
+    if let Some(before) = before {
+        lines.extend(list("New sites", to.new_sites(before)));
+        lines.extend(list("No longer left out", to.no_longer_left_out(before)));
+    }
+    lines.extend(list("Sites", to.sites.iter().collect()));
+    lines.extend(list("Left out", to.left_out()));
+    let login = to.sites.iter().filter(|site| is_site_of(site, to.login()));
+    if let Some(line) = list("WARNING, your login provider", login.collect()) {
+        lines.push(format!(
+            "{line}. An agent that signs in there can act as you."
+        ));
+    }
+    if deletions > 0 {
+        lines.push(format!(
+            "Deletions that wait for your answer: {deletions}. Agents can still use these passkeys."
+        ));
+    }
+    lines.push(
+        "\nAgents there can sign in as you at these sites. If you did not change this yourself, refuse \
+         it. Until you accept, nothing is sent."
+            .to_string(),
+    );
+    (
+        "🔑 Send passkeys to this server?".to_string(),
+        lines.join("\n"),
+    )
 }
 
 impl State {
