@@ -1,22 +1,33 @@
 //! TPM portable parent management commands
 
-use passless_core::Result;
 use passless_core::config::{TpmAction, tpm_path};
+use passless_core::{BackendConfig, Result};
 
+use crate::instance_lock::InstanceLock;
 use crate::storage::tpm::portable::PortableParent;
 use crate::storage::tpm::portable::provision::{parse_hex_seed, resolve_seed};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use log::info;
 use zeroize::Zeroizing;
 
-fn resolve_path(path: Option<String>) -> PathBuf {
+pub(super) fn resolve_path(path: Option<String>) -> PathBuf {
     PathBuf::from(path.unwrap_or_else(tpm_path))
 }
 
 fn resolve_tcti(tcti: Option<String>) -> Option<String> {
     tcti.or_else(|| Some("device:/dev/tpmrm0".to_string()))
+}
+
+/// The lock of the daemon with this store. What it writes meanwhile could undo the change.
+pub(super) fn lock(storage_dir: &Path) -> Result<InstanceLock> {
+    InstanceLock::acquire(&BackendConfig::Tpm {
+        path: storage_dir.display().to_string(),
+        tcti: String::new(),
+        portable: false,
+        device_bound: false,
+    })
 }
 
 /// Dispatch TPM subcommands
@@ -145,13 +156,17 @@ fn status(path: Option<String>, tcti: Option<String>) -> Result<()> {
 fn remove(confirm: bool, path: Option<String>, tcti: Option<String>) -> Result<()> {
     if !confirm {
         return Err(passless_core::Error::Other(
-            "Removal requires --confirm flag".to_string(),
+            "All portable stores of this machine share this parent. Their passkeys open again only \
+             after the same seed is provisioned, so make sure that you have the recovery seed: the TPM \
+             cannot give it back. To remove the parent, add --confirm"
+                .to_string(),
         ));
     }
 
     let storage_dir = resolve_path(path);
     let tcti = resolve_tcti(tcti);
 
+    let _lock = lock(&storage_dir)?;
     let parent = PortableParent::new(storage_dir.clone(), tcti)?;
 
     if !parent.is_provisioned() {
@@ -175,4 +190,30 @@ fn remove(confirm: bool, path: Option<String>, tcti: Option<String>) -> Result<(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_daemon_keeps_its_store_from_being_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = || Some(dir.path().display().to_string());
+        let daemon = lock(dir.path()).unwrap();
+        let unconfirmed = remove(false, path(), None).unwrap_err().to_string();
+        assert!(unconfirmed.contains("the same seed"), "{unconfirmed}");
+        // Nothing answers there: whoever asks the TPM first gets another error.
+        let tcti = || Some("swtpm:path=/nonexistent/tpm".to_string());
+        let migrate =
+            |dry_run| super::super::tpm_migrate::migrate(None, true, dry_run, None, path(), tcti());
+        let is_refused =
+            |result: Result<()>| matches!(result, Err(passless_core::Error::AlreadyRunning { .. }));
+        assert!(is_refused(remove(true, path(), tcti())));
+        assert!(is_refused(migrate(false)));
+        assert!(!is_refused(migrate(true)));
+        drop(daemon);
+        assert!(!is_refused(remove(true, path(), tcti())));
+        assert!(!is_refused(migrate(false)));
+    }
 }

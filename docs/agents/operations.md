@@ -180,7 +180,9 @@ Disabling agent support does not delete your credentials.
   audit and delete it with `passless agent-admin credential delete <ref> --confirm`.
 - **Passkey that cannot be opened**: it is damaged, or encrypted with a key that the daemon no longer has.
   `passless agent-admin credential list` names it. Sign-ins with it fail, and the site gets no new passkey for the
-  same account. Give the daemon the key back, or delete the passkey as above.
+  same account. Give the daemon the key back, or delete the passkey as above. One made for another setup of
+  the TPM store is good, and is not deleted: see
+  [Passkeys that do not open](../TPM_PORTABLE.md#passkeys-that-do-not-open).
 
 ## Host requirements
 

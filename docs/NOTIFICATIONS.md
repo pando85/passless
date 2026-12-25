@@ -107,6 +107,9 @@ sequenceDiagram
   end
 ```
 
+If the passkey was made for another setup of the TPM store, the notification says which one instead of how
+to delete it: see [Passkeys that do not open](TPM_PORTABLE.md#passkeys-that-do-not-open).
+
 The time is `notification_timeout`, 30 seconds by default. Without a notification server, or with
 `PASSLESS_INTERACTION_MODE=automatic`, Passless answers at once. The silent questions that browsers and
 `ssh-keygen` ask before the real request show nothing and never wait.
