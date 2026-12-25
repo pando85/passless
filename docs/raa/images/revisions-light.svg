@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 536" role="img" aria-labelledby="title desc">
+  <title id="title">How raa-gateway finds the session of a request</title>
+  <desc id="desc">raa-gateway checks origin and token of a request at /mcp. If it is initialize, it is of the older revisions, and the client opens a session. If not, and neither the header nor _meta says 2026-07-28 or later, it is of the older revisions too, and Mcp-Session-Id names the session. If one of them does, header and body must say the same, or the answer is 400. Then the argument browser names the session. All three ways lead to a session: one MCP browser server and one browser.</desc>
+  <!-- Made from revisions.flow by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #16181d; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #59616e; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #ffffff; }
+    .head-note { font-size: 14px; fill: #ffffff; opacity: .75; text-anchor: end; }
+    .card { fill: #ffffff; stroke: #cfd4dc; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #7b8494; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .shell { fill: #f5f6f8; stroke: #16181d; stroke-width: 2.5; }
+    .bar { fill: #16181d; }
+    .bar-icon { fill: none; stroke: #ffffff; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #16181d; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #16181d; }
+    .origin { fill: #7b8494; }
+    .life { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .wire { fill: none; stroke: #7b8494; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #16181d; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #e6e9ee; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #d9f5e3; } .yes-t { fill: #13703a; }
+    .no { fill: #fde0dd; } .no-t { fill: #b3261e; }
+  </style>
+  <rect class="shell" x="236" y="12" width="756" height="512" rx="18"/>
+  <path class="bar" d="M236 62v-32a18 18 0 0 1 18-18h720a18 18 0 0 1 18 18v32z"/>
+  <rect class="card" x="10" y="96" width="168" height="88" rx="12"/>
+  <text class="t m" x="94" y="124.5">Request at /mcp</text>
+  <text class="s m" x="94" y="145.5">origin and token</text>
+  <text class="s m" x="94" y="166.5">are checked</text>
+  <g class="bar-icon" transform="translate(274 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="298" y="44">RAA container</text>
+  <rect class="card" x="260" y="106" width="226" height="68" rx="34"/>
+  <text class="t m" x="373" y="145.5">initialize?</text>
+  <rect class="card" x="260" y="228" width="226" height="72" rx="36"/>
+  <text class="t m" x="373" y="259">2026-07-28 or later?</text>
+  <text class="s m" x="373" y="280">in the header or _meta</text>
+  <rect class="card" x="260" y="354" width="226" height="72" rx="36"/>
+  <text class="t m" x="373" y="385">Header and body</text>
+  <text class="t m" x="373" y="406">say the same?</text>
+  <rect class="card" x="313" y="472" width="120" height="38" rx="12"/>
+  <text class="t m" x="373" y="496.5">400</text>
+  <rect class="card" x="562" y="96" width="204" height="88" rx="12"/>
+  <text class="t m" x="664" y="124.5">Older revisions</text>
+  <text class="s m" x="664" y="145.5">the client opens</text>
+  <text class="s m" x="664" y="166.5">a session</text>
+  <rect class="card" x="562" y="220" width="204" height="88" rx="12"/>
+  <text class="t m" x="664" y="248.5">Older revisions</text>
+  <text class="s m" x="664" y="269.5">Mcp-Session-Id</text>
+  <text class="s m" x="664" y="290.5">names the session</text>
+  <rect class="card" x="562" y="346" width="204" height="88" rx="12"/>
+  <text class="t m" x="664" y="374.5">2026-07-28</text>
+  <text class="s m" x="664" y="395.5">the argument 'browser'</text>
+  <text class="s m" x="664" y="416.5">names the session</text>
+  <rect class="card" x="828" y="96" width="142" height="338" rx="12"/>
+  <g class="icon" transform="translate(899 218)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-16-5h32"/></g>
+  <text class="t m" x="899" y="261">Session</text>
+  <text class="s m" x="899" y="282">one MCP</text>
+  <text class="s m" x="899" y="303">browser server,</text>
+  <text class="s m" x="899" y="324">one browser</text>
+  <path class="wire" d="M186 140L252 140"/>
+  <path class="wire" d="M245 133l7 7 -7 7"/>
+  <path class="wire" d="M494 140L554 140"/>
+  <path class="wire" d="M547 133l7 7 -7 7"/>
+  <text class="s m" x="524" y="129">yes</text>
+  <path class="wire" d="M373 182L373 220"/>
+  <path class="wire" d="M366 213l7 7 7 -7"/>
+  <text class="s" x="385" y="206">no</text>
+  <path class="wire" d="M494 264L554 264"/>
+  <path class="wire" d="M547 257l7 7 -7 7"/>
+  <text class="s m" x="524" y="253">no</text>
+  <path class="wire" d="M373 308L373 346"/>
+  <path class="wire" d="M366 339l7 7 7 -7"/>
+  <text class="s" x="385" y="332">yes</text>
+  <path class="wire" d="M494 390L554 390"/>
+  <path class="wire" d="M547 383l7 7 -7 7"/>
+  <text class="s m" x="524" y="379">yes</text>
+  <path class="wire" d="M373 434L373 464"/>
+  <path class="wire" d="M366 457l7 7 7 -7"/>
+  <text class="s" x="385" y="454">no</text>
+  <path class="wire" d="M774 140L820 140"/>
+  <path class="wire" d="M813 133l7 7 -7 7"/>
+  <path class="wire" d="M774 264L820 264"/>
+  <path class="wire" d="M813 257l7 7 -7 7"/>
+  <path class="wire" d="M774 390L820 390"/>
+  <path class="wire" d="M813 383l7 7 -7 7"/>
+</svg>

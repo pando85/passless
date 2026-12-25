@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1083" role="img" aria-labelledby="title desc">
+  <title id="title">A user sends a passkey</title>
+  <desc id="desc">The passless on a user's computer trades its refresh token at the identity provider for an access token with the scope of the sync, and seals the passkey for the daemon's key. It sends it with PUT to /sync/v1/passkeys through a proxy that lets only /sync/v1 in. raa-gateway checks the token, finds the user and the profile, theirs alone, and passes the token and the sealed passkey to the daemon. The daemon opens the seal, checks the passkey, encrypts it with the server's key, logs in to Vault with the same token and writes it there. The user's passless is told that it was created.</desc>
+  <!-- Made from sync.seq by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #eef1f5; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #a3acb9; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #12151a; }
+    .head-note { font-size: 14px; fill: #12151a; opacity: .75; text-anchor: end; }
+    .card { fill: #1b2028; stroke: #3a424e; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #8892a0; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .shell { fill: #12161c; stroke: #eef1f5; stroke-width: 2.5; }
+    .bar { fill: #eef1f5; }
+    .bar-icon { fill: none; stroke: #12151a; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #eef1f5; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #eef1f5; }
+    .origin { fill: #8892a0; }
+    .life { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .wire { fill: none; stroke: #8892a0; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #eef1f5; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #2a313c; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #143d26; } .yes-t { fill: #6fe09a; }
+    .no { fill: #4c1f1c; } .no-t { fill: #ff9c94; }
+  </style>
+  <rect class="shell" x="477.6" y="12" width="322.1" height="1023" rx="18"/>
+  <path class="bar" d="M477.6 62v-32a18 18 0 0 1 18-18h286.1a18 18 0 0 1 18 18v32z"/>
+  <path class="life" d="M926 186V1034"/>
+  <path class="life" d="M714.7 186V1034"/>
+  <path class="life" d="M562.6 186V1034"/>
+  <path class="life" d="M378.6 186V1034"/>
+  <path class="life" d="M226.6 424V1034"/>
+  <path class="life" d="M226.6 186V404"/>
+  <path class="life" d="M74 186V1034"/>
+  <rect class="card" x="5" y="80" width="138" height="106" rx="12"/>
+  <g class="icon" transform="translate(74 112)"><rect x="-15" y="-14" width="30" height="21" rx="3"/><path d="M-20 14h40"/></g>
+  <text class="t m" x="74" y="152">User's own</text>
+  <text class="t m" x="74" y="172">passless</text>
+  <rect class="card" x="157.6" y="80" width="138" height="106" rx="12"/>
+  <g class="icon" transform="translate(226.6 112)"><rect x="-17" y="-13" width="34" height="26" rx="4"/><circle cx="-7" cy="-3" r="3.5"/><path d="M-13 7c.5-4 3-5.5 6-5.500s5.5 1.5 6 5.500M5-4h7M5 3h7"/></g>
+  <text class="t m" x="226.6" y="152">Identity</text>
+  <text class="t m" x="226.6" y="172">provider</text>
+  <rect class="card" x="309.6" y="80" width="138" height="106" rx="12"/>
+  <g class="icon" transform="translate(378.6 112)"><circle cx="-12" cy="0" r="4"/><circle cx="12" cy="-10" r="4"/><circle cx="12" cy="10" r="4"/><path d="M-8 0h4c6 0 4-10 12-10M-4 0c6 0 4 10 12 10"/></g>
+  <text class="t m" x="378.6" y="152">Proxy</text>
+  <text class="s m" x="378.6" y="172">only /sync/v1</text>
+  <rect class="card" x="493.6" y="80" width="138" height="106" rx="12"/>
+  <g class="icon" transform="translate(562.6 112)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t m" x="562.6" y="162">raa-gateway</text>
+  <rect class="card" x="645.7" y="80" width="138" height="106" rx="12"/>
+  <g class="icon" transform="translate(714.7 112)"><circle cx="-11" cy="0" r="7"/><path d="M-4 0h20M9 0v7M16 0v5"/></g>
+  <text class="t m" x="714.7" y="152">passless</text>
+  <text class="t m" x="714.7" y="172">daemon</text>
+  <rect class="card" x="857" y="80" width="138" height="106" rx="12"/>
+  <g class="icon" transform="translate(926 112)"><rect x="-15" y="-15" width="30" height="27" rx="4"/><circle cx="0" cy="-1.5" r="6"/><path d="M0-7.500v-2M0 4.500v2M-6-1.500h-2M6-1.500h2M-9 12v4M9 12v4"/></g>
+  <text class="t m" x="926" y="162">Vault</text>
+  <text class="l m" x="150.3" y="218">refresh token</text>
+  <circle class="origin" cx="74" cy="230" r="3.5"/>
+  <path class="wire" d="M82 230H222.6"/>
+  <path class="wire" d="M215.6 223l7 7 -7 7"/>
+  <text class="l m" x="150.3" y="264">access token</text>
+  <text class="l m" x="150.3" y="283">with the scope</text>
+  <text class="l m" x="150.3" y="302">of the sync</text>
+  <circle class="origin" cx="226.6" cy="314" r="3.5"/>
+  <path class="wire dash" d="M218.6 314H78"/>
+  <path class="wire" d="M85 307l-7 7 7 7"/>
+  <rect class="card" x="6" y="336" width="172.1" height="53" rx="9"/>
+  <text class="l m" x="92" y="358">seal the passkey for</text>
+  <text class="l m" x="92" y="377">the daemon's key</text>
+  <text class="l m" x="226.3" y="419">PUT /sync/v1/passkeys/ID</text>
+  <circle class="origin" cx="74" cy="431" r="3.5"/>
+  <path class="wire" d="M82 431H374.6"/>
+  <path class="wire" d="M367.6 424l7 7 -7 7"/>
+  <text class="l m" x="428.1" y="465">the same,</text>
+  <text class="l m" x="428.1" y="484">HTTP or</text>
+  <text class="l m" x="428.1" y="503">HTTPS</text>
+  <circle class="origin" cx="378.6" cy="515" r="3.5"/>
+  <path class="wire" d="M386.6 515H558.6"/>
+  <path class="wire" d="M551.6 508l7 7 -7 7"/>
+  <rect class="card" x="497.6" y="537" width="197.9" height="53" rx="9"/>
+  <text class="l m" x="596.5" y="559">check the token → user</text>
+  <text class="l m" x="596.5" y="578">→ profile, theirs alone</text>
+  <text class="l m" x="638.6" y="620">token, sealed</text>
+  <text class="l m" x="638.6" y="639">passkey</text>
+  <circle class="origin" cx="562.6" cy="651" r="3.5"/>
+  <path class="wire" d="M570.6 651H710.7"/>
+  <path class="wire" d="M703.7 644l7 7 -7 7"/>
+  <rect class="card" x="657.9" y="673" width="113.5" height="72" rx="9"/>
+  <text class="l m" x="714.7" y="695">open the</text>
+  <text class="l m" x="714.7" y="714">seal, check</text>
+  <text class="l m" x="714.7" y="733">the passkey</text>
+  <rect class="card" x="657.7" y="763" width="113.9" height="72" rx="9"/>
+  <text class="l m" x="714.7" y="785">encrypt it</text>
+  <text class="l m" x="714.7" y="804">with the</text>
+  <text class="l m" x="714.7" y="823">server's key</text>
+  <text class="l m" x="862.8" y="865">login with the</text>
+  <text class="l m" x="862.8" y="884">same token,</text>
+  <text class="l m" x="862.8" y="903">then write</text>
+  <circle class="origin" cx="714.7" cy="915" r="3.5"/>
+  <path class="wire" d="M722.7 915H922"/>
+  <path class="wire" d="M915 908l7 7 -7 7"/>
+  <text class="l m" x="862.8" y="949">stored</text>
+  <circle class="origin" cx="926" cy="961" r="3.5"/>
+  <path class="wire dash" d="M918 961H718.7"/>
+  <path class="wire" d="M725.7 954l-7 7 7 7"/>
+  <text class="l m" x="638.6" y="995">created</text>
+  <circle class="origin" cx="714.7" cy="1007" r="3.5"/>
+  <path class="wire dash" d="M706.7 1007H78"/>
+  <path class="wire" d="M85 1000l-7 7 7 7"/>
+  <g class="bar-icon" transform="translate(515.6 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="539.6" y="44">RAA container</text>
+  <path class="wire" d="M14 1065h34"/>
+  <path class="wire" d="M43 1058l7 7 -7 7"/>
+  <text class="s" x="60" y="1070">request</text>
+  <path class="wire dash" d="M142 1065h34"/>
+  <path class="wire" d="M171 1058l7 7 -7 7"/>
+  <text class="s" x="188" y="1070">answer</text>
+</svg>

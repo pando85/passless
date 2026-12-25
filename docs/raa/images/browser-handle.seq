@@ -1,0 +1,34 @@
+title: An agent opens a browser and names it
+desc: The MCP client asks raa-gateway with server/discover, and learns that it speaks 2026-07-28 and older revisions
+desc: and has tools. For tools/list, the gateway starts an MCP browser server the first time since it started, reads
+desc: its tools and ends it. The list has passless_open_browser, and the tools with the argument browser. The agent
+desc: calls passless_open_browser, the gateway starts a browser server, and the agent gets the handle of the browser.
+desc: With this handle it calls browser_navigate. The gateway checks that it is this user's browser and that the tool
+desc: is allowed, and passes the call on without the argument. After 15 minutes without use the browser ends. A later
+desc: browser_click with the old handle gets a tool error: it has ended, open another one.
+
+participant A as Agent [agent]
+participant C as MCP client [client]
+box RAA container
+  participant G as raa-gateway [gateway]
+  participant W as MCP browser server [tools]
+end
+
+C->>G: server/discover
+G-->>C: 2026-07-28 and older, tools
+C->>G: tools/list
+opt the first time since the gateway started
+  G->>W: start one, read its tools, end it
+end
+G-->>C: passless_open_browser, and the tools with 'browser'
+A->>G: passless_open_browser
+G->>W: start one, initialize
+G-->>A: the handle of the browser
+A->>G: browser_navigate, browser = handle
+G->>G: is it this user's browser? Is the tool allowed?
+G->>W: browser_navigate, without 'browser'
+W-->>G: result
+G-->>A: result
+Note over G,W: idle for 15 minutes: the browser ends
+A->>G: browser_click, browser = handle
+G-->>A: tool error: it has ended, open another one

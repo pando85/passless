@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check internal markdown links in docs/ and README.md.
+# Check internal markdown links and pictures in docs/ and README.md.
 # Exits non-zero if any relative link target does not exist.
 # Usage: tools/check-doc-links.sh
 
@@ -11,8 +11,10 @@ check_file() {
     file="$1"
     dir="$(dirname "$file")"
 
-    grep -oE '\[([^]]*)\]\(([^)]*)\)' "$file" 2>/dev/null | while IFS= read -r match; do
-        target="$(echo "$match" | sed 's/.*](\(.*\))/\1/')"
+    {
+        grep -oE '\[([^]]*)\]\(([^)]*)\)' "$file" 2>/dev/null | sed 's/.*](\(.*\))/\1/'
+        grep -oE '<(img|source) [^>]*>' "$file" 2>/dev/null | sed -n 's/.* src\(set\)\{0,1\}="\([^"]*\)".*/\2/p'
+    } | while IFS= read -r target; do
 
         case "$target" in
             http://*|https://*|mailto:*) continue ;;

@@ -1,0 +1,23 @@
+title: TLS inside the cluster
+desc: An agent outside the cluster reaches the ingress or MCP gateway, always over HTTPS. From there to raa-gateway on
+desc: port 8080 the request goes over HTTP, or over HTTPS if raa-gateway has a certificate. The same holds for an
+desc: agent in a pod, which reaches raa-gateway directly. cert-manager renews the certificate in a Secret with tls.crt
+desc: and tls.key. The Secret is mounted into the pod, and raa-gateway reads the files again when they change.
+
+height 436
+
+group cluster 224 12 768 412 "Kubernetes cluster"
+card agent 10 90 124 108 agent "Agent" "outside"
+card front 250 108 160 72 - "Ingress" "or MCP gateway"
+card inside 250 218 160 72 agent "Agent" "in a pod"
+card manager 250 328 160 72 - "cert-manager"
+card secret 484 328 136 72 - "Secret" "tls.crt, tls.key"
+
+shell pod 738 44 230 360 "RAA pod"
+card gw 758 114 190 270 gateway "raa-gateway" "port 8080"
+
+arrow agent.right -> front.left "HTTPS,|always" dx=-14
+arrow front.right ==> gw.left-105 "HTTP, or HTTPS|with a certificate" dx=-8
+arrow inside.right ==> gw.left+5 "HTTP, or HTTPS|with a certificate" dx=-8
+arrow manager.right -> secret.left "renews"
+arrow secret.right -> gw.left+115 "mounted, read|again when it|changes" dx=-13

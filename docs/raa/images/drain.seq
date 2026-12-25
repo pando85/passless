@@ -1,0 +1,25 @@
+title: The old pod keeps its sessions while a new one starts
+desc: A new pod asks the old one at its start whether it can reach it, and waits 15 seconds at most for the answer.
+desc: The old pod gets SIGTERM, is not ready any more and starts to drain. A tool call with a session ID of the old
+desc: pod goes from the proxy to the new pod, as the proxy uses only pods that are ready. The new pod sends it to the
+desc: old one over port 8443, because the session ID names the owner, and the result comes back the same way. One more
+desc: session opens at the new pod, with a new browser.
+
+participant A as Agent [agent]
+participant P as Proxy [route]
+box New pod
+  participant N as raa-gateway [gateway]
+end
+box Old pod
+  participant O as raa-gateway | has the session [gateway]
+end
+
+N->>O: at its start:|can I reach you?
+Note over N: waits for the answer, 15 seconds at most
+Note over O: SIGTERM: not ready any more, starts to drain
+A->>P: tool call, session ID|of the old pod
+P->>N: only pods that are ready
+N->>O: port 8443, the owner is in the session ID
+O-->>A: result, the same way back
+A->>P: initialize, for one more session
+P->>N: opens here, with a new browser

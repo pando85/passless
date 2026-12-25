@@ -1,0 +1,29 @@
+title: A user sends a passkey
+desc: The passless on a user's computer trades its refresh token at the identity provider for an access token with the
+desc: scope of the sync, and seals the passkey for the daemon's key. It sends it with PUT to /sync/v1/passkeys through
+desc: a proxy that lets only /sync/v1 in. raa-gateway checks the token, finds the user and the profile, theirs alone,
+desc: and passes the token and the sealed passkey to the daemon. The daemon opens the seal, checks the passkey,
+desc: encrypts it with the server's key, logs in to Vault with the same token and writes it there. The user's passless
+desc: is told that it was created.
+
+participant P as User's own passless [computer]
+participant I as Identity provider [id]
+participant X as Proxy | only /sync/v1 [route]
+box RAA container
+  participant G as raa-gateway [gateway]
+  participant D as passless daemon [key]
+end
+participant V as Vault [vault]
+
+P->>I: refresh token
+I-->>P: access token with the scope of the sync
+P->>P: seal the passkey for the daemon's key
+P->>X: PUT /sync/v1/passkeys/ID
+X->>G: the same, HTTP or HTTPS
+G->>G: check the token → user → profile, theirs alone
+G->>D: token, sealed passkey
+D->>D: open the seal, check the passkey
+D->>D: encrypt it with the server's key
+D->>V: login with the same token, then write
+V-->>D: stored
+D-->>P: created

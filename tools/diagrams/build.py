@@ -42,6 +42,7 @@ STYLE = """
     .origin { fill: WIRE; }
     .life { fill: none; stroke: LINE; stroke-width: 2; }
     .wire { fill: none; stroke: WIRE; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: INK; stroke-width: 3.5; }
     .dash { stroke-dasharray: 5 6; }
     .note { fill: NOTE; }
     .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
@@ -55,7 +56,11 @@ ICONS = {
              '<circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/>'
              '<circle class="dot" cx="5.5" cy="3.5" r="2.3"/>',
     "browser": '<rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-16-5h32"/>',
+    "client": '<rect x="-16" y="-13" width="32" height="26" rx="6"/><path d="M-8-4h16M-8 4h9"/>',
+    "cluster": '<path d="M0-16l14 8v16l-14 8-14-8v-16zM-14-8l14 8 14-8M0 0v16"/>',
     "computer": '<rect x="-15" y="-14" width="30" height="21" rx="3"/><path d="M-20 14h40"/>',
+    "git": '<circle cx="-8" cy="-11" r="4"/><circle cx="-8" cy="11" r="4"/><circle cx="9" cy="-5" r="4"/>'
+           '<path d="M-8-7v14M9-1c0 6-8 5-14 9"/>',
     "gateway": '<path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/>',
     "id": '<rect x="-17" y="-13" width="34" height="26" rx="4"/><circle cx="-7" cy="-3" r="3.5"/>'
           '<path d="M-13 7c.5-4 3-5.5 6-5.500s5.5 1.5 6 5.500M5-4h7M5 3h7"/>',
@@ -66,6 +71,7 @@ ICONS = {
              '<path d="M-8 0h4c6 0 4-10 12-10M-4 0c6 0 4 10 12 10"/>',
     "site": '<circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/>',
     "tools": '<rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-9-5l5 5-5 5M1 6h8"/>',
+    "volume": '<ellipse cx="0" cy="-10" rx="13" ry="5"/><path d="M-13-10v20c0 3 6 5 13 5s13-2 13-5v-20M-13 0c0 3 6 5 13 5s13-2 13-5"/>',
     "vault": '<rect x="-15" y="-15" width="30" height="27" rx="4"/><circle cx="0" cy="-1.5" r="6"/>'
              '<path d="M0-7.500v-2M0 4.500v2M-6-1.500h-2M6-1.500h2M-9 12v4M9 12v4"/>',
 }
@@ -119,6 +125,14 @@ def wrap(text, font, room):
             break
         best = lines
     return best
+
+
+def least_width(text, font, lines):
+    """The narrowest room in which text takes at most so many lines."""
+    room = max(width(word, font) for word in re.split(r"[ |]", text))
+    while len(wrap(text, font, room)) > max(lines, text.count("|") + 1):
+        room += 4
+    return room
 
 
 def num(value):
@@ -256,6 +270,17 @@ class Sequence(Picture):
             else:
                 yield step
 
+    def blocks(self, steps):
+        for step in steps:
+            if step[0] == "block":
+                yield step
+                for _, inner in step[2]:
+                    yield from self.blocks(inner)
+
+    @staticmethod
+    def columns(step):
+        return step[1:2] if step[0] == "self" else step[1:3]
+
     def place(self, steps):
         """Choose the columns: wide enough for the heads, the rest of the room where the labels need it."""
         count = len(self.order)
@@ -263,20 +288,35 @@ class Sequence(Picture):
         inside = [0 if a == b else self.PAD * ((a is not None) + (b is not None)) for a, b in between]
         left = 5 + (self.PAD if self.box(0) is not None else 0)
         right = 5 + (self.PAD if self.box(count - 1) is not None else 0)
-        room = WIDTH - left - right - sum(inside) - self.GAP * (count - 1)
-        self.w = w = min(176, int(room / count))
-        least = [w + self.GAP + extra for extra in inside]
-        want = list(least)
-        for step in self.flat(steps):
-            if step[0] == "message" and abs(step[1] - step[2]) == 1:
-                i = min(step[1], step[2])
-                border = w / 2 + self.PAD if between[i][0] != between[i][1] else 0
-                want[i] = max(want[i], min(width(step[4], "l") + 40 + border, 330))
-            elif step[0] == "self":
-                half = min(width(step[2], "l"), 220) / 2 + 28
-                for i in (step[1] - 1, step[1]):
-                    if 0 <= i < count - 1:
-                        want[i] = max(want[i], half)
+        # Labels between neighbours take two lines at most. Make the heads narrower for that, and if they get too narrow,
+        # let the labels have three lines.
+        room = WIDTH - left - right
+        widest = min(176 if count > 3 else 212, int((room - sum(inside) - self.GAP * (count - 1)) / count))
+        for lines, w in [(2, w) for w in range(widest, 127, -2)] + [(3, w) for w in range(widest, 99, -2)]:
+            least = [w + self.GAP + extra for extra in inside]
+            want = list(least)
+            for step in self.flat(steps):
+                if step[0] == "message" and abs(step[1] - step[2]) == 1:
+                    i = min(step[1], step[2])
+                    beside = 24 + inside[i] / self.PAD * (w / 2 + self.PAD)
+                    least[i] = max(least[i], least_width(step[4], "l", lines) + beside)
+                    want[i] = max(want[i], least[i], min(width(step[4], "l"), 350) + beside)
+                elif step[0] == "self":
+                    half = least_width(step[2], "l", 2) / 2 + 30
+                    for i in (step[1] - 1, step[1]):
+                        if 0 <= i < count - 1:
+                            want[i] = max(want[i], half)
+            for _, kind, sections in self.blocks(steps):
+                columns = {i for step in self.flat([("block", kind, sections)]) for i in self.columns(step)}
+                i = min(columns)
+                if max(columns) == i + 1 and self.box(i) == self.box(i + 1) is not None:
+                    label = max(width(text, "s") for text, _ in sections) + width("repeat", "chip") + 60
+                    least[i] = max(least[i], label + 20 - 2 * self.PAD - w)
+            if sum(least) <= room - w:
+                break
+        else:
+            raise Problem("the labels between neighbours are too long")
+        self.w = w
         room = WIDTH - left - right - w
         spare, more = room - sum(least), sum(want) - sum(least)
         if more > spare:
@@ -288,14 +328,18 @@ class Sequence(Picture):
             self.x.append(self.x[-1] + gap)
 
         top = self.TOP + (68 if self.boxes else 0)
-        titles = [wrap(self.names[name], "t", w - 14) for name in self.order]
+        titles = []
+        for name in self.order:
+            title, _, sub = self.names[name].partition(" | ")
+            titles.append([(line, "t") for line in wrap(title, "t", w - 14)]
+                          + [(line, "s") for line in wrap(sub, "s", w - 14) if line])
         height = 66 + 20 * max(len(lines) for lines in titles)
         for name, x, lines in zip(self.order, self.x, titles):
             self.rect("card", x - w / 2, top, w, height)
             self.icon(self.icons[name], x, top + 32)
             y = top + 72 + 10 * (max(len(other) for other in titles) - len(lines))
-            for line in lines:
-                self.text(x, y, line, "t m")
+            for line, font in lines:
+                self.text(x, y, line, font + " m")
                 y += 20
         self.y = self.start = top + height
 
@@ -361,7 +405,7 @@ class Sequence(Picture):
     def limits(self, column):
         """How far a card on a lifeline may reach: not to the next lifeline, and not over a border."""
         x = self.x[column]
-        lines = [(other, 14) for other in self.x if other != x] + [(border, 12) for border in self.borders]
+        lines = [(other, 14) for other in self.x if other != x] + [(border, 20) for border in self.borders]
         left = max([6] + [line + room for line, room in lines if line < x])
         right = min([WIDTH - 6] + [line - room for line, room in lines if line > x])
         return left, right
@@ -406,6 +450,10 @@ class Sequence(Picture):
         self.y += h + 6
         return middle - w / 2, middle + w / 2
 
+    @staticmethod
+    def label_width(label, tone):
+        return width(label, "chip") + 24 if tone else width(label, "s")
+
     def draw_block(self, kind, sections):
         """A frame around steps that are optional (opt), of which one happens (alt), or that repeat (loop)."""
         self.y += 18
@@ -417,30 +465,52 @@ class Sequence(Picture):
             inner = self.draw(steps)
             reach = [min(reach[0], inner[0]), max(reach[1], inner[1])]
             self.y += 14
-        columns = [i for step in self.flat([("block", kind, sections)])
-                   for i in (step[1:3] if step[0] != "self" else step[1:2])]
+        columns = [i for step in self.flat([("block", kind, sections)]) for i in self.columns(step)]
         x0, x1 = max(reach[0] - 18, 3), min(reach[1] + 18, WIDTH - 3)
         labels = []
         for y, label, chip in rows:
             tone = re.search(r" \{(yes|no)\}$", label)
             label = label[:tone.start()] if tone else label
             labels.append((y, label, chip, tone[1] if tone else ""))
-            x1 = max(x1, x0 + 12 + width(chip, "chip") + 20 + 10 + width(label, "s") + 14)
+        long = max(width(chip, "chip") + 30 + self.label_width(label, tone) for _, label, chip, tone in labels)
         boxes = {self.box(i) for i in columns}
         if len(boxes) == 1 and boxes != {None}:
-            left, right = self.borders[2 * min(boxes)], self.borders[2 * min(boxes) + 1]
-            x0, x1 = max(x0, left + 9), min(x1, right - 9)
-        elif x1 > WIDTH - 3:
-            x0, x1 = x0 - (x1 - WIDTH + 3), WIDTH - 3
+            left, right = self.borders[2 * min(boxes)] + 10, self.borders[2 * min(boxes) + 1] - 10
+        else:
+            left, right = 3, WIDTH - 3
+        # No border goes through a label: move the frame to the left a little, or write the labels behind the border.
+        indent = 12
+        for border in self.borders:
+            if x0 + indent - 6 < border < x0 + indent + long + 8:
+                moved = border - 10 - long - indent
+                if moved > max([left - 1] + [x + 12 for x in self.x if x < x0]):
+                    x0 = moved
+                else:
+                    indent = border + 14 - x0
+        x1 = max(x1, x0 + indent + long + 14)
+        if x1 > right:
+            x0, x1 = x0 - (x1 - right), right
+        x0 = max(x0, left)
+        for border in self.borders:
+            if abs(x1 - border) < 10:
+                x1 = border - 10
+            if abs(x0 - border) < 10:
+                x0 = border + 10
         for y, label, chip, tone in labels:
             if y > top:
                 self.path("life", f"M{num(x0)} {num(y)}H{num(x1)}", "lines")
             w = width(chip, "chip") + 20
-            self.rect(tone or "note", x0 + 12, y + 11, w, 24, 12)
-            self.text(x0 + 12 + w / 2, y + 28, chip, "chip" + (f" {tone}-t" if tone else ""))
-            end = x0 + 12 + w + 10 + width(label, "s")
-            self.text(x0 + 12 + w + 10, y + 28, label, "s")
-            self.cut(x0 + 12, end, y + 9, y + 36)
+            start = x0 + indent
+            self.rect("note", start, y + 11, w, 24, 12)
+            self.text(start + w / 2, y + 28, chip, "chip")
+            self.cut(start, start + w + 10 + self.label_width(label, tone), y + 9, y + 36)
+            start += w + 10
+            end = start + self.label_width(label, tone)
+            if tone:
+                self.rect(tone, start, y + 11, end - start, 24, 12)
+                self.text((start + end) / 2, y + 28, label, f"chip {tone}-t")
+            else:
+                self.text(start, y + 28, label, "s")
             if end > x1 - 8:
                 raise Problem(f"no room for {label!r}")
         self.rect("opt" if kind == "opt" else "group", x0, top, x1 - x0, self.y - top, 12, "lines")
@@ -490,7 +560,7 @@ class Flow(Picture):
                 elif word in ("shell", "group"):
                     name, x, y, w, h, title, *note = shlex.split(rest)
                     self.container(word, name, *map(float, (x, y, w, h)), title, *note)
-                elif word in ("card", "optional"):
+                elif word in ("card", "optional", "question"):
                     name, x, y, w, h, icon, title, *sub = shlex.split(rest)
                     self.card(word, name, *map(float, (x, y, w, h)), icon, title, *sub)
                 elif word == "arrow":
@@ -514,13 +584,14 @@ class Flow(Picture):
         self.cards[name] = (x, y, w, h, kind)
 
     def card(self, kind, name, x, y, w, h, icon, title, sub=""):
-        self.rect("card" if kind == "card" else "opt", x, y, w, h)
+        self.rect("opt" if kind == "optional" else "card", x, y, w, h, h / 2 if kind == "question" else 12)
         self.cards[name] = (x, y, w, h, kind)
         lines = [(line, "t") for line in title.split("|")] + [(line, "s") for line in sub.split("|") if line]
         tall = h >= 100 and icon != "-"
         if tall:
-            self.icon(icon, x + w / 2, y + 34)
-            top, height = y + 56, h - 56
+            first = y + (h - 44 - 21 * len(lines)) / 2
+            self.icon(icon, x + w / 2, first + 17)
+            top, height = first + 44, 21 * len(lines)
         else:
             if icon != "-":
                 self.icon(icon, x + 34, y + h / 2)
@@ -573,10 +644,11 @@ class Flow(Picture):
             d += (f"L{num(x - 12 * sign(x - px))} {num(y - 12 * sign(y - py))}"
                   f"Q{num(x)} {num(y)} {num(x + 12 * sign(nx - x))} {num(y + 12 * sign(ny - y))}")
         d += f"L{num(last[0])} {num(last[1])}"
-        if kind not in ("->", "-->", "<->", "<-->"):
+        if kind not in ("->", "-->", "==>", "<->", "<-->"):
             raise Problem(f"no arrow {kind!r}")
-        self.path("wire dash" if "--" in kind else "wire", d)
-        self.head(*last, -bx, -by)
+        css = "wire strong" if kind == "==>" else "wire"
+        self.path("wire dash" if "--" in kind else css, d)
+        self.head(*last, -bx, -by, css)
         if kind.startswith("<"):
             self.head(*points[0], -ax, -ay)
         pairs = list(zip(points, points[1:]))
@@ -605,7 +677,7 @@ class Flow(Picture):
             if x0 < 0 or x1 > WIDTH:
                 raise Problem(f"the label {lines} leaves the picture")
             for name, (x, y, w, h, kind) in self.cards.items():
-                if kind in ("card", "optional"):
+                if kind not in ("shell", "group"):
                     hit = x0 < x + w + 2 and x1 > x - 2 and y0 < y + h and y1 > y
                 else:
                     hit = y0 < y + h and y1 > y and any(x0 < line < x1 for line in (x, x + w))

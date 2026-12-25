@@ -1,0 +1,39 @@
+title: A sign-in with a passkey
+desc: The agent clicks Sign in with a tool call. raa-gateway checks the token, the session, and that the tool is on
+desc: the allowlist, and passes the call to the MCP server, whose browser clicks at the website. The website answers
+desc: with a challenge and asks for a passkey. The browser gives origin, site and challenge to the passless daemon,
+desc: which checks the session, the origin and the rule for this site. Either there is no rule or it does not allow
+desc: the sign-in: the daemon writes policy.deny to its audit and refuses. Or it is allowed: the daemon writes
+desc: policy.allow to the audit on disk, opens the passkey, stores the next counter, signs, and writes
+desc: operation.terminal. The signature goes to the website, and the browser is signed in with a session cookie. The
+desc: agent gets the page as text, after raa-gateway has written the request to its own audit.
+
+participant A as Agent [agent]
+box RAA container
+  participant G as raa-gateway [gateway]
+  participant B as MCP server, browser [browser]
+  participant D as passless daemon [key]
+end
+participant S as Website [site]
+
+A->>G: tool call: click "Sign in"
+G->>G: token, session, tool on the allowlist?
+G->>B: the call
+B->>S: click
+S-->>B: challenge, asks for a passkey
+B->>D: origin, site and challenge
+D->>D: session, origin, rule for this site?
+alt no rule, or it does not allow it {no}
+  D->>D: audit: policy.deny
+  D-->>B: refused
+else allowed {yes}
+  D->>D: audit: policy.allow, on disk
+  D->>D: open the passkey, store the next counter
+  D->>D: sign, audit: operation.terminal
+  D-->>B: signature
+  B->>S: signature
+  S-->>B: signed in, session cookie
+end
+B-->>G: the page as text
+G->>G: audit: request
+G-->>A: tool result

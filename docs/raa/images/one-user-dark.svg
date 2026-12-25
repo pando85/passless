@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 400" role="img" aria-labelledby="title desc">
+  <title id="title">One user, one container</title>
+  <desc id="desc">On your server, Caddy listens on ports 80 and 443. An agent reaches it over HTTPS with a static token, and Caddy passes the request over HTTP to the RAA container on port 8080. The container keeps its data on the volume /data, and opens websites over HTTPS. Only with the pass backend, it also talks to a git remote over SSH.</desc>
+  <!-- Made from one-user.flow by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #eef1f5; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #a3acb9; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #12151a; }
+    .head-note { font-size: 14px; fill: #12151a; opacity: .75; text-anchor: end; }
+    .card { fill: #1b2028; stroke: #3a424e; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #8892a0; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .shell { fill: #12161c; stroke: #eef1f5; stroke-width: 2.5; }
+    .bar { fill: #eef1f5; }
+    .bar-icon { fill: none; stroke: #12151a; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #eef1f5; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #eef1f5; }
+    .origin { fill: #8892a0; }
+    .life { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .wire { fill: none; stroke: #8892a0; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #eef1f5; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #2a313c; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #143d26; } .yes-t { fill: #6fe09a; }
+    .no { fill: #4c1f1c; } .no-t { fill: #ff9c94; }
+  </style>
+  <rect class="group" x="236" y="12" width="530" height="346" rx="18"/>
+  <rect class="shell" x="494" y="40" width="248" height="160" rx="18"/>
+  <path class="bar" d="M494 90v-32a18 18 0 0 1 18-18h212a18 18 0 0 1 18 18v32z"/>
+  <text class="t" x="256" y="42">Your server</text>
+  <rect class="card" x="10" y="92" width="118" height="104" rx="12"/>
+  <g class="icon" transform="translate(69 128.5)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t m" x="69" y="171.5">Agent</text>
+  <rect class="card" x="262" y="108" width="140" height="72" rx="12"/>
+  <text class="t m" x="332" y="139">Caddy</text>
+  <text class="s m" x="332" y="160">ports 80, 443</text>
+  <g class="bar-icon" transform="translate(532 65)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="556" y="72">RAA container</text>
+  <rect class="card" x="514" y="108" width="208" height="72" rx="12"/>
+  <g class="icon" transform="translate(548 144)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t" x="578" y="139">raa-gateway</text>
+  <text class="s" x="578" y="160">port 8080</text>
+  <rect class="card" x="530" y="268" width="148" height="66" rx="12"/>
+  <g class="icon" transform="translate(564 301)"><ellipse cx="0" cy="-10" rx="13" ry="5"/><path d="M-13-10v20c0 3 6 5 13 5s13-2 13-5v-20M-13 0c0 3 6 5 13 5s13-2 13-5"/></g>
+  <text class="t" x="594" y="296">Volume</text>
+  <text class="s" x="594" y="317">/data</text>
+  <rect class="card" x="868" y="92" width="124" height="104" rx="12"/>
+  <g class="icon" transform="translate(930 128.5)"><circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/></g>
+  <text class="t m" x="930" y="171.5">Websites</text>
+  <rect class="opt" x="848" y="265" width="144" height="72" rx="12"/>
+  <g class="icon" transform="translate(882 301)"><circle cx="-8" cy="-11" r="4"/><circle cx="-8" cy="11" r="4"/><circle cx="9" cy="-5" r="4"/><path d="M-8-7v14M9-1c0 6-8 5-14 9"/></g>
+  <text class="t" x="912" y="296">Git</text>
+  <text class="t" x="912" y="317">remote</text>
+  <path class="wire" d="M136 144L254 144"/>
+  <path class="wire" d="M247 137l7 7 -7 7"/>
+  <text class="s m" x="182" y="115">HTTPS,</text>
+  <text class="s m" x="182" y="133">static token</text>
+  <path class="wire" d="M410 144L506 144"/>
+  <path class="wire" d="M499 137l7 7 -7 7"/>
+  <text class="s m" x="449" y="133">HTTP</text>
+  <path class="wire" d="M604 208L604 260"/>
+  <path class="wire" d="M597 253l7 7 7 -7"/>
+  <path class="wire" d="M750 144L860 144"/>
+  <path class="wire" d="M853 137l7 7 -7 7"/>
+  <text class="s m" x="817" y="133">HTTPS</text>
+  <path class="wire dash" d="M704 208L704 289Q704 301 716 301L840 301"/>
+  <path class="wire" d="M833 294l7 7 -7 7"/>
+  <text class="s m" x="802" y="290">SSH</text>
+  <path class="wire dash" d="M14 384h34"/>
+  <text class="s" x="58" y="389">only with pass</text>
+</svg>

@@ -1,0 +1,31 @@
+title: How raa-gateway finds the session of a request
+desc: raa-gateway checks origin and token of a request at /mcp. If it is initialize, it is of the older revisions, and
+desc: the client opens a session. If not, and neither the header nor _meta says 2026-07-28 or later, it is of the
+desc: older revisions too, and Mcp-Session-Id names the session. If one of them does, header and body must say the
+desc: same, or the answer is 400. Then the argument browser names the session. All three ways lead to a session: one
+desc: MCP browser server and one browser.
+
+height 536
+
+card request 10 96 168 88 - "Request at /mcp" "origin and token|are checked"
+
+shell gw 236 12 756 512 "RAA container"
+question initialize 260 106 226 68 - "initialize?"
+question new 260 228 226 72 - "2026-07-28 or later?" "in the header or _meta"
+question same 260 354 226 72 - "Header and body|say the same?"
+card refused 313 472 120 38 - "400"
+card opens 562 96 204 88 - "Older revisions" "the client opens|a session"
+card header 562 220 204 88 - "Older revisions" "Mcp-Session-Id|names the session"
+card argument 562 346 204 88 - "2026-07-28" "the argument 'browser'|names the session"
+card session 828 96 142 338 browser "Session" "one MCP|browser server,|one browser"
+
+arrow request.right -> initialize.left
+arrow initialize.right -> opens.left "yes"
+arrow initialize.bottom -> new.top "no"
+arrow new.right -> header.left "no"
+arrow new.bottom -> same.top "yes"
+arrow same.right -> argument.left "yes"
+arrow same.bottom -> refused.top "no"
+arrow opens.right -> session.left-125
+arrow header.right -> session.left-1
+arrow argument.right -> session.left+125

@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 584" role="img" aria-labelledby="title desc">
+  <title id="title">Several users in Kubernetes</title>
+  <desc id="desc">Agents of several users log in at the identity provider and reach the MCP gateway in the cluster over HTTPS. It passes their requests to the RAA pod, over HTTP to /mcp. The pod gets the public keys of the identity provider, opens websites over HTTPS, and reaches Vault in the cluster over HTTPS with the user's token. Optional parts: users' computers come over HTTPS through an ingress that is only for the sync, and that passes on /sync/v1 over HTTP. Prometheus reads /metrics on port 9090.</desc>
+  <!-- Made from several-users.flow by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #16181d; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #59616e; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #ffffff; }
+    .head-note { font-size: 14px; fill: #ffffff; opacity: .75; text-anchor: end; }
+    .card { fill: #ffffff; stroke: #cfd4dc; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #7b8494; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .shell { fill: #f5f6f8; stroke: #16181d; stroke-width: 2.5; }
+    .bar { fill: #16181d; }
+    .bar-icon { fill: none; stroke: #ffffff; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #16181d; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #16181d; }
+    .origin { fill: #7b8494; }
+    .life { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .wire { fill: none; stroke: #7b8494; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #16181d; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #e6e9ee; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #d9f5e3; } .yes-t { fill: #13703a; }
+    .no { fill: #fde0dd; } .no-t { fill: #b3261e; }
+  </style>
+  <rect class="group" x="280" y="8" width="526" height="564" rx="18"/>
+  <rect class="shell" x="544" y="28" width="238" height="380" rx="18"/>
+  <path class="bar" d="M544 78v-32a18 18 0 0 1 18-18h202a18 18 0 0 1 18 18v32z"/>
+  <text class="t" x="300" y="38">Kubernetes cluster</text>
+  <rect class="card" x="10" y="96" width="192" height="72" rx="12"/>
+  <g class="icon" transform="translate(44 132)"><rect x="-17" y="-13" width="34" height="26" rx="4"/><circle cx="-7" cy="-3" r="3.5"/><path d="M-13 7c.5-4 3-5.5 6-5.500s5.5 1.5 6 5.500M5-4h7M5 3h7"/></g>
+  <text class="t" x="74" y="127">Identity</text>
+  <text class="t" x="74" y="148">provider</text>
+  <rect class="card" x="10" y="216" width="192" height="72" rx="12"/>
+  <g class="icon" transform="translate(44 252)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t" x="74" y="247">Agents</text>
+  <text class="s" x="74" y="268">of several users</text>
+  <rect class="opt" x="10" y="318" width="192" height="72" rx="12"/>
+  <g class="icon" transform="translate(44 354)"><rect x="-15" y="-14" width="30" height="21" rx="3"/><path d="M-20 14h40"/></g>
+  <text class="t" x="74" y="349">Users'</text>
+  <text class="t" x="74" y="370">computers</text>
+  <rect class="card" x="304" y="216" width="142" height="72" rx="12"/>
+  <text class="t m" x="375" y="257.5">MCP gateway</text>
+  <rect class="opt" x="304" y="318" width="142" height="72" rx="12"/>
+  <text class="t m" x="375" y="349">Ingress</text>
+  <text class="s m" x="375" y="370">only for the sync</text>
+  <g class="bar-icon" transform="translate(582 53)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="606" y="60">RAA pod</text>
+  <rect class="card" x="564" y="98" width="198" height="68" rx="12"/>
+  <g class="icon" transform="translate(598 132)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t" x="628" y="127">raa-gateway</text>
+  <text class="s" x="628" y="148">port 8080</text>
+  <rect class="card" x="564" y="218" width="198" height="68" rx="12"/>
+  <g class="icon" transform="translate(598 252)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-16-5h32"/></g>
+  <text class="t" x="628" y="257.5">Browsers</text>
+  <rect class="card" x="564" y="320" width="198" height="68" rx="12"/>
+  <g class="icon" transform="translate(598 354)"><circle cx="-11" cy="0" r="7"/><path d="M-4 0h20M9 0v7M16 0v5"/></g>
+  <text class="t" x="628" y="349">passless</text>
+  <text class="t" x="628" y="370">daemon</text>
+  <rect class="opt" x="500" y="476" width="136" height="72" rx="12"/>
+  <text class="t m" x="568" y="517.5">Prometheus</text>
+  <rect class="card" x="654" y="476" width="128" height="72" rx="12"/>
+  <g class="icon" transform="translate(688 512)"><rect x="-15" y="-15" width="30" height="27" rx="4"/><circle cx="0" cy="-1.5" r="6"/><path d="M0-7.500v-2M0 4.500v2M-6-1.500h-2M6-1.500h2M-9 12v4M9 12v4"/></g>
+  <text class="t" x="718" y="517.5">Vault</text>
+  <rect class="card" x="868" y="200" width="124" height="104" rx="12"/>
+  <g class="icon" transform="translate(930 236.5)"><circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/></g>
+  <text class="t m" x="930" y="279.5">Websites</text>
+  <path class="wire" d="M106 208L106 176"/>
+  <path class="wire" d="M99 183l7 -7 7 7"/>
+  <text class="s" x="118" y="197">login</text>
+  <path class="wire" d="M210 252L296 252"/>
+  <path class="wire" d="M289 245l7 7 -7 7"/>
+  <text class="s m" x="241" y="241">HTTPS</text>
+  <path class="wire dash" d="M210 354L296 354"/>
+  <path class="wire" d="M289 347l7 7 -7 7"/>
+  <text class="s m" x="241" y="343">HTTPS</text>
+  <path class="wire" d="M210 132L536 132"/>
+  <path class="wire" d="M529 125l7 7 -7 7"/>
+  <text class="s m" x="373" y="121">public keys</text>
+  <path class="wire" d="M454 252L536 252"/>
+  <path class="wire" d="M529 245l7 7 -7 7"/>
+  <text class="s m" x="495" y="223">HTTP</text>
+  <text class="s m" x="495" y="241">/mcp</text>
+  <path class="wire dash" d="M454 354L536 354"/>
+  <path class="wire" d="M529 347l7 7 -7 7"/>
+  <text class="s m" x="495" y="325">HTTP</text>
+  <text class="s m" x="495" y="343">/sync/v1</text>
+  <path class="wire dash" d="M568 468L568 416"/>
+  <path class="wire" d="M561 423l7 -7 7 7"/>
+  <text class="s e" x="556" y="438">port 9090</text>
+  <text class="s e" x="556" y="456">/metrics</text>
+  <path class="wire" d="M718 416L718 468"/>
+  <path class="wire" d="M711 461l7 7 7 -7"/>
+  <text class="s e" x="706" y="438">HTTPS,</text>
+  <text class="s e" x="706" y="456">user's token</text>
+  <path class="wire" d="M790 252L860 252"/>
+  <path class="wire" d="M853 245l7 7 -7 7"/>
+  <text class="s m" x="836" y="241">HTTPS</text>
+  <path class="wire dash" d="M14 562h34"/>
+  <text class="s" x="58" y="567">optional</text>
+</svg>

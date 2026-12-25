@@ -22,6 +22,7 @@
     .origin { fill: #8892a0; }
     .life { fill: none; stroke: #3a424e; stroke-width: 2; }
     .wire { fill: none; stroke: #8892a0; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #eef1f5; stroke-width: 3.5; }
     .dash { stroke-dasharray: 5 6; }
     .note { fill: #2a313c; }
     .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
@@ -47,8 +48,8 @@
   <g class="icon" transform="translate(472 490)"><circle cx="-11" cy="0" r="7"/><path d="M-4 0h20M9 0v7M16 0v5"/></g>
   <text class="t" x="502" y="495.5">passless daemon</text>
   <rect class="card" x="10" y="62" width="124" height="112" rx="12"/>
-  <g class="icon" transform="translate(72 96)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
-  <text class="t m" x="72" y="151.5">Agent</text>
+  <g class="icon" transform="translate(72 102.5)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t m" x="72" y="145.5">Agent</text>
   <rect class="card" x="200" y="82" width="144" height="72" rx="12"/>
   <text class="t m" x="272" y="113">MCP gateway</text>
   <text class="s m" x="272" y="134">or TLS proxy</text>
@@ -61,11 +62,11 @@
   <text class="t" x="74" y="485">Identity</text>
   <text class="t" x="74" y="506">provider</text>
   <rect class="opt" x="868" y="182" width="124" height="104" rx="12"/>
-  <g class="icon" transform="translate(930 216)"><path d="M-11-15h14l8 8v22h-22zM3-15v8h8M-5 0h10M-5 7h10"/></g>
-  <text class="t m" x="930" y="267.5">Firecrawl</text>
+  <g class="icon" transform="translate(930 218.5)"><path d="M-11-15h14l8 8v22h-22zM3-15v8h8M-5 0h10M-5 7h10"/></g>
+  <text class="t m" x="930" y="261.5">Firecrawl</text>
   <rect class="card" x="868" y="326" width="124" height="104" rx="12"/>
-  <g class="icon" transform="translate(930 360)"><circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/></g>
-  <text class="t m" x="930" y="411.5">Website</text>
+  <g class="icon" transform="translate(930 362.5)"><circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/></g>
+  <text class="t m" x="930" y="405.5">Website</text>
   <rect class="opt" x="868" y="454" width="124" height="72" rx="12"/>
   <g class="icon" transform="translate(902 490)"><rect x="-15" y="-15" width="30" height="27" rx="4"/><circle cx="0" cy="-1.5" r="6"/><path d="M0-7.500v-2M0 4.500v2M-6-1.500h-2M6-1.500h2M-9 12v4M9 12v4"/></g>
   <text class="t" x="932" y="495.5">Vault</text>
