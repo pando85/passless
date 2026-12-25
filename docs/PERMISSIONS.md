@@ -77,6 +77,23 @@ ls -l /dev/uhid
 test -r /dev/uhid && test -w /dev/uhid && echo "access ok"
 ```
 
+### Start the Service
+
+Both AUR packages and `make install` install the group, the udev rule, the module configuration and the
+`passless.service` **systemd user unit**. You still add your account to the group and start the service yourself:
+
+```bash
+systemctl --user enable --now passless.service
+
+# If it does not stay running:
+systemctl --user status passless.service
+journalctl --user -u passless.service -n 50
+```
+
+Use `systemctl --user` without `sudo`: Passless runs as your user, not as a system-wide root service. The unit is
+optional, you can also start `passless` by hand. Before the first start, the storage backend must be ready
+([below](#optional-backend-specific-access)).
+
 ## Daemon vs Client Access
 
 Passless daemon access to `/dev/uhid` is not the same as client access to the virtual FIDO HID
@@ -409,6 +426,8 @@ Error: another Passless instance is already using backend state:
 
 Passless enforces single-instance ownership per backend state directory. A second daemon targeting
 the same state is rejected immediately to prevent concurrent read/modify/write corruption.
+Client commands (`passless client ...`, `passless config print`) do not take this lock and work while
+the authenticator runs.
 
 ### Multiple instances or stale lock files
 
