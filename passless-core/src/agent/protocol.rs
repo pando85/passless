@@ -718,8 +718,11 @@ pub enum PrincipalRequest {
 pub enum SignInState {
     /// The session did not send `AwaitSignIn` for this site.
     NotAwaited,
-    /// The site has not asked for a passkey since, or its result was given already.
+    /// The daemon began no ceremony for exactly this RP ID since, or gave its result already. The page may
+    /// have asked nevertheless: a repeated request does not count, nor one refused before its ceremony.
     NoRequest,
+    /// As `NoRequest`, but there was a ceremony for another RP ID ([`SignInStatus::asked_site`]).
+    OtherSite,
     InProgress,
     /// A person has to approve it.
     WaitingForApproval,
@@ -740,6 +743,9 @@ pub struct SignInStatus {
     /// Why it was refused or failed, as in the audit log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// With `OtherSite`: the RP ID that was asked for, if it is a domain above or below `rp_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_site: Option<String>,
 }
 
 /// Whether a profile may sign in at a site.
@@ -3795,9 +3801,11 @@ mod tests {
             rp_id: "example.org".into(),
             state: SignInState::PolicyDenied,
             reason: Some("headless".into()),
+            asked_site: None,
         });
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains(r#""state":"policy_denied""#), "{json}");
+        assert!(!json.contains("asked_site"), "{json}");
         let decoded: PrincipalResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, response);
     }

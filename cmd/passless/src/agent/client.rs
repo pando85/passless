@@ -89,7 +89,12 @@ impl fmt::Display for ClientError {
                 write!(f, "role mismatch: expected {:?}, got {:?}", expected, got)
             }
             Self::SeqMismatch { expected, got } => {
-                write!(f, "seq mismatch: expected {}, got {}", expected, got)
+                write!(f, "seq mismatch: expected {}, got {}", expected, got)?;
+                // The daemon answers so when it cannot read a request.
+                if *got == 0 {
+                    f.write_str(" (is the daemon older than this program? Restart passless after an upgrade)")?;
+                }
+                Ok(())
             }
             Self::VersionMismatch(e) => write!(f, "version mismatch: {}", e),
             Self::UnsafePath { detail } => write!(f, "unsafe path: {}", detail),

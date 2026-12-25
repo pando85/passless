@@ -47,23 +47,25 @@ pub fn is_allowed(request: &PrincipalRequest) -> bool {
     )
 }
 
-/// How long a sign-in may take.
+/// How long a sign-in may take. A final result is given once, so the answer has to come before the client gives
+/// up: many MCP clients do so after 60 seconds (the default of the TypeScript SDK). What comes later is for the
+/// next call.
 #[derive(Clone, Copy)]
 struct Limits {
     /// To load the page.
     open: Duration,
     /// Until the page asks for a passkey, once it is loaded.
     begin: Duration,
-    /// Until there is a result, once the page is loaded.
-    end: Duration,
+    /// For the whole call.
+    total: Duration,
     /// Between two questions to the daemon.
     poll: Duration,
 }
 
 const LIMITS: Limits = Limits {
-    open: Duration::from_secs(60),
+    open: Duration::from_secs(35),
     begin: Duration::from_secs(10),
-    end: Duration::from_secs(30),
+    total: Duration::from_secs(45),
     poll: Duration::from_millis(500),
 };
 
@@ -109,12 +111,12 @@ impl SiteTools {
             json!({
                 "name": SIGN_IN,
                 "description": "Sign in at a site with a passkey, or learn why it failed. It opens the page in the \
-                    browser and waits until the site asked for a passkey. If the site has a sign-in button, press it \
+                    browser and waits for the site's passkey request. If the site has a sign-in button, press it \
                     with the browser tools, then call this again with open = false for the result.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "site": { "type": "string", "maxLength": 253, "description": "The site's domain, such as example.com" },
+                        "site": { "type": "string", "maxLength": 253, "description": "The domain that the passkey is for, such as example.com. It is often the one without www: passless_list_sites has the names with a rule" },
                         "url": { "type": "string", "maxLength": MAX_URL_BYTES, "description": "Its sign-in page: https, on the site or a subdomain. Default: https://<site>/" },
                         "open": { "type": "boolean", "default": true, "description": "false: open nothing, only wait for the result of a sign-in that you started on the page after a call with open = true" },
                     },
@@ -164,11 +166,16 @@ impl SiteTools {
                 ));
             }
         };
+        let start = Instant::now();
         let rp_id = || call.site.clone();
         if call.open {
             let refused = self.ask_state(PrincipalRequest::AwaitSignIn { rp_id: rp_id() })?;
             if refused.state != SignInState::NoRequest {
-                return Ok(sign_in_answer(&call.site, refused.state, refused.reason));
+                let mut answer = sign_in_answer(&call.site, &refused);
+                if refused.state == SignInState::PolicyDenied {
+                    answer["message"] = json!(REFUSED_NAME);
+                }
+                return Ok(answer);
             }
             let (tool, arguments) = match self.server {
                 McpAdapterKind::Playwright => {
@@ -180,28 +187,32 @@ impl SiteTools {
             if !server.call(tool, arguments, self.limits.open) {
                 // The page may have asked for a passkey nevertheless.
                 let status = self.ask_state(PrincipalRequest::SignInResult { rp_id: rp_id() })?;
+                let mut answer = sign_in_answer(&call.site, &status);
                 if status.state == SignInState::NoRequest {
-                    let reason = Some("navigation_failed".to_string());
-                    return Ok(sign_in_answer(&call.site, SignInState::Failed, reason));
+                    answer["state"] = json!("failed");
+                    answer["reason"] = json!("navigation_failed");
+                    answer["message"] = json!(NOT_LOADED);
                 }
-                return Ok(sign_in_answer(&call.site, status.state, status.reason));
+                return Ok(answer);
             }
         }
-        let start = Instant::now();
+        let loaded = Instant::now();
         loop {
             let status = self.ask_state(PrincipalRequest::SignInResult { rp_id: rp_id() })?;
-            let limit = match status.state {
-                SignInState::NoRequest => self.limits.begin,
-                SignInState::InProgress | SignInState::WaitingForApproval => self.limits.end,
+            let waits = match status.state {
+                SignInState::NoRequest | SignInState::OtherSite => {
+                    loaded.elapsed() < self.limits.begin
+                }
+                SignInState::InProgress | SignInState::WaitingForApproval => true,
                 SignInState::NotAwaited if !call.open => {
                     return Err(bad_request(format!(
                         "call {SIGN_IN} with open = true for this site first: only a sign-in after that counts"
                     )));
                 }
-                state => return Ok(sign_in_answer(&call.site, state, status.reason)),
+                _ => false,
             };
-            if start.elapsed() >= limit {
-                return Ok(sign_in_answer(&call.site, status.state, None));
+            if !waits || start.elapsed() >= self.limits.total {
+                return Ok(sign_in_answer(&call.site, &status));
             }
             std::thread::sleep(self.limits.poll);
         }
@@ -265,40 +276,76 @@ fn parse_sign_in(arguments: &Value) -> Result<SignInCall, ProtocolError> {
     Ok(SignInCall { site, url, open })
 }
 
-/// `reason` is a name from the audit log.
-fn sign_in_answer(site: &str, state: SignInState, reason: Option<String>) -> Value {
-    let (state, message) = match state {
+/// The rules refused the name itself: the agent may have taken the wrong one.
+const REFUSED_NAME: &str = "The rules refuse a sign-in for exactly this name, so the page was not opened. If \
+    passless_list_sites has the site under another name, for example without www, call this again with that name. \
+    Otherwise do not try again: tell the user the site and the reason.";
+
+const NOT_LOADED: &str = "The page did not load, or not in time. Look at it (a snapshot). If it is there, go on with \
+    it and call this again with open = false; if not, check the url.";
+
+fn sign_in_answer(site: &str, status: &SignInStatus) -> Value {
+    let (state, message) = match status.state {
         SignInState::PasskeyUsed => (
             "passkey_used",
             "The passkey was used at the site. The site may still refuse the sign-in: look at the page (a snapshot) \
-             to see whether you are signed in.",
+             to see whether you are signed in."
+                .to_string(),
         ),
         SignInState::PolicyDenied => (
             "policy_denied",
-            "The rules or a person refused the sign-in. Do not try again: tell the user the site and the reason.",
+            "The rules or a person refused the sign-in. Do not try again: tell the user the site and the reason."
+                .to_string(),
         ),
         SignInState::Failed => (
             "failed",
-            "The sign-in did not work. The reason says why. Look at the page (a snapshot) before you try again.",
+            "The sign-in did not work. The reason says why. Look at the page (a snapshot) before you try again."
+                .to_string(),
         ),
         SignInState::WaitingForApproval => (
             "waiting_for_approval",
             "A person has to approve this sign-in. Tell them, leave the page open, and call this again with \
-             open = false.",
+             open = false."
+                .to_string(),
         ),
         SignInState::InProgress => (
             "in_progress",
-            "The sign-in goes on. Call this again with open = false.",
+            "The sign-in goes on. Call this again with open = false.".to_string(),
         ),
+        SignInState::OtherSite => {
+            let (asked, next) = match &status.asked_site {
+                Some(asked) => (
+                    asked.as_str(),
+                    format!("call this again with site = {asked}"),
+                ),
+                None => (
+                    "another domain",
+                    "and you want to sign in where the page is now, call this again with that domain as site"
+                        .to_string(),
+                ),
+            };
+            let message = format!(
+                "The passkey request was for {asked}, not for {site}. You may be signed in with it already: look at the \
+                 page (a snapshot). If not, {next}."
+            );
+            ("other_site", message)
+        }
         SignInState::NoRequest | SignInState::NotAwaited => (
             "no_passkey_request",
-            "The site did not ask for a passkey. You may be signed in already: look at the page (a snapshot). If not, \
-             press its sign-in button with the browser tools and call this again with open = false.",
+            format!(
+                "No passkey request for exactly {site} was seen. You may be signed in already: look at the page (a \
+                 snapshot). If not, press its sign-in button with the browser tools and call this again with \
+                 open = false."
+            ),
         ),
     };
     let mut answer = json!({ "site": site, "state": state, "message": message });
-    if let Some(reason) = reason {
+    // A name from the audit log.
+    if let Some(reason) = &status.reason {
         answer["reason"] = json!(reason);
+    }
+    if let Some(asked) = &status.asked_site {
+        answer["asked_site"] = json!(asked);
     }
     answer
 }
@@ -365,7 +412,7 @@ mod tests {
             let limits = Limits {
                 open: Duration::ZERO,
                 begin: Duration::from_millis(40),
-                end: Duration::from_millis(80),
+                total: Duration::from_millis(80),
                 poll: Duration::from_millis(5),
             };
             SiteTools {
@@ -380,6 +427,7 @@ mod tests {
             rp_id: "a.test".to_string(),
             state,
             reason: reason.map(ToOwned::to_owned),
+            asked_site: None,
         }))
     }
 
@@ -512,7 +560,68 @@ mod tests {
         let answer = answer.unwrap();
         assert_eq!(answer["state"], "policy_denied");
         assert_eq!(answer["reason"], "action_not_allowed");
+        // The name may be the wrong one, unless a request was refused.
+        let message = |answer: &Value| answer["message"].as_str().unwrap().to_string();
+        assert!(message(&answer).contains("without www"), "{answer}");
         assert!(server.calls().is_empty());
+        let refused = status(SignInState::PolicyDenied, Some("escalation_denied"));
+        let script = Script::new([status(SignInState::NoRequest, None), refused]);
+        let answer = sign_in(&script, &server, json!({ "site": "a.test" })).unwrap();
+        assert_eq!(answer["state"], "policy_denied");
+        assert!(!message(&answer).contains("another name"), "{answer}");
+    }
+
+    #[test]
+    fn a_request_for_another_domain_is_told_with_the_next_step() {
+        let answer = |asked: Option<&str>| {
+            let other = Ok(PrincipalResponse::SignIn(SignInStatus {
+                rp_id: "www.a.test".to_string(),
+                state: SignInState::OtherSite,
+                reason: None,
+                asked_site: asked.map(ToOwned::to_owned),
+            }));
+            let script = Script::new([status(SignInState::NoRequest, None), other]);
+            sign_in(&script, &Server::new(true), json!({ "site": "www.a.test" })).unwrap()
+        };
+        let related = answer(Some("a.test"));
+        assert_eq!(related["state"], "other_site");
+        assert_eq!(related["asked_site"], "a.test");
+        let message = related["message"].as_str().unwrap();
+        assert!(
+            message.contains("for a.test, not for www.a.test"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("If not, call this again with site = a.test."),
+            "{message}"
+        );
+        let unrelated = answer(None);
+        assert_eq!(unrelated["state"], "other_site");
+        assert_eq!(unrelated.get("asked_site"), None);
+        let message = unrelated["message"].as_str().unwrap();
+        assert!(message.contains("for another domain"), "{message}");
+    }
+
+    /// A result is given once, so it must not go to a client that gave up.
+    #[test]
+    fn a_call_ends_before_a_client_gives_up() {
+        assert!(LIMITS.open + LIMITS.begin <= LIMITS.total);
+        assert!(LIMITS.total <= Duration::from_secs(45));
+
+        // The time to load the page counts.
+        struct Slow;
+        impl CallsServer for Slow {
+            fn call(&self, _tool: &str, _arguments: Value, timeout: Duration) -> bool {
+                std::thread::sleep(timeout);
+                true
+            }
+        }
+        let script = Script::states(&[SignInState::NoRequest, SignInState::InProgress]);
+        let mut tools = script.tools(McpAdapterKind::Playwright);
+        tools.limits.open = tools.limits.total;
+        let answer = tools.call(SIGN_IN, &json!({ "site": "a.test" }), &Slow);
+        assert!(answer.unwrap().contains("in_progress"));
+        assert_eq!(script.asked(), ["await a.test", "result a.test"]);
     }
 
     #[test]

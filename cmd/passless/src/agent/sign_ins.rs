@@ -9,9 +9,13 @@
 //!   origin. The sign path begins a [`Ceremony`] here only after it checked that;
 //! - that began after the agent said so.
 //!
-//! A page of another site changes nothing here: it cannot replace the result, nor push it out, since
-//! only the sites that the agent named are kept. The newest ceremony decides, and each is reported
-//! once. A duplicate that gets the outcome of an earlier request does not count.
+//! A page of another site cannot replace the result, nor push it out, since only the sites that the agent
+//! named are kept. The newest ceremony decides, and each is reported once. A duplicate that gets the outcome
+//! of an earlier request does not count.
+//!
+//! Only when there is no result does a ceremony for another RP ID matter: the agent may have named
+//! `www.example.org` where the page asks for `example.org`. It learns that there was one, but not what became of
+//! it ([`SignIns::other_site`]).
 //!
 //! It is held in memory, and forgotten when the principal session ends.
 
@@ -78,6 +82,18 @@ struct Awaited {
     since: u64,
     /// The newest one and its number, until it was reported.
     newest: Option<(u64, Progress)>,
+    /// Whether one for another RP ID began, and that RP ID if it is related.
+    other: Option<Option<String>>,
+}
+
+/// Whether one is a domain above the other. Such a name is safe to pass on: a page of a stranger cannot
+/// choose it.
+fn related(a: &str, b: &str) -> bool {
+    let below = |sub: &str, domain: &str| {
+        let rest = sub.strip_suffix(domain);
+        rest.is_some_and(|rest| rest.ends_with('.'))
+    };
+    below(a, b) || below(b, a)
 }
 
 #[derive(Default)]
@@ -125,6 +141,7 @@ impl SignIns {
         let awaited = Awaited {
             since,
             newest: None,
+            other: None,
         };
         sites.insert(rp_id.to_string(), awaited);
     }
@@ -140,16 +157,30 @@ impl SignIns {
         if progress.is_final() {
             awaited.newest = None;
             awaited.since = number;
+            awaited.other = None;
         }
         Some(Some(progress))
+    }
+
+    /// Whether `session` had a ceremony for another RP ID while it waited for this site, since the last result
+    /// for it: `Some` with that RP ID if one is a domain above the other, else with `None`.
+    pub fn other_site(&self, session: &PrincipalSessionId, rp_id: &str) -> Option<Option<String>> {
+        self.lock().awaited(session, rp_id)?.other.clone()
     }
 
     /// A ceremony of `session` for `rp_id` begins. `None` when nobody waits for it.
     pub fn begin(self: &Arc<Self>, session: &PrincipalSessionId, rp_id: &str) -> Option<Ceremony> {
         let mut entries = self.lock();
         let number = entries.number();
-        entries.awaited(session, rp_id)?;
-        Some(Ceremony {
+        let sites = entries.sites.get_mut(session)?;
+        for (site, awaited) in sites.iter_mut().filter(|(site, _)| *site != rp_id) {
+            if related(site, rp_id) {
+                awaited.other = Some(Some(rp_id.to_string()));
+            } else if awaited.other.is_none() {
+                awaited.other = Some(None);
+            }
+        }
+        sites.contains_key(rp_id).then(|| Ceremony {
             sign_ins: self.clone(),
             session: session.clone(),
             rp_id: rp_id.to_string(),
@@ -227,6 +258,38 @@ mod tests {
         sign_ins.session_ended(&session);
         assert_eq!(sign_ins.take(&session, SITE), None);
         assert!(sign_ins.lock().sites.is_empty());
+    }
+
+    #[test]
+    fn a_ceremony_for_another_rp_id_is_noted_and_named_only_if_related() {
+        let (sign_ins, session) = sign_ins();
+        let other = || sign_ins.other_site(&session, "www.rp.test");
+        let begin = |rp_id: &str| assert!(sign_ins.begin(&session, rp_id).is_none(), "{rp_id}");
+        begin(SITE);
+        assert_eq!(other(), None, "nobody waits");
+        sign_ins.await_from_now(&session, "www.rp.test");
+        assert_eq!(other(), None, "it was earlier");
+        assert!(sign_ins.begin(&PrincipalSessionId::new(), SITE).is_none());
+        assert_eq!(other(), None, "it is of another session");
+        for unrelated in ["evil.test", "xwww.rp.test", "p.test", "login.rp.test"] {
+            begin(unrelated);
+            assert_eq!(other(), Some(None), "{unrelated}");
+        }
+        for name in [SITE, "a.www.rp.test"] {
+            begin(name);
+            assert_eq!(other(), Some(Some(name.to_string())));
+        }
+        begin("evil.test");
+        assert_eq!(other(), Some(Some("a.www.rp.test".to_string())));
+
+        // It is no result, and hides none.
+        assert_eq!(sign_ins.take(&session, "www.rp.test"), Some(None));
+        let own = sign_ins.begin(&session, "www.rp.test").unwrap();
+        own.set(Progress::PasskeyUsed);
+        begin(SITE);
+        let used = Some(Some(Progress::PasskeyUsed));
+        assert_eq!(sign_ins.take(&session, "www.rp.test"), used);
+        assert_eq!(other(), None);
     }
 
     #[test]

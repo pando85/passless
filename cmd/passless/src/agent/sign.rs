@@ -6077,6 +6077,9 @@ pub(crate) mod tests {
                 };
                 assert!(handler.sign(&ctx, &request).is_err(), "{origin} {rp_id}");
                 assert_eq!(result(), Some(None), "{origin} {rp_id} {top_origin:?}");
+                // Only its own passkey is a request for another site.
+                let other = f.sign_ins.other_site(&owner, "example.com");
+                assert_eq!(other, (rp_id == "other.test").then_some(None));
             }
             let subdomain = SignAssertionRequest {
                 origin: "https://login.example.com".to_string(),

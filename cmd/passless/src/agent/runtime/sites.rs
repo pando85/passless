@@ -139,7 +139,17 @@ impl AgentRuntime {
         let rp_id = valid_rp_id(rp_id)?;
         let (state, reason) = match self.sign_ins.take(session, &rp_id) {
             None => (SignInState::NotAwaited, None),
-            Some(None) => (SignInState::NoRequest, None),
+            Some(None) => match self.sign_ins.other_site(session, &rp_id) {
+                None => (SignInState::NoRequest, None),
+                Some(asked_site) => {
+                    return Ok(PrincipalResponse::SignIn(SignInStatus {
+                        rp_id,
+                        state: SignInState::OtherSite,
+                        reason: None,
+                        asked_site,
+                    }));
+                }
+            },
             Some(Some(progress)) => progress.state(),
         };
         Ok(status(rp_id, state, reason))
@@ -167,6 +177,7 @@ fn status(
         rp_id,
         state,
         reason: reason.and_then(|reason| reason.as_str().map(ToOwned::to_owned)),
+        asked_site: None,
     })
 }
 

@@ -98,5 +98,11 @@ for (const kind of ['playwright', 'chrome-devtools']) {
     const foreign = await evaluate(`async () => JSON.stringify(await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: 'rp-a.test', timeout: 5000 } }).then(() => ({ ok: true }), e => ({ ok: false, name: e.name })))`);
     assert.equal(foreign.ok, false, JSON.stringify(foreign));
     assert.equal((await signIn({ site: 'rp-a.test', open: false })).state, 'no_passkey_request');
+
+    // It asks for its own: the agent learns that, but no result and no name.
+    const own = await evaluate(`async () => JSON.stringify(await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: 'rp-b.test', timeout: 5000 } }).then(() => ({ ok: true }), e => ({ ok: false, name: e.name })))`);
+    assert.equal(own.ok, false, JSON.stringify(own));
+    const other = await signIn({ site: 'rp-a.test', open: false });
+    assert.deepEqual([other.state, other.reason, other.asked_site], ['other_site', undefined, undefined], JSON.stringify(other));
   });
 }

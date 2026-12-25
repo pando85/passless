@@ -566,7 +566,9 @@ the wrapper relays:
     appends its tool to `result.tools` (later pages are untouched, so pagination still works);
   - a client `tools/call` whose `params.name` is `passless_request_access`: answered by the wrapper
     with the client's own `id`, never forwarded.
-- The wrapper never originates requests to either side, so request IDs cannot collide.
+- For this tool the wrapper never originates requests to either side, so request IDs cannot collide.
+  Later, `passless_sign_in` (`--with-site-tools`) got requests of its own to the server, to open a
+  page. Their IDs have 128 random bits, and the wrapper keeps their answers, except one over 4 MiB.
   `notifications/tools/list_changed` passes through; the client's re-list gets the tool again.
 - A line that does not parse as JSON is forwarded unchanged. A line over 4 MiB is forwarded
   unchanged and never inspected.
