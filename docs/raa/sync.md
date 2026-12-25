@@ -316,7 +316,11 @@ new ones.
 | A recording of the traffic behind the proxy, if that is plain HTTP, and later the server's encryption key, even a retired one | Open every passkey in it. Replace them at the sites | |
 | The proxy, during your **first** login | Give you a false key, and read what you send | Do so if you compare the fingerprint |
 | Control of an agent | What its rules allow | Reach the sync, which has no tool and needs another token |
-| A program that runs as you on your computer | Turn the sync to a server of their own, and get each passkey as you use it, **even if your GPG key is on a smartcard that needs a touch** | Do it unseen: passless tells you about a new server, a new key or a longer list, unless the program replaces passless itself |
+| A program that runs as you on your computer | Read a store that is not encrypted. Change the configuration and the files of the sync, and so send your passkeys to a server of their own, **also without a question or a notification**. With a GPG key on a smartcard that needs a touch, get each passkey as you use it | |
+
+**Against a program that runs as you,** it helps to run what you do not trust as another user, as for
+[agents](../agents/isolated.md). A smartcard that needs a touch limits such a program to the passkeys that you use while it
+runs. Disk encryption does not help: while you are logged in, your programs can read your files.
 
 **Never send the passkey of your login provider.** An agent that can sign in there can get any token of yours. `sites = ["*"]`
 leaves out the hosts of the issuer and of the login page, and the domains above them: with `idp.example.com`, also `example.com`. To

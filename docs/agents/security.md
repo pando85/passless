@@ -106,8 +106,8 @@ A policy reload that changes anything revokes every session.
 ## Audit
 
 The audit record is written and fsynced before any credential use. See [Audit](audit.md). It never
-holds private keys, PINs, bearers, cookies or raw signatures. The hash chain detects accidental and
-non-root edits; host root can rewrite local history.
+holds private keys, PINs, bearers, cookies or raw signatures. The hash chain shows damage and careless
+edits. It has no key: root, and any program that runs as the daemon's user, can rewrite local history.
 
 ## The agent skill
 
