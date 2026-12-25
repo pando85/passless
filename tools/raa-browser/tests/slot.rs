@@ -1008,6 +1008,14 @@ fn nothing_of_a_session_is_left_for_the_next_one() {
 #[test]
 #[ignore = "needs bubblewrap"]
 fn a_program_has_only_what_it_was_given() {
+    // What starts the container leaves a descriptor open.
+    let null = fs::File::open("/dev/null").unwrap();
+    // SAFETY: a plain call; the descriptor is new.
+    let _left = unsafe {
+        let fd = libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 100);
+        assert!(fd >= 100);
+        OwnedFd::from_raw_fd(fd)
+    };
     let (_dir, _daemon, container, link) = slot();
     let mut server = link.start(Part::Server, "inspect");
     let mut browser = link.start(Part::Browser, "inspect");

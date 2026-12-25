@@ -43,6 +43,7 @@ fn log(text: impl std::fmt::Display) {
 }
 
 pub fn run(socket: &Path) -> Result<(), String> {
+    close_inherited().map_err(|e| format!("cannot close what it inherited: {e}"))?;
     let limits = container::check()?;
     // Before anything that may take long: a signal that comes meanwhile waits here.
     let signals = Signals::new().map_err(|e| format!("cannot receive signals: {e}"))?;
@@ -111,6 +112,25 @@ pub fn run(socket: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
+}
+
+/// Close all but the standard descriptors. Whatever starts the container can leave others open by mistake,
+/// and every program of a session would have them.
+fn close_inherited() -> io::Result<()> {
+    let mut fds: Vec<RawFd> = Vec::new();
+    for entry in fs::read_dir("/proc/self/fd")? {
+        fds.extend(
+            entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<RawFd>().ok()),
+        );
+    }
+    for fd in fds.into_iter().filter(|fd| *fd > libc::STDERR_FILENO) {
+        // SAFETY: nothing in this process owns one yet. That of the directory is closed already.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
 }
 
 fn set_limits(volumes: &Volumes) -> io::Result<()> {
