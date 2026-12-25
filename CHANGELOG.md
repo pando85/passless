@@ -23,6 +23,15 @@ Nothing in your configuration has to change, except in these cases:
 
 The upgrade to 0.36.0 itself still ends the sessions of the Helm chart, as every upgrade did until now.
 
+### Security
+
+These affect 0.35.1 and earlier. No way is known to read a private key or to sign in without a rule.
+
+- End sessions that stop together all at once. Before, their browsers were closed one after the other, which took seconds for each that did not react. Until its turn came, an agent could go on using its browser and signing in where its rules allowed it. Since 0.18.0, and since 0.14.0 for expired sessions of different profiles (#810) ([65f989d](https://github.com/pando85/passless/commit/65f989d4d08929c0bfc8c70825d038c2eef492c3))
+- Limit the size of browser messages in `browser-control`. A web page or an agent could make the daemon use so much memory that the system ended it. Since 0.14.0, only with `browser_cdp_expose = "pipe"`, so not in the RAA image or the Helm chart (#810) ([65f989d](https://github.com/pando85/passless/commit/65f989d4d08929c0bfc8c70825d038c2eef492c3))
+- `browser-control` could, in rare cases, pass on an event of a protected page that its filter had not checked. Found by reading the code, never seen with a real browser. Since 0.22.0 (#810) ([65f989d](https://github.com/pando85/passless/commit/65f989d4d08929c0bfc8c70825d038c2eef492c3))
+- Limit what a browser's profile may take. A website could fill the volume that all browsers share, so that other browsers did not start or ended. In RAA, one user with several sessions can still fill it for a moment (#830) ([d13cddc](https://github.com/pando85/passless/commit/d13cddcc2f23e4a6783aad73f46957d9649bb554))
+
 ### Added
 
 - Run several pods for the same users with the Helm chart: `peers.enabled` and `replicaCount`. A pod that is replaced lets its sessions finish while the others take the new ones, and one that is lost takes only its own sessions with it. With `peers`, updates cut no session in use with a single pod too. It needs users of an identity provider, passkeys in Vault and a certificate for the pods. Go from one pod to several in two upgrades: first `peers` with one pod, then more replicas. Without `peers`, nothing changes. See [High availability](https://github.com/pando85/passless/blob/v0.36.0/docs/raa/high-availability.md) (#832)

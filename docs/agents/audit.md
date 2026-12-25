@@ -211,10 +211,10 @@ may hold cookies and session state.
 
 ## Limits
 
-The local hash chain is not an external trust anchor: owner-only permissions and chaining detect
-accidental damage and non-root edits, but host root can rewrite local history, and a deleted rotated
-file cannot be reconstructed. A WebAuthn audit shows authentication, not what the agent did inside the
-site afterwards.
+The local hash chain is not an external trust anchor. Other users cannot write the files, and the chain
+shows damage and careless edits, but root, and any program that runs as the daemon's user, can rewrite
+local history. A deleted rotated file cannot be reconstructed. A WebAuthn audit shows authentication, not
+what the agent did inside the site afterwards.
 
 ## What to look for
 

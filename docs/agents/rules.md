@@ -19,7 +19,8 @@ register = "deny"
 | `allow` | The daemon signs with no human step, once its other checks pass (origin, session, budget, audit). |
 | `request` | The request waits for you. A desktop notification asks, and your answer decides. |
 
-The agent cannot choose, widen or skip a rule. Only you, by editing the config file, can. There is no
+No request of the agent can choose, widen or skip a rule. That takes an edit of the config file, which an
+agent that [runs as your Unix user](containment.md#same-user-and-different-user) can make too. There is no
 human user presence or verification in an agent ceremony: `allow` supplies it from the validated
 session, and the audit records the source as `agent`.
 

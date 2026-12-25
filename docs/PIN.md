@@ -23,8 +23,8 @@ way on purpose, use it only for this moment.
   and against programs that can reach the security key but not your files.
 - It does **not encrypt** your passkeys. The storage backend protects them: GPG for `pass`, the TPM for
   `tpm`, and file permissions for `local`, which can also [encrypt its files](ENCRYPTED_LOCAL_STORE.md).
-- It does not help against somebody who can use your account. Who can write your files can also
-  [remove the PIN](#forgotten-or-blocked-pin).
+- It does not help against somebody who can use your account, nor against a program that runs as you. Who can
+  write your files can also [remove the PIN](#forgotten-or-blocked-pin).
 - [Agents](agents/README.md) don't use it. Their own rules say what they may do.
 
 ## When it is asked for
