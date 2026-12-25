@@ -355,6 +355,7 @@ mod tests {
     fn browser(slot: &Arc<Slot>, events: Receiver<SlotEvent>) -> SlotBrowser {
         SlotBrowser {
             slot: slot.clone(),
+            number: None,
             events,
             sign_socket: None,
             ended: None,
