@@ -3657,49 +3657,6 @@ mod pin_state_tests {
         assert_eq!(options(&mut restarted), (false, true));
     }
 
-    #[cfg(feature = "tpm")]
-    struct Swtpm {
-        process: std::process::Child,
-        _state: tempfile::TempDir,
-    }
-
-    #[cfg(feature = "tpm")]
-    impl Swtpm {
-        /// On a free port, with the control channel on the next one.
-        fn start() -> (Self, u16) {
-            let bind = |port: u16| std::net::TcpListener::bind(("127.0.0.1", port));
-            let port = loop {
-                let free = bind(0).unwrap();
-                let port = free.local_addr().unwrap().port();
-                if port.checked_add(1).is_some_and(|next| bind(next).is_ok()) {
-                    break port;
-                }
-            };
-            let state = tempfile::tempdir().unwrap();
-            let process = std::process::Command::new("swtpm")
-                .args(["socket", "--tpm2", "--tpmstate"])
-                .arg(format!("dir={}", state.path().display()))
-                .args(["--server", &format!("type=tcp,port={port}")])
-                .args(["--ctrl", &format!("type=tcp,port={}", port + 1)])
-                .args(["--flags", "not-need-init,startup-clear"])
-                .spawn()
-                .expect("spawn swtpm");
-            let swtpm = Self {
-                process,
-                _state: state,
-            };
-            (swtpm, port)
-        }
-    }
-
-    #[cfg(feature = "tpm")]
-    impl Drop for Swtpm {
-        fn drop(&mut self) {
-            let _ = self.process.kill();
-            let _ = self.process.wait();
-        }
-    }
-
     const RP_ID: &str = "example.com";
 
     fn cbor_request(code: u8, params: Vec<(i64, ciborium::Value)>) -> Vec<u8> {
@@ -4636,9 +4593,10 @@ mod pin_state_tests {
     fn a_blocked_tpm_pin_can_be_removed() {
         use crate::pin_storage::TpmPinStorage;
         use crate::storage::TpmStorageAdapter;
+        use crate::swtpm::Swtpm;
 
-        let (_swtpm, port) = Swtpm::start();
-        let tcti = || Some(format!("swtpm:host=127.0.0.1,port={port}"));
+        let swtpm = Swtpm::new();
+        let tcti = || Some(swtpm.tcti());
         let dir = tempfile::Builder::new()
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()
@@ -4660,14 +4618,10 @@ mod pin_state_tests {
     #[test]
     fn the_tpm_state_is_followed_and_reset() {
         use crate::pin_storage::TpmPinStorage;
+        use crate::swtpm::Swtpm;
 
-        let (_swtpm, server) = Swtpm::start();
-        let storage_in = |dir: &Path| {
-            TpmPinStorage::new(
-                dir.to_path_buf(),
-                Some(format!("swtpm:host=127.0.0.1,port={server}")),
-            )
-        };
+        let swtpm = Swtpm::new();
+        let storage_in = |dir: &Path| TpmPinStorage::new(dir.to_path_buf(), Some(swtpm.tcti()));
         let private_dir = || {
             tempfile::Builder::new()
                 .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
