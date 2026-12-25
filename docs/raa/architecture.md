@@ -7,6 +7,10 @@ gets a passkey, and signs in only where the [rules](../agents/rules.md) of its u
 This page explains the parts, how they work together, and where the data is. It needs no knowledge of the code.
 To set RAA up, start with the [overview of the guides](README.md). RAA is **experimental**.
 
+**How to read the pictures:** the box with the black header is RAA itself. In a picture of parts, everything dashed is
+optional. In a picture of steps, time goes from top to bottom, a dashed arrow is an answer, and a dashed frame has steps that
+happen only in the case it names.
+
 - [The parts](#the-parts)
 - [A login, and the way of the token](#a-login-and-the-way-of-the-token)
 - [Logins without an MCP gateway](#logins-without-an-mcp-gateway)
@@ -24,40 +28,15 @@ To set RAA up, start with the [overview of the guides](README.md). RAA is **expe
 
 ## The parts
 
-The diagram shows everything that can take part. Look at the box in the middle: the gateway, the daemon and the
-browsers are processes of one container, and that container is the trust boundary. Dashed lines are for optional parts.
+The diagram shows everything that can take part. Look at the box with the black header: the gateway, the daemon and the
+browsers are processes of one container, and that container is the trust boundary. Dashed parts are optional.
 
-```mermaid
-%%{init: {"flowchart": {"rankSpacing": 35, "nodeSpacing": 40}}}%%
-flowchart TB
-    agent["Agent"]
-    pc["User's own passless"]
-    front["MCP gateway or TLS proxy"]
-    subgraph raa["RAA container"]
-        gw["raa-gateway :8080"]
-        mcp["MCP browser server"]
-        daemon["passless daemon"]
-        browser["Chromium"]
-    end
-    idp["Identity provider"]
-    fc["Firecrawl"]
-    vault[("Vault")]
-    site["Website"]
-
-    agent -->|"HTTPS, token"| front
-    agent -.->|"login"| idp
-    pc -.->|"HTTPS, sealed passkeys"| front
-    front -->|"HTTP, token"| gw
-    idp -.->|"public keys, HTTPS"| gw
-    gw -->|"stdio"| mcp
-    gw -->|"Unix socket"| daemon
-    mcp -->|"DevTools"| browser
-    daemon <-->|"passkey requests"| browser
-    mcp -.->|"cookies"| fc
-    daemon -.->|"HTTPS"| vault
-    browser -->|"HTTPS"| site
-    fc -.->|"HTTPS"| site
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/parts-dark.svg">
+    <img src="images/parts-light.svg" alt="The parts and their connections. An agent sends HTTPS requests with a token to an MCP gateway or TLS proxy, which passes them over HTTP to raa-gateway, port 8080, in the RAA container, the trust boundary. In the container, raa-gateway talks to the MCP browser server over stdio and to the passless daemon over a Unix socket. The browser server drives Chromium over DevTools, and Chromium and the daemon exchange passkey requests. Chromium opens the website. Optional: an identity provider for the login, whose public keys raa-gateway fetches; the user's own passless, which sends sealed passkeys; Vault for the daemon; and Firecrawl, which gets cookies from the browser server." width="860">
+  </picture>
+</p>
 
 | Part | What it does | What it can do if it is taken over |
 | --- | --- | --- |
@@ -103,31 +82,12 @@ With an identity provider, users log in as they do elsewhere, and there are no t
 first contact of an agent. Look at who checks the token: the MCP gateway, then raa-gateway again, which does not
 rely on the first check.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant I as Identity provider
-    participant M as MCP gateway
-    participant G as raa-gateway
-    participant D as passless daemon
-
-    A->>M: request without a token
-    M-->>A: 401, where to log in
-    A->>I: OAuth login in the user's browser
-    I-->>A: access token of the user
-    A->>M: initialize, with the token
-    M->>M: check the token
-    M->>G: initialize, same token
-    G->>I: fetch the public keys, if not cached
-    G->>G: check signature, issuer, audience, lifetime, scope
-    G->>G: subject or claims → profile
-    opt passkeys in Vault
-        G->>D: unlock the user's store
-    end
-    G->>D: start a session for the profile
-    D-->>G: started
-    G-->>A: Mcp-Session-Id, through the MCP gateway
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/login-dark.svg">
+    <img src="images/login-light.svg" alt="The agent asks the MCP gateway without a token and is told where to log in. After the OAuth login at the identity provider it sends its token. The MCP gateway checks it and passes it on, and raa-gateway checks it again: signature, issuer, audience, lifetime and scope. raa-gateway finds the profile, has the daemon unlock the user's store if the passkeys are in Vault, and has it start a session. The agent gets the session ID." width="860">
+  </picture>
+</p>
 
 - **The token goes with every request**, and raa-gateway checks it every time. The session ID is only a name: with another
   user's token it is answered as unknown (404).
@@ -151,22 +111,12 @@ raa-gateway checks stays the same: signature, issuer, audience, lifetime and sco
 **A person's client that signs in by itself.** Look at the two answers of raa-gateway before the login: from them the client
 learns which provider to ask, and for which scopes. It knew only the URL.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant G as raa-gateway
-    participant I as Identity provider
-
-    A->>G: request without a token
-    G-->>A: 401, where the metadata is, and the scopes
-    A->>G: GET /.well-known/oauth-protected-resource/mcp
-    G-->>A: metadata: the provider and the scopes
-    A->>I: OAuth login in the user's browser
-    I-->>A: access token of the user
-    A->>G: initialize, with the token
-    G->>G: check the token, subject or claims → profile
-    G-->>A: Mcp-Session-Id
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/client-login-dark.svg">
+    <img src="images/client-login-light.svg" alt="The agent asks raa-gateway without a token. The answer, 401, says where the metadata is, and the metadata names the provider and the scopes. The agent logs in at the identity provider, gets an access token and sends it to raa-gateway, which checks it, finds the profile and returns the session ID." width="860">
+  </picture>
+</p>
 
 This is off until `resource` names the public URL ([how to set it up](oidc.md#clients-that-sign-in-by-themselves)). Behind an
 MCP gateway leave it off, since that one tells clients where to log in.
@@ -174,21 +124,12 @@ MCP gateway leave it off, since that one tells clients where to log in.
 **A workload: a pod or a CI job.** Look at what is missing: there is no user, no login and no stored secret. The platform
 that runs the workload vouches for it with a token that lives for minutes or hours.
 
-```mermaid
-sequenceDiagram
-    participant W as Agent in a pod or CI job
-    participant P as Its platform (Kubernetes, GitHub Actions)
-    participant G as raa-gateway
-
-    W->>P: ask for a token for raa-gateway alone
-    P-->>W: short-lived token that names the workload
-    W->>G: initialize, with the token
-    G->>P: fetch the public keys, if not cached
-    G->>G: check signature, issuer, audience, lifetime
-    G->>G: claims, such as the namespace or repository → profile
-    G-->>W: Mcp-Session-Id
-    Note over W,P: a new token before the old one expires
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/workload-login-dark.svg">
+    <img src="images/workload-login-light.svg" alt="An agent in a pod or CI job asks its platform for a token for raa-gateway alone, and gets a short-lived one that names the workload. raa-gateway checks it with the public keys of the platform, finds the profile from claims such as the namespace or repository, and returns the session ID. The agent gets a new token before the old one expires." width="860">
+  </picture>
+</p>
 
 - **The audience takes the place of the scope.** These tokens have no scopes. Set `sole_audience`, so that raa-gateway
   accepts only those that are for it and for nothing else.
@@ -204,29 +145,12 @@ users still get in. Setting it up: [workloads](oidc.md#workloads).
 RAA has no Vault account of its own. The diagram shows how the user's token opens the user's folder, and only that.
 Look at the two halves: Vault has the encrypted passkeys, the daemon has the key.
 
-```mermaid
-sequenceDiagram
-    participant G as raa-gateway
-    participant D as passless daemon
-    participant V as Vault
-    participant I as Identity provider
-
-    G->>D: unlock the profile, with the user's token
-    D->>V: log in with this token
-    V->>I: fetch the public keys, if not cached
-    V->>V: check the token, audience and scope
-    V-->>D: Vault token for the folder of this user
-    D->>V: list the passkeys
-    V-->>D: sites and credential IDs
-    D-->>G: open
-    Note over D: keeps the Vault token in memory only
-    Note over D,V: later, for a sign-in
-    D->>V: read the passkey, if not cached
-    V-->>D: encrypted passkey
-    D->>D: decrypt it with the encryption key
-    D->>V: store it with the next counter
-    V-->>D: stored, now the daemon signs
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/vault-unlock-dark.svg">
+    <img src="images/vault-unlock-light.svg" alt="raa-gateway asks the daemon to unlock the profile with the user's token. The daemon logs in to Vault with it, Vault checks it with the public keys of the identity provider, and returns a Vault token for this user's folder. The daemon keeps it in memory only and lists the passkeys. Later, for a sign-in, it reads the encrypted passkey, decrypts it with its own key, stores it with the next counter, and then signs." width="860">
+  </picture>
+</p>
 
 - **The store stays open** while the user is active: the gateway renews it with the token of a current request. The gateway
   locks it when the user's last session ends. Without requests, the daemon locks it by itself after 10 to 15 minutes.
@@ -247,28 +171,12 @@ With the [sync](sync.md), the passless on a user's own computer sends copies of 
 It is off by default. Look at the two locks on a passkey: the computer seals it for the daemon, and the daemon
 encrypts it again for the store. raa-gateway checks who sends it, and does not open it.
 
-```mermaid
-sequenceDiagram
-    participant P as User's own passless
-    participant I as Identity provider
-    participant X as Proxy, only /sync/v1
-    participant G as raa-gateway
-    participant D as passless daemon
-    participant V as Vault
-
-    P->>I: refresh token
-    I-->>P: access token with the scope of the sync
-    P->>P: seal the passkey for the daemon's key
-    P->>X: PUT /sync/v1/passkeys/ID
-    X->>G: the same, HTTP or HTTPS
-    G->>G: check the token → user → profile, theirs alone
-    G->>D: token, sealed passkey
-    D->>D: open the seal, check the passkey
-    D->>D: encrypt it with the server's key
-    D->>V: login with the same token, then write
-    V-->>D: stored
-    D-->>P: created
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/sync-dark.svg">
+    <img src="images/sync-light.svg" alt="The user's own passless gets an access token for the sync from the identity provider, seals the passkey for the daemon's key, and sends it through a proxy that lets only /sync/v1 in. raa-gateway checks the token and finds the user's own profile. The daemon opens the seal, checks the passkey, encrypts it with the server's key, and writes it to Vault, where it logs in with the same token." width="860">
+  </picture>
+</p>
 
 - **One way.** The server lists IDs and sites. It never returns a passkey, and there is no MCP tool for any of this.
 - **Its own login in Vault.** The user's store is opened for this one request, and stays closed for agents if it was closed.
@@ -284,36 +192,12 @@ What is sent and deleted when: [the user's page](sync.md#what-is-sent-and-when).
 The agent has no tool that signs. It uses the site like a person, for example with a click on "Sign in with a passkey", and
 the page asks the browser. In the diagram, look at the daemon: it decides, writes the audit, and only then signs.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant G as raa-gateway
-    participant B as MCP server, browser
-    participant D as passless daemon
-    participant S as Website
-
-    A->>G: tool call: click "Sign in"
-    G->>G: token, session, tool on the allowlist?
-    G->>B: the call
-    B->>S: click
-    S-->>B: challenge, asks for a passkey
-    B->>D: origin, site and challenge
-    D->>D: session, origin, rule for this site?
-    alt no rule, or it does not allow it
-        D->>D: audit: policy.deny
-        D-->>B: refused
-    else allowed
-        D->>D: audit: policy.allow, on disk
-        D->>D: open the passkey, store the next counter
-        D->>D: sign, audit: operation.terminal
-        D-->>B: signature
-        B->>S: signature
-        S-->>B: signed in, session cookie
-    end
-    B-->>G: the page as text
-    G->>G: audit: request
-    G-->>A: tool result
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/sign-in-dark.svg">
+    <img src="images/sign-in-light.svg" alt="The agent's click reaches the website through raa-gateway, which checks token, session and tool, and through the browser. The website asks for a passkey, and the browser passes origin, site and challenge to the daemon. If no rule allows it, the daemon writes policy.deny to the audit and refuses. If a rule allows it, the daemon writes policy.allow to the audit, opens the passkey, stores the next counter, signs, and writes operation.terminal. The website gets the signature, and the browser is signed in. The agent gets the page as text." width="860">
+  </picture>
+</p>
 
 - **The page's request reaches the daemon** through an extension in the managed browser, which can only pass on passkey
   requests. The daemon ties it to the session that the browser was started for.
@@ -338,29 +222,12 @@ A new passkey is made in the same way, if the rule also allows `register`. The o
 A browser is a slow way to read many pages. With [Firecrawl](firecrawl.md) the agent gets one more tool,
 `passless_scrape`. In the diagram, look at the cookies: they go from the browser to Firecrawl, and never to the agent.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant G as raa-gateway
-    participant W as passless agent mcp
-    participant B as Browser
-    participant F as Firecrawl
-    participant S as Website
-
-    Note over A,S: the browser is already signed in at the site
-    A->>G: passless_scrape(url)
-    G->>W: the call
-    W->>W: https, site listed, rule allows it?
-    W->>B: cookies for this URL?
-    B-->>W: the cookies
-    W->>F: URL and cookies
-    F->>S: GET with the cookies
-    S-->>F: page
-    F-->>W: Markdown
-    W->>W: cut out cookie values it contains
-    W-->>G: Markdown
-    G-->>A: Markdown
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/firecrawl-dark.svg">
+    <img src="images/firecrawl-light.svg" alt="The agent calls passless_scrape with a URL. passless agent mcp checks that it is https, that the site is listed and that a rule allows it, gets the cookies for the URL from the browser, and sends both to Firecrawl. Firecrawl gets the page and returns Markdown. passless agent mcp cuts out cookie values, and the agent gets the Markdown." width="860">
+  </picture>
+</p>
 
 - Only sites in `sites` work, and only if the profile's rules allow a sign-in there.
 - If the page shows a cookie's value, it is cut out of the text. Values shorter than 8 characters are not.
@@ -372,32 +239,12 @@ sequenceDiagram
 A session is one browser with everything it is signed in to. The diagram shows what ends it, and what is cleaned up. Look at
 the last note: the website is not told.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant G as raa-gateway
-    participant W as MCP browser server
-    participant D as passless daemon
-    participant B as Chromium
-
-    alt the client is done
-        A->>G: DELETE /mcp
-    else nobody uses it
-        G->>G: idle for 15 minutes
-    else other reasons
-        G->>G: replaced, token revoked, gateway stops, ...
-    end
-    G->>G: forget the session, audit: session_end
-    G->>W: end it
-    D->>D: end the agent's session
-    D->>B: close it, delete its profile
-    D->>D: audit: principal.exit
-    opt last session of a user with Vault
-        G->>D: lock the store
-        D->>D: revoke the Vault token
-    end
-    Note over D,B: the website's own session is not logged out
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/session-end-dark.svg">
+    <img src="images/session-end-light.svg" alt="A session ends when the client sends DELETE, after 15 minutes without use, or for other reasons, such as a revoked token. raa-gateway forgets it and ends the MCP browser server. The daemon ends the agent's session, closes Chromium and deletes its profile. After the last session of a user with Vault, the daemon also locks the store and revokes the Vault token. Both write an audit. The website's own session is not logged out." width="860">
+  </picture>
+</p>
 
 - **Idle time** is `idle_timeout`, 900 seconds by default.
 - **A browser that takes too much space** ends alone, and its session goes on: the agent is told why, and gets a new browser
@@ -416,53 +263,26 @@ sequenceDiagram
 
 MCP has two kinds of revisions, and clients choose. Up to 2025-11-25, the client opens a session with `initialize`,
 and names it in a header of each request: one session, one browser. Since 2026-07-28 there are no sessions, and each request
-stands for itself. raa-gateway serves both at `/mcp`. The diagram shows how it tells them apart. Look at the last
-row: behind the gateway everything is the same, so rules, limits and audit are too.
+stands for itself. raa-gateway serves both at `/mcp`. The diagram shows how it tells them apart. Look at the right
+side: behind the gateway everything is the same, so rules, limits and audit are too.
 
-```mermaid
-flowchart TD
-    R["request at /mcp<br/>origin and token are checked"] --> I{"initialize?"}
-    I -- yes --> Old["older revisions:<br/>the client opens a session"]
-    I -- no --> V{"header or _meta says<br/>2026-07-28 or later?"}
-    V -- no --> Head["older revisions:<br/>Mcp-Session-Id names the session"]
-    V -- yes --> C{"header and body<br/>say the same?"}
-    C -- no --> E["400"]
-    C -- yes --> New["2026-07-28:<br/>the argument 'browser' names the session"]
-    Old --> S["session: one MCP browser server, one browser"]
-    Head --> S
-    New --> S
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/revisions-dark.svg">
+    <img src="images/revisions-light.svg" alt="raa-gateway checks origin and token of a request at /mcp and then asks up to three questions. If it is initialize, the client opens a session, as in the older revisions. If neither the header nor _meta says 2026-07-28 or later, Mcp-Session-Id names the session. Otherwise header and body must say the same, or the answer is 400, and the argument browser names the session. All three ways lead to a session with one MCP browser server and one browser." width="860">
+  </picture>
+</p>
 
 Without sessions, the agent itself opens a browser and names it in every call. The gateway adds what is needed for that:
 a tool, `passless_open_browser`, and a required argument, `browser`, for all other tools. Look at the two calls
 at the end: the one for a browser that is gone gets an answer that the agent can read, and act on.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant C as MCP client
-    participant G as raa-gateway
-    participant W as MCP browser server
-
-    C->>G: server/discover
-    G-->>C: 2026-07-28 and older, tools
-    C->>G: tools/list
-    opt the first time since the gateway started
-        G->>W: start one, read its tools, end it
-    end
-    G-->>C: passless_open_browser, and the tools with 'browser'
-    A->>G: passless_open_browser
-    G->>W: start one, initialize
-    G-->>A: the handle of the browser
-    A->>G: browser_navigate, browser = handle
-    G->>G: is it this user's browser? Is the tool allowed?
-    G->>W: browser_navigate, without 'browser'
-    W-->>G: result
-    G-->>A: result
-    Note over G,W: idle for 15 minutes: the browser ends
-    A->>G: browser_click, browser = handle
-    G-->>A: tool error: it has ended, open another one
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/browser-handle-dark.svg">
+    <img src="images/browser-handle-light.svg" alt="The MCP client discovers the revisions and lists the tools. The agent calls passless_open_browser and gets the handle of a new browser. It calls browser_navigate with the handle, raa-gateway checks that the browser is this user's and the tool is allowed, and passes the call on without the argument. After 15 minutes without use the browser ends, and a call with the old handle gets a tool error: it has ended, open another one." width="860">
+  </picture>
+</p>
 
 - **The handle is a name, not a credential.** It is in the agent's conversation, and may be in a page. Every call also
   needs the user's token, and another user's handle is answered like one that never existed.
@@ -477,26 +297,12 @@ sequenceDiagram
 - **A call whose answer is lost** may be sent again by the client: this revision demands it. The gateway sees that the client
   was gone when the call ended, and refuses the repetition, as the diagram below shows.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant C as MCP client
-    participant P as Proxy
-    participant G as raa-gateway
-    participant W as MCP browser server
-
-    A->>C: click
-    C->>P: click
-    P->>G: click
-    G->>W: click
-    P--xC: the proxy gives up
-    W-->>G: done
-    G->>G: nobody waits for this: remember the call
-    C->>P: the same click again
-    P->>G: the same click again
-    G-->>A: tool error: it was carried out, look at the page
-    A->>G: browser_snapshot
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/repeated-call-dark.svg">
+    <img src="images/repeated-call-light.svg" alt="A click goes from the agent through client and proxy to raa-gateway and the MCP browser server. The proxy gives up before the click is done, so raa-gateway remembers the call. When the client sends the same click again, the agent gets a tool error: it was carried out, look at the page. The agent then calls browser_snapshot." width="860">
+  </picture>
+</p>
 
   It remembers such a call as a hash, until the agent was told or has gone on: another call that comes more than 10 seconds later
   means that. Calls that only look, such as `browser_snapshot`, are carried out again. If the proxy goes on waiting after the client has left, the gateway cannot see that.
@@ -510,27 +316,12 @@ second one takes new sessions when the first is gone. In the diagram, the proxy 
 does not have the session. Look at the hop between the two: the session ID names the owner, and the owner checks the token again.
 In calls of clients without sessions, the argument `browser` takes the place of the session ID.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant P as Proxy
-    participant G1 as Gateway 1
-    participant G2 as Gateway 2 (owner)
-
-    A->>P: tool call, session ID, token
-    P->>G1: any gateway
-    G1->>G1: check the token, read the owner in the session ID
-    G1->>G2: port 8443, TLS with both certificates
-    alt the owner answers
-        G2->>G2: check the token, run the call
-        G2-->>G1: result
-        G1-->>A: result
-    else the owner cannot be reached
-        G1-->>A: 404, the client starts a new session<br/>(without sessions: tool error, the agent opens a browser)
-    else it breaks off during the call
-        G1-->>A: result unknown, not sent again
-    end
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/several-gateways-dark.svg">
+    <img src="images/several-gateways-light.svg" alt="The proxy sends a tool call to gateway 1, which checks the token, reads in the session ID that gateway 2 is the owner, and passes the call to it on port 8443, over TLS with both certificates. If the owner answers, the agent gets the result. If the owner cannot be reached, the agent gets 404 and the client starts a new session, or without sessions a tool error and the agent opens a browser. If the owner breaks off during the call, the agent is told that the result is unknown." width="860">
+  </picture>
+</p>
 
 - **Which gateway gets a new session** depends on the user: each user has a fixed order of gateways, and the first one that
   can be reached and has room takes it. So the sessions of one user are normally together.
@@ -550,35 +341,22 @@ An update starts a new pod and stops the old one. A browser cannot move from one
 opens no new sessions, but keeps those that it has until the agents are done with them. In the diagram, look at the requests
 after the stop: the proxy sends them to the new pod only, and they still reach the old one.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant P as Proxy
-    participant N as New pod
-    participant O as Old pod (has the session)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/drain-dark.svg">
+    <img src="images/drain-light.svg" alt="The new pod asks the old one whether it can reach it, and waits 15 seconds at most. The old pod gets SIGTERM and starts to drain. A tool call for a session of the old pod goes through the proxy to the new pod, and from there on port 8443 to the old one. The result comes back the same way. One more session of the agent opens at the new pod, with a new browser." width="860">
+  </picture>
+</p>
 
-    N->>O: at its start: can I reach you?
-    Note over N: waits for the answer, 15 seconds at most
-    Note over O: SIGTERM: not ready any more, starts to drain
-    A->>P: tool call, session ID of the old pod
-    P->>N: only pods that are ready
-    N->>O: port 8443, the owner is in the session ID
-    O-->>A: result, the same way back
-    A->>P: initialize, for one more session
-    P->>N: opens here, with a new browser
-    alt the agent is done
-        A->>O: DELETE, through the new pod
-    else no request for 5 minutes
-        O->>O: end the session, audit: drained
-    else 10 minutes are over
-        O->>O: end what is left, audit: gateway_shutdown
-        O-->>A: a call that still runs: result unknown
-    end
-    Note over O: no session left: lock the stores, exit
-    A->>P: request for a session that ended
-    P->>N: the owner is gone
-    N-->>A: 404, the client starts a new session
-```
+The old pod then waits for the end of its sessions. Look at the three ways in which one can end, and at what
+happens to a request that comes later.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/drain-end-dark.svg">
+    <img src="images/drain-end-light.svg" alt="The old pod ends a session when the agent sends DELETE, when no request came for 5 minutes, or when 10 minutes are over. The audit says drained or gateway_shutdown for the last two, and the result of a call that still runs is unknown. With no session left, the old pod locks the stores and exits. A later request for a session that ended gets 404 from the new pod, and the client starts a new session." width="860">
+  </picture>
+</p>
 
 - **An agent at work notices nothing** if it is done within `drain_timeout`, 10 minutes by default. Its browser stays signed
   in, and its session ID stays the same.
@@ -606,25 +384,15 @@ and what to do when something is wrong: [high availability](high-availability.md
 ## TLS inside the cluster
 
 Every request has a token in it, and an answer can have a page behind a login. From the agent to the proxy or MCP gateway
-that is HTTPS. Look at the last hop: it is plain HTTP by default, and can cross the network between two nodes.
+that is HTTPS. Look at the last hop, the thick arrows: it is plain HTTP by default, and can cross the network between
+two nodes.
 
-```mermaid
-flowchart LR
-    agent["Agent outside"]
-    inside["Agent in a pod"]
-    cm["cert-manager"]
-    subgraph cluster["Kubernetes cluster"]
-        front["Ingress or MCP gateway"]
-        pod["raa-gateway :8080"]
-        secret[("Secret: tls.crt, tls.key")]
-    end
-
-    agent -->|"HTTPS, always"| front
-    front ==>|"HTTP, or HTTPS with a certificate"| pod
-    inside ==>|"HTTP, or HTTPS with a certificate"| pod
-    cm -->|"renews"| secret
-    secret -->|"mounted, read again when it changes"| pod
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/cluster-tls-dark.svg">
+    <img src="images/cluster-tls-light.svg" alt="An agent outside the cluster always uses HTTPS up to the ingress or MCP gateway. The last hop, from there or from an agent in a pod to raa-gateway on port 8080, is HTTP, or HTTPS if raa-gateway has a certificate. cert-manager renews that certificate in a Secret, which is mounted into the pod and read again when it changes." width="860">
+  </picture>
+</p>
 
 Something else may protect the last hop already:
 
@@ -683,24 +451,12 @@ The formats: [encrypted store](../ENCRYPTED_LOCAL_STORE.md), [audit](../agents/a
 [Compose](deploy.md) runs this. Look at what is public: only Caddy. The passkeys are on the volume (`local`), or in your
 own password store (`pass`), which the container clones from git.
 
-```mermaid
-%%{init: {"flowchart": {"rankSpacing": 35, "nodeSpacing": 40}}}%%
-flowchart TB
-    agent["Agent"]
-    subgraph host["Your server"]
-        caddy["Caddy :80, :443"]
-        raa["RAA container :8080"]
-        vol[("Volume /data")]
-    end
-    sites["Websites"]
-    git[("Git remote, only with pass")]
-
-    agent -->|"HTTPS, static token"| caddy
-    caddy -->|"HTTP"| raa
-    raa --> vol
-    raa -->|"HTTPS"| sites
-    raa -.->|"SSH"| git
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/one-user-dark.svg">
+    <img src="images/one-user-light.svg" alt="On your server, Caddy takes HTTPS requests with a static token on ports 80 and 443 and passes them over HTTP to the RAA container, port 8080. The container uses the volume /data and opens websites over HTTPS. Only with pass, it also reaches a git remote over SSH." width="860">
+  </picture>
+</p>
 
 - **Public:** 80 and 443. Caddy forwards every path of the gateway: `/mcp`, and `/healthz` and `/readyz`, which only say
   whether it works. With `resource`, also the OAuth metadata, which says only where to log in.
@@ -713,31 +469,12 @@ flowchart TB
 The [Helm chart](../../charts/passless-raa/README.md) runs this. Look at the only way in: agents reach the MCP gateway, and
 nothing else reaches the pod. The dashed way in is for the sync, if you turn it on.
 
-```mermaid
-%%{init: {"flowchart": {"rankSpacing": 35, "nodeSpacing": 40}}}%%
-flowchart TB
-    agents["Agents of several users"]
-    pcs["Users' computers"]
-    idp["Identity provider"]
-    subgraph cluster["Kubernetes cluster"]
-        mcpgw["MCP gateway"]
-        ing["Ingress, only for the sync"]
-        prom["Prometheus"]
-        pod["RAA pod, Service :8080"]
-        vault[("Vault")]
-    end
-    sites["Websites"]
-
-    agents -->|"HTTPS"| mcpgw
-    agents -->|"login"| idp
-    mcpgw -->|"HTTP /mcp"| pod
-    pcs -.->|"HTTPS"| ing
-    ing -.->|"HTTP /sync/v1"| pod
-    prom -.->|":9090 /metrics"| pod
-    idp -->|"public keys"| pod
-    pod -->|"HTTPS, user's token"| vault
-    pod -->|"HTTPS"| sites
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/several-users-dark.svg">
+    <img src="images/several-users-light.svg" alt="Agents of several users log in at the identity provider and reach the MCP gateway in the Kubernetes cluster over HTTPS. It passes /mcp over HTTP to the RAA pod. The pod fetches the public keys of the identity provider, uses Vault with the user's token, and opens websites. Optional: users' computers reach only /sync/v1 through an ingress, and Prometheus reads /metrics on port 9090." width="860">
+  </picture>
+</p>
 
 - **Public:** only the MCP gateway's own address, with its path for this server. The identity provider must be reachable for
   users, for the pod and for Vault.

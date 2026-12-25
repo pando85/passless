@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 914" role="img" aria-labelledby="title desc">
+  <title id="title">Reading a signed-in page with Firecrawl</title>
+  <desc id="desc">The browser is already signed in at the site. The agent calls passless_scrape with a URL, and raa-gateway passes the call to passless agent mcp. This checks that the URL is https, that the site is listed and that the rule allows it, asks the browser for the cookies for this URL, and sends URL and cookies to Firecrawl. Firecrawl gets the page from the website with the cookies and returns it as Markdown. passless agent mcp cuts out cookie values that it contains, and the Markdown goes back to the agent. The cookies never go to the agent.</desc>
+  <!-- Made from firecrawl.seq by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #16181d; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #59616e; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #ffffff; }
+    .head-note { font-size: 14px; fill: #ffffff; opacity: .75; text-anchor: end; }
+    .card { fill: #ffffff; stroke: #cfd4dc; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #7b8494; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .shell { fill: #f5f6f8; stroke: #16181d; stroke-width: 2.5; }
+    .bar { fill: #16181d; }
+    .bar-icon { fill: none; stroke: #ffffff; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #16181d; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #16181d; }
+    .origin { fill: #7b8494; }
+    .life { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .wire { fill: none; stroke: #7b8494; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #16181d; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #e6e9ee; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #d9f5e3; } .yes-t { fill: #13703a; }
+    .no { fill: #fde0dd; } .no-t { fill: #b3261e; }
+  </style>
+  <rect class="shell" x="242.5" y="12" width="458.2" height="854" rx="18"/>
+  <path class="bar" d="M242.5 62v-32a18 18 0 0 1 18-18h422.2a18 18 0 0 1 18 18v32z"/>
+  <path class="life" d="M929 186V865"/>
+  <path class="life" d="M780.7 186V865"/>
+  <path class="life" d="M618.7 186V865"/>
+  <path class="life" d="M470.5 186V865"/>
+  <path class="life" d="M324.5 186V865"/>
+  <path class="life" d="M71 186V865"/>
+  <rect class="card" x="5" y="80" width="132" height="106" rx="12"/>
+  <g class="icon" transform="translate(71 112)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t m" x="71" y="162">Agent</text>
+  <rect class="card" x="258.5" y="80" width="132" height="106" rx="12"/>
+  <g class="icon" transform="translate(324.5 112)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t m" x="324.5" y="162">raa-gateway</text>
+  <rect class="card" x="404.5" y="80" width="132" height="106" rx="12"/>
+  <g class="icon" transform="translate(470.5 112)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-9-5l5 5-5 5M1 6h8"/></g>
+  <text class="t m" x="470.5" y="152">passless</text>
+  <text class="t m" x="470.5" y="172">agent mcp</text>
+  <rect class="card" x="552.7" y="80" width="132" height="106" rx="12"/>
+  <g class="icon" transform="translate(618.7 112)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-16-5h32"/></g>
+  <text class="t m" x="618.7" y="162">Browser</text>
+  <rect class="card" x="714.7" y="80" width="132" height="106" rx="12"/>
+  <g class="icon" transform="translate(780.7 112)"><path d="M-11-15h14l8 8v22h-22zM3-15v8h8M-5 0h10M-5 7h10"/></g>
+  <text class="t m" x="780.7" y="162">Firecrawl</text>
+  <rect class="card" x="863" y="80" width="132" height="106" rx="12"/>
+  <g class="icon" transform="translate(929 112)"><circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/></g>
+  <text class="t m" x="929" y="162">Website</text>
+  <rect class="note" x="41" y="208" width="918" height="32" rx="8"/>
+  <text class="s m" x="500" y="229">the browser is already signed in at the site</text>
+  <text class="l m" x="156.8" y="270">passless_scrape(url)</text>
+  <circle class="origin" cx="71" cy="282" r="3.5"/>
+  <path class="wire" d="M79 282H320.5"/>
+  <path class="wire" d="M313.5 275l7 7 -7 7"/>
+  <text class="l m" x="397.5" y="316">the call</text>
+  <circle class="origin" cx="324.5" cy="328" r="3.5"/>
+  <path class="wire" d="M332.5 328H466.5"/>
+  <path class="wire" d="M459.5 321l7 7 -7 7"/>
+  <rect class="card" x="344.5" y="350" width="252" height="34" rx="9"/>
+  <text class="l m" x="470.5" y="372">https, site listed, rule allows it?</text>
+  <text class="l m" x="544.6" y="414">cookies for</text>
+  <text class="l m" x="544.6" y="433">this URL?</text>
+  <circle class="origin" cx="470.5" cy="445" r="3.5"/>
+  <path class="wire" d="M478.5 445H614.7"/>
+  <path class="wire" d="M607.7 438l7 7 -7 7"/>
+  <text class="l m" x="544.6" y="479">the cookies</text>
+  <circle class="origin" cx="618.7" cy="491" r="3.5"/>
+  <path class="wire dash" d="M610.7 491H474.5"/>
+  <path class="wire" d="M481.5 484l-7 7 7 7"/>
+  <text class="l m" x="544.6" y="525">URL and cookies</text>
+  <circle class="origin" cx="470.5" cy="537" r="3.5"/>
+  <path class="wire" d="M478.5 537H776.7"/>
+  <path class="wire" d="M769.7 530l7 7 -7 7"/>
+  <text class="l m" x="854.9" y="571">GET with</text>
+  <text class="l m" x="854.9" y="590">the cookies</text>
+  <circle class="origin" cx="780.7" cy="602" r="3.5"/>
+  <path class="wire" d="M788.7 602H925"/>
+  <path class="wire" d="M918 595l7 7 -7 7"/>
+  <text class="l m" x="854.9" y="636">page</text>
+  <circle class="origin" cx="929" cy="648" r="3.5"/>
+  <path class="wire dash" d="M921 648H784.7"/>
+  <path class="wire" d="M791.7 641l-7 7 7 7"/>
+  <text class="l m" x="544.6" y="682">Markdown</text>
+  <circle class="origin" cx="780.7" cy="694" r="3.5"/>
+  <path class="wire dash" d="M772.7 694H474.5"/>
+  <path class="wire" d="M481.5 687l-7 7 7 7"/>
+  <rect class="card" x="340" y="716" width="261" height="34" rx="9"/>
+  <text class="l m" x="470.5" y="738">cut out cookie values it contains</text>
+  <text class="l m" x="397.5" y="780">Markdown</text>
+  <circle class="origin" cx="470.5" cy="792" r="3.5"/>
+  <path class="wire dash" d="M462.5 792H328.5"/>
+  <path class="wire" d="M335.5 785l-7 7 7 7"/>
+  <text class="l m" x="156.8" y="826">Markdown</text>
+  <circle class="origin" cx="324.5" cy="838" r="3.5"/>
+  <path class="wire dash" d="M316.5 838H75"/>
+  <path class="wire" d="M82 831l-7 7 7 7"/>
+  <g class="bar-icon" transform="translate(280.5 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="304.5" y="44">RAA container</text>
+  <path class="wire" d="M14 896h34"/>
+  <path class="wire" d="M43 889l7 7 -7 7"/>
+  <text class="s" x="60" y="901">request</text>
+  <path class="wire dash" d="M142 896h34"/>
+  <path class="wire" d="M171 889l7 7 -7 7"/>
+  <text class="s" x="188" y="901">answer</text>
+</svg>

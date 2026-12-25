@@ -1,0 +1,29 @@
+title: Reading a signed-in page with Firecrawl
+desc: The browser is already signed in at the site. The agent calls passless_scrape with a URL, and raa-gateway passes
+desc: the call to passless agent mcp. This checks that the URL is https, that the site is listed and that the rule
+desc: allows it, asks the browser for the cookies for this URL, and sends URL and cookies to Firecrawl. Firecrawl gets
+desc: the page from the website with the cookies and returns it as Markdown. passless agent mcp cuts out cookie values
+desc: that it contains, and the Markdown goes back to the agent. The cookies never go to the agent.
+
+participant A as Agent [agent]
+box RAA container
+  participant G as raa-gateway [gateway]
+  participant W as passless agent mcp [tools]
+  participant B as Browser [browser]
+end
+participant F as Firecrawl [page]
+participant S as Website [site]
+
+Note over A,S: the browser is already signed in at the site
+A->>G: passless_scrape(url)
+G->>W: the call
+W->>W: https, site listed, rule allows it?
+W->>B: cookies for this URL?
+B-->>W: the cookies
+W->>F: URL and cookies
+F->>S: GET with the cookies
+S-->>F: page
+F-->>W: Markdown
+W->>W: cut out cookie values it contains
+W-->>G: Markdown
+G-->>A: Markdown

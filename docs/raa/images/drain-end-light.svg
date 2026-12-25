@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 909" role="img" aria-labelledby="title desc">
+  <title id="title">How the sessions of the old pod end</title>
+  <desc id="desc">The old pod keeps a session until the agent is done and sends DELETE through the new pod, or until no request came for 5 minutes, with drained in the audit, or until 10 minutes are over, with gateway_shutdown in the audit. A call that still runs then has an unknown result. With no session left, the old pod locks the stores and exits. A request for a session that ended goes through the proxy to the new pod. The owner is gone, so the agent gets 404 and the client starts a new session.</desc>
+  <!-- Made from drain-end.seq by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #16181d; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #59616e; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #ffffff; }
+    .head-note { font-size: 14px; fill: #ffffff; opacity: .75; text-anchor: end; }
+    .card { fill: #ffffff; stroke: #cfd4dc; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #7b8494; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .shell { fill: #f5f6f8; stroke: #16181d; stroke-width: 2.5; }
+    .bar { fill: #16181d; }
+    .bar-icon { fill: none; stroke: #ffffff; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #16181d; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #16181d; }
+    .origin { fill: #7b8494; }
+    .life { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .wire { fill: none; stroke: #7b8494; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #16181d; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #e6e9ee; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #d9f5e3; } .yes-t { fill: #13703a; }
+    .no { fill: #fde0dd; } .no-t { fill: #b3261e; }
+  </style>
+  <rect class="shell" x="545.7" y="12" width="208" height="849" rx="18"/>
+  <path class="bar" d="M545.7 62v-32a18 18 0 0 1 18-18h172a18 18 0 0 1 18 18v32z"/>
+  <rect class="shell" x="787" y="12" width="208" height="849" rx="18"/>
+  <path class="bar" d="M787 62v-32a18 18 0 0 1 18-18h172a18 18 0 0 1 18 18v32z"/>
+  <path class="life" d="M891 186V860"/>
+  <path class="life" d="M649.7 186V860"/>
+  <path class="life" d="M372.2 596V860"/>
+  <path class="life" d="M372.2 186V576"/>
+  <path class="life" d="M93 473V860"/>
+  <path class="life" d="M93 348V446"/>
+  <path class="life" d="M93 248V321"/>
+  <path class="life" d="M93 186V221"/>
+  <path class="life" d="M75 312H985"/>
+  <path class="life" d="M75 437H985"/>
+  <rect class="group" x="75" y="212" width="910" height="415" rx="12"/>
+  <rect class="card" x="5" y="80" width="176" height="106" rx="12"/>
+  <g class="icon" transform="translate(93 112)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t m" x="93" y="162">Agent</text>
+  <rect class="card" x="284.2" y="80" width="176" height="106" rx="12"/>
+  <g class="icon" transform="translate(372.2 112)"><circle cx="-12" cy="0" r="4"/><circle cx="12" cy="-10" r="4"/><circle cx="12" cy="10" r="4"/><path d="M-8 0h4c6 0 4-10 12-10M-4 0c6 0 4 10 12 10"/></g>
+  <text class="t m" x="372.2" y="162">Proxy</text>
+  <rect class="card" x="561.7" y="80" width="176" height="106" rx="12"/>
+  <g class="icon" transform="translate(649.7 112)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t m" x="649.7" y="162">raa-gateway</text>
+  <rect class="card" x="803" y="80" width="176" height="106" rx="12"/>
+  <g class="icon" transform="translate(891 112)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t m" x="891" y="152">raa-gateway</text>
+  <text class="s m" x="891" y="172">has the session</text>
+  <text class="l m" x="232.6" y="276">DELETE, through the new pod</text>
+  <circle class="origin" cx="93" cy="288" r="3.5"/>
+  <path class="wire" d="M101 288H887"/>
+  <path class="wire" d="M880 281l7 7 -7 7"/>
+  <rect class="card" x="818.7" y="364" width="144.6" height="53" rx="9"/>
+  <text class="l m" x="891" y="386">end the session,</text>
+  <text class="l m" x="891" y="405">audit: drained</text>
+  <rect class="card" x="808" y="489" width="166" height="72" rx="9"/>
+  <text class="l m" x="891" y="511">end what is left,</text>
+  <text class="l m" x="891" y="530">audit:</text>
+  <text class="l m" x="891" y="549">gateway_shutdown</text>
+  <text class="l m" x="319.3" y="591">a call that still runs: result unknown</text>
+  <circle class="origin" cx="891" cy="603" r="3.5"/>
+  <path class="wire dash" d="M883 603H97"/>
+  <path class="wire" d="M104 596l-7 7 7 7"/>
+  <rect class="note" x="87" y="223" width="67.3" height="24" rx="12"/>
+  <text class="chip" x="120.7" y="240">either</text>
+  <text class="s" x="164.3" y="240">the agent is done</text>
+  <rect class="note" x="87" y="323" width="36.5" height="24" rx="12"/>
+  <text class="chip" x="105.3" y="340">or</text>
+  <text class="s" x="133.5" y="340">no request for 5 minutes</text>
+  <rect class="note" x="87" y="448" width="36.5" height="24" rx="12"/>
+  <text class="chip" x="105.3" y="465">or</text>
+  <text class="s" x="133.5" y="465">10 minutes are over</text>
+  <rect class="note" x="807.7" y="649" width="166.5" height="50" rx="8"/>
+  <text class="s m" x="891" y="670">no session left: lock</text>
+  <text class="s m" x="891" y="688">the stores, exit</text>
+  <text class="l m" x="232.6" y="729">request for a session that ended</text>
+  <circle class="origin" cx="93" cy="741" r="3.5"/>
+  <path class="wire" d="M101 741H368.2"/>
+  <path class="wire" d="M361.2 734l7 7 -7 7"/>
+  <text class="l m" x="458.9" y="775">the owner is gone</text>
+  <circle class="origin" cx="372.2" cy="787" r="3.5"/>
+  <path class="wire" d="M380.2 787H645.7"/>
+  <path class="wire" d="M638.7 780l7 7 -7 7"/>
+  <text class="l m" x="232.6" y="821">404, the client starts a new session</text>
+  <circle class="origin" cx="649.7" cy="833" r="3.5"/>
+  <path class="wire dash" d="M641.7 833H97"/>
+  <path class="wire" d="M104 826l-7 7 7 7"/>
+  <g class="bar-icon" transform="translate(583.7 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="607.7" y="44">New pod</text>
+  <g class="bar-icon" transform="translate(825 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="849" y="44">Old pod</text>
+  <path class="wire" d="M14 891h34"/>
+  <path class="wire" d="M43 884l7 7 -7 7"/>
+  <text class="s" x="60" y="896">request</text>
+  <path class="wire dash" d="M142 891h34"/>
+  <path class="wire" d="M171 884l7 7 -7 7"/>
+  <text class="s" x="188" y="896">answer</text>
+</svg>

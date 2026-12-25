@@ -1,0 +1,28 @@
+title: How the sessions of the old pod end
+desc: The old pod keeps a session until the agent is done and sends DELETE through the new pod, or until no request
+desc: came for 5 minutes, with drained in the audit, or until 10 minutes are over, with gateway_shutdown in the audit.
+desc: A call that still runs then has an unknown result. With no session left, the old pod locks the stores and exits.
+desc: A request for a session that ended goes through the proxy to the new pod. The owner is gone, so the agent gets
+desc: 404 and the client starts a new session.
+
+participant A as Agent [agent]
+participant P as Proxy [route]
+box New pod
+  participant N as raa-gateway [gateway]
+end
+box Old pod
+  participant O as raa-gateway | has the session [gateway]
+end
+
+alt the agent is done
+  A->>O: DELETE, through the new pod
+else no request for 5 minutes
+  O->>O: end the session, audit: drained
+else 10 minutes are over
+  O->>O: end what is left, audit: gateway_shutdown
+  O-->>A: a call that still runs: result unknown
+end
+Note over O: no session left: lock the stores, exit
+A->>P: request for a session that ended
+P->>N: the owner is gone
+N-->>A: 404, the client starts a new session

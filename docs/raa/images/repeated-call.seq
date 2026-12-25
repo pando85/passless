@@ -1,0 +1,25 @@
+title: A call whose answer is lost
+desc: The agent's click goes through the MCP client and a proxy to raa-gateway, and on to the MCP browser server. The
+desc: proxy gives up before the answer comes. The click is done, but nobody waits for the result, so raa-gateway
+desc: remembers the call. When the client sends the same click again, the agent gets a tool error: it was carried out,
+desc: look at the page. The agent then calls browser_snapshot.
+
+participant A as Agent [agent]
+participant C as MCP client [client]
+participant P as Proxy [route]
+box RAA container
+  participant G as raa-gateway [gateway]
+  participant W as MCP browser server [tools]
+end
+
+A->>C: click
+C->>P: click
+P->>G: click
+G->>W: click
+P--xC: the proxy gives up
+W-->>G: done
+G->>G: nobody waits for this: remember the call
+C->>P: the same click again
+P->>G: the same click again
+G-->>A: tool error: it was carried out, look at the page
+A->>G: browser_snapshot

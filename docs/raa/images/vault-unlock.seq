@@ -1,0 +1,30 @@
+title: Unlocking a user's passkeys in Vault
+desc: raa-gateway asks the passless daemon to unlock the profile, with the user's token. The daemon logs in to Vault
+desc: with this token. Vault fetches the public keys of the identity provider if it has not cached them, checks the
+desc: token, its audience and scope, and gives the daemon a Vault token for the folder of this user, which the daemon
+desc: keeps in memory only. The daemon lists the passkeys and tells raa-gateway that the store is open. Later, for a
+desc: sign-in, it reads the encrypted passkey if it has not cached it, decrypts it with the encryption key, and stores
+desc: it with the next counter. Only then it signs.
+
+box RAA container
+  participant G as raa-gateway [gateway]
+  participant D as passless daemon [key]
+end
+participant V as Vault [vault]
+participant I as Identity provider [id]
+
+G->>D: unlock the profile, with the user's token
+D->>V: log in with this token
+V->>I: fetch the public keys, if not cached
+V->>V: check the token, audience and scope
+V-->>D: Vault token for the folder of this user
+D->>V: list the passkeys
+V-->>D: sites and credential IDs
+D-->>G: open
+Note over D: keeps the Vault token in memory only
+Note over D,V: later, for a sign-in
+D->>V: read the passkey, if not cached
+V-->>D: encrypted passkey
+D->>D: decrypt it with the encryption key
+D->>V: store it with the next counter
+V-->>D: stored, now the daemon signs

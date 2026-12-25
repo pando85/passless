@@ -1,0 +1,21 @@
+title: A client that signs in by itself
+desc: An agent sends raa-gateway a request without a token. The answer, 401, says where the metadata is and names the
+desc: scopes. The agent fetches the metadata, which names the identity provider and the scopes. After an OAuth login
+desc: in the user's browser it has an access token of the user. raa-gateway checks this token, finds the profile, and
+desc: answers with the session ID.
+
+participant I as Identity provider [id]
+participant A as Agent [agent]
+box RAA container
+  participant G as raa-gateway [gateway]
+end
+
+A->>G: request without a token
+G-->>A: 401, where the metadata is, and the scopes
+A->>G: GET /.well-known/oauth-protected-resource/mcp
+G-->>A: metadata: the provider and the scopes
+A->>I: OAuth login in the user's browser
+I-->>A: access token of the user
+A->>G: initialize, with the token
+G->>G: check the token, subject or claims → profile
+G-->>A: Mcp-Session-Id

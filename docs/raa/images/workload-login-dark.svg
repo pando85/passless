@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 703" role="img" aria-labelledby="title desc">
+  <title id="title">A pod or a CI job signs in</title>
+  <desc id="desc">An agent in a pod or a CI job asks its platform, such as Kubernetes or GitHub Actions, for a token for raa- gateway alone. It gets a short-lived token that names the workload, and sends it to raa-gateway. That one fetches the public keys of the platform if it has not cached them, checks signature, issuer, audience and lifetime, finds the profile from claims such as the namespace or repository, and answers with the session ID. The agent gets a new token before the old one expires.</desc>
+  <!-- Made from workload-login.seq by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #eef1f5; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #a3acb9; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #12151a; }
+    .head-note { font-size: 14px; fill: #12151a; opacity: .75; text-anchor: end; }
+    .card { fill: #1b2028; stroke: #3a424e; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #8892a0; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .shell { fill: #12161c; stroke: #eef1f5; stroke-width: 2.5; }
+    .bar { fill: #eef1f5; }
+    .bar-icon { fill: none; stroke: #12151a; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #eef1f5; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #eef1f5; }
+    .origin { fill: #8892a0; }
+    .life { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .wire { fill: none; stroke: #8892a0; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #eef1f5; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #2a313c; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #143d26; } .yes-t { fill: #6fe09a; }
+    .no { fill: #4c1f1c; } .no-t { fill: #ff9c94; }
+  </style>
+  <rect class="shell" x="751" y="12" width="244" height="643" rx="18"/>
+  <path class="bar" d="M751 62v-32a18 18 0 0 1 18-18h208a18 18 0 0 1 18 18v32z"/>
+  <path class="life" d="M873 186V654"/>
+  <path class="life" d="M458.2 186V654"/>
+  <path class="life" d="M111 186V654"/>
+  <rect class="card" x="5" y="80" width="212" height="106" rx="12"/>
+  <g class="icon" transform="translate(111 112)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t m" x="111" y="152">Agent</text>
+  <text class="s m" x="111" y="172">in a pod or CI job</text>
+  <rect class="card" x="352.2" y="80" width="212" height="106" rx="12"/>
+  <g class="icon" transform="translate(458.2 112)"><path d="M0-16l14 8v16l-14 8-14-8v-16zM-14-8l14 8 14-8M0 0v16"/></g>
+  <text class="t m" x="458.2" y="152">Its platform</text>
+  <text class="s m" x="458.2" y="172">Kubernetes, GitHub Actions</text>
+  <rect class="card" x="767" y="80" width="212" height="106" rx="12"/>
+  <g class="icon" transform="translate(873 112)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t m" x="873" y="162">raa-gateway</text>
+  <text class="l m" x="284.6" y="218">ask for a token for raa-gateway alone</text>
+  <circle class="origin" cx="111" cy="230" r="3.5"/>
+  <path class="wire" d="M119 230H454.2"/>
+  <path class="wire" d="M447.2 223l7 7 -7 7"/>
+  <text class="l m" x="284.6" y="264">short-lived token that names the workload</text>
+  <circle class="origin" cx="458.2" cy="276" r="3.5"/>
+  <path class="wire dash" d="M450.2 276H115"/>
+  <path class="wire" d="M122 269l-7 7 7 7"/>
+  <text class="l m" x="284.6" y="310">initialize, with the token</text>
+  <circle class="origin" cx="111" cy="322" r="3.5"/>
+  <path class="wire" d="M119 322H869"/>
+  <path class="wire" d="M862 315l7 7 -7 7"/>
+  <text class="l m" x="604.6" y="356">fetch the public keys, if not cached</text>
+  <circle class="origin" cx="873" cy="368" r="3.5"/>
+  <path class="wire" d="M865 368H462.2"/>
+  <path class="wire" d="M469.2 361l-7 7 7 7"/>
+  <rect class="card" x="773.6" y="390" width="198.7" height="53" rx="9"/>
+  <text class="l m" x="873" y="412">check signature, issuer,</text>
+  <text class="l m" x="873" y="431">audience, lifetime</text>
+  <rect class="card" x="788.3" y="461" width="169.5" height="72" rx="9"/>
+  <text class="l m" x="873" y="483">claims, such as the</text>
+  <text class="l m" x="873" y="502">namespace or</text>
+  <text class="l m" x="873" y="521">repository → profile</text>
+  <text class="l m" x="604.6" y="563">Mcp-Session-Id</text>
+  <circle class="origin" cx="873" cy="575" r="3.5"/>
+  <path class="wire dash" d="M865 575H115"/>
+  <path class="wire" d="M122 568l-7 7 7 7"/>
+  <rect class="note" x="81" y="599" width="407.2" height="32" rx="8"/>
+  <text class="s m" x="284.6" y="620">a new token before the old one expires</text>
+  <g class="bar-icon" transform="translate(789 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="813" y="44">RAA container</text>
+  <path class="wire" d="M14 685h34"/>
+  <path class="wire" d="M43 678l7 7 -7 7"/>
+  <text class="s" x="60" y="690">request</text>
+  <path class="wire dash" d="M142 685h34"/>
+  <path class="wire" d="M171 678l7 7 -7 7"/>
+  <text class="s" x="188" y="690">answer</text>
+</svg>

@@ -1,0 +1,37 @@
+title: Several users in Kubernetes
+desc: Agents of several users log in at the identity provider and reach the MCP gateway in the cluster over HTTPS. It
+desc: passes their requests to the RAA pod, over HTTP to /mcp. The pod gets the public keys of the identity provider,
+desc: opens websites over HTTPS, and reaches Vault in the cluster over HTTPS with the user's token. Optional parts:
+desc: users' computers come over HTTPS through an ingress that is only for the sync, and that passes on /sync/v1 over
+desc: HTTP. Prometheus reads /metrics on port 9090.
+
+height 584
+
+group cluster 280 8 526 564 "Kubernetes cluster"
+
+card idp 10 96 192 72 id "Identity|provider"
+card agents 10 216 192 72 agent "Agents" "of several users"
+optional pcs 10 318 192 72 computer "Users'|computers"
+
+card mcpgw 304 216 142 72 - "MCP gateway"
+optional ingress 304 318 142 72 - "Ingress" "only for the sync"
+
+shell pod 544 28 238 380 "RAA pod"
+card gw 564 98 198 68 gateway "raa-gateway" "port 8080"
+card browsers 564 218 198 68 browser "Browsers"
+card daemon 564 320 198 68 key "passless|daemon"
+
+optional prometheus 500 476 136 72 - "Prometheus"
+card vault 654 476 128 72 vault "Vault"
+card sites 868 200 124 104 site "Websites"
+
+arrow agents.top -> idp.bottom "login"
+arrow agents.right -> mcpgw.left "HTTPS" dx=-12
+arrow pcs.right --> ingress.left "HTTPS" dx=-12
+arrow idp.right -> pod.left-86 "public keys"
+arrow mcpgw.right -> pod.left+34 "HTTP|/mcp"
+arrow ingress.right --> pod.left+136 "HTTP|/sync/v1"
+arrow prometheus.top --> pod.bottom-95 "port 9090|/metrics" label=left
+arrow pod.bottom+55 -> vault.top "HTTPS,|user's token" label=left
+arrow pod.right+34 -> sites.left "HTTPS" dx=11
+legend 14 562 "optional"

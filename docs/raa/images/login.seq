@@ -1,0 +1,30 @@
+title: A login, and the way of the token
+desc: An agent sends a request without a token, and the MCP gateway answers where to log in. After an OAuth login
+desc: at the identity provider the agent has an access token of the user. The MCP gateway checks the token and passes it
+desc: on unchanged. raa-gateway checks it again, finds the profile, unlocks the user's store if the passkeys are in Vault,
+desc: and has the passless daemon start a session. The agent gets the session ID.
+
+participant A as Agent [agent]
+participant I as Identity provider [id]
+participant M as MCP gateway [route]
+box RAA container | trust boundary
+  participant G as raa-gateway [gateway]
+  participant D as passless daemon [key]
+end
+
+A->>M: request without a token
+M-->>A: 401, where to log in
+A->>I: OAuth login in the user's browser
+I-->>A: access token of the user
+A->>M: initialize, with the token
+M->>M: check the token
+M->>G: initialize, same token
+G->>I: fetch the public keys, if not cached
+G->>G: check signature, issuer, audience, lifetime, scope
+G->>G: subject or claims|→ profile
+opt with passkeys in Vault
+  G->>D: unlock the user's store
+end
+G->>D: start a session for the profile
+D-->>G: started
+G-->>A: Mcp-Session-Id, through the MCP gateway

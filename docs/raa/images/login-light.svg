@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1115" role="img" aria-labelledby="title desc">
+  <title id="title">A login, and the way of the token</title>
+  <desc id="desc">An agent sends a request without a token, and the MCP gateway answers where to log in. After an OAuth login at the identity provider the agent has an access token of the user. The MCP gateway checks the token and passes it on unchanged. raa-gateway checks it again, finds the profile, unlocks the user's store if the passkeys are in Vault, and has the passless daemon start a session. The agent gets the session ID.</desc>
+  <!-- Made from login.seq by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #16181d; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #59616e; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #ffffff; }
+    .head-note { font-size: 14px; fill: #ffffff; opacity: .75; text-anchor: end; }
+    .card { fill: #ffffff; stroke: #cfd4dc; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #7b8494; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .shell { fill: #f5f6f8; stroke: #16181d; stroke-width: 2.5; }
+    .bar { fill: #16181d; }
+    .bar-icon { fill: none; stroke: #ffffff; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #16181d; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #16181d; }
+    .origin { fill: #7b8494; }
+    .life { fill: none; stroke: #cfd4dc; stroke-width: 2; }
+    .wire { fill: none; stroke: #7b8494; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #16181d; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #e6e9ee; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #d9f5e3; } .yes-t { fill: #13703a; }
+    .no { fill: #fde0dd; } .no-t { fill: #b3261e; }
+  </style>
+  <rect class="shell" x="594.4" y="12" width="400.6" height="1055" rx="18"/>
+  <path class="bar" d="M594.4 62v-32a18 18 0 0 1 18-18h364.6a18 18 0 0 1 18 18v32z"/>
+  <path class="life" d="M891 820V1066"/>
+  <path class="life" d="M891 166V793"/>
+  <path class="life" d="M698.4 820V1066"/>
+  <path class="life" d="M698.4 166V793"/>
+  <path class="life" d="M477.5 588V1066"/>
+  <path class="life" d="M477.5 166V568"/>
+  <path class="life" d="M287.5 1032V1066"/>
+  <path class="life" d="M287.5 425V1012"/>
+  <path class="life" d="M287.5 166V405"/>
+  <path class="life" d="M93 166V1066"/>
+  <rect class="opt" x="680.4" y="784" width="246.1" height="100" rx="12"/>
+  <rect class="card" x="5" y="80" width="176" height="86" rx="12"/>
+  <g class="icon" transform="translate(93 112)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t m" x="93" y="152">Agent</text>
+  <rect class="card" x="199.5" y="80" width="176" height="86" rx="12"/>
+  <g class="icon" transform="translate(287.5 112)"><rect x="-17" y="-13" width="34" height="26" rx="4"/><circle cx="-7" cy="-3" r="3.5"/><path d="M-13 7c.5-4 3-5.5 6-5.500s5.5 1.5 6 5.500M5-4h7M5 3h7"/></g>
+  <text class="t m" x="287.5" y="152">Identity provider</text>
+  <rect class="card" x="389.5" y="80" width="176" height="86" rx="12"/>
+  <g class="icon" transform="translate(477.5 112)"><circle cx="-12" cy="0" r="4"/><circle cx="12" cy="-10" r="4"/><circle cx="12" cy="10" r="4"/><path d="M-8 0h4c6 0 4-10 12-10M-4 0c6 0 4 10 12 10"/></g>
+  <text class="t m" x="477.5" y="152">MCP gateway</text>
+  <rect class="card" x="610.4" y="80" width="176" height="86" rx="12"/>
+  <g class="icon" transform="translate(698.4 112)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t m" x="698.4" y="152">raa-gateway</text>
+  <rect class="card" x="803" y="80" width="176" height="86" rx="12"/>
+  <g class="icon" transform="translate(891 112)"><circle cx="-11" cy="0" r="7"/><path d="M-4 0h20M9 0v7M16 0v5"/></g>
+  <text class="t m" x="891" y="152">passless daemon</text>
+  <text class="l m" x="190.3" y="198">request without a token</text>
+  <circle class="origin" cx="93" cy="210" r="3.5"/>
+  <path class="wire" d="M101 210H473.5"/>
+  <path class="wire" d="M466.5 203l7 7 -7 7"/>
+  <text class="l m" x="382.5" y="244">401, where to log in</text>
+  <circle class="origin" cx="477.5" cy="256" r="3.5"/>
+  <path class="wire dash" d="M469.5 256H97"/>
+  <path class="wire" d="M104 249l-7 7 7 7"/>
+  <text class="l m" x="190.3" y="290">OAuth login in the</text>
+  <text class="l m" x="190.3" y="309">user's browser</text>
+  <circle class="origin" cx="93" cy="321" r="3.5"/>
+  <path class="wire" d="M101 321H283.5"/>
+  <path class="wire" d="M276.5 314l7 7 -7 7"/>
+  <text class="l m" x="190.3" y="355">access token</text>
+  <text class="l m" x="190.3" y="374">of the user</text>
+  <circle class="origin" cx="287.5" cy="386" r="3.5"/>
+  <path class="wire dash" d="M279.5 386H97"/>
+  <path class="wire" d="M104 379l-7 7 7 7"/>
+  <text class="l m" x="285.3" y="420">initialize, with the token</text>
+  <circle class="origin" cx="93" cy="432" r="3.5"/>
+  <path class="wire" d="M101 432H473.5"/>
+  <path class="wire" d="M466.5 425l7 7 -7 7"/>
+  <rect class="card" x="406.2" y="454" width="142.5" height="34" rx="9"/>
+  <text class="l m" x="477.5" y="476">check the token</text>
+  <text class="l m" x="536" y="518">initialize,</text>
+  <text class="l m" x="536" y="537">same token</text>
+  <circle class="origin" cx="477.5" cy="549" r="3.5"/>
+  <path class="wire" d="M485.5 549H694.4"/>
+  <path class="wire" d="M687.4 542l7 7 -7 7"/>
+  <text class="l m" x="441" y="583">fetch the public keys, if not cached</text>
+  <circle class="origin" cx="698.4" cy="595" r="3.5"/>
+  <path class="wire" d="M690.4 595H291.5"/>
+  <path class="wire" d="M298.5 588l-7 7 7 7"/>
+  <rect class="card" x="623.8" y="617" width="149.4" height="72" rx="9"/>
+  <text class="l m" x="698.4" y="639">check signature,</text>
+  <text class="l m" x="698.4" y="658">issuer, audience,</text>
+  <text class="l m" x="698.4" y="677">lifetime, scope</text>
+  <rect class="card" x="623.8" y="707" width="149.2" height="53" rx="9"/>
+  <text class="l m" x="698.4" y="729">subject or claims</text>
+  <text class="l m" x="698.4" y="748">→ profile</text>
+  <text class="l m" x="794.7" y="848">unlock the user's store</text>
+  <circle class="origin" cx="698.4" cy="860" r="3.5"/>
+  <path class="wire" d="M706.4 860H887"/>
+  <path class="wire" d="M880 853l7 7 -7 7"/>
+  <rect class="note" x="692.4" y="795" width="53.5" height="24" rx="12"/>
+  <text class="chip" x="719.2" y="812">only</text>
+  <text class="s" x="756" y="812">with passkeys in Vault</text>
+  <text class="l m" x="794.7" y="916">start a session</text>
+  <text class="l m" x="794.7" y="935">for the profile</text>
+  <circle class="origin" cx="698.4" cy="947" r="3.5"/>
+  <path class="wire" d="M706.4 947H887"/>
+  <path class="wire" d="M880 940l7 7 -7 7"/>
+  <text class="l m" x="794.7" y="981">started</text>
+  <circle class="origin" cx="891" cy="993" r="3.5"/>
+  <path class="wire dash" d="M883 993H702.4"/>
+  <path class="wire" d="M709.4 986l-7 7 7 7"/>
+  <text class="l m" x="285.3" y="1027">Mcp-Session-Id, through the MCP gateway</text>
+  <circle class="origin" cx="698.4" cy="1039" r="3.5"/>
+  <path class="wire dash" d="M690.4 1039H97"/>
+  <path class="wire" d="M104 1032l-7 7 7 7"/>
+  <g class="bar-icon" transform="translate(632.4 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="656.4" y="44">RAA container</text>
+  <text class="head-note" x="977" y="43">trust boundary</text>
+  <path class="wire" d="M14 1097h34"/>
+  <path class="wire" d="M43 1090l7 7 -7 7"/>
+  <text class="s" x="60" y="1102">request</text>
+  <path class="wire dash" d="M142 1097h34"/>
+  <path class="wire" d="M171 1090l7 7 -7 7"/>
+  <text class="s" x="188" y="1102">answer</text>
+</svg>

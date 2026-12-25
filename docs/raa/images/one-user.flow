@@ -1,0 +1,24 @@
+title: One user, one container
+desc: On your server, Caddy listens on ports 80 and 443. An agent reaches it over HTTPS with a static token, and Caddy
+desc: passes the request over HTTP to the RAA container on port 8080. The container keeps its data on the volume
+desc: /data, and opens websites over HTTPS. Only with the pass backend, it also talks to a git remote over SSH.
+
+height 400
+
+group server 236 12 530 346 "Your server"
+card agent 10 92 118 104 agent "Agent"
+card caddy 262 108 140 72 - "Caddy" "ports 80, 443"
+
+shell raa 494 40 248 160 "RAA container"
+card gw 514 108 208 72 gateway "raa-gateway" "port 8080"
+card volume 530 268 148 66 volume "Volume" "/data"
+
+card sites 868 92 124 104 site "Websites"
+optional git 848 265 144 72 git "Git|remote"
+
+arrow agent.right -> caddy.left "HTTPS,|static token" dx=-13
+arrow caddy.right -> gw.left "HTTP" dx=-9
+arrow raa.bottom-14 -> volume.top
+arrow raa.right+24 -> sites.left "HTTPS" dx=12
+arrow raa.bottom+86 --> git.left "SSH" dx=30
+legend 14 384 "only with pass"

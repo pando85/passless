@@ -1,0 +1,37 @@
+title: The parts of remote agent access
+desc: An agent reaches raa-gateway through an MCP gateway or a TLS proxy, with its token. raa-gateway, the MCP browser
+desc: server, Chromium and the passless daemon run in one container, the trust boundary. raa-gateway starts the MCP browser
+desc: server, which drives Chromium, and talks to the daemon, which answers the passkey requests of Chromium. Chromium opens
+desc: the website. Optional parts are an identity provider, the user's own passless, Vault, and Firecrawl.
+
+height 572
+
+shell raa 412 12 392 532 "RAA container" "trust boundary"
+card gw 438 84 340 68 gateway "raa-gateway" "port 8080"
+card mcp 514 200 264 68 tools "MCP browser server"
+card browser 514 338 264 68 browser "Chromium"
+card daemon 438 456 340 68 key "passless daemon"
+
+card agent 10 62 124 112 agent "Agent"
+card front 200 82 144 72 - "MCP gateway" "or TLS proxy"
+optional pc 184 250 176 72 computer "User's own|passless"
+optional idp 10 454 170 72 id "Identity|provider"
+
+optional fc 868 182 124 104 page "Firecrawl"
+card site 868 326 124 104 site "Website"
+optional vault 868 454 124 72 vault "Vault"
+
+arrow agent.right -> front.left "HTTPS,|token"
+arrow front.right -> gw.left "HTTP,|token" dx=-13
+arrow agent.bottom --> idp.top-23 "login"
+arrow pc.top --> front.bottom "HTTPS, sealed|passkeys"
+arrow idp.right --> gw.left+20 "public keys, HTTPS" turn=391 on=0
+arrow gw.bottom+38 -> mcp.top "stdio"
+arrow gw.bottom-136 -> daemon.top-136 "Unix|socket"
+arrow mcp.bottom -> browser.top "DevTools"
+arrow browser.bottom <-> daemon.top+38 "passkey requests"
+arrow mcp.right --> fc.left "cookies" dx=13
+arrow browser.right+6 -> site.left "HTTPS" dx=13
+arrow fc.bottom --> site.top "HTTPS"
+arrow daemon.right --> vault.left "HTTPS" dx=13
+legend 14 556 "optional"

@@ -1,0 +1,30 @@
+title: A request that reaches another gateway
+desc: The agent's tool call, with session ID and token, reaches gateway 1 through the proxy, which may choose any
+desc: gateway. Gateway 1 checks the token and reads in the session ID that gateway 2 is the owner. It sends the call
+desc: there over port 8443, with TLS and both certificates. Either the owner answers: it checks the token, runs the
+desc: call, and the result goes back to the agent. Or the owner cannot be reached: the agent gets 404 and the client
+desc: starts a new session; without sessions it is a tool error and the agent opens a browser. Or it breaks off during
+desc: the call: the agent is told that the result is unknown, and the call is not sent again.
+
+participant A as Agent [agent]
+participant P as Proxy [route]
+box Gateway 1
+  participant G1 as raa-gateway [gateway]
+end
+box Gateway 2
+  participant G2 as raa-gateway | owns the session [gateway]
+end
+
+A->>P: tool call,|session ID, token
+P->>G1: any gateway
+G1->>G1: check the token, read the owner in the session ID
+G1->>G2: port 8443, TLS with both certificates
+alt the owner answers
+  G2->>G2: check the token, run the call
+  G2-->>G1: result
+  G1-->>A: result
+else the owner cannot be reached
+  G1-->>A: 404, the client starts a new session|(without sessions: tool error, the agent opens a browser)
+else it breaks off during the call
+  G1-->>A: result unknown, not sent again
+end

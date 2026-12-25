@@ -236,3 +236,11 @@ uninstall: uninstall-systemd uninstall-udev uninstall-sysusers uninstall-binary 
 .PHONY: check-doc-links
 check-doc-links: ## check internal markdown links in docs/
 	@tools/check-doc-links.sh
+
+.PHONY: diagrams
+diagrams: ## draw the pictures of docs/ from their sources
+	@tools/diagrams/build.py
+
+.PHONY: check-diagrams
+check-diagrams: ## check that the pictures of docs/ match their sources
+	@tools/diagrams/build.py --check

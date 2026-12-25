@@ -1,0 +1,33 @@
+title: The end of a session
+desc: A session ends when the client is done and sends DELETE /mcp, when nobody uses it for 15 minutes, or for other
+desc: reasons: it is replaced, its token is revoked, the gateway stops. raa-gateway forgets the session, writes
+desc: session_end to its audit, and ends the MCP browser server. The passless daemon ends the agent's session, closes
+desc: Chromium and deletes its profile, and writes principal.exit to its audit. If it was the last session of a user
+desc: with Vault, raa-gateway has the daemon lock the store, and the daemon revokes the Vault token. The website's own
+desc: session is not logged out.
+
+participant A as Agent [agent]
+box RAA container
+  participant G as raa-gateway [gateway]
+  participant W as MCP browser server [tools]
+  participant D as passless daemon [key]
+  participant B as Chromium [browser]
+end
+
+alt the client is done
+  A->>G: DELETE /mcp
+else nobody uses it
+  G->>G: idle for 15 minutes
+else other reasons
+  G->>G: replaced,|token revoked,|gateway stops, ...
+end
+G->>G: forget the session, audit: session_end
+G->>W: end it
+D->>D: end the agent's session
+D->>B: close it, delete its profile
+D->>D: audit: principal.exit
+opt for the last session of a user with Vault
+  G->>D: lock the store
+  D->>D: revoke the Vault token
+end
+Note over D,B: the website's own session is not logged out
