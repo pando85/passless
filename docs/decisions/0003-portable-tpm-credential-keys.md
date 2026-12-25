@@ -247,7 +247,7 @@ Per credential:
 7. Build the new portable record carrying over credential ID, RP ID/name, user, algorithm,
    `credProtect`, `cred_random` (hmac-secret state), creation time, and discoverable flag; the
    signing blobs are the imported `TPM2B_PUBLIC`/`TPM2B_PRIVATE`; metadata is sealed under the
-   portable parent (with the AAD binding from [Remaining work](#remaining-work) once implemented).
+   portable parent (with the AAD binding of [Phase 3](#phase-3--required-security-and-correctness-)).
 8. Back up the legacy record, then **atomically write** the new portable record.
 9. Zeroize the legacy raw private key and all temporary buffers.
 10. Only replace/remove the legacy record after the new record passes the local sign/verify test;
