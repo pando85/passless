@@ -35,7 +35,7 @@ mod session;
 use session::{ClientSession, Parsed, parse_from_browser};
 
 use crate::agent::cdp_filter::{AGENT_ID_LIMIT, ExtensionCdpFilter};
-use crate::agent::sign::constant_time_eq;
+use crate::util::constant_time_eq;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -590,6 +590,9 @@ impl Relay {
     /// Undo what `browser-control` left on the root session: its sessions, whose events nobody
     /// reads any more, and auto-attach, which could leave new pages waiting for a debugger.
     fn tidy(&mut self) {
+        for command in self.filter.take_commands() {
+            self.send_to_browser(&command);
+        }
         for session in self.filter.root_sessions() {
             self.send_command(
                 "Target.detachFromTarget",

@@ -39,7 +39,7 @@ here, is:
 
 ```json
 {"audit":"daemon","pod":"raa-7d9f","chain":"5c1e0f…","sequence":42,"wall_time_ms":1796799599999,
- "monotonic_ms":81234,"previous_hash":"9a…","hash":"e0…","payload":"{\"v\":8,\"ts\":…}"}
+ "monotonic_ms":81234,"previous_hash":"9a…","hash":"e0…","payload":"{\"v\":9,\"ts\":…}"}
 ```
 
 `payload` is the exact record as a string, which the hash covers together with `sequence`, both times and

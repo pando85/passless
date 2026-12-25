@@ -2086,12 +2086,15 @@ impl BrowserProcessManager {
         let listener =
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(failed)?;
         let cdp = entry.cdp.take().ok_or(CdpError::NoCdpEndpoints)?;
+        // Messages kept for `browser-control` have no reader any more, but the relay detaches the
+        // sessions they opened.
+        for raw in std::mem::take(&mut entry.cdp_buffer) {
+            entry.cdp_filter.inbound(&raw);
+        }
         let filter = std::mem::replace(
             &mut entry.cdp_filter,
             ExtensionCdpFilter::new(AGENT_EXTENSION_ID),
         );
-        // Messages kept for `browser-control` have no reader any more.
-        entry.cdp_buffer.clear();
         let relay = CdpRelay::start(
             listener,
             BrowserPipes {
@@ -6780,6 +6783,57 @@ mod tests {
         assert!(
             matches!(refused, Err(CdpError::BrowserExited)),
             "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn the_relay_detaches_sessions_that_browser_control_had_not_read_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let _browser = launch_with_a_script(&mut mgr, dir.path(), "wait");
+        let lease_id = mgr.lease_ids().remove(0);
+        let (commands, _browser_end) = mgr.set_silent_cdp(&lease_id);
+        let worker = format!("chrome-extension://{AGENT_EXTENSION_ID}/worker.js");
+        for (session, kind, url) in [
+            ("PAGE", "page", "https://rp.test/"),
+            ("WORKER", "service_worker", worker.as_str()),
+        ] {
+            let event = serde_json::json!({
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": session,
+                    "targetInfo": {"targetId": format!("T-{session}"), "type": kind, "url": url},
+                    "waitingForDebugger": false,
+                },
+            });
+            let lease = mgr.leases.get_mut(&lease_id).unwrap();
+            lease.cdp_buffer.push_back(event.to_string());
+        }
+        mgr.serve_cdp_relay(&lease_id, relay_options).unwrap();
+
+        let mut detached = Vec::new();
+        for frame in std::io::BufRead::split(std::io::BufReader::new(commands), 0) {
+            let command: serde_json::Value = serde_json::from_slice(&frame.unwrap()).unwrap();
+            match command["method"].as_str().unwrap() {
+                "Target.detachFromTarget" => {
+                    let session = command["params"]["sessionId"].as_str().unwrap();
+                    detached.push(session.to_string());
+                }
+                // The last command of the start.
+                "Target.setDiscoverTargets" => break,
+                _ => {}
+            }
+        }
+        detached.sort();
+        // The filter had detached the worker's already.
+        detached.dedup();
+        assert_eq!(detached, ["PAGE", "WORKER"]);
+        stop_browsers(
+            mgr.leases.get_mut(&lease_id),
+            StopTimeouts {
+                sigterm: Duration::from_millis(50),
+                sigkill: Duration::from_secs(5),
+            },
         );
     }
 
