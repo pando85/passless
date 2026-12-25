@@ -2711,6 +2711,10 @@ impl<
             Err(error) => Err(error),
         };
         match answer {
+            _ if self.cancelled.load(Ordering::Relaxed) => {
+                warn!("The PIN was not set: the client cancelled");
+                Err(StatusCode::KeepaliveCancel)
+            }
             Ok(NotificationResult::Accepted) => Ok(()),
             Ok(NotificationResult::Denied | NotificationResult::Dismissed) => {
                 warn!("The PIN was not set: denied, closed or timed out");
@@ -3936,6 +3940,8 @@ mod pin_state_tests {
                 lock_shared_storage(&service.storage).count_credentials()
             };
             assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
+            let asked = prompts.changes.lock().unwrap().pop().unwrap();
+            assert_eq!(asked.0, FIRST_PIN_TITLE);
 
             assert_ne!(answer(&mut service, &delete(1, &[0; 32]))[0], 0);
             let permitted = |service: &mut _, site| {
@@ -6854,6 +6860,21 @@ cat > "$output"
                 assert_eq!(human.asked(), (0, 0), "{settings:?}");
                 human.token(CM_PERMISSION, None);
             }
+        }
+
+        #[test]
+        fn a_yes_after_a_cancel_sets_no_pin() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let settings = Settings::all().next().expect("settings");
+            let mut human = Human::new(&passkey, settings);
+            let cancelled = human.service.cancelled();
+            cancelled.store(true, Ordering::Relaxed);
+            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x2d);
+            assert_eq!(human.asked(), (0, 1));
+            assert!(!human.pin_is_set());
+
+            cancelled.store(false, Ordering::Relaxed);
+            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x00);
         }
 
         /// While the question is open, agents can use the store.
