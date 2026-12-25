@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [v0.35.0](https://github.com/pando85/passless/tree/v0.35.0) - 2026-12-25
 
-The one-way sync is new: your own Passless can send copies of chosen passkeys to a server, for your agents there. It is experimental, and off until you set it up. Passkeys and settings of 0.34.0 work as they are.
+The one-way sync is new: your own Passless can send copies of chosen passkeys to a server, for your agents there. It is experimental, and off until you set it up.
 
 ### Before you upgrade
 
