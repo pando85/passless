@@ -243,6 +243,9 @@ audit: {stdout: true}
 networkPolicy: {enabled: true}
 ```
 
+**If the release runs already,** upgrade with `replicaCount: 1` first, and raise it in a second upgrade: otherwise agents
+get 404 again and again until all pods are ready.
+
 [High availability](https://github.com/pando85/passless/blob/master/docs/raa/high-availability.md) has the certificate,
 the sizes (**an update needs room for twice the pods**), what users notice, and troubleshooting.
 
@@ -308,8 +311,9 @@ helm upgrade passless-raa oci://ghcr.io/pando85/helm-charts/passless-raa -n pass
 To rotate the encryption key, add the new one to the Secret, point `encryption.key` to it and
 `encryption.previousKey` to the old one, and upgrade. With `peers` this takes
 [two steps](https://github.com/pando85/passless/blob/master/docs/raa/high-availability.md#changes-in-two-steps).
-Keep the old one: a passkey that is still under a removed key cannot be opened, until you set that key again. The other
-passkeys work.
+Keep the old key until every passkey has been encrypted again:
+[how to see that](https://github.com/pando85/passless/blob/master/docs/raa/vault.md#changing-the-encryption-key).
+A passkey that is still under a removed key cannot be opened, until you set that key again. The other passkeys work.
 
 ## Uninstallation
 

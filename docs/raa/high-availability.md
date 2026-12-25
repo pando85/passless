@@ -10,7 +10,7 @@ that the others lack, except its live browsers. **A live browser never moves to 
 - [What you get](#what-you-get)
 - [The parts](#the-parts)
 - [The life of a pod](#the-life-of-a-pod)
-- [What users and agents notice](#what-users-and-agents-notice)
+- [What users and agents notice](#what-users-and-agents-notice), and [measured times](#measured-times)
 - [What Vault must offer](#what-vault-must-offer)
 - [How many pods, and how large](#how-many-pods-and-how-large)
 - [From one pod to several](#from-one-pod-to-several), and [back](#back-to-one-pod-without-peers)
@@ -27,7 +27,7 @@ that the others lack, except its live browsers. **A live browser never moves to 
 | **An update** | Ends all sessions. No sign-ins until the new pod is ready | Cuts no session that is in use: the new pod starts first, and the old one lets its sessions finish | The same, pod after pod |
 | **A node is drained** | The same as an update | Sessions in use survive, but requests fail until the new pod is ready elsewhere, about half a minute | Nobody has to wait |
 | **The pod crashes** | Its sessions end. It restarts within seconds | The same, but it takes about 15 seconds longer | The sessions of this pod end, and their users go on with another one at once |
-| **The node is lost** | No service until Kubernetes gives it up, after about 6 minutes. With a volume often longer | The same, without the volume | The sessions of this pod end. Others go on, though some requests may still be sent to the lost pod for up to a minute |
+| **The node is lost** | No service until Kubernetes gives it up, after about 6 minutes. With a volume often longer | The same, without the volume | The sessions of this pod end. Others go on, though some requests may still be sent to the lost pod for about a minute |
 | **Needs** | Nothing | Identity provider, Vault, a certificate, and room for a second pod during an update | The same, and room for twice the pods during an update |
 
 - **One pod with `peers` is enough** if you want updates that disturb nobody, and can live with a few minutes without
@@ -157,7 +157,7 @@ gantt
 | **A pod is replaced or removed** | Nothing, for up to `drainTimeout`. Then the call under way is answered with "result is unknown", and the next one with 404 | Ends after `drainIdle` without a request. The next call gets 404 | Opens on another pod at once, with the same passkeys |
 | **The daemon of a pod dies** | The call under way is answered with "result is unknown", the next one with 404 | The next call gets 404 | Opens on another pod at once |
 | **A pod dies** | The same, if the call came in through another pod. If it came in through this one, the connection breaks off. That also happens to calls for other pods' sessions, which then go on | The next call gets 404 | Opens on another pod at once |
-| **A node is cut off** | As when a pod dies, but the call under way takes up to 20 seconds to get its answer | The next call gets 404 after 2 seconds | The same. Until Kubernetes notices, after about 50 seconds, some requests go to the lost pod and time out |
+| **A node is cut off** | As when a pod dies, but the call under way takes up to 20 seconds to get its answer | The next call gets 404 after 2 seconds | The same. Until Kubernetes notices, after 40 to 60 seconds, some requests go to the lost pod and time out |
 | **Vault does not answer** | Goes on. Sign-ins in it fail | Goes on | Fails (502), on all pods |
 
 - **After a 404** clients start a new session, [most of them by
@@ -168,6 +168,29 @@ gantt
 - **A sign-in that was cut off** does no harm: no signature counter is used twice, and the agent can try again.
 - **Users do not log in again** at the identity provider for any of this. Their tokens are good for all pods.
 - **A new passkey** can take a minute until another pod that has the user's store open already sees it.
+- **Passkeys that users [send from their computers](sync.md)** may go to any pod: all have the same key for them, which
+  comes from the encryption key. The other pods see it, and also a deletion, within a minute.
+
+### Measured times
+
+From the [gate for releases](../../RELEASE.md), in [kind](https://kind.sigs.k8s.io) with Kubernetes' default
+settings, two or three pods on nodes of their own, the images already on the nodes, and agents that sign in with real
+browsers. Your cluster may need longer to start a pod.
+
+| What happened | What took how long |
+| --- | --- |
+| **The node with a user's session was cut off** | The call under way was answered after 14 seconds, the next one got 404 after 2 seconds, and 20 to 21 seconds after the cut the user was signed in again in a new session. No sign-in was repeated. Other users' sessions went on through another pod: 388 calls, the slowest took 0.3 to 1.8 seconds, depending on the run |
+| **The container with a user's session was killed** | 4 seconds later the user was signed in again in a new session |
+| **A node was cut off or switched off:** requests that each open a new connection | About one in ten timed out during the first minute, the last ones after 39 to 63 seconds |
+| **A node without sessions was switched off** | New sessions of others opened and signed in within 4 to 7 seconds, also right after it |
+| **A lost pod was replaced** | A new one was ready after 6 minutes, as Kubernetes waits 5 minutes after it has noticed |
+| **An update of three pods** | 10 to 14 seconds, plus the drain of the old ones. None of 469 calls failed while all pods were replaced twice |
+| **An update of two pods, with clients of the older MCP revisions and of 2026-07-28** at the same time | None of 260 calls and 12 sign-ins failed, and none of 282 and 12 through agentgateway |
+| **From 0.34.0 or 0.35.1 with one pod to one with `peers`** | 5 to 16 seconds from the last answer to the next sign-in |
+| **Vault was sealed for a minute** | A sign-in failed after 1 second, a new session with 502 at once. In open sessions no other call failed. The pods could be replaced meanwhile, in 6 to 12 seconds. 2 seconds after Vault was back, the same session could sign in again, and after 7 seconds another user had signed in in a new one |
+| **The identity provider was gone for a minute** | Sessions and sign-ins went on. A pod that started meanwhile did not become ready, so the update waited; it was complete 7 to 36 seconds after the provider was back |
+| **The Secret with the pods' certificate was changed** | The pods used the new files after 6 to 77 seconds. No sign-in failed |
+| **A new passkey** | A pod with an open store of the user saw it after 36 to 57 seconds, also one that the [sync](sync.md) had sent |
 
 ## What Vault must offer
 
@@ -188,23 +211,25 @@ more:
 
 ## How many pods, and how large
 
-Every session is a browser with a few hundred MB of memory. A pod has at most `gateway.maxSessions` of them (8), and a
-user `gateway.maxSessionsPerUser` (4) on each pod.
+Every session is a browser and its MCP server, with a few hundred MB of memory. A pod has at most `gateway.maxSessions`
+of them (8), and a user `gateway.maxSessionsPerUser` (4) on each pod.
 
 ```text
 pods            = sessions at the same time / gateway.maxSessions, rounded up, + 1 for a pod that is missing
-memory of a pod = gateway.maxSessions x memory of a browser (300 to 500 MB; heavy sites more) + 512 MB
+memory of a pod = gateway.maxSessions x memory of a session (300 MB; 500 with large sites, 800 after many of them) + 1 GB
 room for them   = 2 x pods x memory of a pod
 ```
 
-For example, 20 sessions at the same time with 8 on each pod: 3 pods, and one more, are 4. With 4 GB for each pod they
-need 16 GB, and room for 32 GB during an update.
+For example, 20 sessions at the same time with 8 on each pod: 3 pods, and one more, are 4. With 5 GB for each pod they
+need 20 GB, and room for 40 GB during an update.
 
 - **Why twice?** Pods that drain keep their browsers and their memory while the new ones already run. **If you update
   again within `drainTimeout`, there are three generations.** A `ResourceQuota` must allow for it too. A new pod that
   finds no room stays *Pending*, and the update waits, without harm to the sessions.
-- **Requests and limits:** `resources.requests.memory` is what the scheduler counts with; the chart's 512 MB are for an
-  idle pod. Set what the pod really uses, and a limit above it: a pod over its limit is killed with all its sessions.
+- **Requests and limits:** `resources.requests.memory` is what the scheduler counts with; the chart's 512 MB are for one
+  browser. Set the memory of a pod from above. The limit must be higher, since a pod over it is killed with all its
+  sessions: 8 GB for 8 sessions, as [values.yaml](../../charts/passless-raa/values.yaml) suggests, also have room for many
+  large sites and for full volumes.
 - **Nodes:** the chart spreads the pods over the nodes where it can (`topologySpreadConstraints`). If it cannot, it puts
   two on one node rather than none. A node drain stops one pod at a time (`podDisruptionBudget.maxUnavailable`).
 - **Disk:** `/data` is on the node's own disk. The gateway's audit takes up to 200 MB of it, the daemon's grows until
@@ -280,7 +305,7 @@ it at a quiet time. In this example the release is `passless-raa` in the namespa
 4. **The values,** besides those for `oidc` and `vault`:
 
    ```yaml
-   replicaCount: 2                             # 1 is allowed too
+   replicaCount: 1                             # more in step 6
    peers:
      enabled: true
      tls: {existingSecret: raa-peers}
@@ -292,7 +317,11 @@ it at a quiet time. In this example the release is `passless-raa` in the namespa
      # from, extraEgress: as before
    ```
 5. **`helm upgrade`,** then [wait until the old pod is gone](#changes-in-two-steps).
-6. **Test it.** `kubectl -n raa get pods -o wide` shows the pods on different nodes. Start an agent, let it sign in
+6. **`replicaCount: 2`** or more, and `helm upgrade` again. This ends no session. Do not do it together with step 5:
+   Kubernetes would first start more pods of the *old* kind, and leave the old one in the Service until all new ones are
+   ready. They do not know each other's sessions, so agents get 404 again and again meanwhile: for 55 seconds when we
+   tried it with three pods, and for 5 and 16 seconds in two steps.
+7. **Test it.** `kubectl -n raa get pods -o wide` shows the pods on different nodes. Start an agent, let it sign in
    somewhere, delete the pod that has its session (`"event":"session_start"` in its output) with `kubectl -n raa delete
    pod --wait=false POD`, and go on working: the agent should notice nothing.
 
@@ -334,14 +363,17 @@ back or is deleted from the cluster; make sure that the machine is really off be
 
 | Change | First step | Wait | Second step | When the old one may go |
 | --- | --- | --- | --- | --- |
-| **Encryption key** of the passkeys | Finish an earlier change, as there is only one `previousKey`. Add the new key to the Secret, name it in `encryption.previousKey`, upgrade | Yes | Swap the names in `encryption.key` and `encryption.previousKey`, upgrade | When every passkey was written again with the new one: [Vault](vault.md#how-it-behaves). Never delete it before |
+| **Encryption key** of the passkeys | Finish an earlier change, as there is only one `previousKey`. Add the new key to the Secret, name it in `encryption.previousKey`, upgrade | Yes | Swap the names in `encryption.key` and `encryption.previousKey`, upgrade | When every single passkey was encrypted again: [how to see that](vault.md#changing-the-encryption-key). Not before, or agents cannot sign in with the others |
 | **Key for the session IDs** | Add the new key to the Secret, name it in `peers.handleKey.previousKey`, upgrade | Yes | Swap `key` and `previousKey` in `peers.handleKey`, upgrade | After the next wait: empty `previousKey`, upgrade |
 | **CA of the pods** | Add the new CA to `ca.crt`, so that it has both | 2 minutes | Replace `tls.crt` and `tls.key` with those of the new CA | After 2 more minutes: take the old CA out of `ca.crt` |
 
 - **What goes wrong in one step:** a pod cannot read a passkey that another one has already encrypted with a key it does
   not know, and answers 404 for sessions whose ID it cannot check.
+- **With a new encryption key, users who [send their passkeys](sync-server.md) must log in again,** as with one pod. Tell
+  them, with the new fingerprint, when no pod from before the second upgrade is left (the command above): until then one
+  that drains can still answer with the old key, and then they must log in once more.
 - **The CA needs no upgrade,** since the pods read these files again when they change. The 2 minutes are for Kubernetes,
-  which takes up to about a minute to bring a changed Secret into the pods. With cert-manager, `ca.crt` and the
+  which needed up to 77 seconds in our tests to bring a changed Secret into the pods. With cert-manager, `ca.crt` and the
   certificate would change at the same time: put the files of these steps into a Secret of your own and name that in
   `peers.tls.existingSecret` first.
 - **A renewed certificate of the same CA** needs none of this.
@@ -412,9 +444,10 @@ open. All ways, with their effects: [removing a user](oidc.md#removing-a-user).
   That secures only port 8443 again. Also think of the rest that was in the pod:
   - Access tokens work until they expire: end the users' sessions at the identity provider, and [disable the users in
     Vault](vault.md#how-it-behaves) until then.
-  - The [encryption key](#changes-in-two-steps) was in the pod too: rotate it.
-  - Users who had sessions there log out everywhere at the websites, since the cookies may be copied. If a passkey may
-    have been read, replace it.
+  - Users who had sessions there log out everywhere at the websites, since the cookies may be copied.
+  - The encryption key was in the pod too. [Change it](#changes-in-two-steps), but that does not protect what could be read
+    until then: a passkey keeps the old key until its next sign-in, and its older versions in Vault keep it after that.
+    Whoever may have a copy of a passkey is stopped only by replacing it at the website.
 
 ## Troubleshooting
 
