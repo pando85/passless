@@ -29,6 +29,7 @@ use soft_fido2::{
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -234,6 +235,8 @@ fn is_uv_blocked_response(response: &[u8]) -> bool {
     response == [StatusCode::UvBlocked as u8]
 }
 
+/// authenticatorMakeCredential.
+const CMD_MAKE_CREDENTIAL: u8 = 0x01;
 /// authenticatorClientPIN.
 const CMD_CLIENT_PIN: u8 = 0x06;
 
@@ -628,13 +631,31 @@ fn insecure_dirs_startup_message(insecure: &[(PathBuf, u32)]) -> Option<(String,
     ))
 }
 
+/// How the callbacks ask the user, shared with the service.
+#[derive(Clone)]
+struct Asking {
+    prompts: PromptHandle,
+    /// Whether the request being handled is a registration. soft-fido2 tells its callbacks only a text
+    /// for the user, which is not made to decide by.
+    registering: Arc<AtomicBool>,
+}
+
+impl Asking {
+    fn new(prompts: PromptHandle) -> Self {
+        Self {
+            prompts,
+            registering: Arc::default(),
+        }
+    }
+}
+
 /// Passless authenticator callbacks implementation
 pub struct PasslessCallbacks<S: CredentialStorage, P: PinStorage> {
     storage: Arc<Mutex<S>>,
     pin_storage: Option<Arc<Mutex<P>>>,
     security_config: SecurityConfig,
     pin_config: PinConfig,
-    prompts: PromptHandle,
+    asking: Asking,
     held_pin_state: Arc<Mutex<HeldPinState>>,
 }
 
@@ -653,18 +674,18 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
             pin_storage,
             security_config,
             pin_config,
-            desktop_prompts(),
+            Asking::new(desktop_prompts()),
             Arc::default(),
         )
     }
 
-    /// Like [`Self::new`], asking the user through `prompts`.
+    /// Like [`Self::new`], asking the user as `asking` says.
     fn with_prompts(
         storage: Arc<Mutex<S>>,
         pin_storage: Option<Arc<Mutex<P>>>,
         security_config: SecurityConfig,
         pin_config: PinConfig,
-        prompts: PromptHandle,
+        asking: Asking,
         held_pin_state: Arc<Mutex<HeldPinState>>,
     ) -> Self {
         Self {
@@ -672,7 +693,7 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
             pin_storage,
             security_config,
             pin_config,
-            prompts,
+            asking,
             held_pin_state,
         }
     }
@@ -783,8 +804,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             }
         }
 
-        let is_registration = info.to_lowercase().contains("registration")
-            && !info.to_lowercase().contains("credential excluded");
+        let is_registration = self.asking.registering.load(Ordering::Relaxed);
 
         let should_verify = if is_registration {
             self.security_config.user_verification_registration
@@ -812,7 +832,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             return Ok(UpResult::Accepted);
         }
 
-        let answer = lock_prompts(&self.prompts).user_presence(
+        let answer = lock_prompts(&self.asking.prompts).user_presence(
             info,
             Some(rp),
             user,
@@ -907,7 +927,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             }
         }
 
-        let answer = lock_prompts(&self.prompts).user_verification(
+        let answer = lock_prompts(&self.asking.prompts).user_verification(
             info,
             Some(rp),
             user,
@@ -957,7 +977,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             if let Some((title, body)) = write_blocked_message(credential.rp_id, is_new, &insecure)
                 .or_else(|| shared_dir_message(credential.rp_id, is_new, &blocked?))
             {
-                lock_prompts(&self.prompts).storage_problem(&title, &body);
+                lock_prompts(&self.asking.prompts).storage_problem(&title, &body);
             }
             return Err(e);
         }
@@ -1143,7 +1163,7 @@ pub struct AuthenticatorService<
     /// PIN storage for checking whether a PIN is configured
     pin_storage: Option<Arc<Mutex<P>>>,
     /// The questions asked of the user; shared with the callbacks.
-    prompts: PromptHandle,
+    asking: Asking,
     /// Seconds the lowering consent prompt waits before it counts as denied.
     notification_timeout: u32,
 }
@@ -1169,7 +1189,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         pin_storage: Option<Arc<Mutex<P>>>,
         security_config: SecurityConfig,
         pin_config: PinConfig,
-        prompts: PromptHandle,
+        asking: Asking,
         held_pin_state: Arc<Mutex<HeldPinState>>,
     ) -> Result<ServiceAuthenticator<S, P, SoftwareCredentialKeyProvider>> {
         let options = AuthenticatorOptions {
@@ -1230,7 +1250,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             pin_storage.clone(),
             security_config,
             pin_config.clone(),
-            prompts,
+            asking,
             held_pin_state.clone(),
         );
 
@@ -1279,12 +1299,12 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         security_config: SecurityConfig,
         pin_config: PinConfig,
     ) -> Result<Self> {
-        let prompts = desktop_prompts();
+        let asking = Asking::new(desktop_prompts());
         let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
         let pin_required = pin_config.enforcement == PinEnforcement::Required;
         let build: BuildAuthenticator<S, P, _> = {
             let (storage, pin_storage) = (storage.clone(), pin_storage.clone());
-            let (security_config, prompts) = (security_config.clone(), prompts.clone());
+            let (security_config, asking) = (security_config.clone(), asking.clone());
             let held_pin_state = held_pin_state.clone();
             Box::new(move |always_uv| {
                 Self::build_authenticator(
@@ -1295,7 +1315,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
                         ..security_config.clone()
                     },
                     pin_config.clone(),
-                    prompts.clone(),
+                    asking.clone(),
                     held_pin_state.clone(),
                 )
             })
@@ -1316,7 +1336,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
             credential_backup_supported: true,
             pending_backups: HashMap::new(),
             pin_storage,
-            prompts,
+            asking,
             notification_timeout: security_config.notification_timeout,
         };
         service.refresh_pin_state()?;
@@ -1337,7 +1357,7 @@ impl<
         security_config: SecurityConfig,
         pin_config: PinConfig,
         key_provider: SharedKeyProvider<K>,
-        prompts: PromptHandle,
+        asking: Asking,
         held_pin_state: Arc<Mutex<HeldPinState>>,
     ) -> Result<ServiceAuthenticator<S, P, K>> {
         let options = AuthenticatorOptions {
@@ -1389,7 +1409,7 @@ impl<
             pin_storage.clone(),
             security_config,
             pin_config.clone(),
-            prompts,
+            asking,
             held_pin_state.clone(),
         );
 
@@ -1441,12 +1461,12 @@ impl<
         security_config: SecurityConfig,
         pin_config: PinConfig,
     ) -> Result<Self> {
-        let prompts = desktop_prompts();
+        let asking = Asking::new(desktop_prompts());
         let held_pin_state = Arc::<Mutex<HeldPinState>>::default();
         let pin_required = pin_config.enforcement == PinEnforcement::Required;
         let build: BuildAuthenticator<S, P, _> = {
             let (storage, pin_storage) = (storage.clone(), pin_storage.clone());
-            let (security_config, prompts) = (security_config.clone(), prompts.clone());
+            let (security_config, asking) = (security_config.clone(), asking.clone());
             let held_pin_state = held_pin_state.clone();
             let key_provider = Arc::new(key_provider);
             Box::new(move |always_uv| {
@@ -1459,7 +1479,7 @@ impl<
                     },
                     pin_config.clone(),
                     SharedKeyProvider(key_provider.clone()),
-                    prompts.clone(),
+                    asking.clone(),
                     held_pin_state.clone(),
                 )
             })
@@ -1480,7 +1500,7 @@ impl<
             credential_backup_supported: false,
             pending_backups: HashMap::new(),
             pin_storage,
-            prompts,
+            asking,
             notification_timeout: security_config.notification_timeout,
         };
         service.refresh_pin_state()?;
@@ -1542,7 +1562,7 @@ impl<
              again when it can be read, without a restart"
         );
         if !std::mem::replace(&mut self.pin_problem_shown, true) {
-            lock_prompts(&self.prompts).storage_problem(
+            lock_prompts(&self.asking.prompts).storage_problem(
                 "Passless can't read its PIN state",
                 "Passkeys can't be used until it can be read, because a PIN may be set. Check that \
                  the GPG key, the TPM or the disk is available, then try again. The log has the \
@@ -1565,7 +1585,7 @@ impl<
         }
         error!("{PIN_RESTART_HINT}");
         if !std::mem::replace(&mut self.pin_restart_shown, true) {
-            lock_prompts(&self.prompts).storage_problem(
+            lock_prompts(&self.asking.prompts).storage_problem(
                 "Passless must be restarted to use the PIN",
                 PIN_RESTART_HINT,
             );
@@ -1590,7 +1610,7 @@ impl<
         }
         error!("The PIN state can't be saved, so no PIN is accepted. {blocked}");
         if !std::mem::replace(&mut self.pin_blocked_shown, true) {
-            lock_prompts(&self.prompts).storage_problem(
+            lock_prompts(&self.asking.prompts).storage_problem(
                 "The PIN can't be used",
                 &format!("{blocked}\nThen try again."),
             );
@@ -2086,7 +2106,7 @@ impl<
             return Ok(());
         }
 
-        let mut prompts = lock_prompts(&self.prompts);
+        let mut prompts = lock_prompts(&self.asking.prompts);
         match prompts.interaction_is_automatic() {
             Ok(false) => {}
             Ok(true) => {
@@ -2126,6 +2146,10 @@ impl<
 
     /// Process a CTAP request and generate a response
     pub fn handle(&mut self, request: &[u8], response_buffer: &mut Vec<u8>) -> Result<()> {
+        let registering = request.first() == Some(&CMD_MAKE_CREDENTIAL);
+        self.asking
+            .registering
+            .store(registering, Ordering::Relaxed);
         let result = self.handle_request(request, response_buffer);
         // soft-fido2 reports a CTAP error as a one-byte status response, not as an `Err`, so
         // inspect what is actually answered, whichever handler answered it.
@@ -2269,10 +2293,10 @@ impl<
             )
         };
         if let Some((title, body)) = insecure_dirs_startup_message(&insecure) {
-            lock_prompts(&self.prompts).storage_problem(&title, &body);
+            lock_prompts(&self.asking.prompts).storage_problem(&title, &body);
         }
         if let Some(blocked) = blocked {
-            lock_prompts(&self.prompts).storage_problem(STORE_BLOCKED_TITLE, &blocked);
+            lock_prompts(&self.asking.prompts).storage_problem(STORE_BLOCKED_TITLE, &blocked);
         }
     }
 
@@ -2285,7 +2309,7 @@ impl<
     /// Replace the questions asked of the user (tests).
     #[cfg(test)]
     pub fn set_prompts(&self, prompts: impl crate::human_prompts::HumanPrompts + 'static) {
-        *lock_prompts(&self.prompts) = Box::new(prompts);
+        *lock_prompts(&self.asking.prompts) = Box::new(prompts);
     }
 
     /// Register a custom CTAP command handler
@@ -2579,7 +2603,7 @@ mod pin_state_tests {
             )))),
             SecurityConfig::default(),
             PinConfig::default(),
-            Arc::new(Mutex::new(Box::new(prompts.clone()))),
+            Asking::new(Arc::new(Mutex::new(Box::new(prompts.clone())))),
             Arc::default(),
         );
 
@@ -5631,6 +5655,118 @@ cat > "$output"
         let response = send_set_cred_protect(&mut service, &ids, 1, authorized_v1(&token, &ids, 1));
         assert_eq!(response.first(), Some(&0x00), "{response:02x?}");
         assert_eq!(stored_level(&service, &credential.id), Some(1));
+    }
+
+    /// `user_verification_registration` decides about registrations and
+    /// `user_verification_authentication` about sign-ins, and neither about the other.
+    #[test]
+    fn each_verification_setting_decides_about_its_own_operation() {
+        use crate::credential_protection::test_support::test_credential;
+
+        use ciborium::{Value, cbor};
+
+        const RP_ID: &str = "example.com";
+        const HASH: [u8; 32] = [0x5a; 32];
+
+        /// The request, with the pinUvAuthParam of `token` at key `auth_key` if there is one.
+        fn request(
+            command: u8,
+            mut params: Vec<(i64, Value)>,
+            token: Option<[u8; 32]>,
+            auth_key: i64,
+        ) -> Vec<u8> {
+            if let Some(token) = token {
+                let param = platform::authenticate(&token, &HASH);
+                params.push((auth_key, Value::Bytes(param)));
+                params.push((auth_key + 1, Value::from(2)));
+            }
+            let params = params.into_iter().map(|(k, v)| (Value::from(k), v));
+            let mut request = vec![command];
+            ciborium::into_writer(&Value::Map(params.collect()), &mut request).unwrap();
+            request
+        }
+
+        let passkey = test_credential(1, RP_ID, Some(1));
+        let hash = || Value::Bytes(HASH.to_vec());
+        let id = || Value::Bytes(passkey.id.clone());
+        let registration = vec![
+            (1, hash()),
+            (2, cbor!({ "id" => RP_ID }).unwrap()),
+            (3, cbor!({ "id" => id(), "name" => "user" }).unwrap()),
+            (4, cbor!([{ "alg" => -7, "type" => "public-key" }]).unwrap()),
+        ];
+        let sign_in = vec![
+            (1, Value::from(RP_ID)),
+            (2, hash()),
+            (
+                3,
+                cbor!([{ "id" => id(), "type" => "public-key" }]).unwrap(),
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for case in 0..64u8 {
+            let [
+                registering,
+                on_registration,
+                on_sign_in,
+                always_uv,
+                with_pin,
+                with_token,
+            ] = [1, 2, 4, 8, 16, 32].map(|bit| case & bit != 0);
+            let (mut service, _dir) = cred_protect_service_with(
+                std::slice::from_ref(&passkey),
+                with_pin,
+                SecurityConfig {
+                    always_uv,
+                    user_verification_registration: on_registration,
+                    user_verification_authentication: on_sign_in,
+                    ..Default::default()
+                },
+                PinConfig::default(),
+            );
+            let (prompts, log) = ScriptedPrompts::new(Ok(NotificationResult::Accepted));
+            service.set_prompts(prompts);
+            let operations = [(0x01, &registration, 0x01, 8), (0x02, &sign_in, 0x02, 6)];
+            let (command, params, permission, auth_key) = operations[usize::from(!registering)];
+            // The other operation before it must not matter.
+            let (other, other_params, _, key) = operations[usize::from(registering)];
+            let other = request(other, other_params.clone(), None, key);
+            service.handle(&other, &mut Vec::new()).expect("handle");
+            *log.lock().unwrap() = PromptLog::default();
+
+            let token = with_token.then(|| {
+                let way = if with_pin {
+                    platform::Way::Pin(platform::PIN)
+                } else {
+                    platform::Way::BuiltInUv
+                };
+                platform::token(&mut service, 2, way, permission, Some(RP_ID)).expect("token")
+            });
+            let request = request(command, params.clone(), token, auth_key);
+            let mut response = Vec::new();
+            service.handle(&request, &mut response).expect("handle");
+
+            let log = log.lock().unwrap();
+            let seen = (response[0] == 0x00, log.presences, log.verifications);
+            let expected = match (with_token, always_uv, with_pin) {
+                // The user was verified for the token, by the PIN or by a click.
+                (true, _, _) => (true, 0, usize::from(!with_pin)),
+                (false, true, true) => (false, 0, 0),
+                (false, true, false) => (true, 0, 1),
+                // Presence only: the setting of the operation decides.
+                (false, false, _) if registering => (true, usize::from(on_registration), 0),
+                (false, false, _) => (true, usize::from(on_sign_in), 0),
+            };
+            if seen == expected {
+                continue;
+            }
+            wrong.push(format!(
+                "registering={registering} registration={on_registration} sign_in={on_sign_in} \
+                 always_uv={always_uv} pin={with_pin} token={with_token}: {seen:?}, expected {expected:?}"
+            ));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// What a closed or timed-out prompt, an explicit denial and a policy denial cost: only
