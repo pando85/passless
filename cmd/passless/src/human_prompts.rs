@@ -10,6 +10,7 @@ use crate::notification::{
     show_verification_notification,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Questions asked of the user on the human CTAP path.
@@ -64,8 +65,18 @@ pub trait HumanPrompts: Send {
     }
 }
 
-/// Desktop notifications.
-pub struct DesktopPrompts;
+/// Desktop notifications. A question is withdrawn, as `Dismissed`, when the flag is set: the client has
+/// cancelled the request.
+#[derive(Default)]
+pub struct DesktopPrompts {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl DesktopPrompts {
+    fn is_wanted(&self) -> bool {
+        !self.cancelled.load(Ordering::Relaxed)
+    }
+}
 
 impl HumanPrompts for DesktopPrompts {
     fn user_presence(
@@ -75,7 +86,9 @@ impl HumanPrompts for DesktopPrompts {
         user: Option<&str>,
         timeout_seconds: u32,
     ) -> Result<NotificationResult, String> {
-        show_user_presence_notification(operation, relying_party, user, timeout_seconds)
+        show_user_presence_notification(operation, relying_party, user, timeout_seconds, &|| {
+            self.is_wanted()
+        })
     }
 
     fn user_verification(
@@ -85,7 +98,9 @@ impl HumanPrompts for DesktopPrompts {
         user: Option<&str>,
         timeout_seconds: u32,
     ) -> Result<NotificationResult, String> {
-        show_verification_notification(operation, relying_party, user, timeout_seconds)
+        show_verification_notification(operation, relying_party, user, timeout_seconds, &|| {
+            self.is_wanted()
+        })
     }
 
     fn confirm_credential_change(
@@ -101,7 +116,9 @@ impl HumanPrompts for DesktopPrompts {
                 return Ok(NotificationResult::Accepted);
             }
         }
-        show_credential_protection_notification(summary, body, timeout_seconds)
+        show_credential_protection_notification(summary, body, timeout_seconds, &|| {
+            self.is_wanted()
+        })
     }
 
     fn interaction_is_automatic(&self) -> Result<bool, String> {
@@ -133,9 +150,9 @@ impl HumanPrompts for DesktopPrompts {
 /// Shared by the callbacks and the service, so a test can swap the implementation.
 pub type PromptHandle = Arc<Mutex<Box<dyn HumanPrompts>>>;
 
-/// Prompts that show desktop notifications.
-pub fn desktop_prompts() -> PromptHandle {
-    Arc::new(Mutex::new(Box::new(DesktopPrompts)))
+/// Prompts that show desktop notifications, until `cancelled` is set.
+pub fn desktop_prompts(cancelled: Arc<AtomicBool>) -> PromptHandle {
+    Arc::new(Mutex::new(Box::new(DesktopPrompts { cancelled })))
 }
 
 /// Lock the prompts, recovering a poisoned lock (a panicked prompt must not disable the path).
