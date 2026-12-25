@@ -42,6 +42,51 @@ The chart then prints how to create the token. Connect an agent as in
 [clients](https://github.com/pando85/passless/blob/master/docs/raa/clients.md), and check the release with
 `helm test passless-raa -n passless-raa`.
 
+## Changing the rules
+
+A `helm upgrade` that changes nothing but the rules for sites replaces no pod. Kubernetes brings the new ConfigMap into the
+pods, and each daemon puts it in force by itself, up to about two minutes later. In the diagram, look at who is interrupted:
+only users whose own rules became different, wider ones too.
+
+```mermaid
+flowchart LR
+    up["helm upgrade"] --> what{"only<br/>rules?"}
+    what -- no --> pod["new pods"]
+    what -- yes --> cm["ConfigMap<br/>in the pods"]
+    cm --> ok{"valid?"}
+    ok -- no --> old["the old rules stay;<br/>log, metric, alert"]
+    ok -- yes --> who{"for each user:<br/>other rules?"}
+    who -- no --> on["nothing changes"]
+    who -- yes --> ends["browsers close; the next<br/>ones have the new rules"]
+```
+
+- **Whose browser closes** loses its pages and sign-ins, not the MCP session.
+- **The agent is told:** its next browser call says that the rules changed and that its pages and sign-ins are gone. The call
+  after that opens the new browser.
+- **To take something away at once,** do not wait for Kubernetes: a change of the pod makes it look immediately.
+
+  ```bash
+  kubectl -n passless-raa annotate pod --overwrite \
+    -l app.kubernetes.io/instance=passless-raa,app.kubernetes.io/component=gateway rules="$(date +%s)"
+  ```
+
+- **Whoever may change the ConfigMap decides the rules of the running pods,** without another right in the cluster.
+- **Removing a user** (or an entry of `oidc.rules`) is not only a change of the rules: it replaces the pods. Without `peers`
+  their sessions end at once. With `peers` they have access until the last old pod is gone, and may get new browsers there:
+  [how to end that at once](https://github.com/pando85/passless/blob/master/docs/raa/high-availability.md#removing-a-user-at-once).
+- **A pod that such a change replaces** applies nothing of the upgrade while it still runs, also not its rules: it says
+  `it waits for the restart` in the log, with the names of the users who still have access. A pod that is being stopped keeps
+  its users and rules as well.
+- **If such an upgrade gets stuck** because the new pods do not become ready, the old pods keep their rules, and later
+  upgrades do not reach them either, also not those that change only rules. The alert says so. Finish that upgrade or roll it back
+  first. So give a rule that has to go at once an upgrade of its own.
+- **`passless.reloadRules: false`** replaces the pods for this too.
+- **With your own `existingConfigMap`,** set `reload_on_change = true` under `[agents]` in its `config.toml`. A profile that you
+  remove there is out within the two minutes too. New profiles and other settings need `kubectl rollout restart`; until then
+  nothing of `config.toml` applies, and an alert says so. **A change of `gateway.toml` needs it too, but the daemon does not
+  see it:** what you change in `config.toml` at the same time applies at once. To let both wait for the restart, write
+  another text into `restart_id` under `[agents]`, such as the date.
+
 ## Users of an identity provider, passkeys in Vault
 
 Behind an MCP gateway such as [agentgateway](https://agentgateway.dev/), users log in with OAuth and the

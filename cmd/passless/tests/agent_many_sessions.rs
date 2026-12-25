@@ -253,16 +253,40 @@ browser_profile_mib = 64
         assert!(took < in_turn / 2, "{took:?} of {in_turn:?}");
     }
 
-    /// End the sessions of `many`, for which there is no command.
-    fn terminate_sessions(&self) {
+    /// The answer to a request for which there is no command.
+    fn ask(&self, request: AdminRequest) -> ResponseFrame {
         let path = self.dir.path().join("run/agent/admin/admin.sock");
         let socket = connect(&path, 0).unwrap();
+        let request = RequestFrame::Admin(AdminRequestFrame::new(1, request));
+        SeqpacketCodec::send_msg(socket.as_raw_fd(), &request).unwrap();
+        SeqpacketCodec::recv_msg(socket.as_raw_fd()).unwrap()
+    }
+
+    /// End the sessions of `many`.
+    fn terminate_sessions(&self) {
         let profile_id = ProfileId::new("many").unwrap();
-        let request = AdminRequestFrame::new(1, AdminRequest::TerminatePrincipal { profile_id });
-        SeqpacketCodec::send_msg(socket.as_raw_fd(), &RequestFrame::Admin(request)).unwrap();
-        let response: ResponseFrame = SeqpacketCodec::recv_msg(socket.as_raw_fd()).unwrap();
         let ended = AdminResponseFrame::ok(1, AdminResponse::PrincipalTerminated);
-        assert_eq!(response, ResponseFrame::Admin(ended));
+        assert_eq!(
+            self.ask(AdminRequest::TerminatePrincipal { profile_id }),
+            ResponseFrame::Admin(ended)
+        );
+    }
+
+    fn metrics(&self) -> passless_core::metrics::DaemonMetrics {
+        let answer = serde_json::to_vec(&self.ask(AdminRequest::Metrics)).unwrap();
+        passless_core::metrics::parse_answer(&answer).unwrap()
+    }
+
+    /// The metric of the same name.
+    fn config_applied(&self) -> Option<bool> {
+        self.metrics().config_applied
+    }
+
+    /// Replace the configuration file in one step.
+    fn write_config(&self, config: &str) {
+        let new = self.dir.path().join("new.toml");
+        std::fs::write(&new, config).unwrap();
+        std::fs::rename(new, self.dir.path().join("config.toml")).unwrap();
     }
 
     fn descriptors(&self) -> usize {
@@ -280,6 +304,18 @@ browser_profile_mib = 64
         let session = self.run("many", &["/usr/bin/bash", "-c", &command]);
         self.wait_for("the browser", |d| !d.browsers().is_empty());
         session
+    }
+
+    /// Start a session of `profile` with a browser, and return the browser's pid.
+    fn launch_browser(&mut self, profile: &str) -> i32 {
+        let before = self.browsers().len();
+        let command = format!(
+            "'{}' agent browser --profile {profile}; sleep 120",
+            env!("CARGO_BIN_EXE_passless")
+        );
+        self.run(profile, &["/usr/bin/bash", "-c", &command]);
+        self.wait_for("the browser", |d| d.browsers().len() > before);
+        self.browsers()[before]
     }
 
     /// The browsers launched so far end, and no other is launched.
@@ -369,6 +405,11 @@ impl Drop for Daemon {
             let _ = child.wait();
         }
     }
+}
+
+/// Whether the process `pid` still runs.
+fn runs(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 /// Connect to a `SOCK_SEQPACKET` socket and send nothing; `None` while its queue is full.
@@ -498,6 +539,106 @@ fn one_command_ends_the_sessions_of_all_profiles_at_once() {
 
     daemon.run("other", &["/usr/bin/sleep", "120"]);
     assert_eq!(daemon.sessions(), 1);
+}
+
+#[test]
+fn a_changed_file_ends_only_the_browsers_of_changed_profiles_and_a_refused_one_ends_none() {
+    let settings = "reload_on_change = true\nrestart_id = \"1\"";
+    let mut daemon = Daemon::start_with_settings(settings);
+    let config = std::fs::read_to_string(daemon.dir.path().join("config.toml")).unwrap();
+    let many = daemon.launch_browser("many");
+    let other = daemon.launch_browser("other");
+    assert_eq!(daemon.config_applied(), Some(true));
+
+    let changed = config.replace(
+        "[agents.profiles.other]",
+        "[[agents.profiles.many.rules]]\nrp_id = \"example.com\"\nauthenticate = \"allow\"\n\n\
+         [agents.profiles.other]",
+    );
+    assert_ne!(changed, config);
+    daemon.write_config(&changed);
+    daemon.wait_for("the end of the browser", |_| !runs(many));
+    assert!(runs(other));
+    assert_eq!(daemon.config_applied(), Some(true));
+
+    // Not TOML, then a change that needs a restart, then no file.
+    let ended_by_reload = |d: &Daemon| d.audit().matches("\"policy_reload\"").count();
+    let before = ended_by_reload(&daemon);
+    assert!(before > 0);
+    let start = changed.find("[agents.profiles.other]").unwrap();
+    let end = start + changed[start..].find("[agents.profiles.p3]").unwrap();
+    let new = changed[start..end].replace("profiles.other", "profiles.new");
+    let restart = format!("{changed}\n{new}");
+    for refused in [Some("[agents"), Some(&restart), None] {
+        let many = daemon.launch_browser("many");
+        match refused {
+            Some(refused) => daemon.write_config(refused),
+            None => std::fs::remove_file(daemon.dir.path().join("config.toml")).unwrap(),
+        }
+        daemon.wait_for("the refusal", |d| d.config_applied() == Some(false));
+        assert_eq!(daemon.metrics().removed_with_access, Some(0));
+        assert!(runs(many));
+
+        daemon.write_config(&changed);
+        daemon.wait_for("the file from before", |d| d.config_applied() == Some(true));
+        assert_eq!(ended_by_reload(&daemon), before);
+    }
+    // Also if the command found it first.
+    daemon.write_config("[agents");
+    let refused = daemon.admin(&["policy", "reload", "many"]);
+    assert!(!refused.status.success());
+    assert_eq!(daemon.config_applied(), Some(false));
+    daemon.write_config(&changed);
+    daemon.wait_for("the file from before", |d| d.config_applied() == Some(true));
+
+    // Without the profile: first with a change that needs a restart, then alone.
+    let other = daemon.launch_browser("other"); // The first one never attached, which ends it after 30 s.
+    let mut without = changed.clone();
+    without.replace_range(start..end, "");
+    let restart = without.replace("restart_id = \"1\"", "restart_id = \"2\"");
+    daemon.write_config(&restart);
+    daemon.wait_for("the refusal", |d| d.config_applied() == Some(false));
+    assert_eq!(daemon.metrics().removed_with_access, Some(1));
+    let refused = daemon.admin(&["policy", "reload", "many"]);
+    let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        error.contains("restart_id changed (it waits for the restart"),
+        "{error}"
+    );
+    assert!(
+        error.contains("keep their access until the restart: other"),
+        "{error}"
+    );
+    // A file that does not say who is removed changes nothing about that.
+    daemon.write_config("[agents");
+    assert!(!daemon.admin(&["policy", "reload", "many"]).status.success());
+    assert_eq!(daemon.metrics().removed_with_access, Some(1));
+    std::fs::remove_file(daemon.dir.path().join("config.toml")).unwrap();
+    std::thread::sleep(Duration::from_secs(12)); // Two looks.
+    assert_eq!(daemon.metrics().removed_with_access, Some(1));
+    assert!(runs(other));
+    daemon.write_config(&without);
+    daemon.wait_for("the end of the removed one", |_| !runs(other));
+    daemon.wait_for("the file", |d| d.config_applied() == Some(true));
+    assert_eq!(daemon.metrics().removed_with_access, Some(0));
+}
+
+#[test]
+fn a_changed_file_waits_for_the_command_unless_the_daemon_shall_follow_it() {
+    let mut daemon = Daemon::start();
+    let browser = daemon.launch_browser("many");
+    let config = std::fs::read_to_string(daemon.dir.path().join("config.toml")).unwrap();
+    daemon.write_config(&config.replace(
+        "mode = \"same-user\"",
+        "mode = \"same-user\"\nmax_operations = 3",
+    ));
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(runs(browser));
+    assert_eq!(daemon.config_applied(), None);
+
+    daemon.admin_ok(&["policy", "reload", "many"]);
+    daemon.wait_for("the end of the browser", |_| !runs(browser));
+    assert_eq!(daemon.sessions(), 1, "the agent goes on");
 }
 
 #[test]

@@ -760,6 +760,10 @@
           "minimum": 1,
           "description": "Passkey operations after which an agent's session ends."
         },
+        "reloadRules": {
+          "type": "boolean",
+          "description": "Apply a change of the rules for sites in the running pods. False: replace the pods."
+        },
         "browserCommand": {
           "type": "array",
           "items": {

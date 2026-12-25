@@ -12,7 +12,9 @@
 // RP_CA          CA certificate (PEM) the RP's certificate chains to
 // RP_ID          RP ID (TLS server name for RP_STATE_URL)
 // DRIVE_STEPS    optional: what to do, in order, e.g. `signin` (default `register,signin`). `scrape`, after a
-//                sign-in, reads the RP's private page through Firecrawl (`passless_scrape`)
+//                sign-in, reads the RP's private page through Firecrawl (`passless_scrape`). `denied` tries a
+//                sign-in that the rules must refuse. `replaced`, after a sign-in, waits until something else ends
+//                the browser, and opens the RP in the next one
 //
 // Afterwards the RP must have verified every ceremony it saw (on this or an earlier run against the
 // same RP), with one registered credential, each sign-in with that credential and a sign counter
@@ -34,7 +36,7 @@ const RP_CA = fs.readFileSync(env('RP_CA'));
 const RP_ID = env('RP_ID');
 const USERNAME = 'alice';
 const STEPS = (process.env.DRIVE_STEPS || 'register,signin').split(',');
-if (STEPS.some(s => !['register', 'signin', 'scrape'].includes(s))) throw new Error(`DRIVE_STEPS: ${STEPS}`);
+if (STEPS.some(s => !['register', 'signin', 'scrape', 'denied', 'replaced'].includes(s))) throw new Error(`DRIVE_STEPS: ${STEPS}`);
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const log = (...args) => console.log('[drive]', ...args);
@@ -153,12 +155,32 @@ async function main() {
       check(page.includes(`Private page of ${USERNAME}`), `passless_scrape returned the private page (${JSON.stringify(page)})`);
       continue;
     }
+    if (step === 'replaced') {
+      log('waiting for the end of the browser');
+      const deadline = Date.now() + 200000;
+      let answer = '';
+      do {
+        if (Date.now() > deadline) throw new Error(`the browser still has the page:\n${answer}`);
+        await sleep(2000);
+        const { body } = await request('tools/call', { name: 'browser_snapshot', arguments: {} });
+        answer = JSON.stringify(body.result || body.error);
+      } while (answer.includes(`Signed in as ${USERNAME}`));
+      log(`the first answer after it: ${answer}`);
+      check(answer.includes('(policy_changed)') && answer.includes('sign-ins are gone'), 'the agent is told why, and what is gone');
+      await call('browser_navigate', { url: `${RP_ORIGIN}/login` });
+      check(!text(await call('browser_snapshot')).includes(`Signed in as ${USERNAME}`), 'the session goes on with a new browser');
+      continue;
+    }
     const page = text(await call('browser_snapshot'));
     await call('browser_type', { element: 'Username', target: ref(page, 'textbox', 'Username'), text: USERNAME });
     if (step === 'register') {
       await call('browser_click', { element: 'Create passkey', target: ref(page, 'button', 'Create passkey') });
       const registered = await statusAfter('registration');
       check(registered.includes(`Passkey created as ${USERNAME}`), `registration: page says "${registered}"`);
+    } else if (step === 'denied') {
+      await call('browser_click', { element: 'Sign in with a passkey', target: ref(page, 'button', 'Sign in with a passkey') });
+      const refusedSignIn = await statusAfter('sign-in');
+      check(/failed/.test(refusedSignIn), `the sign-in is refused: page says "${refusedSignIn}"`);
     } else {
       await call('browser_click', { element: 'Sign in with a passkey', target: ref(page, 'button', 'Sign in with a passkey') });
       const signedIn = await statusAfter('sign-in');

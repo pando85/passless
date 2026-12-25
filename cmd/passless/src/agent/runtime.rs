@@ -541,15 +541,15 @@ fn audit_lease_launch(
 struct ReloadRefused {
     reason: String,
     /// Profiles that the file no longer has, and that keep their access until the restart which the
-    /// rest of the file needs.
-    still_there: Vec<String>,
+    /// rest of the file needs. `None`: nobody could read that in the file.
+    still_there: Option<Vec<String>>,
 }
 
 impl From<String> for ReloadRefused {
     fn from(reason: String) -> Self {
         Self {
             reason,
-            still_there: Vec::new(),
+            still_there: None,
         }
     }
 }
@@ -557,12 +557,14 @@ impl From<String> for ReloadRefused {
 impl std::fmt::Display for ReloadRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.reason)?;
-        if !self.still_there.is_empty() {
+        if let Some(still_there) = &self.still_there
+            && !still_there.is_empty()
+        {
             write!(
                 f,
                 ". Nothing of the file was applied: these removed profiles keep their access until \
                  the restart: {}",
-                self.still_there.join(", ")
+                still_there.join(", ")
             )?;
         }
         Ok(())
@@ -582,8 +584,8 @@ fn reload_policy_from_source(
     let config = source.parse(content)?;
     if let Some(reason) = current.reload_incompatibility(&config) {
         return Err(ReloadRefused {
-            reason: format!("{} (restart the daemon to apply it)", reason),
-            still_there: current.profiles_missing_in(&config),
+            reason: format!("{} (it waits for the restart of the daemon)", reason),
+            still_there: Some(current.profiles_missing_in(&config)),
         });
     }
     // R19 holds for a reloaded configuration too: it may not add an `allow` or `request` rule to
@@ -1400,6 +1402,10 @@ pub struct AgentRuntime {
     agent_config: std::sync::RwLock<AgentConfig>,
     config_source: Option<AgentConfigSource>,
     config_watch: Mutex<config_watch::ConfigWatch>,
+    /// With `agents.reload_on_change`: whether the file is in force, or was refused or cannot be read.
+    config_applied: Option<AtomicBool>,
+    /// How many profiles a refused file no longer has, whose agents therefore still have access.
+    removed_with_access: AtomicUsize,
     sign_registry: Arc<SignContextRegistry>,
     sign_server_shutdown: Arc<AtomicBool>,
     sign_server_handle: Mutex<Option<JoinHandle<()>>>,
@@ -1970,6 +1976,8 @@ impl AgentRuntime {
             agent_config: std::sync::RwLock::new(agent_config.clone()),
             config_source,
             config_watch: Mutex::default(),
+            config_applied: agent_config.reload_on_change.then(|| AtomicBool::new(true)),
+            removed_with_access: AtomicUsize::new(0),
             sign_registry,
             sign_server_shutdown,
             sign_server_handle: Mutex::new(Some(sign_server_handle)),
@@ -2129,6 +2137,14 @@ impl AgentRuntime {
                 .max_by(|a, b| a.part_used().total_cmp(&b.part_used())),
             audit: Some(self.audit_gate.status()),
             audit_stdout_dropped: self.audit_gate.stdout_dropped(),
+            config_applied: self
+                .config_applied
+                .as_ref()
+                .map(|applied| applied.load(Ordering::Acquire)),
+            removed_with_access: self
+                .config_applied
+                .as_ref()
+                .map(|_| self.removed_with_access.load(Ordering::Acquire) as u64),
             ..self.audit_gate.metrics().snapshot()
         }
     }
@@ -4262,7 +4278,9 @@ impl AgentRuntime {
                         self.policy_runtime.generation_number(),
                         message
                     );
+                    self.set_config_applied(false, message.still_there.as_ref().map(Vec::len));
                 })?;
+            self.set_config_applied(true, Some(0));
             self.escalation.set_cooldown(config.escalation_cooldown());
             let removed: Vec<_> = current
                 .profiles_missing_in(&config)
@@ -4348,6 +4366,16 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// `removed_with_access`: `None` if the file does not say it, so that it is as before.
+    fn set_config_applied(&self, now: bool, removed_with_access: Option<usize>) {
+        if let Some(removed) = removed_with_access {
+            self.removed_with_access.store(removed, Ordering::Release);
+        }
+        if let Some(applied) = &self.config_applied {
+            applied.store(now, Ordering::Release);
+        }
+    }
+
     /// Apply changes of the configuration file (`agents.reload_on_change`), on a thread of its own:
     /// a reload can wait for browsers to end.
     fn config_loop(self: &Arc<Self>) {
@@ -4356,7 +4384,15 @@ impl AgentRuntime {
         };
         while !self.shutdown.load(Ordering::Acquire) {
             let content = config_watch::read(&source.path);
-            let look = self.config_watch().look(content);
+            let look = {
+                let mut watch = self.config_watch();
+                let look = watch.look(content);
+                if matches!(look, config_watch::Look::Unreadable(_)) {
+                    // Before the watch is free: a command after it may find the file again.
+                    self.set_config_applied(false, None);
+                }
+                look
+            };
             match look {
                 config_watch::Look::Nothing => {}
                 config_watch::Look::Changed(content) => {
@@ -5624,7 +5660,7 @@ impl AdminHandler for AgentRuntime {
             } => self.handle_launch_browser(profile_id, start_url.as_deref()),
             AdminRequest::Shutdown => self.handle_shutdown(),
             AdminRequest::SessionEnd { session_id } => self.handle_session_end(session_id),
-            AdminRequest::Metrics => Ok(AdminResponse::Metrics(self.numbers())),
+            AdminRequest::Metrics => Ok(AdminResponse::Metrics(Box::new(self.numbers()))),
         }
     }
 }
