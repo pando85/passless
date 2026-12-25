@@ -3363,21 +3363,13 @@ impl AgentRuntime {
         timeout_ms: u32,
         profile: &ProfileRuntime,
     ) -> Result<PrincipalResponse, ProtocolError> {
-        let lease_id = profile
-            .active_browser
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .map(|lease| match lease.over_limit {
-                false => Ok(lease.lease_id.clone()),
-                true => Err(browser_ensure::browser_over_limit()),
-            })
-            .unwrap_or_else(|| {
-                Err(ProtocolError::new(
+        let lease_id =
+            browser_ensure::browser_of_session(profile, session_id)?.ok_or_else(|| {
+                ProtocolError::new(
                     ErrorCode::Forbidden,
                     "no browser lease associated with this principal session",
                     RecommendedAction::FixRequest,
-                ))
+                )
             })?;
 
         let cdp_method = extract_cdp_method_for_audit(request_json);

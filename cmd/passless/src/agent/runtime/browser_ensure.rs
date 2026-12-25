@@ -656,13 +656,7 @@ impl AgentRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cookies::authorize(&config, profile.profile_id.as_str(), &host).map_err(refused)?;
         }
-        let lease_id = profile
-            .active_browser
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(session_id)
-            .map(|active| active.lease_id.clone());
-        let (lease_id, channel) = lease_id
+        let (lease_id, channel) = browser_of_session(profile, session_id)?
             .and_then(|lease_id| {
                 let channel = self.manager().relay_channel(&lease_id)?;
                 Some((lease_id, channel))
@@ -946,8 +940,24 @@ fn session_ended() -> ProtocolError {
     )
 }
 
+/// The session's browser, if it has one. When the last one was ended because of the space its profile
+/// took, that is the answer until the session asks for a new one.
+pub(super) fn browser_of_session(
+    profile: &ProfileRuntime,
+    session_id: &PrincipalSessionId,
+) -> Result<Option<BrowserLeaseId>, ProtocolError> {
+    let active = profile
+        .active_browser
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match active.get(session_id) {
+        Some(lease) if lease.over_limit => Err(browser_over_limit()),
+        lease => Ok(lease.map(|lease| lease.lease_id.clone())),
+    }
+}
+
 /// The answer to a session whose browser was ended by [`AgentRuntime::close_over_limit`].
-pub(super) fn browser_over_limit() -> ProtocolError {
+fn browser_over_limit() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Internal,
         format!(
