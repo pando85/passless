@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.35.1](https://github.com/pando85/passless/tree/v0.35.1) - 2026-12-25
+
+### Security
+
+- Ask before the first PIN is set, whatever the settings. While no PIN was set, a program on the same computer with access to the virtual security key could set a PIN of its own without asking you, and then use it in place of your confirmation, for example to sign in or to delete passkeys. Websites could not do this. It applies to 0.9.0 and later. If you never set a PIN, check that none is set: `passless client info` must show `clientPin: false`. If it shows `true`, [remove the PIN](https://github.com/pando85/passless/blob/v0.35.1/docs/PIN.md#forgotten-or-blocked-pin); your passkeys stay (#824)
+- Always ask before a reset, which deletes all passkeys and the PIN. With `user_verification_authentication = false` it did not ask, in 0.7.0 and later (#819) ([364a464](https://github.com/pando85/passless/commit/364a464673bac2896e5ab582d878315e56316eee))
+- Only `PASSLESS_INTERACTION_MODE=automatic` still answers both questions by itself. Without a desktop, see [how to set a PIN](https://github.com/pando85/passless/blob/v0.35.1/docs/PIN.md)
+
+### Fixed
+
+- Use `user_verification_registration` for registrations and `user_verification_authentication` for sign-ins only. Before, the first had no effect, since 0.2.0, and the second applied to both. With `always_uv = false`, some setups now ask more or less often before a new passkey that is not discoverable, such as an `ed25519-sk` SSH key: with only `user_verification_authentication = false` Passless now asks, and with only `user_verification_registration = false` it no longer does (#819) ([364a464](https://github.com/pando85/passless/commit/364a464673bac2896e5ab582d878315e56316eee))
+- Build with Rust 1.93 again, the version of Ubuntu 26.04. 0.35.0 needed 1.95. `make install` now uses the dependency versions of `Cargo.lock` (#821) ([656a8fc](https://github.com/pando85/passless/commit/656a8fc9ec7b448a36b5efc2f1890218b1b14ab8))
+- The AUR packages name all the libraries that they link to, among them `tpm2-tss` (#814) ([8f5801d](https://github.com/pando85/passless/commit/8f5801d77a33c9b82772509ad413e8e6fc05e99e))
+
 ## [v0.35.0](https://github.com/pando85/passless/tree/v0.35.0) - 2026-12-25
 
 The one-way sync is new: your own Passless can send copies of chosen passkeys to a server, for your agents there. It is experimental, and off until you set it up.
