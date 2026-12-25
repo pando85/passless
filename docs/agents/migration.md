@@ -103,6 +103,12 @@ tell your users:
 
 ## Upgrading to the pipe-mode relay
 
+- **Profiles in pipe mode now work with the MCP servers.** Pipe is the default of `browser_cdp_expose`, and before,
+  `passless agent mcp` refused such a profile. Now it starts the profile's browser, if `browser_scope` is
+  `session` (the default). `passless agent mcp install` picks such a profile by itself if it is the only one
+  that works and none is in port mode. The audit has only the commands that the daemon refuses, the first 64 of a browser;
+  in port mode it has none. How it works, and how to keep the MCP servers away from a profile: [Pipe
+  mode](browser-tools.md#pipe-mode).
 - **The audit schema goes to version 10.** The new kind `browser_cookies.read` records each request for
   the cookies of a relayed browser. A reader that rejects unknown record kinds must accept it. See
   [Audit](audit.md#other-records).
