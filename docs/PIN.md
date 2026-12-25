@@ -20,7 +20,7 @@ passless client pin change 1234 5678
 
 ## When it is asked for
 
-Without a PIN, a click is always enough. With a PIN:
+Without a PIN, a click is enough. With a PIN:
 
 | `security.always_uv` | `pin.enforcement` | What you need |
 |----------------------|-------------------|---------------|
@@ -29,6 +29,24 @@ Without a PIN, a click is always enough. With a PIN:
 | `false` | `optional` (default) or `never` | The PIN when the site asks to verify you, when it asks for a discoverable passkey (most sites that say "passkey" do), and to sign in with a [protected](CRED_PROTECT.md) passkey. Else a click |
 
 `passless client` also asks for the PIN, for example to list or delete passkeys.
+
+### Without a click
+
+With `always_uv = false`, two settings in `[security]` can turn off the click, with or without a PIN:
+
+| Setting | With `false`, nobody is asked before |
+|---------|--------------------------------------|
+| `user_verification_registration` | a new passkey that is not discoverable, such as an `ed25519-sk` SSH key |
+| `user_verification_authentication` | a sign-in where the site does not ask to verify you |
+
+Each setting is for its own operation only. Any program that can reach the security key can then do the same without your knowledge.
+
+No setting turns off the question for the rest: to list, rename, delete or export passkeys and to lower their
+[protection level](CRED_PROTECT.md) you type the PIN, or click if there is none. A reset, which deletes all
+passkeys and the PIN, always needs a click, also with a PIN.
+
+With `PASSLESS_INTERACTION_MODE=automatic`, Passless answers its own questions, so nobody is asked, not even
+before a reset. Only lowering the protection level without a PIN is refused there.
 
 `optional` and `never` differ in one rare case: Git brings in a PIN from another computer in the middle of
 a request. `never` then still accepts a click for that request, `optional` only with `always_uv = false`.

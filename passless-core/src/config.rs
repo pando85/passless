@@ -309,7 +309,7 @@ pub struct SecurityConfig {
     #[default(true)]
     pub always_uv: bool,
 
-    /// Show user verification notification during registration
+    /// Ask before a new passkey when the site needs only presence. Only with always_uv = false
     #[arg(
         long = "user-verification-registration",
         env = "PASSLESS_USER_VERIFICATION_REGISTRATION"
@@ -318,7 +318,7 @@ pub struct SecurityConfig {
     #[default(true)]
     pub user_verification_registration: bool,
 
-    /// Show user verification notification during authentication
+    /// Ask before a sign-in when the site needs only presence. Only with always_uv = false
     #[arg(
         long = "user-verification-authentication",
         env = "PASSLESS_USER_VERIFICATION_AUTHENTICATION"
