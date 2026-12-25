@@ -47,9 +47,10 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 ///   its process exited.
 /// - 8: `sync.put`, `sync.delete` and `sync.refused`, for the passkeys that a user's passless copies
 ///   into the store of a profile. `external_principal` is whom the gateway named.
+/// - 9: `browser_lease.revoke` gains the reason `profile_over_limit`.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 8;
+pub const AUDIT_SCHEMA_VERSION: u32 = 9;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -865,6 +866,8 @@ pub enum RevokeReason {
     LaunchFailed,
     /// A lease whose profile bookkeeping was stale, replaced by a new launch.
     Superseded,
+    /// The profile took more space than `agents.browser_profile_mib` (schema version 9).
+    ProfileOverLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -4220,7 +4223,7 @@ mod tests {
 
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
-        assert_eq!(AUDIT_SCHEMA_VERSION, 8, "`sync.*` records");
+        assert_eq!(AUDIT_SCHEMA_VERSION, 9, "`profile_over_limit`");
     }
 
     fn external() -> ExternalPrincipal {

@@ -52,6 +52,7 @@ use super::launcher::{
 };
 use super::operation_audit::AuditDeployment;
 use super::policy_engine::PolicyRuntime;
+use super::profile_size;
 use super::prompt::{NotificationPrompter, ProcessSpawner};
 use super::sign::SignContextRegistry;
 use super::storage_factory::{create_storage_bundle_with_options, key_provider_for_config};
@@ -576,6 +577,21 @@ fn extract_cdp_method_for_audit(json: &str) -> String {
 pub struct ActiveBrowserLease {
     pub lease_id: BrowserLeaseId,
     pub session_id: PrincipalSessionId,
+    /// The browser was ended because its profile was over the limit, and the session has not asked for
+    /// another one yet.
+    pub over_limit: bool,
+}
+
+impl ActiveBrowserLease {
+    /// Whether the session keeps this entry when the browser `ended` ends: that of another browser,
+    /// or with `over_limit` to be told why.
+    fn outlives(&mut self, ended: &BrowserLeaseId, over_limit: bool) -> bool {
+        if self.lease_id != *ended {
+            return true;
+        }
+        self.over_limit |= over_limit;
+        self.over_limit
+    }
 }
 
 pub struct SharedBrowserLease {
@@ -1871,6 +1887,7 @@ impl AgentRuntime {
 
         runtime.spawn_loop("agent-accept-loop", Self::accept_loop)?;
         runtime.spawn_loop("agent-runtime-loop", Self::runtime_loop)?;
+        runtime.spawn_loop("agent-profile-size", Self::profile_size_loop)?;
 
         Ok(runtime)
     }
@@ -1957,6 +1974,46 @@ impl AgentRuntime {
         }
 
         info!("Agent runtime loop exiting");
+    }
+
+    /// Ends the browsers whose profiles take too much space, on a thread of its own: the runtime loop
+    /// can wait for seconds.
+    fn profile_size_loop(self: &Arc<Self>) {
+        profile_size::watch(
+            &self.shutdown,
+            || self.manager().open_profiles(),
+            |lease_id| self.close_over_limit(lease_id),
+        );
+    }
+
+    /// End a browser at once, whose profile is over the limit.
+    fn close_over_limit(&self, lease_id: &BrowserLeaseId) {
+        let mut taken = {
+            let mut manager = self.manager();
+            if self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let reason = RevokeReason::ProfileOverLimit;
+            take_revoked(&mut manager, std::slice::from_ref(lease_id), reason)
+        };
+        if taken.is_empty() {
+            return;
+        }
+        self.forget_lease(lease_id, true);
+        // It writes until it is gone, so this comes before the audit.
+        let timeouts = StopTimeouts {
+            sigterm: Duration::ZERO,
+            ..self.manager().stop_timeouts()
+        };
+        stop_browsers(taken.iter_mut().map(|(lease, _)| lease), timeouts);
+        for (lease, _) in &taken {
+            warn!(
+                "browser lease {} of profile {} ended: its profile took more space, or had more \
+                 files, than agents.browser_profile_mib allows",
+                lease.id, lease.profile_id
+            );
+        }
+        self.finish_closing(taken);
     }
 
     /// Answer the waits whose session ended or whose time is over; `last` answers all of them.
@@ -2216,6 +2273,16 @@ impl AgentRuntime {
             .unwrap_or_else(|| profile.profile_config.clone())
     }
 
+    /// The bytes that the profile of a browser may take, from the configuration in force.
+    fn browser_profile_limit(&self) -> u64 {
+        let _level = super::lock_order::enter(super::lock_order::LockLevel::AgentConfig);
+        let config = self
+            .agent_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        u64::from(config.browser_profile_mib) << 20
+    }
+
     /// A new bearer session for a browser launched for `profile_id`: bound to the principal
     /// digest, the revocation epoch now in force and the session TTL (ADR 0014 section 9).
     fn new_bearer_session(
@@ -2357,9 +2424,15 @@ impl AgentRuntime {
     /// Drop `lease_id` from every profile's bookkeeping (a lease that ended on its own). Takes
     /// only the short profile bookkeeping locks, which never nest with each other.
     fn forget_lease_in_profiles(&self, lease_id: &BrowserLeaseId) {
+        self.forget_lease(lease_id, false);
+    }
+
+    /// [`Self::forget_lease_in_profiles`]. With `over_limit`, that was the reason, and the sessions
+    /// of the browser are told so when they ask for one again.
+    fn forget_lease(&self, lease_id: &BrowserLeaseId, over_limit: bool) {
         for profile in self.profiles.values() {
             if let Ok(mut active) = profile.active_browser.lock() {
-                active.retain(|_, lease| lease.lease_id != *lease_id);
+                active.retain(|_, lease| lease.outlives(lease_id, over_limit));
             }
             if let Ok(mut shared) = profile.shared_browsers.lock()
                 && shared
@@ -3194,12 +3267,10 @@ impl AgentRuntime {
         session_id: &PrincipalSessionId,
         profile: &ProfileRuntime,
     ) -> Result<PrincipalResponse, ProtocolError> {
-        let lease_id = profile
-            .active_browser
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .map(|lease| lease.lease_id.clone());
+        let (lease_id, over_limit) = match profile.active_browser.lock().unwrap().get(session_id) {
+            Some(lease) => (Some(lease.lease_id.clone()), lease.over_limit),
+            None => (None, false),
+        };
 
         if let Some(lease_id) = lease_id {
             let browser_mgr = super::lock_order::lock(
@@ -3251,7 +3322,12 @@ impl AgentRuntime {
         Ok(PrincipalResponse::BrowserStatus(
             passless_core::agent::BrowserStatusResponse {
                 running: false,
-                status: "no_browser".into(),
+                status: if over_limit {
+                    "profile_over_limit"
+                } else {
+                    "no_browser"
+                }
+                .into(),
                 cdp_endpoint: None,
                 shared_browser_context: None,
                 interception: None,
@@ -3275,13 +3351,16 @@ impl AgentRuntime {
             .lock()
             .unwrap()
             .get(session_id)
-            .map(|lease| lease.lease_id.clone())
-            .ok_or_else(|| {
-                ProtocolError::new(
+            .map(|lease| match lease.over_limit {
+                false => Ok(lease.lease_id.clone()),
+                true => Err(browser_ensure::browser_over_limit()),
+            })
+            .unwrap_or_else(|| {
+                Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     "no browser lease associated with this principal session",
                     RecommendedAction::FixRequest,
-                )
+                ))
             })?;
 
         let cdp_method = extract_cdp_method_for_audit(request_json);
@@ -3573,7 +3652,8 @@ impl AgentRuntime {
 
         let browser_lease_state = {
             let active = profile.active_browser.lock().unwrap();
-            (!active.is_empty()).then(|| "active".to_string())
+            let runs = active.values().any(|lease| !lease.over_limit);
+            runs.then(|| "active".to_string())
         };
 
         let generation = self.policy_runtime.current_generation();
@@ -4715,6 +4795,7 @@ impl AgentRuntime {
             // parent-death signal fires only when the daemon dies (defect B1); revocation,
             // expiry and session end terminate it explicitly.
             bind_parent_death: true,
+            profile_limit: self.browser_profile_limit(),
         };
 
         // A live lease whose bearers were all revoked (a grant revocation or a reload is closing
@@ -4840,6 +4921,7 @@ impl AgentRuntime {
         ) {
             Ok(readiness) => readiness,
             Err(e) => {
+                let e = e.or_no_space(&config.runtime_root);
                 warn!("browser launch for profile={} failed: {}", profile_id, e);
                 self.sign_registry.revoke_registration(&bearer_token);
                 self.close_failed_launch(&lease_id, turn);
@@ -6486,9 +6568,28 @@ register = "deny"
         let lease = ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: session_id.clone(),
+            over_limit: false,
         };
         assert_eq!(lease.lease_id, lease_id);
         assert_eq!(lease.session_id, session_id);
+    }
+
+    #[test]
+    fn only_a_session_whose_browser_was_over_the_limit_is_told() {
+        let ended = BrowserLeaseId::new();
+        let lease = |lease_id: &BrowserLeaseId| ActiveBrowserLease {
+            lease_id: lease_id.clone(),
+            session_id: PrincipalSessionId::new(),
+            over_limit: false,
+        };
+        assert!(!lease(&ended).outlives(&ended, false));
+
+        let mut told = lease(&ended);
+        assert!(told.outlives(&ended, true) && told.over_limit);
+        assert!(told.outlives(&ended, false), "its cleanup comes later");
+
+        let mut other = lease(&BrowserLeaseId::new());
+        assert!(other.outlives(&ended, true) && !other.over_limit);
     }
 
     #[test]
@@ -6498,6 +6599,7 @@ register = "deny"
         let active = ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: session_id.clone(),
+            over_limit: false,
         };
         let mutex: Mutex<Option<ActiveBrowserLease>> = Mutex::new(None);
         assert!(mutex.lock().unwrap().is_none());
@@ -6519,6 +6621,7 @@ register = "deny"
         let lease = ActiveBrowserLease {
             lease_id: BrowserLeaseId::new(),
             session_id: session_a.clone(),
+            over_limit: false,
         };
         assert_ne!(lease.session_id, session_b);
     }
@@ -6543,6 +6646,7 @@ register = "deny"
         let lease = ActiveBrowserLease {
             lease_id: lease_id.clone(),
             session_id: session_id.clone(),
+            over_limit: false,
         };
         assert_eq!(lease.lease_id, lease_id);
         assert_eq!(lease.session_id, session_id);
@@ -6825,6 +6929,7 @@ register = "deny"
             cdp_expose: CdpExposeMode::default(),
             cdp_port: 9222,
             bind_parent_death: true,
+            profile_limit: 512 << 20,
         };
         let clock = Arc::new(super::super::browser::MockClock::new());
         let mut manager = BrowserProcessManager::with_spawner(

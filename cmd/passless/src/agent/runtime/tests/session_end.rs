@@ -200,6 +200,7 @@ fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedI
     let active = ActiveBrowserLease {
         lease_id: lease.clone(),
         session_id: session.clone(),
+        over_limit: false,
     };
     let browsers = &runtime.profiles[&profile].active_browser;
     browsers.lock().unwrap().insert(session.clone(), active);

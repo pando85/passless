@@ -400,6 +400,8 @@ sequenceDiagram
 ```
 
 - **Idle time** is `idle_timeout`, 900 seconds by default.
+- **A browser that takes too much space** ends alone, and its session goes on: the agent is told why, and gets a new browser
+  ([the space of a browser](security.md#the-space-of-a-browser)).
 - **A new session can replace an old one:** a user or token at its limit (`max_sessions_per_token`) loses the session that
   was idle for longest.
 - **The next request** for an ended session gets 404, and the client starts a new one, with an empty browser. The agent

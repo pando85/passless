@@ -76,11 +76,12 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 8; readers accept every version
+Every record carries its schema version as `v`. This is version 9; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
 and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
 `headless` deny reason, version 7 `external_principal` and the `principal.launch` and
-`principal.exit` records, version 8 the `sync.*` records.
+`principal.exit` records, version 8 the `sync.*` records, version 9 the revocation reason
+`profile_over_limit`.
 
 ## External principal
 
@@ -184,7 +185,10 @@ either a record or part of a count. `suppressed` is null on every other record.
   `daemon_shutdown`), `exit_code` and `signal` (null when not known). A session whose
   `principal.launch` cannot be written is not started.
 - Browser sessions: `grant.request` and `grant.approve` (profile, principal, RP scope, TTL), and
-  browser lease creation, expiry, revocation, exit and cleanup.
+  browser lease creation, expiry, revocation, exit and cleanup. `browser_lease.revoke` has a `reason`:
+  `admin_revoked`, `principal_exit`, `policy_reload`, `daemon_shutdown`, `launch_failed`, `superseded`, or
+  `profile_over_limit` (schema 9) for a browser whose profile took [more space than it
+  may](configuration.md#the-space-of-a-browser).
 - Sync (schema 8), for the passkeys that a user's own passless copies into a profile's store: `sync.put`
   (`result` = `created`, `updated`, `unchanged` or `unknown`), `sync.delete` (`deleted`, `missing` or
   `unknown`) and `sync.refused` (why), each with `profile_id`, `rp_id` and `credential_ref`. The last two

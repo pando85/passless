@@ -216,6 +216,9 @@ passless:
   maxOperations: 32
   ## Replaces the browser's command and its default flags; keep --headless=new
   browserCommand: []
+  ## MiB that the profile of each browser may take, with its cache and what websites store in it. A browser that takes more
+  ## is ended, and its agent is told why.
+  browserProfileMib: 128
   ## TOML added to config.toml
   extraConfig: ""
 
@@ -303,9 +306,9 @@ containerSecurityContext:
 ## Size of /dev/shm, which Chromium needs. It counts as memory of the pod.
 shmSize: 256Mi
 
-## Size of /run/passless, with the browsers' profiles and caches, for example 2Gi. Empty: 128 MiB for each of
-## `gateway.maxSessions`, and at least 1 GiB. A browser needs 3 MiB for a small page and about 50 MiB after eight large
-## sites. One that is used for long can fill a fifth of the volume with its cache. When it is full, browsers fail. What is
+## Size of /run/passless, with the browsers' profiles and caches, for example 2Gi. Empty: `passless.browserProfileMib`
+## for each of `gateway.maxSessions`, and for at least eight. A browser needs 3 MiB for a small page and about 50 MiB after eight large
+## sites. When it is full, browsers fail. What is
 ## used of it counts as memory of the pod, and it is never larger than the pod's memory limit.
 runSize: ""
 

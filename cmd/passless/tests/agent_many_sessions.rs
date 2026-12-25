@@ -2,6 +2,7 @@
 //! answers its administrative socket quickly.
 #![cfg(feature = "agent")]
 
+use std::collections::HashMap;
 use std::fs::DirBuilder;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -47,11 +48,15 @@ impl Daemon {
         let user = Command::new("id").arg("-un").output().unwrap().stdout;
         let user = String::from_utf8(user).unwrap();
         let user = user.trim();
-        // A browser that never attaches and ignores SIGTERM; it notes its pid.
+        // A browser that never attaches and ignores SIGTERM; it notes its pid. With `browsers.fill` it
+        // stores 80 MB in its profile.
         let browser = dir.path().join("browser");
         let script = format!(
             "#!/bin/sh\ncase \"$*\" in *--version*) echo 'Chromium 143.0.7499.40'; exit 0;; esac\n\
-             echo $$ >> '{}'\ntrap '' TERM\nexec sleep 120\n",
+             echo $$ >> '{0}'\ntrap '' TERM\n\
+             if [ -e '{0}.fill' ]; then for arg in \"$@\"; do case \"$arg\" in --user-data-dir=*)\n\
+             head -c 80000000 /dev/urandom > \"${{arg#*=}}/filled\";; esac; done; fi\n\
+             exec sleep 120\n",
             dir.path().join("browsers").display()
         );
         std::fs::write(&browser, script).unwrap();
@@ -74,6 +79,7 @@ enabled = true
 audit_path = "{root}/audit"
 state_dir = "{root}/state"
 browser_path = "{root}/browser"
+browser_profile_mib = 64
 "#
         );
         let profile = |name: &str| {
@@ -279,6 +285,52 @@ browser_path = "{root}/browser"
             .unwrap()
     }
 
+    /// The files of the audit.
+    fn audit(&self) -> String {
+        let files = std::fs::read_dir(self.dir.path().join("audit")).unwrap();
+        files
+            .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .collect()
+    }
+
+    /// What a browser stored with `browsers.fill`, in bytes.
+    fn filled(&self) -> u64 {
+        let leases = std::fs::read_dir(self.dir.path().join("run/passless/browser")).unwrap();
+        leases
+            .filter_map(|lease| {
+                let file = lease.ok()?.path().join("profile/filled");
+                Some(file.metadata().ok()?.len())
+            })
+            .sum()
+    }
+
+    /// How often the audit has the end of each browser, and its cleanup.
+    fn closed(&self) -> HashMap<String, (usize, usize)> {
+        let mut closed = HashMap::new();
+        let audit = self.audit();
+        // The records are JSON between binary data.
+        for (start, _) in audit.match_indices("{\"v\":") {
+            let mut records = serde_json::Deserializer::from_str(&audit[start..]).into_iter();
+            let Some(Ok::<serde_json::Value, _>(event)) = records.next() else {
+                continue;
+            };
+            let (Some(kind), Some(lease)) = (event["kind"].as_str(), event["lease_id"].as_str())
+            else {
+                continue;
+            };
+            let ends: &mut (usize, usize) = closed.entry(lease.to_string()).or_default();
+            match kind {
+                "browser_lease.revoke" | "browser_lease.crash" | "browser_lease.expire" => {
+                    ends.0 += 1
+                }
+                "browser_lease.cleanup" => ends.1 += 1,
+                _ => {}
+            }
+        }
+        closed
+    }
+
     fn wait_for(&self, what: &str, condition: impl Fn(&Self) -> bool) {
         let started = Instant::now();
         while !condition(self) {
@@ -419,6 +471,95 @@ fn revoking_a_session_does_not_wait_for_its_own_browser_launch() {
     daemon.admin_quick(&["principals", "revoke", &session, "--confirm"]);
     assert_eq!(daemon.sessions(), 0);
     daemon.assert_no_browser_is_left();
+}
+
+/// Its profile, and nobody else's.
+#[test]
+fn a_browser_that_stores_too_much_is_ended_alone() {
+    let mut daemon = Daemon::start();
+    daemon.launch_browsers();
+    std::fs::write(daemon.dir.path().join("browsers.fill"), "").unwrap();
+    let command = format!(
+        "'{}' agent browser --profile other",
+        env!("CARGO_BIN_EXE_passless")
+    );
+    daemon.run("other", &["/usr/bin/bash", "-c", &command]);
+    daemon.wait_for("the second browser", |d| d.browsers().len() == 2);
+    let runs = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+    daemon.wait_for("its end", |d| !runs(d.browsers()[1]));
+    assert!(runs(daemon.browsers()[0]));
+
+    let profiles = daemon.dir.path().join("run/passless/browser");
+    daemon.wait_for("the removal of its profile", |_| {
+        std::fs::read_dir(&profiles).unwrap().count() == 1
+    });
+    let audit = daemon.audit();
+    let revoked: Vec<_> = audit.matches("browser_lease.revoke").collect();
+    assert_eq!(revoked.len(), 1, "{audit}");
+    assert!(audit.contains("profile_over_limit"), "{audit}");
+}
+
+/// The sessions are revoked, and their launches fail, just when the browsers go over the limit.
+#[test]
+fn a_browser_over_the_limit_is_closed_once_whatever_else_ends_it() {
+    const ROUNDS: usize = 9;
+    let mut daemon = Daemon::start();
+    daemon.launch_browsers();
+    std::fs::write(daemon.dir.path().join("browsers.fill"), "").unwrap();
+    let command = format!(
+        "'{}' agent browser --profile other",
+        env!("CARGO_BIN_EXE_passless")
+    );
+    let runs = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+    for round in 1..=ROUNDS {
+        let session = daemon.run("other", &["/usr/bin/bash", "-c", &command]);
+        daemon.wait_for("a browser", |d| d.browsers().len() == round + 1);
+        // The limit is 67 MB; in the last round nothing else ends the browser.
+        let stored = 59_000_000 + round as u64 * 2_000_000;
+        let started = Instant::now();
+        while runs(daemon.browsers()[round]) && (round == ROUNDS || daemon.filled() < stored) {
+            assert!(started.elapsed() < Duration::from_secs(20), "it goes on");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        daemon.admin(&["principals", "revoke", &session, "--confirm"]);
+    }
+    daemon.wait_for("their end", |d| !d.browsers()[1..].iter().any(|b| runs(*b)));
+    // One that is closed again would be audited again.
+    std::thread::sleep(Duration::from_secs(1));
+    let mut closed = daemon.closed();
+    closed.retain(|_, ends| *ends != (0, 0));
+    assert!(
+        closed.len() == ROUNDS && closed.values().all(|ends| *ends == (1, 1)),
+        "{closed:?}"
+    );
+    assert!(daemon.audit().contains("profile_over_limit"));
+    assert!(runs(daemon.browsers()[0]), "the other one goes on");
+}
+
+#[test]
+fn the_daemon_ends_after_the_browsers_that_it_was_closing() {
+    for delay in [0, 30, 60, 90, 120, 150] {
+        let mut daemon = Daemon::start();
+        std::fs::write(daemon.dir.path().join("browsers.fill"), "").unwrap();
+        let command = format!(
+            "'{}' agent browser --profile other",
+            env!("CARGO_BIN_EXE_passless")
+        );
+        daemon.run("other", &["/usr/bin/bash", "-c", &command]);
+        daemon.wait_for("the browser", |d| d.browsers().len() == 1);
+        std::thread::sleep(Duration::from_millis(delay));
+        unsafe { libc::kill(daemon.children[0].id() as i32, libc::SIGTERM) };
+        daemon.children[0].wait().unwrap();
+
+        assert!(!daemon.has_browser(), "after {delay} ms");
+        let closed = daemon.closed();
+        assert!(
+            closed.len() == 1 && closed.values().all(|ends| *ends == (1, 1)),
+            "after {delay} ms: {closed:?}"
+        );
+        let profiles = daemon.dir.path().join("run/passless/browser");
+        assert_eq!(std::fs::read_dir(profiles).unwrap().count(), 0);
+    }
 }
 
 #[test]
