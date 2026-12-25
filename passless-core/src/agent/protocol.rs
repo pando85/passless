@@ -640,7 +640,7 @@ pub enum AdminResponse {
     },
     ShutdownAccepted,
     SessionEnd(SessionEndResponse),
-    Metrics(DaemonMetrics),
+    Metrics(Box<DaemonMetrics>),
     Sync(SyncAnswer),
     SyncKey(sync::PublicKey),
 }

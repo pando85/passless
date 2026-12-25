@@ -36,7 +36,7 @@ spec:
         {{- end }}
       annotations:
         {{- if not .Values.existingConfigMap }}
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/config: {{ include "passless-raa.restartId" . }}
         {{- end }}
         kubectl.kubernetes.io/default-container: raa
         {{- with .Values.podAnnotations }}
@@ -214,13 +214,12 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            # The whole directory: a file with a subPath would not follow a change of the rules.
             - name: config
-              mountPath: /etc/passless/config.toml
-              subPath: config.toml
+              mountPath: /etc/passless
               readOnly: true
-            - name: config
-              mountPath: /etc/raa-gateway/config.toml
-              subPath: gateway.toml
+            - name: gateway-config
+              mountPath: /etc/raa-gateway
               readOnly: true
             - name: run
               mountPath: /run/passless
@@ -266,6 +265,11 @@ spec:
         - name: config
           configMap:
             name: {{ include "passless-raa.configMapName" . }}
+            items: [{key: config.toml, path: config.toml}]
+        - name: gateway-config
+          configMap:
+            name: {{ include "passless-raa.configMapName" . }}
+            items: [{key: gateway.toml, path: config.toml}]
         - name: run
           emptyDir:
             medium: Memory

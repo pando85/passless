@@ -387,6 +387,16 @@ fn write_daemon(out: &mut String, mut daemon: Option<DaemonMetrics>) -> fmt::Res
             "0 when the daemon could not write its audit: it signs nothing until it is restarted.",
             daemon.audit.map(|audit| u64::from(audit.works)),
         ),
+        (
+            "passless_config_applied",
+            "0 when the daemon refused its configuration file or cannot read it: the rules from before stay.",
+            daemon.config_applied.map(u64::from),
+        ),
+        (
+            "passless_removed_profiles_with_access",
+            "Profiles that the refused configuration file no longer has: they keep their access until a restart.",
+            daemon.removed_with_access,
+        ),
     ] {
         if let Some(value) = value {
             describe(out, name, "gauge", help)?;
@@ -554,6 +564,8 @@ mod tests {
                 works: false,
                 size: 77,
             }),
+            config_applied: Some(false),
+            removed_with_access: Some(2),
             ..DaemonMetrics::default()
         };
         daemon.audit_deleted.insert(AuditDeleteReason::DiskFull, 5);
@@ -567,6 +579,8 @@ mod tests {
             "\npassless_profile_volume_size_bytes 40\n",
             "\npassless_audit_size_bytes 77\n",
             "\npassless_audit_works 0\n",
+            "\npassless_config_applied 0\n",
+            "\npassless_removed_profiles_with_access 2\n",
             "passless_audit_deleted_total{reason=\"limit\"} 0\n\
              passless_audit_deleted_total{reason=\"disk_full\"} 5\n",
         ] {

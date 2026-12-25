@@ -101,6 +101,7 @@ k run metrics --image="$rp_image" --image-pull-policy=Never --restart=Never --at
 grep -q '^raa_gateway_session_starts_total{outcome="ok"} [1-9]' "$work/metrics.log"
 grep -q '^passless_up 1' "$work/metrics.log"
 grep -q '^passless_audit_works 1' "$work/metrics.log"
+grep -q '^passless_config_applied 1' "$work/metrics.log"
 grep -q '^passless_profile_volume_size_bytes [1-9]' "$work/metrics.log"
 
 say "the browser's network cannot reach the cluster's API"
@@ -116,9 +117,30 @@ k exec deploy/passless-raa -c raa -- node -e '
 		process.exit(site && !api ? 0 : 1);
 	})();' "$rp"
 
+say "a changed rule reaches the running pod, and ends the browser of the user whom it concerns"
+uid=$(k get pod "$pod" -o jsonpath='{.metadata.uid}')
+drive signin,replaced,denied >"$work/step-replaced.log" 2>&1 &
+driving=$!
+until grep -q "waiting for the end" "$work/step-replaced.log"; do
+	kill -0 "$driving"
+	sleep 1
+done
+helm upgrade passless-raa "$chart" -n "$ns" -f "$work/values.yaml" \
+	--set-json "rules=[{\"rpId\":\"$rp\",\"authenticate\":\"deny\"}]" >/dev/null
+changed=$SECONDS
+wait "$driving" || {
+	k logs "$pod" -c raa | grep -v '"audit":' | tail -n 20 >&2
+	exit 1
+}
+echo "after $((SECONDS - changed)) s"
+sed -n '/waiting for the end/,$p' "$work/step-replaced.log"
+k logs "$pod" -c raa | grep "policy reloaded: .* 1 of 1 profile"
+test "$(k get pods -l app.kubernetes.io/component=gateway -o jsonpath='{.items[*].metadata.uid}')" = "$uid"
+
 say "without rules, on a new pod and a volume whose files fsGroup has opened to the group"
 k exec deploy/passless-raa -c raa -- sh -c 'chmod -R g+rwX /data/users /data/tokens.toml'
-helm upgrade passless-raa "$chart" -n "$ns" -f "$work/values.yaml" --set-json 'rules=[]' >/dev/null
+helm upgrade passless-raa "$chart" -n "$ns" -f "$work/values.yaml" --set-json 'rules=[]' \
+	--set podAnnotations.test=new-pod >/dev/null
 k rollout status deploy/passless-raa --timeout=90s >/dev/null
 sleep 1
 drive signin
