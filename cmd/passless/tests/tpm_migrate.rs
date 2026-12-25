@@ -2,6 +2,10 @@
 
 #![cfg(feature = "tpm")]
 
+mod swtpm;
+
+use swtpm::Swtpm;
+
 use passless_rs::storage::tpm::migrate::{check, migrate_credentials};
 use passless_rs::storage::tpm::portable::{PortableParent, TpmCredentialKeyProvider};
 use passless_rs::storage::{CANNOT_OPEN, CredentialStorage, TpmStorageAdapter};
@@ -9,114 +13,6 @@ use passless_rs::storage::{CANNOT_OPEN, CredentialStorage, TpmStorageAdapter};
 use soft_fido2::CredentialBackupState;
 use soft_fido2_ctap::SecBytes;
 use soft_fido2_ctap::key_provider::CredentialKeyProvider;
-
-use std::process::{Child, Command};
-use std::time::Duration;
-
-struct SwtpmInstance {
-    child: Child,
-    port: u16,
-    _dir: tempfile::TempDir,
-}
-
-impl SwtpmInstance {
-    fn new(port_pair: (u16, u16)) -> Self {
-        let (ctrl_port, server_port) = port_pair;
-        let dir = tempfile::tempdir().expect("create temp dir");
-
-        let flags = std::env::var("PASSLESS_TEST_SWTPM_FLAGS")
-            .unwrap_or_else(|_| "not-need-init,startup-clear".into());
-        let no_ctrl = std::env::var("PASSLESS_TEST_NO_CTRL").is_ok();
-        let use_unix = std::env::var("PASSLESS_TEST_UNIX_SOCKET").is_ok();
-
-        let mut cmd = Command::new("swtpm");
-        cmd.arg("socket")
-            .arg("--tpmstate")
-            .arg(format!("dir={}", dir.path().display()))
-            .arg("--tpm2");
-
-        if !no_ctrl {
-            cmd.arg("--ctrl")
-                .arg(format!("type=tcp,port={}", ctrl_port));
-        }
-
-        if use_unix {
-            let sock_path = dir.path().join("swtpm.sock");
-            cmd.arg("--server")
-                .arg(format!("type=unixio,path={}", sock_path.display()));
-        } else {
-            cmd.arg("--server")
-                .arg(format!("type=tcp,port={}", server_port));
-        }
-
-        if !flags.is_empty() {
-            cmd.arg("--flags").arg(&flags);
-        }
-
-        let pid_file = dir.path().join("swtpm.pid");
-        cmd.arg("--pid").arg(format!("file={}", pid_file.display()));
-
-        cmd.arg("--daemon");
-
-        let child = cmd.spawn().expect("spawn swtpm");
-
-        let mut ready = false;
-        for _ in 0..100 {
-            std::thread::sleep(Duration::from_millis(50));
-            if use_unix {
-                let sock_path = dir.path().join("swtpm.sock");
-                if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
-                    ready = true;
-                    break;
-                }
-            } else if std::net::TcpStream::connect(("127.0.0.1", server_port)).is_ok() {
-                ready = true;
-                break;
-            }
-        }
-
-        if !ready {
-            panic!("swtpm failed to start");
-        }
-
-        if !no_ctrl {
-            for _ in 0..50 {
-                std::thread::sleep(Duration::from_millis(50));
-                if std::net::TcpStream::connect(("127.0.0.1", ctrl_port)).is_ok() {
-                    break;
-                }
-            }
-        }
-
-        std::thread::sleep(Duration::from_millis(200));
-
-        Self {
-            child,
-            port: server_port,
-            _dir: dir,
-        }
-    }
-
-    fn tcti(&self) -> String {
-        let tcti_kind = std::env::var("PASSLESS_TEST_TCTI").unwrap_or_else(|_| "swtpm".into());
-        match tcti_kind.as_str() {
-            "mssim" => format!("mssim:host=127.0.0.1,port={}", self.port),
-            _ => format!("swtpm:host=127.0.0.1,port={}", self.port),
-        }
-    }
-}
-
-impl Drop for SwtpmInstance {
-    fn drop(&mut self) {
-        if let Ok(pid_str) = std::fs::read_to_string(self._dir.path().join("swtpm.pid"))
-            && let Ok(pid) = pid_str.trim().parse::<u32>()
-        {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn make_legacy_cred(cred_id: &[u8], rp_id: &str, scalar: &[u8; 32]) -> soft_fido2::Credential {
     soft_fido2::Credential {
@@ -200,7 +96,7 @@ const TEST_SCALAR_B: [u8; 32] = [
 fn test_tpm_migrate_happy_path() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((25512, 25511));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());
@@ -267,7 +163,7 @@ fn test_tpm_migrate_happy_path() {
 fn test_tpm_migrate_rp_registration_preserved() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((25522, 25521));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());
@@ -323,7 +219,7 @@ fn test_tpm_migrate_rp_registration_preserved() {
 fn test_tpm_migrate_backup_created() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((25532, 25531));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());
@@ -370,7 +266,7 @@ fn test_tpm_migrate_backup_created() {
 fn test_tpm_migrate_portability() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm_a = SwtpmInstance::new((25542, 25541));
+    let swtpm_a = Swtpm::new();
     let dir_a = tempfile::tempdir().expect("create temp dir");
     let storage_dir_a = dir_a.path().to_path_buf();
     let tcti_a = Some(swtpm_a.tcti());
@@ -396,7 +292,7 @@ fn test_tpm_migrate_portability() {
     )
     .expect("migrate on A");
 
-    let swtpm_b = SwtpmInstance::new((25553, 25552));
+    let swtpm_b = Swtpm::new();
     let dir_b = tempfile::tempdir().expect("create temp dir");
     let storage_dir_b = dir_b.path().to_path_buf();
     let tcti_b = Some(swtpm_b.tcti());
@@ -447,7 +343,7 @@ fn test_tpm_migrate_portability() {
 fn test_tpm_migrate_dry_run_purity() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((25562, 25561));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());
@@ -506,7 +402,7 @@ fn test_tpm_migrate_dry_run_purity() {
 fn test_tpm_migrate_idempotency() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((25572, 25571));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());
@@ -578,7 +474,7 @@ fn test_tpm_migrate_idempotency() {
 fn test_tpm_migrate_selection_by_id() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((25582, 25581));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());
@@ -641,7 +537,7 @@ fn test_tpm_migrate_selection_by_id() {
 fn test_tpm_migrate_missing_portable_parent() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((25592, 25591));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());
@@ -671,7 +567,7 @@ fn test_tpm_migrate_missing_portable_parent() {
 fn test_tpm_migrate_eddsa_not_migratable() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((25602, 25601));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());
@@ -755,7 +651,7 @@ fn test_tpm_migrate_eddsa_not_migratable() {
 #[test]
 fn an_old_record_after_the_migration_is_reported_and_migrated_again() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let swtpm = SwtpmInstance::new((26202, 26201));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().unwrap();
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());
@@ -820,7 +716,7 @@ fn an_old_record_after_the_migration_is_reported_and_migrated_again() {
 #[test]
 fn a_record_of_another_seed_is_kept_but_not_a_damaged_one() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let swtpm = SwtpmInstance::new((26212, 26211));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().unwrap();
     let storage_dir = dir.path().to_path_buf();
     let tcti = Some(swtpm.tcti());

@@ -2,6 +2,10 @@
 
 #![cfg(feature = "tpm")]
 
+mod swtpm;
+
+use swtpm::Swtpm;
+
 use passless_rs::pin_storage::PinStorage;
 use passless_rs::storage::tpm::portable::{
     PortableParent, TpmCredentialKeyProvider, build_device_bound_bundle,
@@ -17,8 +21,6 @@ use std::fs::Permissions;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
-use std::process::{Child, Command};
-use std::time::Duration;
 
 use p256::PublicKey;
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
@@ -31,42 +33,7 @@ const ES256: i32 = -7;
 const PERSISTENT_FIRST: u32 = 0x8100_0000;
 const TRANSIENT_FIRST: u32 = 0x8000_0000;
 
-struct Swtpm {
-    child: Child,
-    port: u16,
-    _dir: tempfile::TempDir,
-}
-
 impl Swtpm {
-    /// The swtpm TCTI expects the control port to be `port + 1`.
-    fn new(port: u16) -> Self {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let child = Command::new("swtpm")
-            .args(["socket", "--tpm2", "--tpmstate"])
-            .arg(format!("dir={}", dir.path().display()))
-            .args(["--ctrl", &format!("type=tcp,port={}", port + 1)])
-            .args(["--server", &format!("type=tcp,port={port}")])
-            .args(["--flags", "not-need-init,startup-clear"])
-            .spawn()
-            .expect("spawn swtpm");
-        let swtpm = Self {
-            child,
-            port,
-            _dir: dir,
-        };
-        for _ in 0..100 {
-            if Context::new(swtpm.tcti().parse().expect("parse TCTI")).is_ok() {
-                return swtpm;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("swtpm failed to start");
-    }
-
-    fn tcti(&self) -> String {
-        format!("swtpm:host=127.0.0.1,port={}", self.port)
-    }
-
     fn provider(&self) -> TpmCredentialKeyProvider {
         TpmCredentialKeyProvider::new_device_bound(Some(self.tcti())).expect("create provider")
     }
@@ -102,13 +69,6 @@ impl Swtpm {
     }
 }
 
-impl Drop for Swtpm {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn assert_signs(provider: &TpmCredentialKeyProvider, generated: &GeneratedCredentialKey) {
     let message = b"test message to sign";
     let signature = provider
@@ -126,7 +86,7 @@ fn assert_signs(provider: &TpmCredentialKeyProvider, generated: &GeneratedCreden
 
 #[test]
 fn keys_are_fixed_to_the_tpm_and_work_without_provisioning() {
-    let swtpm = Swtpm::new(26011);
+    let swtpm = Swtpm::new();
     let provider = swtpm.provider();
     assert!(provider.is_ready());
 
@@ -154,7 +114,7 @@ fn keys_are_fixed_to_the_tpm_and_work_without_provisioning() {
 
 #[test]
 fn keys_work_in_dictionary_attack_lockout() {
-    let swtpm = Swtpm::new(26071);
+    let swtpm = Swtpm::new();
     let provider = swtpm.provider();
     let generated = provider.generate(ES256).expect("generate key");
 
@@ -166,7 +126,7 @@ fn keys_work_in_dictionary_attack_lockout() {
 
 #[test]
 fn operations_leave_no_object_in_the_tpm() {
-    let swtpm = Swtpm::new(26021);
+    let swtpm = Swtpm::new();
     let provider = swtpm.provider();
     let generated = provider.generate(ES256).expect("generate key");
     // A TPM has few transient slots: a leaked handle makes a later operation fail.
@@ -184,8 +144,8 @@ fn operations_leave_no_object_in_the_tpm() {
 
 #[test]
 fn keys_do_not_work_on_another_tpm() {
-    let swtpm_a = Swtpm::new(26031);
-    let swtpm_b = Swtpm::new(26041);
+    let swtpm_a = Swtpm::new();
+    let swtpm_b = Swtpm::new();
     let generated = swtpm_a.provider().generate(ES256).expect("generate key");
 
     assert_eq!(
@@ -196,7 +156,7 @@ fn keys_do_not_work_on_another_tpm() {
 
 #[test]
 fn device_bound_and_portable_keys_are_not_mixed() {
-    let swtpm = Swtpm::new(26051);
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     PortableParent::new(dir.path().to_path_buf(), Some(swtpm.tcti()))
         .expect("create parent")
@@ -233,7 +193,7 @@ fn device_bound_and_portable_keys_are_not_mixed() {
 
 #[test]
 fn software_keys_cannot_be_imported() {
-    let swtpm = Swtpm::new(26061);
+    let swtpm = Swtpm::new();
     assert!(
         swtpm
             .provider()
@@ -257,7 +217,7 @@ fn tampered(key: &CredentialKey) -> CredentialKey {
 
 #[test]
 fn a_whole_store_works_in_lockout() {
-    let swtpm = Swtpm::new(26081);
+    let swtpm = Swtpm::new();
     let dir = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir()
