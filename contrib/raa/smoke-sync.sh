@@ -26,6 +26,8 @@ run_id=raa-sync-$$
 work=$(mktemp -d "${TMPDIR:-/tmp}/raa-sync.XXXXXX")
 # shellcheck source=SCRIPTDIR/smoke/lib.sh
 . "$here/smoke/lib.sh"
+# shellcheck source=SCRIPTDIR/smoke/pc.sh
+. "$here/smoke/pc.sh"
 containers=(raa caddy vault kanidm rp rp-b one copy pass)
 
 cleanup() {
@@ -147,10 +149,6 @@ docker run -d --name "$run_id-caddy" --network "$run_id" --network-alias raa.tes
 # --- The user's computers ---------------------------------------------------------------------
 
 on() { docker exec -i "$run_id-$1" "${@:2}"; }
-desktop() { on "$1" sh -c 'cat /run/pc/desktop.log 2>/dev/null' | grep -c "$2" || true; }
-# state COMPUTER [FIELD]: of `passless sync status`
-state() { on "$1" passless sync status -o json | node -p "const s = JSON.parse(require('fs').readFileSync(0))[0]; JSON.stringify(s${2:+.$2}) || ''"; }
-is() { [ "$(state "$1" "$2")" = "$3" ]; }
 stored() {
 	curl -sS -X LIST -H 'X-Vault-Token: root' "$VAULT_URL/v1/secret/metadata/passless/$(sub alice)" \
 		| node -p "((JSON.parse(require('fs').readFileSync(0)).data || {}).keys || []).length"
@@ -158,52 +156,11 @@ stored() {
 has_stored() { [ "$(stored)" = "$1" ]; }
 agent() { MCP_URL=$RAA_URL/mcp RP_ORIGIN=$site node "$here/smoke/drive-sync.js" "$1"; }
 
-# check WHAT COMMAND...: within 90 seconds
-check() {
-	local what=$1 end=$((SECONDS + 90))
-	shift
-	until "$@" >/dev/null 2>&1; do
-		[ $SECONDS -lt $end ] || { echo "FAIL: $what" >&2; exit 1; }
-		sleep 0.5
-	done
-	echo "ok: $what"
-}
-
-# run_passless COMPUTER SITES: a new start of its daemon
-run_passless() {
-	on "$1" sh -c 'pkill -x passless; while pgrep -x passless; do sleep 0.1; done; rm -f /run/pc/uhid.gone' >/dev/null || true
-	on "$1" sh -c "sed -i 's/^sites = .*/sites = $2/' ~/config.toml"
-	docker exec -d "$run_id-$1" sh -c 'LD_PRELOAD=/usr/local/lib/uhid.so exec passless >>/tmp/log 2>&1'
-	check "passless runs on $1" on "$1" pc list
-}
-
 start_pc() {
 	docker run -d --name "$run_id-$1" --network "$run_id" --security-opt seccomp="$here/seccomp.json" --shm-size 256m \
 		-v "$work/idp/ca.pem:/ca.pem:ro" -v "$here/smoke/login.js:/login.js:ro" -e SSL_CERT_FILE=/ca.pem \
 		-e PASSLESS_CONFIG=/data/config.toml "${@:2}" "$pc_image" >/dev/null
-	on "$1" sh -c 'umask 077 && mkdir -p /data/fido2 && cat >/data/config.toml' <<-EOT
-		[sync]
-		server = "https://raa.test"
-		sites = []
-		issuer = "$sync_issuer"
-		client_id = "passless-sync"
-	EOT
-}
-
-# The user logs in at the page that opened last.
-use_page() {
-	on "$1" node /login.js "$(on "$1" grep '"page"' /run/pc/desktop.log | tail -n1 | node -p 'JSON.parse(require("fs").readFileSync(0)).page')" \
-		alice "$(node -p 'JSON.parse(process.env.USERS).alice.password')"
-}
-pages() { [ "$(desktop "$1" '"page"')" = "$2" ]; }
-log_in() {
-	local before
-	before=$(desktop "$1" '"page"')
-	docker exec -d "$run_id-$1" sh -c 'yes | passless sync login >/tmp/login 2>&1'
-	check "the login page opens on $1" pages "$1" $((before + 1))
-	use_page "$1"
-	check "$1 is logged in" is "$1" logged_in true
-	on "$1" cat /tmp/login
+	configure_sync "$1" https://raa.test "$sync_issuer"
 }
 
 say "a new passkey arrives, and an agent signs in with it"

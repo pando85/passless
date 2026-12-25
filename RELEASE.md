@@ -13,6 +13,7 @@ Before a release that changes `raa-gateway`, the stores, the RAA image or its ch
 ```bash
 docker build -f contrib/raa/Dockerfile -t passless-raa:smoke .
 docker build -f contrib/raa/smoke/rp.Dockerfile -t passless-raa-smoke-rp:smoke .
+docker build -f contrib/raa/smoke/pc.Dockerfile -t passless-raa-smoke-pc:smoke .
 make chart-ha-gate
 ```
 
@@ -21,6 +22,7 @@ Each part has a kind cluster of its own and runs alone too: `charts/passless-raa
 | Part | What happens while agents work | When |
 | --- | --- | --- |
 | `sharing` | One passkey is used in two pods at once. A passkey sent to one pod by the sync is used on both, and deleted at the other. Changed session IDs, other users and strangers on port 8443 are refused | Each pull request (`make chart-e2e`) |
+| `sync` | A user's own passless sends to one pod and deletes at the other. An answer gets lost, a sending arrives after its deletion, and all pods are replaced while the user changes passkeys | Before a release |
 | `revisions` | Clients with a session and clients of MCP 2026-07-28, which have none, work side by side; other users' browsers are refused; all pods are replaced | Before a release |
 | `proxy` | The same through an MCP gateway, agentgateway | Before a release |
 | `dns` | Every 50th DNS question of a pod is lost, with the cluster's DNS settings and with those of the chart | Before a release |

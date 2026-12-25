@@ -934,8 +934,8 @@ changes with about 1,900 sign-ins.
 
 With several gateways, a passkey that a user deleted could come back at the server: if the connection broke while it was
 sent, one gateway could store it after another had deleted it. Since #828 passless sends such a deletion once more, 90
-seconds after the sending ended. Tests of the sync engine with a simulated server show this. The gate sends and deletes a
-passkey with a client of its own; `passless sync` itself has not run against several pods.
+seconds after the sending ended. Part `sync` of the gate shows this with the real passless and two pods: a proxy between them
+holds the sending back until the other pod has deleted the passkey.
 
 The rest:
 
