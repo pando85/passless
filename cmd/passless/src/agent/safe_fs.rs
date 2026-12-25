@@ -30,6 +30,48 @@ use std::path::{Component, Path};
 /// The deepest directory tree [`Dir::remove_tree`] descends into.
 const MAX_REMOVE_DEPTH: usize = 16;
 
+/// What a file or directory counts at least: an empty one takes space too.
+const SPACE_OF_AN_ENTRY: u64 = 4096;
+
+/// Space on a disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Space {
+    pub bytes: u64,
+    /// Files and directories.
+    pub entries: u64,
+}
+
+impl Space {
+    /// Add a file or directory that has `blocks` (`st_blocks`).
+    pub fn add(&mut self, blocks: u64) {
+        self.bytes += (blocks * 512).max(SPACE_OF_AN_ENTRY);
+        self.entries += 1;
+    }
+
+    pub fn is_over(&self, limit: &Space) -> bool {
+        self.bytes > limit.bytes || self.entries > limit.entries
+    }
+}
+
+/// What [`Dir::space_used`] found.
+#[derive(Debug, Default)]
+pub struct SpaceUsed {
+    pub space: Space,
+    /// What the filesystem counts for it, in bytes: without the least that [`Space`] has for each.
+    pub on_disk: u64,
+    /// Why a part of it could not be read, which does not count.
+    pub unread: Option<io::Error>,
+}
+
+impl SpaceUsed {
+    /// What is gone before it was read is no error.
+    pub fn not_read(&mut self, error: io::Error) {
+        if error.kind() != io::ErrorKind::NotFound {
+            self.unread.get_or_insert(error);
+        }
+    }
+}
+
 /// An open directory, reached without following symlinks.
 #[derive(Debug)]
 pub struct Dir {
@@ -324,7 +366,7 @@ impl Dir {
             let child = Self {
                 fd: open_dir_at(self.fd.as_raw_fd(), name)?,
             };
-            for entry in child.entry_names()? {
+            for entry in child.entry_names(usize::MAX)? {
                 child.remove_entry(&entry, dev, depth + 1)?;
             }
             libc::AT_REMOVEDIR
@@ -341,8 +383,91 @@ impl Dir {
         Ok(())
     }
 
-    /// The names of the entries of this directory (not `.` and `..`).
-    fn entry_names(&self) -> io::Result<Vec<CString>> {
+    /// The space that everything below this directory takes, or a part of it that is over `limit`, so
+    /// that the time this takes is bounded. It follows no symlink and does not leave the filesystem of
+    /// this directory.
+    pub fn space_used(&self, limit: &Space) -> SpaceUsed {
+        let mut used = SpaceUsed::default();
+        match self.stat() {
+            Ok(st) => self.add_space_used(st.st_dev, limit, 0, &mut used),
+            Err(e) => used.not_read(e),
+        }
+        used
+    }
+
+    fn add_space_used(&self, dev: libc::dev_t, limit: &Space, depth: usize, used: &mut SpaceUsed) {
+        let most = usize::try_from(limit.entries - used.space.entries).unwrap_or(usize::MAX);
+        let names = match self.entry_names(most.saturating_add(1)) {
+            Ok(names) => names,
+            Err(e) => return used.not_read(e),
+        };
+        for name in names {
+            // SAFETY: `stat` is plain data; `name` is NUL-terminated; the result is checked.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    self.fd.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                used.not_read(io::Error::last_os_error());
+                continue;
+            }
+            let directory = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+            if directory && st.st_dev != dev {
+                continue;
+            }
+            used.space.add(st.st_blocks as u64);
+            used.on_disk += st.st_blocks as u64 * 512;
+            if used.space.is_over(limit) {
+                return;
+            }
+            if directory {
+                if depth >= MAX_REMOVE_DEPTH {
+                    used.not_read(io::Error::other("directory tree is too deep"));
+                    continue;
+                }
+                match open_dir_at(self.fd.as_raw_fd(), &name) {
+                    Ok(fd) => Self { fd }.add_space_used(dev, limit, depth + 1, used),
+                    Err(e) => used.not_read(e),
+                }
+                if used.space.is_over(limit) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// What is used of the filesystem of this directory, in bytes.
+    pub fn filesystem_used(&self) -> io::Result<u64> {
+        let st = self.statvfs()?;
+        Ok(st.f_blocks.saturating_sub(st.f_bfree) * st.f_frsize)
+    }
+
+    /// What unprivileged users can still store on the filesystem of this directory, in bytes.
+    pub fn filesystem_free(&self) -> io::Result<u64> {
+        let st = self.statvfs()?;
+        Ok(st.f_bavail * st.f_frsize)
+    }
+
+    fn statvfs(&self) -> io::Result<libc::statvfs> {
+        // SAFETY: `statvfs` is plain data; the descriptor is this handle's; the result is checked.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatvfs(self.fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if st.f_blocks == 0 {
+            // A tmpfs with `size=0`.
+            return Err(io::Error::other("the filesystem has no size"));
+        }
+        Ok(st)
+    }
+
+    /// The names of the entries of this directory (not `.` and `..`), `most` of them.
+    fn entry_names(&self, most: usize) -> io::Result<Vec<CString>> {
         // SAFETY: a plain syscall; the result is checked.
         let dup = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
@@ -360,7 +485,7 @@ impl Dir {
         // SAFETY: `dirp` is a valid stream.
         unsafe { libc::rewinddir(dirp) };
         let mut names = Vec::new();
-        loop {
+        while names.len() < most {
             // SAFETY: `dirp` is a valid stream; the entry is read before the next call.
             let entry = unsafe { libc::readdir(dirp) };
             if entry.is_null() {
@@ -476,6 +601,17 @@ impl Dir {
         Ok(())
     }
 
+    /// `stat` what each entry of this directory is, or leads to. One that is gone is left out.
+    pub fn stat_entries(self) -> io::Result<impl Iterator<Item = libc::stat>> {
+        let names = self.entry_names(usize::MAX)?;
+        Ok(names.into_iter().filter_map(move |name| {
+            // SAFETY: `stat` is plain data; `name` is NUL-terminated; the result is checked.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let r = unsafe { libc::fstatat(self.fd.as_raw_fd(), name.as_ptr(), &mut st, 0) };
+            (r == 0).then_some(st)
+        }))
+    }
+
     /// `fstat` this directory.
     pub fn stat(&self) -> io::Result<libc::stat> {
         fstat(self.fd.as_raw_fd())
@@ -515,6 +651,74 @@ mod tests {
         let meta = fs::metadata(victim).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o644, "its mode too");
         assert_eq!(meta.uid(), unsafe { libc::geteuid() }, "and its owner");
+    }
+
+    #[test]
+    fn the_space_of_a_tree_is_counted_without_following_links() {
+        const MIB: u64 = 1 << 20;
+        // In memory, where a file takes its space at once.
+        let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        let path_of = |name: &str| path.join(name);
+        fs::create_dir_all(path.join("tree/a/b")).unwrap();
+        fs::write(path.join("tree/a/b/file"), vec![1; MIB as usize]).unwrap();
+        fs::write(path.join("large"), vec![1; 4 * MIB as usize]).unwrap();
+        symlink(&path, path.join("tree/a/up")).unwrap();
+        symlink(path.join("large"), path.join("tree/link")).unwrap();
+        // It takes no space until something is written to it.
+        let sparse = File::create(path.join("tree/sparse")).unwrap();
+        sparse.set_len(100 * MIB).unwrap();
+
+        const ALL: Space = Space {
+            bytes: u64::MAX,
+            entries: u64::MAX,
+        };
+        let space = |path: &str, limit| {
+            let used = Dir::open_path(&path_of(path)).unwrap().space_used(&limit);
+            assert!(used.unread.is_none(), "{used:?}");
+            used.space
+        };
+        let used = space("tree", ALL);
+        assert!((MIB..MIB + MIB / 2).contains(&used.bytes), "{used:?}");
+        assert_eq!(used.entries, 6);
+
+        // Enough is enough.
+        fs::write(path.join("tree/a/more"), vec![1; MIB as usize]).unwrap();
+        let half = Space {
+            bytes: MIB / 2,
+            ..ALL
+        };
+        let used = space("tree", half);
+        assert!(used.is_over(&half) && used.bytes < 2 * MIB, "{used:?}");
+
+        fs::create_dir(path.join("empty")).unwrap();
+        for i in 0..100 {
+            File::create(path.join(format!("empty/{i}"))).unwrap();
+        }
+        let hundred = Space {
+            bytes: 100 * SPACE_OF_AN_ENTRY,
+            entries: 100,
+        };
+        assert_eq!(space("empty", ALL), hundred);
+        assert!(!hundred.is_over(&hundred));
+        let few = Space { entries: 9, ..ALL };
+        assert_eq!(space("empty", few).entries, 10);
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        let mut deep = path.clone();
+        deep.extend(["d"; MAX_REMOVE_DEPTH + 2]);
+        fs::create_dir_all(&deep).unwrap();
+        let limit = Space {
+            bytes: u64::MAX,
+            entries: u64::MAX,
+        };
+        let used = Dir::open_path(&path).unwrap().space_used(&limit);
+        assert!(used.unread.is_some());
+        assert_eq!(used.space.entries, MAX_REMOVE_DEPTH as u64 + 1);
     }
 
     #[test]

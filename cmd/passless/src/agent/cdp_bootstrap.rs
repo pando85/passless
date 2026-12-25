@@ -1,3 +1,5 @@
+use super::profile_size::OVER_LIMIT;
+
 use crate::util::constant_time_eq;
 
 use std::io::{Read, Write};
@@ -48,7 +50,7 @@ impl EnsureError {
     }
 
     /// The class and its fixed, secret-free hint.
-    fn classify(&self) -> (&'static str, &'static str) {
+    fn classify(&self) -> (&'static str, String) {
         match self.class {
             Some(class) => (class, hint_for(class)),
             None => classify_ensure_error(&self.message),
@@ -334,6 +336,8 @@ const KNOWN_CLASSES: &[&str] = &[
     "session_lost",
     "session_ended",
     "runtime_root_invalid",
+    "no_space",
+    "profile_over_limit",
     "launch_failed",
     "grant_limit",
     "refused",
@@ -341,8 +345,9 @@ const KNOWN_CLASSES: &[&str] = &[
 ];
 
 /// The fixed, secret-free hint of a class: what happened and where to look.
-fn hint_for(class: &str) -> &'static str {
-    match class {
+fn hint_for(class: &str) -> String {
+    let log = daemon_log();
+    let hint = match class {
         "daemon_unreachable" => {
             "passless daemon unavailable, retrying on the next browser tool call: the daemon is \
              not running (stopped or restarting), or runs without agents; this MCP server stays \
@@ -359,12 +364,25 @@ fn hint_for(class: &str) -> &'static str {
              its profile disabled or removed); the server exits: restart it in your MCP client"
         }
         "runtime_root_invalid" => {
-            "the browser runtime root could not be used: see the passless daemon's log \
-             (journalctl --user -u passless) for the directory and the reason"
+            return format!(
+                "the browser runtime root could not be used: see {log} for the directory and the \
+                 reason"
+            );
+        }
+        "no_space" => {
+            "the browser could not start because the space for the profiles of all browsers is full. \
+             Close browsers that you do not need and try again. If that does not help, the operator \
+             has to make the volume larger or agents.browser_profile_mib smaller"
+        }
+        "profile_over_limit" => {
+            "the browser was closed because its websites stored more than one browser may \
+             (agents.browser_profile_mib). Its pages and sign-ins are gone. Try again for a new \
+             browser, and avoid the page that stores so much"
         }
         "launch_failed" => {
-            "the daemon could not start the browser: see the passless daemon's log \
-             (journalctl --user -u passless) and run `passless doctor --agents`"
+            return format!(
+                "the daemon could not start the browser: see {log} and run `passless doctor --agents`"
+            );
         }
         "grant_limit" => {
             "this profile is at its concurrent browser-grant limit (max_concurrent_grants): \
@@ -373,7 +391,18 @@ fn hint_for(class: &str) -> &'static str {
              `passless agent-admin sessions revoke <id> --confirm`; to run more browsers at once, \
              raise max_concurrent_grants on the profile"
         }
-        _ => "see the passless daemon's log (journalctl --user -u passless)",
+        _ => return format!("see {log}"),
+    };
+    hint.to_string()
+}
+
+/// Where the daemon's log is: a container has no journal.
+fn daemon_log() -> &'static str {
+    // As `sd_booted` does.
+    if std::path::Path::new("/run/systemd/system").exists() {
+        "the passless daemon's log (journalctl --user -u passless)"
+    } else {
+        "the passless daemon's log"
     }
 }
 
@@ -387,12 +416,16 @@ fn unavailable_text(class: &str) -> String {
 
 /// The class of a failed `EnsureBrowser` and its hint, from the error text the agent client
 /// produced. The class is one of [`KNOWN_CLASSES`].
-fn classify_ensure_error(error: &str) -> (&'static str, &'static str) {
+fn classify_ensure_error(error: &str) -> (&'static str, String) {
     let has = |needle: &str| error.contains(needle);
     let class = if has("no agent socket") || has("daemon is not running") {
         "daemon_unreachable"
     } else if has("max concurrent grants exceeded") {
         "grant_limit"
+    } else if has("no space left for the browser's profile") {
+        "no_space"
+    } else if has(OVER_LIMIT) {
+        "profile_over_limit"
     } else if has("invalid runtime root") {
         "runtime_root_invalid"
     } else if has("failed to launch browser") {
@@ -795,6 +828,14 @@ mod tests {
             "runtime_root_invalid"
         );
         assert_eq!(
+            class(
+                "protocol error: failed to launch browser: no space left for the browser's profile \
+                 in /run/x, the volume of all browsers (extension setup failed: create \
+                 manifest.json: No space left on device (os error 28))"
+            ),
+            "no_space"
+        );
+        assert_eq!(
             class("protocol error: failed to launch browser: failed to spawn browser: x"),
             "launch_failed"
         );
@@ -814,6 +855,20 @@ mod tests {
             "refused"
         );
         assert_eq!(class("something else"), "unavailable");
+    }
+
+    #[test]
+    fn a_browser_over_its_limit_and_a_full_volume_have_hints_of_their_own() {
+        let (class, hint) = classify_ensure_error(&format!("protocol error: {OVER_LIMIT} (x)"));
+        assert_eq!(class, "profile_over_limit");
+        assert!(hint.contains("Try again for a new"), "{hint}");
+        let full = super::super::browser::LaunchError::ExtensionSetupFailed(
+            "create manifest.json: No space left on device (os error 28)".to_string(),
+        )
+        .or_no_space(std::path::Path::new("/nonexistent"));
+        let (class, hint) = classify_ensure_error(&format!("failed to launch browser: {full}"));
+        assert_eq!(class, "no_space");
+        assert!(!hint.contains("journalctl"), "{hint}");
     }
 
     /// The line written to the wrapper's stderr keeps the daemon's full refusal text, which the

@@ -31,6 +31,35 @@ The compose file runs the container with no capabilities, `no-new-privileges`, a
 file system and a seccomp profile that adds only what Chromium's sandbox needs. Only Caddy publishes
 ports; the gateway's plain HTTP stays on the compose network.
 
+## The space of a browser
+
+What websites store, and the cache, are in the browser's profile below `/run/passless`. Each browser may take
+`agents.browser_profile_mib` for it: 128 in the image's configuration and in the Helm chart. One site can then store about
+47 MiB; two that each do so can take the browser over the limit ([details](../agents/configuration.md#the-space-of-a-browser)).
+
+```mermaid
+flowchart LR
+    P[Page] -->|stores data| C[Chromium]
+    C -->|a site has half of the limit| Q[QuotaExceededError]
+    C -->|its cache has a sixteenth, at most 32 MiB| V[(Volume of the profiles)]
+    C --> V
+    D[Daemon] -->|looks every 25 ms whether more is used| V
+    D -->|over the limit: ends this browser| C
+    D -->|profile_over_limit| A[Audit, and the agent]
+```
+
+Give the volume at least this limit for each session that `raa-gateway` allows. The chart gives it exactly this limit for
+each session, for at least eight. A browser that finds no space does not start (`no_space`).
+
+The daemon notices afterwards that a browser is over its limit, so this is not a hard limit of the volume:
+
+- **One page** does not get far. Chromium gives each site at most half of the limit, and the daemon ends the browser when
+  several sites in it store too much. In our tests a page that used 20 to 80 sites for this took at most 295 MiB of the
+  volume before its browser was gone; the chart's volume has 1024 MiB.
+- **One user with four sessions** that all write at full speed can fill the volume for a moment, until the browsers are
+  closed. Browsers of other users may then not start (`no_space`), and those that run can end. A larger volume (`runSize` in
+  the chart) makes this less likely.
+
 ## What the shared user exposes
 
 Web pages are untrusted, and Chromium's sandbox is what keeps one from the rest of the container. The MCP

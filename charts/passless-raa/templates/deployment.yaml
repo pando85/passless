@@ -215,7 +215,7 @@ spec:
         - name: run
           emptyDir:
             medium: Memory
-            sizeLimit: {{ .Values.runSize | default (printf "%dMi" (mul 128 (max 8 (int .Values.gateway.maxSessions)))) }}
+            sizeLimit: {{ .Values.runSize | default (printf "%dMi" (mul (.Values.passless.browserProfileMib | default 128) (max 8 (int .Values.gateway.maxSessions)))) }}
         - name: tmp
           emptyDir: {}
         - name: shm

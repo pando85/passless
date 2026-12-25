@@ -1,0 +1,31 @@
+<!doctype html>
+<title>store</title>
+<!-- `?store`: writes to the site's private file system until that is refused. `#ORIGIN,...`: so do these sites, in frames. -->
+<p id="page"></p>
+<p id="status" role="status">Nothing stored</p>
+<script>
+document.querySelector('#page').textContent = `Page ${crypto.randomUUID()}`;
+for (const origin of location.hash.slice(1).split(',').filter(Boolean)) {
+  document.body.append(Object.assign(document.createElement('iframe'), { src: `${origin}/store?store` }));
+}
+if (location.search === '?store') {
+  document.querySelector('#status').textContent = 'Storing';
+  const code = async () => {
+    let stored = 0;
+    try {
+      const directory = await navigator.storage.getDirectory();
+      // Random, or a disk that compresses has nothing to store.
+      const chunk = new Uint8Array(1 << 20);
+      for (let at = 0; at < chunk.length; at += 65536) crypto.getRandomValues(chunk.subarray(at, at + 65536));
+      // A file for each MiB: Chromium reserves space for a growing one by doubling, and refuses that early.
+      while (stored < 200 << 20) {
+        const file = await directory.getFileHandle(`fill-${stored}`, { create: true });
+        stored += (await file.createSyncAccessHandle()).write(chunk);
+      }
+      postMessage(`Stored ${stored} bytes, no end`);
+    } catch (e) { postMessage(`Stored ${stored} bytes, ${e.name}`); }
+  };
+  const worker = new Worker(URL.createObjectURL(new Blob([`(${code})()`], { type: 'text/javascript' })));
+  worker.onmessage = e => { document.querySelector('#status').textContent = e.data; };
+}
+</script>

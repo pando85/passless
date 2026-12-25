@@ -18,6 +18,7 @@ tests:
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."bob".rules\]\]\nrp_id = "bob.example"\nauthenticate = "allow"\nregister = "allow"'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: '"alice".rules\]\]\nrp_id = "bob.example"'}
       - matchRegex: {path: 'data["config.toml"]', pattern: 'max_session_ttl = 3600\n'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'browser_profile_mib = 128\n'}
       - notMatchRegex: {path: 'data["gateway.toml"]', pattern: 'oidc'}
   - it: Maps the users of an identity provider, with their passkeys in Vault
     values: [values/all.yaml]

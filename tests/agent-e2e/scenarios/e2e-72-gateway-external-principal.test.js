@@ -55,7 +55,7 @@ async function session(gw, token) {
 //     signatures, exit;
 //   - the reservations (`policy.allow`) and terminal records are attributed per token: agent1 register and authenticate,
 //     agent2 authenticate;
-//   - records that belong to no session (`daemon.start`) carry no label; every record is schema version 8.
+//   - records that belong to no session (`daemon.start`) carry no label; every record is schema version 9.
 // Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
 scenario({ id: 'E2E-72', title: 'raa-gateway: each token is the external principal of every daemon audit record of its own session, launch to exit', ci: true, timeoutMs: 240000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles, browserScope: 'session' });
@@ -148,7 +148,7 @@ scenario({ id: 'E2E-72', title: 'raa-gateway: each token is the external princip
   assert.ok(daemonRecords.length >= 1, 'daemon.start is audited');
   assert.ok(daemonRecords.every(e => !('external_principal' in e)), JSON.stringify(daemonRecords));
   const versions = [...new Set(audit.map(e => e.v))];
-  assert.deepEqual(versions, [8], `one schema version: ${versions}`);
+  assert.deepEqual(versions, [9], `one schema version: ${versions}`);
 });
 
 // E2E-72/unlabelled: the wrapper started directly over stdio (`passless agent mcp playwright`, as a local MCP client
@@ -186,5 +186,5 @@ scenario({ id: 'E2E-72/unlabelled', title: 'agent mcp over stdio without an exte
   assert.ok(!JSON.stringify(audit).includes(sessionId), 'the session ID itself is never recorded');
   assert.ok(audit.some(e => e.kind === 'browser_lease.launch'), 'the session launched a browser');
   assert.deepEqual(audit.filter(e => 'external_principal' in e), [], 'no record is attributed');
-  assert.deepEqual([...new Set(audit.map(e => e.v))], [8], 'one schema version');
+  assert.deepEqual([...new Set(audit.map(e => e.v))], [9], 'one schema version');
 });

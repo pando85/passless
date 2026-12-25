@@ -22,6 +22,8 @@ audit_path = "/data/agent-audit"
 state_dir = "/data/agent-state"
 # Playwright's Chromium (Chrome for Testing), installed in the image. Headless by default.
 browser_path = "/usr/local/bin/chromium"
+# MiB that the profile of each browser may take. /run/passless needs this for each session (gateway.toml, max_sessions).
+browser_profile_mib = 128
 # Profiles allowed to create passkeys in the store above (needed by any `register = "allow"`).
 # acknowledge_same_user_registration = ["remote"]
 
