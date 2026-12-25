@@ -10,6 +10,11 @@ pub fn migrate(
     path: Option<String>,
     tcti: Option<String>,
 ) -> Result<()> {
+    // A dry run changes nothing.
+    let _lock = match dry_run {
+        true => None,
+        false => Some(super::tpm::lock(&super::tpm::resolve_path(path.clone()))?),
+    };
     let report =
         migrate::migrate_credentials(credential_id.clone(), all, dry_run, backup_dir, path, tcti)?;
 
@@ -47,7 +52,10 @@ pub fn migrate(
         "  Skipped (already portable): {}",
         report.already_portable_count()
     );
-    println!("  Skipped (non-ES256):   {}", report.non_es256_skip_count());
+    println!(
+        "  Skipped (cannot be migrated): {}",
+        report.non_es256_skip_count()
+    );
     println!("  Failed:                {}", report.failed.len());
 
     let has_details = report.non_es256_skip_count() > 0 || !report.failed.is_empty();
@@ -68,5 +76,5 @@ pub fn migrate(
         println!("(dry run — no changes were made)");
     }
 
-    Ok(())
+    report.outcome(dry_run)
 }

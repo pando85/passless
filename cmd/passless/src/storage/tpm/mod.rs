@@ -135,6 +135,15 @@ fn aes_gcm_decrypt_with_aad(
         .map_err(|_| CANNOT_OPEN)
 }
 
+/// Reasons why a credential can be good although this daemon cannot open it. See
+/// [`CredentialStorage::reason_to_keep`].
+const MADE_PORTABLE: &str = "was made for the portable TPM. Start Passless with `portable = true` (in an \
+    agent profile: `tpm-portable = true`)";
+const MADE_FOR_THIS_TPM: &str = "was made without `portable = true`. Stop Passless and run `passless tpm \
+    migrate --all`, or start it without that setting";
+const MADE_WITH_ANOTHER_SEED: &str = "was made with another recovery seed than this TPM has now, or its file \
+    is damaged. See \"Passkeys that do not open\" in docs/TPM_PORTABLE.md";
+
 /// Whether the TPM refused to load a sealed key because of the key: it is damaged, or of another TPM. The
 /// other errors, such as a lockout, an ended session or a missing parent key, are about the TPM.
 fn is_wrong_blob(error: &tss_esapi::Error) -> bool {
@@ -592,23 +601,12 @@ impl TpmStorageAdapter {
         Ok(serialized.to_vec())
     }
 
-    /// Unseal data using TPM with hybrid decryption
-    ///
-    /// Unseals the AES key from TPM, then decrypts the data with AES-GCM.
-    ///
-    /// The `aad` parameter must match what was passed to `seal_data`. For the portable
-    /// path, callers pass credential-specific AAD; the TPM public blob from the sealed
-    /// blob is appended internally. For the legacy path, pass an empty slice.
-    pub fn unseal_data(&self, sealed_data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        debug!("Unsealing data with TPM (hybrid decryption)");
-
-        let mut context = portable::context::lock_context(&self.context);
-
-        let sealed_blob: SealedBlob = serde_json::from_slice(sealed_data).map_err(|e| {
-            log::error!("Failed to deserialize sealed blob: {}", e);
-            CANNOT_OPEN
-        })?;
-
+    /// The key of `sealed_blob` in the TPM. [`CANNOT_OPEN`]: it is damaged, or of another parent key.
+    fn load_sealed_key(
+        &self,
+        context: &mut Context,
+        sealed_blob: &SealedBlob,
+    ) -> Result<tss_esapi::handles::KeyHandle> {
         let mut private_tpm = TPM2B_PRIVATE {
             size: sealed_blob.tpm_private.len() as u16,
             buffer: [0u8; 1550],
@@ -650,17 +648,63 @@ impl TpmStorageAdapter {
             })?
         };
 
-        let parent_key =
-            self.sealing_parent_handle(&mut context, public.object_attributes().no_da())?;
+        let parent_key = self.sealing_parent_handle(context, public.object_attributes().no_da())?;
         let loaded = context.load(parent_key, private, public);
-        self.close_parent(&mut context, parent_key);
-        let sealed_handle = loaded.map_err(|e| {
+        self.close_parent(context, parent_key);
+        loaded.map_err(|e| {
             log::error!("Failed to load sealed object: {}", e);
             match is_wrong_blob(&e) {
                 true => CANNOT_OPEN,
                 false => soft_fido2::Error::Other,
             }
+        })
+    }
+
+    /// [`CredentialStorage::reason_to_keep`] for the file at `path`. Nothing is unsealed.
+    fn reason_to_keep_file(&self, path: &Path) -> Option<&'static str> {
+        let sealed_blob: SealedBlob = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        // Without `portable`, this is the whole structure of the library, over 500 bytes, and not only
+        // what is used of it.
+        let is_for_this_tpm = sealed_blob.tpm_public.len() > 256;
+        let is_portable = !is_for_this_tpm && Public::unmarshall(&sealed_blob.tpm_public).is_ok();
+        if !self.portable {
+            return is_portable.then_some(MADE_PORTABLE);
+        }
+        if is_for_this_tpm {
+            return Some(MADE_FOR_THIS_TPM);
+        }
+        if !is_portable {
+            return None;
+        }
+        let mut context = portable::context::lock_context(&self.context);
+        match self.load_sealed_key(&mut context, &sealed_blob) {
+            Ok(key) => {
+                if let Err(e) = context.flush_context(key.into()) {
+                    log::warn!("Failed to flush sealed handle: {e}");
+                }
+                None
+            }
+            Err(_) => Some(MADE_WITH_ANOTHER_SEED),
+        }
+    }
+
+    /// Unseal data using TPM with hybrid decryption
+    ///
+    /// Unseals the AES key from TPM, then decrypts the data with AES-GCM.
+    ///
+    /// The `aad` parameter must match what was passed to `seal_data`. For the portable
+    /// path, callers pass credential-specific AAD; the TPM public blob from the sealed
+    /// blob is appended internally. For the legacy path, pass an empty slice.
+    pub fn unseal_data(&self, sealed_data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        debug!("Unsealing data with TPM (hybrid decryption)");
+
+        let sealed_blob: SealedBlob = serde_json::from_slice(sealed_data).map_err(|e| {
+            log::error!("Failed to deserialize sealed blob: {}", e);
+            CANNOT_OPEN
         })?;
+
+        let mut context = portable::context::lock_context(&self.context);
+        let sealed_handle = self.load_sealed_key(&mut context, &sealed_blob)?;
 
         let unsealed = context.unseal(sealed_handle.into());
         if let Err(e) = context.flush_context(sealed_handle.into()) {
@@ -737,7 +781,10 @@ impl TpmStorageAdapter {
 
         let unsealed_data = self.unseal_data(&sealed_data, &aad).inspect_err(|e| {
             if *e == CANNOT_OPEN {
-                log::error!("Cannot open a credential of {site}");
+                match self.reason_to_keep_file(path) {
+                    Some(reason) => log::error!("Cannot open a credential of {site}: it {reason}"),
+                    None => log::error!("Cannot open a credential of {site}"),
+                }
             }
         })?;
         let unsealed_data = Zeroizing::new(unsealed_data);
@@ -957,6 +1004,10 @@ impl CredentialStorage for TpmStorageAdapter {
     /// From the path index: nothing is unsealed and the TPM context is not touched.
     fn count_for_rp(&self, rp_id: &str) -> Option<usize> {
         self.indexes.known_count_for_rp(rp_id)
+    }
+
+    fn reason_to_keep(&self, id: &[u8]) -> Option<&'static str> {
+        self.reason_to_keep_file(&self.indexes.id.get(id)?.to_path(&self.storage_dir))
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.

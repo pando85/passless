@@ -12,9 +12,9 @@ use crate::human_prompts::{PromptHandle, desktop_prompts, lock_prompts};
 use crate::notification::NotificationResult;
 use crate::pin_storage::{PinStamp, PinStorage, lock_pin_storage};
 use crate::storage::{
-    CANNOT_OPEN, CredentialFilter, CredentialStorage, GitCopies, counter_to_increment,
-    credential_ref, for_each_readable, is_unlisted, lock_shared_storage, lowest_counter,
-    passed_over,
+    CANNOT_OPEN, CredentialFilter, CredentialStorage, GitCopies, MADE_FOR_ANOTHER_SETUP,
+    counter_to_increment, credential_ref, for_each_readable, is_unlisted, lock_shared_storage,
+    lowest_counter, passed_over, unreadable_status,
 };
 use crate::util::{bytes_to_hex, shell_quote};
 
@@ -81,19 +81,11 @@ fn store_restored<S: CredentialStorage + ?Sized>(
             return Err(StatusCode::InvalidCredential);
         }
         Ok(_) | Err(SoftFido2Error::DoesNotExist) => {}
-        Err(e) => return Err(unreadable_status(&e)),
+        Err(e) => return Err(unreadable_status(storage, &credential.id, &e)),
     }
     storage
         .write(credential_ref(credential))
         .map_err(|_| StatusCode::Other)
-}
-
-/// How a request is answered that needs a credential which the store has, but did not give.
-fn unreadable_status(error: &SoftFido2Error) -> StatusCode {
-    match *error {
-        CANNOT_OPEN => StatusCode::IntegrityFailure,
-        _ => StatusCode::Other,
-    }
 }
 
 const CTAP_MAKE_CREDENTIAL: u8 = 0x01;
@@ -133,6 +125,8 @@ struct UnreadCredentials {
     problem: Option<StatusCode>,
     /// The credentials that cannot be opened.
     ids: Vec<Vec<u8>>,
+    /// Why one of them must not be deleted, see [`CredentialStorage::reason_to_keep`].
+    keep: Option<&'static str>,
     /// The site of a credential that cannot be opened, for its deletion.
     unopened: Option<String>,
     /// The user did not agree to that deletion.
@@ -210,7 +204,10 @@ impl UnreadCredentials {
 
     /// The credential `id` could not be read.
     fn note<S: CredentialStorage>(&mut self, storage: &S, id: &[u8], error: &SoftFido2Error) {
-        let status = unreadable_status(error);
+        let status = match *error {
+            CANNOT_OPEN => StatusCode::IntegrityFailure,
+            _ => StatusCode::Other,
+        };
         let of = site_of(storage, id);
         let other_site = |site: &String| of.as_ref().is_some_and(|of| of != site);
         if status == StatusCode::IntegrityFailure {
@@ -218,6 +215,7 @@ impl UnreadCredentials {
                 return;
             }
             self.ids.push(id.to_vec());
+            self.keep = self.keep.or_else(|| storage.reason_to_keep(id));
         }
         self.note_status(status);
     }
@@ -236,9 +234,15 @@ impl UnreadCredentials {
     /// What to answer instead of `answer`.
     fn corrected(&self, answer: &[u8]) -> Option<StatusCode> {
         if self.refused {
-            return Some(StatusCode::OperationDenied);
+            return Some(match self.keep {
+                Some(_) => MADE_FOR_ANOTHER_SETUP,
+                None => StatusCode::OperationDenied,
+            });
         }
-        let problem = self.problem?;
+        let problem = match self.problem? {
+            StatusCode::IntegrityFailure if self.keep.is_some() => MADE_FOR_ANOTHER_SETUP,
+            problem => problem,
+        };
         let status = answer.first().copied()?;
         let succeeded = status == StatusCode::Success as u8;
         let missing = status == StatusCode::NoCredentials as u8;
@@ -251,8 +255,8 @@ impl UnreadCredentials {
             RequestKind::Registration => (
                 succeeded || status == StatusCode::Other as u8,
                 match problem {
-                    StatusCode::IntegrityFailure => StatusCode::CredentialExcluded,
-                    _ => ENDS_THE_REQUEST,
+                    StatusCode::Other => ENDS_THE_REQUEST,
+                    _ => StatusCode::CredentialExcluded,
                 },
             ),
             RequestKind::SignIn => (missing, ENDS_THE_REQUEST),
@@ -262,6 +266,13 @@ impl UnreadCredentials {
         };
         concerned.then_some(answer)
     }
+}
+
+/// About a credential with a [`CredentialStorage::reason_to_keep`].
+fn kept_message(site: &str, reason: &str) -> String {
+    format!(
+        "You have a passkey for {site}, but it cannot be opened here: it {reason}. Do not delete it."
+    )
 }
 
 /// The site of a stored credential, without opening it.
@@ -883,8 +894,20 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
     /// Delete a credential that cannot be opened, if the user agrees: the verification before it said
     /// nothing about what is deleted, or about the copy of the sync.
     fn delete_unopened(&self, id: &[u8], rp_id: &str) -> Result<()> {
-        let copies = lock_shared_storage(&self.storage).other_copies(rp_id);
         let site = display_rp_id(rp_id);
+        let (copies, keep) = {
+            let storage = lock_shared_storage(&self.storage);
+            (storage.other_copies(rp_id), storage.reason_to_keep(id))
+        };
+        if let Some(reason) = keep {
+            warn!("Did not delete a credential that cannot be opened here: it {reason}");
+            let title = format!("Passkey for {site} not deleted");
+            lock_prompts(&self.asking.prompts)
+                .storage_problem(&title, &kept_message(&site, reason));
+            let mut unread = lock_unread(&self.unread);
+            (unread.refused, unread.keep) = (true, keep);
+            return Err(soft_fido2::Error::Other);
+        }
         const AT_SERVER: &str = "If the sync has sent a copy to the server, it stays there, and agents \
             can still use it. Passless tells you in a moment when you can delete it there too, with: \
             passless sync now --confirm";
@@ -1347,6 +1370,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
                 .filter(|(site, _)| site == rp_id)
                 .map(|(_, id)| id)
                 .collect();
+            unread.keep = unread.ids.iter().find_map(|id| storage.reason_to_keep(id));
         }
 
         info!("Total credentials found: {}", credentials.len());
@@ -2051,7 +2075,8 @@ impl<
                             return;
                         }
                         Err(e) => {
-                            response.push(unreadable_status(&e) as u8);
+                            let status = unreadable_status(&*storage, &credential_id, &e);
+                            response.push(status as u8);
                             return;
                         }
                     }
@@ -2148,7 +2173,10 @@ impl<
                     Err(soft_fido2::Error::DoesNotExist) => {
                         response.push(StatusCode::NoCredentials as u8)
                     }
-                    Err(e) => response.push(unreadable_status(&e) as u8),
+                    Err(e) => {
+                        let storage = lock_shared_storage(&self.storage);
+                        response.push(unreadable_status(&*storage, &credential_id, &e) as u8);
+                    }
                 }
             }
             _ => response.push(StatusCode::InvalidSubcommand as u8),
@@ -2603,6 +2631,7 @@ impl<
         {
             if probed.site == unread.site {
                 (unread.problem, unread.ids) = (probed.problem, probed.ids);
+                unread.keep = probed.keep;
             } else {
                 // The request is for a touch. It must not wait for the user to close this.
                 let (title, reason) = Self::unread_message(&probed);
@@ -2629,6 +2658,7 @@ impl<
                         unread.note_status(problem);
                     }
                     unread.ids.extend(before.ids);
+                    unread.keep = unread.keep.or(before.keep);
                 }
                 self.probed = unread.problem.is_some().then(|| Probed {
                     unread,
@@ -2669,6 +2699,9 @@ impl<
             _ => format!("No sign-in to {site}"),
         };
         let reason = match unread.ids.first() {
+            Some(_) if !unread.store_is_down() && unread.keep.is_some() => {
+                kept_message(&site, unread.keep.unwrap_or_default())
+            }
             Some(id) if !unread.store_is_down() => format!(
                 "You have a passkey for {site}, but it cannot be opened: it is damaged, or encrypted with \
                  a key that Passless does not have. If you cannot get the key back, delete it and \
@@ -3919,21 +3952,24 @@ mod pin_state_tests {
         assert_eq!(lock_shared_storage(&service.storage).count_credentials(), 0);
     }
 
+    /// To delete the credential `id`, by the credential management of CTAP.
+    fn delete_request(id: u8, token: &[u8; 32]) -> Vec<u8> {
+        let id = cbor_map(vec![
+            ("id", vec![id; 4].into()),
+            ("type", "public-key".into()),
+        ]);
+        let params = ciborium::Value::Map(vec![(2.into(), id)]);
+        let mut signed = vec![0x06];
+        ciborium::into_writer(&params, &mut signed).unwrap();
+        let param = platform::authenticate(token, &signed);
+        let request = [(1, 6.into()), (2, params), (3, 2.into()), (4, param.into())];
+        cbor_request(0x0a, request.into())
+    }
+
     #[test]
     fn a_passkey_that_cannot_be_opened_can_be_deleted() {
         const CREDENTIAL_MANAGEMENT: u8 = 0x04;
-        let delete = |id: u8, token: &[u8; 32]| {
-            let id = cbor_map(vec![
-                ("id", vec![id; 4].into()),
-                ("type", "public-key".into()),
-            ]);
-            let params = ciborium::Value::Map(vec![(2.into(), id)]);
-            let mut signed = vec![0x06];
-            ciborium::into_writer(&params, &mut signed).unwrap();
-            let param = platform::authenticate(token, &signed);
-            let request = [(1, 6.into()), (2, params), (3, 2.into()), (4, param.into())];
-            cbor_request(0x0a, request.into())
-        };
+        let delete = delete_request;
         for ids in BOTH_ORDERS {
             let (mut service, prompts) = damaged(ids, &[1], usize::MAX);
             let stored = |service: &AuthenticatorService<Damaged, LocalPinStorage>| {
@@ -3987,6 +4023,46 @@ mod pin_state_tests {
         assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
         let token = platform::pin_token(&mut service, "1234", CREDENTIAL_MANAGEMENT, None).unwrap();
         assert_eq!(answer(&mut service, &delete(1, &token)), REFUSED);
+    }
+
+    /// It opens again with the setting it was made with.
+    #[test]
+    fn a_passkey_made_for_another_setup_is_not_offered_for_deletion() {
+        const CREDENTIAL_MANAGEMENT: u8 = 0x04;
+        const REASON: &str = "was made for the portable TPM";
+        for ids in BOTH_ORDERS {
+            let (mut service, prompts) = damaged(ids, &[1], usize::MAX);
+            lock_shared_storage(&service.storage).keep = Some(REASON);
+            assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
+            // The question before the first PIN.
+            prompts.changes.lock().unwrap().clear();
+            let told = || prompts.told.lock().unwrap().pop().unwrap();
+            let is_kept = |(_, text): (String, String)| {
+                assert!(text.contains(REASON), "{text}");
+                assert!(!text.contains("client delete"), "{text}");
+            };
+            let excluded = [StatusCode::CredentialExcluded as u8];
+            for (request, refused) in [
+                (naming(&sign_in(false, None), ALLOWED, &[1]), DENIED),
+                (naming(&register(), EXCLUDED, &[1]), &excluded[..]),
+            ] {
+                assert_eq!(answer(&mut service, &request), refused);
+                is_kept(told());
+            }
+
+            let token = platform::pin_token(&mut service, "1234", CREDENTIAL_MANAGEMENT, None);
+            let request = delete_request(1, &token.unwrap());
+            let refused = [MADE_FOR_ANOTHER_SETUP as u8];
+            assert_eq!(answer(&mut service, &request), refused);
+            assert_eq!(lock_shared_storage(&service.storage).count_credentials(), 2);
+            assert!(prompts.changes.lock().unwrap().is_empty());
+            is_kept(told());
+
+            // One that opens is deleted as before.
+            let token = platform::pin_token(&mut service, "1234", CREDENTIAL_MANAGEMENT, None);
+            let request = delete_request(2, &token.unwrap());
+            assert_eq!(answer(&mut service, &request)[0], 0);
+        }
     }
 
     #[test]

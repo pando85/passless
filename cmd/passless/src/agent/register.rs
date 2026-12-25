@@ -886,12 +886,17 @@ impl RegisterHandler {
                         })
                     }) =>
                 {
-                    let mut message = "credential matches exclude list, but it cannot be opened: it is \
-                                       damaged, or encrypted with a key that this daemon does not have"
-                        .to_string();
+                    let keep = storage.reason_to_keep(&excluded_id);
+                    let mut message = format!(
+                        "credential matches exclude list, but it cannot be opened: it {}",
+                        keep.unwrap_or(
+                            "is damaged, or encrypted with a key that this daemon does not have"
+                        )
+                    );
                     // The operator has no command for the store of a same-user profile.
-                    if self.audit_deployment.mode
-                        == Some(passless_core::agent::config::AgentMode::Isolated.to_string())
+                    if keep.is_none()
+                        && self.audit_deployment.mode
+                            == Some(passless_core::agent::config::AgentMode::Isolated.to_string())
                     {
                         message += &format!(
                             ". To register again, the operator deletes it: `passless agent-admin \
@@ -1846,6 +1851,19 @@ pub(crate) mod tests {
             );
             assert_eq!(reason.as_deref(), Some("credential_excluded"));
         }
+        // One that opens with another setting is not to be deleted.
+        let f = RegisterTestFixture::new();
+        let mut kept = Damaged::new(vec![credential(1)], &[1]);
+        kept.keep = Some("was made for the portable TPM");
+        *f.storage.lock().unwrap() = Box::new(kept);
+        let mut request = f.make_req();
+        request.exclude_credentials = vec![b64u_encode(&[1; 4])];
+        let mut handler = f.make_handler();
+        handler.audit_deployment.mode = Some(AgentMode::Isolated.to_string());
+        let error = handler.register(&f.make_ctx(), &request).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(error.message.contains("portable TPM"), "{error:?}");
+        assert!(!error.message.contains("delete"), "{error:?}");
         // That the ID is one of another site is not told.
         register(&[3, 4], None, &[]).0.unwrap();
         register(&[4], None, &["closed.example"]).0.unwrap();

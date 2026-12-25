@@ -27,7 +27,7 @@ pub use tpm::TpmStorageAdapter;
 
 use passless_core::config::SignatureCounter;
 
-use soft_fido2::Result;
+use soft_fido2::{Result, StatusCode};
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -282,6 +282,22 @@ pub fn passed_over<S: CredentialStorage + ?Sized>(
     Some(stored)
 }
 
+/// How a request is answered that needs the credential `id`, which the store has, but did not give.
+pub fn unreadable_status<S: CredentialStorage + ?Sized>(
+    storage: &S,
+    id: &[u8],
+    error: &soft_fido2::Error,
+) -> StatusCode {
+    match *error {
+        CANNOT_OPEN if storage.reason_to_keep(id).is_some() => MADE_FOR_ANOTHER_SETUP,
+        CANNOT_OPEN => StatusCode::IntegrityFailure,
+        _ => StatusCode::Other,
+    }
+}
+
+/// The answer about a credential with a [`CredentialStorage::reason_to_keep`].
+pub const MADE_FOR_ANOTHER_SETUP: StatusCode = StatusCode::UnsupportedOption;
+
 /// Why the file of a credential did not open. Only a file that is gone is a credential that does not
 /// exist: one that this process may not read, for example, is a store that does not work.
 fn open_error(error: &std::io::Error) -> soft_fido2::Error {
@@ -507,6 +523,12 @@ pub trait CredentialStorage: Send + Sync {
         self.delete(id)
     }
 
+    /// Why the credential `id`, which cannot be opened, must not be deleted: it was made for another setup
+    /// of this store, and can be good there. Goes on after "it ".
+    fn reason_to_keep(&self, _id: &[u8]) -> Option<&'static str> {
+        None
+    }
+
     /// What happens to the other copies of a credential of this site when it is deleted here.
     fn other_copies(&self, _rp_id: &str) -> OtherCopies {
         OtherCopies::default()
@@ -667,6 +689,10 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
         (**self).delete_unopened(id)
     }
 
+    fn reason_to_keep(&self, id: &[u8]) -> Option<&'static str> {
+        (**self).reason_to_keep(id)
+    }
+
     fn other_copies(&self, rp_id: &str) -> OtherCopies {
         (**self).other_copies(rp_id)
     }
@@ -756,6 +782,8 @@ pub(crate) mod tests {
         pub(crate) reads: Arc<AtomicUsize>,
         pub(crate) unlisted: Vec<String>,
         pub(crate) copies: OtherCopies,
+        /// Why those that cannot be opened are good.
+        pub(crate) keep: Option<&'static str>,
         /// Cannot be listed from the next read on, as after a refresh of the index.
         pub(crate) closing: Vec<String>,
         left: VecDeque<soft_fido2::Credential>,
@@ -771,6 +799,7 @@ pub(crate) mod tests {
                 unlisted: Vec::new(),
                 closing: Vec::new(),
                 copies: OtherCopies::default(),
+                keep: None,
                 left: VecDeque::new(),
             }
         }
@@ -837,6 +866,10 @@ pub(crate) mod tests {
         fn unlisted_sites(&mut self) -> Vec<String> {
             self.unlisted.clone()
         }
+        fn reason_to_keep(&self, id: &[u8]) -> Option<&'static str> {
+            self.keep.filter(|_| self.unreadable.contains(id))
+        }
+
         fn other_copies(&self, rp_id: &str) -> OtherCopies {
             match self.stored.iter().any(|stored| stored.rp.id == rp_id) {
                 true => self.copies,

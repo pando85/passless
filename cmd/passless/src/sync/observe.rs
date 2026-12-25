@@ -143,6 +143,10 @@ impl CredentialStorage for Observed {
         self.inner.indexed_credentials()
     }
 
+    fn reason_to_keep(&self, id: &[u8]) -> Option<&'static str> {
+        self.inner.reason_to_keep(id)
+    }
+
     fn unlisted_sites(&mut self) -> Vec<String> {
         self.inner.unlisted_sites()
     }

@@ -5432,6 +5432,7 @@ fn list_credentials(
         return (credentials, Some(problem));
     };
     sites.retain(|(site, _)| in_scope(site));
+    let keep = sites.iter().find_map(|(_, id)| storage.reason_to_keep(id));
     let unreadable: Vec<_> = sites
         .iter()
         .map(|(site, id)| {
@@ -5441,8 +5442,12 @@ fn list_credentials(
         .collect();
     let problem = (!unreadable.is_empty()).then(|| {
         format!(
-            "profile '{id}': cannot be opened (damaged, or encrypted with a key that this daemon does \
-             not have): {}",
+            "profile '{id}': cannot be opened ({}): {}",
+            match keep {
+                Some(reason) => format!("do not delete them: at least one {reason}"),
+                None =>
+                    "damaged, or encrypted with a key that this daemon does not have".to_string(),
+            },
             unreadable.join(", ")
         )
     });
@@ -5465,7 +5470,18 @@ fn delete_credential<'a>(
         let mut storage = lock(store.storage, LockLevel::Storage);
         let (rp_id, id) = match find_credential_by_ref(&mut **storage, credential_ref) {
             Ok(Some(Stored::Readable(cred))) => (cred.rp.id, cred.id),
-            Ok(Some(Stored::Unreadable { rp_id, id })) => (rp_id, id),
+            Ok(Some(Stored::Unreadable { rp_id, id })) => {
+                if let Some(reason) = storage.reason_to_keep(&id) {
+                    return Err(ProtocolError::new(
+                        ErrorCode::InvalidState,
+                        format!(
+                            "not deleted: the passkey for {rp_id} cannot be opened here: it {reason}"
+                        ),
+                        RecommendedAction::Abort,
+                    ));
+                }
+                (rp_id, id)
+            }
             Ok(None) => continue,
             Err(e) => {
                 let error = unreadable_store(store.profile_id, &e);
@@ -6034,6 +6050,11 @@ mod tests {
                 "{problem}"
             );
         }
+        let mut kept = Damaged::with(&[1, 2], &[1]);
+        kept.keep = Some("was made for the portable TPM");
+        let (_, problem) = list(kept);
+        assert!(problem.contains("do not delete them"), "{problem}");
+        assert!(problem.contains("portable TPM"), "{problem}");
         let (found, problem) = list(Damaged::with(&[1, 2], &[1, 2]));
         assert!(
             found.is_empty() && problem.contains(&ref_of(2).to_string()),
@@ -6108,6 +6129,16 @@ mod tests {
             assert_eq!(delete(1).unwrap(), AdminResponse::Deleted);
             assert_eq!(delete(1).unwrap_err().code, ErrorCode::NotFound);
             assert_eq!(storage.lock().unwrap().count_credentials(), 0);
+
+            // Unless it opens with another setting.
+            let mut kept = Damaged::with(ids, &[1]);
+            kept.keep = Some("was made for the portable TPM");
+            *storage.lock().unwrap() = Box::new(kept);
+            let error = delete(1).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidState);
+            assert!(error.message.contains("portable TPM"), "{error:?}");
+            assert_eq!(storage.lock().unwrap().count_credentials(), 2);
+            assert_eq!(delete(2).unwrap(), AdminResponse::Deleted);
         }
     }
 

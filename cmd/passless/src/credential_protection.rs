@@ -60,7 +60,7 @@
 //! rollback itself can fail, and on `pass` the Git commit of the operation may already exist.
 //! After any error, check the result with `passless client list`.
 
-use crate::storage::{CANNOT_OPEN, CredentialStorage, credential_ref};
+use crate::storage::{CredentialStorage, credential_ref, unreadable_status};
 use crate::util::bytes_to_hex;
 
 use soft_fido2::{Credential, Error as SoftFido2Error, StatusCode};
@@ -267,10 +267,7 @@ pub fn plan<S: CredentialStorage + ?Sized>(
                     bytes_to_hex(id),
                     error
                 );
-                return Err(match error {
-                    CANNOT_OPEN => StatusCode::IntegrityFailure,
-                    _ => StatusCode::Other,
-                });
+                return Err(unreadable_status(storage, id, &error));
             }
         }
     }
@@ -369,10 +366,7 @@ pub fn apply<S: CredentialStorage + ?Sized>(
                     bytes_to_hex(id),
                     error
                 );
-                return Err(match error {
-                    CANNOT_OPEN => StatusCode::IntegrityFailure,
-                    _ => StatusCode::Other,
-                });
+                return Err(unreadable_status(storage, id, &error));
             }
         }
     }
