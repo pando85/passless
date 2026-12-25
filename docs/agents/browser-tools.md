@@ -63,8 +63,8 @@ inside the session, as that user, and exits with the daemon or when the session 
 - `--with-access-tool` adds the `passless_request_access` and `passless_list_accounts` tools
   ([below](#asking-before-navigating)).
   `--print-config` prints it in the entry only when you pass it too.
-- `--with-site-tools` adds the `passless_list_sites` tool ([below](#where-the-agent-may-sign-in)); also with
-  chrome-devtools-mcp and `--print-config`.
+- `--with-site-tools` adds the tools `passless_list_sites` ([below](#where-the-agent-may-sign-in)) and `passless_sign_in`
+  ([below](#signing-in-with-a-result)); also with chrome-devtools-mcp and `--print-config`.
 - The adapter hands the bootstrap bearer to Playwright MCP through an environment variable, never an
   argument.
 
@@ -256,8 +256,9 @@ agent's principal session). While a call waits for you, the wrapper's other requ
 
 ### Where the agent may sign in
 
-With `--with-site-tools`, `agent mcp playwright` and `agent mcp chrome-devtools` get the tool `passless_list_sites`. The
-[MCP gateway](../../tools/raa-gateway/README.md) starts its sessions with it. It takes no arguments and answers with one text item:
+With `--with-site-tools`, `agent mcp playwright` and `agent mcp chrome-devtools` get the tools `passless_list_sites` and `passless_sign_in`. The
+[MCP gateway](../../tools/raa-gateway/README.md) starts its sessions with them.
+`passless_list_sites` takes no arguments and answers with one text item:
 
 ```json
 {
@@ -277,6 +278,38 @@ With `--with-site-tools`, `agent mcp playwright` and `agent mcp chrome-devtools`
   only.
 - A long list is cut, the sites in `not_allowed` first. Then `more_exist` is `true` and the note says that a site that is
   missing may have a rule too.
+
+### Signing in with a result
+
+A page that gets no passkey does not say why. `passless_sign_in` opens the page and tells the agent what the daemon did with the
+page's request. It takes:
+
+- `site` (required): the site's domain, its RP ID, such as `github.com`;
+- `url`: the sign-in page, `https`, on the site or a subdomain. Default: `https://<site>/`. Playwright opens it in the current
+  tab, chrome-devtools-mcp in a new one;
+- `open`: `false` opens nothing and only waits for the result. Use it after a call without it, for the same site.
+
+The result is one text item with `site`, `state`, a `message` that says what to do, and `reason` for a refusal:
+
+| `state` | Meaning |
+| --- | --- |
+| `passkey_used` | The daemon signed. The site may still refuse the sign-in, so the agent has to look at the page |
+| `policy_denied` | The rules, a limit or a person refused it. `reason` is the one in the [audit log](audit.md) |
+| `failed` | Another error: `reason` is `navigation_failed`, or the one in the audit log, such as `aborted` |
+| `waiting_for_approval` | Your answer to a prompt is missing. Call again with `open = false` |
+| `in_progress` | The daemon has not finished. Call again with `open = false` |
+| `no_passkey_request` | The page did not ask: the agent is signed in already, or has to press a button. It does that with the other tools, then calls again with `open = false` |
+
+- **It is no other way in.** The page asks for the passkey as always, with the same rules, prompts, limits and audit records. The
+  tool presses no button.
+- **A page cannot forge the result.** Only what the daemon did counts, for exactly this site, in this session's browser, after the
+  call with `open`. A page or frame of another site changes nothing, and no text of a page is in the answer. Two tabs of the same
+  site are not told apart: the newest request decides. Each result is given once.
+- A site that the rules refuse is not opened. The refusal is recorded as `policy.deny`, like that of a page, with the same limit
+  on repeated records.
+- It waits up to 60 seconds for the page, then 10 seconds for a request and 30 seconds in all for its result. One call at a time:
+  a second one gets `busy`.
+- With `browser_scope = "profile"` it is refused (`forbidden`), because the browser belongs to several sessions.
 
 ### Reading signed-in pages
 

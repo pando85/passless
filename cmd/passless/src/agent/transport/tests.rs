@@ -195,6 +195,7 @@ impl Fixture {
             ),
             audit_deployment: Default::default(),
             account_selections: Default::default(),
+            sign_ins: Default::default(),
         });
         let register_handler = Arc::new(RegisterHandler {
             policy_runtime: self.policy_runtime.clone(),

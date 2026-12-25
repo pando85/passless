@@ -11,8 +11,8 @@
 //! - a client `tools/call` whose `params.name` is one of those: answered by the relay with the
 //!   client's own `id` and never forwarded.
 //!
-//! The relay never originates a request to either side, so request ids cannot collide, and
-//! `notifications/tools/list_changed` simply passes through (the client's re-list gets the tool
+//! The relay's only requests of its own open a page for `passless_sign_in` ([`OwnCalls`]). Their IDs are random, and
+//! their answers go to nobody. `notifications/tools/list_changed` simply passes through (the client's re-list gets the tool
 //! again). A line that does not parse as JSON is forwarded unchanged; so is one over
 //! [`MAX_INSPECTED_LINE`], streamed without being held and never inspected. A batch (a JSON array)
 //! is forwarded unchanged: MCP stopped sending them.
@@ -29,12 +29,13 @@
 //! for the human.
 
 use super::firecrawl::{SCRAPE_TOOL_NAME, scrape_tool_definition};
-use super::site_tools::SiteTools;
+use super::site_tools::{CallsServer, SiteTools};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -65,6 +66,8 @@ const DEFAULT_WAIT_SECONDS: u64 = 30;
 /// Pending `tools/list` ids the relay remembers before it forgets them all (a client that never
 /// gets an answer must not grow it).
 const MAX_PENDING_LISTS: usize = 1024;
+/// The relay's own calls whose late answers it still keeps from the client.
+const MAX_LATE_ANSWERS: usize = 64;
 /// How long [`RelayHandle::finish`] waits for the server's last output to reach the client.
 const FINISH_WAIT: Duration = Duration::from_secs(2);
 
@@ -497,11 +500,17 @@ impl Relay {
     }
 
     /// The JSON-RPC response to a call of one of the [`SiteTools`], as one line without its newline.
-    pub fn answer_sites(&self, id: &Value, name: &str, arguments: &Value) -> Vec<u8> {
+    pub fn answer_sites(
+        &self,
+        id: &Value,
+        name: &str,
+        arguments: &Value,
+        server: &dyn CallsServer,
+    ) -> Vec<u8> {
         let Some(tools) = &self.tools.sites else {
             return tool_response(id, Ok("not available".to_string()), true);
         };
-        self.answer_text(id, || tools.call(name, arguments))
+        self.answer_text(id, || tools.call(name, arguments, server))
     }
 
     fn answer_text(&self, id: &Value, call: impl FnOnce() -> Result<String, String>) -> Vec<u8> {
@@ -639,23 +648,29 @@ fn split_lines<R: BufRead>(
     }
 }
 
-/// The client's stdout, shared by the server-to-client pump and the tool answers: an answer never
-/// lands in the middle of a line being forwarded.
-struct ClientOut<W> {
-    writer: Mutex<(W, bool)>,
+/// The client's stdout or the server's stdin, shared by the pump that forwards to it and the relay's own
+/// messages: none of these lands in the middle of a line being forwarded.
+struct SharedOut<W> {
+    /// `None` when it is closed, and whether a forwarded line is half written.
+    writer: Mutex<(Option<W>, bool)>,
 }
 
-impl<W: Write> ClientOut<W> {
+impl<W: Write> SharedOut<W> {
     fn new(writer: W) -> Self {
         Self {
-            writer: Mutex::new((writer, false)),
+            writer: Mutex::new((Some(writer), false)),
         }
     }
 
-    /// Forward a piece of the server's output.
+    fn close(&self) {
+        lock(&self.writer).0 = None;
+    }
+
+    /// Forward a piece of what the other side wrote.
     fn forward(&self, piece: &Piece<'_>) -> std::io::Result<()> {
         let mut guard = lock(&self.writer);
         let (writer, mid_line) = &mut *guard;
+        let writer = writer.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
         match piece {
             Piece::Line { bytes, newline } => {
                 writer.write_all(bytes)?;
@@ -681,6 +696,7 @@ impl<W: Write> ClientOut<W> {
             {
                 let mut guard = lock(&self.writer);
                 let (writer, mid_line) = &mut *guard;
+                let writer = writer.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
                 if !*mid_line {
                     writer.write_all(line)?;
                     writer.write_all(b"\n")?;
@@ -689,6 +705,67 @@ impl<W: Write> ClientOut<W> {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+/// The relay's own calls to the server's tools, on behalf of the [`SiteTools`]. The client learns nothing
+/// about them: their answers, which hold text of a page, end here.
+struct OwnCalls<W> {
+    server_in: SharedOut<W>,
+    /// By ID.
+    waiting: Mutex<HashMap<String, Sender<bool>>>,
+}
+
+impl<W: Write> OwnCalls<W> {
+    fn new(server_in: W) -> Self {
+        Self {
+            server_in: SharedOut::new(server_in),
+            waiting: Mutex::default(),
+        }
+    }
+
+    /// Whether `line` of the server is the answer to one of these calls. It is then for nobody else.
+    fn take(&self, line: &[u8]) -> bool {
+        // Cheap test first, as in [`Relay::amend_server_line`].
+        if lock(&self.waiting).is_empty() {
+            return false;
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(line) else {
+            return false;
+        };
+        let Some(id) = message.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        if message.get("method").is_some() {
+            return false;
+        }
+        let Some(answered) = lock(&self.waiting).remove(id) else {
+            return false;
+        };
+        let result = message.get("result");
+        let failed = |result: &Value| result.get("isError") == Some(&Value::Bool(true));
+        let _ = answered.send(result.is_some_and(|result| !failed(result)));
+        true
+    }
+}
+
+impl<W: Write + Send> CallsServer for OwnCalls<W> {
+    fn call(&self, tool: &str, arguments: Value, timeout: Duration) -> bool {
+        // Nobody can guess it, so no message of the client or the server can have the same.
+        let id = format!("passless-{:032x}", rand::random::<u128>());
+        let call = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments } });
+        let (answered, answer) = channel();
+        {
+            let mut waiting = lock(&self.waiting);
+            if waiting.len() >= MAX_LATE_ANSWERS {
+                waiting.clear();
+            }
+            waiting.insert(id, answered);
+        }
+        let sent = self.server_in.send(call.to_string().as_bytes());
+        // An answer that comes too late is still for nobody else: its ID stays.
+        sent.is_ok() && answer.recv_timeout(timeout).unwrap_or(false)
     }
 }
 
@@ -727,22 +804,19 @@ where
     SO: BufRead + Send + 'static,
 {
     let relay = Arc::new(Relay::new(tools));
-    let out = Arc::new(ClientOut::new(client_out));
+    let out = Arc::new(SharedOut::new(client_out));
+
+    let own_calls = Arc::new(OwnCalls::new(server_in));
 
     let client_pump = {
         let relay = Arc::clone(&relay);
         let out = Arc::clone(&out);
+        let own_calls = Arc::clone(&own_calls);
         move || {
-            let mut server_in = server_in;
+            let server_in = &own_calls.server_in;
             let _ = split_lines(client_in, |piece| match &piece {
-                Piece::Line { bytes, newline } => match relay.classify_client_line(bytes) {
-                    ClientLine::Forward => {
-                        server_in.write_all(bytes)?;
-                        if *newline {
-                            server_in.write_all(b"\n")?;
-                        }
-                        server_in.flush()
-                    }
+                Piece::Line { bytes, .. } => match relay.classify_client_line(bytes) {
+                    ClientLine::Forward => server_in.forward(&piece),
                     ClientLine::Drop => Ok(()),
                     ClientLine::Answer { id, arguments } => {
                         // A call may wait for the human: it must not hold up the client's
@@ -770,8 +844,10 @@ where
                     } => {
                         let relay = Arc::clone(&relay);
                         let out = Arc::clone(&out);
+                        let server = Arc::clone(&own_calls);
                         std::thread::spawn(move || {
-                            let _ = out.send(&relay.answer_sites(&id, &name, &arguments));
+                            let answer = relay.answer_sites(&id, &name, &arguments, &*server);
+                            let _ = out.send(&answer);
                         });
                         Ok(())
                     }
@@ -784,16 +860,10 @@ where
                         Ok(())
                     }
                 },
-                Piece::Raw(bytes) => {
-                    server_in.write_all(bytes)?;
-                    server_in.flush()
-                }
-                Piece::RawEnd => {
-                    server_in.write_all(b"\n")?;
-                    server_in.flush()
-                }
+                Piece::Raw(_) | Piece::RawEnd => server_in.forward(&piece),
             });
-            // The client is gone (or the server): dropping `server_in` closes its stdin.
+            // The client is gone (or the server).
+            server_in.close();
         }
     };
     std::thread::Builder::new()
@@ -806,6 +876,7 @@ where
         let out = Arc::clone(&out);
         move || {
             let _ = split_lines(server_out, |piece| match &piece {
+                Piece::Line { bytes, .. } if own_calls.take(bytes) => Ok(()),
                 Piece::Line { bytes, newline } => match relay.amend_server_line(bytes) {
                     Some(amended) => out.forward(&Piece::Line {
                         bytes: &amended,
@@ -848,10 +919,12 @@ pub fn spawn_relayed(command: &mut Command, tools: Tools) -> std::io::Result<(Ch
 
 #[cfg(test)]
 mod tests {
-    use super::super::site_tools::{AsksDaemon, LIST_SITES};
+    use super::super::site_tools::{AsksDaemon, LIST_SITES, SIGN_IN};
     use super::*;
 
-    use passless_core::agent::protocol::{SiteAccess, SiteList};
+    use passless_core::McpAdapterKind;
+
+    use passless_core::agent::protocol::{SignInState, SignInStatus, SiteAccess, SiteList};
     use passless_core::agent::{PrincipalRequest, PrincipalResponse};
 
     use passless_core::agent::CredentialRef;
@@ -933,14 +1006,106 @@ mod tests {
     struct NoDaemon;
 
     impl AsksDaemon for NoDaemon {
-        fn ask(&self, _request: PrincipalRequest) -> Result<PrincipalResponse, ProtocolError> {
-            Ok(PrincipalResponse::Sites(SiteList {
-                sites: Vec::new(),
-                not_allowed: Vec::new(),
-                other_sites: SiteAccess::Allowed,
-                more_exist: false,
+        fn ask(&self, request: PrincipalRequest) -> Result<PrincipalResponse, ProtocolError> {
+            let state = match request {
+                PrincipalRequest::AwaitSignIn { .. } => SignInState::NoRequest,
+                PrincipalRequest::SignInResult { .. } => SignInState::PasskeyUsed,
+                _ => {
+                    return Ok(PrincipalResponse::Sites(SiteList {
+                        sites: Vec::new(),
+                        not_allowed: Vec::new(),
+                        other_sites: SiteAccess::Allowed,
+                        more_exist: false,
+                    }));
+                }
+            };
+            Ok(PrincipalResponse::SignIn(SignInStatus {
+                rp_id: "a.test".to_string(),
+                state,
+                reason: None,
             }))
         }
+    }
+
+    /// The client asks for a sign-in: the server gets the relay's own call, and the client gets nothing of its
+    /// answer, which has the text of a page.
+    #[test]
+    fn a_sign_in_opens_the_page_and_the_client_does_not_see_the_servers_answer() {
+        let (mut client, relay_client) = UnixStream::pair().unwrap();
+        let (mut server, relay_server) = UnixStream::pair().unwrap();
+        let tools = Tools {
+            sites: Some(Arc::new(SiteTools::new(
+                NoDaemon,
+                McpAdapterKind::Playwright,
+            ))),
+            ..Tools::default()
+        };
+        start_relay(
+            tools,
+            BufReader::new(relay_client.try_clone().unwrap()),
+            relay_client,
+            relay_server.try_clone().unwrap(),
+            BufReader::new(relay_server),
+        );
+        let mut from_client = BufReader::new(server.try_clone().unwrap());
+        let mut from_server = BufReader::new(client.try_clone().unwrap());
+        let read = |reader: &mut BufReader<UnixStream>| -> Value {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let call = json!({ "id": 7, "method": "tools/call",
+            "params": { "name": SIGN_IN, "arguments": { "site": "a.test" } } });
+        writeln!(client, "{call}").unwrap();
+        let opens = read(&mut from_client);
+        assert_eq!(opens["params"]["name"], "browser_navigate");
+        assert_eq!(opens["params"]["arguments"]["url"], "https://a.test/");
+        let id = opens["id"].as_str().unwrap();
+        assert!(id.starts_with("passless-") && id.len() > 32, "{id}");
+        // A request of the server and an answer to somebody else pass.
+        for passes in [
+            json!({ "id": id, "method": "ping" }),
+            json!({ "id": "passless-0", "result": {} }),
+        ] {
+            writeln!(server, "{passes}").unwrap();
+            assert_eq!(read(&mut from_server), passes);
+        }
+        let text = json!({ "type": "text", "text": "text of the page" });
+        let answer = json!({ "id": id, "result": { "content": [text] } });
+        writeln!(server, "{answer}").unwrap();
+        let answer = read(&mut from_server);
+        assert_eq!(answer["id"], 7);
+        let answer = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(answer.contains("passkey_used"), "{answer}");
+        assert!(!answer.contains("text of the page"), "{answer}");
+    }
+
+    #[test]
+    fn an_own_call_fails_with_an_error_or_without_an_answer() {
+        let own = OwnCalls::new(Vec::new());
+        assert!(!own.call("t", json!({}), Duration::ZERO));
+        let id = |own: &OwnCalls<Vec<u8>>| lock(&own.waiting).keys().next().unwrap().clone();
+        let late = json!({ "id": id(&own), "result": {} }).to_string();
+        assert!(own.take(late.as_bytes()), "a late answer is for nobody");
+        assert!(!own.take(late.as_bytes()));
+        for (answer, succeeds) in [
+            (json!({ "result": { "content": [] } }), true),
+            (json!({ "result": { "isError": true } }), false),
+            (json!({ "error": { "code": -1 } }), false),
+        ] {
+            std::thread::scope(|scope| {
+                let call = scope.spawn(|| own.call("t", json!({}), Duration::from_secs(10)));
+                while lock(&own.waiting).is_empty() {
+                    std::thread::yield_now();
+                }
+                let mut answer = answer;
+                answer["id"] = json!(id(&own));
+                assert!(own.take(answer.to_string().as_bytes()));
+                assert_eq!(call.join().unwrap(), succeeds, "{answer}");
+            });
+        }
+        own.server_in.close();
+        assert!(!own.call("t", json!({}), Duration::from_secs(10)));
     }
 
     struct FakeScrape;
@@ -1000,10 +1165,14 @@ mod tests {
         assert_eq!(refused["result"]["isError"], true);
 
         let sites = Relay::new(Tools {
-            sites: Some(Arc::new(SiteTools::new(NoDaemon))),
+            sites: Some(Arc::new(SiteTools::new(
+                NoDaemon,
+                McpAdapterKind::Playwright,
+            ))),
             ..Tools::default()
         });
-        assert_eq!(names(&sites), ["own", LIST_SITES]);
+        let own = OwnCalls::new(Vec::new());
+        assert_eq!(names(&sites), ["own", LIST_SITES, SIGN_IN]);
         assert_eq!(
             scraping.classify_client_line(&call(LIST_SITES)),
             ClientLine::Forward
@@ -1017,10 +1186,10 @@ mod tests {
             panic!("the relay answers the site tools");
         };
         let refused: Value =
-            serde_json::from_slice(&sites.answer_sites(&id, &name, &arguments)).unwrap();
+            serde_json::from_slice(&sites.answer_sites(&id, &name, &arguments, &own)).unwrap();
         assert_eq!(refused["result"]["isError"], true, "it takes no arguments");
         let answer: Value =
-            serde_json::from_slice(&sites.answer_sites(&id, &name, &json!({}))).unwrap();
+            serde_json::from_slice(&sites.answer_sites(&id, &name, &json!({}), &own)).unwrap();
         assert_eq!(answer["result"]["isError"], false);
         let text = answer["result"]["content"][0]["text"].as_str().unwrap();
         let text: Value = serde_json::from_str(text).unwrap();
@@ -1654,7 +1823,7 @@ mod tests {
     /// answer written meanwhile never lands inside it.
     #[test]
     fn an_answer_never_lands_inside_a_line_being_forwarded() {
-        let out = ClientOut::new(Vec::new());
+        let out = SharedOut::new(Vec::new());
         out.forward(&Piece::Raw(b"abc")).unwrap();
         let out = Arc::new(out);
         let sender = {
@@ -1666,6 +1835,6 @@ mod tests {
         out.forward(&Piece::RawEnd).unwrap();
         sender.join().unwrap();
         let written = lock(&out.writer).0.clone();
-        assert_eq!(written, b"abcdef\nANSWER\n");
+        assert_eq!(written.as_deref(), Some(&b"abcdef\nANSWER\n"[..]));
     }
 }

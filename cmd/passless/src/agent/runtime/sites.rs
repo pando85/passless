@@ -1,16 +1,22 @@
-//! `PrincipalRequest::Sites`: where the session's own profile may sign in.
+//! What an agent may ask about sign-ins: where its profile may sign in (`PrincipalRequest::Sites`), and what
+//! became of one (`AwaitSignIn` and `SignInResult`, see [`crate::agent::sign_ins`]).
 //!
-//! The answer comes from the rules in force and the rules that a person granted, resolved as a sign-in
+//! The list comes from the rules in force and the rules that a person granted, resolved as a sign-in
 //! resolves them. It does not say where there is a passkey: with `*` that would show an agent at which
 //! sites a person has accounts. It is not audited, like `Authority`.
 
 use std::collections::BTreeSet;
 
 use passless_core::agent::config::{LOCALHOST_RP_ID, validate_rp_id};
-use passless_core::agent::protocol::{GrantAction, Site, SiteAccess, SiteList};
-use passless_core::agent::{ProfileId, RuleAction};
+use passless_core::agent::protocol::{
+    ErrorCode, GrantAction, PrincipalResponse, ProtocolError, RecommendedAction, SignInState,
+    SignInStatus, Site, SiteAccess, SiteList,
+};
+use passless_core::agent::{BrowserScope, PrincipalSessionId, ProfileId, RuleAction};
 
+use super::pre_request::Requester;
 use super::{AgentRuntime, ProfileRuntime};
+use crate::agent::audit_events::PolicyDenyReason;
 use crate::agent::granted_rules::GrantedAction;
 
 /// The most that the names of the sites take in an answer: with the rest of it they have to fit into
@@ -81,6 +87,87 @@ impl AgentRuntime {
         });
         site_list(sites.collect(), others)
     }
+
+    /// A site that the rules refuse is refused here, before a page is opened: with the reason and the audit
+    /// record that a sign-in would get, which count towards the same limit of records.
+    pub(super) fn await_sign_in(
+        &self,
+        profile_id: &ProfileId,
+        profile: &ProfileRuntime,
+        requester: &Requester,
+        rp_id: &str,
+    ) -> Result<PrincipalResponse, ProtocolError> {
+        let rp_id = valid_rp_id(rp_id)?;
+        if profile.profile_config.browser_scope != BrowserScope::Session {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                "sign_in: the sessions of this profile share a browser (browser_scope = \"profile\"), so a \
+                 sign-in there belongs to none of them",
+                RecommendedAction::Abort,
+            ));
+        }
+        let action = GrantAction::Authenticate;
+        let matched = self.policy_runtime.resolve(profile_id, &action, &rp_id);
+        let refused = match matched.action {
+            RuleAction::Deny => Some(PolicyDenyReason::ActionNotAllowed),
+            RuleAction::Request if self.escalation.is_headless() => {
+                Some(PolicyDenyReason::Headless)
+            }
+            RuleAction::Allow | RuleAction::Request => None,
+        };
+        if let Some(reason) = refused {
+            let rule = Some(&matched.rule);
+            self.audit_pre_request_refusal(
+                profile_id, profile, requester, &action, &rp_id, rule, reason,
+            );
+            return Ok(status(rp_id, SignInState::PolicyDenied, Some(reason)));
+        }
+        let session = &requester.session_id;
+        self.sign_ins.await_from_now(session, &rp_id);
+        // The session may have ended since its slot was released.
+        if !self.principal_session_alive(profile_id, session) {
+            self.sign_ins.session_ended(session);
+        }
+        Ok(status(rp_id, SignInState::NoRequest, None))
+    }
+
+    pub(super) fn sign_in_result(
+        &self,
+        session: &PrincipalSessionId,
+        rp_id: &str,
+    ) -> Result<PrincipalResponse, ProtocolError> {
+        let rp_id = valid_rp_id(rp_id)?;
+        let (state, reason) = match self.sign_ins.take(session, &rp_id) {
+            None => (SignInState::NotAwaited, None),
+            Some(None) => (SignInState::NoRequest, None),
+            Some(Some(progress)) => progress.state(),
+        };
+        Ok(status(rp_id, state, reason))
+    }
+}
+
+fn valid_rp_id(rp_id: &str) -> Result<String, ProtocolError> {
+    validate_rp_id(rp_id).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::BadRequest,
+            format!("sign_in: invalid site: {e}"),
+            RecommendedAction::FixRequest,
+        )
+    })
+}
+
+fn status(
+    rp_id: String,
+    state: SignInState,
+    reason: Option<PolicyDenyReason>,
+) -> PrincipalResponse {
+    // Its name in the audit log.
+    let reason = reason.and_then(|reason| serde_json::to_value(reason).ok());
+    PrincipalResponse::SignIn(SignInStatus {
+        rp_id,
+        state,
+        reason: reason.and_then(|reason| reason.as_str().map(ToOwned::to_owned)),
+    })
 }
 
 #[cfg(test)]

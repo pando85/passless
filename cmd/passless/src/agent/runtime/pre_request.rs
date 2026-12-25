@@ -1087,7 +1087,7 @@ impl AgentRuntime {
 
     /// Whether `session` is still a live principal session of `profile_id`. Takes the
     /// `managed_sessions` slot (rank 5) alone; called with no lock held.
-    fn principal_session_alive(
+    pub(super) fn principal_session_alive(
         &self,
         profile_id: &ProfileId,
         session: &PrincipalSessionId,
@@ -1105,7 +1105,7 @@ impl AgentRuntime {
     /// A refused pre-request's `policy.deny` record, coalesced per principal session like a
     /// ceremony's refusals.
     #[allow(clippy::too_many_arguments)]
-    fn audit_pre_request_refusal(
+    pub(super) fn audit_pre_request_refusal(
         &self,
         profile_id: &ProfileId,
         profile: &ProfileRuntime,

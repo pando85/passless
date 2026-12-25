@@ -8,7 +8,7 @@ use passless_core::agent::protocol::{
     ErrorCode, PrincipalRequest, PrincipalResponse, ProtocolError, RecommendedAction,
 };
 use passless_core::agent::{AgentConfig, BrowserCookie, BrowserScope, ProfileId};
-use passless_core::{Error, Result};
+use passless_core::{Error, McpAdapterKind, Result};
 
 use crate::agent::cdp_bootstrap::CdpBootstrap;
 use crate::agent::client::{ClientError, PrincipalClient, resolve_runtime_base};
@@ -72,7 +72,7 @@ pub(super) fn run_as_principal(
             },
         )
         .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
-        sites: with_site_tools.then(|| SessionTool::for_sites(profile)),
+        sites: with_site_tools.then(|| SessionTool::for_sites(profile, McpAdapterKind::Playwright)),
     };
     let result = supervise_watching(
         child_command,
@@ -91,10 +91,11 @@ pub(super) struct SessionTool {
 }
 
 impl SessionTool {
-    pub(super) fn for_sites(profile: &str) -> Arc<SiteTools> {
-        Arc::new(SiteTools::new(Self {
+    pub(super) fn for_sites(profile: &str, server: McpAdapterKind) -> Arc<SiteTools> {
+        let tool = Self {
             profile: profile.to_string(),
-        }))
+        };
+        Arc::new(SiteTools::new(tool, server))
     }
 }
 

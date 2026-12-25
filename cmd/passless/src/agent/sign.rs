@@ -33,6 +33,7 @@ use super::session::{
     AgentSession, CeremonyAction, CeremonyOutcome, CeremonyResult, ChallengeDigest, Claim,
     ClaimGuard, ClaimRejection, JoinResult, ReplayKey, SessionInvalid, ceremony_deadline,
 };
+use super::sign_ins::SignIns;
 
 use crate::storage::{
     CANNOT_OPEN, CredentialFilter, CredentialStorage, for_each_readable, lowest_counter,
@@ -1012,6 +1013,8 @@ pub struct SignHandler {
     pub audit_deployment: AuditDeployment,
     /// The daemon's session account selections (`RequestAccess { account }`).
     pub account_selections: Arc<AccountSelections>,
+    /// The sign-ins that agents wait for.
+    pub sign_ins: Arc<SignIns>,
 }
 
 /// The audit's `selection_rule` when the session's account choice picked the credential.
@@ -1893,6 +1896,10 @@ impl SignHandler {
             ));
         }
 
+        // The request is the site's own: an agent that waits for a sign-in there learns the result.
+        let owner = ctx.session.owning_principal_session(&self.policy_runtime);
+        audit.awaited(owner.and_then(|owner| self.sign_ins.begin(&owner, &normalized_rp)));
+
         // 3. Session grant and principal binding. The grant's frozen credential list is for
         //    audit only: the candidate set comes from the matched rule and the live policy
         //    (`CandidateSource`).
@@ -2000,6 +2007,7 @@ impl SignHandler {
         };
         match claim {
             Claim::Fresh(mut guard) => {
+                audit.running();
                 let mut key_used = false;
                 let outcome = if let Some(prepared) = prepared {
                     self.sign_escalated(
@@ -2032,17 +2040,21 @@ impl SignHandler {
                 }
                 outcome
             }
-            Claim::Join(in_flight, audit) => match in_flight.join(deadline, cancelled, park) {
-                JoinResult::Completed(outcome) => {
-                    self.serve_duplicate(ctx, target, audit)?;
-                    assertion_outcome(outcome)
+            Claim::Join(in_flight, audited) => {
+                audit.duplicate();
+                match in_flight.join(deadline, cancelled, park) {
+                    JoinResult::Completed(outcome) => {
+                        self.serve_duplicate(ctx, target, audited)?;
+                        assertion_outcome(outcome)
+                    }
+                    // The browser cancelled the duplicate while it waited: audited like any abort.
+                    JoinResult::Detached => Err(self.deny(target, aborted_error())),
+                    JoinResult::DeadlineExceeded => Err(self.deny(target, join_timeout_error())),
                 }
-                // The browser cancelled the duplicate while it waited: audited like any abort.
-                JoinResult::Detached => Err(self.deny(target, aborted_error())),
-                JoinResult::DeadlineExceeded => Err(self.deny(target, join_timeout_error())),
-            },
-            Claim::Completed(outcome, audit) => {
-                self.serve_duplicate(ctx, target, audit)?;
+            }
+            Claim::Completed(outcome, audited) => {
+                audit.duplicate();
+                self.serve_duplicate(ctx, target, audited)?;
                 assertion_outcome(outcome)
             }
             Claim::Rejected(rejection) => Err(self.deny(target, claim_rejection_error(rejection))),
@@ -3701,6 +3713,7 @@ pub(crate) mod tests {
                     ),
                     audit_deployment: Default::default(),
                     account_selections: Default::default(),
+                    sign_ins: Default::default(),
                 }
             }
 
@@ -4082,6 +4095,7 @@ pub(crate) mod tests {
         use super::*;
 
         use crate::agent::audit::AuditGate;
+        use crate::agent::audit_events::EscalationDenyCause;
         use crate::agent::escalation::test_support::{self, ScriptedPrompter};
         use crate::agent::escalation::{EscalationService, PromptEvent};
         use crate::agent::grant::GrantRequestParams;
@@ -4089,11 +4103,12 @@ pub(crate) mod tests {
         use crate::agent::identity;
         use crate::agent::policy_engine::PolicyRuntime;
         use crate::agent::register::tests::register_with_backup;
+        use crate::agent::sign_ins::Progress;
         use crate::storage::CredentialStorage;
         use crate::storage::tests::{BOTH_ORDERS, Damaged};
 
         use passless_core::agent::{
-            AgentProfileConfig, AgentRpRule, CredentialSelection, GrantSource,
+            AgentProfileConfig, AgentRpRule, CredentialSelection, GrantSource, PrincipalSessionId,
         };
         use passless_core::config::{SecurityConfig, SignatureCounter};
         use passless_core::metrics::{CeremonyAction, OperationResult, StorageResult};
@@ -4244,6 +4259,7 @@ pub(crate) mod tests {
             prompter: Arc<ScriptedPrompter>,
             store: Arc<GrantedRulesStore>,
             account_selections: Arc<AccountSelections>,
+            sign_ins: Arc<SignIns>,
             _state_dir: tempfile::TempDir,
         }
 
@@ -4373,6 +4389,7 @@ pub(crate) mod tests {
                     prompter,
                     store,
                     account_selections: Default::default(),
+                    sign_ins: Default::default(),
                     _state_dir: state_dir,
                 }
             }
@@ -4435,6 +4452,7 @@ pub(crate) mod tests {
                     escalation: self.escalation.clone(),
                     audit_deployment: Default::default(),
                     account_selections: self.account_selections.clone(),
+                    sign_ins: self.sign_ins.clone(),
                 }
             }
 
@@ -6005,6 +6023,123 @@ pub(crate) mod tests {
                 )),
                 "a served duplicate is audited"
             );
+        }
+
+        /// A context whose principal session waits for sign-ins at `example.com`.
+        fn awaiting_ctx(f: &AuditTestFixture) -> (SignContext, PrincipalSessionId) {
+            let ctx = f.make_ctx();
+            ctx.session.bind_grant(f.grant_id.clone()).unwrap();
+            let owner = ctx.session.owning_principal_session(&f.policy_runtime);
+            let owner = owner.unwrap();
+            f.sign_ins.await_from_now(&owner, "example.com");
+            (ctx, owner)
+        }
+
+        fn with_challenge(f: &AuditTestFixture, challenge: &[u8]) -> SignAssertionRequest {
+            SignAssertionRequest {
+                challenge_b64u: b64u_encode(challenge),
+                ..f.make_req()
+            }
+        }
+
+        #[test]
+        fn a_page_of_another_origin_cannot_give_an_awaited_sign_in_a_result() {
+            let rules = vec![allow_rule("example.com"), allow_rule("other.test")];
+            let f = AuditTestFixture::new(rules, vec!["example.com", "other.test"]);
+            let (ctx, owner) = awaiting_ctx(&f);
+            let handler = f.make_handler();
+            let result = || f.sign_ins.take(&owner, "example.com");
+            let foreign = [
+                // It asks for the site's RP ID.
+                ("https://other.test", "example.com", None),
+                ("https://example.com.other.test", "example.com", None),
+                // The site in a frame of another page, and the other way round.
+                (
+                    "https://example.com",
+                    "example.com",
+                    Some("https://other.test"),
+                ),
+                (
+                    "https://other.test",
+                    "example.com",
+                    Some("https://example.com"),
+                ),
+                // Its own passkey.
+                ("https://other.test", "other.test", None),
+            ];
+            for (i, (origin, rp_id, top_origin)) in foreign.into_iter().enumerate() {
+                let request = SignAssertionRequest {
+                    origin: origin.to_string(),
+                    rp_id: rp_id.to_string(),
+                    top_origin: top_origin.map(ToOwned::to_owned),
+                    cross_origin: top_origin.is_some(),
+                    ..with_challenge(&f, &[i as u8; 16])
+                };
+                assert!(handler.sign(&ctx, &request).is_err(), "{origin} {rp_id}");
+                assert_eq!(result(), Some(None), "{origin} {rp_id} {top_origin:?}");
+            }
+            let subdomain = SignAssertionRequest {
+                origin: "https://login.example.com".to_string(),
+                ..with_challenge(&f, b"the site itself")
+            };
+            handler.sign(&ctx, &subdomain).unwrap();
+            assert_eq!(result(), Some(Some(Progress::PasskeyUsed)));
+            assert_eq!(result(), Some(None));
+        }
+
+        #[test]
+        fn an_awaited_sign_in_ignores_repeated_requests() {
+            let f = AuditTestFixture::default_allow();
+            let (ctx, owner) = awaiting_ctx(&f);
+            let handler = f.make_handler();
+            let result = || f.sign_ins.take(&owner, "example.com");
+            handler.sign(&ctx, &f.make_req()).unwrap();
+            // The page repeats the request after the agent asked again: it gets the first signature.
+            f.sign_ins.await_from_now(&owner, "example.com");
+            for _ in 0..=crate::agent::session::MAX_AUDITED_SERVES_PER_KEY {
+                handler.sign(&ctx, &f.make_req()).unwrap();
+                assert_eq!(result(), Some(None));
+            }
+            assert_eq!(f.key_provider.sign_calls(), 1);
+
+            // Nor does a repetition hide the result of the request itself.
+            handler.sign(&ctx, &with_challenge(&f, b"new")).unwrap();
+            handler.sign(&ctx, &with_challenge(&f, b"new")).unwrap();
+            assert_eq!(result(), Some(Some(Progress::PasskeyUsed)));
+        }
+
+        #[test]
+        fn an_awaited_sign_in_that_is_refused_has_the_audited_reason() {
+            let f = AuditTestFixture::new(vec![], vec!["example.com"]);
+            let (ctx, owner) = awaiting_ctx(&f);
+            f.make_handler().sign(&ctx, &f.make_req()).unwrap_err();
+            let refused = Progress::Refused(PolicyDenyReason::ActionNotAllowed);
+            let result = f.sign_ins.take(&owner, "example.com");
+            assert_eq!(result, Some(Some(refused)));
+            assert_eq!(f.reasons(), vec!["action_not_allowed"]);
+        }
+
+        #[test]
+        fn an_awaited_sign_in_that_needs_a_person_says_so_until_they_decide() {
+            for (event, end) in [
+                (PromptEvent::Approved, Progress::PasskeyUsed),
+                (
+                    PromptEvent::Denied(EscalationDenyCause::User),
+                    Progress::Refused(PolicyDenyReason::EscalationDenied),
+                ),
+            ] {
+                let f = escalation_fixture();
+                let (ctx, owner) = awaiting_ctx(&f);
+                let result = || f.sign_ins.take(&owner, "example.com");
+                let ceremony = sign_on_thread(&f, &ctx, f.make_req());
+                f.prompter.wait_shown(1);
+                for _ in 0..2 {
+                    assert_eq!(result(), Some(Some(Progress::Asking)));
+                }
+                f.prompter.decide(event);
+                let _ = ceremony.join().unwrap();
+                assert_eq!(result(), Some(Some(end)));
+            }
         }
 
         #[test]

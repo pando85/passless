@@ -2081,8 +2081,8 @@ pub enum McpAdapter {
         /// the audit log only and is never shown to the human.
         #[arg(long)]
         with_access_tool: bool,
-        /// Also expose `passless_list_sites`, which tells the agent at which sites the profile may
-        /// sign in (opt-in)
+        /// Also expose `passless_list_sites` (where the profile may sign in) and `passless_sign_in` (opens
+        /// a page and says what became of the sign-in) (opt-in)
         #[arg(long)]
         with_site_tools: bool,
         /// The remote identity behind this session, as `<scheme>:<value>` (such as
@@ -2116,8 +2116,8 @@ pub enum McpAdapter {
         /// Open this URL once interception is attached
         #[arg(long, value_name = "URL")]
         url: Option<String>,
-        /// Also expose `passless_list_sites`, which tells the agent at which sites the profile may
-        /// sign in (opt-in)
+        /// Also expose `passless_list_sites` (where the profile may sign in) and `passless_sign_in` (opens
+        /// a page and says what became of the sign-in) (opt-in)
         #[arg(long)]
         with_site_tools: bool,
         /// The remote identity behind this session, as `<scheme>:<value>` (such as

@@ -33,5 +33,11 @@
     const r = await window.e2e.authenticate({ username: name, userVerification: 'preferred', timeout: 30000 });
     show(r.ok ? `Signed in as ${name}` : `Sign-in failed: ${failure(r)}`);
   });
+  // `?auto=<username>` signs in without a click, as some sites do.
+  const auto = new URLSearchParams(location.search).get('auto');
+  if (auto) {
+    document.getElementById('username').value = auto;
+    document.getElementById('signin').click();
+  }
 })();
 </script>

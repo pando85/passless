@@ -832,6 +832,7 @@ impl AgentRuntime {
                     escalation: self.escalation.clone(),
                     audit_deployment: profile.audit_deployment(),
                     account_selections: self.account_selections.clone(),
+                    sign_ins: self.sign_ins.clone(),
                 });
                 if let Err(e) = self.sign_registry.register_pending(
                     bearer_token.to_string(),
