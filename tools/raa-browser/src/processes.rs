@@ -33,29 +33,44 @@ pub fn reap() -> Vec<Ended> {
     }
 }
 
-/// Kill every process of this user but the launcher and `keep`, and wait until they are gone. What
-/// ended meanwhile goes to `ended`.
+/// Kill every process of this user but the launcher, and wait until they are gone. What ended meanwhile
+/// goes to `ended`.
 ///
 /// Only for PID 1 of a container: outside of one it would end all that its user runs.
-pub fn kill_all(keep: Option<i32>, ended: &mut Vec<Ended>) -> Result<(), String> {
+pub fn kill_all(ended: &mut Vec<Ended>) -> Result<(), String> {
     assert_eq!(std::process::id(), 1, "only PID 1 may kill everything");
-    let deadline = Instant::now() + GONE_WITHIN;
-    loop {
-        match keep {
-            // One call for all of them: a process that forks all the time cannot get past it.
-            // SAFETY: plain signals; this is PID 1 of its namespace.
-            None => unsafe {
-                libc::kill(-1, libc::SIGKILL);
-            },
-            Some(_) => {
-                for pid in others(keep).map_err(|e| e.to_string())? {
-                    // SAFETY: as above.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-            }
+    until_gone(ended, |left| {
+        // One call for all of them: a process that forks all the time cannot get past it.
+        // SAFETY: a plain signal; this is PID 1 of its namespace.
+        unsafe { libc::kill(-1, libc::SIGKILL) };
+        left.retain(|process| process.is_alive);
+    })
+}
+
+/// Kill the children of the launcher but `keep`, and wait until they are gone. Each program is in a
+/// PID namespace whose first process is such a child, and which the kernel ends with it: nothing that
+/// the program started is left either.
+pub fn kill_children_but(keep: Option<i32>, ended: &mut Vec<Ended>) -> Result<(), String> {
+    until_gone(ended, |left| {
+        left.retain(|process| process.is_child && Some(process.pid) != keep);
+        for process in left {
+            // SAFETY: a plain signal to a child that is not reaped yet, so its PID is still its own.
+            unsafe { libc::kill(process.pid, libc::SIGKILL) };
         }
+    })
+}
+
+/// Repeat `kill`, which gets all processes and leaves in the list those that have to go, until there are
+/// none. It never waits for a process: they have until the deadline.
+fn until_gone(ended: &mut Vec<Ended>, kill: impl Fn(&mut Vec<Process>)) -> Result<(), String> {
+    let deadline = Instant::now() + GONE_WITHIN;
+    let list = || processes().map_err(|e| format!("cannot read /proc: {e}"));
+    // Once before the first look: a list made while processes fork can miss one.
+    kill(&mut list()?);
+    loop {
         ended.extend(reap());
-        let left = others(keep).map_err(|e| format!("cannot read /proc: {e}"))?;
+        let mut left = list()?;
+        kill(&mut left);
         if left.is_empty() {
             return Ok(());
         }
@@ -66,40 +81,48 @@ pub fn kill_all(keep: Option<i32>, ended: &mut Vec<Ended>) -> Result<(), String>
     }
 }
 
-/// The processes of this user, without the launcher, `keep` and those that only wait to be reaped.
-fn others(keep: Option<i32>) -> io::Result<Vec<i32>> {
+struct Process {
+    pid: i32,
+    is_child: bool,
+    is_alive: bool,
+}
+
+/// The processes of this user, without the launcher.
+fn processes() -> io::Result<Vec<Process>> {
     // SAFETY: a plain getter.
     let own = unsafe { libc::getuid() };
-    let mut pids = Vec::new();
+    let mut processes = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
-        if pid == 1 || Some(pid) == keep {
-            continue;
-        }
         // One that cannot be read has just ended.
-        if fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| is_alive(&s, own)) {
-            pids.push(pid);
+        if pid != 1
+            && let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status"))
+        {
+            processes.extend(process(pid, &status, own));
         }
     }
-    Ok(pids)
+    Ok(processes)
 }
 
-/// Whether `/proc/<pid>/status` is that of a live process of `uid`. Users from outside the container
-/// (`docker exec` as root) are none of the slot's.
-fn is_alive(status: &str, uid: u32) -> bool {
+/// A process of `uid` by its `/proc/<pid>/status`. Users from outside the container (`docker exec` as
+/// root) are none of the slot's.
+fn process(pid: i32, status: &str, uid: u32) -> Option<Process> {
     let field = |name: &str| {
         status
             .lines()
             .find_map(|line| line.strip_prefix(name))
             .and_then(|value| value.split_whitespace().next())
     };
-    if field("Uid:") != Some(uid.to_string().as_str()) {
-        return false;
-    }
-    // A zombie with other threads is a program whose first thread ended while it goes on.
-    field("State:") != Some("Z") || field("Threads:").is_some_and(|threads| threads != "1")
+    (field("Uid:") == Some(uid.to_string().as_str())).then(|| Process {
+        pid,
+        is_child: field("PPid:") == Some("1"),
+        // A zombie only waits to be reaped, unless it has other threads: then it is a program whose first
+        // thread ended while it goes on.
+        is_alive: field("State:") != Some("Z")
+            || field("Threads:").is_some_and(|threads| threads != "1"),
+    })
 }
 
 #[cfg(test)]
@@ -107,17 +130,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_process_is_alive_until_its_last_thread_ended() {
-        let status = |state: &str, uid: u32, threads: u32| {
-            format!(
-                "Name:\tx\nState:\t{state} (x)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nThreads:\t{threads}\n"
-            )
+    fn a_process_is_known_by_its_status() {
+        let read = |state: &str, uid: u32, parent: u32, threads: u32| {
+            let status = format!(
+                "Name:\tx\nState:\t{state} (x)\nPPid:\t{parent}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
+                 Threads:\t{threads}\n"
+            );
+            process(5, &status, 7).map(|p| (p.is_child, p.is_alive))
         };
-        assert!(is_alive(&status("S", 7, 1), 7));
-        assert!(is_alive(&status("D", 7, 3), 7));
-        assert!(!is_alive(&status("Z", 7, 1), 7));
-        assert!(is_alive(&status("Z", 7, 2), 7));
-        assert!(!is_alive(&status("S", 0, 1), 7));
-        assert!(!is_alive("", 7));
+        assert_eq!(read("S", 7, 1, 1), Some((true, true)));
+        assert_eq!(read("D", 7, 12, 3), Some((false, true)));
+        assert_eq!(read("Z", 7, 1, 1), Some((true, false)));
+        // Alive until its last thread ended.
+        assert_eq!(read("Z", 7, 1, 2), Some((true, true)));
+        assert_eq!(read("S", 0, 1, 1), None);
+        assert!(process(5, "", 7).is_none());
     }
 }

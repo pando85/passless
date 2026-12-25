@@ -1,5 +1,11 @@
-//! Between the launcher and the program of a session: this executable again, which makes the
-//! namespaces, opens the program's listening socket, hands it up and becomes the program.
+//! Between the launcher and the program of a session: this executable again, in three processes.
+//!
+//! 1. The helper makes the namespaces, opens the program's listening socket and hands it up. It ends as
+//!    soon as the next one is there, which then is a child of the launcher.
+//! 2. The first process of the new PID namespace waits for the program and ends with its exit code. The
+//!    kernel then ends all that the program started. From inside the namespace nobody can name a
+//!    process outside of it: not to stop it, and not to change its limits or its priority.
+//! 3. The program.
 
 use crate::seccomp;
 
@@ -28,13 +34,16 @@ pub fn part_name(part: Part) -> &'static str {
     }
 }
 
-/// What [`inner`] tells the launcher. After `Listening` the launcher sees the channel close when the
+/// What the helper tells the launcher. After `Listening` the launcher sees the channel close when the
 /// program runs.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Report {
-    /// Brings the listening socket.
-    Listening,
+    /// Brings the listening socket. `pid` is the first process of the program's PID namespace, as the
+    /// launcher sees it.
+    Listening {
+        pid: i32,
+    },
     Failed(String),
 }
 
@@ -47,20 +56,19 @@ pub fn inner(part: &str, program: &[OsString]) -> ExitCode {
         }
         OwnedFd::from_raw_fd(CHANNEL)
     };
-    let why = match become_program(part, program, channel.as_fd()) {
-        Ok(never) => match never {},
-        Err(why) => why,
-    };
-    let _ = slot::send(channel.as_fd(), &Report::Failed(why), &[]);
-    ExitCode::FAILURE
+    match start_program(part, program, channel.as_fd()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            let _ = slot::send(channel.as_fd(), &Report::Failed(why), &[]);
+            ExitCode::FAILURE
+        }
+    }
 }
 
-fn become_program(
-    part: &str,
-    program: &[OsString],
-    channel: BorrowedFd,
-) -> Result<std::convert::Infallible, String> {
+fn start_program(part: &str, program: &[OsString], channel: BorrowedFd) -> Result<(), String> {
     enter_user_namespace()?;
+    // For the children of this process.
+    unshare(libc::CLONE_NEWPID)?;
     let failed = |what: &str, e: io::Error| format!("{what}: {e}");
     let listener: OwnedFd = if part == part_name(Part::Server) {
         unshare(libc::CLONE_NEWIPC | libc::CLONE_NEWNET)?;
@@ -75,17 +83,73 @@ fn become_program(
             .map_err(|e| failed("cannot listen for the sign transport", e))?
             .into()
     };
-    slot::send(channel, &Report::Listening, &[listener.as_fd()])
-        .map_err(|e| failed("cannot hand over the socket", e))?;
-    // The daemon has the only copy from here on.
-    drop(listener);
-    seccomp::install().map_err(|e| failed("cannot install the seccomp filter", e))?;
-    let error = Command::new(&program[0]).args(&program[1..]).exec();
-    Err(format!("cannot run {}: {error}", program[0].display()))
+    // SAFETY: this process has one thread.
+    match unsafe { libc::fork() } {
+        -1 => Err(failed("cannot start a process", io::Error::last_os_error())),
+        0 => {
+            // The daemon gets the only copy.
+            drop(listener);
+            let why = match run_program(program) {
+                Ok(code) => exit(code),
+                Err(why) => why,
+            };
+            let _ = slot::send(channel, &Report::Failed(why), &[]);
+            exit(1)
+        }
+        pid => slot::send(channel, &Report::Listening { pid }, &[listener.as_fd()])
+            .map_err(|e| failed("cannot hand over the socket", e)),
+    }
+}
+
+/// Run the program as the first process of a PID namespace. Returns its exit code: 128 and the number of
+/// the signal, if one ended it.
+fn run_program(program: &[OsString]) -> Result<i32, String> {
+    let failed = |what: &str| format!("{what}: {}", io::Error::last_os_error());
+    seccomp::install().map_err(|e| format!("cannot install the seccomp filter: {e}"))?;
+    // The program must not trace this process, which has the channel for a moment more. A program that is
+    // executed starts without this mark.
+    // SAFETY: a plain call.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
+        return Err(failed("cannot protect a process"));
+    }
+    // SAFETY: this process has one thread.
+    let child = match unsafe { libc::fork() } {
+        -1 => return Err(failed("cannot start a process")),
+        0 => {
+            let error = Command::new(&program[0]).args(&program[1..]).exec();
+            return Err(format!("cannot run {}: {error}", program[0].display()));
+        }
+        child => child,
+    };
+    // The program has them. A pipe ends only when nobody has it, and the launcher waits for the end of
+    // the channel.
+    for fd in 0..=CHANNEL {
+        // SAFETY: nothing here uses them any more. All others were closed when this program began.
+        unsafe { libc::close(fd) };
+    }
+    loop {
+        let mut status = 0;
+        // SAFETY: a plain call with a valid pointer. What the program left behind is reaped too.
+        match unsafe { libc::waitpid(-1, &mut status, 0) } {
+            pid if pid != child => {}
+            _ if libc::WIFSIGNALED(status) => return Ok(128 + libc::WTERMSIG(status)),
+            _ => return Ok(libc::WEXITSTATUS(status)),
+        }
+    }
+}
+
+/// End this process at once, without what the launcher's executable does at its end.
+fn exit(code: i32) -> ! {
+    // SAFETY: a plain call.
+    unsafe { libc::_exit(code) }
 }
 
 pub fn nested() -> ExitCode {
     let check = || {
+        // SAFETY: a plain call.
+        if unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0) } != -1 {
+            return Err("the seccomp filter does not work on this host".to_string());
+        }
         enter_user_namespace()?;
         unshare(libc::CLONE_NEWPID | libc::CLONE_NEWNET)?;
         // SAFETY: a plain call with a constant string.
@@ -101,7 +165,7 @@ pub fn nested() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             let why: String = why;
-            eprintln!("raa-browser: Chromium's sandbox would not work here: {why}");
+            eprintln!("raa-browser: a browser would not be safe here: {why}");
             ExitCode::FAILURE
         }
     }

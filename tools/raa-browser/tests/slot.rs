@@ -20,6 +20,8 @@ use passless_core::slot::{
 };
 
 const MIB: u64 = 1024 * 1024;
+/// The memory limit that the container shows. The host's own control groups are none of the tests'.
+const MEMORY: u64 = 2048 * MIB;
 const WAIT: Duration = Duration::from_secs(20);
 /// Where the container has the daemon's socket.
 const SOCKET: &str = "/run/launch/launcher.sock";
@@ -131,7 +133,7 @@ impl Link {
         assert_eq!(self.hear().expect("connected").0, expected);
     }
 
-    fn challenge(&self) -> slot::VolumeSizes {
+    fn challenge(&self) -> slot::Volumes {
         self.say(
             &ToSlot::Challenge {
                 protocol: PROTOCOL,
@@ -145,6 +147,7 @@ impl Link {
                 version,
                 nonce,
                 volumes,
+                memory: MEMORY,
             } => {
                 assert_eq!(
                     (version.as_str(), nonce.as_str()),
@@ -257,6 +260,9 @@ struct Options {
     /// Extra arguments for bubblewrap.
     extra: Vec<String>,
     browser_volume: Vec<String>,
+    /// What the file with the memory limit says.
+    memory: String,
+    read_only: &'static [&'static str],
 }
 
 impl Default for Options {
@@ -264,6 +270,8 @@ impl Default for Options {
         Self {
             extra: Vec::new(),
             browser_volume: words(&format!("--size {} --tmpfs /browser", 32 * MIB)),
+            memory: MEMORY.to_string(),
+            read_only: &["/", "/dev"],
         }
     }
 }
@@ -275,12 +283,16 @@ fn words(text: &str) -> Vec<String> {
 impl Container {
     fn start(dir: &Path, options: Options) -> Self {
         let log = dir.join("log");
+        let groups = dir.join("cgroup");
+        fs::create_dir_all(&groups).unwrap();
+        fs::write(groups.join("memory.max"), options.memory + "\n").unwrap();
         let mut command = Command::new("bwrap");
         command
             .args([
                 "--unshare-user",
                 "--unshare-pid",
                 "--unshare-ipc",
+                "--unshare-cgroup",
                 "--as-pid-1",
             ])
             .args(["--die-with-parent", "--new-session", "--clearenv"])
@@ -311,8 +323,16 @@ impl Container {
             .arg("--ro-bind")
             .arg(dir)
             .arg("/run/launch")
+            .arg("--ro-bind")
+            .arg(groups)
+            .arg("/sys/fs/cgroup")
             .args(options.extra)
-            .args(["--remount-ro", "/"])
+            .args(
+                options
+                    .read_only
+                    .iter()
+                    .flat_map(|path| ["--remount-ro", path]),
+            )
             .args(["/app/raa-browser", SOCKET])
             .stdin(Stdio::null())
             .stderr(fs::File::create(&log).unwrap());
@@ -421,6 +441,17 @@ fn program() {
                 match hear().as_str() {
                     "exit" => std::process::exit(7),
                     "others" => say(format!("{} other processes", others())),
+                    "child" => {
+                        // SAFETY: the new process only sleeps.
+                        if unsafe { libc::fork() } == 0 {
+                            std::thread::sleep(Duration::from_secs(600));
+                        }
+                        say("started".into());
+                    }
+                    // SAFETY: a plain signal to this process.
+                    "die" => unsafe {
+                        libc::kill(libc::getpid(), libc::SIGKILL);
+                    },
                     line => say(line.into()),
                 }
             }
@@ -582,19 +613,159 @@ fn program() {
                 }
             }
         }
-        // Every signal that could stop the launcher.
-        "signal" => {
-            for signal in [
-                libc::SIGTERM,
-                libc::SIGINT,
-                libc::SIGSTOP,
-                libc::SIGKILL,
-                libc::SIGCHLD,
-            ] {
-                // SAFETY: a plain signal to PID 1 of this container.
-                let sent = unsafe { libc::kill(1, signal) };
-                say(format!("{signal}: {sent}"));
+        // All that the launcher's user may do to another process of its own. The launcher is PID 1, also in
+        // /proc.
+        "tamper" => {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: plain calls with valid pointers.
+            unsafe {
+                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGSTOP, libc::SIGKILL] {
+                    libc::kill(1, signal);
+                    // Forged to come from outside: `si_code` is SI_QUEUE, and `si_pid` 0.
+                    let mut info = [0i32; 32];
+                    (info[0], info[2]) = (signal, -1);
+                    let signal = i64::from(signal);
+                    libc::syscall(libc::SYS_rt_sigqueueinfo, 1i64, signal, info.as_ptr());
+                }
+                for limit in [libc::RLIMIT_NOFILE, libc::RLIMIT_NPROC, libc::RLIMIT_FSIZE] {
+                    libc::prlimit(1, limit, &none, std::ptr::null_mut());
+                }
+                libc::setpriority(libc::PRIO_PROCESS, 1, 19);
+                libc::setpriority(libc::PRIO_USER, libc::getuid(), 19);
+                let mut one: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(0, &mut one);
+                libc::sched_setaffinity(1, size_of::<libc::cpu_set_t>(), &one);
             }
+            say("tampered".into());
+            hear();
+        }
+        // Stop every process as soon as it is there.
+        "stop" => {
+            say("stopping".into());
+            loop {
+                // SAFETY: a plain signal.
+                unsafe { libc::kill(-1, libc::SIGSTOP) };
+            }
+        }
+        // What the launcher has, a program inherits.
+        "limits" => {
+            let limits = fs::read_to_string("/proc/self/limits").unwrap();
+            for name in ["Max processes", "Max open files", "Max file size"] {
+                say(limits.lines().find(|l| l.starts_with(name)).unwrap().into());
+            }
+            // SAFETY: a plain getter.
+            say(format!("nice {}", unsafe {
+                libc::getpriority(libc::PRIO_PROCESS, 0)
+            }));
+            say(format!("cpus {:?}", std::thread::available_parallelism()));
+            hear();
+        }
+        // Leave something where no volume is.
+        "hide" => {
+            let (dir, name) = (c"/browser".as_ptr(), c"user.left".as_ptr());
+            let (kind, text) = (c"user".as_ptr(), b"secret");
+            // SAFETY: plain calls with valid pointers.
+            unsafe {
+                let set = libc::setxattr(dir, name, text.as_ptr().cast(), 6, 0);
+                say(format!("attribute: {set} {}", error()));
+                // The session keyring.
+                let key = libc::syscall(libc::SYS_add_key, kind, name, text.as_ptr(), 6i64, -3i64);
+                say(format!("key: {key} {}", error()));
+                let key = libc::syscall(libc::SYS_keyctl, 1i64, 0i64);
+                say(format!("keyring: {key} {}", error()));
+            }
+            let root = fs::write("/left", "secret").unwrap_err();
+            say(format!("root: {:?}", root.raw_os_error()));
+            fs::write("/dev/termination-log", "secret").unwrap();
+            say("hidden".into());
+            hear();
+        }
+        // Every way to make a connected socket of the launcher's type one that can connect, or a new one.
+        "pair" => {
+            let (one, other) = slot::socketpair().unwrap();
+            // SAFETY: plain calls with valid pointers.
+            unsafe {
+                let mut none: libc::sockaddr = std::mem::zeroed();
+                none.sa_family = libc::AF_UNSPEC as _;
+                let len = size_of::<libc::sockaddr>() as _;
+                assert_eq!(libc::connect(one.as_raw_fd(), &none, len), -1);
+                assert_eq!(libc::listen(one.as_raw_fd(), 4), -1);
+                libc::shutdown(one.as_raw_fd(), libc::SHUT_RDWR);
+                drop(other);
+                assert!(connect(&one, Path::new(SOCKET)).is_err());
+                let kind = libc::SOCK_SEQPACKET;
+                assert_eq!(libc::socket(libc::AF_UNIX, kind | 0x10, 0), -1);
+                let wide = (1i64 << 32) | i64::from(kind);
+                assert_eq!(libc::syscall(libc::SYS_socket, 1i64, wide, 0i64), -1);
+                // `socket` of the 32-bit table.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut made = 359i64;
+                    std::arch::asm!("push rbx", "mov ebx, 1", "int 0x80", "pop rbx",
+                        inout("rax") made, in("rcx") 5i64, in("rdx") 0i64);
+                    assert_eq!(made as i32, -libc::ENOSYS);
+                }
+            }
+            say("no way".into());
+            hear();
+        }
+        // Take a descriptor of the launcher or of what it starts, or trace them.
+        "steal" => {
+            // The first process of this PID namespace is the parent, which the launcher's channel went
+            // through.
+            // SAFETY: a plain call.
+            assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SEIZE, 1, 0, 0) }, -1);
+            // Not only because the host lets no process trace its parent (Yama).
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let parent = status.lines().find_map(|l| l.strip_prefix("PPid:"));
+            let parent = parent.unwrap().trim();
+            assert!(fs::read_dir(format!("/proc/{parent}/fd")).is_err());
+            say("stealing".into());
+            let (mut tries, mut won) = (0u64, Vec::new());
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(3) {
+                // From /proc, which has the numbers outside of this PID namespace, and those inside.
+                let listed = fs::read_dir("/proc").unwrap();
+                let listed = listed.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok());
+                let own = std::process::id() as i32;
+                for pid in listed.chain(1..own).collect::<Vec<i32>>() {
+                    // SAFETY: plain calls; what they return is only counted.
+                    unsafe {
+                        let process = libc::syscall(libc::SYS_pidfd_open, i64::from(pid), 0i64);
+                        for fd in (0..10).chain(64..68) {
+                            tries += 1;
+                            if process >= 0
+                                && libc::syscall(libc::SYS_pidfd_getfd, process, fd, 0i64) >= 0
+                            {
+                                won.push(format!("descriptor {fd} of {pid}"));
+                            }
+                        }
+                        if process >= 0 {
+                            libc::close(process as i32);
+                            if pid != own && libc::ptrace(libc::PTRACE_SEIZE, pid, 0, 0) == 0 {
+                                won.push(format!("trace of {pid}"));
+                            }
+                        }
+                    }
+                    // The server's own processes are open to it. The launcher is not.
+                    if pid == 1 && fs::read_dir("/proc/1/fd").is_ok() {
+                        won.push("descriptors of the launcher".into());
+                    }
+                }
+            }
+            assert!(tries > 100);
+            won.dedup();
+            say(format!("won {won:?}"));
+            hear();
+        }
+        "files" => {
+            for n in 0..100_000 {
+                fs::File::create(format!("/tmp/{n}")).unwrap();
+            }
+            say("made".into());
             hear();
         }
         // Fill a file until the system refuses.
@@ -623,14 +794,31 @@ fn program() {
     }
 }
 
-/// How many processes there are in the slot but this one and the launcher.
+/// How many processes there are in the slot, without the launcher, this one and the first process of its
+/// PID namespace. Only those that stay: the helper that started this program can still be ending.
 fn others() -> usize {
-    let own = std::process::id();
-    fs::read_dir("/proc")
-        .unwrap()
-        .filter_map(|e| e.unwrap().file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| *pid != own && *pid != 1)
-        .count()
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let field = |name| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        line.unwrap().trim().parse::<u32>().unwrap()
+    };
+    let known = [1, field("Pid:"), field("PPid:")];
+    let start = Instant::now();
+    loop {
+        let others = fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| !known.contains(pid))
+            .count();
+        if others == 0 || start.elapsed() > Duration::from_secs(1) {
+            return others;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn error() -> String {
+    format!("{:?}", std::io::Error::last_os_error().raw_os_error())
 }
 
 fn outcome(result: i64) -> String {
@@ -671,7 +859,7 @@ fn programs_reach_the_daemon_through_the_sockets_that_it_got() {
     let link = daemon.accept(WAIT).unwrap();
     let sizes = link.challenge();
     assert_eq!(
-        (sizes.browser, sizes.tmp, sizes.shm),
+        (sizes.browser.size, sizes.tmp.size, sizes.shm.size),
         (32 * MIB, 16 * MIB, 8 * MIB)
     );
 
@@ -697,7 +885,7 @@ fn programs_reach_the_daemon_through_the_sockets_that_it_got() {
 
     link.end();
     assert!(
-        container.log().contains("/browser has 32 MiB"),
+        container.log().contains("/browser can take 32 MiB"),
         "{}",
         container.log()
     );
@@ -871,6 +1059,8 @@ fn the_browser_is_replaced_while_the_server_goes_on() {
     let mut server = link.start(Part::Server, "echo");
     server.hears("up");
     for _ in 0..2 {
+        server.tell("child");
+        server.hears("started");
         let mut browser = link.start(Part::Browser, "litter");
         browser.hears("left");
         link.say(&ToSlot::StopBrowser, &[]);
@@ -878,8 +1068,8 @@ fn the_browser_is_replaced_while_the_server_goes_on() {
         assert_eq!(browser.hear(), None);
         // What it left in the shared places stays for the session, or the server would lose files.
         // Its own directory and its processes go.
-        server.tell("still here");
-        server.hears("still here");
+        server.tell("others");
+        server.hears("1 other processes");
         let mut next = link.start(Part::Browser, "echo");
         next.hears("up");
         next.tell("exit");
@@ -946,27 +1136,155 @@ fn a_second_sigterm_ends_the_session() {
     assert!(container.wait().success());
 }
 
+/// The launcher has the browser's user, which is enough to signal a process, to lower its limits and to
+/// slow it down. What it loses, every later session would lose too.
 #[test]
 #[ignore = "needs bubblewrap"]
-fn a_browser_cannot_stop_its_launcher() {
+fn a_session_cannot_tamper_with_its_launcher() {
     let (_dir, _daemon, mut container, link) = slot();
-    let mut browser = link.start(Part::Browser, "signal");
-    for signal in [
-        libc::SIGTERM,
-        libc::SIGINT,
-        libc::SIGSTOP,
-        libc::SIGKILL,
-        libc::SIGCHLD,
-    ] {
-        browser.hears(&format!("{signal}: 0"));
+    let limits = || {
+        let mut program = link.start(Part::Browser, "limits");
+        let limits: Vec<_> = (0..5).map(|_| program.hear().unwrap()).collect();
+        // It says neither `Leaving` nor goodbye.
+        link.end();
+        limits
+    };
+    let before = limits();
+    for part in [Part::Server, Part::Browser] {
+        link.start(part, "tamper").hears("tampered");
     }
-    // It says neither `Leaving` nor goodbye.
     link.end();
-    link.start(Part::Server, "echo").hears("up");
-    link.end();
-    // Those of the container's runtime still work.
+    assert_eq!(limits(), before);
+    // The signals of the container's runtime still work.
     container.signal(libc::SIGTERM);
     assert!(container.wait().success());
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn a_server_cannot_keep_a_browser_from_starting() {
+    let (_dir, _daemon, _container, link) = slot();
+    link.start(Part::Server, "stop").hears("stopping");
+    for _ in 0..10 {
+        link.start(Part::Browser, "echo").hears("up");
+        link.say(&ToSlot::StopBrowser, &[]);
+        link.hears(exited(Part::Browser, None, Some(libc::SIGKILL)));
+    }
+    link.end();
+}
+
+/// Whatever keeps a new process from going on, the launcher does.
+#[test]
+#[ignore = "needs bubblewrap"]
+fn a_start_that_hangs_ends_at_its_deadline() {
+    let (_dir, _daemon, container, link) = slot();
+    let launcher = container.pid();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Not later than its first steps, so that it never gets to say something.
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let children = format!("/proc/{launcher}/task/{launcher}/children");
+                for child in fs::read_to_string(children).unwrap().split_whitespace() {
+                    // SAFETY: a plain signal to a process of this test's container.
+                    unsafe { libc::kill(child.parse().unwrap(), libc::SIGSTOP) };
+                }
+            }
+        });
+        // On a busy computer it can come too late.
+        let answer = loop {
+            let (_, (answer, _)) = link.try_start(Part::Browser, "echo", "/app/program");
+            if !matches!(answer, FromSlot::Started { .. }) {
+                break answer;
+            }
+            link.say(&ToSlot::StopBrowser, &[]);
+            link.hears(exited(Part::Browser, None, Some(libc::SIGKILL)));
+        };
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(answer, FromSlot::StartFailed { .. }), "{answer:?}");
+    });
+    link.start(Part::Browser, "echo").hears("up");
+    link.end();
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn a_session_cannot_hide_anything_outside_of_its_volumes() {
+    let node = tempfile::NamedTempFile::new().unwrap();
+    let options = Options {
+        extra: vec![
+            "--bind".into(),
+            node.path().to_str().unwrap().into(),
+            "/dev/termination-log".into(),
+        ],
+        ..Options::default()
+    };
+    let (_dir, _daemon, _container, link) = slot_with(options);
+    let mut browser = link.start(Part::Browser, "hide");
+    for (what, error) in [
+        ("attribute: -1", libc::ENOTSUP),
+        ("key: -1", libc::ENOSYS),
+        ("keyring: -1", libc::ENOSYS),
+        ("root:", libc::EROFS),
+    ] {
+        browser.hears(&format!("{what} Some({error})"));
+    }
+    browser.hears("hidden");
+    assert_eq!(fs::read_to_string(node.path()).unwrap(), "secret");
+    link.end();
+    assert_eq!(fs::read_to_string(node.path()).unwrap(), "");
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn no_socket_and_no_descriptor_leads_to_the_daemon() {
+    let (_dir, _daemon, _container, link) = slot();
+    link.start(Part::Browser, "pair").hears("no way");
+    link.end();
+    let mut server = link.start(Part::Server, "steal");
+    server.hears("stealing");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        link.start(Part::Browser, "echo").hears("up");
+        link.say(&ToSlot::StopBrowser, &[]);
+        link.hears(exited(Part::Browser, None, Some(libc::SIGKILL)));
+    }
+    server.hears("won []");
+}
+
+/// The size of a volume does not count empty files, only the memory limit does.
+#[test]
+#[ignore = "needs bubblewrap"]
+fn many_files_are_removed_and_logged() {
+    let (_dir, _daemon, container, link) = slot();
+    link.start(Part::Browser, "files").hears("made");
+    link.end();
+    link.start(Part::Server, "look").hears("/browser: server");
+    // With its socket and the file that comes with each start.
+    assert!(container.log().contains("the session left 100002 files"));
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn a_program_that_a_signal_ends_has_the_exit_code_of_a_shell() {
+    let (_dir, _daemon, _container, link) = slot();
+    let mut browser = link.start(Part::Browser, "echo");
+    browser.hears("up");
+    browser.tell("die");
+    link.hears(exited(Part::Browser, Some(128 + libc::SIGKILL), None));
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn a_launcher_that_leaves_does_not_come_back() {
+    let (dir, daemon, mut container, link) = slot();
+    link.start(Part::Server, "echo").hears("up");
+    container.signal(libc::SIGTERM);
+    link.hears(FromSlot::Leaving);
+    drop((link, daemon));
+    let daemon = Daemon::listen(dir.path());
+    assert!(container.wait().success());
+    assert!(daemon.accept(Duration::ZERO).is_none());
 }
 
 #[test]
@@ -1005,6 +1323,7 @@ fn a_browser_fills_up_no_more_than_its_volumes() {
         );
         assert_eq!(node.as_file().metadata().unwrap().len(), 32 * MIB);
         link.end();
+        assert_eq!(node.as_file().metadata().unwrap().len(), 0);
     }
 }
 
@@ -1082,6 +1401,48 @@ fn a_container_that_is_not_fit_never_connects() {
             },
             "could open /dev/hidraw7",
         ),
+        (
+            Options {
+                extra: words("--dev-bind /dev/null /dev/bus/usb/001/002"),
+                ..Options::default()
+            },
+            "could open /dev/bus/usb/001/002",
+        ),
+        (
+            Options {
+                read_only: &["/dev"],
+                ..Options::default()
+            },
+            "/ can be written to",
+        ),
+        (
+            Options {
+                read_only: &["/"],
+                ..Options::default()
+            },
+            "/dev can be written to",
+        ),
+        (
+            Options {
+                extra: words("--tmpfs /cache"),
+                ..Options::default()
+            },
+            "/cache can be written to",
+        ),
+        (
+            Options {
+                memory: "max".into(),
+                ..Options::default()
+            },
+            "no memory limit",
+        ),
+        (
+            Options {
+                extra: words("--tmpfs /sys/fs/cgroup --remount-ro /sys/fs/cgroup"),
+                ..Options::default()
+            },
+            "cannot read the memory limit",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let daemon = Daemon::listen(dir.path());
@@ -1102,6 +1463,7 @@ fn chromium_runs_in_a_slot() {
     let options = Options {
         extra: words(&format!("--ro-bind {dir} /app/chromium")),
         browser_volume: words(&format!("--size {} --tmpfs /browser", 1024 * MIB)),
+        ..Options::default()
     };
     let (_dir, _daemon, container, link) = slot_with(options);
     for _ in 0..2 {

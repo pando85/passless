@@ -7,7 +7,9 @@
 //!
 //! It opens no port and has one setting, the path of the daemon's socket.
 
+mod container;
 mod launcher;
+mod mounts;
 mod processes;
 mod sandbox;
 mod seccomp;

@@ -3,12 +3,15 @@
 //! One thread does everything and waits in `poll` for the daemon and for signals. The connection
 //! stays open for the launcher's whole life. If the daemon closes it, everything of the session ends
 //! before the launcher connects again.
+//!
+//! It waits for no process of a session without a deadline, and ends them with SIGKILL alone. Only the
+//! launcher reaps its children, so a PID stays that of the same process until then.
 
+use crate::container;
 use crate::processes::{self, Ended};
 use crate::sandbox::{self, Report, part_name};
 use crate::volumes::Volumes;
 
-use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -32,12 +35,15 @@ const SEND_WITHIN: Duration = Duration::from_secs(10);
 const MAX_PROCESSES: u64 = 4096;
 const MAX_OPEN_FILES: u64 = 8192;
 
+/// No session needs so many files: more are worth a line in the log.
+const MANY_FILES: u64 = 100_000;
+
 fn log(text: impl std::fmt::Display) {
     eprintln!("raa-browser: {text}");
 }
 
 pub fn run(socket: &Path) -> Result<(), String> {
-    check_container()?;
+    let memory = container::check()?;
     // Before anything that may take long: a signal that comes meanwhile waits here.
     let signals = Signals::new().map_err(|e| format!("cannot receive signals: {e}"))?;
     // Nobody but root may look into this process.
@@ -52,15 +58,24 @@ pub fn run(socket: &Path) -> Result<(), String> {
         server: None,
         browser: None,
         ended: Vec::new(),
+        memory,
+        leaving: false,
     };
     slot.check_namespaces()?;
-    let sizes = slot.volumes.sizes;
+    let info = slot.volumes.info;
     log(format_args!(
-        "the slot works; /browser has {} MiB, /tmp {} MiB, /dev/shm {} MiB",
-        sizes.browser >> 20,
-        sizes.tmp >> 20,
-        sizes.shm >> 20
+        "the slot works; it has {} MiB of memory, of which /browser can take {} MiB, /tmp {} MiB and \
+         /dev/shm {} MiB",
+        memory >> 20,
+        info.browser.size >> 20,
+        info.tmp.size >> 20,
+        info.shm.size >> 20
     ));
+    if slot.volumes.total() >= memory {
+        log(
+            "the volumes alone can take all of the memory, and nothing is left for the browser then",
+        );
+    }
 
     let mut last = String::new();
     loop {
@@ -70,8 +85,8 @@ pub fn run(socket: &Path) -> Result<(), String> {
                 // Whatever happened, nothing runs any more when the connection closes.
                 slot.clean()?;
                 match end {
-                    End::Leave => return Ok(()),
-                    End::Lost(why) => why,
+                    End::Lost(why) if !slot.leaving => why,
+                    _ => return Ok(()),
                 }
             }
             Err(e) => format!("cannot connect to {}: {e}", socket.display()),
@@ -84,40 +99,6 @@ pub fn run(socket: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-}
-
-/// What has to be true of the container.
-fn check_container() -> Result<(), String> {
-    if std::process::id() != 1 {
-        return Err(
-            "this has to be the first process of a container: without an init (`init: true`) and \
-             without a shared process namespace"
-                .to_string(),
-        );
-    }
-    // SAFETY: a plain getter.
-    if unsafe { libc::geteuid() } == 0 {
-        return Err("this must not run as root: give each slot a user of its own".to_string());
-    }
-    // A browser that reaches a security key signs past the daemon.
-    let devices = fs::read_dir("/dev").map_err(|e| format!("cannot read /dev: {e}"))?;
-    for device in devices.flatten() {
-        let name = device.file_name();
-        if (name == "uhid" || name.as_bytes().starts_with(b"hidraw"))
-            && let Ok(path) = CString::new(device.path().as_os_str().as_bytes())
-            // SAFETY: the string outlives the calls.
-            && unsafe {
-                libc::access(path.as_ptr(), libc::R_OK) == 0
-                    || libc::access(path.as_ptr(), libc::W_OK) == 0
-            }
-        {
-            return Err(format!(
-                "the browser could open {}: do not give this device to the container",
-                device.path().display()
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn set_limits(volumes: &Volumes) -> io::Result<()> {
@@ -282,6 +263,10 @@ struct Slot {
     browser: Option<i32>,
     /// Children that ended and are not dealt with yet.
     ended: Vec<Ended>,
+    /// The memory limit of the container.
+    memory: u64,
+    /// It was told to stop during a session. There is no way back: it runs no other one.
+    leaving: bool,
 }
 
 impl Slot {
@@ -299,22 +284,21 @@ impl Slot {
         };
         let mut greeted = false;
         let mut busy = false;
-        let mut leaving = false;
         loop {
             let ready = readable(&[self.signals.0.as_raw_fd(), daemon.as_raw_fd()], None);
             while let Some(signal) = self.signals.take() {
                 match signal {
                     libc::SIGCHLD => self.ended.extend(processes::reap()),
                     // The first SIGTERM lets the session go on, as raa-gateway does.
-                    libc::SIGTERM if busy && !leaving => {
-                        leaving = true;
+                    libc::SIGTERM if busy && !self.leaving => {
+                        self.leaving = true;
                         log("stopping when the session is over");
                         say(FromSlot::Leaving, &[])?;
                     }
                     _ => return Ok(End::Leave),
                 }
             }
-            for message in self.exits()? {
+            for message in self.exits() {
                 say(message, &[])?;
             }
             if !ready[1] {
@@ -337,7 +321,8 @@ impl Slot {
                         protocol: PROTOCOL,
                         version: env!("CARGO_PKG_VERSION").to_string(),
                         nonce,
-                        volumes: self.volumes.sizes,
+                        volumes: self.volumes.info,
+                        memory: self.memory,
                     };
                     say(hello, &[])?;
                 }
@@ -361,12 +346,14 @@ impl Slot {
                     }
                 }
                 // `Exited` follows, or was on its way already.
-                ToSlot::StopBrowser if busy => self.kill_but_server()?,
+                ToSlot::StopBrowser if busy => {
+                    processes::kill_children_but(self.server, &mut self.ended)?;
+                }
                 ToSlot::End if greeted => {
                     self.clean()?;
                     busy = false;
                     say(FromSlot::Clean, &[])?;
-                    if leaving {
+                    if self.leaving {
                         return Ok(End::Leave);
                     }
                 }
@@ -382,12 +369,8 @@ impl Slot {
         }
     }
 
-    /// What to say about the programs that ended. A browser takes with it all that it started.
-    fn exits(&mut self) -> Result<Vec<FromSlot>, String> {
-        let browser = self.browser;
-        if self.ended.iter().any(|ended| Some(ended.pid) == browser) {
-            self.kill_but_server()?;
-        }
+    /// What to say about the programs that ended. All that they started has ended with them.
+    fn exits(&mut self) -> Vec<FromSlot> {
         let mut messages = Vec::new();
         for ended in std::mem::take(&mut self.ended) {
             for part in [Part::Server, Part::Browser] {
@@ -401,21 +384,20 @@ impl Slot {
                 }
             }
         }
-        Ok(messages)
-    }
-
-    /// Kill the browser and whatever else runs next to the MCP server.
-    fn kill_but_server(&mut self) -> Result<(), String> {
-        processes::kill_all(self.server, &mut self.ended)
+        messages
     }
 
     /// End everything and empty the volumes.
     fn clean(&mut self) -> Result<(), String> {
-        processes::kill_all(None, &mut self.ended)?;
+        processes::kill_all(&mut self.ended)?;
         self.ended.clear();
         self.server = None;
         self.browser = None;
-        self.volumes.empty()
+        let files = self.volumes.empty()?;
+        if files >= MANY_FILES {
+            log(format_args!("the session left {files} files"));
+        }
+        Ok(())
     }
 
     /// Run a program in namespaces of its own. Returns its listening socket.
@@ -470,28 +452,38 @@ impl Slot {
                 Ok(())
             });
         }
-        let child = command.spawn().map_err(failed)?;
+        // Not `spawn`, which waits for the new process without a limit.
+        // SAFETY: this process has one thread, so the new one can do anything.
+        match unsafe { libc::fork() } {
+            -1 => return Err(failed(io::Error::last_os_error())),
+            0 => {
+                // The closed channel tells the launcher that it does not run.
+                let _ = command.exec();
+                // SAFETY: a plain call.
+                unsafe { libc::_exit(1) }
+            }
+            _ => {}
+        }
         // `command` holds copies of the pipes and of the channel.
         drop((command, fds, theirs));
-        let pid = child.id() as i32;
         match self.await_start(&ours) {
-            Ok(listener) => {
+            Ok((listener, pid)) => {
                 *self.pid(part) = Some(pid);
                 Ok(listener)
             }
             Err(why) => {
-                // It is reaped like all others.
-                // SAFETY: a plain signal to a child that is not reaped yet: only `reap` does that.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                // How far it came is not known: end every child that is not a part of the session.
+                let other = self.server.or(self.browser);
+                processes::kill_children_but(other, &mut self.ended)?;
                 Err(why)
             }
         }
     }
 
-    /// The listening socket, once the program runs.
-    fn await_start(&self, channel: &OwnedFd) -> Result<OwnedFd, String> {
+    /// The listening socket and the PID, once the program runs.
+    fn await_start(&self, channel: &OwnedFd) -> Result<(OwnedFd, i32), String> {
         let deadline = Instant::now() + START_WITHIN;
-        let mut listener = None;
+        let mut started = None;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -503,12 +495,14 @@ impl Slot {
             let report = slot::recv::<Report>(channel.as_fd())
                 .map_err(|e| format!("cannot read its state: {e}"))?;
             match report {
-                Some((Report::Listening, mut fds)) if listener.is_none() && fds.len() == 1 => {
-                    listener = fds.pop();
+                Some((Report::Listening { pid }, mut fds))
+                    if started.is_none() && fds.len() == 1 =>
+                {
+                    started = fds.pop().map(|listener| (listener, pid));
                 }
                 Some((Report::Failed(why), _)) => return Err(why),
                 // Closed by exec.
-                None => return listener.ok_or("it ended before it ran".to_string()),
+                None => return started.ok_or("it ended before it ran".to_string()),
                 Some(_) => return Err("its report is wrong".to_string()),
             }
         }
@@ -569,7 +563,7 @@ fn dup_high(fd: &OwnedFd) -> io::Result<OwnedFd> {
 fn prepare_dir(dir: &Path) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(metadata) if metadata.is_dir() => {
-            crate::volumes::empty_dir(dir, Instant::now() + START_WITHIN)
+            crate::volumes::empty_dir(dir, Instant::now() + START_WITHIN).map(drop)
         }
         Ok(_) => {
             fs::remove_file(dir)?;
@@ -633,14 +627,13 @@ mod tests {
         write_file(&root, &file("b/c/d")).unwrap();
         write_file(&root, &file("b/c/e")).unwrap();
         assert_eq!(fs::read_to_string(root.join("b/c/d")).unwrap(), "x");
-        for path in ["", "/x", "../x", "b/../../x", "a", "a/b"] {
+        // What a session put in the way is not opened: that could wait forever.
+        let pipe = std::ffi::CString::new(root.join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: the string outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        for path in ["", "/x", "../x", "b/../../x", "a", "a/b", "pipe"] {
             assert!(write_file(&root, &file(path)).is_err(), "{path}");
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn nothing_starts_outside_of_a_container() {
-        assert!(check_container().unwrap_err().contains("first process"));
     }
 }

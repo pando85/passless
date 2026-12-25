@@ -9,6 +9,9 @@
 //!   launcher or the daemon is stopped, slow or gone. `socketpair` stays: Chromium needs such pairs,
 //!   and one that is connected cannot be connected again.
 //! - **No io_uring**, which makes sockets without the `socket` call.
+//! - **No kernel keyrings.** The session keyring comes from the launcher and would outlive a session.
+//! - **No extended attributes and access rules.** Those of a volume's own directory would outlive a
+//!   session, and there can be too many to list them.
 //! - **No system calls of another architecture** (32-bit, x32), whose numbers mean something else.
 
 use std::io;
@@ -24,6 +27,9 @@ const ARCH: Option<u32> = None;
 
 /// From here on, x86_64 has the numbers of x32. No other architecture has numbers this high.
 const X32: u32 = 0x4000_0000;
+
+/// Newer than `libc`, with the same number on every architecture.
+const SYS_SETXATTRAT: u32 = 463;
 
 /// Offsets in `struct seccomp_data`. The arguments are 64-bit and little-endian, and those looked
 /// at here are an `int` for the kernel, so their low half is all of them.
@@ -43,6 +49,7 @@ enum To {
     /// As if the kernel had no such call.
     Missing,
     Family,
+    Unsupported,
     Refuse,
 }
 
@@ -70,6 +77,13 @@ fn steps(arch: u32) -> Vec<Step> {
         Equal(libc::SYS_io_uring_setup as u32, To::Missing),
         Equal(libc::SYS_io_uring_enter as u32, To::Missing),
         Equal(libc::SYS_io_uring_register as u32, To::Missing),
+        Equal(libc::SYS_add_key as u32, To::Missing),
+        Equal(libc::SYS_request_key as u32, To::Missing),
+        Equal(libc::SYS_keyctl as u32, To::Missing),
+        Equal(libc::SYS_setxattr as u32, To::Unsupported),
+        Equal(libc::SYS_lsetxattr as u32, To::Unsupported),
+        Equal(libc::SYS_fsetxattr as u32, To::Unsupported),
+        Equal(SYS_SETXATTRAT, To::Unsupported),
         Equal(libc::SYS_socket as u32, To::Socket),
         Equal(libc::SYS_socketpair as u32, To::SocketPair),
         Return(libc::SECCOMP_RET_ALLOW),
@@ -95,6 +109,8 @@ fn steps(arch: u32) -> Vec<Step> {
         Return(errno(libc::ENOSYS)),
         Label(To::Family),
         Return(errno(libc::EAFNOSUPPORT)),
+        Label(To::Unsupported),
+        Return(errno(libc::ENOTSUP)),
         Label(To::Refuse),
         Return(errno(libc::EPERM)),
     ]

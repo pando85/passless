@@ -125,13 +125,24 @@ impl std::fmt::Debug for ToSlot {
     }
 }
 
-/// The hard sizes of a slot's volumes, in bytes.
+/// A memory volume of a slot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VolumeSizes {
-    pub browser: u64,
-    pub tmp: u64,
-    pub shm: u64,
+pub struct Volume {
+    /// Its hard size in bytes.
+    pub size: u64,
+    /// The kernel's number of the file system (`st_dev`). Whoever has the same one shares the volume,
+    /// also in another container.
+    pub device: u64,
+}
+
+/// `/browser`, `/tmp` and `/dev/shm` of a slot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Volumes {
+    pub browser: Volume,
+    pub tmp: Volume,
+    pub shm: Volume,
 }
 
 /// What the launcher says.
@@ -143,13 +154,16 @@ pub enum FromSlot {
         protocol: u32,
         version: String,
         nonce: String,
-        volumes: VolumeSizes,
+        volumes: Volumes,
+        /// The memory limit of the container in bytes. The volumes count towards it.
+        memory: u64,
     },
     /// The program runs. Brings one listening socket.
     Started { part: Part },
     /// The program does not run.
     StartFailed { part: Part, why: String },
-    /// The program ended: its exit code, or the signal that killed it.
+    /// The program ended with this exit code: 128 and the number of the signal, if one ended it. `signal`
+    /// is set when the launcher killed it.
     Exited {
         part: Part,
         code: Option<i32>,

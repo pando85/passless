@@ -1,15 +1,20 @@
 //! The slot's volumes: all that a session can write to. Each is a file system of its own in memory
 //! with a size, so that a browser fills up nothing but its own slot, and is empty before a session.
 
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File, FileTimes, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use passless_core::slot::VolumeSizes;
+use crate::container::TERMINATION_LOG;
+use crate::mounts::{self, Mount};
 
+use passless_core::slot::{self, Volume};
+
+/// Where the volumes are.
+pub const PATHS: [&str; 3] = [BROWSER, TMP, SHM];
 const BROWSER: &str = "/browser";
 const TMP: &str = "/tmp";
 const SHM: &str = "/dev/shm";
@@ -21,7 +26,7 @@ const QUEUES: &str = "/dev/mqueue";
 const EMPTY_WITHIN: Duration = Duration::from_secs(60);
 
 pub struct Volumes {
-    pub sizes: VolumeSizes,
+    pub info: slot::Volumes,
     /// Locked for the launcher's life.
     _locks: [File; 3],
 }
@@ -29,14 +34,13 @@ pub struct Volumes {
 impl Volumes {
     /// Check that every volume is what it has to be, and empty them.
     pub fn open() -> Result<Self, String> {
-        let mounts = fs::read_to_string("/proc/self/mountinfo")
-            .map_err(|e| format!("cannot read the list of mounts: {e}"))?;
+        let mounts = mounts::read()?;
         let check = |path: &str| {
             check_mount(&mounts, path)?;
-            size_of(path).map_err(|e| format!("cannot read the size of {path}: {e}"))
+            volume(path).map_err(|e| format!("cannot read the size of {path}: {e}"))
         };
         let volumes = Self {
-            sizes: VolumeSizes {
+            info: slot::Volumes {
                 browser: check(BROWSER)?,
                 tmp: check(TMP)?,
                 shm: check(SHM)?,
@@ -47,50 +51,52 @@ impl Volumes {
         Ok(volumes)
     }
 
-    /// Remove all that a session left. Nothing of it may run any more.
-    pub fn empty(&self) -> Result<(), String> {
-        for path in [BROWSER, TMP, SHM] {
-            empty_dir(Path::new(path), Instant::now() + EMPTY_WITHIN)
+    /// Remove all that a session left, and say how many files that were. Nothing of it may run any more.
+    pub fn empty(&self) -> Result<u64, String> {
+        let mut files = 0;
+        for path in PATHS {
+            let deadline = Instant::now() + EMPTY_WITHIN;
+            files += empty_dir(Path::new(path), deadline)
+                .and_then(|files| reset_dir(Path::new(path)).map(|()| files))
                 .map_err(|e| format!("cannot empty {path}: {e}"))?;
         }
-        remove_queues(Path::new(QUEUES)).map_err(|e| format!("cannot empty {QUEUES}: {e}"))
+        remove_queues(Path::new(QUEUES)).map_err(|e| format!("cannot empty {QUEUES}: {e}"))?;
+        empty_file(Path::new(TERMINATION_LOG))
+            .map_err(|e| format!("cannot empty {TERMINATION_LOG}: {e}"))?;
+        Ok(files)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.info.browser.size + self.info.tmp.size + self.info.shm.size
     }
 
     /// The largest file that fits in one of the volumes.
     pub fn largest(&self) -> u64 {
-        self.sizes.browser.max(self.sizes.tmp).max(self.sizes.shm)
+        let info = &self.info;
+        info.browser.size.max(info.tmp.size).max(info.shm.size)
     }
 }
 
-/// Whether `path` is a whole tmpfs with a size of its own, by `/proc/self/mountinfo`. The kernel
-/// shows the size there only if somebody set it.
-fn check_mount(mounts: &str, path: &str) -> Result<(), String> {
-    // ID PARENT MAJOR:MINOR ROOT MOUNTPOINT OPTIONS [FIELD...] - TYPE SOURCE SUPEROPTIONS
-    let mount = mounts
-        .lines()
-        .filter_map(|line| line.split_once(" - "))
-        // The last one covers those before.
-        .rfind(|(mount, _)| mount.split(' ').nth(4) == Some(path));
-    let Some((mount, system)) = mount else {
+/// Whether `path` is a whole tmpfs with a size of its own. The kernel shows the size only if somebody
+/// set it. A size of 0 means none.
+fn check_mount(mounts: &[Mount], path: &str) -> Result<(), String> {
+    let Some(mount) = mounts.iter().find(|mount| mount.path == Path::new(path)) else {
         return Err(format!(
             "{path} is not a volume: mount a memory volume (tmpfs) with a size there"
         ));
     };
-    let mut system = system.split(' ');
-    if system.next() != Some("tmpfs") {
+    if mount.kind != "tmpfs" {
         return Err(format!(
             "{path} is not a memory volume: only a tmpfs has a size that a browser cannot pass"
         ));
     }
-    if mount.split(' ').nth(3) != Some("/") {
+    if mount.root != "/" {
         return Err(format!(
             "{path} is a part of a volume: it needs one of its own, without subPath"
         ));
     }
-    if !system
-        .nth(1)
-        .is_some_and(|options| options.split(',').any(|option| option.starts_with("size=")))
-    {
+    let size = mount.options.iter().find_map(|o| o.strip_prefix("size="));
+    if size.is_none_or(|size| size.starts_with('0')) {
         return Err(format!(
             "{path} has no size limit: set `size=` (compose) or `sizeLimit` (Kubernetes)"
         ));
@@ -98,7 +104,8 @@ fn check_mount(mounts: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn size_of(path: &str) -> io::Result<u64> {
+fn volume(path: &str) -> io::Result<Volume> {
+    let device = fs::metadata(path)?.dev();
     let path = std::ffi::CString::new(path)?;
     // SAFETY: a zeroed statvfs is valid, and both pointers outlive the call.
     unsafe {
@@ -106,7 +113,8 @@ fn size_of(path: &str) -> io::Result<u64> {
         if libc::statvfs(path.as_ptr(), &mut stat) != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(stat.f_blocks * stat.f_frsize)
+        let size = stat.f_blocks * stat.f_frsize;
+        Ok(Volume { size, device })
     }
 }
 
@@ -123,10 +131,12 @@ fn lock(path: &str) -> Result<File, String> {
 }
 
 /// Remove everything in `root`, however deep and whatever its modes. Directories inside others are
-/// moved up into `root` first, so depth costs neither stack nor descriptors nor long paths.
-pub fn empty_dir(root: &Path, deadline: Instant) -> io::Result<()> {
+/// moved up into `root` first, so depth costs neither stack nor descriptors nor long paths. Returns how
+/// many files there were.
+pub fn empty_dir(root: &Path, deadline: Instant) -> io::Result<u64> {
     make_usable(root)?;
     let mut moved = 0u64;
+    let mut files = 0u64;
     loop {
         let mut found = false;
         for entry in fs::read_dir(root)? {
@@ -142,6 +152,7 @@ pub fn empty_dir(root: &Path, deadline: Instant) -> io::Result<()> {
                         move_up(&inner, root, &mut moved, deadline)?;
                     } else {
                         fs::remove_file(&inner)?;
+                        files += 1;
                     }
                     in_time(deadline)?;
                 }
@@ -152,11 +163,12 @@ pub fn empty_dir(root: &Path, deadline: Instant) -> io::Result<()> {
                 }
             } else {
                 fs::remove_file(&path)?;
+                files += 1;
             }
             in_time(deadline)?;
         }
         if !found {
-            return Ok(());
+            return Ok(files);
         }
     }
 }
@@ -198,6 +210,40 @@ fn move_up(dir: &Path, root: &Path, moved: &mut u64, deadline: Instant) -> io::R
     }
 }
 
+/// Give a volume's own directory, which stays when all in it is gone, the same mode and times after each
+/// session. Only its owner can have set others.
+fn reset_dir(dir: &Path) -> io::Result<()> {
+    // SAFETY: a plain getter.
+    if fs::symlink_metadata(dir)?.uid() != unsafe { libc::geteuid() } {
+        return Ok(());
+    }
+    fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+    let now = SystemTime::now();
+    File::open(dir)?.set_times(FileTimes::new().set_accessed(now).set_modified(now))
+}
+
+/// Empty a file that everybody may write to, if there is one.
+fn empty_file(path: &Path) -> io::Result<()> {
+    let opened = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    match opened {
+        Ok(_) => Ok(()),
+        // What this user cannot write to has nothing of a session.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Remove this user's message queues. Others belong to other slots.
 fn remove_queues(dir: &Path) -> io::Result<()> {
     let entries = match fs::read_dir(dir) {
@@ -229,6 +275,7 @@ mod tests {
 
     #[test]
     fn only_a_whole_tmpfs_with_a_size_is_a_volume() {
+        let check_mount = |text: &str, path: &str| check_mount(&mounts::parse(text), path);
         let line = |root: &str, system: &str| {
             format!("1 2 0:3 {root} /tmp rw,nosuid master:4 - {system}\n")
         };
@@ -239,6 +286,7 @@ mod tests {
             (good.replace("/tmp", "/tmp2"), "is not a volume"),
             (line("/", "tmpfs tmpfs rw,nr_inodes=5"), "has no size"),
             (line("/", "tmpfs size=5 rw"), "has no size"),
+            (line("/", "tmpfs tmpfs rw,size=0k"), "has no size"),
             (line("/slot-1", "tmpfs tmpfs rw,size=5k"), "is a part of"),
             (
                 line("/", "ext4 /dev/sda1 rw,size=5k"),
@@ -274,7 +322,7 @@ mod tests {
             fs::set_permissions(root.join(locked), Permissions::from_mode(0o0)).unwrap();
         }
         fs::set_permissions(&root, Permissions::from_mode(0o0)).unwrap();
-        empty_dir(&root, soon()).unwrap();
+        assert_eq!(empty_dir(&root, soon()).unwrap(), 5);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         assert_eq!(fs::read_to_string(&outside).unwrap(), "stays");
     }
@@ -292,6 +340,18 @@ mod tests {
         }
         empty_dir(dir.path(), soon()).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_directory_of_a_volume_tells_nothing_of_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = FileTimes::new().set_modified(SystemTime::UNIX_EPOCH);
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+        File::open(dir.path()).unwrap().set_times(old).unwrap();
+        reset_dir(dir.path()).unwrap();
+        let metadata = fs::metadata(dir.path()).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        assert!(metadata.modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
     }
 
     #[test]
