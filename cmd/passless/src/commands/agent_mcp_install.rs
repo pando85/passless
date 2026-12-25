@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use passless_core::agent::AgentConfig;
-use passless_core::agent::config::CdpExposeMode;
 use passless_core::{Error, McpAdapterKind, McpInstallClient, Result};
 
 use crate::agent::mcp_clients::{
@@ -141,8 +140,9 @@ pub fn verify_wrapper(passless: &str) -> Result<()> {
 }
 
 /// The profile an install points the entries at: the requested one, or the only configured
-/// profile that exposes a CDP port. The adapters refuse pipe mode, so a profile that is missing
-/// or in pipe mode is an error here and not a broken entry later.
+/// profile that exposes a CDP port, or when there is none, the only one the daemon can serve
+/// through its relay. A profile that is missing or that no adapter can use is an error here and
+/// not a broken entry later.
 pub fn select_profile(
     config: Option<&AgentConfig>,
     requested: Option<&str>,
@@ -151,48 +151,40 @@ pub fn select_profile(
     let Some(profiles) = profiles.filter(|profiles| !profiles.is_empty()) else {
         return Err(
             "no agent profile is configured (or the configuration cannot be read: see \
-             PASSLESS_CONFIG): define [agents.profiles.<name>] with browser_cdp_expose = \"port\" \
+             PASSLESS_CONFIG): define [agents.profiles.<name>] \
              (docs/agents/quick-start.md) and pass --profile <name>"
                 .to_string(),
         );
     };
     let names = || profiles.keys().cloned().collect::<Vec<_>>().join(", ");
-    let is_port = |name: &str| {
-        profiles
-            .get(name)
-            .is_some_and(|profile| profile.browser_cdp_expose == Some(CdpExposeMode::Port))
-    };
     if let Some(name) = requested {
-        if !profiles.contains_key(name) {
+        let Some(profile) = profiles.get(name) else {
             return Err(format!(
                 "agent profile '{name}' is not configured (configured: {})",
                 names()
             ));
-        }
-        if !is_port(name) {
+        };
+        if !profile.serves_mcp() {
             return Err(format!(
-                "agent profile '{name}' has browser_cdp_expose = \"pipe\" (the default): the MCP \
-                 adapters need a CDP endpoint, which only browser_cdp_expose = \"port\" provides. \
-                 Set it in [agents.profiles.{name}] and restart passless, or pick another profile"
+                "agent profile '{name}' shares one browser among its sessions (browser_scope = \
+                 \"profile\") in pipe mode, where a browser has one CDP client: set browser_scope \
+                 = \"session\" in [agents.profiles.{name}], or browser_cdp_expose = \"port\" for \
+                 agents you trust, and restart passless, or pick another profile"
             ));
         }
         return Ok(name.to_string());
     }
-    let usable: Vec<&String> = profiles.keys().filter(|name| is_port(name)).collect();
+    let usable = config.map(AgentConfig::mcp_profiles).unwrap_or_default();
     match usable.as_slice() {
-        [only] => Ok((*only).clone()),
+        [only] => Ok((*only).to_string()),
         [] => Err(format!(
-            "no configured agent profile uses browser_cdp_expose = \"port\" (configured: {}): \
-             the MCP adapters need it. Set it on one profile and pass --profile <name>",
+            "no configured agent profile has a browser an MCP server can use (configured: {}): \
+             set browser_scope = \"session\" on one and pass --profile <name>",
             names()
         )),
         several => Err(format!(
-            "several agent profiles use browser_cdp_expose = \"port\" ({}): pass --profile <name>",
-            several
-                .iter()
-                .map(|name| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "several agent profiles can be used ({}): pass --profile <name>",
+            several.join(", ")
         )),
     }
 }

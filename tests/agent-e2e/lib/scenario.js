@@ -8,6 +8,8 @@
 //   AGENT_E2E_EXPOSE (`port`, `pipe`, `all`; default port for ci, all for full). A scenario in pipe mode drives its
 //   pages through `passless agent browser-control` (lib/pipe-driver.js), never through a CDP port. The variant name
 //   carries the mode (`chromium/headless/pipe`) whenever the run includes pipe; a port-only run keeps the old names.
+//   `relay: true`: an MCP server drives the browser, in pipe mode through the daemon's relay, so profiles are
+//   `browser_scope = "session"` there.
 //   `pinsExpose: 'pipe'`: the scenario writes its own pipe-mode profiles and runs once per variant whatever the axis says.
 // - `ci: true` marks the CI subset (catalogue "C"). AGENT_E2E_MATRIX=ci runs only those.
 //   AGENT_E2E_FILTER (comma list of ids or numbers, e.g. "E2E-01,6") overrides the CI selection.
@@ -65,7 +67,7 @@ function scenario(meta, body) {
   if (unknown.length) throw new Error(`${meta.id}: unknown exposeModes ${unknown.join(', ')}`);
   const modes = meta.pinsExpose ? [meta.pinsExpose] : (meta.exposeModes || ['port']).filter(m => expose.includes(m));
   const labelled = expose.includes('pipe');
-  for (const variant of matrixVariants.flatMap(v => modes.map(mode => ({ ...v, expose: mode, name: labelled ? `${v.name}/${mode}` : v.name })))) {
+  for (const variant of matrixVariants.flatMap(v => modes.map(mode => ({ ...v, expose: mode, relay: !!meta.relay, name: labelled ? `${v.name}/${mode}` : v.name })))) {
     const name = `${meta.id} ${meta.title} [${variant.name}]`;
     const base = { id: meta.id, title: meta.title, variant: variant.name, expose: variant.expose, ci: !!meta.ci };
     if (variant.skip) {

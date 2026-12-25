@@ -17,6 +17,7 @@ use passless_core::{Error, McpAdapter, McpAdapterKind, McpConfigTarget, OutputFo
 
 use serde::Serialize;
 
+use crate::agent::cdp_relay::is_relay_endpoint;
 use crate::agent::client::{ClientError, PrincipalClient, resolve_runtime_base};
 
 /// How long `--wait` waits for the browser to be intercepting.
@@ -141,8 +142,8 @@ fn ensure(profile: &str, url: Option<&str>, headed: bool) -> Result<BrowserStatu
 
 /// [`ensure`] that keeps asking while the daemon answers `Conflict`: a degraded lease (its worker
 /// is re-attaching) refuses to hand out its endpoint until the worker is back, for up to the
-/// daemon's grace period, then the browser is replaced. `direct_cdp` says that the caller can only
-/// use an endpoint, which a pipe-mode profile refuses before it starts a browser.
+/// daemon's grace period, then the browser is replaced. `direct_cdp` asks for an endpoint, which in
+/// pipe mode is the daemon's relay.
 fn ensure_waiting(
     profile: &str,
     url: Option<&str>,
@@ -230,8 +231,9 @@ fn render_pipe_browser(
     if flags.env {
         return Err(Error::Other(format!(
             "profile '{profile}' uses browser_cdp_expose = \"pipe\": the browser is running, but \
-             it has no CDP endpoint to export. Drive it with `{}`; tools that need an endpoint \
-             (Playwright, chrome-devtools-mcp) need browser_cdp_expose = \"port\"",
+             it has no CDP endpoint to export. Drive it with `{}`, or run an MCP server with \
+             `passless agent mcp`; other tools that need an endpoint need browser_cdp_expose = \
+             \"port\"",
             control_command(profile)
         )));
     }
@@ -503,8 +505,8 @@ pub(super) fn mcp_entry_command(current_exe: std::io::Result<PathBuf>) -> String
         .unwrap_or_else(|| "passless".to_string())
 }
 
-/// The entry `--print-config` prints needs a profile the adapters accept: they refuse pipe mode
-/// (there is no CDP endpoint to attach to), as `agent mcp install` does. A profile that cannot be
+/// The entry `--print-config` prints needs a profile the adapters accept, as `agent mcp install`
+/// does: not one whose sessions share a pipe-mode browser. A profile that cannot be
 /// found (no configuration on this machine) is only a warning: the entry may be for another host.
 fn print_config_profile_check(
     config: Option<&passless_core::agent::AgentConfig>,
@@ -716,11 +718,15 @@ pub fn dispatch_mcp(
     }
 }
 
-/// `npx chrome-devtools-mcp --browserUrl <endpoint>`. The browser is ensured before the server
+/// `npx chrome-devtools-mcp --browserUrl <endpoint>`, or `--wsEndpoint <endpoint>` for the relay of a
+/// pipe-mode browser, which has no `/json/version`. The browser is ensured before the server
 /// starts: puppeteer fetches `<browserUrl>/json/version` at the root of the URL and cannot send
 /// the bootstrap's bearer header (or keep a token in the URL path), so the lazy, authenticated
 /// discovery endpoint `agent mcp playwright` uses is not possible here, and an unauthenticated
 /// one would let any local process start the browser.
+///
+/// The server takes the relay's endpoint only as an argument, where every local user can read its
+/// secret path: that is why the relay also checks which process connects.
 fn run_chrome_devtools(
     profile: &str,
     url: Option<&str>,
@@ -736,9 +742,14 @@ fn run_chrome_devtools(
         .cdp_endpoint
         .as_deref()
         .ok_or_else(|| Error::Other("the agent returned no CDP endpoint".into()))?;
+    let relayed = is_relay_endpoint(ws);
     let endpoint = http_endpoint(ws)
         .ok_or_else(|| Error::Other("the agent returned a non-loopback CDP endpoint".into()))?;
-    let args = chrome_devtools_args(&endpoint, extra);
+    let args = if relayed {
+        chrome_devtools_args("--wsEndpoint", ws, extra)
+    } else {
+        chrome_devtools_args("--browserUrl", &endpoint, extra)
+    };
     let command = npx_command(npx, package.unwrap_or(CHROME_DEVTOOLS_PACKAGE), &args);
     let mut child = Command::new(&command[0]);
     child.args(&command[1..]);
@@ -754,20 +765,25 @@ fn run_chrome_devtools(
         "chrome-devtools-mcp",
         &command[0],
         &mut || {
-            let Some(addr) = addr else { return true };
-            misses = if endpoint_alive(&addr) { 0 } else { misses + 1 };
+            // The relay has one client and logs a connection that is none: ask the daemon.
+            let alive = if relayed {
+                browser_running(profile)
+            } else {
+                addr.is_none_or(|addr| endpoint_alive(&addr))
+            };
+            misses = if alive { 0 } else { misses + 1 };
             misses < 2
         },
         None,
     )
 }
 
-/// `--browserUrl <endpoint>`, telemetry off (Google collects usage statistics by default; an
+/// `<flag> <endpoint>`, telemetry off (Google collects usage statistics by default; an
 /// MCP server started on a principal's behalf should not report), then the user's arguments,
 /// which can still override it.
-fn chrome_devtools_args(endpoint: &str, extra: &[String]) -> Vec<String> {
+fn chrome_devtools_args(flag: &str, endpoint: &str, extra: &[String]) -> Vec<String> {
     let mut args = vec![
-        "--browserUrl".to_string(),
+        flag.to_string(),
         endpoint.to_string(),
         "--no-usage-statistics".to_string(),
     ];
@@ -782,6 +798,15 @@ fn endpoint_addr(endpoint: &str) -> Option<std::net::SocketAddr> {
         .to_socket_addrs()
         .ok()?
         .next()
+}
+
+/// Whether the daemon still has a browser for this session.
+fn browser_running(profile: &str) -> bool {
+    principal_client(profile)
+        .and_then(|mut client| client.request(PrincipalRequest::BrowserStatus))
+        .is_ok_and(
+            |response| matches!(response, PrincipalResponse::BrowserStatus(status) if status.running),
+        )
 }
 
 /// Whether something still accepts connections at the browser's debugging port.
@@ -1000,7 +1025,7 @@ mod tests {
     #[test]
     fn chrome_devtools_runs_with_telemetry_off_and_user_arguments_last() {
         assert_eq!(
-            chrome_devtools_args("http://127.0.0.1:9", &["--slim".into()]),
+            chrome_devtools_args("--browserUrl", "http://127.0.0.1:9", &["--slim".into()]),
             [
                 "--browserUrl",
                 "http://127.0.0.1:9",
@@ -1150,21 +1175,24 @@ mod tests {
 
     /// The printed entry names this executable by its absolute, canonical path.
     #[test]
-    fn print_config_refuses_a_pipe_mode_profile_and_only_warns_about_an_unknown_one() {
+    fn print_config_refuses_a_shared_pipe_mode_browser_and_only_warns_about_an_unknown_one() {
         let config: passless_core::agent::AgentConfig = toml::from_str(
             "enabled = true\n[profiles.port]\nmode = \"same-user\"\nprincipal_user = \"a\"\n\
              browser_cdp_expose = \"port\"\n[profiles.pipe]\nmode = \"same-user\"\n\
-             principal_user = \"a\"\n",
+             principal_user = \"a\"\n[profiles.shared]\nmode = \"same-user\"\n\
+             principal_user = \"a\"\nbrowser_scope = \"profile\"\n",
         )
         .unwrap();
-        assert_eq!(
-            print_config_profile_check(Some(&config), "port").unwrap(),
-            None
-        );
-        let err = print_config_profile_check(Some(&config), "pipe")
+        for profile in ["port", "pipe"] {
+            assert_eq!(
+                print_config_profile_check(Some(&config), profile).unwrap(),
+                None
+            );
+        }
+        let err = print_config_profile_check(Some(&config), "shared")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("browser_cdp_expose = \"pipe\""), "{err}");
+        assert!(err.contains("browser_scope = \"profile\""), "{err}");
         // Not configured here (or no configuration at all): the entry may be for another host.
         assert!(
             print_config_profile_check(Some(&config), "nope")

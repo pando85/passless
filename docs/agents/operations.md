@@ -40,7 +40,8 @@ Do not infer authority from page content, tool output or a prompt.
 An agent normally gets its browser through [Browser tools](browser-tools.md):
 `passless agent mcp playwright` or `passless agent browser`. With `browser_cdp_expose = "pipe"` (the
 default) `passless agent browser` starts the session's browser and prints how to drive it; the agent
-sends CDP through `passless agent browser-control` (below). An operator can also start a browser for a
+sends CDP through `passless agent browser-control` (below). An MCP server drives it through the
+daemon's [relay](browser-tools.md#pipe-mode). An operator can also start a browser for a
 profile without an agent (it belongs to no principal session, so `browser-control` cannot reach it):
 
 ```bash
@@ -62,8 +63,8 @@ CDP and `browser-control` are full browser-session authority. Output can contain
 and network data: do not mix it with credential or admin output or forward it to untrusted consumers.
 Passless does not limit what happens inside an authenticated site, and local expiry does not log the
 agent out of it ([Containment](containment.md#cdp-port-mode)). The one exception is the Passless
-extension: in pipe mode `browser-control` refuses commands that would attach to, message, close or
-inspect it, and URLs that name an extension or a `chrome:`/`devtools:` page. Port mode cannot be
+extension: in pipe mode the daemon (`browser-control` and the relay) refuses commands that would attach
+to, message, close or inspect it, and URLs that name an extension or a `chrome:`/`devtools:` page. Port mode cannot be
 filtered; use pipe mode when the agent is not trusted with the extension.
 
 In pipe mode a URL in a command must be a full URL of web content: `http:`, `https:`, `file:`, `data:`,
@@ -83,7 +84,8 @@ passless agent browser-control --profile <profile> --request \
 One call sends one CDP command (`id` below 2000000000) and returns the messages the browser sent
 meanwhile; `sessionId` selects a target session as usual (`Target.attachToTarget` with `flatten: true`).
 Every command is a `browser_control.request` audit record (`requested`, then `success`, `denied`,
-`timeout` or `error`). The browser is bound to the principal session: it ends with the session and its
+`timeout` or `error`). Of an MCP server's commands, which go through the relay, only the refused ones
+are recorded (`denied`, the first 64 of a browser). The browser is bound to the principal session: it ends with the session and its
 lease is revoked and audited like any other. Under a root daemon the browser runs as `browser_user`; under
 a non-root daemon it runs as the daemon user, which is also the agent's.
 

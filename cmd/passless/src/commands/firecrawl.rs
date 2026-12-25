@@ -6,20 +6,24 @@
 //! text: no cookie appears in a result, an error or a log. Only `https` pages of the listed sites,
 //! at which the profile may sign in, can be read.
 //!
-//! The tool exists where the wrapper already holds the browser's CDP endpoint (port mode), so it
-//! gives the process that runs it no new authority. Behind the MCP gateway the agent has no CDP,
-//! and this is the only thing it can do with a session.
+//! A port-mode browser is asked over a CDP connection of the wrapper's own, next to the MCP
+//! server's; a pipe-mode browser has one client, so there the daemon asks and answers the wrapper
+//! (`PrincipalRequest::BrowserCookies`). Either way the wrapper holds the browser's CDP endpoint
+//! already, so the tool gives the process that runs it no new authority. Behind the MCP gateway the
+//! agent has no CDP, and this is the only thing it can do with a session.
 
 use super::mcp_relay::ScrapeTool;
 use super::playwright_mcp::load_agent_config;
 
-use std::collections::HashSet;
+use crate::agent::cdp_relay::is_relay_endpoint;
+use crate::agent::cookies::{authorize, browser_cookies, page_with_session};
+
 use std::net::TcpStream;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use passless_core::agent::config::{AgentConfig, FirecrawlConfig, RuleAction};
-use passless_core::agent::rule_for_host;
+use passless_core::agent::BrowserCookie;
+use passless_core::agent::config::FirecrawlConfig;
 
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket};
@@ -88,18 +92,7 @@ fn parse_arguments(arguments: &Value) -> Result<ScrapeCall, String> {
         .get("url")
         .and_then(Value::as_str)
         .ok_or("url is required: the https URL of the page")?;
-    let mut url = Url::parse(raw).map_err(|_| "url is not a valid URL")?;
-    if url.scheme() != "https" {
-        return Err("url must start with https://".to_string());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("url must not contain a user name or password".to_string());
-    }
-    let host = match url.host() {
-        Some(Host::Domain(name)) => name.to_ascii_lowercase(),
-        _ => return Err("url must name a site by its domain".to_string()),
-    };
-    url.set_fragment(None);
+    let (url, host) = page_with_session(raw)?;
     let only_main_content = match object.get("only_main_content") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(value)) => *value,
@@ -110,35 +103,6 @@ fn parse_arguments(arguments: &Value) -> Result<ScrapeCall, String> {
         host,
         only_main_content,
     })
-}
-
-/// Whether `profile` may have pages of `host` read with its session.
-fn authorize<'a>(
-    config: &'a AgentConfig,
-    profile: &str,
-    host: &str,
-) -> Result<&'a FirecrawlConfig, String> {
-    let firecrawl = config
-        .firecrawl
-        .as_ref()
-        .ok_or("Firecrawl is not configured any more ([agents.firecrawl])")?;
-    if !firecrawl.covers(host) {
-        return Err(format!(
-            "{host} is not in the operator's list of sites whose session may be sent to \
-             Firecrawl. Read the page with the browser tools, or ask the operator to add the site \
-             to `sites` in [agents.firecrawl]."
-        ));
-    }
-    let may_sign_in = config
-        .get_profile(profile)
-        .and_then(|profile| rule_for_host(&profile.rules, host))
-        .is_some_and(|rule| rule.authenticate != RuleAction::Deny);
-    if !may_sign_in {
-        return Err(format!(
-            "the profile's rules do not let it sign in at {host}, so its session cannot be used"
-        ));
-    }
-    Ok(firecrawl)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -152,6 +116,24 @@ struct Cookies {
 }
 
 impl Cookies {
+    fn new(cookies: Vec<BrowserCookie>) -> Self {
+        let mut header = Zeroizing::new(String::new());
+        let mut values = Vec::new();
+        for BrowserCookie { name, value } in cookies {
+            let value = Zeroizing::new(value);
+            if !header.is_empty() {
+                header.push_str("; ");
+            }
+            if !name.is_empty() {
+                header.push_str(&name);
+                header.push('=');
+            }
+            header.push_str(&value);
+            values.push(value);
+        }
+        Self { header, values }
+    }
+
     /// `text` without any cookie value.
     fn redact(&self, text: &str) -> String {
         self.values
@@ -161,85 +143,6 @@ impl Cookies {
                 text.replace(value.as_str(), "[redacted]")
             })
     }
-}
-
-/// RFC 6265 section 5.1.3. Chromium writes a leading dot for a cookie that covers subdomains.
-fn domain_matches(cookie_domain: &str, host: &str) -> bool {
-    match cookie_domain.strip_prefix('.') {
-        Some(domain) => {
-            host == domain
-                || host
-                    .strip_suffix(domain)
-                    .is_some_and(|rest| rest.ends_with('.'))
-        }
-        None => host == cookie_domain,
-    }
-}
-
-/// RFC 6265 section 5.1.4.
-fn path_matches(cookie_path: &str, path: &str) -> bool {
-    path == cookie_path
-        || path
-            .strip_prefix(cookie_path)
-            .is_some_and(|rest| cookie_path.ends_with('/') || rest.starts_with('/'))
-}
-
-/// The cookies among `all` (CDP `Network.Cookie` objects) the browser would send to `url` as a
-/// top-level navigation; `None` when there are none. Partitioned cookies belong to an embedded
-/// use of the site and are left out.
-fn cookies_for(all: &[Value], url: &Url) -> Option<Cookies> {
-    let host = url.host_str()?.to_ascii_lowercase();
-    let text = |cookie: &Value, field: &str| {
-        cookie
-            .get(field)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    let mut matching: Vec<(_, String, Zeroizing<String>)> = all
-        .iter()
-        .filter(|cookie| cookie.get("partitionKey").is_none_or(Value::is_null))
-        .filter(|cookie| domain_matches(&text(cookie, "domain").to_ascii_lowercase(), &host))
-        .filter(|cookie| path_matches(&text(cookie, "path"), url.path()))
-        .map(|cookie| {
-            let domain = text(cookie, "domain");
-            let own = domain.trim_start_matches('.').len();
-            (
-                (text(cookie, "path").len(), own, !domain.starts_with('.')),
-                text(cookie, "name"),
-                Zeroizing::new(text(cookie, "value")),
-            )
-        })
-        .filter(|(_, name, value)| {
-            !name.contains(|c: char| c.is_control() || c == ';')
-                && !value.contains(|c: char| c.is_control() || c == ';')
-        })
-        .collect();
-    if matching.is_empty() {
-        return None;
-    }
-    // Longer paths first, as a browser sends them. For equal ones it goes by age, which CDP does not
-    // tell: the host's own cookie comes before one of a parent domain.
-    matching.sort_by_key(|(specific, _, _)| std::cmp::Reverse(*specific));
-    // Firecrawl puts them in a browser again, all with the same path: of two with one name it would
-    // keep the last, and sites read the first.
-    let mut names = HashSet::new();
-    matching.retain(|(_, name, _)| names.insert(name.clone()));
-    let mut header = Zeroizing::new(String::new());
-    for (_, name, value) in &matching {
-        if !header.is_empty() {
-            header.push_str("; ");
-        }
-        if !name.is_empty() {
-            header.push_str(name);
-            header.push('=');
-        }
-        header.push_str(value);
-    }
-    Some(Cookies {
-        header,
-        values: matching.into_iter().map(|(_, _, value)| value).collect(),
-    })
 }
 
 /// A CDP connection of the wrapper's own, next to the MCP server's.
@@ -294,63 +197,6 @@ impl Cdp {
         }
         Err(failed())
     }
-}
-
-/// The browser contexts in the order their cookies are tried: those with a page open on `host`,
-/// then the others, the default context (`None`) last.
-fn contexts_to_try(targets: &Value, contexts: &Value, host: &str) -> Vec<Option<String>> {
-    let known: Vec<String> = contexts["browserContextIds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|id| id.as_str().map(str::to_string))
-        .collect();
-    let on_host = targets["targetInfos"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|target| target["type"] == "page")
-        .filter(|target| {
-            target["url"]
-                .as_str()
-                .and_then(|url| Url::parse(url).ok())
-                .is_some_and(|url| url.host_str() == Some(host))
-        })
-        .map(|target| {
-            target["browserContextId"]
-                .as_str()
-                .filter(|id| known.iter().any(|known| known == id))
-                .map(str::to_string)
-        });
-    let mut order: Vec<Option<String>> = Vec::new();
-    for context in on_host.chain(known.iter().cloned().map(Some)).chain([None]) {
-        if !order.contains(&context) {
-            order.push(context);
-        }
-    }
-    order
-}
-
-/// The managed browser's cookies for `url`, from one browser context.
-fn browser_cookies(endpoint: &str, url: &Url, host: &str) -> Result<Option<Cookies>, String> {
-    let mut cdp = Cdp::connect(endpoint)?;
-    let contexts = cdp.call("Target.getBrowserContexts", json!({}))?;
-    let targets = cdp.call("Target.getTargets", json!({}))?;
-    for context in contexts_to_try(&targets, &contexts, host) {
-        let params = match context {
-            Some(id) => json!({ "browserContextId": id }),
-            None => json!({}),
-        };
-        // A context may close meanwhile.
-        let Ok(reply) = cdp.call("Storage.getCookies", params) else {
-            continue;
-        };
-        let all = reply["cookies"].as_array().map_or(&[][..], Vec::as_slice);
-        if let Some(cookies) = cookies_for(all, url) {
-            return Ok(Some(cookies));
-        }
-    }
-    Ok(None)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -480,25 +326,41 @@ fn render(call: &ScrapeCall, status: u16, answer: &Value) -> Result<String, Stri
     Ok(out)
 }
 
+/// The managed browser of the wrapper's principal session.
+pub trait SignedInBrowser: Send + Sync {
+    /// Its CDP endpoint, starting the browser if needed.
+    fn endpoint(&self) -> Result<String, String>;
+    /// The cookies it would send to `url`, asked by the daemon.
+    fn cookies(&self, url: &str) -> Result<Vec<BrowserCookie>, String>;
+}
+
 /// [`ScrapeTool`] over a managed browser.
 pub struct SignedInScrape {
     profile: String,
-    /// The browser's CDP endpoint, starting the browser if needed.
-    endpoint: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
+    browser: Box<dyn SignedInBrowser>,
 }
 
 impl SignedInScrape {
     /// The tool, when `[agents.firecrawl]` is configured. The section is read again on every call,
     /// so a change of `sites` needs no restart of the MCP server.
-    pub fn configured(
-        profile: &str,
-        endpoint: impl Fn() -> Result<String, String> + Send + Sync + 'static,
-    ) -> Option<Self> {
+    pub fn configured(profile: &str, browser: impl SignedInBrowser + 'static) -> Option<Self> {
         load_agent_config()?.firecrawl?;
         Some(Self {
             profile: profile.to_string(),
-            endpoint: Box::new(endpoint),
+            browser: Box::new(browser),
         })
+    }
+
+    fn cookies(&self, call: &ScrapeCall) -> Result<Cookies, String> {
+        let endpoint = self.browser.endpoint()?;
+        let cookies = if is_relay_endpoint(&endpoint) {
+            self.browser.cookies(call.url.as_str())?
+        } else {
+            let mut cdp = Cdp::connect(&endpoint)?;
+            let mut ask = |method: &'static str, params| cdp.call(method, params);
+            browser_cookies(&mut ask, &call.url, &call.host)?
+        };
+        Ok(Cookies::new(cookies))
     }
 }
 
@@ -508,14 +370,14 @@ impl ScrapeTool for SignedInScrape {
         let config = load_agent_config().ok_or("the passless configuration cannot be read")?;
         let firecrawl = authorize(&config, &self.profile, &call.host)?;
         firecrawl.validate().map_err(|e| e.to_string())?;
-        let endpoint = (self.endpoint)()?;
         let host = &call.host;
-        let cookies = browser_cookies(&endpoint, &call.url, host)?.ok_or_else(|| {
-            format!(
+        let cookies = self.cookies(&call)?;
+        if cookies.values.is_empty() {
+            return Err(format!(
                 "this browser has no session at {host}. Navigate there and sign in with its \
                  passkey sign-in first, then call this tool again."
-            )
-        })?;
+            ));
+        }
         if cookies.header.len() > MAX_COOKIE_HEADER_BYTES {
             return Err(format!(
                 "{host} keeps too many cookies to pass on; read the page with the browser tools"
@@ -542,14 +404,6 @@ mod tests {
         parse_arguments(&json!({ "url": url })).unwrap()
     }
 
-    fn cookie(name: &str, value: &str, domain: &str, path: &str) -> Value {
-        json!({ "name": name, "value": value, "domain": domain, "path": path })
-    }
-
-    fn header(all: &[Value], url: &str) -> Option<String> {
-        cookies_for(all, &Url::parse(url).unwrap()).map(|cookies| cookies.header.to_string())
-    }
-
     #[test]
     fn arguments_name_an_https_page_of_a_domain() {
         let ok = call("https://App.Example.com/a?b=c#frag");
@@ -573,125 +427,20 @@ mod tests {
     }
 
     #[test]
-    fn of_two_cookies_with_one_name_the_most_specific_is_sent() {
-        let all = [
-            cookie("sid", "parent", ".example.com", "/"),
-            cookie("other", "x", "app.example.com", "/"),
-            cookie("sid", "page", "app.example.com", "/admin"),
-        ];
-        assert_eq!(
-            header(&all, "https://app.example.com/admin/users").as_deref(),
-            Some("sid=page; other=x")
-        );
-    }
-
-    #[test]
-    fn with_equal_paths_the_hosts_own_cookie_wins_in_any_order() {
-        let mut all = [
-            cookie("sid", "parent", ".example.com", "/"),
-            cookie("sid", "subdomains", ".app.example.com", "/"),
-            cookie("sid", "own", "app.example.com", "/"),
-        ];
-        for _ in 0..all.len() {
-            all.rotate_left(1);
-            assert_eq!(
-                header(&all, "https://app.example.com/").as_deref(),
-                Some("sid=own")
-            );
-        }
-        assert_eq!(
-            header(&all[..], "https://www.app.example.com/").as_deref(),
-            Some("sid=subdomains")
-        );
-    }
-
-    #[test]
-    fn a_site_needs_the_list_and_a_rule() {
-        let config: AgentConfig = toml::from_str(
-            r#"
-            [firecrawl]
-            url = "http://firecrawl:3002"
-            sites = ["example.com", "denied.example", "unruled.example"]
-            [profiles.p]
-            mode = "same-user"
-            principal_user = "u"
-            max_session_ttl = 60
-            max_operations = 1
-            [[profiles.p.rules]]
-            rp_id = "example.com"
-            authenticate = "allow"
-            [[profiles.p.rules]]
-            rp_id = "denied.example"
-            [[profiles.p.rules]]
-            rp_id = "unlisted.example"
-            authenticate = "allow"
-            "#,
-        )
-        .unwrap();
-        assert!(authorize(&config, "p", "example.com").is_ok());
-        assert!(authorize(&config, "p", "app.example.com").is_ok());
-        for host in [
-            "denied.example",
-            "unruled.example",
-            "unlisted.example",
-            "notexample.com",
-            "example.com.evil.test",
-        ] {
-            assert!(authorize(&config, "p", host).is_err(), "allowed {host}");
-        }
-        assert!(authorize(&config, "other", "example.com").is_err());
-    }
-
-    #[test]
-    fn only_the_cookies_the_browser_would_send_are_taken() {
-        let all = [
-            cookie("host", "1", "app.example.com", "/"),
-            cookie("parent", "2", ".example.com", "/"),
-            cookie("deep", "3", "app.example.com", "/a/b"),
-            cookie("sibling", "x", "www.example.com", "/"),
-            cookie("hostonly", "x", "example.com", "/"),
-            cookie("lookalike", "x", ".ample.com", "/"),
-            cookie("path", "x", "app.example.com", "/admin"),
-            json!({ "name": "part", "value": "x", "domain": "app.example.com", "path": "/",
-                    "partitionKey": { "topLevelSite": "https://other.test" } }),
-            cookie("inject", "x\r\nHost: evil", "app.example.com", "/"),
-        ];
-        assert_eq!(
-            header(&all, "https://app.example.com/a/b/c").as_deref(),
-            Some("deep=3; host=1; parent=2")
-        );
-        assert_eq!(
-            header(&all, "https://app.example.com/a/bc").as_deref(),
-            Some("host=1; parent=2")
-        );
-        assert_eq!(header(&all, "https://evil.test/"), None);
-    }
-
-    #[test]
-    fn the_context_with_the_site_open_comes_first() {
-        let targets = json!({ "targetInfos": [
-            { "type": "page", "url": "https://other.test/", "browserContextId": "A" },
-            { "type": "page", "url": "https://example.com/x", "browserContextId": "B" },
-            { "type": "page", "url": "https://example.com/y", "browserContextId": "default-id" },
-        ]});
-        let contexts = json!({ "browserContextIds": ["A", "B"] });
-        assert_eq!(
-            contexts_to_try(&targets, &contexts, "example.com"),
-            [Some("B".to_string()), None, Some("A".to_string())]
-        );
-        assert_eq!(
-            contexts_to_try(&json!({}), &json!({}), "example.com"),
-            [None]
-        );
-    }
-
-    #[test]
     fn results_are_readable_and_never_show_a_cookie() {
         let call = call("https://example.com/private");
-        let all = [cookie("sid", "secret-session", "example.com", "/")];
-        let cookies = cookies_for(&all, &call.url).unwrap();
+        let cookies = Cookies::new(vec![
+            BrowserCookie {
+                name: "sid".to_string(),
+                value: "secret-session".to_string(),
+            },
+            BrowserCookie {
+                name: String::new(),
+                value: "nameless".to_string(),
+            },
+        ]);
         let body: Value = serde_json::from_str(&request_body(&call, &cookies, 60)).unwrap();
-        assert_eq!(body["headers"]["Cookie"], "sid=secret-session");
+        assert_eq!(body["headers"]["Cookie"], "sid=secret-session; nameless");
         assert_eq!(body["zeroDataRetention"], true);
         assert_eq!(body["timeout"], 60_000);
 

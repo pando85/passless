@@ -25,8 +25,7 @@ async function assertUnknownSession(client, what) {
 // session ends (the daemon no longer lists it), and the daemon closes its browser and audits the lease's end
 // (`browser_lease.revoke` reason `principal_exit`, then `browser_lease.cleanup`). The gateway audits `session_end` with outcome
 // `deleted`, and the session ID is dead afterwards (404).
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-71', title: 'raa-gateway: DELETE /mcp ends the wrapper, the principal session and its browser', ci: true, timeoutMs: 180000 }, async ctx => {
+scenario({ id: 'E2E-71', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: DELETE /mcp ends the wrapper, the principal session and its browser', ci: true, timeoutMs: 180000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const gw = await stack.gateway({ tokens: [{ id: 'agent1', profile: 'remote' }] });
   const client = await openWithBrowser(gw, gw.tokens.agent1, stack.rp.a);

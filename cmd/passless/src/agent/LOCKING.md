@@ -178,6 +178,9 @@ most 40 s, then it is answered `busy`.
 5. The commit runs under 5 and 10 in `while_wanted`: the grant (70), the sign context (50), a look
    at the lease (30) and the bookkeeping (35), one at a time. Nothing in it waits.
 6. The start URL is opened with nothing held, and the launch is checked once more.
+7. For an MCP server in pipe mode the CDP relay is started under 5 and 10 in `while_wanted`, with the
+   manager (30), also for the browser of step 2. The relay belongs to the lease, so whoever ends the
+   session ends it with the browser. The start waits for nothing.
 
 Whoever ends the session takes it out of the slot (5) first. Then, under `lifecycle_lock` (10), it
 cancels the launches of the session and takes its browsers out of the bookkeeping
@@ -319,6 +322,16 @@ happens under the lifecycle lock (10), and the order of the table above is uncha
   (`cdp_begin`), and so are the extension filter's own `Target.getTargetInfo` lookups and detaches
   (`cdp_filter.rs`; `cdp_begin`, `cdp_step`). The waits for the lookups' answers and for the
   request's hold no lock. The filter is plain state on the lease and takes no lock.
+- A relayed browser (`cdp_relay.rs`) is served by a thread of its own, which owns the CDP pipes and
+  the filter and takes no lock of this table but the audit gate's, for a refused request (rule 5).
+  The manager talks to it through atomics, an eventfd and a mutex for its deadline, under which nothing
+  else happens, and never waits for it. `cut_off` ends it before a record is written, and with nothing
+  held it waits up to 200 ms for that (`wait_for_relays`). `BrowserCookies` (`handle_browser_cookies`)
+  takes `agent_config`, `active_browser` and `browser_manager` one after the other, then
+  `browser_manager` once more to see whether the interception is attached, and waits for the browser's
+  answer (at most `COOKIES_TIMEOUT`, 5 s) holding nothing. Then it looks whether the session is still
+  live (5) and takes the audit gate (90), one at a time, also for a refusal, and answers with cookies
+  only after `browser_cookies.read` is written.
 - The human CTAP path holds the operation lock across a whole CTAP command, including its
   user-presence prompt. Agent ceremonies of same-user profiles queue behind it (rule 4 keeps the
   reverse from happening).

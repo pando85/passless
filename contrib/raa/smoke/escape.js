@@ -11,6 +11,7 @@
 // RAA_URL        gateway MCP endpoint
 // RAA_TOKEN      bearer token (its server: playwright or chrome-devtools)
 // RAA_CONTAINER  the RAA container, to find the browser's CDP port (docker exec ... /proc/net/tcp)
+// RAA_CDP_EXPOSE port (default) or pipe: the profile's browser_cdp_expose
 // RP_ORIGIN      an allowed page, opened first so that the browser runs
 
 const { execFileSync } = require('node:child_process');
@@ -90,7 +91,12 @@ async function main() {
   check(/RAA smoke relying party/.test(await snapshot()), `${RP_ORIGIN}/login loads`);
 
   const ports = loopbackPorts();
-  check(ports.length > 0, `the browser listens on 127.0.0.1 in the container (ports ${ports.join(', ')})`);
+  const pipe = process.env.RAA_CDP_EXPOSE === 'pipe';
+  check(ports.length > 0, `${pipe ? 'the CDP relay' : 'the browser'} listens on 127.0.0.1 in the container (ports ${ports.join(', ')})`);
+  const processes = execFileSync('docker', ['exec', CONTAINER, 'sh', '-c', "cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' ' || true"], { encoding: 'utf8' });
+  const option = pipe ? '--remote-debugging-pipe' : '--remote-debugging-port';
+  const other = pipe ? '--remote-debugging-port' : '--remote-debugging-pipe';
+  check(processes.includes(option) && !processes.includes(other), `the browser runs with ${option} only`);
 
   // [url, what its content would show if it loaded]
   const cdp = /webSocketDebuggerUrl|devtoolsFrontendUrl|Protocol-Version|"Browser"|WebKit-Version/;

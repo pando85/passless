@@ -29,6 +29,7 @@ use serde_json;
 use super::cdp_filter::{
     ExtensionCdpFilter, Inbound, LookedUp, NO_TARGET, RequestVerdict, TARGET_DENIED,
 };
+use super::cdp_relay::{BrowserPipes, CdpRelay, DaemonChannel, EndingRelay, RelayOptions};
 use super::containment::{ContainmentPlan, ContainmentPolicy, refuse_if_hidraw_accessible};
 use super::launched::{LAUNCHED, Launched, is_running};
 use super::launcher::{
@@ -697,6 +698,8 @@ pub enum CdpError {
     /// Another `browser-control` call of this lease is still waiting for its answer. The pipe is
     /// one stream: two calls would take each other's responses.
     Busy,
+    /// The browser is served to an MCP server through the relay, which owns the pipe.
+    Relayed,
 }
 
 impl fmt::Display for CdpError {
@@ -720,6 +723,11 @@ impl fmt::Display for CdpError {
             Self::Busy => write!(
                 f,
                 "another browser-control call of this browser is still running"
+            ),
+            Self::Relayed => write!(
+                f,
+                "this browser is driven by an MCP server (Playwright MCP or chrome-devtools-mcp); \
+                 use its tools"
             ),
         }
     }
@@ -866,7 +874,7 @@ impl BrowserLease {
 
     /// Cut the browser off and ask it to end, without waiting: [`stop_browsers`] does that.
     pub fn ask_to_end(&mut self) {
-        self.cdp = None;
+        self.close_cdp();
         if !std::mem::replace(&mut self.asked_to_end, true)
             && let Some(pid) = self.child.as_ref().map(Child::id)
             && child_state(pid) != ChildState::Gone
@@ -874,6 +882,11 @@ impl BrowserLease {
             // The browser leads its own process group.
             signal_process_group(pid, libc::SIGTERM);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pretend_asked_to_end(&mut self) {
+        self.asked_to_end = true;
     }
 
     /// Whether the lease may be used at `now`. One whose time is over is closed by the runtime loop,
@@ -888,6 +901,30 @@ impl BrowserLease {
 pub struct StopTimeouts {
     pub sigterm: Duration,
     pub sigkill: Duration,
+}
+
+/// How long [`wait_for_relays`] waits for all of them.
+const RELAYS_END: Duration = Duration::from_millis(200);
+
+/// Wait until no client of a relay reaches a browser of `leases` any more. A browser whose relay
+/// does not end at once, because it is busy with a large message, is killed.
+pub fn wait_for_relays<'a>(leases: impl IntoIterator<Item = &'a mut BrowserLease>) {
+    let until = Instant::now() + RELAYS_END;
+    for lease in leases {
+        let Some(relay) = lease.ending_relay.take() else {
+            continue;
+        };
+        if !relay.wait(until)
+            && let Some(pid) = lease.child.as_ref().map(Child::id)
+            && child_state(pid) != ChildState::Gone
+        {
+            log::warn!(
+                "browser lease {}: its CDP relay is busy, killing the browser",
+                lease.id
+            );
+            kill_with_descendants(pid);
+        }
+    }
 }
 
 /// Ends the browsers of `leases`, all at once: SIGTERM, then SIGKILL for those that still run after
@@ -1072,6 +1109,11 @@ pub struct BrowserLease {
     cdp_busy: bool,
     /// Keeps the agent's pipe-mode CDP traffic away from the Passless extension (review M3).
     cdp_filter: ExtensionCdpFilter,
+    /// Serves the browser to an MCP server (`cdp_relay.rs`). It owns the pipes, so `cdp` is `None`
+    /// while there is one, and it ends with the lease's browser.
+    relay: Option<CdpRelay>,
+    /// The relay after [`Self::close_cdp`], for [`wait_for_relays`].
+    ending_relay: Option<EndingRelay>,
     pub child_reaped: bool,
     pub cdp_endpoint: Option<String>,
     pub start_url: Option<String>,
@@ -1083,6 +1125,16 @@ pub struct BrowserLease {
     /// The external principal of the principal session that launched the lease: every
     /// `browser_lease.*` record of the lease carries it (audit schema 7).
     external_principal: Option<ExternalPrincipal>,
+}
+
+impl BrowserLease {
+    /// Close the browser's pipes, or end the relay that owns them.
+    pub(super) fn close_cdp(&mut self) {
+        self.cdp = None;
+        if let Some(relay) = self.relay.take() {
+            self.ending_relay = Some(relay.end());
+        }
+    }
 }
 
 /// What the manager tracks about a lease's WebAuthn interception (plan D6 layer 1). The readiness
@@ -1777,6 +1829,8 @@ impl BrowserLauncher {
             cdp_skipping: false,
             cdp_busy: false,
             cdp_filter: ExtensionCdpFilter::new(AGENT_EXTENSION_ID),
+            relay: None,
+            ending_relay: None,
             child_reaped: false,
             cdp_endpoint: cdp_endpoint_url,
             start_url: if agent_endpoint.is_some() {
@@ -1944,6 +1998,9 @@ impl BrowserProcessManager {
         let session_ttl = clamp_ttl(clamped_session_ttl);
         entry.state = LeaseState::Active;
         entry.ttl_deadline = now + session_ttl;
+        if let Some(relay) = &entry.relay {
+            relay.set_deadline(entry.ttl_deadline);
+        }
 
         Ok(LeaseState::Active)
     }
@@ -2053,13 +2110,114 @@ impl BrowserProcessManager {
         self.leases.get(lease_id).map(|l| l.cdp_endpoint.clone())
     }
 
+    /// Whether the daemon holds the lease's CDP pipes, itself or through its relay.
     pub fn lease_has_cdp_pipes(&self, lease_id: &BrowserLeaseId) -> Option<bool> {
-        self.leases.get(lease_id).map(|l| l.cdp.is_some())
+        self.leases
+            .get(lease_id)
+            .map(|l| l.cdp.is_some() || l.relay.as_ref().is_some_and(CdpRelay::is_running))
+    }
+
+    /// The endpoint of the lease's relay, started now if there is none yet: `options` says who may
+    /// connect. From then on `browser-control` is refused, because the relay owns the pipes.
+    /// Only for a caller that may have the endpoint: it is a secret.
+    pub fn serve_cdp_relay(
+        &mut self,
+        lease_id: &BrowserLeaseId,
+        options: impl FnOnce() -> RelayOptions,
+    ) -> Result<String, CdpError> {
+        let now = self.clock.now();
+        let entry = self
+            .leases
+            .get_mut(lease_id)
+            .ok_or(CdpError::LeaseNotFound)?;
+        if !entry.is_open(now) {
+            return Err(CdpError::BrowserExited);
+        }
+        if let Some(relay) = &entry.relay {
+            return if relay.is_running() {
+                Ok(relay.endpoint().to_string())
+            } else {
+                Err(CdpError::BrowserExited)
+            };
+        }
+        if entry.cdp_busy {
+            return Err(CdpError::Busy);
+        }
+        let failed = |e: io::Error| CdpError::WriteFailed(format!("CDP relay listener: {e}"));
+        let listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(failed)?;
+        let cdp = entry.cdp.take().ok_or(CdpError::NoCdpEndpoints)?;
+        // Messages kept for `browser-control` have no reader any more, but the relay detaches the
+        // sessions they opened.
+        for raw in std::mem::take(&mut entry.cdp_buffer) {
+            entry.cdp_filter.inbound(&raw);
+        }
+        let filter = std::mem::replace(
+            &mut entry.cdp_filter,
+            ExtensionCdpFilter::new(AGENT_EXTENSION_ID),
+        );
+        let relay = CdpRelay::start(
+            listener,
+            BrowserPipes {
+                to_browser: cdp.to_browser,
+                from_browser: cdp.from_browser,
+                unread: std::mem::take(&mut entry.cdp_read_buf),
+                skip_first: std::mem::take(&mut entry.cdp_skipping),
+                filter,
+            },
+            options(),
+        )
+        .map_err(CdpError::WriteFailed)?;
+        // `poll_interception` tells a relay only of changes.
+        relay.set_suspended(
+            entry
+                .interception
+                .as_ref()
+                .is_some_and(|interception| interception.degraded_reported),
+        );
+        relay.set_deadline(entry.ttl_deadline);
+        let endpoint = relay.endpoint().to_string();
+        entry.relay = Some(relay);
+        Ok(endpoint)
+    }
+
+    /// Whether the lease's pipes belong to a relay.
+    pub fn lease_is_relayed(&self, lease_id: &BrowserLeaseId) -> bool {
+        self.leases
+            .get(lease_id)
+            .is_some_and(|lease| lease.relay.is_some())
+    }
+
+    /// The daemon's own way to a relayed browser, `None` when the lease has no running relay.
+    pub fn relay_channel(&self, lease_id: &BrowserLeaseId) -> Option<DaemonChannel> {
+        let now = self.clock.now();
+        self.leases
+            .get(lease_id)
+            .filter(|lease| lease.is_open(now))
+            .and_then(|lease| lease.relay.as_ref())
+            .filter(|relay| relay.is_running())
+            .map(CdpRelay::channel)
     }
 
     #[cfg(test)]
     pub(crate) fn set_start_url_opener(&mut self, opener: Arc<dyn StartUrlOpener>) {
         self.start_url_opener = opener;
+    }
+
+    /// Give the lease pipes of a browser that says nothing, and return the browser's ends:
+    /// [`DirectExecSpawner`] passes none on.
+    #[cfg(test)]
+    pub(crate) fn set_silent_cdp(
+        &mut self,
+        lease_id: &BrowserLeaseId,
+    ) -> (io::PipeReader, io::PipeWriter) {
+        let (browser_read, to_browser) = io::pipe().unwrap();
+        let (from_browser, browser_write) = io::pipe().unwrap();
+        self.leases.get_mut(lease_id).unwrap().cdp = Some(DaemonCdpEndpoints {
+            to_browser: std::os::fd::OwnedFd::from(to_browser).into(),
+            from_browser: std::os::fd::OwnedFd::from(from_browser).into(),
+        });
+        (browser_read, browser_write)
     }
 
     #[cfg(test)]
@@ -2189,6 +2347,9 @@ impl BrowserProcessManager {
                 interception.degraded_reported = degraded;
                 if let Err(e) = sync_cdp_endpoint_file(lease, !degraded) {
                     log::warn!("browser lease {}: {}", lease.id, e);
+                }
+                if let Some(relay) = &lease.relay {
+                    relay.set_suspended(degraded);
                 }
                 transitions.push(InterceptionTransition {
                     lease_id: lease.id.clone(),
@@ -2390,6 +2551,9 @@ impl BrowserProcessManager {
         if !entry.is_open(now) {
             return Err(CdpError::BrowserExited);
         }
+        if entry.relay.is_some() {
+            return Err(CdpError::Relayed);
+        }
         let cdp = entry.cdp.as_ref().ok_or(CdpError::NoCdpEndpoints)?;
         if entry.cdp_busy {
             return Err(CdpError::Busy);
@@ -2470,6 +2634,7 @@ impl BrowserProcessManager {
     }
 
     pub fn check_exits(&mut self) -> Vec<BrowserExitInfo> {
+        let now = self.clock.now();
         let mut exited = Vec::new();
         let lease_ids: Vec<BrowserLeaseId> = self.leases.keys().cloned().collect();
 
@@ -2480,6 +2645,11 @@ impl BrowserProcessManager {
             };
 
             if entry.child_reaped || entry.launching || entry.state.is_terminal() {
+                continue;
+            }
+            // The relay ended at the deadline, and the browser may have followed: not a crash, but
+            // what `check_expired` finds.
+            if now >= entry.ttl_deadline {
                 continue;
             }
 
@@ -2494,7 +2664,7 @@ impl BrowserProcessManager {
                     let exit_code = status.code();
                     entry.child_reaped = true;
                     entry.child = None;
-                    entry.cdp = None;
+                    entry.close_cdp();
                     exited.push(BrowserExitInfo {
                         lease_id: lease_id.clone(),
                         pid,
@@ -2506,7 +2676,7 @@ impl BrowserProcessManager {
                     let pid = entry.manifest.pid;
                     entry.child_reaped = true;
                     entry.child = None;
-                    entry.cdp = None;
+                    entry.close_cdp();
                     exited.push(BrowserExitInfo {
                         lease_id: lease_id.clone(),
                         pid,
@@ -6612,6 +6782,148 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert!(reason.contains("the browser exited first"), "{reason}");
+        assert_ends(browser);
+    }
+
+    fn relay_options() -> RelayOptions {
+        RelayOptions {
+            label: "test".to_string(),
+            user_check: Arc::new(|_, _| Ok(())),
+            client_check: Arc::new(|_, _| Ok(())),
+            on_refused: Box::new(|_| {}),
+            descriptors_low: || false,
+            limits: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_relay_ends_with_its_lease_though_nobody_closed_it_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = test_clock();
+        let mut mgr = BrowserProcessManager::new(clock.clone());
+        let mut config = test_config(dir.path());
+        let left = Duration::from_secs(2);
+        let relayed = |mgr: &mut BrowserProcessManager, config: &BrowserConfig| {
+            let lease_id = mgr.launch_pending(config, test_profile_id()).unwrap();
+            let browser_ends = mgr.set_silent_cdp(&lease_id);
+            // The clock of the test stands still.
+            mgr.leases.get_mut(&lease_id).unwrap().ttl_deadline = Instant::now() + left;
+            mgr.serve_cdp_relay(&lease_id, relay_options).unwrap();
+            (lease_id, browser_ends)
+        };
+        let (signed_in, _first) = relayed(&mut mgr, &config);
+        config.runtime_root = dir.path().join("second");
+        std::fs::create_dir(&config.runtime_root).unwrap();
+        fs::set_permissions(&config.runtime_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let (expired, _second) = relayed(&mut mgr, &config);
+        mgr.activate_after_assertion(&signed_in, Duration::from_secs(300))
+            .unwrap();
+        assert!(mgr.relay_channel(&expired).is_some());
+
+        let start = Instant::now();
+        while mgr.relay_channel(&expired).is_some() {
+            assert!(start.elapsed() < 10 * left, "the relay goes on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(Instant::now() >= mgr.leases[&expired].ttl_deadline);
+        assert!(
+            mgr.relay_channel(&signed_in).is_some(),
+            "the lease has more time since its sign-in"
+        );
+
+        // The browser (`/bin/true`) is gone too. For the expired lease that is no crash.
+        let pid = mgr.leases[&expired].child.as_ref().unwrap().id();
+        while is_running(pid) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // More than the launches took, which count in real time.
+        clock.advance(Duration::from_secs(60));
+        let crashed = mgr.check_exits();
+        assert!(crashed.iter().all(|e| e.lease_id != expired), "{crashed:?}");
+        assert_eq!(mgr.check_expired(), std::slice::from_ref(&expired));
+        let refused = mgr.serve_cdp_relay(&expired, relay_options);
+        assert!(
+            matches!(refused, Err(CdpError::BrowserExited)),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn the_relay_detaches_sessions_that_browser_control_had_not_read_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let _browser = launch_with_a_script(&mut mgr, dir.path(), "wait");
+        let lease_id = mgr.lease_ids().remove(0);
+        let (commands, _browser_end) = mgr.set_silent_cdp(&lease_id);
+        let worker = format!("chrome-extension://{AGENT_EXTENSION_ID}/worker.js");
+        for (session, kind, url) in [
+            ("PAGE", "page", "https://rp.test/"),
+            ("WORKER", "service_worker", worker.as_str()),
+        ] {
+            let event = serde_json::json!({
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": session,
+                    "targetInfo": {"targetId": format!("T-{session}"), "type": kind, "url": url},
+                    "waitingForDebugger": false,
+                },
+            });
+            let lease = mgr.leases.get_mut(&lease_id).unwrap();
+            lease.cdp_buffer.push_back(event.to_string());
+        }
+        mgr.serve_cdp_relay(&lease_id, relay_options).unwrap();
+
+        let mut detached = Vec::new();
+        for frame in std::io::BufRead::split(std::io::BufReader::new(commands), 0) {
+            let command: serde_json::Value = serde_json::from_slice(&frame.unwrap()).unwrap();
+            match command["method"].as_str().unwrap() {
+                "Target.detachFromTarget" => {
+                    let session = command["params"]["sessionId"].as_str().unwrap();
+                    detached.push(session.to_string());
+                }
+                // The last command of the start.
+                "Target.setDiscoverTargets" => break,
+                _ => {}
+            }
+        }
+        detached.sort();
+        // The filter had detached the worker's already.
+        detached.dedup();
+        assert_eq!(detached, ["PAGE", "WORKER"]);
+        stop_browsers(
+            mgr.leases.get_mut(&lease_id),
+            StopTimeouts {
+                sigterm: Duration::from_millis(50),
+                sigkill: Duration::from_secs(5),
+            },
+        );
+    }
+
+    #[test]
+    fn a_client_of_the_relay_is_cut_off_before_the_browser_is_given_time_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let browser = launch_with_a_script(&mut mgr, dir.path(), "wait");
+        let lease_id = mgr.lease_ids().remove(0);
+        let _browser_ends = mgr.set_silent_cdp(&lease_id);
+        let endpoint = mgr.serve_cdp_relay(&lease_id, relay_options).unwrap();
+        let address = endpoint.trim_start_matches("ws://").split('/').next();
+        let mut client = std::net::TcpStream::connect(address.unwrap()).unwrap();
+        let cut_off = std::thread::spawn(move || {
+            // The end of the stream, or a reset if the connection was not accepted yet.
+            let _ = client.read(&mut [0; 1]);
+            Instant::now()
+        });
+
+        let timeouts = StopTimeouts {
+            sigterm: Duration::from_secs(3),
+            sigkill: Duration::from_secs(5),
+        };
+        let start = Instant::now();
+        let results = stop_browsers(mgr.leases.get_mut(&lease_id), timeouts);
+        assert!(results[0].sigkill_sent, "the browser ignored SIGTERM");
+        let after = cut_off.join().unwrap().duration_since(start);
+        assert!(after < timeouts.sigterm / 2, "{after:?}");
         assert_ends(browser);
     }
 

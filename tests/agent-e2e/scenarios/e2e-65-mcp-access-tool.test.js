@@ -18,7 +18,6 @@ const { REGISTER_SUMMARY, preRequestRegistrationBody, humanStoreLine, SIGN_IN_SU
 //           the browser lazily, in the same principal session), with no second prompt; Playwright's tools are unaffected
 //   restart the daemon is stopped and started again (as E2E-57): the tool fails fast while it is down, and works again on the
 //           same stdio session, in a new principal session
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 section 4.3; the refusal is E2E-53).
 const TOOL = 'passless_request_access';
 const LIST_TOOL = 'passless_list_accounts';
 const profiles = {
@@ -30,7 +29,7 @@ const profiles = {
 };
 const parse = res => JSON.parse(toolText(res));
 
-scenario({ id: 'E2E-65', title: 'agent mcp playwright --with-access-tool: the tool is listed and works, Playwright tools are unaffected, it survives a daemon restart; without the flag it is absent', ci: true, timeoutMs: 360000 }, async ctx => {
+scenario({ id: 'E2E-65', exposeModes: ['port', 'pipe'], relay: true, title: 'agent mcp playwright --with-access-tool: the tool is listed and works, Playwright tools are unaffected, it survives a daemon restart; without the flag it is absent', ci: true, timeoutMs: 360000 }, async ctx => {
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' }, b: { host: 'rp-b.test' } },
     profiles,

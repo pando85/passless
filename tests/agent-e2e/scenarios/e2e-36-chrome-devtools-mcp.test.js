@@ -1,4 +1,6 @@
 'use strict';
+const fs = require('node:fs');
+
 const { scenario, assert } = require('../lib/scenario');
 const { assertVerifiedAssertion, assertAgentAllowed, assertNoNotification } = require('../lib/helpers');
 const { toolText, evalJson, authenticateFn } = require('../lib/adapters');
@@ -12,10 +14,9 @@ const selectedPageId = res => {
 
 // Catalogue E2E-36: chrome-devtools-mcp through `passless agent mcp chrome-devtools`, including `isolatedContext` (a page in
 // a browser context of its own, created over CDP). The adapter ensures the browser first and runs
-// `npx --yes chrome-devtools-mcp --browserUrl http://127.0.0.1:<port>`: puppeteer cannot send the bootstrap's bearer header, so
+// `npx --yes chrome-devtools-mcp --browserUrl http://127.0.0.1:<port>` (in pipe mode `--wsEndpoint` with the relay's URL): puppeteer cannot send the bootstrap's bearer header, so
 // discovery cannot be lazy and authenticated here.
-// Port-only: chrome-devtools-mcp needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-36', title: 'chrome-devtools-mcp via `agent mcp chrome-devtools`, including isolatedContext', ci: false }, async ctx => {
+scenario({ id: 'E2E-36', exposeModes: ['port', 'pipe'], relay: true, title: 'chrome-devtools-mcp via `agent mcp chrome-devtools`, including isolatedContext', ci: false }, async ctx => {
   const stack = await ctx.stack({
     rps: { a: { host: 'rp-a.test' } },
     profiles: { agent: { mode: 'same-user', rules: [{ rp: 'rp-a.test', authenticate: 'allow', register: 'deny' }] } },
@@ -40,15 +41,31 @@ scenario({ id: 'E2E-36', title: 'chrome-devtools-mcp via `agent mcp chrome-devto
   assert.match(toolText(page), /isolatedContext=agent-iso/, 'the page is in the named isolated context');
   assertVerifiedAssertion(rp, evalJson(await mcp.client.callTool('evaluate_script', { pageId: selectedPageId(page), function: authenticateFn('alice') }, 120000)), { username: 'alice' });
 
+  // A large page: its accessibility tree is one answer of the browser.
+  const texts = 30000;
+  const fill = `() => { document.body.replaceChildren(...Array.from({ length: ${texts} }, (_, i) => { const p = document.createElement('p'); p.textContent = 'text ' + i; return p; })); return JSON.stringify(document.body.childElementCount); }`;
+  assert.equal(evalJson(await mcp.client.callTool('evaluate_script', { pageId: selectedPageId(page), function: fill }, 120000)), texts);
+  const peak = () => Number(fs.readFileSync(`/proc/${stack.daemon.pid}/status`, 'utf8').match(/^VmHWM:\s+(\d+) kB/m)[1]) >> 10;
+  const before = peak();
+  const snapshot = await mcp.client.callTool('take_snapshot', { pageId: selectedPageId(page) }, 180000);
+  assert.ok(!snapshot.isError, toolText(snapshot).slice(0, 400));
+  assert.ok(toolText(snapshot).includes(`text ${texts - 1}`), 'the snapshot has the last text');
+  console.log(`the daemon's peak memory: ${before} MiB, with the snapshot ${peak()} MiB`);
+  assert.ok(peak() < 1024, `the daemon's peak memory: ${before} MiB, with the snapshot ${peak()} MiB`);
+
   await assertAgentAllowed(stack, { rpId: 'rp-a.test', n: 2 });
   assertNoNotification(stack);
+  const [argv] = mcp.npxCalls();
+  assert.deepEqual(argv.slice(0, 2), ['--yes', 'chrome-devtools-mcp']);
+  if (stack.exposeOf('agent') === 'pipe') {
+    assert.match(argv[argv.indexOf('--wsEndpoint') + 1], /^ws:\/\/127\.0\.0\.1:\d+\/passless\/[\w-]{43}$/, "the daemon's relay");
+    return;
+  }
   const b = await stack.launch('agent');
   const cdp = await b.browser.newBrowserCDPSession();
   const { browserContextIds } = await cdp.send('Target.getBrowserContexts');
   assert.ok(browserContextIds.length >= 1, `new_page isolatedContext created no browser context: ${JSON.stringify(browserContextIds)}`);
   await cdp.detach();
 
-  const [argv] = mcp.npxCalls();
-  assert.deepEqual(argv.slice(0, 2), ['--yes', 'chrome-devtools-mcp']);
   assert.match(argv[argv.indexOf('--browserUrl') + 1], /^http:\/\/127\.0\.0\.1:\d+$/);
 });

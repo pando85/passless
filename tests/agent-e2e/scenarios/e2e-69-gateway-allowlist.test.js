@@ -29,8 +29,7 @@ async function assertRefused(client, tool, args) {
 //   and the daemon issues no lease; the gateway audits a `refusal` (tool, `refused`) and never the arguments;
 // - the session stays usable for allowlisted tools;
 // - `--allow-tool` replaces the default list: a second gateway allowing two tools lists exactly those and refuses the rest.
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-69', title: 'raa-gateway: tools outside the allowlist are hidden and refused, never forwarded', ci: true, timeoutMs: 180000 }, async ctx => {
+scenario({ id: 'E2E-69', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: tools outside the allowlist are hidden and refused, never forwarded', ci: true, timeoutMs: 180000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const gw = await stack.gateway({ tokens: [{ id: 'agent1', profile: 'remote' }] });
   const client = gw.client(gw.tokens.agent1);

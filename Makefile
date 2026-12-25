@@ -78,6 +78,10 @@ test-agent-validation:	## run deterministic agent validation (no privileged or l
 test-agent-e2e:	## run the CI subset of the real-browser agent E2E scenarios (hermetic; Chromium, dbus, /dev/uhid)
 	tests/agent-e2e/run.sh
 
+.PHONY: test-agent-e2e-pipe
+test-agent-e2e-pipe:	## run a selection of the agent E2E scenarios in pipe mode, most with an MCP server on the CDP relay
+	AGENT_E2E_EXPOSE=pipe tests/agent-e2e/run.sh 09 34 43 53 70 81 91
+
 .PHONY: test-agent-e2e-full
 test-agent-e2e-full:	## run the full agent E2E matrix (all scenarios, all browsers, headed and headless)
 	AGENT_E2E_MATRIX=full tests/agent-e2e/run.sh

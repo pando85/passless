@@ -93,9 +93,11 @@ mkdir -p -m 700 ~/.local/state/passless/agent-audit
 
 An exact `allow` rule lets the agent sign in to that site with no prompt, and nothing else:
 every other site is denied. Prefer `authenticate = "request"` if you want a desktop prompt the
-first time instead; see [Rules](rules.md). `browser_cdp_expose = "port"` is what the easy path
-uses: it makes the managed browser's debugging port reachable on loopback, which is full control of
-that browser for any local process that finds it (see [Containment](containment.md#cdp-port-mode)).
+first time instead; see [Rules](rules.md). `browser_cdp_expose = "port"` works with every tool of
+[Browser tools](browser-tools.md): it makes the managed browser's debugging port reachable on
+loopback, which is full control of that browser for any local process that finds it (see
+[Containment](containment.md#cdp-port-mode)). If you only use the MCP servers, leave the line out:
+the default, `pipe`, serves them through a filter ([Pipe mode](browser-tools.md#pipe-mode)).
 
 The profile leaves `browser_cdp_port` unset on purpose: the browser picks a free port and the MCP
 wrappers and `agent browser --env` find it, so it cannot collide with another browser you run with

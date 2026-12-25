@@ -1175,6 +1175,10 @@ mod tests {
             return;
         }
         let result = exec_command_directly(&[PathBuf::from("/nonexistent/binary")]);
+        // A failed `exec` leaves SIGPIPE at its default, which would end the test process at the
+        // next write to a closed pipe in any other test.
+        // SAFETY: no handler, only the disposition the Rust runtime starts with.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("failed to exec"));
     }

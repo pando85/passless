@@ -7,12 +7,14 @@
 # Needs docker, node (>= 20) and openssl on the host. Run from anywhere:
 #   contrib/raa/smoke.sh
 # SMOKE_SKIP_BUILD=1 reuses the images; SMOKE_KEEP=1 keeps containers for inspection.
+# SMOKE_CDP_EXPOSE=pipe runs it with the daemon's CDP relay instead of the browser's DevTools port.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 image=${RAA_IMAGE:-passless-raa:smoke}
 rp_image=${RAA_RP_IMAGE:-passless-raa-smoke-rp:smoke}
+expose=${SMOKE_CDP_EXPOSE:-port}
 rp_id="rp-a.test"
 run_id=raa-smoke-$$
 net=$run_id
@@ -75,7 +77,7 @@ acknowledge_same_user_registration = ["remote"]
 [agents.profiles.remote]
 mode = "same-user"
 principal_user = "passless"
-browser_cdp_expose = "port"
+browser_cdp_expose = "$expose"
 max_session_ttl = 600
 max_operations = 8
 # The test CA is trusted for this browser only, by key pin.
@@ -137,11 +139,11 @@ RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" \
 
 # The browser's own endpoints and the container's files stay out of reach (Chromium policy).
 say "escape attempts through the gateway (Playwright)"
-RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_CONTAINER="$raa" \
+RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_CONTAINER="$raa" RAA_CDP_EXPOSE="$expose" \
 	RP_ORIGIN="https://$rp_id" node "$here/smoke/escape.js"
 say "escape attempts through the gateway (chrome-devtools)"
 devtools_token=$(docker exec "$raa" raa-gateway token create --id smoke-devtools --profile remote --server chrome-devtools)
-RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$devtools_token" RAA_CONTAINER="$raa" \
+RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$devtools_token" RAA_CONTAINER="$raa" RAA_CDP_EXPOSE="$expose" \
 	RP_ORIGIN="https://$rp_id" node "$here/smoke/escape.js"
 
 say "audit"

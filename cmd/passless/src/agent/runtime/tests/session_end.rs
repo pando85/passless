@@ -144,12 +144,10 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// A runtime with one session, which has a pre-approval and refusals that are not recorded yet, and
-/// a browser whose bearer has a grant.
-fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedIds) {
-    let config_path = dir.join("config.toml");
+/// A runtime with the configuration that [`in_own_process`] wrote to `dir`.
+pub(super) fn start_runtime(dir: &std::path::Path) -> (Arc<AgentRuntime>, AgentConfig) {
     let source = AgentConfigSource {
-        path: config_path.clone(),
+        path: dir.join("config.toml"),
         human_state_path: None,
     };
     let config = source.load().unwrap();
@@ -168,15 +166,27 @@ fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedI
         false,
     )
     .unwrap();
-    let profile = ProfileId::new("one").unwrap();
+    (runtime, config)
+}
 
-    // Not the output of this process, which the parent reads to its end.
+/// A session of `profile` whose process sleeps. It has not the output of this process, which the parent
+/// reads to its end.
+pub(super) fn sleeping_session(profile: &ProfileId) -> ManagedPrincipalSession {
     let child = std::process::Command::new("sleep")
         .arg("60")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
-    let managed = managed_session(&profile, child.unwrap());
+    managed_session(profile, child.unwrap())
+}
+
+/// A runtime with one session, which has a pre-approval and refusals that are not recorded yet, and
+/// a browser whose bearer has a grant.
+fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedIds) {
+    let (runtime, config) = start_runtime(dir);
+    let profile = ProfileId::new("one").unwrap();
+
+    let managed = sleeping_session(&profile);
     let session = managed.session_id.clone();
     let pid = managed.session.child.id() as libc::pid_t;
     give_pre_approval(&runtime.escalation, &profile, "rp.test", &session);
@@ -240,7 +250,7 @@ fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedI
         session,
         lease,
         pid,
-        config: config_path,
+        config: dir.join("config.toml"),
     };
     (runtime, ids)
 }
@@ -277,29 +287,21 @@ fn end_and_compare(case: &Case, dir: &std::path::Path) {
     runtime.shutdown();
 }
 
-/// Each case in a process of its own: a runtime has the runtime directory of its process.
-#[test]
-fn the_records_name_what_ended_a_session() {
+/// Run the test `name` again, with `case`, in a process of its own: a runtime has the runtime directory
+/// of its process. [`own_process`] tells it both. The error is its output.
+pub(super) fn in_own_process(name: &str, case: &str) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
 
-    const NAME: &str = "agent::runtime::tests::session_end::the_records_name_what_ended_a_session";
-    if let Some(name) = std::env::var_os(CHILD) {
-        let case = CASES.iter().find(|case| case.name == name).unwrap();
-        let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
-        return end_and_compare(case, &dir);
-    }
-    let mut failed = String::new();
-    for case in CASES {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("run");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        let user = std::process::Command::new("id").arg("-un").output();
-        let user = String::from_utf8(user.unwrap().stdout).unwrap();
-        let config = format!(
-            r#"
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("run");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let user = std::process::Command::new("id").arg("-un").output();
+    let user = String::from_utf8(user.unwrap().stdout).unwrap();
+    let config = format!(
+        r#"
 [agents]
 enabled = true
 audit_path = "{root}/audit"
@@ -314,21 +316,41 @@ rp_id = "rp.test"
 authenticate = "allow"
 register = "deny"
 "#,
-            root = root.display(),
-            user = user.trim(),
-        );
-        std::fs::write(root.join("config.toml"), config).unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([NAME, "--exact", "--nocapture"])
-            .env(CHILD, case.name)
-            .env("XDG_RUNTIME_DIR", &root)
-            .output()
-            .unwrap();
-        let out = String::from_utf8_lossy(&child.stdout);
-        if !child.status.success() || !out.contains("1 passed") {
-            let error = String::from_utf8_lossy(&child.stderr);
-            failed += &format!("== {}\n{out}\n{error}\n", case.name);
-        }
+        root = root.display(),
+        user = user.trim(),
+    );
+    std::fs::write(root.join("config.toml"), config).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(CHILD, case)
+        .env("XDG_RUNTIME_DIR", &root)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&child.stdout);
+    if child.status.success() && out.contains("1 passed") {
+        return Ok(());
     }
+    let error = String::from_utf8_lossy(&child.stderr);
+    Err(format!("== {case}\n{out}\n{error}\n"))
+}
+
+/// In a process of [`in_own_process`]: its case and directory.
+pub(super) fn own_process() -> Option<(String, PathBuf)> {
+    let case = std::env::var(CHILD).ok()?;
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    Some((case, dir))
+}
+
+#[test]
+fn the_records_name_what_ended_a_session() {
+    const NAME: &str = "agent::runtime::tests::session_end::the_records_name_what_ended_a_session";
+    if let Some((name, dir)) = own_process() {
+        let case = CASES.iter().find(|case| case.name == name).unwrap();
+        return end_and_compare(case, &dir);
+    }
+    let failed: String = CASES
+        .iter()
+        .filter_map(|case| in_own_process(NAME, case.name).err())
+        .collect();
     assert!(failed.is_empty(), "{failed}");
 }

@@ -34,7 +34,7 @@ use super::audit_events::{
 use super::backend::CredentialBackendHandle;
 use super::browser::{
     BrowserConfig, BrowserLease, BrowserProcessManager, Clock, StopTimeouts, SystemClock,
-    await_interception, clean_up_lease, stop_browsers,
+    await_interception, clean_up_lease, stop_browsers, wait_for_relays,
 };
 use super::capacity::{decrement, descriptors_low, try_increment};
 use super::escalation::{
@@ -404,7 +404,8 @@ fn take_dead(browser_mgr: &mut BrowserProcessManager) -> Vec<(BrowserLease, Leas
 }
 
 /// Take from leases that left the manager, all at once, what could still be done with them: their
-/// browsers are cut off and asked to end, and their bearers are revoked. It waits for nothing.
+/// browsers are cut off and asked to end, and their bearers are revoked. It waits only for relays,
+/// a moment for all of them ([`wait_for_relays`]).
 fn cut_off(sign_registry: &SignContextRegistry, leases: &mut [(BrowserLease, LeaseEnd)]) {
     for (lease, _) in leases.iter_mut() {
         lease.ask_to_end();
@@ -418,6 +419,7 @@ fn cut_off(sign_registry: &SignContextRegistry, leases: &mut [(BrowserLease, Lea
             }
         }
     }
+    wait_for_relays(leases.iter_mut().map(|(lease, _)| lease));
 }
 
 /// What ended sessions could still act with, already taken from them. It is recorded and closed by
@@ -1254,6 +1256,21 @@ pub struct ManagedPrincipalSession {
     /// Who the admin client asserted is behind the session (`LaunchPrincipal`'s
     /// `external_principal`): every audit record of the session carries it.
     pub external_principal: Option<ExternalPrincipal>,
+}
+
+impl ManagedPrincipalSession {
+    /// The processes whose descendants belong to the session: its own, and the client that
+    /// launched it, below which a wrapper runs the MCP server.
+    fn client_roots(&self) -> Vec<u32> {
+        [
+            Some(self.session.child.id()),
+            u32::try_from(self.client_pid).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|pid| *pid > 1)
+        .collect()
+    }
 }
 
 impl std::fmt::Debug for ManagedPrincipalSession {
@@ -3372,7 +3389,10 @@ impl AgentRuntime {
             );
             // The endpoint is not named: only the bootstrap hands it out, and it withholds it while
             // the lease's interception is degraded (review L1).
-            gates::check_browser_control_available(browser_mgr.lease_has_cdp_pipes(&lease_id))?;
+            gates::check_browser_control_available(
+                browser_mgr.lease_has_cdp_pipes(&lease_id),
+                browser_mgr.lease_is_relayed(&lease_id),
+            )?;
             // The same readiness gate as the port-mode bootstrap: no CDP while the daemon cannot
             // confirm that the browser's WebAuthn requests are intercepted.
             let interception = browser_mgr
@@ -5373,6 +5393,7 @@ impl PrincipalHandler for AgentRuntime {
         let process_digest = managed.process_digest.clone();
         let deadline = managed.deadline;
         let external_principal = managed.external_principal.clone();
+        let client_roots = managed.client_roots();
         drop(sessions);
 
         match request {
@@ -5423,8 +5444,12 @@ impl PrincipalHandler for AgentRuntime {
                 start_url.as_deref(),
                 *headed,
                 *direct_cdp,
+                &client_roots,
                 profile,
             ),
+            PrincipalRequest::BrowserCookies { url } => {
+                self.handle_browser_cookies(&session_id, external_principal.as_ref(), url, profile)
+            }
             PrincipalRequest::BrowserControl {
                 request_json,
                 timeout_ms,
@@ -5678,6 +5703,7 @@ mod tests {
 
     use crate::storage::tests::{BOTH_ORDERS, Damaged};
 
+    mod over_limit;
     mod session_end;
 
     /// A storage that only reports a credential count.
@@ -6921,6 +6947,33 @@ register = "deny"
         assert!(!shared.contains_key(&profile_id));
     }
 
+    /// A browser that is `/bin/sleep`.
+    fn sleeping_browser(dir: &std::path::Path) -> BrowserConfig {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = dir.join("runtime-root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        BrowserConfig {
+            executable: PathBuf::from("/bin/sleep"),
+            start_url: None,
+            extra_args: vec!["60".to_string()],
+            runtime_root: root,
+            ttl: Duration::from_secs(300),
+            login_timeout: Duration::from_secs(300),
+            rp_ids: vec!["example.com".to_string()],
+            start_url_rules: Vec::new(),
+            target_uid: unsafe { libc::getuid() },
+            target_gid: unsafe { libc::getgid() },
+            daemon_uid: 0,
+            daemon_gid: 0,
+            cdp_expose: CdpExposeMode::default(),
+            cdp_port: 9222,
+            bind_parent_death: true,
+            profile_limit: 512 << 20,
+        }
+    }
+
     /// A lease of `profile` running `/bin/sleep`, known only to the browser manager.
     fn launch_sleeping_lease(
         dir: &std::path::Path,
@@ -6939,29 +6992,7 @@ register = "deny"
         BrowserLeaseId,
         Arc<super::super::browser::MockClock>,
     ) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = dir.join("runtime-root");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let config = BrowserConfig {
-            executable: PathBuf::from("/bin/sleep"),
-            start_url: None,
-            extra_args: vec!["60".to_string()],
-            runtime_root: root,
-            ttl: Duration::from_secs(300),
-            login_timeout: Duration::from_secs(300),
-            rp_ids: vec!["example.com".to_string()],
-            start_url_rules: Vec::new(),
-            target_uid: unsafe { libc::getuid() },
-            target_gid: unsafe { libc::getgid() },
-            daemon_uid: 0,
-            daemon_gid: 0,
-            cdp_expose: CdpExposeMode::default(),
-            cdp_port: 9222,
-            bind_parent_death: true,
-            profile_limit: 512 << 20,
-        };
+        let config = sleeping_browser(dir);
         let clock = Arc::new(super::super::browser::MockClock::new());
         let mut manager = BrowserProcessManager::with_spawner(
             clock.clone(),
@@ -7175,6 +7206,127 @@ register = "deny"
         assert_eq!(cleanups.len(), 1, "{cleanups:?}");
         assert_eq!(cleanups[0]["lease_id"].as_str(), Some(lease_id.as_str()));
         assert!(manager.snapshot(&lease_id).is_none());
+    }
+
+    #[test]
+    fn closing_leases_cuts_off_every_relay_client_before_the_first_record() {
+        use super::super::audit::{FaultInjector, FaultPoint};
+        use super::super::cdp_relay::RelayOptions;
+        use std::io::{ErrorKind, Read};
+        use std::net::TcpStream;
+
+        /// Notes at the first record whether each client was cut off.
+        #[derive(Clone, Default)]
+        struct AtFirstRecord {
+            clients: Arc<Mutex<Vec<TcpStream>>>,
+            cut_off: Arc<Mutex<Vec<bool>>>,
+        }
+        impl FaultInjector for AtFirstRecord {
+            fn should_fail(&self, point: FaultPoint) -> bool {
+                if point == FaultPoint::WriteRecord {
+                    for mut client in self.clients.lock().unwrap().drain(..) {
+                        client
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let cut_off = match client.read(&mut [0; 1]) {
+                            Ok(read) => read == 0,
+                            Err(e) => {
+                                !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                            }
+                        };
+                        self.cut_off.lock().unwrap().push(cut_off);
+                    }
+                }
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let observer = AtFirstRecord::default();
+        let audit_gate = AuditGate::open_with_faults(
+            dir.path().join("audit"),
+            1024 * 1024,
+            Box::new(observer.clone()),
+        )
+        .unwrap();
+        let profile = ProfileId::new("test-profile").unwrap();
+        let mut taken = Vec::new();
+        let mut timeouts = None;
+        let mut browser_ends = Vec::new();
+        for name in ["one", "two"] {
+            let (mut manager, lease_id) = launch_sleeping_lease(&dir.path().join(name), &profile);
+            let options = || RelayOptions {
+                label: name.to_string(),
+                user_check: Arc::new(|_, _| Ok(())),
+                client_check: Arc::new(|_, _| Ok(())),
+                on_refused: Box::new(|_| {}),
+                descriptors_low: || false,
+                limits: Default::default(),
+            };
+            browser_ends.push(manager.set_silent_cdp(&lease_id));
+            let endpoint = manager.serve_cdp_relay(&lease_id, options).unwrap();
+            let address = endpoint.trim_start_matches("ws://").split('/').next();
+            let client = TcpStream::connect(address.unwrap()).unwrap();
+            observer.clients.lock().unwrap().push(client);
+            timeouts = Some(manager.stop_timeouts());
+            taken.extend(take_revoked(
+                &mut manager,
+                &[lease_id],
+                RevokeReason::PrincipalExit,
+            ));
+        }
+
+        finish_closing(
+            &audit_gate,
+            &SignContextRegistry::new(),
+            timeouts.unwrap(),
+            taken,
+        );
+        assert_eq!(*observer.cut_off.lock().unwrap(), [true, true]);
+    }
+
+    /// The relay's thread is busy with a connection, as it can be with a large message.
+    #[test]
+    fn a_browser_whose_relay_does_not_end_is_killed_before_the_first_record() {
+        use super::super::cdp_relay::RelayOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ProfileId::new("test-profile").unwrap();
+        let (mut manager, lease_id) = launch_sleeping_lease(dir.path(), &profile);
+        let _browser_ends = manager.set_silent_cdp(&lease_id);
+        let (busy, is_busy) = std::sync::mpsc::channel();
+        let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+        let goes_on = Mutex::new(goes_on);
+        let options = || RelayOptions {
+            label: "test".to_string(),
+            user_check: Arc::new(|_, _| Ok(())),
+            client_check: Arc::new(move |_, _| {
+                busy.send(()).unwrap();
+                let _ = goes_on.lock().unwrap().recv();
+                Ok(())
+            }),
+            on_refused: Box::new(|_| {}),
+            descriptors_low: || false,
+            limits: Default::default(),
+        };
+        let endpoint = manager.serve_cdp_relay(&lease_id, options).unwrap();
+        let address = endpoint.trim_start_matches("ws://").split('/').next();
+        let _client = std::net::TcpStream::connect(address.unwrap()).unwrap();
+        is_busy.recv().unwrap();
+
+        let pid = manager.snapshot(&lease_id).unwrap().pid;
+        let (probed, ended) = std::sync::mpsc::channel();
+        let audit_gate = probing_audit_gate(dir.path(), move || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            probed.send(!stat.contains(") S ")).unwrap();
+        });
+        let timeouts = manager.stop_timeouts();
+        let mut taken = take_revoked(&mut manager, &[lease_id], RevokeReason::PrincipalExit);
+        // SIGTERM is not what ends it.
+        taken[0].0.pretend_asked_to_end();
+        finish_closing(&audit_gate, &SignContextRegistry::new(), timeouts, taken);
+        assert_eq!(ended.try_recv(), Ok(true));
+        drop(go_on);
     }
 
     #[test]

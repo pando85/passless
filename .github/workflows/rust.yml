@@ -183,6 +183,9 @@ jobs:
       - name: Run agent E2E (CI subset)
         run: make test-agent-e2e
 
+      - name: Run agent E2E in pipe mode (selection)
+        run: make test-agent-e2e-pipe
+
       - name: Show AppArmor denials
         if: failure()
         run: |
@@ -431,6 +434,12 @@ jobs:
       - name: Smoke test (local backend)
         env:
           SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke.sh
+
+      - name: Smoke test (local backend, CDP relay)
+        env:
+          SMOKE_SKIP_BUILD: 1
+          SMOKE_CDP_EXPOSE: pipe
         run: contrib/raa/smoke.sh
 
       - name: Smoke test (pass backend over git and SSH)

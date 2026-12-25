@@ -1,4 +1,5 @@
-//! The extension filter of pipe-mode `browser-control` (ADR 0014 sections 4.3 and 11, review M3).
+//! The extension filter of pipe mode (ADR 0014 sections 4.3 and 11, review M3): `browser-control`
+//! and the relay that serves the MCP servers (`cdp_relay.rs`) pass every message through it.
 //!
 //! In pipe mode every CDP command of the agent goes through the daemon, so the daemon keeps the
 //! agent away from the Passless extension: the extension's service worker holds the daemon bearer
@@ -45,6 +46,9 @@
 //!   that `Target.getTargets` lists or an `openDevTools` created, and the like: attaching to one
 //!   would hand the agent the browser's privileges. `chrome-error:` pages stay visible (see
 //!   [`INTERNAL_SCHEMES`]);
+//! - answers `Target.getTargetInfo` without a target on the root session, which asks about the
+//!   browser itself and which Playwright sends first: the agent gets the target's ID and type and
+//!   nothing else, and that target stays hostile.
 //!
 //! The filter never forwards an agent command with an ID in the daemon's range (from
 //! [`AGENT_ID_LIMIT`]), swallows the responses to its own commands and drops a browser message it
@@ -79,7 +83,7 @@ const MAX_PENDING_ATTACHES: usize = 64;
 /// How deep a JSON document inside a string is searched.
 const MAX_NESTED_JSON_DEPTH: usize = 4;
 
-const SESSION_DENIED: &str =
+pub const SESSION_DENIED: &str =
     "the session belongs to the Passless extension or a browser-internal target";
 /// Also the text `browser.rs` gives when a lookup finds the target hostile.
 pub const TARGET_DENIED: &str = "the target is the Passless extension or a browser-internal target";
@@ -214,6 +218,17 @@ struct SessionInfo {
     parent: Option<String>,
 }
 
+/// What [`ExtensionCdpFilter::inspect`] decided about a message from the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inspected {
+    /// Deliver it as it came.
+    Unchanged,
+    /// Deliver it as it is now: something was taken out.
+    Rewritten,
+    /// Hide it from the agent.
+    Drop,
+}
+
 /// A forwarded `Target.attachToTarget` request without an answer.
 #[derive(Debug)]
 struct PendingAttach {
@@ -238,6 +253,8 @@ pub struct ExtensionCdpFilter {
     sessions: HashMap<String, SessionInfo>,
     session_order: VecDeque<String>,
     pending_attaches: VecDeque<PendingAttach>,
+    /// Forwarded `Target.getTargetInfo` requests about the browser itself, by ID.
+    pending_browser_info: VecDeque<u64>,
     /// Daemon commands to send to the browser (detaches).
     outbox: Vec<String>,
     next_internal: u64,
@@ -252,9 +269,81 @@ impl ExtensionCdpFilter {
             sessions: HashMap::new(),
             session_order: VecDeque::new(),
             pending_attaches: VecDeque::new(),
+            pending_browser_info: VecDeque::new(),
             outbox: Vec::new(),
             next_internal: INTERNAL_ID_BASE,
         }
+    }
+
+    /// The filter of the relay's next client: it knows the hostile targets, and no session.
+    pub fn for_next_client(&self) -> Self {
+        let mut next = Self::new(&self.extension_id);
+        for target in &self.targets.order {
+            next.targets.insert(target);
+        }
+        next.next_internal = self.next_internal;
+        next
+    }
+
+    /// Whether `session` is one the filter saw being created and still tracks.
+    pub fn tracks_session(&self, session: &str) -> bool {
+        self.sessions.contains_key(session)
+    }
+
+    /// Whether `session` is tracked or was refused: the client may still use one whose end was hidden
+    /// from it.
+    pub fn knows_session(&self, session: &str) -> bool {
+        self.tracks_session(session) || self.denied_sessions.contains(session)
+    }
+
+    /// Whether `session` and the sessions it was attached through are all tracked: the browser ends
+    /// a session together with the one it hangs on, and does not say so for each.
+    pub fn session_is_live(&self, session: &str) -> bool {
+        let mut session = session;
+        // No chain is longer than the sessions there are, so a loop ends too.
+        for _ in 0..=self.sessions.len() {
+            let Some(info) = self.sessions.get(session) else {
+                return false;
+            };
+            match info.parent.as_deref() {
+                None => return true,
+                Some(parent) => session = parent,
+            }
+        }
+        false
+    }
+
+    /// The tracked sessions that were attached through the root session.
+    pub fn root_sessions(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|(_, info)| info.parent.is_none())
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
+    /// Check again, just before it is forwarded, a request that [`Self::check_request`] passed and
+    /// whose targets were looked up: what the filter learnt meanwhile may refuse it.
+    pub fn check_again(&self, request: &Value) -> Result<(), &'static str> {
+        if let Some(session) = request.get("sessionId").and_then(Value::as_str) {
+            let hostile = self.denied_sessions.contains(session)
+                || self
+                    .sessions
+                    .get(session)
+                    .is_none_or(|info| self.targets.contains(&info.target));
+            if hostile {
+                return Err(SESSION_DENIED);
+            }
+        }
+        let named = |pointer: &str| request.pointer(pointer).and_then(Value::as_str);
+        if named("/params/sessionId").is_some_and(|session| self.denied_sessions.contains(session))
+        {
+            return Err(SESSION_DENIED);
+        }
+        if named("/params/targetId").is_some_and(|target| self.targets.contains(target)) {
+            return Err(TARGET_DENIED);
+        }
+        Ok(())
     }
 
     /// Check an agent request (already validated as a CDP request object).
@@ -274,15 +363,13 @@ impl ExtensionCdpFilter {
         }
         let method = object.get("method").and_then(Value::as_str).unwrap_or("");
         if method.starts_with("Extensions.") || DENIED_METHODS.contains(&method) {
-            return RequestVerdict::Deny(format!(
-                "{method} is not available through browser-control"
-            ));
+            return RequestVerdict::Deny(format!("{method} is not available to agents"));
         }
         let params = object.get("params").unwrap_or(&Value::Null);
         if FLAT_ONLY_METHODS.contains(&method) && params.get("flatten") != Some(&Value::Bool(true))
         {
             return RequestVerdict::Deny(format!(
-                "{method} is available through browser-control only with flatten: true"
+                "{method} is available to agents only with flatten: true"
             ));
         }
         if method == "Target.attachToTarget" && self.pending_attaches.len() >= MAX_PENDING_ATTACHES
@@ -299,7 +386,7 @@ impl ExtensionCdpFilter {
                 return deny(SESSION_DENIED);
             }
             let Some(info) = self.sessions.get(session) else {
-                return deny("the session is not one browser-control attached");
+                return deny("the session is not one that was attached here");
             };
             if self.targets.contains(&info.target) {
                 return deny(SESSION_DENIED);
@@ -338,10 +425,25 @@ impl ExtensionCdpFilter {
         }
     }
 
-    /// Remember a forwarded agent request whose response opens a session.
+    /// Remember a forwarded agent request whose response opens a session, or describes the browser
+    /// itself (a `Target.getTargetInfo` on the root session that names no target).
     pub fn note_forwarded(&mut self, request: &Value) {
-        if request.get("method").and_then(Value::as_str) != Some("Target.attachToTarget") {
-            return;
+        match request.get("method").and_then(Value::as_str) {
+            Some("Target.attachToTarget") => {}
+            Some("Target.getTargetInfo") => {
+                if request.get("sessionId").is_none()
+                    && request.pointer("/params/targetId").is_none()
+                    && let Some(id) = request.get("id").and_then(Value::as_u64)
+                {
+                    // Forgetting the oldest one turns its answer into an error: fails closed.
+                    if self.pending_browser_info.len() >= MAX_PENDING_ATTACHES {
+                        self.pending_browser_info.pop_front();
+                    }
+                    self.pending_browser_info.push_back(id);
+                }
+                return;
+            }
+            _ => return,
         }
         let (Some(id), Some(target)) = (
             request.get("id").and_then(Value::as_u64),
@@ -404,15 +506,24 @@ impl ExtensionCdpFilter {
             // Never relay what the filter could not inspect.
             return Inbound::Drop;
         };
+        match self.inspect(&mut message) {
+            Inspected::Unchanged => Inbound::Deliver(raw.to_string()),
+            Inspected::Rewritten => Inbound::Deliver(message.to_string()),
+            Inspected::Drop => Inbound::Drop,
+        }
+    }
+
+    /// [`Self::inbound`] on a parsed message, which it may rewrite.
+    pub fn inspect(&mut self, message: &mut Value) -> Inspected {
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
             if Self::is_internal_id(id) {
-                return Inbound::Drop;
+                return Inspected::Drop;
             }
-            self.note_attach_response(id, &message);
-            return if self.rewrite_response(&mut message) {
-                Inbound::Deliver(message.to_string())
+            self.note_attach_response(id, message);
+            return if self.rewrite_response(id, message) {
+                Inspected::Rewritten
             } else {
-                Inbound::Deliver(raw.to_string())
+                Inspected::Unchanged
             };
         }
         if message
@@ -420,7 +531,7 @@ impl ExtensionCdpFilter {
             .and_then(Value::as_str)
             .is_some_and(|session| self.denied_sessions.contains(session))
         {
-            return Inbound::Drop;
+            return Inspected::Drop;
         }
         let method = message
             .get("method")
@@ -434,7 +545,7 @@ impl ExtensionCdpFilter {
             .and_then(Value::as_str);
         match method.as_str() {
             // Non-flat sessions are refused, so nothing legitimate arrives this way.
-            "Target.receivedMessageFromTarget" => return Inbound::Drop,
+            "Target.receivedMessageFromTarget" => return Inspected::Drop,
             "Target.attachedToTarget" => {
                 let session = params.get("sessionId").and_then(Value::as_str);
                 let kind = target_info.and_then(|info| self.hostile_kind(info));
@@ -469,7 +580,7 @@ impl ExtensionCdpFilter {
                         }
                         (None, None) => {}
                     }
-                    return Inbound::Drop;
+                    return Inspected::Drop;
                 }
             }
             "Target.targetCreated" | "Target.targetInfoChanged" => {
@@ -479,14 +590,14 @@ impl ExtensionCdpFilter {
                     if let Some(target) = info_target {
                         self.mark_hostile_target(target, kind);
                     }
-                    return Inbound::Drop;
+                    return Inspected::Drop;
                 }
             }
             "Target.targetDestroyed" | "Target.targetCrashed" => {
                 if let Some(target) = params.get("targetId").and_then(Value::as_str) {
                     self.forget_target_sessions(target);
                     if self.targets.contains(target) {
-                        return Inbound::Drop;
+                        return Inspected::Drop;
                     }
                 }
             }
@@ -499,16 +610,16 @@ impl ExtensionCdpFilter {
                 if session.is_some_and(|s| self.denied_sessions.contains(s))
                     || target.is_some_and(|t| self.targets.contains(t))
                 {
-                    return Inbound::Drop;
+                    return Inspected::Drop;
                 }
             }
             _ => {}
         }
         // Any other event that names the extension (service worker registrations, for example).
         if mentions(params, &self.extension_id) {
-            return Inbound::Drop;
+            return Inspected::Drop;
         }
-        Inbound::Deliver(raw.to_string())
+        Inspected::Unchanged
     }
 
     /// Whether the filter does not need a message that starts with `text`: an answer, which has only
@@ -649,9 +760,14 @@ impl ExtensionCdpFilter {
     }
 
     /// Hide hostile targets in any response: `targetInfos` lose them and a `targetInfo` of one
-    /// becomes an error. True when the message changed. Applied to every response, whatever
-    /// command it answers, so no bookkeeping can be outrun.
-    fn rewrite_response(&mut self, message: &mut Value) -> bool {
+    /// becomes an error, unless it is the answer about the browser itself, of which the ID and the
+    /// type are left. True when the message changed. Applied to every response, whatever command it
+    /// answers, so no bookkeeping can be outrun.
+    fn rewrite_response(&mut self, id: u64, message: &mut Value) -> bool {
+        let about_browser = match self.pending_browser_info.iter().position(|p| *p == id) {
+            Some(index) => self.pending_browser_info.remove(index).is_some(),
+            None => false,
+        };
         let mut hidden = Vec::new();
         let mut changed = false;
         if let Some(infos) = message
@@ -676,11 +792,25 @@ impl ExtensionCdpFilter {
             if let Some(target) = info.get("targetId").and_then(Value::as_str) {
                 hidden.push((target.to_string(), kind));
             }
-            let id = message.get("id").cloned().unwrap_or(Value::Null);
-            *message = json!({
-                "id": id,
-                "error": {"code": -32000, "message": NO_TARGET},
-            });
+            *message =
+                if about_browser && info.get("type").and_then(Value::as_str) == Some("browser") {
+                    json!({
+                        "id": id,
+                        "result": {"targetInfo": {
+                            "targetId": info.get("targetId").and_then(Value::as_str).unwrap_or(""),
+                            "type": "browser",
+                            "title": "",
+                            "url": "",
+                            "attached": true,
+                            "canAccessOpener": false,
+                        }},
+                    })
+                } else {
+                    json!({
+                        "id": id,
+                        "error": {"code": -32000, "message": NO_TARGET},
+                    })
+                };
             changed = true;
         }
         for (target, kind) in hidden {
@@ -2117,6 +2247,89 @@ mod tests {
         ] {
             assert!(!url_is_internal(url), "{url}");
         }
+    }
+
+    #[test]
+    fn the_browser_answers_about_itself_only_when_asked_without_a_target() {
+        let about = |id: u64| {
+            json!({"id": id, "result": {"targetInfo": {"targetId": "B", "type": "browser",
+                "title": "secret title", "url": "chrome://newtab", "attached": true,
+                "canAccessOpener": false}}})
+            .to_string()
+        };
+        let mut f = filter();
+        let ask = json!({"id": 1, "method": "Target.getTargetInfo"});
+        assert_eq!(f.check_request(&ask), RequestVerdict::Forward);
+        f.note_forwarded(&ask);
+        let Inbound::Deliver(answer) = f.inbound(&about(1)) else {
+            panic!("the answer was dropped");
+        };
+        // The ID and the type, nothing else of it.
+        assert_eq!(
+            parse(&answer)["result"]["targetInfo"],
+            json!({"targetId": "B", "type": "browser", "title": "", "url": "", "attached": true,
+                   "canAccessOpener": false})
+        );
+        // Knowing the ID is of no use: the target is refused without a lookup.
+        assert!(denied(&f, attach_request("B")));
+        assert!(denied(
+            &f,
+            json!({"id": 2, "method": "Target.getTargetInfo", "params": {"targetId": "B"}})
+        ));
+        // Asked once, answered once.
+        let Inbound::Deliver(answer) = f.inbound(&about(1)) else {
+            panic!("the answer was dropped");
+        };
+        assert!(parse(&answer)["error"].is_object(), "{answer}");
+        // A request that names a target, or runs on a session, gets no browser target.
+        let mut f = filter_with_page_session();
+        f.note_forwarded(
+            &json!({"id": 3, "method": "Target.getTargetInfo", "params": {"targetId": "P"}}),
+        );
+        f.note_forwarded(&json!({"id": 4, "method": "Target.getTargetInfo", "sessionId": "S"}));
+        for id in [3, 4] {
+            let Inbound::Deliver(answer) = f.inbound(&about(id)) else {
+                panic!("the answer was dropped");
+            };
+            assert!(parse(&answer)["error"].is_object(), "{answer}");
+        }
+        // And no other hostile target passes as the browser.
+        let mut f = filter();
+        f.note_forwarded(&ask);
+        let worker = json!({"id": 1, "result": {"targetInfo": worker_info("W")}});
+        let Inbound::Deliver(answer) = f.inbound(&worker.to_string()) else {
+            panic!("the answer was dropped");
+        };
+        assert!(parse(&answer)["error"].is_object(), "{answer}");
+    }
+
+    #[test]
+    fn the_next_client_knows_the_hostile_targets_and_no_session() {
+        let mut f = filter_with_page_session();
+        f.lookup_result("W", &json!({"result": {"targetInfo": worker_info("W")}}));
+        assert!(f.tracks_session("S"));
+        assert_eq!(f.root_sessions(), ["S"]);
+        let next = f.for_next_client();
+        assert!(!next.tracks_session("S"));
+        assert!(denied(
+            &next,
+            json!({"id": 1, "method": "Runtime.evaluate", "sessionId": "S"})
+        ));
+        assert!(denied(&next, attach_request("W")));
+    }
+
+    #[test]
+    fn a_request_is_refused_when_its_target_turned_hostile_while_it_waited() {
+        let mut f = filter_with_page_session();
+        let on_session = json!({"id": 1, "method": "Runtime.evaluate", "sessionId": "S"});
+        let on_target = attach_request("P");
+        let unknown = json!({"id": 1, "method": "Runtime.evaluate", "sessionId": "X"});
+        assert_eq!(f.check_again(&on_session), Ok(()));
+        assert_eq!(f.check_again(&on_target), Ok(()));
+        assert!(f.check_again(&unknown).is_err());
+        f.lookup_result("P", &json!({"result": {"targetInfo": worker_info("P")}}));
+        assert!(f.check_again(&on_session).is_err());
+        assert!(f.check_again(&on_target).is_err());
     }
 
     #[test]

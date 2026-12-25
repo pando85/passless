@@ -1089,6 +1089,13 @@ impl From<AgentProfileConfigRepr> for AgentProfileConfig {
 }
 
 impl AgentProfileConfig {
+    /// Whether an MCP server can drive the profile's browser: over its CDP port, or through the
+    /// daemon's relay in pipe mode, which serves one client and so no browser that sessions share.
+    pub fn serves_mcp(&self) -> bool {
+        self.browser_cdp_expose == Some(CdpExposeMode::Port)
+            || self.browser_scope == BrowserScope::Session
+    }
+
     /// The coarse RP scope of a browser session and its grant (at most [`MAX_GRANT_RP_IDS`]).
     ///
     /// A denied RP must still reach the daemon so that the deny is resolved and audited there, and
@@ -2310,6 +2317,24 @@ impl AgentConfig {
                 )
             })
             .collect()
+    }
+
+    /// The profiles an MCP server is pointed at when the user names none: those that expose a CDP
+    /// port, else those whose pipe-mode browser the daemon can serve to one.
+    pub fn mcp_profiles(&self) -> Vec<&str> {
+        let named = |usable: &dyn Fn(&AgentProfileConfig) -> bool| -> Vec<&str> {
+            self.profiles
+                .iter()
+                .filter(|(_, profile)| usable(profile))
+                .map(|(name, _)| name.as_str())
+                .collect()
+        };
+        let ports = named(&|profile| profile.browser_cdp_expose == Some(CdpExposeMode::Port));
+        if ports.is_empty() {
+            named(&AgentProfileConfig::serves_mcp)
+        } else {
+            ports
+        }
     }
 
     pub fn get_profile(&self, name: &str) -> Option<&AgentProfileConfig> {

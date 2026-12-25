@@ -24,8 +24,7 @@ async function settledStatus(client, what) {
 // credential lands in the human store) and then signs in with it. Judged by the RP server's verified records, the human
 // store and the daemon's audit (agent-path allows), never by the page text the agent reads; and the gateway's audit records
 // every call with its tool and outcome, never the token or the arguments.
-// Port-only: Playwright MCP needs a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-70', title: 'raa-gateway: register and sign in with a passkey over HTTP, allowlisted tools only', ci: true, timeoutMs: 240000 }, async ctx => {
+scenario({ id: 'E2E-70', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: register and sign in with a passkey over HTTP, allowlisted tools only', ci: true, timeoutMs: 240000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles });
   const rp = stack.rp.a;
   const gw = await stack.gateway({ tokens: [{ id: 'agent1', profile: 'remote' }] });

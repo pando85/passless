@@ -227,10 +227,12 @@ daemon, reads the cookies for one URL over the CDP endpoint it already holds and
 sends them to Firecrawl's REST API with that request. It is limited to the sites in
 `[agents.firecrawl]` where the profile may sign in.
 
-- It works in port mode, the only mode hosted MCP servers support. Behind the
-  gateway the remote agent has no CDP, so the session stays hidden from it. A local
-  port-mode agent could read the session anyway; for it the tool adds convenience,
-  not a boundary.
+- In pipe mode the wrapper cannot open a second CDP connection, so the daemon reads
+  the cookies and checks the site against its own configuration (ADR 0014 section
+  4.3).
+- Behind the gateway the remote agent has no CDP, so the session stays hidden from
+  it. A local agent could read the session anyway; for it the tool adds
+  convenience, not a boundary.
 - Nothing is stored: the browser is the session's only holder, so there are no
   handles, leases or renewal yet. Those remain phase 5, with pipe mode.
 - Proof of concept (self-hosted images pinned in `compose.firecrawl.yaml`): cookies
