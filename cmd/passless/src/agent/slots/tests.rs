@@ -346,7 +346,8 @@ fn one_browser_after_the_other_runs_beside_the_server() {
     launcher.say(FromSlot::OverLimit, &[]);
     assert_eq!(first_events.recv_timeout(WAIT), Ok(SlotEvent::OverLimit));
 
-    // The next one waits until the last one is gone.
+    // It is told to stop once. The next one waits until it is gone.
+    slot.stop_browser(first.number).unwrap();
     slot.stop_browser(first.number).unwrap();
     launcher.hears(ToSlot::StopBrowser);
     let (sender, second_events) = mpsc::channel();

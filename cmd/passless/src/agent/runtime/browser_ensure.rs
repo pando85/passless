@@ -161,15 +161,9 @@ impl AgentRuntime {
                 if !relayed {
                     return Ok(endpoint);
                 }
-                {
-                    let relay = self.serve_cdp_relay(
-                        lease_id,
-                        (profile_id, session_id),
-                        external_principal,
-                        client_roots,
-                    );
-                    relay.map(Some)
-                }
+                let session = (profile_id, session_id);
+                self.serve_cdp_relay(lease_id, session, external_principal, client_roots)
+                    .map(Some)
             })
         };
 

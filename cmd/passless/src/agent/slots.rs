@@ -1383,14 +1383,15 @@ impl Slot {
     pub fn stop_browser(&self, number: u64) -> Result<(), String> {
         let _sending = self.sending();
         let until = Instant::now() + self.shared.options.stop_within;
-        let runs = self.with_lease(|lease| {
+        let is_new = self.with_lease(|lease| {
             let runs = lease.running.contains(&Part::Browser) && lease.browsers == number;
-            if runs {
-                lease.stopping.get_or_insert(until);
+            let is_new = runs && lease.stopping.is_none();
+            if is_new {
+                lease.stopping = Some(until);
             }
-            Ok(runs)
+            Ok(is_new)
         })?;
-        if !runs {
+        if !is_new {
             return Ok(());
         }
         self.send(&ToSlot::StopBrowser)
