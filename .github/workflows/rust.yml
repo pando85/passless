@@ -186,6 +186,12 @@ jobs:
       - name: Run agent E2E in pipe mode (selection)
         run: make test-agent-e2e-pipe
 
+      - name: Test the launcher of browser slots (bubblewrap, Chromium)
+        run: |
+          CHROMIUM=$(ls -d "$GITHUB_WORKSPACE"/target/agent-e2e-cache/ms-playwright/chromium-*/chrome-linux64/chrome)
+          export CHROMIUM
+          cargo test -p raa-browser --test slot -- --ignored
+
       - name: Show AppArmor denials
         if: failure()
         run: |
@@ -255,6 +261,18 @@ jobs:
       - name: Run tests
         shell: bash
         run: cargo test --verbose
+
+      # On x86_64 the agent E2E job does it: bubblewrap of Ubuntu 22.04 is too old for the tests.
+      - name: Test the launcher of browser slots (bubblewrap)
+        if: matrix.job.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # As in the agent E2E job: it takes all capabilities inside of bubblewrap.
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          fi
+          cargo test -p raa-browser --test slot -- --ignored --skip chromium
 
       - name: Test managed vault mount lifecycle
         if: matrix.job.target == 'x86_64-unknown-linux-gnu'

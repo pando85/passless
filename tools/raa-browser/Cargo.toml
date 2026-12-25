@@ -1,0 +1,15 @@
+[package]
+name = "raa-browser"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Launcher of a browser slot: runs the browser of one agent session at a time for the passless daemon"
+
+[dependencies]
+libc.workspace = true
+passless-core = { workspace = true, features = ["slot"] }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3.14"
