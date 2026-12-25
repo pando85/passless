@@ -190,6 +190,7 @@ sequenceDiagram
 | You delete the passkey through passless | Deleted. Without network or login: as soon as both are back |
 | You take its site off the list | Deleted after the restart. If that is more than half of your copies, only after you confirm it |
 | Its file is missing | Kept, until you confirm |
+| You delete a passkey that cannot be opened, for example because its file is damaged | Kept, until you confirm: it may be the last good one |
 | You deleted it, and later it is back at the server, for example from a backup | Kept, until you confirm. passless remembers your last 512 deletions, for 180 days |
 | You turn your computer off, lose it, or remove `[sync]` | Kept |
 | `passless sync logout` | Kept. Deleted with `--delete-copies` |

@@ -17,7 +17,7 @@ pub mod forward;
 
 use self::forward::Forwards;
 
-use crate::connections::all_end;
+use crate::connections::ended_before;
 use crate::refusals::Rarely;
 use crate::share::Limits;
 use crate::tls::{self, Validity, certificates, digest, private_key, provider, read};
@@ -89,6 +89,8 @@ const KEEPALIVE: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
+/// For [`Peers::reach`].
+pub const DEFAULT_REACH: Duration = Duration::from_secs(15);
 /// No certificate is followed further than this: 100 years.
 const MAX_VALIDITY: u64 = 100 * 365 * 24 * 60 * 60;
 
@@ -101,6 +103,9 @@ pub struct Peers {
     pub tls: PeerTls,
     /// How often the certificate files are looked at.
     pub reload: Duration,
+    /// How long the gateway may take at its start to reach the others, before it is ready without them;
+    /// 0: it does not try.
+    pub reach: Duration,
     pub forwards: Arc<Forwards>,
 }
 
@@ -329,15 +334,15 @@ pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(BACKLOG)
 }
 
-/// Serve `app` to peers until `shutdown` completes, and then the requests that are still open, for `last`. The
-/// connections of those that take longer are returned; dropping them closes them.
+/// Serve `app` to peers until `shutdown` completes, and then the requests that are still open, until `last` does.
+/// The connections of those that take longer are returned; dropping them closes them.
 pub async fn serve(
     listener: TcpListener,
     tls: PeerTls,
     app: Router,
     limits: Limits,
-    last: Duration,
     shutdown: impl Future<Output = ()>,
+    last: impl Future<Output = ()>,
 ) -> JoinSet<()> {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let requests = Arc::new(Semaphore::new(limits.all));
@@ -377,7 +382,7 @@ pub async fn serve(
         while connections.try_join_next().is_some() {}
     }
     drop(listener);
-    all_end(&mut connections, last).await;
+    ended_before(&mut connections, last).await;
     connections
 }
 

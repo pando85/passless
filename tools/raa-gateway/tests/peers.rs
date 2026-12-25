@@ -16,6 +16,7 @@ use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
 use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
+use raa_gateway::drain::Drain;
 use raa_gateway::handle::{EnvKeys, Handles};
 use raa_gateway::metrics;
 use raa_gateway::navigation::LOOKUPS;
@@ -30,9 +31,10 @@ use raa_gateway::token::{Credential, Principal, TokenFile};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::{Value, json};
+use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_rustls::TlsConnector;
 
 /// The name in the peers' certificate.
@@ -213,6 +215,19 @@ struct Options {
     connections: Option<Limits>,
     /// Another CA that signed its certificate.
     signed_by: Option<Ca>,
+    drain: Option<Drain>,
+    cut: Arc<Notify>,
+    /// Without it, a gateway makes no connections that the test does not cause.
+    reach: Duration,
+}
+
+/// `limit` and `idle` in milliseconds.
+fn drain(limit: u64, idle: u64) -> Drain {
+    Drain {
+        limit: Duration::from_millis(limit),
+        idle: Duration::from_millis(idle),
+        settle: Duration::from_millis(300),
+    }
 }
 
 impl Group {
@@ -292,8 +307,11 @@ impl Group {
                 members: Members::Fixed(self.members.clone()),
                 tls: PeerTls::load(files.clone(), NAME).unwrap(),
                 reload: Duration::from_millis(50),
+                reach: options.reach,
                 forwards: forwards.clone(),
             }),
+            drain: options.drain,
+            cut: options.cut,
             tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: McpServer::Playwright,
@@ -355,6 +373,7 @@ impl Group {
             members: Members::Fixed(self.members.clone()),
             tls: PeerTls::load(self.ca.write(dir.path()), NAME).unwrap(),
             reload: Duration::from_secs(60),
+            reach: Duration::ZERO,
             forwards: Arc::default(),
         };
         let limits = limits(1, 1);
@@ -392,10 +411,31 @@ impl Gateway {
     }
 
     async fn stop(mut self) {
+        self.begin_stop();
+        self.task.await.unwrap().unwrap();
+    }
+
+    fn begin_stop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        self.task.await.unwrap().unwrap();
+    }
+
+    /// Why sessions ended here.
+    fn ends(&self) -> Vec<String> {
+        let audit = self.audit();
+        let ends = audit.iter().filter(|line| line["event"] == "session_end");
+        ends.map(|line| line["outcome"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Open a session of `token` here, wherever the user belongs.
+    async fn open_here(&self, token: &str) -> String {
+        let opened = self
+            .ask_as_peer("POST", token, None, Some(&initialize()))
+            .await;
+        assert_eq!(opened.status, 200, "{}", opened.body);
+        opened.session().to_string()
     }
 
     /// A request as a peer passes it on, for [`CLIENT`].
@@ -482,7 +522,7 @@ impl Gateway {
             .await
             .unwrap();
         let line = reply.body.lines().find_map(|line| line.strip_prefix(name));
-        line.map(|value| value.trim().parse().unwrap())
+        line.map(|value| value.trim().parse::<f64>().unwrap().ceil() as u64)
     }
 
     /// Whom this gateway refused, and why.
@@ -1980,6 +2020,13 @@ async fn large_requests_do_not_use_up_the_memory() {
         }
     };
     let small = call("fake_wait", json!({ "ms": 1 }));
+    // Until it has ended, the others wait, and need their memory.
+    let hold = call("fake_wait", json!({ "ms": 30_000, "until": seen }));
+    let held = async |before: usize| {
+        while owner.calls().len() == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
     let bob = owner
         .ask_as_peer("POST", &group.bob, None, Some(&initialize()))
         .await;
@@ -1991,7 +2038,10 @@ async fn large_requests_do_not_use_up_the_memory() {
             refused.fetch_add(u32::from(answer.status == 503), Ordering::SeqCst);
             answer
         };
+        let before = owner.calls().len();
+        let first = ask(&group.alice, &session, &hold);
         let many = async {
+            held(before).await;
             tokio::join!(
                 ask(&group.alice, &session, &large),
                 ask(&group.alice, &session, &large),
@@ -2005,7 +2055,8 @@ async fn large_requests_do_not_use_up_the_memory() {
             std::fs::write(&seen, "").unwrap();
             answer
         };
-        let ((a, b, c, d), other) = tokio::join!(many, other);
+        let (first, (a, b, c, d), other) = tokio::join!(first, many, other);
+        assert_eq!(first.status, 200, "{way}: {}", first.body);
         assert_eq!(other.status, 200, "{way}: {}", other.body);
         let mut statuses = [a, b, c, d].map(|answer| {
             assert!(
@@ -2098,16 +2149,22 @@ async fn large_requests_do_not_use_up_the_memory() {
         refused.fetch_add(u32::from(status == 503), Ordering::SeqCst);
         status
     };
+    let before = owner.calls().len();
+    let first = owner.ask("POST", &group.alice, Some(&session), Some(&hold));
     let ask = async || {
+        held(before).await;
         let answer = owner.ask("POST", &group.alice, Some(&session), Some(&large));
         count(answer.await.status)
     };
-    let unknown = async || count(chunked(&large).await[9..12].parse().unwrap());
+    let unknown = async {
+        held(before).await;
+        count(chunked(&large).await[9..12].parse().unwrap())
+    };
     let all_seen = async {
         refusals(1).await;
         std::fs::write(&seen, "").unwrap();
     };
-    let (one, two, three, ()) = tokio::join!(ask(), ask(), unknown(), all_seen);
+    let (_, one, two, three, ()) = tokio::join!(first, ask(), ask(), unknown, all_seen);
     let mut statuses = [one, two, three];
     statuses.sort();
     assert_eq!(statuses, [200, 200, 503]);
@@ -2177,56 +2234,447 @@ async fn a_request_without_its_client_is_counted_once() {
     }
 }
 
+/// Whether this gateway is ready, which also needs a daemon ([`answer_as_daemon`]).
+async fn is_ready(gateway: &Gateway) -> bool {
+    let stream = TcpStream::connect(gateway.addr).await.unwrap();
+    let answer = exchange(stream, "GET", "/readyz", &[], None).await.unwrap();
+    assert!([200, 503].contains(&answer.status), "{}", answer.body);
+    answer.status == 200
+}
+
+/// Hang up on whoever connects, which counts as an answer.
+fn answer_as_daemon(gateway: &Gateway) {
+    let socket = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+    let path = gateway.dir.path().join("admin.sock");
+    socket.bind(&SockAddr::unix(path).unwrap()).unwrap();
+    socket.listen(4).unwrap();
+    std::thread::spawn(move || while socket.accept().is_ok() {});
+}
+
+/// Clients would lose the sessions of a gateway that this one cannot reach yet. Later it does not matter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_gateway_is_ready_when_it_has_reached_the_others() {
+    let group = Group::new(2).await;
+    let options = |reach| Options {
+        reach: Duration::from_secs(reach),
+        ..Options::default()
+    };
+    let new = group.start_with(0, options(600)).await;
+    answer_as_daemon(&new);
+    // Longer than it takes to see the daemon.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(!is_ready(&new).await);
+    // It serves all the same.
+    new.open().await;
+    let other = group.start(1).await;
+    let becomes_ready = async |gateway: &Gateway| {
+        let started = std::time::Instant::now();
+        while !is_ready(gateway).await {
+            assert!(started.elapsed() < Duration::from_secs(20), "never ready");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        started.elapsed()
+    };
+    becomes_ready(&new).await;
+    other.stop().await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(is_ready(&new).await);
+    new.stop().await;
+
+    // One that is gone does not hold it up for ever.
+    let alone = group.start_with(1, options(8)).await;
+    answer_as_daemon(&alone);
+    let took = becomes_ready(&alone).await;
+    assert!(took > Duration::from_secs(6), "{took:?}");
+
+    // One that refuses its certificate is not reached.
+    let refused = Options {
+        signed_by: Some(Ca::new()),
+        ..options(8)
+    };
+    let refused = group.start_with(0, refused).await;
+    answer_as_daemon(&refused);
+    let took = becomes_ready(&refused).await;
+    assert!(took > Duration::from_secs(6), "{took:?}");
+    refused.stop().await;
+    alone.stop().await;
+}
+
+/// A gateway that drains keeps its sessions while they are used, and new ones start elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_drains_lets_its_sessions_finish() {
+    let group = Group::new(2).await;
+    let options = Options {
+        drain: Some(drain(60_000, 4000)),
+        ..Options::default()
+    };
+    let (mut stopping, other) = (group.start_with(0, options).await, group.start(1).await);
+    let own = stopping.open_here(&group.alice).await;
+    let theirs = other.open_here(&group.alice).await;
+    let slow = call("fake_wait", json!({ "ms": 1200 }));
+    let click = call("browser_click", json!({ "ref": "e1" }));
+
+    let draining = "raa_gateway_draining_seconds";
+    assert_eq!(stopping.metric(draining).await, Some(0));
+    let shutdown = stopping.shutdown.take().unwrap();
+    let (slow, ()) = tokio::join!(
+        stopping.ask("POST", &group.alice, Some(&own), Some(&slow)),
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = shutdown.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for user in [&group.alice, &group.bob] {
+                let opened = stopping.ask("POST", user, None, Some(&initialize())).await;
+                assert_eq!(opened.status, 200, "{}", opened.body);
+            }
+            let asked = stopping
+                .ask_as_peer("POST", &group.bob, None, Some(&initialize()))
+                .await;
+            assert_eq!(asked.status, 503);
+            assert_eq!(asked.header("x-raa-verdict"), Some("draining"));
+        }
+    );
+    assert_eq!(slow.status, 200, "{}", slow.body);
+    assert_eq!((stopping.started(), other.started()), (1, 3));
+    // Longer than a session may be idle, but it is used.
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(5500) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for (gateway, session) in [(&stopping, &own), (&other, &own), (&stopping, &theirs)] {
+            let clicked = gateway
+                .ask("POST", &group.alice, Some(session), Some(&click))
+                .await;
+            assert_eq!(clicked.status, 200, "{}", clicked.body);
+        }
+    }
+    assert!(!stopping.task.is_finished());
+    assert!(stopping.metric(draining).await > Some(1));
+    assert_eq!(other.metric(draining).await, Some(0));
+    // Now it is not.
+    let stopped = tokio::time::timeout(Duration::from_secs(20), &mut stopping.task).await;
+    stopped.expect("drained").unwrap().unwrap();
+    assert_eq!(stopping.ends(), ["drained"]);
+    let gone = other
+        .ask("POST", &group.alice, Some(&own), Some(&click))
+        .await;
+    assert_eq!(gone.status, 404);
+    other.stop().await;
+}
+
+/// Sessions that are in use when the time is up, or when it must stop at once, end at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_left_after_draining_ends_together() {
+    for at_once in [false, true] {
+        let group = Group::new(1).await;
+        let options = Options {
+            drain: Some(drain(if at_once { 600_000 } else { 1000 }, 600_000)),
+            ..Options::default()
+        };
+        let cut = options.cut.clone();
+        let mut gateway = group.start_with(0, options).await;
+        // A server that is busy does not notice the end of its input: each takes the whole grace of 2 s.
+        let busy = call("fake_wait", json!({ "ms": 60_000 }));
+        let mut sessions = Vec::new();
+        for user in [&group.alice, &group.alice, &group.bob, &group.bob] {
+            sessions.push((user, gateway.open_here(user).await));
+        }
+        let shutdown = gateway.shutdown.take().unwrap();
+        let calls = async {
+            let calls = sessions
+                .iter()
+                .map(|(user, session)| gateway.ask("POST", user, Some(session), Some(&busy)));
+            let calls: [_; 4] = calls.collect::<Vec<_>>().try_into().ok().unwrap();
+            let [a, b, c, d] = calls;
+            let (a, b, c, d) = tokio::join!(a, b, c, d);
+            [a, b, c, d]
+        };
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = shutdown.send(());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if at_once {
+                cut.notify_one();
+            }
+        };
+        let started = std::time::Instant::now();
+        let (answers, ()) = tokio::join!(calls, stop);
+        for answer in answers {
+            assert_eq!(answer.status, 200);
+            assert!(answer.body.contains("the result is unknown"));
+        }
+        let stopped = tokio::time::timeout(Duration::from_secs(3), &mut gateway.task).await;
+        stopped.expect("stopped").unwrap().unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(7500), "{at_once}: {took:?}");
+        assert_eq!(gateway.ends(), ["gateway_shutdown"; 4]);
+    }
+}
+
+/// Without draining, what is nearly done may finish, and nothing else holds up the stop. A second signal does not
+/// wait for that either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_without_draining_does_not_wait_for_long_calls() {
+    let group = Group::new(1).await;
+    let options = Options {
+        connections: Some(Limits {
+            last: Duration::from_secs(2),
+            ..Limits::new(64)
+        }),
+        ..Options::default()
+    };
+    let mut gateway = group.start_with(0, options).await;
+    let sessions = [gateway.open().await, gateway.open().await];
+    // Has nothing to do, and ends as soon as the gateway ends the sessions.
+    gateway.open().await;
+    let shutdown = gateway.shutdown.take().unwrap();
+    let ask = async |session: &str, ms: u64| {
+        let wait = call("fake_wait", json!({ "ms": ms }));
+        gateway
+            .ask("POST", &group.alice, Some(session), Some(&wait))
+            .await
+            .body
+    };
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = shutdown.send(());
+        let stopping = std::time::Instant::now();
+        while gateway.ends().is_empty() {
+            assert!(stopping.elapsed() < Duration::from_secs(20), "none ends");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stopping.elapsed()
+    };
+    let (short, long, left) =
+        tokio::join!(ask(&sessions[0], 1200), ask(&sessions[1], 60_000), stop);
+    // What is open then may finish.
+    assert!(left > Duration::from_millis(1900), "{left:?}");
+    assert!(!short.contains("isError"), "{short}");
+    assert!(long.contains("the result is unknown"), "{long}");
+    let stopped = tokio::time::timeout(Duration::from_secs(10), &mut gateway.task).await;
+    stopped.expect("stopped").unwrap().unwrap();
+
+    let options = Options {
+        connections: Some(Limits {
+            last: Duration::from_secs(60),
+            ..Limits::new(64)
+        }),
+        ..Options::default()
+    };
+    let cut = options.cut.clone();
+    let mut gateway = group.start_with(0, options).await;
+    let session = gateway.open().await;
+    let shutdown = gateway.shutdown.take().unwrap();
+    let hang = call("fake_wait", json!({ "ms": 60_000 }));
+    let (answer, ()) = tokio::join!(
+        gateway.ask("POST", &group.alice, Some(&session), Some(&hang)),
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = shutdown.send(());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(gateway.ends(), Vec::<String>::new());
+            cut.notify_one();
+        }
+    );
+    assert!(answer.body.contains("the result is unknown"));
+    let stopped = tokio::time::timeout(Duration::from_secs(10), &mut gateway.task).await;
+    stopped.expect("stopped").unwrap().unwrap();
+}
+
+/// The session goes on at its owner, but this gateway will not have the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_is_passed_on_has_an_unknown_result_when_the_time_is_up() {
+    for at_once in [false, true] {
+        let group = Group::new(2).await;
+        let options = Options {
+            drain: Some(drain(if at_once { 600_000 } else { 1000 }, 600_000)),
+            ..Options::default()
+        };
+        let cut = options.cut.clone();
+        let (mut stopping, owner) = (group.start_with(0, options).await, group.start(1).await);
+        let session = owner.open_here(&group.alice).await;
+        let shutdown = stopping.shutdown.take().unwrap();
+        let hang = call("fake_wait", json!({ "ms": 60_000 }));
+        let (answer, ()) = tokio::join!(
+            stopping.ask("POST", &group.alice, Some(&session), Some(&hang)),
+            async {
+                while owner.calls().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let _ = shutdown.send(());
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                if at_once {
+                    cut.notify_one();
+                }
+            }
+        );
+        assert_eq!(answer.status, 200);
+        assert!(
+            answer.body.contains("the result is unknown"),
+            "{}",
+            answer.body
+        );
+        let stopped = tokio::time::timeout(Duration::from_secs(10), &mut stopping.task).await;
+        stopped.expect("stopped").unwrap().unwrap();
+        assert_eq!(stopping.forwarded("lost"), 1);
+        let audit = stopping.audit();
+        let told = audit
+            .iter()
+            .filter(|line| line["outcome"] == "result_unknown");
+        assert_eq!(told.count(), 1);
+        assert_eq!(owner.ends(), Vec::<String>::new());
+        owner.stop().await;
+    }
+}
+
+/// A gateway that drains may be the last one with a user who was removed. That is no reason to ask them to wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_user_is_refused_while_the_last_gateway_drains() {
+    let (group, idp) = (Group::new(2).await, Idp::start().await);
+    let old = Options {
+        oidc: idp.oidc(&["alice", "zoe"]),
+        drain: Some(drain(60_000, 60_000)),
+        ..Options::default()
+    };
+    let new = Options {
+        oidc: idp.oidc(&["alice"]),
+        ..Options::default()
+    };
+    let (mut old, new) = (
+        group.start_with(0, old).await,
+        group.start_with(1, new).await,
+    );
+    let zoe = idp.token("zoe");
+    let session = old.open_here(&zoe).await;
+    let _ = old.shutdown.take().unwrap().send(());
+    while old.metric("raa_gateway_draining_seconds").await == Some(0) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let refused = new.ask("POST", &zoe, None, Some(&initialize())).await;
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    let expected = ("oidc:idp:zoe".to_string(), "unassigned_subject".to_string());
+    assert_eq!(new.refused(), [expected]);
+    let ended = new.ask("DELETE", &zoe, Some(&session), None).await;
+    assert_eq!(ended.status, 204);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), &mut old.task).await;
+    stopped.expect("drained").unwrap().unwrap();
+    new.stop().await;
+}
+
+/// A gateway without sessions may still be passing on a call to another one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_is_passed_on_outlives_the_sessions() {
+    let group = Group::new(2).await;
+    let options = Options {
+        drain: Some(drain(60_000, 60_000)),
+        ..Options::default()
+    };
+    let (mut stopping, owner) = (group.start_with(0, options).await, group.start(1).await);
+    let session = owner.open_here(&group.alice).await;
+    let shutdown = stopping.shutdown.take().unwrap();
+    let wait = call("fake_wait", json!({ "ms": 4000 }));
+    let (answer, ()) = tokio::join!(
+        stopping.ask("POST", &group.alice, Some(&session), Some(&wait)),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = shutdown.send(());
+            // It has no session itself, but its process must not end yet.
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+            assert!(!stopping.task.is_finished());
+        }
+    );
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let stopped = tokio::time::timeout(Duration::from_secs(3), &mut stopping.task).await;
+    stopped.expect("stopped").unwrap().unwrap();
+    owner.stop().await;
+}
+
 /// Calls whose clients have gone go on, but they do not keep the user out: not from other sessions, and above all
 /// not from ending the one that hangs.
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_that_were_given_up_do_not_shut_the_user_out() {
     let group = Group::new(2).await;
     let (gateway, owner) = (group.start(0).await, group.start(1).await);
-    let mut sessions = Vec::new();
-    for _ in 0..2 {
-        let opened = owner
-            .ask_as_peer("POST", &group.alice, None, Some(&initialize()))
-            .await;
-        sessions.push(opened.session().to_string());
-    }
-    let [stuck, other] = sessions.try_into().unwrap();
-    let hang = call("fake_wait", json!({ "ms": 60_000 }));
+    let stuck = owner.open_here(&group.alice).await;
+    let other = owner.open_here(&group.alice).await;
+    let hang = call("fake_wait", json!({ "ms": 120_000 }));
     let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
-    let give_up = async |calls: usize| {
-        let mut asked = tokio::task::JoinSet::new();
-        for _ in 0..calls {
-            let headers = [
-                format!("Authorization: Bearer {}", group.alice),
-                format!("Mcp-Session-Id: {stuck}"),
-            ];
-            let (at, hang) = (gateway.addr, hang.clone());
-            asked.spawn(async move {
-                let stream = TcpStream::connect(at).await.unwrap();
-                exchange(stream, "POST", "/mcp", &headers, Some(&hang)).await
-            });
-        }
-        tokio::time::sleep(Duration::from_millis(2000)).await;
-        asked.shutdown().await;
-    };
     let ask = async |method: &str, session: &str, body: Option<&Value>| {
         gateway
             .ask(method, &group.alice, Some(session), body)
             .await
             .status
     };
-    // As many as a user may have on their way.
-    give_up(32).await;
-    assert_eq!(ask("POST", &other, Some(&list)).await, 503);
-    tokio::time::sleep(Duration::from_millis(6000)).await;
-    assert_eq!(ask("POST", &other, Some(&list)).await, 200);
-    assert_eq!(gateway.forwarded("given_up"), 32);
-    give_up(32).await;
-    assert_eq!(ask("POST", &other, Some(&list)).await, 503);
+    let becomes = async |status: u16| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while ask("POST", &other, Some(&list)).await != status {
+            assert!(tokio::time::Instant::now() < deadline, "never {status}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    // More than a user may have on their way, which take each place that gets free, until there is none left; then
+    // all clients go away.
+    let give_up = async || {
+        let mut asked = tokio::task::JoinSet::new();
+        for _ in 0..40 {
+            let headers = [
+                format!("Authorization: Bearer {}", group.alice),
+                format!("Mcp-Session-Id: {stuck}"),
+            ];
+            let (at, hang) = (gateway.addr, hang.clone());
+            asked.spawn(async move {
+                loop {
+                    let stream = TcpStream::connect(at).await.unwrap();
+                    let _ = exchange(stream, "POST", "/mcp", &headers, Some(&hang)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        }
+        becomes(503).await;
+        asked.shutdown().await;
+    };
+    give_up().await;
+    becomes(200).await;
+    assert!(gateway.forwarded("given_up") > 0);
+    give_up().await;
     assert_eq!(ask("DELETE", &stuck, None).await, 204);
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert_eq!(ask("POST", &other, Some(&list)).await, 200);
+    becomes(200).await;
     assert_eq!(ask("POST", &stuck, Some(&list)).await, 404);
+    for gateway in [gateway, owner] {
+        gateway.stop().await;
+    }
+}
+
+/// The memory for a call is free when the MCP server has it, or the other gateway: a browser that hangs does not keep
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_call_that_hangs_does_not_keep_the_memory() {
+    let group = Group::new(2).await;
+    let (gateway, owner) = (group.start(0).await, group.start(1).await);
+    let hang = call(
+        "fake_wait",
+        json!({ "ms": 120_000, "text": "x".repeat(4_000_000) }),
+    );
+    for (asked, user) in [(&owner, &group.alice), (&gateway, &group.bob)] {
+        let mut hanging = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let session = owner.open_here(user).await;
+            let headers = [
+                format!("Authorization: Bearer {user}"),
+                format!("Mcp-Session-Id: {session}"),
+            ];
+            let (at, hang) = (asked.addr, hang.clone());
+            let started = owner.calls().len();
+            hanging.spawn(async move {
+                let stream = TcpStream::connect(at).await.unwrap();
+                exchange(stream, "POST", "/mcp", &headers, Some(&hang)).await
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while owner.calls().len() == started {
+                assert!(tokio::time::Instant::now() < deadline, "never called");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
     for gateway in [gateway, owner] {
         gateway.stop().await;
     }

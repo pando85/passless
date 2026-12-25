@@ -82,6 +82,17 @@ impl Share {
         used.release(&self.user, std::mem::take(&mut self.amount));
         Err(full)
     }
+
+    /// A part of it as a share of its own, to be given back at another time.
+    pub fn split_off(&mut self, amount: usize) -> Share {
+        let amount = amount.min(self.amount);
+        self.amount -= amount;
+        Share {
+            shares: self.shares.clone(),
+            user: self.user.clone(),
+            amount,
+        }
+    }
 }
 
 impl Used {
@@ -133,6 +144,15 @@ mod tests {
         assert_eq!(eve.grow_to(6), Err(Full::All));
         assert!(shares.take("alice", 5).is_ok());
         drop((first, second, eve, mallory, bob));
+        // A part can be given back alone.
+        let mut whole = shares.take("alice", 5).unwrap();
+        let mut part = whole.split_off(3);
+        assert!(shares.take("alice", 2).is_err());
+        drop(whole);
+        assert!(shares.take("alice", 3).is_ok());
+        assert!(shares.take("alice", 4).is_err());
+        assert_eq!(part.split_off(9).amount, 3);
+        drop(part);
         let used = shares.lock();
         assert_eq!((used.all, used.users.len()), (0, 0));
     }

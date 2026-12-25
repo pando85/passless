@@ -1008,6 +1008,29 @@ fn a_change_by_git_that_takes_a_moment_asks_nothing() {
     assert!(world.log().is_empty());
 }
 
+/// The copy at the server may be the only good one.
+#[test]
+fn the_deletion_of_a_passkey_that_cannot_be_opened_waits_for_the_user() {
+    let world = World::new();
+    let mut pc = world.synced(3);
+    fs::write(pc.file(1, LISTED), b"damaged").unwrap();
+    {
+        let mut store = lock_shared_storage(&pc.store);
+        let is_synced = |site| store.other_copies(site).is_synced;
+        assert!(is_synced(LISTED) && !is_synced("other.example"));
+        store.delete_unopened(&[1; 4]).unwrap();
+    }
+    assert!(!pc.file(1, LISTED).exists());
+    // The user was told that it takes a moment.
+    pc.run(MINUTE / 3);
+    assert_eq!(world.copies().len(), 3);
+    let held = pc.held();
+    assert_eq!(held, [key(1)].into());
+    pc.confirm(&held);
+    pc.run(MINUTE);
+    assert_eq!(world.copies().len(), 2);
+}
+
 #[test]
 fn a_held_passkey_that_is_back_when_the_user_confirms_is_not_deleted() {
     let world = World::new();

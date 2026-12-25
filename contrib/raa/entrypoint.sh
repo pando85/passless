@@ -1,6 +1,7 @@
 #!/bin/bash
 # RAA container entrypoint (run by tini): the agents-only daemon and the gateway. SIGTERM/SIGINT
-# stop both; if either exits, the other is stopped and the container exits.
+# stop both; if either exits, the other is stopped and the container exits. A gateway with peers may
+# let its sessions go on after SIGTERM (drain_timeout); SIGINT, or a second SIGTERM, ends them at once.
 #
 # RAA_BACKEND selects the credential store: `local` (/data/fido2) or `pass` (your password store,
 # cloned from RAA_PASS_GIT_URL into /data/password-store and kept in sync by passless). Unset, the
@@ -249,21 +250,31 @@ unset "${gateway_keys[@]}"
 stopping=0
 stop() {
 	stopping=1
-	kill -TERM "$gateway" 2>/dev/null || true
+	kill "-$1" "$gateway" 2>/dev/null || true
 }
-trap stop TERM INT
+trap 'stop TERM' TERM
+trap 'stop INT' INT
 
 status=0
 wait -n "$daemon" "$gateway" || status=$?
 if [ "$stopping" = 0 ]; then
 	echo "raa-entrypoint: a service exited (status $status); stopping the container" >&2
 	[ "$status" = 0 ] && status=1
-	stop
 else
 	status=0
 fi
-# The gateway first, so its sessions end before the daemon goes.
-wait "$gateway" 2>/dev/null || true
+# The gateway first, so its sessions end before the daemon goes. It may drain for minutes, but not
+# without the daemon. A signal ends a `wait`, so this looks again.
+while kill -0 "$gateway" 2>/dev/null; do
+	if kill -0 "$daemon" 2>/dev/null; then
+		wait -n "$daemon" "$gateway" 2>/dev/null || true
+	else
+		[ "$status" != 0 ] || log "the daemon exited; stopping the gateway at once"
+		status=1
+		stop INT
+		wait "$gateway" 2>/dev/null || true
+	fi
+done
 # The daemon ends the browsers that are left, and its last audit record is the stop.
 kill -INT "$daemon" 2>/dev/null || true
 wait "$daemon" 2>/dev/null || true

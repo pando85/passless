@@ -5,7 +5,7 @@ use crate::storage::pass::sync::PassGitSync;
 use crate::storage::pass::{
     GpgBackend, PassStorageAdapter as InnerPassStorageAdapter, TEMP_FILE_EXCLUDE_PATTERN,
 };
-use crate::storage::{CredentialFilter, CredentialStorage, RelyingPartyMetadata};
+use crate::storage::{CredentialFilter, CredentialStorage, OtherCopies, RelyingPartyMetadata};
 #[cfg(feature = "sync")]
 use crate::storage::{Stamp, SyncReader, pass::reader::PassReader};
 use git2::{Oid, Repository};
@@ -486,6 +486,13 @@ impl CredentialStorage for PassStorageAdapter {
         }
     }
 
+    fn other_copies(&self, _rp_id: &str) -> OtherCopies {
+        OtherCopies {
+            git: self.sync.copies(),
+            ..OtherCopies::default()
+        }
+    }
+
     fn unlisted_sites(&mut self) -> Vec<String> {
         self.inner.unlisted_sites()
     }
@@ -936,6 +943,7 @@ mod tests {
     /// pushed after it started: a new passkey, or a counter that its next signature must exceed.
     #[test]
     fn a_read_pulls_what_another_clone_pushed() {
+        use crate::storage::GitCopies;
         use crate::storage::pass::sync::test_support;
 
         if !test_support::in_isolated_git_process(
@@ -957,6 +965,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(adapter.indexed_credentials(), Some(Vec::new()));
+        assert_eq!(adapter.other_copies("example.com").git, GitCopies::Pushed);
 
         // Pushed after the adapter started (and pulled once). The file is not a real GPG
         // message, so the read itself fails; what matters is what it pulled and indexed.

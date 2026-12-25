@@ -302,6 +302,8 @@ impl Gateway {
             },
             handles: options.handles,
             peers: None,
+            drain: None,
+            cut: Arc::default(),
             tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: options.server,
@@ -751,6 +753,22 @@ async fn bridges_a_session_and_enforces_the_allowlist() {
         && line["method"] == "tools/call"
         && line["tool"] == "browser_navigate"
         && line["outcome"] == "ok"));
+    gateway.stop().await;
+}
+
+/// It would stay in memory until the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_id_is_refused() {
+    let gateway = Gateway::start(Options::default()).await;
+    let (session, _, _) = gateway.initialize(&gateway.alice).await;
+    for (length, status) in [(1024, 200), (1025, 400)] {
+        let id = "x".repeat(length);
+        let ping = json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        let reply = gateway
+            .post(Some(&gateway.alice), Some(&session), &ping)
+            .await;
+        assert_eq!(reply.status, status, "{length}");
+    }
     gateway.stop().await;
 }
 
@@ -3511,9 +3529,10 @@ async fn busy(
     panic!("there is still room");
 }
 
-/// Also when the client that sent them has gone.
+/// A call that hangs in the browser does not take the room of others, but those that wait behind it do, also when the
+/// clients that sent them have gone.
 #[tokio::test(flavor = "multi_thread")]
-async fn bodies_count_until_their_requests_are_answered() {
+async fn bodies_count_until_the_mcp_server_has_them() {
     let gateway = Gateway::start(Options {
         allowlists: with_fake_tools(),
         max_sessions_per_token: 2,
@@ -3522,26 +3541,34 @@ async fn bodies_count_until_their_requests_are_answered() {
     .await;
     const LARGE: usize = 4_000_000;
     let large = call_of(LARGE, "fake_hang");
-    let (mut calls, mut pids) = (Vec::new(), Vec::new());
-    for _ in 0..2 {
-        let (session, pid, _) = gateway.initialize(&gateway.alice).await;
-        calls.push(send(&gateway, &gateway.alice, &session, &large).await);
-        pids.push(pid);
-    }
-    // Hang up only when both have begun.
     let log = gateway.dir.path().join("fake-passless.log");
     let begun = || std::fs::read_to_string(&log).unwrap_or_default();
-    for _ in 0..600 {
-        if begun().lines().count() == 2 {
-            break;
+    let (mut calls, mut pids, mut sessions) = (Vec::new(), Vec::new(), Vec::new());
+    for n in 1..=2 {
+        let (session, pid, _) = gateway.initialize(&gateway.alice).await;
+        calls.push(send(&gateway, &gateway.alice, &session, &large).await);
+        for _ in 0..600 {
+            if begun().lines().count() == n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        pids.push(pid);
+        sessions.push(session);
     }
     assert_eq!(begun(), "fake_hang\nfake_hang\n");
+    for session in &sessions {
+        calls.push(send(&gateway, &gateway.alice, session, &large).await);
+    }
+    // Until they have arrived.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for call in &calls {
+        assert!(call.try_read(&mut [0]).is_err(), "answered");
+    }
     drop(calls);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // Each also counts with 16 KiB and its headers.
-    let room = 8 * 1024 * 1024 - 2 * LARGE - 3 * 16 * 1024;
+    // Each also counts with 16 KiB and its headers, the first two only with that.
+    let room = 8 * 1024 * 1024 - 2 * LARGE - 5 * 16 * 1024;
     for (length, status) in [(room, 503), (room - 3000, 400)] {
         let request = call_of(length, "browser_click");
         let reply = gateway.post(Some(&gateway.alice), None, &request).await;

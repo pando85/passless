@@ -17,11 +17,12 @@ user, site, tool, token or session. The [audit](security.md#the-audit-trail) doe
 | --- | --- | --- |
 | `raa_gateway_sessions` | | Live sessions, each a browser |
 | `raa_gateway_sessions_limit` | | `max_sessions`: at this number, new sessions get 503 |
+| `raa_gateway_draining_seconds` | | How long a gateway that stops has let its sessions go on (`drain_timeout`); 0 if it is not draining. What happens in its last seconds is only in the audit, as nobody reads its numbers any more |
 | `raa_gateway_session_starts_total` | `outcome` | `ok`, or why it failed: `unlock_failed` (the user's Vault store), `spawn_failed`, `error`, `wrapper_exited`, `response_too_large` |
-| `raa_gateway_session_ends_total` | `reason` | `deleted` by the client, `idle_timeout`, `replaced` by a newer one, `token_revoked`, `wrapper_exited`, `initialize_failed`, `gateway_shutdown` |
+| `raa_gateway_session_ends_total` | `reason` | `deleted` by the client, `idle_timeout`, `replaced` by a newer one, `token_revoked`, `wrapper_exited`, `initialize_failed`, `drained` (idle while the gateway drained), `gateway_shutdown` (cut off) |
 | `raa_gateway_requests_total` | `outcome` | `ok`, `tool_error` (the tool said so, such as for a missing element), `error`, `wrapper_exited`, `response_too_large`. `result_unknown`: another gateway broke off |
 | `raa_gateway_request_duration_seconds` | `method` | Histogram, by MCP method; `initialize` starts the session |
-| `raa_gateway_refusals_total` | `reason` | Refused although the token is valid: `session_limit`, `gateway_session_limit`, `refused` (tool or argument), `url_refused`, `lookup_limit` (too many sites looked up at once), `method_not_allowed` and others of the audit |
+| `raa_gateway_refusals_total` | `reason` | Refused although the token is valid: `session_limit`, `gateway_session_limit`, `gateway_stopping` (it drains; the session may have opened on another gateway), `refused` (tool or argument), `url_refused`, `lookup_limit` (too many sites looked up at once), `method_not_allowed` and others of the audit |
 | `raa_gateway_auth_failures_total` | `reason` | `unauthorized` (a wrong token), `no_credentials` (often a client that looks for how to log in), or why an access token was refused |
 | `raa_gateway_auth_backoffs_total` | `outcome` | `blocked`: a client must wait after wrong tokens. `throttled`: it came back before that |
 | `raa_gateway_http_responses_total` | `code` | Every answer at `/mcp`, also to clients that did not wait for it. 404: a session that has ended, or was another pod's. With [several gateways](../../tools/raa-gateway/README.md#several-gateways) it counts where the client asked, and the rest of the table where the session is. A call whose client had gone (`given_up` below) counts as 502 there, although the other gateway may finish it with 200 |
@@ -53,7 +54,8 @@ The gateway and the daemon may be of different versions, as during an update: a 
 know is left out, and one that the daemon does not know is 0. A `result`, `operation` or `action` that the gateway
 does not know makes `passless_up` 0, and so does a daemon from before these metrics.
 
-A series with a label appears the first time that it counts something, those of `raa_gateway_forwards_total` at once. All start at zero with the process.
+A series with a label appears the first time that it counts something, those of `raa_gateway_forwards_total` at once. All
+start at zero with the process.
 
 Worth an alert:
 

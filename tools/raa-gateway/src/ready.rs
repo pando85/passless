@@ -5,6 +5,9 @@
 //! others; the log names those that are missing. Not whether the providers or Vault answer now: their
 //! outage would take every gateway out together, with the sessions that still work.
 //!
+//! At its start, a gateway with peers also waits until it has reached them, but not for long
+//! ([`crate::peer::forward::Others::reach`]). What becomes of them later does not count.
+//!
 //! The checks run in the background and a request only reads their result: anyone may ask, so asking
 //! costs nothing and tells nothing but yes or no. The reasons go to the log.
 
@@ -13,6 +16,7 @@ use crate::server::ServeConfig;
 use crate::token::TokenFile;
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -45,6 +49,8 @@ struct State {
     daemon: Option<Result<(), String>>,
     /// Whether there are static tokens, whose users need no identity provider.
     static_tokens: Option<Result<bool, String>>,
+    /// Whether the gateway has just started and still tries to reach its peers.
+    reaches_peers: bool,
     /// What was last logged, if anything: a problem, or that there is none.
     logged: Option<Option<String>>,
     /// The providers that were logged as missing while the gateway was ready.
@@ -60,7 +66,7 @@ impl State {
         if let Err(e) = daemon {
             return Some(format!("the passless daemon: {e}"));
         }
-        match static_tokens {
+        let problem = match static_tokens {
             Ok(true) => None,
             Err(e) if oidc.is_empty() => Some(format!("the token file: {e}")),
             // The users of the identity providers do not need the file.
@@ -69,7 +75,9 @@ impl State {
                 "no keys yet of the identity providers: {}",
                 oidc.without_keys().join(", ")
             )),
-        }
+        };
+        let reaching = || "the other gateways are not reached yet".to_string();
+        problem.or_else(|| self.reaches_peers.then(reaching))
     }
 
     /// The providers without which the gateway is ready, each of them once.
@@ -91,6 +99,13 @@ impl Readiness {
 
     pub fn is_ready(&self, oidc: &Oidc) -> bool {
         self.lock().problem(oidc).is_none()
+    }
+
+    /// Not ready until `reached` completes.
+    pub async fn wait_for_peers(&self, oidc: &Oidc, reached: impl Future<Output = ()>) {
+        self.update(oidc, |state| state.reaches_peers = true);
+        reached.await;
+        self.update(oidc, |state| state.reaches_peers = false);
     }
 
     /// Change the state, and log what that changes.

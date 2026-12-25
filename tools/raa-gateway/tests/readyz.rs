@@ -10,6 +10,7 @@ use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
 use raa_gateway::connections::Limits;
+use raa_gateway::drain::Drain;
 use raa_gateway::handle::Handles;
 use raa_gateway::navigation::LOOKUPS;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
@@ -19,6 +20,7 @@ use raa_gateway::token::TokenFile;
 use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 const READY: (u16, &str) = (200, "ok\n");
@@ -131,6 +133,7 @@ impl Idp {
 struct Gateway {
     addr: std::net::SocketAddr,
     dir: tempfile::TempDir,
+    shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<std::io::Result<()>>,
 }
 
@@ -153,6 +156,12 @@ impl Gateway {
             },
             handles: Handles::default(),
             peers: None,
+            drain: Some(Drain {
+                limit: Duration::from_secs(60),
+                idle: Duration::from_secs(60),
+                settle: SETTLED + Duration::from_secs(3),
+            }),
+            cut: Arc::default(),
             tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: McpServer::Playwright,
@@ -171,8 +180,16 @@ impl Gateway {
         let audit = Audit::file(&dir.path().join("audit.jsonl")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(serve(config, audit, listener, std::future::pending()));
-        Self { addr, dir, task }
+        let (shutdown, stopped) = oneshot::channel();
+        let task = tokio::spawn(serve(config, audit, listener, async move {
+            _ = stopped.await;
+        }));
+        Self {
+            addr,
+            dir,
+            shutdown: Some(shutdown),
+            task,
+        }
     }
 
     fn create_token(&self) {
@@ -268,4 +285,16 @@ async fn static_tokens_do_not_wait_for_an_identity_provider() {
     gateway.stays(NOT_READY).await;
     gateway.create_token();
     gateway.becomes(READY, SETTLED).await;
+}
+
+/// Agents go to other gateways, though nothing is wrong with this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_drains_is_not_ready() {
+    let mut gateway = Gateway::start(Oidc::default()).await;
+    let _daemon = Daemon::start(gateway.dir.path());
+    gateway.becomes(READY, SETTLED).await;
+    let _ = gateway.shutdown.take().unwrap().send(());
+    gateway.becomes(NOT_READY, Duration::from_secs(1)).await;
+    gateway.stays(NOT_READY).await;
+    assert_eq!(gateway.get("/healthz").await.0, 200);
 }

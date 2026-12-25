@@ -122,7 +122,7 @@ container itself (`localhost`, `127.0.0.1`), or is on a private network and not 
   that exits without `DELETE` leaves its session, and its browser, open until `idle_timeout`.
 - A session ends on `DELETE`, when a new one replaces it, after `idle_timeout` seconds without a request (default 900), on
   revocation of its token, or on a restart. Its next request then gets 404, and the client must
-  initialize again.
+  initialize again. With several gateways, a restart lets sessions in use go on for up to 10 minutes (`drain_timeout`).
 - Each session gets its own principal session in the daemon, limited by the profile's
   `max_session_ttl` and `max_operations` ([configuration](../agents/configuration.md)).
 
