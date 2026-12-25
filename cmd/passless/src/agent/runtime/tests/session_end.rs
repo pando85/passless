@@ -16,6 +16,8 @@ struct Case {
     name: &'static str,
     end: fn(&AgentRuntime, &ManagedIds),
     records: &'static Records,
+    /// A record whose place among the others says nothing.
+    anywhere: Option<&'static str>,
 }
 
 struct ManagedIds {
@@ -39,6 +41,7 @@ const CASES: &[Case] = &[
             ("browser_lease.cleanup", None),
             ("principal.exit", Some("terminated")),
         ],
+        anywhere: None,
     },
     Case {
         name: "revoke",
@@ -53,6 +56,7 @@ const CASES: &[Case] = &[
             ("browser_lease.cleanup", None),
             ("principal.exit", Some("revoked")),
         ],
+        anywhere: None,
     },
     Case {
         name: "reaper",
@@ -66,6 +70,7 @@ const CASES: &[Case] = &[
             ("browser_lease.cleanup", None),
             ("principal.exit", Some("exited")),
         ],
+        anywhere: None,
     },
     Case {
         name: "shutdown",
@@ -77,6 +82,7 @@ const CASES: &[Case] = &[
             ("browser_lease.cleanup", None),
             ("principal.exit", Some("daemon_shutdown")),
         ],
+        anywhere: None,
     },
     Case {
         name: "reload",
@@ -92,6 +98,8 @@ const CASES: &[Case] = &[
             ("browser_lease.revoke", Some("policy_reload")),
             ("browser_lease.cleanup", None),
         ],
+        // The runtime loop drops outdated pre-approvals too, and may come first.
+        anywhere: Some("pre_approval.expired"),
     },
     Case {
         name: "disable",
@@ -106,6 +114,7 @@ const CASES: &[Case] = &[
             ("principal.exit", Some("profile_disabled")),
             ("admin.profile_disable", None),
         ],
+        anywhere: None,
     },
     Case {
         name: "credential",
@@ -119,6 +128,7 @@ const CASES: &[Case] = &[
             ("browser_lease.cleanup", None),
             ("admin.credential_revoke", None),
         ],
+        anywhere: None,
     },
     Case {
         name: "browser",
@@ -130,6 +140,7 @@ const CASES: &[Case] = &[
             ("browser_lease.revoke", Some("admin_revoked")),
             ("browser_lease.cleanup", None),
         ],
+        anywhere: None,
     },
 ];
 
@@ -239,13 +250,14 @@ fn end_and_compare(case: &Case, dir: &std::path::Path) {
     let read = || super::super::super::audit::test_support::read_audit_events(&dir.join("audit"));
     let before = read().len();
     (case.end)(&runtime, &ids);
-    let last = case.records.last().unwrap().0;
     let started = Instant::now();
-    while !read()[before..].iter().any(|event| event["kind"] == last) {
-        assert!(started.elapsed() < Duration::from_secs(20), "no {last}");
-        std::thread::sleep(Duration::from_millis(20));
+    for (kind, _) in case.records {
+        while !read()[before..].iter().any(|event| event["kind"] == *kind) {
+            assert!(started.elapsed() < Duration::from_secs(20), "no {kind}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
-    let records: Vec<_> = read()[before..]
+    let mut records: Vec<_> = read()[before..]
         .iter()
         .map(|event| {
             let text = |name: &str| event[name].as_str().map(str::to_string);
@@ -253,11 +265,14 @@ fn end_and_compare(case: &Case, dir: &std::path::Path) {
         })
         .take(case.records.len())
         .collect();
-    let expected: Vec<_> = case
+    let mut expected: Vec<_> = case
         .records
         .iter()
         .map(|(kind, reason)| (kind.to_string(), reason.map(str::to_string)))
         .collect();
+    for list in [&mut records, &mut expected] {
+        list.sort_by_key(|(kind, _)| Some(kind.as_str()) == case.anywhere);
+    }
     assert_eq!(records, expected, "{}", case.name);
     runtime.shutdown();
 }
