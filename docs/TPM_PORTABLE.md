@@ -329,7 +329,7 @@ flowchart TD
 
 #### After a migration with an older version
 
-v0.35.0 and older versions also migrated while Passless was running. A sign-in at that moment could
+v0.35.1 and older versions also migrated while Passless was running. A sign-in at that moment could
 write the old record again, and the command reported the passkey as migrated all the same. It is not
 lost: the old record still has its key. To check and repair it:
 
