@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use passless_core::agent::config::{CdpExposeMode, LOCALHOST_RP_ID};
 use passless_core::agent::{
-    AgentRpRule, BrowserLeaseId, ExternalPrincipal, ProfileId, RuleAction, rule_for_host,
+    AgentRpRule, BrowserLeaseId, ExternalPrincipal, GrantId, ProfileId, RuleAction, rule_for_host,
 };
 
 use rand::Rng;
@@ -1017,6 +1017,8 @@ pub struct BrowserLease {
     pub child: Option<Child>,
     /// The browser got its SIGTERM.
     asked_to_end: bool,
+    /// Of its bearers that were revoked, until their end is recorded.
+    pub(super) revoked_grants: Vec<GrantId>,
     /// The launch is not finished: the thread that launches the browser watches it and closes the
     /// lease if the launch fails, and nobody else is given it.
     launching: bool,
@@ -1721,6 +1723,7 @@ impl BrowserLauncher {
             ttl_deadline: login_deadline,
             child: Some(child),
             asked_to_end: false,
+            revoked_grants: Vec::new(),
             launching: true,
             runtime_dir_handle: Some(lease_dir),
             cdp: daemon_endpoints,

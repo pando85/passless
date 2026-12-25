@@ -252,10 +252,11 @@ the audit gate. `pre_approval.issued` is written by an effect after the mutex is
 the token becomes usable only after it. The bearer's owner is read
 through `AgentSession::owning_principal_session` (policy grants, 70, alone); the pre-key-use
 re-check reads it again under the session and epoch gates (66, 69), which rank below it. A principal
-session's end (`cleanup_browser_for_session`, before its lifecycle lock) and a lease revocation take
-the escalation mutex and then the audit gate. The lease observer runs from
-`SignContextRegistry::revoke_by_lease` after every registry guard is released, with
-nothing held: policy grants (70), then the escalation mutex (80), then the audit gate (90).
+session's end (`cut_off_sessions`, before its lifecycle lock) takes the escalation mutex, and the
+audit gate later, in `close_cut_off`; a lease revocation takes both, one after the other. A session's
+end comes first, so what it drops is recorded with its reason and not with that of its lease. The
+lease observer runs from `finish_closing`, right before the end of the lease is recorded, with nothing
+held: policy grants (70), then the escalation mutex (80), then the audit gate (90).
 The order is unchanged.
 
 **Reload** (`handle_reload_policy`) takes these locks in this order:

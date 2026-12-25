@@ -408,7 +408,21 @@ fn cut_off(sign_registry: &SignContextRegistry, leases: &mut [(BrowserLease, Lea
         lease.ask_to_end();
     }
     let ids: Vec<&str> = leases.iter().map(|(lease, _)| lease.id.as_str()).collect();
-    sign_registry.revoke_by_leases(&ids);
+    let revoked = sign_registry.revoke_by_leases(&ids);
+    for (lease_id, grant) in revoked.grants {
+        for (lease, _) in leases.iter_mut() {
+            if lease.id.as_str() == lease_id {
+                lease.revoked_grants.push(grant.clone());
+            }
+        }
+    }
+}
+
+/// What ended sessions could still act with, already taken from them. It is recorded and closed by
+/// [`AgentRuntime::close_cut_off`].
+struct CutOff {
+    escalations: Vec<super::escalation::SessionEndEffects>,
+    browsers: Vec<(BrowserLease, LeaseEnd)>,
 }
 
 fn ended_ids<'a>(
@@ -455,7 +469,8 @@ fn finish_closing(
 
     // Before the first record: each is synced to the disk.
     cut_off(sign_registry, &mut leases);
-    for (lease, end) in &leases {
+    for (lease, end) in &mut leases {
+        sign_registry.tell_lease_observer(&std::mem::take(&mut lease.revoked_grants));
         let id = lease.id.clone();
         let event = match end {
             LeaseEnd::Revoked(reason) => BrowserLeaseRevokeBuilder::new(id, *reason).build(),
@@ -2052,17 +2067,33 @@ impl AgentRuntime {
         profile: &ProfileRuntime,
         session_id: &PrincipalSessionId,
     ) {
-        let browsers = self.cut_off_sessions(&[(&profile.profile_id, session_id)]);
-        self.finish_closing(browsers);
+        self.close_cut_off(self.cut_off_sessions(&[(&profile.profile_id, session_id)]));
     }
 
-    /// Take from sessions that left their slots, all at once, what they could still act with. The
-    /// caller closes their browsers, which are returned, with [`Self::finish_closing`]: this waits
-    /// for no process, so that no session keeps anything while another one is closed.
-    fn cut_off_sessions(
-        &self,
-        ended: &[(&ProfileId, &PrincipalSessionId)],
-    ) -> Vec<(BrowserLease, LeaseEnd)> {
+    /// Record what [`Self::cut_off_sessions`] took from ended sessions, and close their browsers.
+    fn close_cut_off(&self, cut_off: CutOff) {
+        for ended in cut_off.escalations {
+            self.escalation.finish_session_end(ended);
+        }
+        self.finish_closing(cut_off.browsers);
+    }
+
+    /// Take from sessions that left their slots, all at once, what they could still act with. It
+    /// records nothing and waits for no process, so that no session keeps anything meanwhile: the
+    /// caller does that with [`Self::close_cut_off`].
+    fn cut_off_sessions(&self, ended: &[(&ProfileId, &PrincipalSessionId)]) -> CutOff {
+        // Every way a principal session ends comes through here: its pending pre-requests are
+        // withdrawn and its pre-approvals dropped (ADR 0014 amendment section 2.3). This comes
+        // before its browser, whose end would drop them for another reason.
+        let escalations = ended
+            .iter()
+            .map(|(_, session_id)| {
+                let ended = self.escalation.end_principal_session(session_id);
+                self.pre_request_refusals.session_ended(session_id);
+                self.account_selections.session_ended(session_id);
+                ended
+            })
+            .collect();
         let mut lease_ids = Vec::new();
         for (profile_id, session_id) in ended {
             let Some(profile) = self.profiles.get(*profile_id) else {
@@ -2079,17 +2110,13 @@ impl AgentRuntime {
             lease_ids.extend(created.leases);
             lease_ids.extend(self.forget_browser_of_session(profile, session_id));
         }
-        let mut taken = take_revoked(&mut self.manager(), &lease_ids, RevokeReason::PrincipalExit);
-        cut_off(&self.sign_registry, &mut taken);
-        // Every way a principal session ends comes through here: its pending pre-requests are
-        // withdrawn and its pre-approvals dropped (ADR 0014 amendment section 2.3), before its
-        // browser is closed. Escalation mutex and audit only; no lock above rank 5 is held.
-        for (_, session_id) in ended {
-            self.escalation.principal_session_ended(session_id);
-            self.pre_request_refusals.session_ended(session_id);
-            self.account_selections.session_ended(session_id);
+        let mut browsers =
+            take_revoked(&mut self.manager(), &lease_ids, RevokeReason::PrincipalExit);
+        cut_off(&self.sign_registry, &mut browsers);
+        CutOff {
+            escalations,
+            browsers,
         }
-        taken
     }
 
     /// Drop `session_id` from the bookkeeping of the profile's browsers, and return the browser
@@ -2729,7 +2756,7 @@ impl AgentRuntime {
         drop(sessions);
 
         // All at once: below, each is waited for.
-        let browsers = self.cut_off_sessions(&ended_ids(&terminating));
+        let cut_off = self.cut_off_sessions(&ended_ids(&terminating));
         let asked: Vec<bool> = terminating
             .iter()
             .map(|managed| {
@@ -2743,7 +2770,7 @@ impl AgentRuntime {
             })
             .collect();
         let deadline = Instant::now() + TERMINATE_TIMEOUT;
-        self.finish_closing(browsers);
+        self.close_cut_off(cut_off);
 
         for (mut managed, asked) in terminating.into_iter().zip(asked) {
             let exit_status = if asked {
@@ -2868,12 +2895,12 @@ impl AgentRuntime {
             return;
         }
         // All at once: below, each is waited for.
-        let browsers = self.cut_off_sessions(&ended_ids(ended.iter().map(|ended| &ended.managed)));
+        let cut_off = self.cut_off_sessions(&ended_ids(ended.iter().map(|ended| &ended.managed)));
         for ended in &ended {
             // Now the process may go.
             ended.managed.session.kill();
         }
-        self.finish_closing(browsers);
+        self.close_cut_off(cut_off);
         for EndedSession {
             managed,
             exit_status,
@@ -3120,7 +3147,7 @@ impl AgentRuntime {
             );
             managed.session.kill();
         }
-        self.finish_closing(self.cut_off_sessions(&ended_ids(&ending)));
+        self.close_cut_off(self.cut_off_sessions(&ended_ids(&ending)));
         for managed in ending {
             self.audit_principal_exit(&managed, None, SessionEndReason::DaemonShutdown);
         }
@@ -4566,10 +4593,10 @@ impl AgentRuntime {
                     managed.session.child.id()
                 );
 
-                let browsers = revoke_session(&self.audit_gate, &managed, || {
+                let cut_off = revoke_session(&self.audit_gate, &managed, || {
                     self.cut_off_sessions(&[(profile_id, session_id)])
                 });
-                self.finish_closing(browsers);
+                self.close_cut_off(cut_off);
                 self.audit_principal_exit(&managed, None, SessionEndReason::Revoked);
 
                 drop(managed.session);
@@ -5505,6 +5532,8 @@ fn find_credential_by_ref(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod session_end;
 
     /// A storage that only reports a credential count.
     struct CountOnlyStorage(usize);
