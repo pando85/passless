@@ -262,11 +262,12 @@ either a record or part of a count. `suppressed` is null on every other record.
   progress, writes no record. Of the same refusals of a profile within a minute only the first is recorded;
   `suppressed` in the next record says how many followed it. That number is lost if the daemon stops. While
   the audit cannot be written, the daemon changes nothing.
-- An MCP server that gets a pipe-mode browser (schema 13): `browser_lease.relay`, once for each browser, with
-  `lease_id`, `profile_id` and `principal_session_id_hash`. It is written before the daemon's
-  [relay](browser-tools.md#pipe-mode) starts; if that fails, there is no relay. From then on, only commands that the
-  daemon refuses are recorded (`browser_control.request`, the first 64). A pipe-mode browser without this record was only driven
-  with `browser-control`, where each command is a record.
+- An MCP server that gets a pipe-mode browser (schema 13): `browser_lease.relay`, with `lease_id`, `profile_id` and
+  `principal_session_id_hash`. It is written once for each browser, before the daemon's
+  [relay](browser-tools.md#pipe-mode) starts, and again if that start failed and is tried again. If it cannot be written,
+  there is no relay. From then on, only commands that the daemon refuses are recorded (`browser_control.request`, the
+  first 64). Since schema 13, a pipe-mode browser without this record was only driven with `browser-control`, where
+  each command is a record.
 - Cookies of a relayed browser (schema 10): `browser_cookies.read` each time the daemon is asked for the
   cookies of a site, which `passless_scrape` does in pipe mode ([Pipe mode](browser-tools.md#pipe-mode)).
   It has `principal_session_id_hash`, `profile_id`, `host` (null if the request held no web address) and

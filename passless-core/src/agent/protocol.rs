@@ -743,7 +743,7 @@ pub struct SignInStatus {
     /// Why it was refused or failed, as in the audit log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// With `OtherSite`: the RP ID that was asked for, if it is a domain above or below `rp_id`.
+    /// With `OtherSite`: the RP ID that was asked for, if it is a domain above `rp_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_site: Option<String>,
 }

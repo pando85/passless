@@ -583,10 +583,10 @@ mod tests {
             let script = Script::new([status(SignInState::NoRequest, None), other]);
             sign_in(&script, &Server::new(true), json!({ "site": "www.a.test" })).unwrap()
         };
-        let related = answer(Some("a.test"));
-        assert_eq!(related["state"], "other_site");
-        assert_eq!(related["asked_site"], "a.test");
-        let message = related["message"].as_str().unwrap();
+        let named = answer(Some("a.test"));
+        assert_eq!(named["state"], "other_site");
+        assert_eq!(named["asked_site"], "a.test");
+        let message = named["message"].as_str().unwrap();
         assert!(
             message.contains("for a.test, not for www.a.test"),
             "{message}"
@@ -595,10 +595,10 @@ mod tests {
             message.ends_with("If not, call this again with site = a.test."),
             "{message}"
         );
-        let unrelated = answer(None);
-        assert_eq!(unrelated["state"], "other_site");
-        assert_eq!(unrelated.get("asked_site"), None);
-        let message = unrelated["message"].as_str().unwrap();
+        let unnamed = answer(None);
+        assert_eq!(unnamed["state"], "other_site");
+        assert_eq!(unnamed.get("asked_site"), None);
+        let message = unnamed["message"].as_str().unwrap();
         assert!(message.contains("for another domain"), "{message}");
     }
 

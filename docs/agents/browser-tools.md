@@ -301,7 +301,7 @@ The result is one text item with `site`, `state`, a `message` that says what to 
 | `failed` | Another error. `reason` is `navigation_failed`, a reason of the audit log such as `aborted`, or `internal_failure` for errors without one |
 | `waiting_for_approval` | Your answer to a prompt is missing. Call again with `open = false` |
 | `in_progress` | The daemon has not finished. Call again with `open = false` |
-| `other_site` | There was a request, but for the passkey of another domain. `asked_site` names it if one is a subdomain of the other |
+| `other_site` | There was a request, but for the passkey of another domain. `asked_site` names it if `site` is a subdomain of it |
 | `no_passkey_request` | The daemon saw no request for exactly this site that counts. The agent may be signed in already, or has to press a button. It does that with the other tools, then calls again with `open = false` |
 
 - **`site` has to be exact.** `https://www.github.com/` asks for the passkey of `github.com`. With `site = www.github.com` the answer is
@@ -312,8 +312,10 @@ The result is one text item with `site`, `state`, a `message` that says what to 
 - **It is no other way in.** The page asks for the passkey as always, with the same rules, prompts, limits and audit records. The
   tool presses no button.
 - **A page cannot forge the result.** Only what the daemon did counts, for exactly this site, in this session's browser, after the
-  call with `open`. A page of another site can at most turn `no_passkey_request` into `other_site`, and no text of a page is in the
-  answer.
+  call with `open`. A page of another site can at most turn `no_passkey_request` into `other_site`. No text of a page is in the
+  answer, and no name that a page chose: `asked_site` is always a part of `site`.
+- **`other_site` is about the time since the last call with `open`**, or since the last result. If the agent has pressed another
+  button since, it can still be about the request before that.
 - **Two tabs of the same site are not told apart:** the newest request decides, also one of a subdomain that uses the same passkeys.
   With chrome-devtools-mcp each call opens a new tab, and the old ones stay open until the agent closes them.
 - **It can show that there is no passkey for a site.** `reason` is then `credential_not_match` or `allow_credentials_mismatch`. The

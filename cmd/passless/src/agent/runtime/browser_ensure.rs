@@ -599,11 +599,21 @@ impl AgentRuntime {
                 limits: Limits::default(),
             }
         };
-        let is_new = {
-            let manager = self.manager();
-            manager.lease_is_open(lease_id) && !manager.lease_is_relayed(lease_id)
+        let failed = |e: CdpError| match e {
+            CdpError::Busy => ProtocolError::new(
+                ErrorCode::Conflict,
+                e.to_string(),
+                RecommendedAction::RetryWithBackoff,
+            ),
+            e => ProtocolError::new(
+                ErrorCode::Internal,
+                format!("the browser cannot be served to an MCP server: {e}"),
+                RecommendedAction::RetryWithBackoff,
+            ),
         };
-        if is_new {
+        // Asked first: a client that tries again while the browser is busy must not add a record each time.
+        let starts = self.manager().would_start_relay(lease_id).map_err(failed)?;
+        if starts {
             check_descriptors()?;
             // Without the manager: a slow disk must not keep it from ending browsers.
             audit_relay(
@@ -616,18 +626,7 @@ impl AgentRuntime {
         }
         self.manager()
             .serve_cdp_relay(lease_id, options)
-            .map_err(|e| match e {
-                CdpError::Busy => ProtocolError::new(
-                    ErrorCode::Conflict,
-                    e.to_string(),
-                    RecommendedAction::RetryWithBackoff,
-                ),
-                e => ProtocolError::new(
-                    ErrorCode::Internal,
-                    format!("the browser cannot be served to an MCP server: {e}"),
-                    RecommendedAction::RetryWithBackoff,
-                ),
-            })
+            .map_err(failed)
     }
 
     /// The cookies the session's browser would send to `url`, for `passless_scrape` on a relayed
