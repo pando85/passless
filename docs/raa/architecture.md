@@ -91,7 +91,7 @@ container. [What that exposes](security.md#what-the-shared-user-exposes) is the 
 | 8080: `/sync/v1` (off by default) | raa-gateway | Users' own passless, through a proxy that lets only this path in | Plain HTTP behind the proxy. Needs a token of its own, and the passkeys are sealed: [sync](sync.md) |
 | 9090: `/metrics` (off by default) | raa-gateway | Prometheus | Plain HTTP without a token: [never publish it](metrics.md) |
 | 8443: `/peer/v1/mcp` (off by default) | raa-gateway | [Other gateways](#several-gateways) | TLS 1.3 with certificates on both sides |
-| Random, on 127.0.0.1 | Chromium's DevTools | The MCP browser server | Only inside the container, [closed to web pages](security.md#the-browsers-own-endpoints) |
+| Random, on 127.0.0.1 | Chromium's DevTools; with `browser_cdp_expose = "pipe"` the daemon's [relay](../agents/browser-tools.md#pipe-mode) instead | The MCP browser server | Only inside the container, [closed to web pages](security.md#the-browsers-own-endpoints) |
 
 Port 8080 speaks HTTPS instead, if you give it [a certificate](#tls-inside-the-cluster).
 

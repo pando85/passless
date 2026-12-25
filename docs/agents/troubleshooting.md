@@ -119,7 +119,7 @@ check <profile>` checks the live profile.
 - `an MCP server cannot use a browser that sessions share (browser_scope = 'profile') in pipe mode`: the
   daemon's relay serves one client. Set `browser_scope = "session"` on the profile (the default), or
   `browser_cdp_expose = "port"` if direct local control of the browser is acceptable
-  ([Containment](containment.md#cdp-port-mode)). Before 0.33 the adapters refused every pipe-mode
+  ([Containment](containment.md#cdp-port-mode)). Older versions refused every pipe-mode
   profile, with `Playwright browser discovery requires browser_cdp_expose = 'port'`: restart the daemon
   after an upgrade.
 - `browser-control is unavailable: an MCP server drives this browser`: use the MCP server's tools, or a
