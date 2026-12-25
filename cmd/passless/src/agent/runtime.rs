@@ -4696,13 +4696,16 @@ impl AgentRuntime {
                     integrity_ok: true,
                 },
             )),
-            Err(_) => Ok(AdminResponse::AuditVerified(
-                passless_core::agent::AuditVerifyResponse {
-                    verified: false,
-                    entries_checked: 0,
-                    integrity_ok: false,
-                },
-            )),
+            Err(e) => {
+                log::error!("the agent audit does not verify: {e}");
+                Ok(AdminResponse::AuditVerified(
+                    passless_core::agent::AuditVerifyResponse {
+                        verified: false,
+                        entries_checked: 0,
+                        integrity_ok: false,
+                    },
+                ))
+            }
         }
     }
 

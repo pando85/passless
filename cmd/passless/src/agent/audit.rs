@@ -16,7 +16,7 @@ use nix::unistd::{UnlinkatFlags, dup, unlinkat};
 use sha2::{Digest, Sha256};
 
 use super::audit_events::{
-    AuditDeleteMeta, AuditDeleteReason, AuditEvent, DaemonRecoverBuilder, ProfileRecords,
+    AuditDeleteMeta, AuditDeleteReason, AuditEvent, DaemonRecoverBuilder, DeletedInAll, DeletedOf,
     RecoveryReason,
 };
 use super::audit_lines;
@@ -57,6 +57,10 @@ use passless_core::metrics::Metrics;
 //   * A crash between the record and the deletion leaves a file that the log says is deleted.  The
 //     next start deletes it.
 //   * At least one file besides the current one always stays.
+//   * A full disk costs one file for a record.  If there is no space after that either, no other file
+//     goes, also not after a restart: something else took what it freed, or a snapshot still has it.
+//   * Each `audit.delete` record also has the totals since the first deletion, because the ones before
+//     it are deleted in their turn.
 
 const AUDIT_DIR_MODE: u32 = 0o700;
 const AUDIT_FILE_MODE: u32 = 0o600;
@@ -74,6 +78,8 @@ const DEFAULT_MAX_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 const FILES_IN_LIMIT: u64 = 8;
 /// Space that is given up on a full disk to write the record about the file that is deleted next.
 const RESERVE_FILE: &str = "audit.reserve";
+/// Of the file that an export is written to first.
+const EXPORT_TMP_PREFIX: &str = ".audit-export-";
 const MAX_RESERVE_SIZE: u64 = 256 * 1024;
 const HASH_DOMAIN: &str = "passless/audit/record/v1";
 const HEADER_DOMAIN: &str = "passless/audit/header/v1";
@@ -654,6 +660,8 @@ struct Log {
     records: u64,
     /// What the `audit.delete` records in it say.
     deletions: Vec<AuditDeleteMeta>,
+    /// The last record is such a one, for a full disk: the record that needed the space is missing.
+    ends_with_full_disk: bool,
 }
 
 fn audit_delete_in(record: &DecodedFrame) -> Option<AuditDeleteMeta> {
@@ -664,6 +672,60 @@ fn audit_delete_in(record: &DecodedFrame) -> Option<AuditDeleteMeta> {
     }
     let event: AuditEvent = serde_json::from_slice(&record.payload).ok()?;
     event.audit_delete().cloned()
+}
+
+/// Whose records are deleted, and how many.
+#[derive(Default)]
+struct Tally {
+    of: BTreeMap<(Option<String>, Option<String>), u64>,
+    others: u64,
+}
+
+impl Tally {
+    fn add(
+        &mut self,
+        profile_id: Option<String>,
+        external_principal: Option<String>,
+        records: u64,
+    ) {
+        if profile_id.is_none() && external_principal.is_none() {
+            self.others += records;
+        } else {
+            *self.of.entry((profile_id, external_principal)).or_default() += records;
+        }
+    }
+
+    /// Those with the most records, but first those who are in `listed`; and the records of all others.
+    fn list(mut self, listed: &[DeletedOf]) -> (Vec<DeletedOf>, u64) {
+        let is_listed = |of: &DeletedOf| {
+            listed.iter().any(|l| {
+                (&l.profile_id, &l.external_principal) == (&of.profile_id, &of.external_principal)
+            })
+        };
+        let mut all: Vec<_> = std::mem::take(&mut self.of)
+            .into_iter()
+            .map(|((profile_id, external_principal), records)| DeletedOf {
+                profile_id,
+                external_principal,
+                records,
+            })
+            .collect();
+        all.sort_by_cached_key(|of| (!is_listed(of), std::cmp::Reverse(of.records)));
+        let mut list = Vec::new();
+        let mut bytes = 0;
+        for of in all {
+            bytes += serde_json::to_vec(&of).map_or(usize::MAX, |json| json.len() + 1);
+            if list.len() < AuditDeleteMeta::MAX_PROFILES
+                && bytes <= AuditDeleteMeta::MAX_LIST_BYTES
+            {
+                list.push(of);
+            } else {
+                self.others += of.records;
+            }
+        }
+        list.sort_by_key(|of| std::cmp::Reverse(of.records));
+        (list, self.others)
+    }
 }
 
 /// A record before it has its place in the chain.
@@ -721,6 +783,12 @@ pub struct AuditGate {
     closed: Mutex<VecDeque<ClosedSegment>>,
     /// Records that were deleted since the chain began.
     deleted: AtomicU64,
+    /// A file that the log says is deleted, but that could not be. Tried again after each record.
+    undeleted: Mutex<Option<AuditDeleteMeta>>,
+    /// The totals of the last `audit.delete` record.
+    deleted_in_all: Mutex<Option<DeletedInAll>>,
+    /// The last file went for a record on a full disk, and that record is not written yet.
+    waits_for_space: AtomicBool,
     /// Held to delete a file, and to read all of them. Taken after `append_lock`, or without it.
     delete_lock: Mutex<()>,
     segment_index: Mutex<u64>,
@@ -829,6 +897,9 @@ impl AuditGate {
             max_bytes: settings.max_bytes,
             closed: Mutex::default(),
             deleted: AtomicU64::new(0),
+            undeleted: Mutex::default(),
+            deleted_in_all: Mutex::default(),
+            waits_for_space: AtomicBool::new(false),
             delete_lock: Mutex::new(()),
             segment_index: Mutex::new(0),
             anchor: Mutex::new(AnchorState::initial()),
@@ -928,6 +999,7 @@ impl AuditGate {
     // Note: rollback of both the owner-writable log and anchor is **outside
     // the unkeyed threat model** (see module-level integrity comment).
     fn initialize_or_verify(&mut self) -> Result<(), AuditError> {
+        self.remove_unfinished_exports()?;
         let anchor = self.load_anchor()?;
         self.remove_unfinished_segment(anchor.as_ref())?;
 
@@ -953,7 +1025,10 @@ impl AuditGate {
             .store(first.header.first_sequence - 1, Ordering::Relaxed);
         if let Some(deletion) = log.deletions.last() {
             let _ = self.chain.set(deletion.chain.clone());
+            *self.deleted_in_all.lock().unwrap() = Some(deletion.in_all.clone());
         }
+        self.waits_for_space
+            .store(log.ends_with_full_disk, Ordering::Relaxed);
         *self.closed.lock().unwrap() = log
             .segments
             .iter()
@@ -1075,6 +1150,20 @@ impl AuditGate {
         if size < HEADER_SIZE as u64 && anchor.is_none_or(|anchor| anchor.segment_index < index) {
             log::warn!("agent audit: {name} was not finished and has no record; removing it");
             self.remove_file(&name)?;
+        }
+        Ok(())
+    }
+
+    /// An export that failed, or a crash in it, can leave a file that takes space for nothing.
+    fn remove_unfinished_exports(&self) -> Result<(), AuditError> {
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(EXPORT_TMP_PREFIX) && name.ends_with(".tmp") {
+                log::warn!("agent audit: removing {name}, an export that was not finished");
+                unlinkat(&self.dir_fd, name, UnlinkatFlags::NoRemoveDir)
+                    .map_err(|e| io_error(&format!("delete {name}"), e))?;
+            }
         }
         Ok(())
     }
@@ -1317,6 +1406,7 @@ impl AuditGate {
             segments: Vec::with_capacity(indices.len()),
             records: 0,
             deletions: Vec::new(),
+            ends_with_full_disk: false,
         };
         for (at, &index) in indices.iter().enumerate() {
             let expected = indices[0] + at as u64;
@@ -1333,7 +1423,11 @@ impl AuditGate {
             };
             let segment = self.walk_segment(index, tail, &mut |record| {
                 log.records += 1;
-                log.deletions.extend(audit_delete_in(record));
+                let deletion = audit_delete_in(record);
+                log.ends_with_full_disk = deletion
+                    .as_ref()
+                    .is_some_and(|d| d.reason == AuditDeleteReason::DiskFull);
+                log.deletions.extend(deletion);
                 each(record)
             })?;
             let expected = log
@@ -1477,8 +1571,11 @@ impl AuditGate {
         let receipt = self
             .append_with_room(&entry)
             .inspect_err(|_| self.break_circuit())?;
-        // This record is written, so its operation may go on. The next one may not.
-        if let Err(e) = self.keep_to_limit() {
+        // This record is written, so its operation may go on. The next one may not, unless only the
+        // file is still there: the log is whole then, and takes more space than it should.
+        if let Err(e) = self.keep_to_limit()
+            && self.lock_state(&self.undeleted)?.is_none()
+        {
             log::error!("agent audit: old records could not be deleted: {e}");
             self.break_circuit();
         }
@@ -1492,23 +1589,33 @@ impl AuditGate {
         // `DurableUnacknowledged`, not as a failed write.
         self.with_room(|| self.attest())
             .map_err(|e| AuditError::DurableUnacknowledged(e.to_string()))?;
+        self.waits_for_space.store(false, Ordering::Relaxed);
         Ok(receipt)
     }
 
-    /// `step`, again after each deletion while the disk is full and there is a file that may go.
+    /// `step`, and on a full disk once more without the oldest file, if there is one that may go. It has
+    /// more space than a record and the reserve need: a file is only closed when it is full, and that is
+    /// at 2 MiB or more. If the disk is full nevertheless, deleting others does not help.
     fn with_room<T>(&self, step: impl Fn() -> Result<T, AuditError>) -> Result<T, AuditError> {
-        loop {
-            match step() {
-                Err(AuditError::NoSpace(why)) if self.may_delete()? => {
-                    log::warn!("agent audit: {why}; deleting the oldest records");
-                    let _delete = self
-                        .delete_lock
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    self.delete_oldest(AuditDeleteReason::DiskFull)?;
+        match step() {
+            Err(AuditError::NoSpace(why)) if self.may_delete()? => {
+                if self.waits_for_space.load(Ordering::Relaxed) {
+                    return Err(AuditError::NoSpace(format!(
+                        "{why}, although the oldest records were deleted: something else takes the \
+                         space, or a snapshot keeps it"
+                    )));
                 }
-                result => return result,
+                log::warn!("agent audit: {why}; deleting the oldest records");
+                // Waits for a verification or an export: without space nothing goes on anyway.
+                let _delete = self
+                    .delete_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.delete_oldest(AuditDeleteReason::DiskFull)?;
+                self.waits_for_space.store(true, Ordering::Relaxed);
+                step()
             }
+            result => result,
         }
     }
 
@@ -1545,13 +1652,29 @@ impl AuditGate {
         let Some(oldest) = self.lock_state(&self.closed)?.front().copied() else {
             return Ok(());
         };
-        let deletion = self.describe(oldest.index, reason)?;
-        let entry = Self::entry(&deletion.clone().into_event())?;
-        self.with_reserve(|| self.append(&entry))?;
-        self.with_reserve(|| self.attest())?;
+        let said = self.lock_state(&self.undeleted)?.clone();
+        let again = said.is_some();
+        let deletion = match said {
+            Some(deletion) => deletion,
+            None => {
+                let deletion = self.describe(oldest.index, reason)?;
+                let entry = Self::entry(&deletion.clone().into_event())?;
+                self.with_reserve(|| self.append(&entry))?;
+                *self.lock_state(&self.deleted_in_all)? = Some(deletion.in_all.clone());
+                self.with_reserve(|| self.attest())?;
+                deletion
+            }
+        };
 
         let name = segment_name(oldest.index);
-        self.remove_file(&name)?;
+        if let Err(e) = self.remove_file(&name) {
+            if !again {
+                log::error!("agent audit: {e}; it is tried again after each record");
+                *self.lock_state(&self.undeleted)? = Some(deletion);
+            }
+            return Err(e);
+        }
+        *self.lock_state(&self.undeleted)? = None;
         self.lock_state(&self.closed)?.pop_front();
         self.deleted
             .store(deletion.last_sequence, Ordering::Relaxed);
@@ -1636,35 +1759,54 @@ impl AuditGate {
         struct Names<'a> {
             #[serde(default, borrow)]
             profile_id: Option<Cow<'a, str>>,
+            #[serde(default, borrow)]
+            external_principal: Option<Cow<'a, str>>,
         }
 
         let chain = self.chain_name()?.to_string();
         let mut times = None;
-        let mut profiles: BTreeMap<String, u64> = BTreeMap::new();
-        let mut other_records = 0;
+        let before = self.lock_state(&self.deleted_in_all)?.clone();
+        let before = before.unwrap_or_else(|| DeletedInAll {
+            since_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64),
+            profiles: Vec::new(),
+            other_records: 0,
+        });
+        let mut now = Tally::default();
+        let mut in_all = Tally {
+            others: before.other_records,
+            ..Tally::default()
+        };
+        for of in &before.profiles {
+            in_all.add(
+                of.profile_id.clone(),
+                of.external_principal.clone(),
+                of.records,
+            );
+        }
         let segment = self.walk_segment(index, Tail::Strict, &mut |record| {
             let (_, last) = times.get_or_insert((record.wall_time_ms, 0));
             *last = record.wall_time_ms;
-            match serde_json::from_slice(&record.payload) {
-                Ok(Names {
-                    profile_id: Some(profile),
-                }) => *profiles.entry(profile.into_owned()).or_default() += 1,
-                _ => other_records += 1,
-            }
+            let (profile, external) = match serde_json::from_slice::<Names>(&record.payload) {
+                Ok(names) => (names.profile_id, names.external_principal),
+                Err(_) => (None, None),
+            };
+            now.add(
+                profile.map(Cow::into_owned),
+                external.map(Cow::into_owned),
+                1,
+            );
             Ok(())
         })?;
+        for ((profile, external), records) in &now.of {
+            in_all.add(profile.clone(), external.clone(), *records);
+        }
+        in_all.others += now.others;
         let (first_time_ms, last_time_ms) = times.unwrap_or_default();
 
-        let mut profiles: Vec<ProfileRecords> = profiles
-            .into_iter()
-            .map(|(profile_id, records)| ProfileRecords {
-                profile_id,
-                records,
-            })
-            .collect();
-        profiles.sort_by_key(|profile| std::cmp::Reverse(profile.records));
-        let listed = profiles.len().min(AuditDeleteMeta::MAX_PROFILES);
-        other_records += profiles.drain(listed..).map(|p| p.records).sum::<u64>();
+        let (profiles, other_records) = now.list(&[]);
+        let (all_profiles, all_others) = in_all.list(&before.profiles);
         Ok(AuditDeleteMeta {
             reason,
             segment: index,
@@ -1676,6 +1818,11 @@ impl AuditGate {
             chain,
             profiles,
             other_records,
+            in_all: DeletedInAll {
+                since_ms: before.since_ms,
+                profiles: all_profiles,
+                other_records: all_others,
+            },
         })
     }
 
@@ -2094,7 +2241,7 @@ impl AuditGate {
 
         let export_name = format!("audit-export-{}.{}", timestamp, extension);
         let export_path = destination_dir.join(&export_name);
-        let tmp_name = format!(".audit-export-{}.{}.tmp", timestamp, std::process::id());
+        let tmp_name = format!("{EXPORT_TMP_PREFIX}{timestamp}.{}.tmp", std::process::id());
         let tmp_path = destination_dir.join(&tmp_name);
 
         let mut tmp_file = OpenOptions::new()
@@ -2102,33 +2249,22 @@ impl AuditGate {
             .create_new(true)
             .open(&tmp_path)
             .map_err(|e| AuditError::Io(format!("create export tmp: {}", e)))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp_file
-                .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| AuditError::Io(format!("set export tmp mode: {}", e)))?;
+        let written = tmp_file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .and_then(|()| tmp_file.write_all(content.as_bytes()))
+            .and_then(|()| tmp_file.sync_all())
+            .and_then(|()| fs::rename(&tmp_path, &export_path));
+        if let Err(e) = written {
+            // What is there of it takes the space that the log needs.
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AuditError::Io(format!("write the export: {e}")));
         }
-
-        tmp_file
-            .write_all(content.as_bytes())
-            .map_err(|e| AuditError::Io(format!("write export content: {}", e)))?;
-        tmp_file
-            .sync_all()
-            .map_err(|e| AuditError::Io(format!("fsync export tmp: {}", e)))?;
-        drop(tmp_file);
-
-        std::fs::rename(&tmp_path, &export_path)
-            .map_err(|e| AuditError::Io(format!("rename export: {}", e)))?;
 
         let dir_file = std::fs::File::open(destination_dir)
             .map_err(|e| AuditError::Io(format!("open dest dir for fsync: {}", e)))?;
         dir_file
             .sync_all()
             .map_err(|e| AuditError::Io(format!("fsync dest dir: {}", e)))?;
-
-        let _ = std::fs::remove_file(&tmp_path);
 
         Ok(ExportResult {
             path: export_path,

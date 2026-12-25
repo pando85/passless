@@ -58,23 +58,38 @@ sequenceDiagram
 | `reason` | `limit`, or `disk_full`: there was no space for a record |
 | `segment` | The number in the name of the deleted file |
 | `first_sequence`, `last_sequence`, `first_time_ms`, `last_time_ms` | Which records, and from when |
-| `profiles` | How many of them are of which `profile_id`, most first, at most 100. So whoever flooded the log is named |
-| `other_records` | Those of further profiles, and those that name none |
+| `profiles` | How many of them are of which `profile_id` and [`external_principal`](#external-principal), most first, at most 100. So whoever flooded the log is named, also among users who share a profile |
+| `other_records` | Those of others, and those that name nobody |
+| `in_all` | `profiles` and `other_records` for all records deleted so far, since `since_ms`. Who is listed there stays. With more than 100 names, those who came later are only counted in `other_records` |
 | `last_hash`, `chain` | The hash of the last deleted record, and the name of the chain |
 
 - **Nothing goes silently.** `verify`, `export` and the start of the daemon accept a log that begins later only if a
   record in it says that the file before was deleted and the hashes fit. A file that is missing for another reason is
   still an error. If the daemon ends between the record and the deletion, the next start deletes the file.
 - **The deleted records are gone.** A user who makes many records can push out the older ones, their own and those of
-  others. Until there are limits for each user, only records that are [collected elsewhere](#collected-lines) are safe
+  others, and in time also the first `audit.delete` records. The newest one still says in `in_all` how many were deleted of
+  whom, but not what they did. Until there are limits for each user, only records that are [collected elsewhere](#collected-lines) are safe
   from that. `verify-lines` accepts collected records that the files no longer have.
 - **On a full disk** the daemon deletes the oldest file even below the limit and tries again. It keeps 256 KiB for
-  the record about that, in `audit.reserve`. It never deletes the newest two files. If there is still no space, agent
-  operations stop, as without a limit.
+  the record about that, in `audit.reserve`. It never deletes the newest two files. If one deletion does not help, it
+  deletes no more, and agent operations stop, as without a limit. Something else then takes the space, or a snapshot
+  of the file system (btrfs, ZFS, LVM) still holds the deleted file.
+- **An old file that cannot be deleted** is tried again after each record, and the log takes more than its limit until
+  then. The daemon's log has the error.
+- **An old file that is damaged** is not deleted, since nobody could say what was in it. Agent operations stop, and the
+  daemon does not start again, as after any damage: see below.
 - **Exports are not counted.** They stay in the directory until you delete them.
 - **An older version does not start with a shortened log** (0.36.0 and before: `sequence gap: expected 0`). To
   go back to one, remove `audit_max_mib` from the configuration, which it does not know, and move the audit
   directory away first. Keep it: the daemon then begins a new chain.
+
+### When the daemon refuses its log
+
+At its start the daemon verifies the whole log. If a record is damaged or missing, or the log ends before the last record
+that the daemon had confirmed (`audit.anchor`), it does not start, and its log says why. That also happens with a volume
+that was restored from a copy made while the daemon was running, because the files in it are of different moments. Look
+first whether somebody changed the files. Then stop the daemon and move the audit directory away: the next start begins a
+new chain. Keep the old directory: the records in its files are JSON between binary data, which `strings` shows.
 
 ### Collected lines
 

@@ -8,7 +8,7 @@ use crate::agent::audit_lines::{CollectedLines, LinesReport};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use passless_core::agent::ProfileId;
+use passless_core::agent::{ExternalPrincipal, ProfileId};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -16,6 +16,18 @@ const LIMIT: u64 = 16 * 1024;
 
 fn profile_event(profile: &str) -> AuditEvent {
     ProfileCreateBuilder::new(ProfileId::new(profile).unwrap()).build()
+}
+
+/// A record of a user that a gateway named.
+fn user_event(profile: &str, user: &str) -> AuditEvent {
+    profile_event(profile).attributed_to(Some(&ExternalPrincipal::new(user).unwrap()))
+}
+
+fn names(of: &[DeletedOf]) -> Vec<(&str, u64)> {
+    let name = |of: &DeletedOf| of.external_principal.as_ref().or(of.profile_id.as_ref());
+    of.iter()
+        .map(|of| (name(of).unwrap().as_str(), of.records))
+        .collect()
 }
 
 fn start_event() -> AuditEvent {
@@ -172,6 +184,8 @@ fn the_log_keeps_to_its_limit_and_says_what_went() {
     };
     let mut next = 1;
     let mut deleted = 0;
+    let mut all = (0, 0, 0);
+    let mut since = None;
     for line in &lines {
         let event = payload(line);
         if event["kind"] != "audit.delete" {
@@ -187,13 +201,16 @@ fn the_log_keeps_to_its_limit_and_says_what_went() {
             gone.iter().filter(named).count() as u64
         };
         let (noisy, quiet) = (of("noisy"), of("quiet"));
-        let names: Vec<_> = meta
-            .profiles
-            .iter()
-            .map(|p| (p.profile_id.as_str(), p.records))
-            .collect();
-        assert_eq!(names, [("noisy", noisy), ("quiet", quiet)]);
+        assert_eq!(names(&meta.profiles), [("noisy", noisy), ("quiet", quiet)]);
         assert_eq!(meta.other_records, gone.len() as u64 - noisy - quiet);
+        all = (all.0 + noisy, all.1 + quiet, all.2 + meta.other_records);
+        assert_eq!(
+            names(&meta.in_all.profiles),
+            [("noisy", all.0), ("quiet", all.1)]
+        );
+        assert_eq!(meta.in_all.other_records, all.2);
+        let since = *since.get_or_insert(meta.in_all.since_ms);
+        assert_eq!(meta.in_all.since_ms, since);
         assert_eq!(meta.first_time_ms, gone[0]["wall_time_ms"]);
         assert_eq!(meta.last_time_ms, gone[gone.len() - 1]["wall_time_ms"]);
         assert_eq!(
@@ -311,8 +328,7 @@ fn a_crash_before_the_deletion_is_made_good() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().join("audit");
         let gate = open_with(&dir, FailAt(FaultPoint::DeleteFile)).unwrap();
-        while !gate.is_circuit_broken() {
-            // Also the last one is acknowledged: its own record was written.
+        while gate.undeleted.lock().unwrap().is_none() {
             gate.record(start_event()).unwrap();
         }
         assert_eq!(first_file(&dir), 0);
@@ -382,8 +398,9 @@ fn a_full_disk_costs_the_oldest_records_before_it_stops_the_daemon() {
         assert_eq!(gate.current_sequence(), written + 3);
         drop(gate);
 
-        // Something else takes the space. The last two files stay, and then nothing is signed.
+        // Something else takes the space, and then nothing is signed.
         let gate = open(u64::MAX, Some((1300 + more / 7) as u64));
+        let before = files(&dir).len();
         let error = loop {
             if let Err(e) = gate.record(profile_event("somebody")) {
                 break e;
@@ -391,7 +408,8 @@ fn a_full_disk_costs_the_oldest_records_before_it_stops_the_daemon() {
         };
         assert!(gate.is_circuit_broken());
         failed_at.insert(matches!(error, AuditError::DurableUnacknowledged(_)));
-        assert_eq!(files(&dir).len(), 2);
+        let left = files(&dir).len();
+        assert!(left >= 2 && left < before, "{left} of {before}");
         gate.verify_all().unwrap();
         drop(gate);
 
@@ -563,9 +581,222 @@ fn a_deletion_lists_the_profiles_with_the_most_records() {
     gate.record(start_event()).unwrap();
     let meta = gate.describe(0, AuditDeleteReason::Limit).unwrap();
     assert_eq!(meta.profiles.len(), AuditDeleteMeta::MAX_PROFILES);
-    assert_eq!(meta.profiles[0].profile_id, "p110");
-    assert_eq!(meta.profiles[0].records, 2);
+    assert_eq!(names(&meta.profiles)[0], ("p110", 2));
     assert_eq!(meta.other_records, 21);
+}
+
+/// A flood removes the records about what it removed first, but not who it was.
+#[test]
+fn whoever_was_deleted_once_stays_in_the_newest_record() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("audit");
+    let mut gate = open(&dir, Some(LIMIT)).unwrap();
+    for _ in 0..5 {
+        gate.record(user_event("team", "oidc:victim")).unwrap();
+    }
+    record_until_deleted(&gate, &dir, 1);
+    // Longer than all files together, with more names than a list has room for, and a restart.
+    let mut flooded = 0;
+    for round in 0..2 {
+        for at in 0..400 {
+            let user = format!("oidc:{at}-{}", "\"".repeat(100));
+            gate.record(user_event("team", &user)).unwrap();
+            flooded += 1;
+        }
+        drop(gate);
+        gate = open(&dir, Some(LIMIT)).unwrap();
+        let deletions = deletions(&gate);
+        assert!(deletions[0].segment > 1, "the first ones are gone, {round}");
+        let last = deletions.last().unwrap();
+        let of = &last.in_all.profiles;
+        assert_eq!(of.iter().filter(|of| of.records == 5).count(), 1);
+        let victim = of.iter().find(|of| of.records == 5).unwrap();
+        assert_eq!(victim.external_principal.as_deref(), Some("oidc:victim"));
+        assert_eq!(victim.profile_id.as_deref(), Some("team"));
+        // Every deleted record is in the totals.
+        let listed: u64 = of.iter().map(|of| of.records).sum();
+        assert_eq!(listed + last.in_all.other_records, last.last_sequence);
+        assert!(serde_json::to_vec(of).unwrap().len() <= AuditDeleteMeta::MAX_LIST_BYTES + 2);
+        assert!(last.last_sequence < flooded + 100);
+    }
+}
+
+#[test]
+fn the_records_of_two_users_with_one_profile_are_counted_apart() {
+    let temp = TempDir::new().unwrap();
+    let gate = open(&temp.path().join("audit"), None).unwrap();
+    for user in ["oidc:a", "oidc:b", "oidc:b"] {
+        gate.record(user_event("team", user)).unwrap();
+    }
+    gate.record(profile_event("team")).unwrap();
+    let meta = gate.describe(0, AuditDeleteReason::Limit).unwrap();
+    assert_eq!(
+        names(&meta.profiles),
+        [("oidc:b", 2), ("team", 1), ("oidc:a", 1)]
+    );
+}
+
+/// There is never space for a frame of this size, whatever was deleted.
+struct NoRoomFor {
+    frame: usize,
+    can_delete: bool,
+}
+
+impl FaultInjector for NoRoomFor {
+    fn should_fail(&self, point: FaultPoint) -> bool {
+        point == FaultPoint::DeleteFile && !self.can_delete
+    }
+
+    fn is_full(&self, bytes: usize) -> bool {
+        bytes == self.frame
+    }
+}
+
+/// As with a snapshot, or another process that is always first.
+#[test]
+fn a_full_disk_costs_one_file_if_that_frees_nothing() {
+    for can_delete in [true, false] {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("audit");
+        let gate = open(&dir, Some(LIMIT)).unwrap();
+        gate.record(start_event()).unwrap();
+        let frame = size(&dir) as usize - HEADER_SIZE;
+        while files(&dir).len() < 6 {
+            gate.record(start_event()).unwrap();
+        }
+        drop(gate);
+
+        // Without `can_delete` as if the daemon ended right before the deletion.
+        let gate = open_with(&dir, NoRoomFor { frame, can_delete }).unwrap();
+        gate.record(start_event()).unwrap_err();
+        assert!(gate.is_circuit_broken());
+        assert_eq!(first_file(&dir), u64::from(can_delete));
+        drop(gate);
+        // Kubernetes starts it again and again. The first start makes the deletion good.
+        for _ in 0..3 {
+            let can_delete = true;
+            let gate = open_with(&dir, NoRoomFor { frame, can_delete }).unwrap();
+            assert_eq!(first_file(&dir), 1);
+            let error = gate.record(start_event()).unwrap_err();
+            assert!(error.to_string().contains("were deleted"), "{error}");
+            assert_eq!(first_file(&dir), 1);
+            assert_eq!(deletions(&gate).len(), 1);
+        }
+
+        // With space it goes on, and a full disk may then cost a file again.
+        let gate = open(&dir, Some(LIMIT)).unwrap();
+        gate.record(start_event()).unwrap();
+        gate.verify_all().unwrap();
+        drop(gate);
+        let can_delete = true;
+        let gate = open_with(&dir, NoRoomFor { frame, can_delete }).unwrap();
+        gate.record(start_event()).unwrap_err();
+        assert_eq!(first_file(&dir), 2);
+    }
+}
+
+#[test]
+fn the_record_about_a_deletion_always_fits() {
+    let temp = TempDir::new().unwrap();
+    let gate = open(&temp.path().join("audit"), None).unwrap();
+    // The longest names, of characters that JSON makes longer.
+    let long = |at: usize| format!("x:{at:03}{}", "\"".repeat(123));
+    for at in 0..2 * AuditDeleteMeta::MAX_PROFILES {
+        gate.record(user_event(&"p".repeat(64), &long(at))).unwrap();
+    }
+    let mut meta = gate.describe(0, AuditDeleteReason::Limit).unwrap();
+    for _ in 0..2 {
+        assert!(meta.profiles.len() > 50 && meta.in_all.profiles.len() > 50);
+        let in_all: u64 = meta.in_all.profiles.iter().map(|of| of.records).sum();
+        assert_eq!((in_all + meta.in_all.other_records) % 200, 0);
+        *gate.deleted_in_all.lock().unwrap() = Some(meta.in_all.clone());
+        let payload = AuditGate::entry(&meta.into_event()).unwrap().payload;
+        assert!(payload.len() < MAX_PAYLOAD_SIZE as usize);
+        meta = gate.describe(0, AuditDeleteReason::Limit).unwrap();
+    }
+}
+
+/// Fails the first deletions.
+struct NotYet(AtomicU64);
+
+impl FaultInjector for NotYet {
+    fn should_fail(&self, point: FaultPoint) -> bool {
+        let left = |left: u64| left.checked_sub(1);
+        point == FaultPoint::DeleteFile
+            && self
+                .0
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+                .is_ok()
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_deleted_is_tried_again_and_stops_nothing() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("audit");
+    let gate = open_with(&dir, NotYet(AtomicU64::new(30))).unwrap();
+    while first_file(&dir) == 0 {
+        gate.record(start_event()).unwrap();
+        gate.verify_all().unwrap();
+    }
+    assert_eq!(
+        deletions(&gate).iter().filter(|d| d.segment == 0).count(),
+        1
+    );
+    assert!(size(&dir) <= LIMIT);
+    assert!(gate.undeleted.lock().unwrap().is_none());
+    record_until_deleted(&gate, &dir, 4);
+}
+
+#[test]
+fn an_old_file_that_is_damaged_stops_the_daemon_instead_of_being_deleted() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("audit");
+    let gate = open(&dir, Some(LIMIT)).unwrap();
+    while files(&dir).len() < 3 {
+        gate.record(start_event()).unwrap();
+    }
+    let oldest = dir.join(segment_name(0));
+    let mut content = fs::read(&oldest).unwrap();
+    content[600] ^= 1;
+    fs::write(&oldest, content).unwrap();
+    let mut written = 0;
+    while gate.record(start_event()).is_ok() {
+        written += 1;
+        assert!(written < 1000);
+    }
+    assert!(gate.is_circuit_broken());
+    assert!(oldest.exists());
+}
+
+#[test]
+fn an_export_that_fails_leaves_no_file() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("audit");
+    let gate = open(&dir, None).unwrap();
+    gate.record(start_event()).unwrap();
+    // The new name is taken by a directory: everything but the last step works.
+    let now = std::time::SystemTime::now();
+    let now = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for second in now..now + 60 {
+        let taken = dir.join(format!("audit-export-{second}.jsonl"));
+        fs::create_dir_all(taken.join("x")).unwrap();
+    }
+    gate.export_verified(ExportFormat::Json, &dir).unwrap_err();
+    let tmp = |name: &str| name.starts_with(EXPORT_TMP_PREFIX);
+    let left = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter(|entry| tmp(entry.as_ref().unwrap().file_name().to_str().unwrap()))
+            .count()
+    };
+    assert_eq!(left(), 0);
+    drop(gate);
+
+    // Nor does one that a crash cut short, after the next start.
+    fs::write(dir.join(format!("{EXPORT_TMP_PREFIX}1.2.tmp")), "half").unwrap();
+    open(&dir, None).unwrap();
+    assert_eq!(left(), 0);
 }
 
 /// `PASSLESS_TEST_SMALL_DISK` is a directory on a file system of its own, of about 1 MiB:

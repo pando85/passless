@@ -998,10 +998,25 @@ pub enum AuditDeleteReason {
     DiskFull,
 }
 
+/// How many deleted records are about a profile and an external principal, as far as they name them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileRecords {
-    pub profile_id: String,
+pub struct DeletedOf {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_principal: Option<String>,
     pub records: u64,
+}
+
+/// Everything that was deleted so far, the file of the record included. Each `audit.delete` record
+/// takes it over from the one before, which may itself be deleted later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedInAll {
+    /// When the first file was deleted.
+    pub since_ms: u64,
+    /// As in [`AuditDeleteMeta`]. Who is listed once stays, so that no later flood removes them.
+    pub profiles: Vec<DeletedOf>,
+    pub other_records: u64,
 }
 
 /// The oldest file of the audit log, which the daemon deletes right after it has written this record.
@@ -1019,14 +1034,17 @@ pub struct AuditDeleteMeta {
     pub last_hash: String,
     /// The name of the chain, which is taken from its first record.
     pub chain: String,
-    /// How many of the records name which profile, most first, at most [`Self::MAX_PROFILES`].
-    pub profiles: Vec<ProfileRecords>,
-    /// The records that name no profile, or one that is not listed.
+    /// Whose the records are, most first, at most [`Self::MAX_PROFILES`].
+    pub profiles: Vec<DeletedOf>,
+    /// The records that name nobody, or somebody who is not listed.
     pub other_records: u64,
+    pub in_all: DeletedInAll,
 }
 
 impl AuditDeleteMeta {
     pub const MAX_PROFILES: usize = 100;
+    /// Of one list as JSON: names can be long, and a record has at most 64 KiB.
+    pub const MAX_LIST_BYTES: usize = 24 * 1024;
 
     pub fn into_event(self) -> AuditEvent {
         AuditEvent::new(AuditPayload::AuditDelete(self))
@@ -4096,11 +4114,17 @@ mod tests {
                 last_time_ms: 2,
                 last_hash: "ab".repeat(32),
                 chain: "cd".repeat(8),
-                profiles: vec![ProfileRecords {
-                    profile_id: pid.to_string(),
+                profiles: vec![DeletedOf {
+                    profile_id: Some(pid.to_string()),
+                    external_principal: Some("token:laptop".to_string()),
                     records: 11,
                 }],
                 other_records: 1,
+                in_all: DeletedInAll {
+                    since_ms: 1,
+                    profiles: Vec::new(),
+                    other_records: 41,
+                },
             }
             .into_event(),
             ProfileCreateBuilder::new(pid.clone()).build(),
