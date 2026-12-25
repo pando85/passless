@@ -15,7 +15,9 @@ use crate::storage::index::{
     load_credential_paths, update_indexes_on_delete, update_indexes_on_write,
 };
 use crate::storage::rp_id::validate_rp_id_for_storage;
-use crate::storage::{CredentialFilter, CredentialStorage, RelyingPartyMetadata};
+use crate::storage::{
+    CANNOT_OPEN, CredentialFilter, CredentialStorage, RelyingPartyMetadata, open_error,
+};
 use crate::util::{create_dir_all_for_encrypted, dirs_others_can_write, is_sticky, shell_quote};
 use passless_core::error::{Error, Result};
 
@@ -292,7 +294,7 @@ impl PassStorageAdapter {
         target: &Path,
         ciphertext: &[u8],
         binary: &Path,
-    ) -> Result<Zeroizing<Vec<u8>>> {
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, NotDecrypted> {
         // Missing .gpg-id must not make an already-encrypted credential unreadable;
         // it only disables the optimization for that read.
         let policy = self.recipient_policy_id_for_target(target).ok();
@@ -332,13 +334,16 @@ impl PassStorageAdapter {
         &mut self,
         target: &Path,
         ciphertext: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>> {
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, NotDecrypted> {
         self.decrypt_gnupg_with_affinity_using(target, ciphertext, Path::new("gpg"))
     }
 
     /// Read a credential from a specific file path
     /// Uses time-limited cache to avoid redundant GPG decryption
-    fn read_credential_from_path(&mut self, path: &Path) -> Result<soft_fido2::Credential> {
+    fn read_credential_from_path(
+        &mut self,
+        path: &Path,
+    ) -> soft_fido2::Result<soft_fido2::Credential> {
         if let Some(cached) = self.cache.get(path) {
             if Instant::now() < cached.expires_at {
                 debug!("Credential cache HIT");
@@ -357,32 +362,52 @@ impl PassStorageAdapter {
         self.cache.evict_oldest_if_full();
 
         // Read the encrypted GPG file
+        // The file name is the credential ID, so only the site is logged.
+        let site = path.parent().and_then(Path::file_name).unwrap_or_default();
+        let site = site.to_string_lossy();
         let encrypted_data = std::fs::read(path).map_err(|e| {
-            debug!("Failed to read encrypted file: {}", e);
-            Error::Storage(format!("Failed to read file: {}", e))
+            error!("Failed to read a credential file of {site}: {e}");
+            open_error(&e)
         })?;
 
-        let plaintext = match self.gpg_backend {
-            GpgBackend::GnupgBin => self.decrypt_gnupg_with_affinity(path, &encrypted_data)?,
+        let decrypted = match self.gpg_backend {
+            GpgBackend::GnupgBin => self.decrypt_gnupg_with_affinity(path, &encrypted_data),
             GpgBackend::Gpgme => {
                 let mut context = self.create_crypto_context()?;
-                let ciphertext = Ciphertext::from(encrypted_data);
-                let plaintext = context.decrypt(ciphertext).map_err(|e| {
-                    error!("Failed to decrypt credential: {:?}", e);
-                    Error::Storage(format!("Failed to decrypt credential: {:?}", e))
-                })?;
-                Zeroizing::new(plaintext.unsecure_ref().to_vec())
+                context
+                    .decrypt(Ciphertext::from(encrypted_data.clone()))
+                    .map(|plaintext| Zeroizing::new(plaintext.unsecure_ref().to_vec()))
+                    .map_err(|e| {
+                        // It does not tell why. The binary does, without asking the user again.
+                        let again = decrypt_with_gnupg_binary(
+                            Path::new("gpg"),
+                            &NEVER_ASK,
+                            &encrypted_data,
+                            Some(EXPLAIN_LIMIT),
+                        );
+                        match again {
+                            Err(NotDecrypted::CannotOpen(why)) => NotDecrypted::CannotOpen(why),
+                            _ => NotDecrypted::Failed(format!("{e:?}")),
+                        }
+                    })
             }
         };
+        let plaintext = decrypted.map_err(|e| {
+            error!("Failed to decrypt a credential of {site}: {e}");
+            match e {
+                NotDecrypted::CannotOpen(_) => CANNOT_OPEN,
+                NotDecrypted::Failed(_) => soft_fido2::Error::Other,
+            }
+        })?;
 
         debug!("Successfully decrypted credential");
 
         // Parse credential from decrypted bytes
         let credential: soft_fido2::Credential = Credential::from_bytes(plaintext.as_slice())
             .map(|cred| cred.to_soft_fido2())
-            .map_err(|e| {
-                error!("Failed to parse credential");
-                Error::Storage(format!("Failed to parse credential: {:?}", e))
+            .map_err(|_| {
+                error!("Cannot open a credential of {site}: it is malformed");
+                CANNOT_OPEN
             })?;
 
         // Cache the decrypted credential with automatic TTL
@@ -392,10 +417,10 @@ impl PassStorageAdapter {
     }
 
     /// Read a credential by its ID
-    fn read_credential_by_id(&mut self, id: &[u8]) -> Result<soft_fido2::Credential> {
+    fn read_credential_by_id(&mut self, id: &[u8]) -> soft_fido2::Result<soft_fido2::Credential> {
         let path_info = self.indexes.id.get(id).ok_or_else(|| {
             debug!("Credential not found in index");
-            Error::Storage("Credential not found".to_string())
+            soft_fido2::Error::DoesNotExist
         })?;
 
         let path = path_info.to_path(&self.get_fido2_path());
@@ -486,22 +511,23 @@ impl PassStorageAdapter {
 
     /// Find the next credential matching the current filter
     /// Uses indexes for efficient lookup
-    fn find_next(&mut self) -> Result<soft_fido2::Credential> {
+    fn find_next(&mut self) -> soft_fido2::Result<soft_fido2::Credential> {
         debug!(
             "Finding next credential (index: {}/{})",
             self.iteration_index,
             self.iteration_entries.len()
         );
 
-        if self.iteration_index >= self.iteration_entries.len() {
-            debug!("No more credentials matching filter");
-            return Err(Error::Storage("No more credentials".to_string()));
+        while let Some(path) = self.iteration_entries.get(self.iteration_index).cloned() {
+            self.iteration_index += 1;
+            match self.read_credential_from_path(&path) {
+                // Its file is gone since the index was made. There can be others.
+                Err(soft_fido2::Error::DoesNotExist) => continue,
+                result => return result,
+            }
         }
-
-        let path = self.iteration_entries[self.iteration_index].clone();
-        self.iteration_index += 1;
-
-        self.read_credential_from_path(&path)
+        debug!("No more credentials matching filter");
+        Err(soft_fido2::Error::DoesNotExist)
     }
 
     // ── Audit / re-encrypt ──────────────────────────────────────────────────
@@ -929,32 +955,124 @@ fn try_secret_key(preferred: Option<&str>) -> Vec<&str> {
         .collect()
 }
 
+/// Why GnuPG did not decrypt a credential.
+#[derive(Debug)]
+enum NotDecrypted {
+    /// The file is damaged, or for a key that the user does not have.
+    CannotOpen(String),
+    /// Another time it may work: the passphrase was not given, the card or the agent is not there.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotDecrypted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CannotOpen(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// How long GnuPG may take to tell why it did not decrypt.
+const EXPLAIN_LIMIT: Duration = Duration::from_secs(5);
+/// GnuPG fails where it would ask for a passphrase: it can only use a key that gpg-agent holds unlocked.
+const NEVER_ASK: [&str; 3] = ["--batch", "--pinentry-mode", "error"];
+
 fn decrypt_with_gnupg_binary(
     binary: &Path,
     options: &[&str],
     ciphertext: &[u8],
     limit: Option<Duration>,
-) -> Result<GpgDecryptOutput> {
+) -> std::result::Result<GpgDecryptOutput, NotDecrypted> {
     let mut command = Command::new(binary);
     command
         .args(["--quiet", "--status-fd", "2"])
         .args(options)
         .arg("--decrypt");
     let output = output_of(&mut command, ciphertext, limit)
-        .map_err(|error| Error::Storage(format!("Failed to run GPG for decryption: {error}")))?;
+        .map_err(|e| NotDecrypted::Failed(format!("Failed to run GPG for decryption: {e}")))?;
     let status = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         debug!("GPG decryption failed: {}", status.trim());
-        return Err(Error::Storage(format!(
-            "GPG decryption failed with status {}",
-            output.status
-        )));
+        // Not if a signal ended it.
+        let ended = output.status.code();
+        return Err(
+            match ended.and_then(|_| why_not_decrypted(binary, &status)) {
+                Some(why) => NotDecrypted::CannotOpen(format!("GPG decryption failed: {why}")),
+                None => NotDecrypted::Failed(format!(
+                    "GPG decryption failed with status {}",
+                    output.status
+                )),
+            },
+        );
     }
 
     Ok(GpgDecryptOutput {
         plaintext: Zeroizing::new(output.stdout),
         decryption_key: parse_gpg_decryption_key(&status),
     })
+}
+
+/// What is wrong with the file, if `status` of a failed decryption shows that the file is the reason.
+fn why_not_decrypted(binary: &Path, status: &str) -> Option<&'static str> {
+    // Codes of libgpg-error, in the lower 16 bits.
+    const CHECKSUM: u32 = 10;
+    const NO_SECRET_KEY: u32 = 17;
+    const WRONG_SECRET_KEY: u32 = 18;
+    const DECRYPTION_FAILED: u32 = 152;
+
+    const DAMAGED: &str = "the file is damaged";
+    let lines: Vec<Vec<&str>> = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("[GNUPG:] "))
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    let has = |keyword: &str| lines.iter().any(|line| line.first() == Some(&keyword));
+    // GnuPG gives it since version 2.3.
+    let mut reason = None;
+    let mut recipients = lines
+        .iter()
+        .filter(|line| line.first() == Some(&"ENC_TO"))
+        .filter_map(|line| line.get(1).copied());
+    // The file does not tell its key, so GnuPG tries all, and the reason is of the last one.
+    let hidden = recipients
+        .clone()
+        .any(|id| id.bytes().all(|digit| digit == b'0'));
+    for line in lines.iter().filter(|line| line.first() == Some(&"ERROR")) {
+        let code = line.get(2).and_then(|code| code.parse::<u32>().ok());
+        match (line.get(1), code.map(|code| code & 0xffff)) {
+            (Some(&"pkdecrypt_failed"), Some(code)) => reason = Some(code),
+            // The keyring, for example.
+            _ => return None,
+        }
+    }
+    match reason {
+        // The key opened it, but not what follows.
+        None if has("DECRYPTION_KEY") => Some(DAMAGED),
+        None if has("NODATA") && !has("ENC_TO") => Some("the file is not an OpenPGP message"),
+        _ if hidden => None,
+        Some(CHECKSUM | WRONG_SECRET_KEY | DECRYPTION_FAILED) => Some(DAMAGED),
+        // "No secret key" is also the reason if the agent, which has the keys, does not answer. And without
+        // a reason the key may be there, but locked.
+        None | Some(NO_SECRET_KEY) if has("DECRYPTION_FAILED") => {
+            let arguments = ["--batch", "--with-colons", "--list-secret-keys"].map(OsStr::new);
+            let keys = run_gpg(binary, &arguments, &[], Some(EXPLAIN_LIMIT)).ok()?;
+            // An agent that is not there can look like one without keys.
+            if !keys.lines().any(|key| key.starts_with("sec:")) {
+                return None;
+            }
+            let is_here = |id: &str| {
+                keys.lines().any(|key| {
+                    let fields: Vec<_> = key.split(':').collect();
+                    // `#`: only the public part is.
+                    fields.get(4) == Some(&id) && fields.get(14) != Some(&"#")
+                })
+            };
+            let known = recipients.clone().next().is_some();
+            let is_other = known && !recipients.any(is_here);
+            is_other.then_some("it is encrypted for another key")
+        }
+        _ => None,
+    }
 }
 
 fn parse_gpg_decryption_key(status: &str) -> Option<String> {
@@ -1097,14 +1215,14 @@ impl CredentialStorage for PassStorageAdapter {
             filter
         );
 
-        self.find_next().map_err(Into::into)
+        self.find_next()
     }
 
     fn read_next(&mut self) -> soft_fido2::Result<soft_fido2::Credential> {
         self.cache.evict_expired();
 
         debug!("read_next called");
-        self.find_next().map_err(Into::into)
+        self.find_next()
     }
 
     fn read(&mut self, id: &[u8]) -> soft_fido2::Result<soft_fido2::Credential> {
@@ -1113,7 +1231,7 @@ impl CredentialStorage for PassStorageAdapter {
         debug!("Reading credential by ID");
 
         // Load and return credential directly (no re-serialization)
-        self.read_credential_by_id(id).map_err(Into::into)
+        self.read_credential_by_id(id)
     }
 
     fn write(&mut self, cred_ref: soft_fido2::CredentialRef) -> soft_fido2::Result<()> {
@@ -1167,7 +1285,7 @@ impl CredentialStorage for PassStorageAdapter {
     /// From the path index: no GPG operation. (Every decrypting path takes `&mut self` for the
     /// cache and the decryption-key affinity; this one cannot reach them.)
     fn count_for_rp(&self, rp_id: &str) -> Option<usize> {
-        Some(self.indexes.count_for_rp(rp_id))
+        self.indexes.known_count_for_rp(rp_id)
     }
 
     /// From the path index: nothing is read, decrypted or unsealed.
@@ -1181,6 +1299,10 @@ impl CredentialStorage for PassStorageAdapter {
 
     fn indexed_credentials(&self) -> Option<Vec<(String, Vec<u8>)>> {
         Some(self.indexes.credentials())
+    }
+
+    fn unlisted_sites(&mut self) -> Vec<String> {
+        self.indexes.unlisted.iter().cloned().collect()
     }
 
     fn disable_user_verification(&self) -> bool {
@@ -1211,7 +1333,10 @@ impl CredentialStorage for PassStorageAdapter {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::sync::test_support::in_isolated_git_process;
     use super::*;
+
+    use crate::storage::local::tests::credential;
 
     use std::fs;
 
@@ -1273,6 +1398,208 @@ pub(crate) mod tests {
             iteration_index: 0,
             iteration_entries: vec![],
             decryption_affinity: HashMap::new(),
+        }
+    }
+
+    /// What GnuPG writes about a file that it does not decrypt, with a keyring that has the key `AA` and
+    /// only the public part of `BB`.
+    #[test]
+    fn only_what_is_wrong_with_the_file_makes_it_one_that_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpg = dir.path().join("gpg");
+        let list = "sec:u:2048:1:AA:1:2:::::e:::+::0:\nssb:u:2048:1:BB:1:2:::::e:::#::";
+        write_fake_gpg(&gpg, &format!("#!/bin/sh\nprintf '{list}\\n'\n"));
+        let no_keys = dir.path().join("no-keys");
+        write_fake_gpg(&no_keys, "#!/bin/sh\nexit 0\n");
+        let no_agent = dir.path().join("no-agent");
+        write_fake_gpg(&no_agent, "#!/bin/sh\nexit 2\n");
+
+        let why = |gpg: &Path, lines: &[&str]| {
+            let status: String = lines.iter().map(|l| format!("[GNUPG:] {l}\n")).collect();
+            why_not_decrypted(gpg, &status)
+        };
+        let damaged = Some("the file is damaged");
+        let other = Some("it is encrypted for another key");
+        let junk = Some("the file is not an OpenPGP message");
+        let failed = "DECRYPTION_FAILED";
+        for (lines, expected) in [
+            (&["NODATA 1", "NODATA 2"][..], junk),
+            (
+                &["ENC_TO AA 1 0", "DECRYPTION_KEY A A u", "NODATA 3"],
+                damaged,
+            ),
+            (
+                &["ENC_TO AA 1 0", "DECRYPTION_KEY A A u", "BADMDC", failed],
+                damaged,
+            ),
+            (
+                &["ENC_TO AA 1 0", "ERROR pkdecrypt_failed 100663306", failed],
+                damaged,
+            ),
+            // Another key, with a version of GnuPG that tells why and one that does not.
+            (
+                &["ENC_TO CC 1 0", "ERROR pkdecrypt_failed 33554449", failed],
+                other,
+            ),
+            (&["ENC_TO CC 1 0", failed], other),
+            (&["ENC_TO BB 1 0", failed], other),
+            // The key is there, or may be: it is locked, or the pinentry was cancelled.
+            (&["ENC_TO CC 1 0", "ENC_TO AA 1 0", failed], None),
+            (&["ENC_TO 0000000000000000 1 0", failed], None),
+            (
+                &[
+                    "ENC_TO 0000000000000000 1 0",
+                    "ERROR pkdecrypt_failed 16777226",
+                    failed,
+                ],
+                None,
+            ),
+            (
+                &["ENC_TO AA 1 0", "ERROR pkdecrypt_failed 83886179", failed],
+                None,
+            ),
+            // GnuPG itself does not work.
+            (
+                &["ENC_TO CC 1 0", "ERROR keydb_search 33554445", failed],
+                None,
+            ),
+            (&["ENC_TO CC 1 0"], None),
+            (&[], None),
+        ] {
+            assert_eq!(why(&gpg, lines), expected, "{lines:?}");
+        }
+        for gpg in [&no_agent, &no_keys] {
+            let lines = ["ENC_TO CC 1 0", "ERROR pkdecrypt_failed 33554449", failed];
+            assert_eq!(why(gpg, &lines), None);
+        }
+    }
+
+    /// With the real GnuPG.
+    #[test]
+    fn a_passkey_that_cannot_be_opened_does_not_hide_the_others() {
+        if !in_isolated_git_process(
+            "storage::pass::tests::a_passkey_that_cannot_be_opened_does_not_hide_the_others",
+        ) {
+            return;
+        }
+        struct Home(PathBuf);
+        impl Home {
+            fn new(dir: PathBuf) -> Self {
+                use std::os::unix::fs::PermissionsExt;
+                fs::create_dir(&dir).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::write(dir.join("gpg-agent.conf"), "pinentry-program /bin/false\n").unwrap();
+                Self(dir)
+            }
+            fn gpg(&self, arguments: &[&str], input: &[u8]) -> Vec<u8> {
+                let mut gpg = Command::new("gpg");
+                gpg.arg("--homedir")
+                    .arg(&self.0)
+                    .args(["--batch", "--quiet"]);
+                let output = output_of(gpg.args(arguments), input, None).unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{arguments:?}: {stderr}");
+                output.stdout
+            }
+            fn create_key(&self, user: &str, passphrase: &str) {
+                let unlock = ["--pinentry-mode", "loopback", "--passphrase", passphrase];
+                let create = ["--quick-generate-key", user, "rsa2048", "encr", "1d"];
+                self.gpg(&[&unlock[..], &create].concat(), &[]);
+            }
+            fn conf(&self, arguments: &[&str]) {
+                let mut conf = Command::new("gpgconf");
+                let _ = conf.arg("--homedir").arg(&self.0).args(arguments).status();
+            }
+        }
+        impl Drop for Home {
+            fn drop(&mut self) {
+                self.conf(&["--kill", "all"]);
+                self.conf(&["--remove-socketdir"]);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path().join("gnupg"));
+        // SAFETY: this process runs only this test, and no other thread reads the environment now.
+        unsafe { std::env::set_var("GNUPGHOME", &home.0) };
+        home.create_key("mine@example.invalid", "");
+        home.create_key("locked@example.invalid", "secret");
+        let other = Home::new(dir.path().join("other"));
+        other.create_key("other@example.invalid", "");
+        home.gpg(&["--import"], &other.gpg(&["--export"], &[]));
+        home.conf(&["--kill", "all"]);
+
+        let scope = dir.path().join("store/fido2");
+        fs::create_dir_all(scope.join("example.com")).unwrap();
+        let file =
+            |id: u8| scope.join(format!("example.com/{}.gpg", format!("{id:02x}").repeat(4)));
+        let encrypt = |id: u8, user: &str| {
+            let credential = Credential::from_soft_fido2(&credential(id))
+                .to_bytes()
+                .unwrap();
+            let to = ["--trust-model", "always", "-r", user, "--encrypt"];
+            home.gpg(&to, &credential)
+        };
+        let mine = encrypt(1, "mine@example.invalid");
+        let cut = |by: usize| mine[..mine.len() - by].to_vec();
+        let malformed = home.gpg(
+            &[
+                "--trust-model",
+                "always",
+                "-r",
+                "mine@example.invalid",
+                "--encrypt",
+            ],
+            b"not a credential",
+        );
+        let cannot_be_opened = [
+            encrypt(1, "other@example.invalid"),
+            b"not encrypted".to_vec(),
+            Vec::new(),
+            cut(10),
+            cut(mine.len() - 20),
+            malformed,
+        ];
+        let locked = encrypt(1, "locked@example.invalid");
+
+        for backend in [GpgBackend::GnupgBin, GpgBackend::Gpgme] {
+            let store = || {
+                let mut store = create_adapter(&dir.path().join("store"));
+                store.gpg_backend = backend;
+                store.indexes = load_credential_paths(&scope, "gpg").unwrap();
+                store
+            };
+            let read = |store: &mut PassStorageAdapter| {
+                let mut found = Vec::new();
+                let site = CredentialFilter::ByRp("example.com".into());
+                let count = crate::storage::for_each_readable(store, site, |credential| {
+                    found.push(credential.id[0]);
+                    std::ops::ControlFlow::Continue(())
+                });
+                (count, found)
+            };
+            // The good one is read after it, or before.
+            for good in [2, 0] {
+                fs::write(file(good), encrypt(good, "mine@example.invalid")).unwrap();
+                for (case, bytes) in cannot_be_opened.iter().enumerate() {
+                    fs::write(file(1), bytes).unwrap();
+                    let (count, found) = read(&mut store());
+                    let context = format!("case {case}, {backend:?}, good one {good}");
+                    assert_eq!((count.unwrap(), found), (1, vec![good]), "{context}");
+                    let error = store().read(&[1; 4]).unwrap_err();
+                    assert_eq!(error, CANNOT_OPEN, "{context}");
+                }
+                // Its key is there: another time it opens, so it is not told as damaged.
+                fs::write(file(1), &locked).unwrap();
+                let (count, _) = read(&mut store());
+                assert_eq!(count.unwrap_err(), soft_fido2::Error::Other);
+                assert_eq!(store().read(&[1; 4]).unwrap_err(), soft_fido2::Error::Other);
+                // Removed by something else since the store was opened.
+                let mut opened = store();
+                fs::remove_file(file(1)).unwrap();
+                let (count, found) = read(&mut opened);
+                assert_eq!((count.unwrap(), found), (0, vec![good]));
+                fs::remove_file(file(good)).unwrap();
+            }
         }
     }
 

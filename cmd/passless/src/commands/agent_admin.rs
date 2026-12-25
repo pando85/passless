@@ -480,6 +480,9 @@ fn dispatch_admin_credential(output: OutputFormat, action: &AdminCredentialActio
                         for c in &list.credentials {
                             println!("  {} rp={} user={}", c.credential_ref, c.rp_id, c.user_name);
                         }
+                        for problem in &list.problems {
+                            println!("not listed: {problem}");
+                        }
                         Ok(())
                     }
                 },

@@ -1301,6 +1301,10 @@ pub struct CredentialSummary {
 pub struct CredentialList {
     pub credentials: Vec<CredentialSummary>,
     pub total: u32,
+    /// What is not in the list, for a human to read: passkeys that cannot be opened, and stores that
+    /// cannot be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2515,6 +2519,7 @@ mod tests {
                 created_at: Some(1700000000),
             }],
             total: 1,
+            problems: Vec::new(),
         };
         let frame = ResponseFrame::Admin(AdminResponseFrame::ok(
             3,
@@ -3051,7 +3056,16 @@ mod tests {
         let list = CredentialList {
             credentials: vec![],
             total: 0,
+            problems: Vec::new(),
         };
+        assert_eq!(json_roundtrip(&list), list);
+        // A client that does not know the field reads a list without problems.
+        assert_eq!(
+            serde_json::to_string(&list).unwrap(),
+            r#"{"credentials":[],"total":0}"#
+        );
+        let problems = vec!["profile 'work': its passkey store cannot be read".to_string()];
+        let list = CredentialList { problems, ..list };
         assert_eq!(json_roundtrip(&list), list);
     }
 
@@ -3075,6 +3089,7 @@ mod tests {
                 },
             ],
             total: 2,
+            problems: Vec::new(),
         };
         assert_eq!(json_roundtrip(&list), list);
     }
