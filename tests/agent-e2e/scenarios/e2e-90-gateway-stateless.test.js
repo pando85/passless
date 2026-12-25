@@ -11,8 +11,7 @@ const OPEN = 'passless_open_browser';
 // its browsers itself and names one in each call; the servers get neither that argument, which chrome-devtools-mcp would refuse,
 // nor the revision. Two browsers of one user share nothing, and a call for one that has ended gets a result that says so.
 // Judged by the RP server's verified record and the daemon's audit, not by the page text alone.
-// Port-only: the MCP servers need a CDP endpoint, which a pipe-mode profile refuses (ADR 0014 §4.3; the refusal is E2E-53).
-scenario({ id: 'E2E-90', title: 'raa-gateway: a client without sessions opens browsers, names them, and signs in', ci: true, timeoutMs: 240000 }, async ctx => {
+scenario({ id: 'E2E-90', exposeModes: ['port', 'pipe'], relay: true, title: 'raa-gateway: a client without sessions opens browsers, names them, and signs in', ci: true, timeoutMs: 240000 }, async ctx => {
   const stack = await ctx.stack({ rps: { a: { host: 'rp-a.test' } }, profiles, browserScope: 'session' });
   const rp = stack.rp.a;
   const gw = await stack.gateway({ idleTimeout: 20, tokens: [{ id: 'agent1', profile: 'remote' }, { id: 'agent2', profile: 'remote', server: 'chrome-devtools' }] });

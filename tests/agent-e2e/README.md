@@ -66,7 +66,7 @@ every command goes through `passless agent browser-control` and the daemon's CDP
   what the filter refuses, a shared browser refused), 54 (grants revoke ends the principal session and its browser). Every other
   scenario stays port-only with a comment saying why: the tools that attach to a CDP endpoint themselves, and the ones that read or
   stop the extension worker (hidden in pipe mode), inherently need a port.
-- `relay: true` marks a scenario where an MCP server drives the browser: E2E-34, 35, 36, 55, 57, 65, 68 to 72, 75, 77 to 81, 91. In pipe mode
+- `relay: true` marks a scenario where an MCP server drives the browser: E2E-34, 35, 36, 55, 57, 65, 68 to 72, 75, 77 to 81, 90, 91. In pipe mode
   it goes through the daemon's relay, with `browser_scope = "session"`.
 
 ## Prerequisites
