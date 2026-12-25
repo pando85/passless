@@ -1615,6 +1615,11 @@ pub struct AgentConfig {
     /// Read when the daemon starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_socket: Option<PathBuf>,
+
+    /// The group, by name or number, whose members can reach `launcher_socket`: the slots, and nobody
+    /// else. The daemon's own group if not set. Read when the daemon starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_group: Option<String>,
 }
 
 /// Default seconds a Firecrawl scrape may take.
@@ -1806,6 +1811,7 @@ impl Default for AgentConfig {
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
         }
     }
 }
@@ -2082,6 +2088,9 @@ impl AgentConfig {
         if self.launcher_socket != next.launcher_socket {
             return Some("agents.launcher_socket changed".to_string());
         }
+        if self.launcher_group != next.launcher_group {
+            return Some("agents.launcher_group changed".to_string());
+        }
         if !self.profiles.keys().eq(next.profiles.keys()) {
             return Some("the set of agent profiles changed".to_string());
         }
@@ -2235,7 +2244,8 @@ impl AgentConfig {
         }
 
         if let Some(ref socket) = self.launcher_socket {
-            // The slots mount the directory of the socket, so nothing else may be in it.
+            // The slots mount the directory of the socket, so nothing else may be in it. The daemon
+            // looks at what is there when it starts.
             let Some(dir) = socket.parent().filter(|_| socket.is_absolute()) else {
                 return Err(Error::Config(format!(
                     "agents.launcher_socket must be the absolute path of a socket, got '{}'",
@@ -2868,6 +2878,7 @@ mod tests {
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2949,6 +2960,7 @@ product_id = 22136
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3157,6 +3169,7 @@ verbose = false
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3219,6 +3232,7 @@ verbose = false
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3271,6 +3285,7 @@ product_id = 2
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles: BTreeMap::new(),
@@ -3296,6 +3311,7 @@ product_id = 2
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: false,
             profiles: BTreeMap::new(),
@@ -3353,6 +3369,7 @@ product_id = 2
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3544,6 +3561,7 @@ backend_type = "local"
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3616,6 +3634,7 @@ backend_type = "local"
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3680,6 +3699,7 @@ backend_type = "local"
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -4074,6 +4094,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -4197,6 +4218,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -4257,6 +4279,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -6108,6 +6131,12 @@ register = "request"
         assert_eq!(
             current.reload_incompatibility(&next).as_deref(),
             Some("agents.launcher_socket changed")
+        );
+        let mut next = current.clone();
+        next.launcher_group = Some("slots".to_string());
+        assert_eq!(
+            current.reload_incompatibility(&next).as_deref(),
+            Some("agents.launcher_group changed")
         );
         let mut next = current.clone();
         next.escalation_cooldown = 60;

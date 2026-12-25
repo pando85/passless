@@ -290,6 +290,13 @@ fn end_and_compare(case: &Case, dir: &std::path::Path) {
     assert!(!launcher_socket.exists());
 }
 
+#[test]
+fn a_group_has_a_name_or_a_number() {
+    assert_eq!(super::super::resolve_group("10001"), Ok(10001));
+    assert_eq!(super::super::resolve_group("root"), Ok(0));
+    assert!(super::super::resolve_group("no-such-group-xyz").is_err());
+}
+
 /// Run the test `name` again, with `case`, in a process of its own: a runtime has the runtime directory
 /// of its process. [`own_process`] tells it both. The error is its output.
 pub(super) fn in_own_process(name: &str, case: &str) -> Result<(), String> {

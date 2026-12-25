@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
 use std::io;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -653,7 +653,7 @@ fn set_socket_mode(path: &Path, mode: u32) -> Result<(), IpcError> {
     Ok(())
 }
 
-pub(super) fn accept_nonblocking(listener: &OwnedFd) -> Result<Option<OwnedFd>, IpcError> {
+pub(super) fn accept_nonblocking(listener: BorrowedFd) -> Result<Option<OwnedFd>, IpcError> {
     let fd = unsafe {
         libc::accept4(
             listener.as_raw_fd(),
@@ -1360,7 +1360,7 @@ impl IpcServer {
         if self.cancel.load(Ordering::Acquire) {
             return Err(IpcError::Shutdown);
         }
-        accept_nonblocking(&self.admin_listener)
+        accept_nonblocking(self.admin_listener.as_fd())
     }
 
     pub fn accept_principal_connection(
@@ -1379,7 +1379,7 @@ impl IpcServer {
                     format!("no listener for profile: {}", profile_id),
                 ))
             })?;
-        accept_nonblocking(listener)
+        accept_nonblocking(listener.as_fd())
     }
 
     #[cfg(test)]

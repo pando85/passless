@@ -165,7 +165,9 @@ root once, to give files in `/data` to another UID. It stays possible later.
 | Chromium, MCP server | The slot's | The same, seen from their own namespaces | Talk to the three sockets above. No network interface but a loopback of their own |
 
 All drop every capability and run with `no-new-privileges` and a read-only root. Chromium keeps its sandbox.
-`fsGroup` 10001 (`group_add` in compose) only lets the slots open the launcher socket.
+`fsGroup` 10001 (`group_add` in compose) only lets the slots open the launcher socket: it is `0660` in a directory of its
+own with mode `0710`, both of that group. The daemon also refuses the users of the configured profiles there. Outside of
+the image, `agents.launcher_group` names another group.
 
 ### The launcher
 

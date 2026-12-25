@@ -258,6 +258,8 @@ fn spawn_agent_runtime(
     audit_stdout: bool,
 ) -> Option<std::thread::JoinHandle<Result<()>>> {
     let shutdown_for_runtime = shutdown.clone();
+    // With browser slots, an error must not leave a daemon that looks as if it had them.
+    let required = agents_only || agent_config.launcher_socket.is_some();
     match std::thread::Builder::new()
         .name("agent-runtime-bootstrap".to_string())
         .spawn(move || {
@@ -288,12 +290,9 @@ fn spawn_agent_runtime(
                     runtime.shutdown();
                     Ok(())
                 }
-                Err(e) if agents_only => {
-                    // Nothing else to serve: stop the daemon instead of idling.
-                    error!(
-                        "Agent subsystem failed to start: {}; agents-only daemon stops",
-                        e
-                    );
+                Err(e) if required => {
+                    // Agents-only, there is nothing else to serve: do not idle.
+                    error!("Agent subsystem failed to start: {}; the daemon stops", e);
                     shutdown_for_runtime.store(true, Ordering::Relaxed);
                     Err(Error::Other(format!(
                         "agent subsystem failed to start: {}",
@@ -313,7 +312,7 @@ fn spawn_agent_runtime(
             debug!("Agent runtime initialization started in background");
             Some(handle)
         }
-        Err(e) if agents_only => {
+        Err(e) if required => {
             error!("Failed to start agent initialization thread: {}", e);
             shutdown.store(true, Ordering::Relaxed);
             None
@@ -328,7 +327,7 @@ fn spawn_agent_runtime(
     }
 }
 
-/// Join the agent runtime thread. Its error is the agents-only daemon's start failure.
+/// Join the agent runtime thread. Its error is a start failure of the whole daemon.
 #[cfg(feature = "agent")]
 fn join_agent_runtime(handle: Option<std::thread::JoinHandle<Result<()>>>) -> Result<()> {
     match handle.map(|handle| handle.join()) {

@@ -11,6 +11,8 @@
 //!   another way: dropping it sends `End`, and the table waits for the answer.
 //! - **Each connection has a thread of its own** that reads it, and writing has a time limit, so a
 //!   slot that stalls holds up nobody else.
+//! - **Closing what came from a slot can block** for as long as it likes: a socket with `SO_LINGER`,
+//!   also one in a message that nobody read. So a [`SlotFd`] closes on a thread of its own.
 
 // TODO: sessions do not use the slots yet.
 
@@ -23,8 +25,9 @@ use super::lock_order::{self, LockLevel, Tracked};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::mem::ManuallyDrop;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -39,8 +42,14 @@ use rand::RngCore;
 
 /// More connections than any installation has slots.
 const MAX_SLOTS: usize = 64;
-/// Any user may connect: the daemon looks at who it is.
-const SOCKET_MODE: u32 = 0o666;
+/// Only members of the slots' group can connect. The daemon also looks at who it is.
+const SOCKET_MODE: u32 = 0o660;
+/// They can reach the socket, and not open the directory: whoever can may lock it.
+const DIR_MODE: u32 = 0o710;
+/// How many descriptors of one user may be stuck while they are closed, before it gets no session.
+const MAX_CLOSING: usize = 4;
+/// How many of all users, before nobody new can connect.
+const MAX_CLOSING_ALL: usize = 64;
 /// How often a thread looks whether it has to stop.
 const TICK: Duration = Duration::from_millis(200);
 /// How much of a text from a slot goes to the log.
@@ -53,6 +62,8 @@ type OwnDevices = dyn Fn() -> io::Result<Vec<u64>> + Send + Sync;
 struct Options {
     /// The daemon's user, which no slot may have.
     own_uid: u32,
+    /// The users of the profiles: the agents and their browsers next to the daemon.
+    profile_uids: Vec<u32>,
     /// How the user of another user namespace looks.
     unknown_uid: u32,
     /// The user of a connection.
@@ -66,17 +77,20 @@ struct Options {
     greet_within: Duration,
     /// The launcher gives up before that.
     start_within: Duration,
+    /// How long the end of a browser may take.
+    stop_within: Duration,
     clean_within: Duration,
 }
 
 impl Options {
-    fn production(own_uid: u32) -> Self {
+    fn production(own_uid: u32, profile_uids: Vec<u32>) -> Self {
         let unknown_uid = fs::read_to_string("/proc/sys/kernel/overflowuid")
             .ok()
             .and_then(|text| text.trim().parse().ok())
             .unwrap_or(65534);
         Self {
             own_uid,
+            profile_uids,
             unknown_uid,
             peer_uid: Box::new(|socket| Ok(PeerCred::from_fd(socket.as_raw_fd())?.uid)),
             own_devices: Box::new(|| {
@@ -87,6 +101,7 @@ impl Options {
             quiet: Duration::from_secs(1),
             greet_within: Duration::from_secs(5),
             start_within: Duration::from_secs(30),
+            stop_within: Duration::from_secs(30),
             clean_within: Duration::from_secs(60),
         }
     }
@@ -95,13 +110,30 @@ impl Options {
 /// The slots that are connected, and the thread that takes new ones.
 pub struct SlotPool {
     shared: Arc<Shared>,
-    accepting: Mutex<Option<JoinHandle<()>>>,
+    /// The thread, and the lock on the socket's directory.
+    accepting: Mutex<Option<(JoinHandle<()>, fs::File)>>,
     path: PathBuf,
 }
 
 struct Shared {
     options: Options,
     table: Mutex<Table>,
+    closer: Arc<Closer>,
+}
+
+/// Closes what came from slots.
+#[derive(Default)]
+struct Closer {
+    /// How many are being closed, by the user they came from.
+    closing: Mutex<BTreeMap<u32, usize>>,
+}
+
+/// A descriptor that a slot has a say in: one that it sent, or a connection to it, which may hold more
+/// of them. Dropping it does not wait.
+pub struct SlotFd {
+    fd: Option<OwnedFd>,
+    uid: u32,
+    closer: Arc<Closer>,
 }
 
 #[derive(Default)]
@@ -143,8 +175,10 @@ enum State {
 struct Lease {
     number: u64,
     /// The part that is being started, and who waits for it.
-    starting: Option<(Part, Sender<Result<OwnedFd, String>>)>,
+    starting: Option<(Part, Sender<Result<SlotFd, String>>)>,
     running: Vec<Part>,
+    /// `StopBrowser` was sent: by when the browser has to be gone.
+    stopping: Option<Instant>,
     exits: Sender<Exit>,
     /// `End` was sent: by when the slot has to be clean.
     ending: Option<Instant>,
@@ -153,10 +187,79 @@ struct Lease {
 /// The connection to a launcher.
 struct Link {
     uid: u32,
-    socket: OwnedFd,
+    socket: SlotFd,
     /// Held from a look at the slot's state to the end of the message that follows from it, so that a
     /// start cannot arrive after the end of its session.
     sending: Mutex<()>,
+}
+
+impl Closer {
+    fn closing(&self) -> MutexGuard<'_, BTreeMap<u32, usize>> {
+        self.closing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn close(self: &Arc<Self>, uid: u32, fd: OwnedFd) {
+        *self.closing().entry(uid).or_default() += 1;
+        // Without a thread it stays open: this one must not be the one that waits.
+        let fd = ManuallyDrop::new(fd);
+        let closer = self.clone();
+        let started = thread::Builder::new()
+            .name("agent-slot-close".to_string())
+            .spawn(move || {
+                drop(ManuallyDrop::into_inner(fd));
+                let mut closing = closer.closing();
+                if let Some(count) = closing.get_mut(&uid) {
+                    *count -= 1;
+                    if *count == 0 {
+                        closing.remove(&uid);
+                    }
+                }
+            });
+        if let Err(e) = started {
+            warn!("cannot start a thread to close what a browser slot sent: {e}");
+        }
+    }
+
+    /// Whether too much of this user is stuck.
+    fn is_stuck(&self, uid: u32) -> bool {
+        self.closing()
+            .get(&uid)
+            .is_some_and(|count| *count >= MAX_CLOSING)
+    }
+
+    fn is_full(&self) -> bool {
+        self.closing().values().sum::<usize>() >= MAX_CLOSING_ALL
+    }
+}
+
+impl SlotFd {
+    fn new(fd: OwnedFd, uid: u32, closer: &Arc<Closer>) -> Self {
+        Self {
+            fd: Some(fd),
+            uid,
+            closer: closer.clone(),
+        }
+    }
+}
+
+impl AsFd for SlotFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_ref().expect("open until it is dropped").as_fd()
+    }
+}
+
+impl std::fmt::Debug for SlotFd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.fd.fmt(f)
+    }
+}
+
+impl Drop for SlotFd {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            self.closer.close(self.uid, fd);
+        }
+    }
 }
 
 impl Table {
@@ -172,11 +275,30 @@ impl Table {
     }
 }
 
+impl Table {
+    /// End the connection of each free slot that has a volume with one of these numbers.
+    fn refuse_shared(&mut self, mounted: &[u64]) {
+        let shared: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|(_, entry)| matches!(entry.state, State::Free { .. }))
+            .filter_map(|(uid, entry)| Some((*uid, shared_path(&entry.devices, mounted)?)))
+            .collect();
+        for (uid, path) in shared {
+            self.log_refusal(uid, &shared_volume(path, "the daemon"));
+            if let Some(entry) = self.slots.get_mut(&uid) {
+                entry.state = State::Refused;
+                entry.link.close();
+            }
+        }
+    }
+}
+
 impl Link {
     /// End the connection for both sides, whoever still holds it.
     fn close(&self) {
         // SAFETY: a plain call on an owned descriptor.
-        unsafe { libc::shutdown(self.socket.as_raw_fd(), libc::SHUT_RDWR) };
+        unsafe { libc::shutdown(self.socket.as_fd().as_raw_fd(), libc::SHUT_RDWR) };
     }
 }
 
@@ -199,36 +321,47 @@ pub struct Running {
     /// The MCP server's standard error.
     pub errors: Option<OwnedFd>,
     /// Where it connects to the daemon: the MCP server to the CDP relay, the browser to the sign
-    /// transport.
-    pub listener: OwnedFd,
+    /// transport. The slot can hold on to it and change it, `O_NONBLOCK` too.
+    pub listener: SlotFd,
 }
 
 impl SlotPool {
-    /// Listen for launchers at `path`.
-    pub fn listen(path: &Path, own_uid: u32, own_gid: u32) -> Result<Self, String> {
-        Self::listen_with(path, own_gid, Options::production(own_uid))
+    /// Listen for launchers at `path`, which only `group` can reach. No slot may have the daemon's user or
+    /// one of `profile_uids`.
+    pub fn listen(
+        path: &Path,
+        own_uid: u32,
+        group: u32,
+        profile_uids: Vec<u32>,
+    ) -> Result<Self, String> {
+        Self::listen_with(path, group, Options::production(own_uid, profile_uids))
     }
 
-    fn listen_with(path: &Path, own_gid: u32, options: Options) -> Result<Self, String> {
+    fn listen_with(path: &Path, group: u32, options: Options) -> Result<Self, String> {
         // SAFETY: a plain getter.
         let owner = unsafe { libc::geteuid() };
-        prepare_dir(path, owner)?;
-        let listener = create_seqpacket_listener(path, owner, own_gid, SOCKET_MODE)
+        let dir = take_dir(path, owner, group)?;
+        let listener = create_seqpacket_listener(path, owner, group, SOCKET_MODE)
             .map_err(|e| format!("cannot listen at {}: {e}", path.display()))?;
         let shared = Arc::new(Shared {
             options,
             table: Mutex::default(),
+            closer: Arc::default(),
         });
         let accepting = {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("agent-slots".to_string())
-                .spawn(move || shared.accept_all(&listener))
+                .spawn(move || {
+                    // Whoever waits in it may have sent something already.
+                    let listener = SlotFd::new(listener, u32::MAX, &shared.closer);
+                    shared.accept_all(&listener)
+                })
                 .map_err(|e| format!("cannot start a thread: {e}"))?
         };
         Ok(Self {
             shared,
-            accepting: Mutex::new(Some(accepting)),
+            accepting: Mutex::new(Some((accepting, dir))),
             path: path.to_path_buf(),
         })
     }
@@ -236,16 +369,29 @@ impl SlotPool {
     /// Take the slot that is free for the longest time. `None`: there is none. The receiver tells which
     /// programs ended, and is disconnected when the slot is gone.
     pub fn take(&self) -> Option<(Slot, Receiver<Exit>)> {
+        // The daemon may have mounted something since the slot connected.
+        let mounted = match self.shared.mounted() {
+            Ok(mounted) => mounted,
+            Err(why) => {
+                warn!("no browser slot is used: {why}");
+                return None;
+            }
+        };
         let mut table = self.shared.table();
         if table.stopping {
             return None;
         }
+        table.refuse_shared(&mounted);
         let number = table.leases + 1;
         let (_, entry) = table
             .slots
             .values_mut()
             .filter_map(|entry| match entry.state {
-                State::Free { since } if !entry.leaving => Some((since, entry)),
+                State::Free { since }
+                    if !entry.leaving && !self.shared.closer.is_stuck(entry.link.uid) =>
+                {
+                    Some((since, entry))
+                }
                 _ => None,
             })
             .min_by_key(|(since, _)| *since)?;
@@ -254,6 +400,7 @@ impl SlotPool {
             number,
             starting: None,
             running: Vec::new(),
+            stopping: None,
             exits,
             ending: None,
         });
@@ -282,9 +429,13 @@ impl SlotPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(accepting) = accepting {
+        if let Some((accepting, dir)) = accepting {
             let _ = accepting.join();
+            // It is this daemon's, as it still has the lock on the directory.
             let _ = fs::remove_file(&self.path);
+            // Closing it is not enough if a child of this process is between `fork` and `exec`.
+            // SAFETY: a plain call on an open descriptor.
+            unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_UN) };
         }
     }
 }
@@ -295,26 +446,58 @@ impl Drop for SlotPool {
     }
 }
 
-/// The directory of the socket. The slots mount it, so nobody else may write to it: a browser that
-/// replaces the socket would be the daemon for the other slots.
-fn prepare_dir(socket: &Path, owner: u32) -> Result<(), String> {
-    let dir = socket.parent().ok_or("the path has no directory")?;
-    match fs::DirBuilder::new().mode(0o755).create(dir) {
-        // Whatever the umask is: the slots have other users.
-        Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(0o755)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
+/// Take the directory of the socket: it is this daemon's as long as the file is open. The slots mount
+/// it, so nothing else may be in it, and nobody else may write to it: a browser that replaces the
+/// socket would be the daemon for the other slots.
+fn take_dir(socket: &Path, owner: u32, group: u32) -> Result<fs::File, String> {
+    let path = socket.parent().ok_or("the path has no directory")?;
+    let failed = |what: &str, e: io::Error| format!("cannot {what} {}: {e}", path.display());
+    match fs::DirBuilder::new().mode(DIR_MODE).create(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(failed("create", e)),
+        _ => {}
     }
-    .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let metadata =
-        fs::symlink_metadata(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    if !metadata.is_dir() || ![0, owner].contains(&metadata.uid()) || metadata.mode() & 0o022 != 0 {
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| failed("open", e))?;
+    let metadata = dir.metadata().map_err(|e| failed("read", e))?;
+    if metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
         return Err(format!(
             "{} has to be a directory of the daemon's user that nobody else may write to",
-            dir.display()
+            path.display()
         ));
     }
-    Ok(())
+    // SAFETY: a plain call on an open descriptor. The lock ends with it, also if the daemon is killed.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(match e.kind() {
+            io::ErrorKind::WouldBlock => format!("another daemon uses {}", path.display()),
+            _ => failed("lock", e),
+        });
+    }
+    for entry in fs::read_dir(path).map_err(|e| failed("read", e))? {
+        let name = entry.map_err(|e| failed("read", e))?.file_name();
+        if Some(name.as_os_str()) != socket.file_name() {
+            return Err(format!(
+                "{} holds {name:?}: the slots mount this directory, so it has to be one for the socket \
+                 alone",
+                path.display()
+            ));
+        }
+    }
+    std::os::unix::fs::fchown(&dir, None, Some(group))
+        .map_err(|e| failed(&format!("give group {group}"), e))?;
+    dir.set_permissions(fs::Permissions::from_mode(DIR_MODE))
+        .map_err(|e| failed("set the mode of", e))?;
+    let metadata = dir.metadata().map_err(|e| failed("read", e))?;
+    if metadata.gid() != group || metadata.mode() & 0o7777 != DIR_MODE {
+        return Err(format!(
+            "{} does not take the group {group} and the mode {DIR_MODE:o}",
+            path.display()
+        ));
+    }
+    Ok(dir)
 }
 
 impl Shared {
@@ -322,17 +505,35 @@ impl Shared {
         lock_order::lock(&self.table, LockLevel::Slots)
     }
 
-    fn accept_all(self: &Arc<Self>, listener: &OwnedFd) {
+    /// The file systems that the daemon has mounted. Not under the lock of the table: it reads a file.
+    fn mounted(&self) -> Result<Vec<u64>, String> {
+        (self.options.own_devices)()
+            .map_err(|e| format!("the daemon cannot read its own mounts: {e}"))
+    }
+
+    fn accept_all(self: &Arc<Self>, listener: &SlotFd) {
         let start = Instant::now();
+        let mut full = false;
         while !self.table().stopping {
             if start.elapsed() < self.options.quiet {
                 thread::sleep(TICK.min(self.options.quiet));
                 continue;
             }
-            if !wait_readable(listener.as_raw_fd(), TICK) {
+            if self.closer.is_full() {
+                if !full {
+                    warn!(
+                        "browser slots keep the daemon from closing what they sent: none can connect"
+                    );
+                }
+                full = true;
+                thread::sleep(TICK);
                 continue;
             }
-            match accept_nonblocking(listener) {
+            full = false;
+            if !wait_readable(listener.as_fd().as_raw_fd(), TICK) {
+                continue;
+            }
+            match accept_nonblocking(listener.as_fd()) {
                 Ok(Some(socket)) => self.admit(socket),
                 Ok(None) => {}
                 Err(e) => {
@@ -345,17 +546,17 @@ impl Shared {
 
     /// Start to talk to a launcher, or refuse it.
     fn admit(self: &Arc<Self>, socket: OwnedFd) {
-        // It gave up while it waited. It must not keep another one of its user from connecting.
-        if hung_up(&socket) {
+        let peer = (self.options.peer_uid)(&socket);
+        let uid = *peer.as_ref().unwrap_or(&self.options.unknown_uid);
+        let socket = SlotFd::new(socket, uid, &self.closer);
+        if let Err(e) = peer {
+            warn!("cannot tell who connects as a browser slot: {e}");
             return;
         }
-        let uid = match (self.options.peer_uid)(&socket) {
-            Ok(uid) => uid,
-            Err(e) => {
-                warn!("cannot tell who connects as a browser slot: {e}");
-                return;
-            }
-        };
+        // It gave up while it waited. It must not keep another one of its user from connecting.
+        if hung_up(socket.as_fd()) {
+            return;
+        }
         let mut bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut bytes);
         let nonce = hex::encode(bytes);
@@ -406,13 +607,19 @@ impl Shared {
             "it has the daemon's user, and needs one of its own"
         } else if uid == 0 {
             "it runs as root"
+        } else if self.options.profile_uids.contains(&uid) {
+            "a profile has its user as principal_user or browser_user, and it needs one of its own"
         } else if uid == self.options.unknown_uid {
             "it is in another user namespace, so its user is not known"
         } else if table.slots.contains_key(&uid) {
             "its user has a slot already: give each slot a user of its own"
         } else if table.barred.contains_key(&uid) {
             "the last connection of its user has just closed"
-        } else if table.stopping || table.slots.len() >= MAX_SLOTS {
+        } else if self.closer.is_stuck(uid) {
+            "the daemon still closes what its user sent"
+        } else if table.stopping {
+            "the daemon stops"
+        } else if table.slots.len() >= MAX_SLOTS {
             "there are too many slots"
         } else {
             return Ok(());
@@ -428,6 +635,7 @@ impl Shared {
         protocol: u32,
         version: &str,
         volumes: &Volumes,
+        mounted: Result<Vec<u64>, String>,
     ) -> Result<(), String> {
         let devices = [volumes.browser, volumes.tmp, volumes.shm].map(|volume| volume.device);
         let result = || -> Result<(), String> {
@@ -440,24 +648,14 @@ impl Shared {
                 ));
             }
             // The containers of a pod share /dev/shm unless a volume is mounted there.
-            let shares = |other: &[u64]| {
-                let paths = ["/browser", "/tmp", "/dev/shm"];
-                let mut pairs = paths.into_iter().zip(devices);
-                pairs.find_map(|(path, device)| other.contains(&device).then_some(path))
-            };
-            let needs = "mount a memory volume of its own there";
-            let mounted = (self.options.own_devices)()
-                .map_err(|e| format!("the daemon cannot read its own mounts: {e}"))?;
-            if let Some(path) = shares(&mounted) {
-                return Err(format!("it shares its {path} with the daemon: {needs}"));
+            if let Some(path) = shared_path(&devices, &mounted?) {
+                return Err(shared_volume(path, "the daemon"));
             }
             let mut others = table.slots.iter().filter(|(user, _)| **user != uid);
-            if let Some((user, path)) =
-                others.find_map(|(user, entry)| Some((user, shares(&entry.devices)?)))
+            if let Some((user, path)) = others
+                .find_map(|(user, entry)| Some((user, shared_path(&devices, &entry.devices)?)))
             {
-                return Err(format!(
-                    "it shares its {path} with the slot of user {user}: {needs}"
-                ));
+                return Err(shared_volume(path, &format!("the slot of user {user}")));
             }
             Ok(())
         }();
@@ -487,11 +685,17 @@ impl Shared {
             if let Some(why) = self.overdue(link.uid) {
                 return why.to_string();
             }
-            if !wait_readable(link.socket.as_raw_fd(), TICK) {
+            if !wait_readable(link.socket.as_fd().as_raw_fd(), TICK) {
                 continue;
             }
-            match slot::recv(link.socket.as_fd()) {
-                Ok(Some((message, fds))) => {
+            let mut fds = Vec::new();
+            let received = slot::recv_into(link.socket.as_fd(), &mut fds);
+            let fds: Vec<_> = fds
+                .into_iter()
+                .map(|fd| SlotFd::new(fd, link.uid, &self.closer))
+                .collect();
+            match received {
+                Ok(Some(message)) => {
                     if let Err(why) = self.take_message(link, message, fds) {
                         return why;
                     }
@@ -510,17 +714,23 @@ impl Shared {
             State::Taken(lease) if lease.ending.is_some_and(|until| now >= until) => {
                 Some("it did not clean up in time")
             }
+            State::Taken(lease) if lease.stopping.is_some_and(|until| now >= until) => {
+                Some("it did not end the browser in time")
+            }
             _ => None,
         }
     }
 
-    fn take_message(
-        &self,
-        link: &Link,
-        message: FromSlot,
-        fds: Vec<OwnedFd>,
-    ) -> Result<(), String> {
+    fn take_message(&self, link: &Link, message: FromSlot, fds: Vec<SlotFd>) -> Result<(), String> {
         let uid = link.uid;
+        // What needs the kernel comes first: everybody waits for the table.
+        if let (FromSlot::Started { part }, [listener]) = (&message, fds.as_slice()) {
+            check_listener(*part, listener.as_fd())?;
+        }
+        let mounted = match message {
+            FromSlot::Hello { .. } => self.mounted(),
+            _ => Ok(Vec::new()),
+        };
         let mut table = self.table();
         let Some(entry) = table.slots.get_mut(&uid) else {
             return Err("it is not known any more".to_string());
@@ -537,7 +747,9 @@ impl Shared {
                     swap,
                 },
             ) if fds.is_empty() && answer == *nonce => {
-                if let Err(why) = self.may_serve(&mut table, uid, protocol, &version, &volumes) {
+                if let Err(why) =
+                    self.may_serve(&mut table, uid, protocol, &version, &volumes, mounted)
+                {
                     table.log_refusal(uid, &why);
                     drop(table);
                     refuse(link, why.clone());
@@ -561,9 +773,10 @@ impl Shared {
                 if lease.starting.as_ref().is_some_and(|(p, _)| *p == part) && fds.len() == 1 =>
             {
                 let listener = fds.into_iter().next().ok_or("it sent no socket")?;
-                check_listener(part, &listener)?;
                 lease.running.push(part);
-                if let Some((_, waiting)) = lease.starting.take() {
+                let starting = lease.starting.take();
+                drop(table);
+                if let Some((_, waiting)) = starting {
                     // Nobody waits any more if the session is over: `Clean` follows.
                     let _ = waiting.send(Ok(listener));
                 }
@@ -581,13 +794,21 @@ impl Shared {
                 if lease.running.contains(&part) && fds.is_empty() =>
             {
                 lease.running.retain(|running| *running != part);
+                if part == Part::Browser {
+                    lease.stopping = None;
+                }
                 let _ = lease.exits.send(Exit { part, code, signal });
                 Ok(())
             }
-            (State::Taken(_), FromSlot::Leaving) if !entry.leaving && fds.is_empty() => {
+            (State::Free { .. } | State::Taken(_), FromSlot::Leaving)
+                if !entry.leaving && fds.is_empty() =>
+            {
                 entry.leaving = true;
+                let taken = matches!(entry.state, State::Taken(_));
                 drop(table);
-                info!("the browser slot of user {uid} stops after its session");
+                if taken {
+                    info!("the browser slot of user {uid} stops after its session");
+                }
                 Ok(())
             }
             (State::Taken(lease), FromSlot::Clean)
@@ -722,7 +943,15 @@ impl Slot {
     /// End the browser. An [`Exit`] follows, and only then can another one be started.
     pub fn stop_browser(&self) -> Result<(), String> {
         let _sending = self.sending();
-        if !self.with_lease(|lease| Ok(lease.running.contains(&Part::Browser)))? {
+        let until = Instant::now() + self.shared.options.stop_within;
+        let runs = self.with_lease(|lease| {
+            let runs = lease.running.contains(&Part::Browser);
+            if runs {
+                lease.stopping.get_or_insert(until);
+            }
+            Ok(runs)
+        })?;
+        if !runs {
             return Ok(());
         }
         self.send(&ToSlot::StopBrowser)
@@ -742,6 +971,9 @@ impl Slot {
     }
 
     fn sending(&self) -> Tracked<MutexGuard<'_, ()>> {
+        // What follows can wait for the slot, also when this is dropped.
+        #[cfg(test)]
+        assert_eq!(lock_order::held_levels(), []);
         lock_order::lock(&self.link.sending, LockLevel::SlotSend)
     }
 
@@ -781,7 +1013,7 @@ fn refuse(link: &Link, why: String) {
 }
 
 /// Whether `socket` is what a slot has to hand over for `part`: one that listens, of the right kind.
-fn check_listener(part: Part, socket: &OwnedFd) -> Result<(), String> {
+fn check_listener(part: Part, socket: BorrowedFd) -> Result<(), String> {
     let option = |name: libc::c_int| -> io::Result<libc::c_int> {
         let mut value: libc::c_int = 0;
         let mut len = size_of::<libc::c_int>() as libc::socklen_t;
@@ -825,6 +1057,17 @@ fn describe(memory: u64, volumes: &Volumes) -> String {
     )
 }
 
+/// Which of a slot's volumes, by `st_dev`, is one of `others`.
+fn shared_path(devices: &[u64; 3], others: &[u64]) -> Option<&'static str> {
+    let paths = ["/browser", "/tmp", "/dev/shm"];
+    let mut pairs = paths.into_iter().zip(devices);
+    pairs.find_map(|(path, device)| others.contains(device).then_some(path))
+}
+
+fn shared_volume(path: &str, with: &str) -> String {
+    format!("it shares its {path} with {with}: mount a memory volume of its own there")
+}
+
 /// The file systems in `/proc/self/mountinfo`, as `st_dev` has them.
 fn mounted_devices(mounts: &str) -> Vec<u64> {
     let device = |line: &str| {
@@ -859,6 +1102,6 @@ fn wait_readable(fd: RawFd, time: Duration) -> bool {
     poll(fd, libc::POLLIN, time) != 0
 }
 
-fn hung_up(socket: &OwnedFd) -> bool {
+fn hung_up(socket: BorrowedFd) -> bool {
     poll(socket.as_raw_fd(), libc::POLLRDHUP, Duration::ZERO) != 0
 }

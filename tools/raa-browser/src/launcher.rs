@@ -326,7 +326,13 @@ impl Slot {
                         log("stopping when the session is over");
                         say(FromSlot::Leaving, &[])?;
                     }
-                    _ => return Ok(End::Leave),
+                    _ => {
+                        // So that the daemon does not take it for a slot that was lost.
+                        if greeted && !busy {
+                            say(FromSlot::Leaving, &[])?;
+                        }
+                        return Ok(End::Leave);
+                    }
                 }
             }
             for message in self.exits() {

@@ -1021,6 +1021,7 @@ mod tests {
             firecrawl: None,
             vault: None,
             launcher_socket: None,
+            launcher_group: None,
             limits: Default::default(),
             enabled: true,
             profiles,

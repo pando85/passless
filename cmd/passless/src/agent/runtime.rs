@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
+use std::io;
 use std::ops::ControlFlow;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
@@ -1040,6 +1041,33 @@ fn resolve_user(username: &str) -> Result<ResolvedUser, RuntimeError> {
     })
 }
 
+/// The ID of a group, given by its name or its number.
+fn resolve_group(group: &str) -> Result<u32, String> {
+    if let Ok(gid) = group.parse() {
+        return Ok(gid);
+    }
+    let name = CString::new(group).map_err(|e| e.to_string())?;
+    let mut entry: libc::group = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::group = std::ptr::null_mut();
+    // It also has to hold the names of all members.
+    let mut buffer = vec![0u8; 64 * 1024];
+    // SAFETY: the pointers are to values that outlive the call, and the length is that of the buffer.
+    let result = unsafe {
+        libc::getgrnam_r(
+            name.as_ptr(),
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    match result {
+        0 if found.is_null() => Err("there is no such group".to_string()),
+        0 => Ok(entry.gr_gid),
+        error => Err(io::Error::from_raw_os_error(error).to_string()),
+    }
+}
+
 fn validate_browser_runtime_root_at_startup(
     path: &std::path::Path,
     expected_uid: u32,
@@ -1776,7 +1804,22 @@ impl AgentRuntime {
 
         let slots = match &agent_config.launcher_socket {
             Some(path) => {
-                let slots = SlotPool::listen(path, daemon_uid, daemon_gid)
+                let group = match &agent_config.launcher_group {
+                    Some(name) => resolve_group(name).map_err(|e| {
+                        RuntimeError::Config(format!("agents.launcher_group '{name}': {e}"))
+                    })?,
+                    None => daemon_gid,
+                };
+                let browser_users = resolved_browser_users
+                    .iter()
+                    .filter_map(|(_, u)| u.as_ref());
+                let profile_uids = resolved_users
+                    .iter()
+                    .map(|(_, user)| user)
+                    .chain(browser_users)
+                    .map(|user| user.uid)
+                    .collect();
+                let slots = SlotPool::listen(path, daemon_uid, group, profile_uids)
                     .map_err(|e| RuntimeError::Config(format!("agents.launcher_socket: {e}")))?;
                 warn!(
                     "agents.launcher_socket is unfinished and not for use: browser slots connect at \

@@ -4,7 +4,7 @@
 use super::*;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::process::{Command, Stdio};
@@ -19,6 +19,8 @@ const ALICE: u32 = 10011;
 const BOB: u32 = 10012;
 const DAEMON: u32 = 10001;
 const UNKNOWN: u32 = 65534;
+/// The user of a profile.
+const AGENT: u32 = 1234;
 /// A file system that the daemon has mounted.
 const OWN_DEVICE: u64 = 7;
 
@@ -34,12 +36,14 @@ fn options(peer: &Arc<AtomicU32>) -> Options {
     let peer = peer.clone();
     Options {
         own_uid: DAEMON,
+        profile_uids: vec![AGENT],
         unknown_uid: UNKNOWN,
         peer_uid: Box::new(move |_| Ok(peer.load(Ordering::SeqCst))),
         own_devices: Box::new(|| Ok(vec![OWN_DEVICE])),
         quiet: Duration::ZERO,
         greet_within: WAIT,
         start_within: WAIT,
+        stop_within: WAIT,
         clean_within: WAIT,
     }
 }
@@ -374,6 +378,7 @@ fn users_that_no_slot_may_have_are_refused() {
     for (uid, why) in [
         (DAEMON, "daemon's user"),
         (0, "root"),
+        (AGENT, "principal_user or browser_user"),
         (UNKNOWN, "another user namespace"),
     ] {
         let refusal = daemon.refusal(uid);
@@ -388,7 +393,7 @@ fn the_kernel_says_who_connects() {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("slots/launcher.sock");
-    let _pool = SlotPool::listen(&path, uid, gid).unwrap();
+    let _pool = SlotPool::listen(&path, uid, gid, Vec::new()).unwrap();
     let launcher = Launcher(connect(&path).unwrap());
     let (ToSlot::Refused { why }, _) = launcher.hear().unwrap() else {
         panic!("the daemon's own user is a slot");
@@ -452,6 +457,126 @@ fn a_slot_that_shares_a_volume_is_refused() {
 }
 
 #[test]
+fn a_slot_is_not_used_when_the_daemon_has_mounted_its_volume() {
+    let mounted = Arc::new(Mutex::new(vec![OWN_DEVICE]));
+    let own = mounted.clone();
+    let daemon = daemon_with(|options| {
+        options.own_devices = Box::new(move || Ok(own.lock().unwrap().clone()));
+    });
+    let (bob, first) = daemon.connect(BOB);
+    bob.say(hello_with(first, [1, 2, 3]), &[]);
+    daemon.wait_for(|table| matches!(table.slots[&BOB].state, State::Free { .. }));
+    let _alice = daemon.slot(ALICE);
+    mounted.lock().unwrap().push(2);
+    let (slot, _exits) = daemon.pool.take().unwrap();
+    assert_eq!(slot.uid(), ALICE);
+    assert!(bob.hear().is_none());
+    daemon.wait_until_gone(BOB);
+    assert!(daemon.pool.shared.table().refused[&BOB].contains("its /tmp with the daemon"));
+}
+
+/// A TCP connection whose last `close` waits until `_peer` is gone, or for a minute.
+fn stuck() -> (OwnedFd, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    while (&socket).write(&[0; 65536]).is_ok() {}
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 60,
+    };
+    let len = size_of::<libc::linger>() as libc::socklen_t;
+    // SAFETY: the pointer and the length are those of the struct.
+    let set = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast(),
+            len,
+        )
+    };
+    assert_eq!(set, 0);
+    // SAFETY: a plain call. A blocking close waits also for a socket that does not block.
+    unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFL, 0) };
+    (socket.into(), peer)
+}
+
+#[test]
+fn a_descriptor_that_blocks_its_close_holds_up_nobody() {
+    let daemon = daemon();
+    let mut peers = Vec::new();
+    // The last one to close it has to wait. While the table is locked, the daemon does not close it.
+    let mut send = |launcher: &Launcher, message: FromSlot| {
+        let (socket, peer) = stuck();
+        launcher.say(message, &[&socket]);
+        peers.push(peer);
+        socket
+    };
+    let start_of = Instant::now();
+    let bob = daemon.slot(BOB);
+    // As the answer to a start.
+    let launcher = daemon.slot(ALICE);
+    let (bobs, _exits) = daemon.pool.take().unwrap();
+    let (slot, exits) = daemon.pool.take().unwrap();
+    thread::scope(|scope| {
+        let running = scope.spawn(|| start(&slot, Part::Server));
+        launcher.hear().unwrap();
+        let socket = send(&launcher, FromSlot::Started { part: Part::Server });
+        // The daemon looks at this one before it locks the table.
+        thread::spawn(move || drop(socket));
+        assert!(running.join().unwrap().is_err());
+    });
+    assert!(exits.recv_timeout(WAIT).is_err());
+    drop(slot);
+    daemon.wait_until_gone(ALICE);
+    // In a message that the daemon never reads, as it refuses the user.
+    daemon.peer.store(0, Ordering::SeqCst);
+    {
+        let _table = daemon.pool.shared.table();
+        let refused = Launcher(connect(&daemon.path).unwrap());
+        drop(send(&refused, FromSlot::Clean));
+    }
+    let started = Instant::now();
+    while !daemon.pool.shared.closer.closing().contains_key(&0) {
+        assert!(
+            started.elapsed() < WAIT,
+            "it is not closed on a thread of its own"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    // Again and again: the user is out, and nobody else.
+    let mut connections = 0;
+    let why = loop {
+        let (launcher, first) = daemon.connect(ALICE);
+        if let ToSlot::Refused { why } = first {
+            break why;
+        }
+        connections += 1;
+        assert!(connections <= MAX_CLOSING);
+        {
+            let _table = daemon.pool.shared.table();
+            drop(send(&launcher, FromSlot::Clean));
+        }
+        assert!(launcher.hear().is_none());
+        daemon.wait_until_gone(ALICE);
+    };
+    assert!(why.contains("still closes"), "{why}");
+    let _running = run(&bobs, &bob, Part::Server);
+    daemon.pool.stop();
+    assert!(start_of.elapsed() < Duration::from_secs(20));
+
+    // Once they are closed, the user is as good as any.
+    drop(peers);
+    let start_of = Instant::now();
+    while daemon.pool.shared.closer.closing().contains_key(&ALICE) {
+        assert!(start_of.elapsed() < WAIT, "they are never closed");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn the_daemon_knows_what_it_has_mounted() {
     let mounted = mounted_devices(&fs::read_to_string("/proc/self/mountinfo").unwrap());
     for path in ["/proc", "/dev/shm"] {
@@ -492,7 +617,6 @@ fn a_message_that_does_not_fit_ends_the_session() {
     for message in [
         nonce(),
         FromSlot::Clean,
-        FromSlot::Leaving,
         exited(Part::Server),
         failed(Part::Server),
     ] {
@@ -609,6 +733,28 @@ fn a_slot_that_does_not_answer_is_lost() {
     assert!(exits.recv_timeout(WAIT).is_err());
     quick.wait_until_gone(ALICE);
 
+    let quick = daemon_with(|options| options.stop_within = short);
+    let launcher = quick.slot(ALICE);
+    let (slot, _exits) = quick.pool.take().unwrap();
+    for ends in [true, false] {
+        let _running = run(&slot, &launcher, Part::Browser);
+        slot.stop_browser().unwrap();
+        launcher.hears(ToSlot::StopBrowser);
+        if ends {
+            let part = Part::Browser;
+            let (code, signal) = (None, Some(9));
+            launcher.say(FromSlot::Exited { part, code, signal }, &[]);
+            quick.wait_for(|table| match &table.slots[&ALICE].state {
+                State::Taken(lease) => lease.running.is_empty(),
+                _ => false,
+            });
+            // The deadline is over with it.
+            thread::sleep(short + 2 * TICK);
+        }
+    }
+    assert!(launcher.hear().is_none());
+    quick.wait_until_gone(ALICE);
+
     let quick = daemon_with(|options| options.clean_within = short);
     let launcher = quick.slot(ALICE);
     drop(quick.pool.take().unwrap());
@@ -652,6 +798,12 @@ fn a_slot_that_leaves_is_not_used_again() {
     assert!(daemon.pool.take().is_none());
     drop(launcher);
     daemon.wait_until_gone(ALICE);
+
+    // Without a session.
+    let launcher = daemon.slot(ALICE);
+    launcher.say(FromSlot::Leaving, &[]);
+    daemon.wait_for(|table| table.slots[&ALICE].leaving);
+    assert!(daemon.pool.take().is_none());
 }
 
 #[test]
@@ -701,7 +853,10 @@ fn only_a_directory_of_the_daemon_is_taken_for_the_socket() {
     let own = dir.path().join("own");
     let socket = own.join("sock");
     let pool = listen(&socket).unwrap();
-    assert_eq!((mode(&own), mode(&socket)), (0o755, 0o666));
+    assert_eq!((mode(&own), mode(&socket)), (0o710, 0o660));
+    // Another daemon neither takes the socket nor removes it.
+    assert!(listen(&socket).err().unwrap().contains("another daemon"));
+    drop(connect(&socket).unwrap());
     // The kernel refuses what a browser can make: see the launcher's seccomp filter.
     let error = UnixStream::connect(&socket).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EPROTOTYPE));
@@ -710,6 +865,18 @@ fn only_a_directory_of_the_daemon_is_taken_for_the_socket() {
     drop(listen(&socket).unwrap());
     drop(UnixListener::bind(&socket).unwrap());
     drop(listen(&socket).unwrap());
+    // One that was there before.
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(listen(&socket).unwrap());
+    assert_eq!(mode(&own), 0o710);
+
+    // The slots would see it.
+    let secret = own.join("agent");
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&secret).unwrap();
+    assert!(listen(&socket).err().unwrap().contains("\"agent\""));
+    assert!(mode(&own) == 0o700 && !socket.exists());
+    fs::remove_dir(&secret).unwrap();
 
     for bits in [0o775, 0o757, 0o1777] {
         fs::set_permissions(&own, fs::Permissions::from_mode(bits)).unwrap();

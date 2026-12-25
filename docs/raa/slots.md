@@ -146,26 +146,49 @@ stateDiagram-v2
     used --> ending: the session ends
     ending --> free: Clean
     greeting --> gone: refused, or 5 s pass
-    free --> gone
+    free --> gone: the launcher stops, or the daemon mounted its volume
     used --> gone: the session ends
     ending --> gone: 60 s pass
     gone --> [*]
 ```
 
 - **The slot that is free the longest is taken first.** When none is free, the session is refused.
-- **The kernel says who connects.** The daemon refuses its own user, root, a user that has a slot already, and one that it
-  cannot tell because the slot is in another user namespace.
 - **No volume is shared.** `Hello` has the number of the file system of each volume. The daemon refuses a slot if it has one of them
-  mounted itself, or if another slot has it.
+  mounted itself, or if another slot has it. It looks again each time a session takes the slot.
 - **Each reason for a refusal is logged once**, though the launcher tries again every second.
 - **A message has to fit the state.** The daemon takes `Started` only as the answer to a start, with one socket of the right kind that
   listens, and `Exited` only for a program that runs. Anything else ends the connection, and with it this session and no
   other.
 - **A slot cannot hold up the daemon.** Each connection has a thread of its own that reads it, every answer has a time limit, and so
-  has every message to it.
+  has every message to it. A socket can also make whoever closes it wait. So the daemon closes what a slot sent on
+  a thread of its own, and refuses a user with more than a few that are stuck.
 - **The daemon makes all pipes.** If a slot made one, it could change how the daemon's end behaves.
-- **The directory of the socket** belongs to the daemon, nobody else may write there, and the daemon does not start otherwise. Mount it
-  read-only in the slots: a browser that replaces the socket would be the daemon for the other slots.
+
+## Who can connect
+
+A program that connects as a slot gets the next session. So three things have to fit, one after the other:
+
+```mermaid
+flowchart LR
+    p["A program"] --> g{"In the group<br/>of the slots?"}
+    g -->|"no"| n1["The file system refuses:<br/>directory 0710, socket 0660"]
+    g -->|"yes"| u{"Which user,<br/>says the kernel?"}
+    u -->|"root, the daemon's, one of a profile,<br/>one that has a slot, an unknown one"| n2["The daemon refuses"]
+    u -->|"another one"| t{"Can it make a socket<br/>of this type?"}
+    t -->|"no: it is in a session"| n3["The filter refuses,<br/>see below"]
+    t -->|"yes"| ok["The launcher of a slot"]
+```
+
+- **The group** is that of the daemon, 10001 in the image. Add it to the slots (`group_add` in compose, `supplementalGroups` or `fsGroup` in
+  Kubernetes), and to nothing else. Outside of containers, make a group for the slots alone and name it in
+  `agents.launcher_group`, by name or number. The daemon's user has to be a member.
+- **The users of the profiles** are those of `principal_user` and `browser_user`: agents and browsers that run next to the daemon.
+  "Unknown" is a user of another user namespace, which the kernel does not name.
+- **The directory of the socket** belongs to the daemon's user and holds nothing but the socket, since the slots mount it. The daemon sets
+  its group and mode, and locks it, so that no second daemon takes the socket over. It creates the directory if only
+  that is missing. A volume whose root belongs to root, as in Kubernetes, needs a directory inside of it.
+- **The daemon does not start** if one of this cannot be had.
+- **Mount the directory read-only** in the slots: a browser that replaces the socket would be the daemon for the other slots.
 
 ## Between the launcher and a program
 
@@ -251,7 +274,7 @@ All that a session can write to is memory with a hard size: a tmpfs for each of 
 | What happens | Then |
 | --- | --- |
 | The browser or the MCP server ends | The launcher tells the daemon |
-| `SIGTERM`, and the slot is free | The launcher exits |
+| `SIGTERM`, and the slot is free | It says `Leaving` and exits |
 | `SIGTERM` during a session | It says `Leaving`, the session goes on to its end, and the slot is not used again |
 | A second `SIGTERM`, or `SIGINT` | The session ends at once |
 | A program signals the launcher | It cannot: there is no process ID for the launcher in its PID namespace. Signals to stop also count only when they come from outside of the container |
@@ -272,6 +295,7 @@ The launcher tries out what a session needs before it connects, and says in the 
 | `cannot read the memory limit` | The host needs control groups of version 2 |
 | `user namespaces are refused` | Use the seccomp profile `contrib/raa/seccomp.json`, and allow them on the host |
 | `kernel.apparmor_restrict_unprivileged_userns=0` | Ubuntu lets programs make user namespaces and not use them. Set this on the host |
+| `cannot connect to ...: Permission denied` | Give the slot the group of the socket, see [above](#who-can-connect) |
 | `this has to be the first process of a container` | Run it without an init and without a shared process namespace |
 | `this must not run in a terminal` | Remove `tty: true`. A session could open the terminal and stop its output, and the launcher would wait forever with its next line for the log |
 | `this must not run as root` | Give each slot a user of its own |

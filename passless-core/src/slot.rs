@@ -172,7 +172,7 @@ pub enum FromSlot {
         code: Option<i32>,
         signal: Option<i32>,
     },
-    /// The launcher was told to stop. It finishes the session, and must not get another one.
+    /// The launcher was told to stop. It finishes its session if it has one, and must not get another.
     Leaving,
     /// Nothing is left of the session.
     Clean,
@@ -227,13 +227,22 @@ pub fn send<T: Serialize>(socket: BorrowedFd, message: &T, fds: &[BorrowedFd]) -
 /// Receive one message and its descriptors, which are closed on exec. `None`: the other side closed
 /// the connection. A message that was cut, or has more than [`MAX_FDS`] descriptors, is an error.
 pub fn recv<T: DeserializeOwned>(socket: BorrowedFd) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
+    let mut fds = Vec::new();
+    Ok(recv_into(socket, &mut fds)?.map(|message| (message, fds)))
+}
+
+/// [`recv`] that adds the descriptors to `fds`, also when it fails. Closing one can block for as long as
+/// its sender likes (`SO_LINGER`), so where and when is up to the caller.
+pub fn recv_into<T: DeserializeOwned>(
+    socket: BorrowedFd,
+    fds: &mut Vec<OwnedFd>,
+) -> io::Result<Option<T>> {
     let mut bytes = vec![0u8; MAX_MESSAGE];
     let mut iov = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
         iov_len: bytes.len(),
     };
     let mut control = ControlBuffer::default();
-    let mut fds = Vec::new();
     // SAFETY: as in `send`. Every descriptor in the control data is new and owned by nobody else;
     // all of them are taken before anything can fail, so none leaks.
     let (received, flags) = unsafe {
@@ -269,7 +278,7 @@ pub fn recv<T: DeserializeOwned>(socket: BorrowedFd) -> io::Result<Option<(T, Ve
     // The error could quote the message, which may hold a secret.
     let message = serde_json::from_slice(&bytes[..received])
         .map_err(|_| invalid("a message is not one of the protocol"))?;
-    Ok(Some((message, fds)))
+    Ok(Some(message))
 }
 
 /// Control data for [`MAX_FDS`] descriptors, aligned as `cmsghdr` needs.

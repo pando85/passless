@@ -1204,6 +1204,7 @@ fn a_browser_that_ends_takes_with_it_what_it_started() {
 fn sigterm_ends_a_free_slot_at_once() {
     let (_dir, _daemon, mut container, link) = slot();
     container.signal(libc::SIGTERM);
+    link.hears(FromSlot::Leaving);
     assert!(container.wait().success());
     assert!(link.hear().is_none());
 }
