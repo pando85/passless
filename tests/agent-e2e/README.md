@@ -276,7 +276,8 @@ the current results.
   real session service can be activated. `SMOKE-02` and every scenario assert only the bus and notify-double are on it.
   The real bus address is passed as `AGENT_E2E_REAL_BUS` only so the harness can refuse it.
 - A path resolving inside the real config/state/data/runtime dirs aborts the run. `lib/guard.js` fingerprints the
-  real Passless dirs, native-messaging dirs, `~/.cache/ms-playwright` and the Chromium profile before and after.
+  real Passless dirs, the password store, native-messaging dirs, `~/.cache/ms-playwright` and the Chromium profile before
+  and after. It leaves out what `git fetch` writes in the password store: a running Passless fetches before a sign-in.
 - Processes are tracked by process group and process tree; after each scenario any process still mentioning the run's
   temp root fails the scenario.
 - Seeding a human credential runs a plain browser under `bwrap` with a private `/dev` containing only this daemon's own
