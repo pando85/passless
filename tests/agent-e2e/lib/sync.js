@@ -45,6 +45,8 @@ function hpkeSeal(publicKey, info, aad, plaintext) {
   return Buffer.concat([encapsulated, cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
 }
 
+const unixSeconds = () => Math.floor(Date.now() / 1000);
+
 /** Register a passkey of `username` at `rp`, as their own passless does. */
 async function registerPasskey(rp, username) {
   const options = await rp.registerOptions({ username });
@@ -68,15 +70,15 @@ async function registerPasskey(rp, username) {
   if (!verified.ok) throw new Error(`registering ${username}: ${JSON.stringify(verified)}`);
   // Without leading zeros it would be shorter.
   const secret = Buffer.concat([Buffer.alloc(32), key.getPrivateKey()]).subarray(-32);
-  return { id, rp: rp.rpID, username, userId: Buffer.from(options.user.id, 'base64url'), secret };
+  return { id, rp: rp.rpID, username, userId: Buffer.from(options.user.id, 'base64url'), secret, created: unixSeconds() };
 }
 
 /** `passkey` sealed for the server of `info`, as if at `sealedAt` (unix seconds). */
-function sealPasskey(info, passkey, sealedAt = Math.floor(Date.now() / 1000)) {
+function sealPasskey(info, passkey, sealedAt = unixSeconds()) {
   const record = cbor(new Map(Object.entries({
     alg: -7, key: passkey.secret, key_format: 1, rp: passkey.rp, rp_name: null,
     user: passkey.userId, user_name: passkey.username, user_display_name: null,
-    created: sealedAt, sign_count: 1, discoverable: true, backup_eligible: false, backed_up: false,
+    created: passkey.created, sign_count: 1, discoverable: true, backup_eligible: false, backed_up: false,
     cred_protect: null, cred_random: null, sealed_at: sealedAt,
   })));
   const bound = [Buffer.from(info.store), Buffer.from(passkey.rp), passkey.id];
