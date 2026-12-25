@@ -1477,10 +1477,11 @@ pub fn check_security_enforcement(proc_root: &Path) -> Result<(), LauncherError>
         }
     })?;
 
+    // A range that ends before it starts closes nothing.
     let close_range_ret = unsafe {
         libc::syscall(
             libc::SYS_close_range,
-            0 as libc::c_ulong,
+            libc::c_uint::MAX as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,
         )
@@ -2165,7 +2166,10 @@ mod tests {
         let _ = std::os::unix::fs::symlink("pid:[2]", pid_dir.join("ns/pid"));
         let _ = std::os::unix::fs::symlink("mnt:[3]", pid_dir.join("ns/mnt"));
 
+        let stdin = || fs::read_link("/proc/self/fd/0").unwrap();
+        let before = stdin();
         assert!(check_security_enforcement(dir.path()).is_ok());
+        assert_eq!(stdin(), before);
     }
 
     #[test]
