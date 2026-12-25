@@ -258,6 +258,9 @@ E2E-90: a client of MCP 2026-07-28, which has no sessions, in front of both real
 told to open one after its browser has ended.
 E2E-88: `passless client list` and `rename` wait for a verification prompt that is answered after 600 ms, while the daemon sends
 CTAPHID keepalives.
+E2E-92: the question before the first PIN, with `passless client pin set` and in Chromium's own dialog. Refused, closed or
+left by the client, it sets no PIN and the next request is served. Without notifications the PIN is refused, and in automatic mode
+nobody is asked.
 
 ## Expected failures
 

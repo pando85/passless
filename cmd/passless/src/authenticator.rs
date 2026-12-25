@@ -438,6 +438,10 @@ fn is_uv_blocked_response(response: &[u8]) -> bool {
 const CMD_MAKE_CREDENTIAL: u8 = 0x01;
 /// authenticatorClientPIN.
 const CMD_CLIENT_PIN: u8 = 0x06;
+/// The key of the subcommand in authenticatorClientPIN.
+const CLIENT_PIN_SUBCOMMAND: i32 = 2;
+/// The authenticatorClientPIN subcommand that sets the first PIN.
+const CLIENT_PIN_SET: u8 = 0x03;
 /// authenticatorReset.
 const CMD_RESET: u8 = 0x07;
 
@@ -838,6 +842,13 @@ fn insecure_dirs_startup_message(insecure: &[(PathBuf, u32)]) -> Option<(String,
         ),
     ))
 }
+
+const FIRST_PIN_TITLE: &str = "🔑 Set a PIN for your passkeys?";
+const FIRST_PIN_QUESTION: &str = "A program wants to set a PIN. From then on, who knows the PIN can sign in \
+     with your passkeys, change and delete them without a click from you.\n\n\
+     If you did not just start this yourself, choose Deny or close this message.";
+const FIRST_PIN_HINT: &str = "It needs a desktop with notifications. Without one, start Passless with \
+     PASSLESS_INTERACTION_MODE=automatic, set the PIN and restart Passless without it";
 
 /// How the callbacks ask the user, shared with the service.
 #[derive(Clone)]
@@ -2473,6 +2484,12 @@ impl<
         }
         self.pin_problem_shown = false;
 
+        if request.first() == Some(&CMD_CLIENT_PIN)
+            && let Err(status) = self.confirm_first_pin(&request[1..])
+        {
+            *response_buffer = vec![status as u8];
+            return Ok(());
+        }
         if request.first() == Some(&CMD_PASSLESS_BACKUP) {
             self.handle_backup_command(&request[1..], response_buffer);
             return Ok(());
@@ -2664,6 +2681,52 @@ impl<
             ),
         };
         (title, reason)
+    }
+
+    /// Ask before the first PIN is set, whatever the settings: from then on it answers in place of a
+    /// click. Changing a PIN needs the old one, so that is not asked.
+    ///
+    /// `NotAllowed` says that the question could not be shown.
+    fn confirm_first_pin(&self, params: &[u8]) -> core::result::Result<(), StatusCode> {
+        // soft-fido2 reads the subcommand in the same way, and refuses what cannot be read.
+        let subcommand = soft_fido2_ctap::cbor::MapParser::from_bytes(params)
+            .and_then(|parser| parser.get::<u8>(CLIENT_PIN_SUBCOMMAND));
+        if subcommand != Ok(CLIENT_PIN_SET) || self.pin_is_the_only_consent()? {
+            return Ok(());
+        }
+
+        let mut prompts = lock_prompts(&self.asking.prompts);
+        let answer = match prompts.interaction_is_automatic() {
+            Ok(true) => {
+                warn!(
+                    "Setting the first PIN without a question (PASSLESS_INTERACTION_MODE=automatic)"
+                );
+                return Ok(());
+            }
+            Ok(false) => prompts.confirm_credential_change(
+                FIRST_PIN_TITLE,
+                FIRST_PIN_QUESTION,
+                self.notification_timeout,
+            ),
+            Err(error) => Err(error),
+        };
+        match answer {
+            _ if self.cancelled.load(Ordering::Relaxed) => {
+                warn!("The PIN was not set: the client cancelled");
+                Err(StatusCode::KeepaliveCancel)
+            }
+            Ok(NotificationResult::Accepted) => Ok(()),
+            Ok(NotificationResult::Denied | NotificationResult::Dismissed) => {
+                warn!("The PIN was not set: denied, closed or timed out");
+                Err(StatusCode::OperationDenied)
+            }
+            Err(error) => {
+                error!(
+                    "The PIN was not set, because Passless could not ask: {error}. {FIRST_PIN_HINT}"
+                );
+                Err(StatusCode::NotAllowed)
+            }
+        }
     }
 
     pub fn pin_storage_handle(&self) -> Option<Arc<Mutex<P>>> {
@@ -3877,6 +3940,8 @@ mod pin_state_tests {
                 lock_shared_storage(&service.storage).count_credentials()
             };
             assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
+            let asked = prompts.changes.lock().unwrap().pop().unwrap();
+            assert_eq!(asked.0, FIRST_PIN_TITLE);
 
             assert_ne!(answer(&mut service, &delete(1, &[0; 32]))[0], 0);
             let permitted = |service: &mut _, site| {
@@ -6534,6 +6599,8 @@ cat > "$output"
         use crate::credential_protection::test_support::test_credential;
 
         use ciborium::{Value, cbor};
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::AtomicBool;
 
         /// The name of a site makes no difference.
         const SITES: [&str; 2] = ["example.com", "registration.example"];
@@ -6740,6 +6807,143 @@ cat > "$output"
             assert!(wrong.is_empty(), "{wrong:?}");
         }
 
+        impl Human {
+            fn answering(
+                mut self,
+                question: core::result::Result<NotificationResult, String>,
+                automatic: core::result::Result<bool, String>,
+            ) -> Self {
+                let (mut prompts, log) = ScriptedPrompts::new(question);
+                prompts.automatic = automatic;
+                self.service.set_prompts(prompts);
+                self.log = log;
+                self
+            }
+
+            fn pin_is_set(&self) -> bool {
+                self.service.pin_configured_for_uv_reset().expect("PIN")
+            }
+        }
+
+        #[test]
+        fn the_first_pin_always_needs_a_yes() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let failed = || Err("no notification server".to_string());
+            for settings in Settings::all().filter(|settings| !settings.pin) {
+                for (question, automatic, status, asked) in [
+                    (Ok(NotificationResult::Accepted), Ok(false), 0x00, 1),
+                    (Ok(NotificationResult::Denied), Ok(false), 0x27, 1),
+                    (Ok(NotificationResult::Dismissed), Ok(false), 0x27, 1),
+                    (failed(), Ok(false), 0x30, 1),
+                    (failed(), Err("no such mode".to_string()), 0x30, 0),
+                    (failed(), Ok(true), 0x00, 0),
+                ] {
+                    let case = format!("{question:?} {automatic:?} {settings:?}");
+                    let mut human = Human::new(&passkey, settings).answering(question, automatic);
+                    assert_eq!(
+                        platform::set_pin(&mut human.service, "4321"),
+                        status,
+                        "{case}"
+                    );
+                    assert_eq!(human.asked(), (0, asked), "{case}");
+                    assert_eq!(human.pin_is_set(), status == 0x00, "{case}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_pin_that_is_set_is_not_asked_about() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            for settings in Settings::all().filter(|settings| settings.pin) {
+                let mut human = Human::new(&passkey, settings);
+                assert_ne!(platform::set_pin(&mut human.service, "4321"), 0x00);
+                assert_eq!(human.asked(), (0, 0), "{settings:?}");
+                human.token(CM_PERMISSION, None);
+            }
+        }
+
+        #[test]
+        fn a_yes_after_a_cancel_sets_no_pin() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let settings = Settings::all().next().expect("settings");
+            let mut human = Human::new(&passkey, settings);
+            let cancelled = human.service.cancelled();
+            cancelled.store(true, Ordering::Relaxed);
+            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x2d);
+            assert_eq!(human.asked(), (0, 1));
+            assert!(!human.pin_is_set());
+
+            cancelled.store(false, Ordering::Relaxed);
+            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x00);
+        }
+
+        /// While the question is open, agents can use the store.
+        #[test]
+        fn the_question_before_the_first_pin_leaves_the_store_free() {
+            struct Looking(Arc<Mutex<LocalStorageAdapter>>, Arc<AtomicBool>);
+
+            impl crate::human_prompts::HumanPrompts for Looking {
+                fn user_presence(
+                    &mut self,
+                    _: &str,
+                    _: Option<&str>,
+                    _: Option<&str>,
+                    _: u32,
+                ) -> core::result::Result<NotificationResult, String> {
+                    unreachable!()
+                }
+
+                fn user_verification(
+                    &mut self,
+                    _: &str,
+                    _: Option<&str>,
+                    _: Option<&str>,
+                    _: u32,
+                ) -> core::result::Result<NotificationResult, String> {
+                    unreachable!()
+                }
+
+                fn confirm_credential_change(
+                    &mut self,
+                    _: &str,
+                    _: &str,
+                    _: u32,
+                ) -> core::result::Result<NotificationResult, String> {
+                    self.1.store(self.0.try_lock().is_ok(), Ordering::Relaxed);
+                    Ok(NotificationResult::Accepted)
+                }
+
+                fn interaction_is_automatic(&self) -> core::result::Result<bool, String> {
+                    Ok(false)
+                }
+            }
+
+            let passkey = test_credential(1, SITES[0], Some(3));
+            let settings = Settings::all().next().expect("settings");
+            let mut human = Human::new(&passkey, settings);
+            let free = Arc::new(AtomicBool::new(false));
+            let storage = human.service.storage.clone();
+            human.service.set_prompts(Looking(storage, free.clone()));
+            assert_eq!(platform::set_pin(&mut human.service, "4321"), 0x00);
+            assert!(free.load(Ordering::Relaxed));
+        }
+
+        /// They change no passkey and give none away.
+        #[test]
+        fn some_requests_ask_nobody() {
+            let passkey = test_credential(1, SITES[0], Some(3));
+            for settings in Settings::all() {
+                let mut human = Human::new(&passkey, settings);
+                // More attempts to click: with a PIN, that needs a token.
+                let refill = command(CMD_PASSLESS_RESET_UV_RETRIES, vec![(1, Value::from(1))]);
+                assert_eq!(human.send(&refill) == 0x00, !settings.pin, "{settings:?}");
+                assert_eq!(human.asked(), (0, 0), "{settings:?}");
+                // Which security key to use, if there are several.
+                assert_eq!(human.send(&[0x0b]), 0x00, "{settings:?}");
+                assert_eq!(human.asked(), (usize::from(settings.sign_in), 0));
+            }
+        }
+
         /// Without a token, whatever the settings: no passkey is listed, changed, deleted or exported.
         #[test]
         fn managing_passkeys_needs_a_token() {
@@ -6753,9 +6957,15 @@ cat > "$output"
             ]);
             let recipient = Value::from("0123456789ABCDEF0123456789ABCDEF01234567");
             let bundle = Value::Bytes(vec![1]);
+            let site = Value::Bytes(Sha256::digest(SITES[0]).to_vec());
             let requests = [
                 ("count", 0x0a, vec![(1, Value::from(1))]),
                 ("list", 0x0a, vec![(1, Value::from(2))]),
+                (
+                    "list a site",
+                    0x0a,
+                    vec![(1, Value::from(4)), (2, cbor!({ 1 => site }).unwrap())],
+                ),
                 ("delete", 0x0a, vec![(1, Value::from(6)), (2, one.clone())]),
                 ("rename", 0x0a, vec![(1, Value::from(7)), (2, renamed)]),
                 ("large blobs", 0x0c, vec![(1, Value::from(1024))]),
