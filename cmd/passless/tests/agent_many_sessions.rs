@@ -11,10 +11,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use passless_core::agent::{
+    AdminRequest, AdminRequestFrame, AdminResponse, AdminResponseFrame, ProfileId, RequestFrame,
+    ResponseFrame, SeqpacketCodec,
+};
 use tempfile::TempDir;
 
 /// Far below the 30 s a browser launch waits, and far above what a loaded machine needs.
 const QUICK: Duration = Duration::from_secs(5);
+
+/// How long the daemon waits for a browser that does not end before it kills it.
+const BROWSER_STOP: Duration = Duration::from_millis(500);
+
+const PROFILES: [&str; 8] = ["many", "other", "p3", "p4", "p5", "p6", "p7", "p8"];
 
 struct Daemon {
     dir: TempDir,
@@ -65,16 +74,12 @@ enabled = true
 audit_path = "{root}/audit"
 state_dir = "{root}/state"
 browser_path = "{root}/browser"
-
-[agents.profiles.many]
-mode = "same-user"
-principal_user = "{user}"
-
-[agents.profiles.other]
-mode = "same-user"
-principal_user = "{user}"
 "#
         );
+        let profile = |name: &str| {
+            format!("[agents.profiles.{name}]\nmode = \"same-user\"\nprincipal_user = \"{user}\"\n")
+        };
+        let config = config + &PROFILES.map(profile).concat();
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
         let mut daemon = Self {
             dir,
@@ -175,11 +180,11 @@ principal_user = "{user}"
         new(self).unwrap()
     }
 
-    /// Start sessions of `many` without waiting for them.
-    fn start_sessions(&mut self, count: usize, command: &[&str]) {
+    /// Start sessions without waiting for them.
+    fn start_sessions(&mut self, profile: &str, count: usize, command: &[&str]) {
         for _ in 0..count {
             let run = self
-                .passless(&["agent", "run", "--profile", "many", "--"])
+                .passless(&["agent", "run", "--profile", profile, "--"])
                 .args(command)
                 .spawn()
                 .unwrap();
@@ -196,10 +201,47 @@ principal_user = "{user}"
             .collect()
     }
 
+    fn running_browsers(&self) -> usize {
+        let runs = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0;
+        self.browsers().iter().filter(|pid| runs(pid)).count()
+    }
+
     /// Whether one of them still runs.
     fn has_browser(&self) -> bool {
-        let runs = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
-        self.browsers().into_iter().any(runs)
+        self.running_browsers() > 0
+    }
+
+    /// Stop the browsers launched so far, so that SIGTERM ends none of them: the daemon waits
+    /// [`BROWSER_STOP`] for each. Returns how long that takes for one after the other.
+    fn freeze_browsers(&self) -> Duration {
+        let browsers = self.browsers();
+        for pid in &browsers {
+            unsafe { libc::killpg(libc::getpgid(*pid), libc::SIGSTOP) };
+        }
+        BROWSER_STOP * browsers.len() as u32
+    }
+
+    /// The browsers launched so far end together: from the first to the last one it takes far less
+    /// than `in_turn`, the time for one after the other.
+    fn assert_browsers_end_together(&self, in_turn: Duration) {
+        let all = self.browsers().len();
+        self.wait_for("the end of a browser", |d| d.running_browsers() < all);
+        let started = Instant::now();
+        self.wait_for("the end of the browsers", |d| !d.has_browser());
+        let took = started.elapsed();
+        assert!(took < in_turn / 2, "{took:?} of {in_turn:?}");
+    }
+
+    /// End the sessions of `many`, for which there is no command.
+    fn terminate_sessions(&self) {
+        let path = self.dir.path().join("run/agent/admin/admin.sock");
+        let socket = connect(&path, 0).unwrap();
+        let profile_id = ProfileId::new("many").unwrap();
+        let request = AdminRequestFrame::new(1, AdminRequest::TerminatePrincipal { profile_id });
+        SeqpacketCodec::send_msg(socket.as_raw_fd(), &RequestFrame::Admin(request)).unwrap();
+        let response: ResponseFrame = SeqpacketCodec::recv_msg(socket.as_raw_fd()).unwrap();
+        let ended = AdminResponseFrame::ok(1, AdminResponse::PrincipalTerminated);
+        assert_eq!(response, ResponseFrame::Admin(ended));
     }
 
     fn descriptors(&self) -> usize {
@@ -264,7 +306,11 @@ impl Drop for Daemon {
 
 /// Connect to a `SOCK_SEQPACKET` socket and send nothing; `None` while its queue is full.
 fn connect_idle(path: &Path) -> Option<OwnedFd> {
-    let flags = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    connect(path, libc::SOCK_NONBLOCK)
+}
+
+fn connect(path: &Path, flags: libc::c_int) -> Option<OwnedFd> {
+    let flags = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | flags;
     let fd = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
     assert!(fd >= 0);
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -376,6 +422,70 @@ fn revoking_a_session_does_not_wait_for_its_own_browser_launch() {
 }
 
 #[test]
+fn terminated_sessions_lose_their_browsers_together() {
+    let mut daemon = Daemon::start();
+    // The daemon waits this long for each of these.
+    const SESSION_STOP: Duration = Duration::from_secs(5);
+    let command = format!(
+        "trap '' TERM; '{}' agent browser --profile many & while :; do sleep 1; done",
+        env!("CARGO_BIN_EXE_passless")
+    );
+    for launched in 1..=2 {
+        daemon.run("many", &["/usr/bin/bash", "-c", &command]);
+        daemon.wait_for("the browser", |d| d.browsers().len() == launched);
+    }
+    std::thread::scope(|scope| {
+        let terminate = scope.spawn(|| daemon.terminate_sessions());
+        daemon.assert_browsers_end_together(SESSION_STOP);
+        terminate.join().unwrap();
+    });
+    assert_eq!(daemon.sessions(), 0);
+}
+
+/// Start a session of every profile that runs a browser.
+fn start_a_browser_per_profile() -> Daemon {
+    let mut daemon = Daemon::start();
+    for profile in PROFILES {
+        let command = format!(
+            "'{}' agent browser --profile {profile}; sleep 120",
+            env!("CARGO_BIN_EXE_passless")
+        );
+        daemon.start_sessions(profile, 1, &["/usr/bin/bash", "-c", &command]);
+    }
+    daemon.wait_for("the browsers", |d| d.browsers().len() == PROFILES.len());
+    daemon
+}
+
+#[test]
+fn sessions_without_a_client_lose_their_browsers_together() {
+    let mut daemon = start_a_browser_per_profile();
+    let in_turn = daemon.freeze_browsers();
+    // The daemon sees the end of all clients at once.
+    let pid = daemon.children[0].id() as i32;
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    for run in &mut daemon.children[1..] {
+        run.kill().unwrap();
+        run.wait().unwrap();
+    }
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    daemon.assert_browsers_end_together(in_turn);
+    daemon.wait_for("the end of the sessions", |d| d.sessions() == 0);
+}
+
+#[test]
+fn the_revocation_of_a_credential_closes_all_browsers_together() {
+    let daemon = start_a_browser_per_profile();
+    let in_turn = daemon.freeze_browsers();
+    let credential = "0".repeat(64);
+    std::thread::scope(|scope| {
+        let revoke =
+            scope.spawn(|| daemon.admin_ok(&["credential", "revoke", &credential, "--confirm"]));
+        daemon.assert_browsers_end_together(in_turn);
+        revoke.join().unwrap();
+    });
+}
+
+#[test]
 fn a_finished_session_leaves_no_descriptor_open() {
     let mut daemon = Daemon::start();
     let launch = |daemon: &mut Daemon| {
@@ -426,7 +536,7 @@ fn browsers_can_be_launched_at_the_same_time() {
     );
     for _ in 0..4 {
         let mut daemon = Daemon::start();
-        daemon.start_sessions(SESSIONS, &["/usr/bin/bash", "-c", &command]);
+        daemon.start_sessions("many", SESSIONS, &["/usr/bin/bash", "-c", &command]);
         daemon.wait_for("the browsers", |d| d.browsers().len() == SESSIONS);
     }
 }
@@ -436,10 +546,10 @@ fn a_disabled_profile_gets_no_new_session() {
     let mut daemon = Daemon::start();
     for round in 1..=10 {
         // Among the launches, so that some of them are under way.
-        daemon.start_sessions(12, &["/usr/bin/sleep", "120"]);
+        daemon.start_sessions("many", 12, &["/usr/bin/sleep", "120"]);
         let disable = ["agent-admin", "profile", "disable", "many"];
         let mut disable = daemon.passless(&disable).spawn().unwrap();
-        daemon.start_sessions(12, &["/usr/bin/sleep", "120"]);
+        daemon.start_sessions("many", 12, &["/usr/bin/sleep", "120"]);
         assert!(disable.wait().unwrap().success());
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(daemon.sessions(), 0, "round {round}");

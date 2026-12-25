@@ -813,6 +813,24 @@ impl BrowserLease {
     pub fn set_external_principal(&mut self, external_principal: Option<&ExternalPrincipal>) {
         self.external_principal = external_principal.cloned();
     }
+
+    /// Cut the browser off and ask it to end, without waiting: [`stop_browsers`] does that.
+    pub fn ask_to_end(&mut self) {
+        self.cdp = None;
+        if !std::mem::replace(&mut self.asked_to_end, true)
+            && let Some(pid) = self.child.as_ref().map(Child::id)
+            && child_state(pid) != ChildState::Gone
+        {
+            // The browser leads its own process group.
+            signal_process_group(pid, libc::SIGTERM);
+        }
+    }
+
+    /// Whether the lease may be used at `now`. One whose time is over is closed by the runtime loop,
+    /// which may be busy.
+    fn is_open(&self, now: Instant) -> bool {
+        !self.state.is_terminal() && now < self.ttl_deadline
+    }
 }
 
 /// How long [`stop_browsers`] waits after each signal.
@@ -837,13 +855,9 @@ pub fn stop_browsers<'a>(
     let mut stops: Vec<(Option<u32>, TerminateResult)> = leases
         .into_iter()
         .map(|lease| {
-            lease.cdp = None;
+            lease.ask_to_end();
             let pid = lease.child.take().map(|child| child.id());
             let pid = pid.filter(|pid| child_state(*pid) != ChildState::Gone);
-            if let Some(pid) = pid {
-                // The browser leads its own process group.
-                signal_process_group(pid, libc::SIGTERM);
-            }
             let result = TerminateResult {
                 exit_status: None,
                 sigkill_sent: false,
@@ -987,6 +1001,8 @@ pub struct BrowserLease {
     pub login_deadline: Instant,
     pub ttl_deadline: Instant,
     pub child: Option<Child>,
+    /// The browser got its SIGTERM.
+    asked_to_end: bool,
     /// The launch is not finished: the thread that launches the browser watches it and closes the
     /// lease if the launch fails, and nobody else is given it.
     launching: bool,
@@ -1688,6 +1704,7 @@ impl BrowserLauncher {
             login_deadline,
             ttl_deadline: login_deadline,
             child: Some(child),
+            asked_to_end: false,
             launching: true,
             runtime_dir_handle: Some(lease_dir),
             cdp: daemon_endpoints,
@@ -2117,6 +2134,14 @@ impl BrowserProcessManager {
         })
     }
 
+    /// Whether the lease is there and may be used.
+    pub fn lease_is_open(&self, lease_id: &BrowserLeaseId) -> bool {
+        let now = self.clock.now();
+        self.leases
+            .get(lease_id)
+            .is_some_and(|lease| lease.is_open(now))
+    }
+
     pub fn list_snapshots(&self) -> Vec<LeaseSnapshot> {
         let ids: Vec<BrowserLeaseId> = self.leases.keys().cloned().collect();
         ids.iter().filter_map(|id| self.snapshot(id)).collect()
@@ -2275,12 +2300,13 @@ impl BrowserProcessManager {
 
         let timeout = clamp_cdp_timeout(timeout);
 
+        let now = self.clock.now();
         let entry = self
             .leases
             .get_mut(lease_id)
             .ok_or(CdpError::LeaseNotFound)?;
 
-        if entry.state.is_terminal() {
+        if !entry.is_open(now) {
             return Err(CdpError::BrowserExited);
         }
         let cdp = entry.cdp.as_ref().ok_or(CdpError::NoCdpEndpoints)?;
@@ -2331,10 +2357,11 @@ impl BrowserProcessManager {
     ) -> Result<Option<CdpRoundTripResult>, CdpError> {
         // The lease was open when the call began: without it, or without its pipe, the browser
         // was closed meanwhile.
+        let now = self.clock.now();
         let entry = self
             .leases
             .get_mut(lease_id)
-            .filter(|entry| !entry.state.is_terminal() && entry.cdp.is_some())
+            .filter(|entry| entry.is_open(now) && entry.cdp.is_some())
             .ok_or(CdpError::BrowserExited)?;
 
         if let Some(result) = process_cdp_messages(entry, call)? {
@@ -7602,6 +7629,39 @@ mod tests {
                 .cdp_begin(&lease_id, &next, Duration::from_secs(1), true),
             Err(CdpError::Busy)
         ));
+    }
+
+    #[test]
+    fn an_expired_lease_is_not_served_though_nobody_closed_it_yet() {
+        let clock = test_clock();
+        let mut mgr = BrowserProcessManager::new(clock.clone());
+        let (daemon_write, daemon_read, mut browser_read, _browser_write) = create_fake_cdp_pair();
+        let lease_id = inject_lease_with_fake_cdp(&mut mgr, daemon_write, daemon_read);
+        assert!(mgr.lease_is_open(&lease_id));
+        let manager = Arc::new(Mutex::new(mgr));
+        let waiting = {
+            let (manager, lease_id) = (manager.clone(), lease_id.clone());
+            std::thread::spawn(move || {
+                let evaluate = make_cdp_request(7, "Runtime.evaluate");
+                cdp_round_trip_shared(&manager, &lease_id, &evaluate, Duration::from_secs(5))
+            })
+        };
+        read_frames(&mut browser_read, 1);
+
+        let left = manager.lock().unwrap().snapshot(&lease_id).unwrap();
+        clock.advance(Duration::from_secs(left.ttl_remaining_secs + 1));
+
+        let ended = waiting.join().unwrap();
+        assert!(matches!(ended, Err(CdpError::BrowserExited)), "{ended:?}");
+        let mut manager = manager.lock().unwrap();
+        assert!(!manager.lease_is_open(&lease_id));
+        let next = make_cdp_request(8, "Page.reload");
+        let refused = manager.cdp_round_trip(&lease_id, &next, Duration::from_secs(1));
+        assert!(
+            matches!(refused, Err(CdpError::BrowserExited)),
+            "{refused:?}"
+        );
+        assert_nothing_written(&browser_read);
     }
 
     /// A lease and the fake browser's ends (read, write) of its CDP pipe.

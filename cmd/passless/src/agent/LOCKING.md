@@ -181,15 +181,17 @@ most 40 s, then it is answered `busy`.
 
 Whoever ends the session takes it out of the slot (5) first. Then, under `lifecycle_lock` (10), it
 cancels the launches of the session and takes its browsers out of the bookkeeping
-(`cleanup_browser_for_session`; for a whole profile `cleanup_all_browsers_for_profile`), and closes
-what it found with nothing held. So a launch is either cancelled, and its thread closes what it still
-creates, or its browser was in the bookkeeping already. A launch is never waited for.
+(`cut_off_sessions`; for whole profiles `close_browsers_of_profiles`), and closes what it found
+with nothing held. When several sessions end together, all of them are cut off (their launches
+cancelled, their leases taken out of the manager, their bearers revoked, their browsers and processes
+signalled) before the first of them is waited for. So a launch is either cancelled, and its thread
+closes what it still creates, or its browser was in the bookkeeping already. A launch is never waited
+for.
 
 The admin `browser launch` (`handle_launch_browser`) waits for every launch of the profile, has no
 session to check, and otherwise follows the same steps, with `enabled` checked in step 1 and the
-commit of step 5 under `lifecycle_lock` alone. If the lease was closed meanwhile (a reload closes it
-before it cancels the launch), the commit fails and revokes its grant. Its lease is only in the
-manager, where `cleanup_all_browsers_for_profile` finds it by its profile. A lease whose launch is not
+commit of step 5 under `lifecycle_lock` alone. If the lease was closed meanwhile, the commit fails and revokes its grant. Its lease is only in the
+manager, where `close_browsers_of_profiles` finds it by its profile. A lease whose launch is not
 finished is not given to it, and the runtime loop leaves the end of its browser to the launch. The
 runtime loop reads the readiness registry (72) under `browser_manager` to find degraded leases (`poll_interception`),
 then records their audit events (90).
@@ -265,11 +267,10 @@ The order is unchanged.
    time: it removes the stale sign and registration bearers, records them in the `revoked_*`
    tombstone maps (so a late use is audited as `policy.deny(bearer_revoked)`, bounded per bearer)
    and returns the leases they were bound to;
-5. `close_revoked_leases` takes each returned lease out of `browser_manager` (30), then revokes,
-   audits, stops and cleans it up with nothing held. A lease an admin launched lives only in the
-   manager, so it is closed here and not by the bookkeeping;
-6. finally browser cleanup cancels the launches under way and closes the browsers in the bookkeeping,
-   as at the end of a session.
+5. `take_browsers_of_profiles` cancels the launches under way and takes the browsers out of the
+   bookkeeping, as at the end of a session; these and the returned leases are taken out of
+   `browser_manager` (30) together, then revoked, audited, stopped and cleaned up with nothing held.
+   A lease an admin launched lives only in the manager.
 
 The admin `browser launch` (`handle_launch_browser`) asks the registry (50) whether a live bearer is
 bound to the lease it found. A live lease with none (a revocation is closing it) is closed there and

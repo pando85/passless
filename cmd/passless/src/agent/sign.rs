@@ -716,11 +716,21 @@ impl SignContextRegistry {
     }
 
     pub fn revoke_by_lease(&self, lease_id: &str) -> usize {
+        self.revoke_by_leases(&[lease_id])
+    }
+
+    /// Revoke the bearers of all of `lease_ids`, and then tell the lease observer.
+    pub fn revoke_by_leases(&self, lease_ids: &[&str]) -> usize {
+        let of_lease = |bound: &Option<String>| {
+            bound
+                .as_deref()
+                .is_some_and(|bound| lease_ids.contains(&bound))
+        };
         let removed: Vec<(String, LeaseEntry)> = {
             let mut map = self.lock_entries();
             let keys: Vec<String> = map
                 .iter()
-                .filter(|(_, e)| e.lease_id.as_deref() == Some(lease_id))
+                .filter(|(_, e)| of_lease(&e.lease_id))
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter()
@@ -741,7 +751,7 @@ impl SignContextRegistry {
         let registration_keys: Vec<String> = self
             .lock_registration_entries()
             .iter()
-            .filter(|(_, e)| e.lease_id.as_deref() == Some(lease_id))
+            .filter(|(_, e)| of_lease(&e.lease_id))
             .map(|(k, _)| k.clone())
             .collect();
         for key in registration_keys {
