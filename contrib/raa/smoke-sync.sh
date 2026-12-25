@@ -248,8 +248,8 @@ PINENTRY
 asked() { [ "$(on pass sh -c 'cat /data/asked 2>/dev/null | wc -l')" = "$1" ]; }
 run_passless pass '["rp-a.test"]'
 on pass pc register $site bob >/dev/null
-# The user's own use has unlocked the key.
-on pass sh -c 'gpgconf --kill gpg-agent; rm /data/asked'
+# The user's own use can have unlocked the key.
+on pass sh -c 'gpgconf --kill gpg-agent; rm -f /data/asked'
 sleep 31 # so long the passkey stays in memory
 log_in pass
 sleep 5
