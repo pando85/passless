@@ -478,13 +478,10 @@ impl AgentRuntime {
         mode: CdpExposeMode,
     ) -> Option<(LeaseState, Option<String>)> {
         let manager = self.manager();
-        let state = manager.snapshot(lease_id)?.state;
-        if !matches!(
-            state,
-            LeaseState::Active | LeaseState::AuthenticationPending
-        ) {
+        if !manager.lease_is_open(lease_id) {
             return None;
         }
+        let state = manager.snapshot(lease_id)?.state;
         Some((state, lease_cdp_access(&manager, lease_id, mode)?))
     }
 
