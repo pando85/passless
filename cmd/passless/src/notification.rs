@@ -202,6 +202,7 @@ fn show_confirmation_notification(
     relying_party: Option<&str>,
     user: Option<&str>,
     timeout_seconds: u32,
+    is_wanted: &dyn Fn() -> bool,
     prompt_kind: PromptKind,
 ) -> Result<NotificationResult, String> {
     debug_assert!(!matches!(
@@ -235,7 +236,7 @@ fn show_confirmation_notification(
         }
     };
 
-    show_prompt(summary, message, timeout_seconds, prompt_kind)
+    show_prompt(summary, message, timeout_seconds, is_wanted, prompt_kind)
 }
 
 /// Name `notify-rust` gives the action reported when a notification is closed without an answer
@@ -290,13 +291,18 @@ fn answer_from_reported_action(
 
 /// Show `message` under `summary` with Accept and Deny actions and wait for the answer.
 /// Clicking Deny denies. Closing the notification, letting it time out or receiving an action
-/// the prompt never offered is `Dismissed`: the operation is refused, but nobody refused it.
+/// the prompt never offered is `Dismissed`: the operation is refused, but nobody refused it. So is a
+/// prompt that is not wanted any more, which is closed.
 fn show_prompt(
     summary: &str,
     mut message: String,
     timeout_seconds: u32,
+    is_wanted: &dyn Fn() -> bool,
     prompt_kind: PromptKind,
 ) -> Result<NotificationResult, String> {
+    if !is_wanted() {
+        return Ok(NotificationResult::Dismissed);
+    }
     let action_mode = notification_action_mode(prompt_kind);
 
     if action_mode == NotificationActionMode::DunstDefault {
@@ -307,9 +313,6 @@ fn show_prompt(
     }
 
     info!("Showing {} notification", summary);
-
-    let action_result = Arc::new(Mutex::new(None));
-    let action_result_clone = action_result.clone();
 
     let mut notification = new_notification(summary, &message);
     notification
@@ -328,18 +331,15 @@ fn show_prompt(
         .show()
         .map_err(|e| format!("Failed to show notification: {}", e))?;
 
-    handle.wait_for_action(|action| {
-        debug!("User action received: {}", action);
-        let mut result = action_result_clone
-            .lock()
-            .expect("Failed to lock action result");
-        *result = Some(action.to_string());
-    });
-
-    let reported = action_result
-        .lock()
-        .expect("Failed to lock action result")
-        .clone();
+    // notify-osd gives each dialog the id 0 and cannot close it. It would stay and could answer the next
+    // prompt, so there this one goes on until its answer.
+    let can_be_closed = handle.id() != 0;
+    let goes_on = || !can_be_closed || is_wanted();
+    let reported = wait_while(handle, CANCEL_LOOK_AGAIN, &goes_on)?;
+    if !is_wanted() {
+        info!("Notification withdrawn: the request was cancelled");
+        return Ok(NotificationResult::Dismissed);
+    }
 
     let answer = answer_from_reported_action(reported.as_deref(), "approve", action_mode);
     match answer {
@@ -360,6 +360,7 @@ pub fn show_credential_protection_notification(
     summary: &str,
     body: &str,
     timeout_seconds: u32,
+    is_wanted: &dyn Fn() -> bool,
 ) -> Result<NotificationResult, String> {
     if configured_interaction_mode()? == InteractionMode::Automatic {
         warn!(
@@ -373,6 +374,7 @@ pub fn show_credential_protection_notification(
         summary,
         body.to_string(),
         timeout_seconds,
+        is_wanted,
         PromptKind::CredentialProtection,
     )
 }
@@ -387,12 +389,14 @@ pub fn show_user_presence_notification(
     relying_party: Option<&str>,
     user: Option<&str>,
     timeout_seconds: u32,
+    is_wanted: &dyn Fn() -> bool,
 ) -> Result<NotificationResult, String> {
     show_confirmation_notification(
         operation,
         relying_party,
         user,
         timeout_seconds,
+        is_wanted,
         PromptKind::UserPresence,
     )
 }
@@ -406,12 +410,14 @@ pub fn show_verification_notification(
     relying_party: Option<&str>,
     user: Option<&str>,
     timeout_seconds: u32,
+    is_wanted: &dyn Fn() -> bool,
 ) -> Result<NotificationResult, String> {
     show_confirmation_notification(
         operation,
         relying_party,
         user,
         timeout_seconds,
+        is_wanted,
         PromptKind::UserVerification,
     )
 }
@@ -507,7 +513,8 @@ pub fn show_sync_notification(text: &str, action: Option<SyncAction<'_>>) -> Res
     let Some((mode, makes_sense)) = waits else {
         return Ok(false);
     };
-    wait_while(handle, (ACTION, mode), LOOK_AGAIN, makes_sense)
+    let action = wait_while(handle, LOOK_AGAIN, makes_sense)?;
+    Ok(action.is_some_and(|action| action_is_accepted(&action, ACTION, mode)))
 }
 
 /// Tell why a request fails, and wait until the user closes that, for `timeout_seconds` at most and while
@@ -519,7 +526,6 @@ pub fn show_refusal_notification(
     is_wanted: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     const ACTION: &str = "passless-close";
-    const LOOK_AGAIN: Duration = Duration::from_millis(100);
     let mode = notification_action_mode(PromptKind::Notice);
     let key = if mode.uses_default_action() {
         "default"
@@ -536,39 +542,42 @@ pub fn show_refusal_notification(
     let start = Instant::now();
     let limit = Duration::from_secs(timeout_seconds.into());
     let goes_on = || (limit.is_zero() || start.elapsed() < limit) && is_wanted();
-    wait_while(handle, (ACTION, mode), LOOK_AGAIN, &goes_on).map(drop)
+    wait_while(handle, CANCEL_LOOK_AGAIN, &goes_on).map(drop)
 }
 
-/// Wait until a notification is closed, and return whether its action was chosen. It is closed when it
-/// makes no sense any more, which is asked every `look_again`.
+/// How often a notification looks whether its request was cancelled.
+const CANCEL_LOOK_AGAIN: Duration = Duration::from_millis(100);
+
+/// Wait until a notification is closed, and return the action that it reported, if any. It is closed when
+/// it makes no sense any more, which is asked every `look_again`.
 fn wait_while(
     handle: NotificationHandle,
-    (action, mode): (&'static str, NotificationActionMode),
     look_again: Duration,
     makes_sense: &dyn Fn() -> bool,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     let id = handle.id();
     let (sender, answer) = channel();
     // A thread of its own: a notification server that restarts never says that it is closed.
     std::thread::Builder::new()
         .name("notice".to_string())
         .spawn(move || {
-            handle.wait_for_action(|chosen| {
-                let _ = sender.send(action_is_accepted(chosen, action, mode));
+            handle.wait_for_action(|action| {
+                debug!("User action received: {action}");
+                let _ = sender.send(action.to_string());
             });
         })
         .map_err(|e| e.to_string())?;
     loop {
         match answer.recv_timeout(look_again) {
-            Ok(accepted) => return Ok(accepted),
+            Ok(action) => return Ok(Some(action)),
             Err(RecvTimeoutError::Timeout) if makes_sense() => {}
             Err(RecvTimeoutError::Timeout) => {
                 if let Err(e) = zbus::block_on(close_notification(id)) {
                     debug!("Failed to close a notification: {e}");
                 }
-                return Ok(false);
+                return Ok(None);
             }
-            Err(RecvTimeoutError::Disconnected) => return Ok(false),
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
         }
     }
 }

@@ -2,6 +2,9 @@
 
 Passless uses desktop notifications for local user interaction during FIDO2 ceremonies. Notification actions depend on the desktop notification daemon because the Freedesktop interface does not require every daemon to render actions as visible buttons.
 
+When the browser cancels the request, for example because you used another security key or closed its dialog, the
+notification goes away. Nothing is used or saved then, and it does not count as a refusal.
+
 ## Dunst
 
 Dunst supports notification actions, but normally exposes them through its own interaction model instead of inline `Accept` / `Deny` buttons.
@@ -17,6 +20,9 @@ This distinction is intentional: UP is an explicit presence/consent gesture, whi
 notify-osd (Ubuntu) does not advertise the `actions` capability, but it shows a notification with actions as a dialog with one button per action. Agent escalation prompts (`request` rules) work through that dialog: click **Allow always** or **Deny** (**Register once** or **Deny** on a registration prompt, **Allow this session** or **Deny** when it only confirms an account). `passless doctor --agents` reports notify-osd as OK with a note that it uses fallback dialogs.
 
 notify-osd cannot close the dialog on Passless's behalf. When an escalation is withdrawn (the page aborted, the request timed out) its dialog may stay on screen; clicking it then does nothing. Every escalation prompt has its own action keys, so its old dialog never answers a newer one.
+
+The prompts of your own authenticator stay there after the browser cancelled, and Passless waits until you answer them. The
+answer does nothing then.
 
 Only a mouse click on **Allow always**, **Register once**, **Allow this session** or **Deny** answers a prompt. A keypress that lands on the dialog (Enter or space on the focused button, Escape, the window's close button, **Cancel**, or notify-osd's own **OK**) closes it and is treated as a dismissal: the request is denied, and the denial puts it in the escalation cooldown. A keypress never approves. The dialog takes focus when it opens, so Enter typed in another window at that moment can dismiss it.
 
