@@ -35,7 +35,7 @@ Each part has a kind cluster of its own and runs alone too: `charts/passless-raa
 
 - **Test the update that users make.** `release` starts from one pod without `peers`: set `RAA_RELEASE` to the last
   release. `builds` uses the same image twice, and warns of it, unless you name two. Once a release has `peers`, repeat it
-  from that release to this one:
+  from that release to this one. It starts with the chart of that release:
 
   ```bash
   docker pull ghcr.io/pando85/passless-raa:X.Y.Z
