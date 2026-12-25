@@ -3,7 +3,8 @@
 # yours, and the smoke tests' relying party. Sourced by the e2e*.sh beside it.
 #
 # RAA_IMAGE and RAA_RP_IMAGE name the images (contrib/raa/smoke.sh builds them), KIND_CLUSTER the cluster.
-# Ports on this machine are free ones, chosen by the system.
+# RAA_LOGS is a directory for the full logs of all RAA pods if ha-gate.sh fails. Ports on this machine are free ones,
+# chosen by the system.
 set -euo pipefail
 
 chart=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -24,6 +25,20 @@ k() { kubectl -n "$ns" "$@"; }
 cleanup() {
 	local status=$? namespace pod
 	if [ "$status" != 0 ]; then
+		# What a test runs in the background
+		cat "$work"/step*.log >&2 2>/dev/null || true
+		# Of pods that are gone too
+		if [ -d "$work/pods" ]; then
+			(cd "$work/pods" && grep -E " (WARN|ERROR) |not draining|draining:" -- * | cut -c 1-400 | tail -n 200) >&2 || true
+			if [ -n "${RAA_LOGS:-}" ]; then mkdir -p "$RAA_LOGS" && cp -R "$work"/pods "$work"/step*.log "$RAA_LOGS" || true; fi
+		fi
+		if kubectl -n agents get pod agent >/dev/null 2>&1; then
+			echo "--- sign-ins that the website refused, and the last ones ---" >&2
+			# shellcheck disable=SC2016 # JavaScript
+			kubectl -n agents exec agent -- env NODE_TLS_REJECT_UNAUTHORIZED=0 NODE_NO_WARNINGS=1 node -e '
+				fetch(`${process.env.RP_ORIGIN}/api/state`).then(res => res.json()).then(({ authentications: all }) =>
+					console.log(JSON.stringify([all.filter(event => !event.ok), all.slice(-5)], null, 1)));' >&2 || true
+		fi
 		for namespace in "${namespaces[@]}"; do
 			echo "--- namespace $namespace ---" >&2
 			kubectl -n "$namespace" get pods,events >&2 || true
@@ -39,14 +54,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# create_cluster: with the images on its nodes.
+# create_cluster: with the images on its nodes. With the nodes of the file `kind_config`, if that is set.
 create_cluster() {
 	if grep -qx "$cluster" <<<"$(kind get clusters 2>/dev/null)"; then
 		echo "the kind cluster $cluster exists already" >&2
 		return 1
 	fi
 	created=1
-	kind create cluster --name "$cluster" --wait 90s --quiet
+	kind create cluster --name "$cluster" --wait 90s --quiet ${kind_config:+--config "$kind_config"}
 	kind load docker-image --name "$cluster" --quiet "$image" "$rp_image"
 	create_namespace "$ns"
 }

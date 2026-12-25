@@ -120,7 +120,8 @@ backends:
       statefulMode: stateful
 ```
 
-`contrib/raa/smoke-oidc.sh` tests this setup with agentgateway 1.7.0 and Kanidm 1.12.4.
+`contrib/raa/smoke-oidc.sh` tests this setup with agentgateway 1.7.0 and Kanidm 1.12.4, and the
+[gate for several pods](../../RELEASE.md#several-pods) with agentgateway 1.8.1.
 
 ### Clients that sign in by themselves
 

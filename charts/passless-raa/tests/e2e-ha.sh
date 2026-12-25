@@ -15,83 +15,8 @@
 #
 # Needs docker, kind, kubectl, helm, node (>= 20) and openssl, and the images of lib.sh.
 #   charts/passless-raa/tests/e2e-ha.sh
-# shellcheck source=SCRIPTDIR/lib.sh
-source "$(dirname "$0")/lib.sh"
-
-drain_timeout=60
-drain_idle=20
-selector=app.kubernetes.io/instance=passless-raa,app.kubernetes.io/component=gateway
-
-agent() { kubectl -n agents exec agent -- "$@"; }
-upgrade() { helm upgrade passless-raa "$chart" -n "$ns" -f "$work/values.yaml" "$@" >/dev/null; }
-
-# pods [COLUMN]: the pods of the release that are not being stopped, one line for each with its address and its name, or
-# only one of them.
-pods() {
-	k get pods -l "$selector" \
-		-o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{.status.podIP}} {{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
-		case ${1:-} in address) cut -d " " -f 1 ;; name) cut -d " " -f 2 ;; *) cat ;; esac
-}
-
-# draining_pods: those that are being stopped, as pod/NAME.
-draining_pods() {
-	k get pods -l "$selector" -o jsonpath='{range .items[?(@.metadata.deletionTimestamp)]}pod/{.metadata.name}{"\n"}{end}'
-}
-
-# wait_for_old_pods: as in docs/raa/high-availability.md, "Changes in two steps".
-wait_for_old_pods() {
-	k rollout status deploy/passless-raa --timeout=5m >/dev/null
-	draining_pods | xargs -r kubectl -n "$ns" wait --for=delete --timeout=15m
-}
-
-# follow POD: its log to $work/POD.log, also after the pod is gone.
-follow() { k logs -f "$1" -c raa >"$work/$1.log" 2>&1 & }
-
-# wait_for_line FILE TEXT: until a line has it; prints the line.
-wait_for_line() {
-	local line
-	for _ in $(seq 1 600); do
-		if line=$(grep -m 1 "$2" "$1"); then
-			echo "$line"
-			return
-		fi
-		sleep 0.1
-	done
-	echo "no '$2' within 60 s in:" >&2
-	cat "$1" >&2
-	return 1
-}
-
-# expect_in_log POD TEXT
-expect_in_log() {
-	if ! grep -m 1 -- "$2" "$work/$1.log"; then
-		echo "not in the log of $1: $2" >&2
-		tail -n 40 "$work/$1.log" >&2
-		return 1
-	fi
-}
-
-# work_during COMMAND...: an agent works through the Service while the command runs.
-work_during() {
-	local working
-	agent rm -f /tmp/done
-	agent node /app/drive-ha.js work /tmp/done >"$work/work.log" 2>&1 &
-	working=$!
-	wait_for_line "$work/work.log" "at work"
-	"$@"
-	agent touch /tmp/done
-	if ! wait "$working"; then
-		cat "$work/work.log" >&2
-		return 1
-	fi
-	tail -n +2 "$work/work.log"
-}
-
-# forwarded POD: how many requests it sent on to others, with an answer.
-forwarded() {
-	k exec "$1" -c raa -- node -e 'fetch("http://127.0.0.1:9090/metrics").then(r => r.text()).then(t =>
-		console.log(/^raa_gateway_forwards_total\{outcome="answered"\} (\d+)/m.exec(t)[1]))'
-}
+# shellcheck source=SCRIPTDIR/ha.sh
+source "$(dirname "$0")/ha.sh"
 
 # lose_a_pod STEP ARGUMENT...: runs a step of drive-ha.js, and stops the pod that has its session. Sets `lost`, that pod,
 # `driving`, the step's process, and `stopped_at`.
@@ -129,63 +54,14 @@ say "Kanidm and Vault"
 start_services
 
 say "one pod without peers, and with a volume"
-k create secret generic raa-key --from-literal=encryption-key="$(openssl rand -base64 32)" >/dev/null
-k create configmap private-ca --from-file="$work/ca.crt" >/dev/null
-cat >"$work/values.yaml" <<EOT
-image: {repository: "${image%:*}", tag: "${image##*:}", pullPolicy: Never}
-encryption: {existingSecret: raa-key}
-users: [{name: alice, subject: $(sub alice)}]
-rules: [{rpId: $rp, authenticate: allow, register: allow}]
-oidc:
-  enabled: true
-  name: kanidm
-  issuer: $issuer
-  audiences: [mcp]
-  requiredScopes: [mcp_passless]
-vault: {enabled: true, address: "https://$vault:8443"}
-caBundle: {configMap: private-ca}
-audit: {stdout: true}
-metrics: {enabled: true}
-gateway: {allowPrivate: [$rp]}
-# The test certificate is trusted for this browser only, by key pin.
-passless:
-  browserCommand: [/usr/local/bin/chromium, --headless=new, --ignore-certificate-errors-spki-list=$spki]
-resources: {requests: {cpu: 100m, memory: 512Mi}, limits: {memory: 3Gi}}
-networkPolicy:
-  enabled: true
-  from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agents}}}]
-  extraEgress:
-    - to: [{podSelector: {matchLabels: {app: rp}}}]
-    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: services}}}]
-      ports: [{port: 8443, protocol: TCP}]
-EOT
+base_values alice
 helm install passless-raa "$chart" -n "$ns" -f "$work/values.yaml" --wait --timeout 120s >/dev/null
 start_agents drive-ha.js drive-oidc.js
-wait_for_service passless-raa agent node -e '
-	fetch(process.env.MCP_URL, { signal: AbortSignal.timeout(3000) }).then(() => process.exit(0), () => process.exit(1));'
+wait_for_raa
 agent node /app/drive-ha.js register
 
 say "one pod with peers"
-# As in docs/raa/high-availability.md, "The certificate of the pods".
-peers=passless-raa-peers.$ns.svc
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=raa peers CA" \
-	-keyout "$work/peers-ca.key" -out "$work/peers-ca.crt" 2>/dev/null
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 -subj "/CN=raa peers" \
-	-addext "subjectAltName=DNS:$peers" -addext basicConstraints=critical,CA:FALSE \
-	-CA "$work/peers-ca.crt" -CAkey "$work/peers-ca.key" -keyout "$work/peers.key" -out "$work/peers.crt" 2>/dev/null
-k create secret generic raa-peers --from-file=tls.crt="$work/peers.crt" --from-file=tls.key="$work/peers.key" \
-	--from-file=ca.crt="$work/peers-ca.crt" >/dev/null
-k create secret generic raa-handles --from-literal=handle-key="$(openssl rand -base64 32)" \
-	--from-literal=handle-key-2="$(openssl rand -base64 32)" >/dev/null
-cat >>"$work/values.yaml" <<EOT
-persistence: {enabled: false}
-peers:
-  enabled: true
-  tls: {existingSecret: raa-peers}
-  handleKey: {existingSecret: raa-handles}
-  drainTimeout: $drain_timeout
-  drainIdle: $drain_idle
-EOT
+peer_values
 upgrade
 wait_for_old_pods
 first=$(pods name)
@@ -285,5 +161,12 @@ wait_for_line "$work/$left.log" "not draining any longer: ending 1 sessions"
 k rollout status deploy/passless-raa --timeout=2m >/dev/null
 [ "$(k get pods -l "$selector" -o name | wc -l)" = 1 ]
 k get deploy passless-raa -o jsonpath='{.spec.strategy.type}{"\n"}'
+
+say "the same signal to a pod that Kubernetes is not stopping only starts its container again"
+left=$(pods name)
+k exec "$left" -c raa -- sh -c 'kill -INT 1'
+k wait --for=jsonpath='{.status.containerStatuses[0].restartCount}'=1 "pod/$left" --timeout=60s >/dev/null
+k wait --for=condition=Ready "pod/$left" --timeout=60s >/dev/null
+[ "$(pods name)" = "$left" ]
 
 say "PASS in $SECONDS s"
