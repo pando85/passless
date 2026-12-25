@@ -175,3 +175,22 @@ tests:
       gateway.allowPrivate: [10.20.0.0/16, wiki.corp.example]
     asserts:
       - matchRegex: {path: 'data["gateway.toml"]', pattern: 'allow_private = \["10.20.0.0/16","wiki.corp.example"\]'}
+  - it: Lets the users send passkeys only when asked to
+    values: [values/all.yaml]
+    set: {sync.enabled: false}
+    asserts:
+      - notMatchRegex: {path: 'data["gateway.toml"]', pattern: 'sync'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: 'sync'}
+  - it: Lets the users of the identity provider send passkeys, through a login of its own in Vault
+    values: [values/all.yaml]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\n\n\[sync\]\nissuer = "https://idp.example/oauth2/openid/passless-sync"\naudiences = \["passless-sync"\]\nrequired_scopes = \["passless_sync"\]\nusers_of = "kanidm"\n?$'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\n\n\[agents.vault.sync\]\nrole = "passless-sync"\nauth_mount = "jwt-sync"\n\n'}
+  - it: Lets them send passkeys to the volume, with the same issuer
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync], jwksUrl: "https://idp.example/keys"}
+      users: [{name: alice, subject: a}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: 'jwks_url = "https://idp.example/keys"\nusers_of = "idp"'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: 'sync'}

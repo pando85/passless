@@ -173,6 +173,28 @@ tests:
       vault: {enabled: true, address: "https://vault.example"}
       users: [{name: alice, subject: a}, {name: bob}]
     asserts: [{failedTemplate: {errorPattern: "bob. needs a subject"}}]
+  - it: Needs an identity provider for the sync
+    set: {sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync]}}
+    asserts: [{failedTemplate: {errorPattern: "sync.enabled needs oidc.enabled"}}]
+  - it: Needs a user of the sync's own store
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {a: b}, shared: true}]}
+      sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync]}
+    asserts: [{failedTemplate: {errorPattern: "sync.enabled needs users with a subject"}}]
+  - it: Refuses the sync into a password store
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync]}
+      pass: {enabled: true, gitUrl: "git@git.example:me/store.git", existingSecret: store}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "cannot be used with pass.enabled"}}]
+  - it: Refuses the role of the agents for the sync
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      sync: {enabled: true, issuer: "https://idp.example", audiences: [passless-sync]}
+      vault: {enabled: true, address: "https://vault.example", sync: {role: passless}}
+      users: [{name: alice, subject: a}]
+    asserts: [{failedTemplate: {errorPattern: "needs a role of its own"}}]
   - it: Refuses Vault over plain HTTP
     set: {vault.address: "http://vault.example"}
     asserts: [{failedTemplate: {errorPattern: "vault"}}]

@@ -4,10 +4,19 @@ Passless RAA {{ include "passless-raa.version" . }} is installed as {{ $name }} 
 MCP endpoint inside the cluster:
   http://{{ $name }}.{{ .Release.Namespace }}:{{ .Values.service.port }}/mcp
 {{- range .Values.ingress.hosts }}
-{{- if $.Values.ingress.enabled }}
+{{- $host := .host }}
+{{- $toAgents := false }}
+{{- range .paths }}{{ if not (hasPrefix "/sync/" .path) }}{{ $toAgents = true }}{{ end }}{{ end }}
+{{- if and $.Values.ingress.enabled $toAgents }}
 Outside:
-  https://{{ .host }}/mcp
+  https://{{ $host }}/mcp
 {{- end }}
+{{- end }}
+{{- if .Values.sync.enabled }}
+
+Users send their passkeys to /sync/v1, which they must reach over HTTPS. For their first login, give them the
+fingerprint of the server's key:
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ $name }} -- passless agent-admin --output plain sync key
 {{- end }}
 {{- if not .Values.existingConfigMap }}
 {{- range .Values.users }}
@@ -21,6 +30,9 @@ Outside:
 {{- if not (concat $.Values.rules (.rules | default list)) }}
 
 {{ .name }} has no rules: its agents sign in at every site where it has a passkey, and create none.
+{{- if and $.Values.sync.enabled .subject }} That includes
+every passkey that the user sends. Write `rules` before they do.
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

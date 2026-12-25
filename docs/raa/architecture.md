@@ -11,6 +11,7 @@ To set RAA up, start with the [overview of the guides](README.md). RAA is **expe
 - [A login, and the way of the token](#a-login-and-the-way-of-the-token)
 - [Logins without an MCP gateway](#logins-without-an-mcp-gateway)
 - [Unlocking the passkeys in Vault](#unlocking-the-passkeys-in-vault)
+- [Passkeys that users send](#passkeys-that-users-send)
 - [A sign-in with a passkey](#a-sign-in-with-a-passkey)
 - [Reading a signed-in page with Firecrawl](#reading-a-signed-in-page-with-firecrawl)
 - [The end of a session](#the-end-of-a-session)
@@ -28,6 +29,7 @@ browsers are processes of one container, and that container is the trust boundar
 %%{init: {"flowchart": {"rankSpacing": 35, "nodeSpacing": 40}}}%%
 flowchart TB
     agent["Agent"]
+    pc["User's own passless"]
     front["MCP gateway or TLS proxy"]
     subgraph raa["RAA container"]
         gw["raa-gateway :8080"]
@@ -42,6 +44,7 @@ flowchart TB
 
     agent -->|"HTTPS, token"| front
     agent -.->|"login"| idp
+    pc -.->|"HTTPS, sealed passkeys"| front
     front -->|"HTTP, token"| gw
     idp -.->|"public keys, HTTPS"| gw
     gw -->|"stdio"| mcp
@@ -57,6 +60,7 @@ flowchart TB
 | Part | What it does | What it can do if it is taken over |
 | --- | --- | --- |
 | **Agent**, an MCP client | Calls browser tools: open, click, type, read | What its user's rules allow: sign in there, and do anything at the sites it is signed in to. So can whoever steals its token |
+| **The user's own passless** (optional) | Sends copies of the user's passkeys to the daemon: [sync](sync.md) | It has the user's passkeys anyway. At the server, only this user's store: add passkeys, and delete those that it sent |
 | **Identity provider** (optional) | Logs users in and signs access tokens | Be any user, and use the passkeys of all of them where the rules allow it |
 | **MCP gateway** (optional), such as agentgateway | Handles the OAuth login of MCP clients, and forwards the user's token | Act as every user whose token passes through, until that token expires. Read and change all that their agents type and see. It cannot make up a user, as raa-gateway checks the token again |
 | **TLS proxy**, such as Caddy or an ingress | Terminates HTTPS, if there is no MCP gateway | The same. Static tokens do not expire. With these it also says which address a client has |
@@ -82,6 +86,7 @@ container. [What that exposes](security.md#what-the-shared-user-exposes) is the 
 | --- | --- | --- | --- |
 | 443, and 80 for the redirect | TLS proxy or MCP gateway | Agents | HTTPS |
 | 8080: `/mcp`, `/healthz`, `/readyz`, and with `resource` the [OAuth metadata](#logins-without-an-mcp-gateway) | raa-gateway | The proxy or MCP gateway, agents in the same cluster, health checks | Plain HTTP. `/mcp` needs a token, the others do not |
+| 8080: `/sync/v1` (off by default) | raa-gateway | Users' own passless, through a proxy that lets only this path in | Plain HTTP behind the proxy. Needs a token of its own, and the passkeys are sealed: [sync](sync.md) |
 | 9090: `/metrics` (off by default) | raa-gateway | Prometheus | Plain HTTP without a token: [never publish it](metrics.md) |
 | 8443: `/peer/v1/mcp` (off by default) | raa-gateway | [Other gateways](#several-gateways) | TLS 1.3 with certificates on both sides |
 | Random, on 127.0.0.1 | Chromium's DevTools | The MCP browser server | Only inside the container, [closed to web pages](security.md#the-browsers-own-endpoints) |
@@ -228,8 +233,47 @@ sequenceDiagram
   token has a key and nothing to open with it. Somebody who controls the running container has both for the users who
   are active.
 
-The policy and the role in Vault, timings and rotation: [Vault](vault.md). With the other backends the passkeys are on the
+How a user's passkeys get there: [below](#passkeys-that-users-send). The policy and the role in Vault, timings and rotation:
+[Vault](vault.md). With the other backends the passkeys are on the
 container's volume, and nothing has to be unlocked.
+
+## Passkeys that users send
+
+With the [sync](sync.md), the passless on a user's own computer sends copies of their passkeys, for their agents to sign in with.
+It is off by default. Look at the two locks on a passkey: the computer seals it for the daemon, and the daemon
+encrypts it again for the store. raa-gateway checks who sends it, and does not open it.
+
+```mermaid
+sequenceDiagram
+    participant P as User's own passless
+    participant I as Identity provider
+    participant X as Proxy, only /sync/v1
+    participant G as raa-gateway
+    participant D as passless daemon
+    participant V as Vault
+
+    P->>I: refresh token
+    I-->>P: access token with the scope of the sync
+    P->>P: seal the passkey for the daemon's key
+    P->>X: PUT /sync/v1/passkeys/ID
+    X->>G: the same, plain HTTP
+    G->>G: check the token → user → profile, theirs alone
+    G->>D: token, sealed passkey
+    D->>D: open the seal, check the passkey
+    D->>D: encrypt it with the server's key
+    D->>V: login with the same token, then write
+    V-->>D: stored
+    D-->>P: created
+```
+
+- **One way.** The server lists IDs and sites. It never returns a passkey, and there is no MCP tool for any of this.
+- **Its own login in Vault.** The user's store is opened for this one request, and stays closed for agents if it was closed.
+- **Nobody waits for it.** If a part does not answer, the computer keeps a note of what changed and tries again. The user's own
+  sign-ins and the agents go on.
+- **With a `local` store** the last three steps are a file on the volume instead.
+
+What is sent and deleted when: [the user's page](sync.md#what-is-sent-and-when). How to turn it on:
+[the operator's page](sync-server.md).
 
 ## A sign-in with a passkey
 
@@ -397,6 +441,9 @@ sequenceDiagram
 - **What all of them need:** the same configuration, a key for the session IDs (`RAA_GATEWAY_HANDLE_KEY`), a certificate from
   a CA of their own, and passkeys in one place. This is meant for OIDC users with Vault.
 
+- **A request of the [sync](sync.md)** is answered by the gateway that gets it, and never sent on: the store is the same for all of
+  them. Port 8443 does not serve it.
+
 **Not there yet:**
 
 - **Draining.** A gateway that stops gives open requests 10 seconds, and then
@@ -419,6 +466,8 @@ host or the cluster can read all that the container can.
 | Passkeys, `pass` | A git clone on the volume, and its remote | GPG, for the recipients in `.gpg-id` | The owners of these GPG keys. **The container's own key is on the same volume**, see the next row |
 | GPG key and SSH deploy key, `pass` | The same volume, `/data/gnupg` and `/data/ssh` | The GPG key with its passphrase, if you gave it one. The SSH key not | Whoever has the volume or its backup: without a passphrase on the GPG key, they can open the passkeys |
 | Passkeys, Vault | One secret for each, `<prefix>/<user>/<site>:<credential ID>` | As with `local`, before they are sent | The daemon while the user's store is open. Vault's operators see users and sites |
+| Passkeys on their way from a [user's computer](sync.md#what-is-encrypted-where) | In each request | Sealed for the daemon with HPKE, inside TLS up to the proxy | The daemon. Whoever has the encryption key and a recording of the requests |
+| Login of the sync | The user's computer, `~/.local/state/passless/sync/` | Not. Mode 0600 | The user's programs |
 | Encryption key | The container's environment, from a Secret or `.env` | Not | The daemon, and the container's user |
 | Private key of a passkey, opened | The daemon's memory, for one signature | Not. Kept out of swap and core dumps where the system allows it | The daemon |
 | Access tokens | In each request, and in memory while they are used | TLS up to the proxy, then plain HTTP to port 8080 | The proxy, the MCP gateway, raa-gateway. For users with Vault also the daemon and Vault |
@@ -467,15 +516,17 @@ flowchart TB
 ### Several users in Kubernetes
 
 The [Helm chart](../../charts/passless-raa/README.md) runs this. Look at the only way in: agents reach the MCP gateway, and
-nothing else reaches the pod.
+nothing else reaches the pod. The dashed way in is for the sync, if you turn it on.
 
 ```mermaid
 %%{init: {"flowchart": {"rankSpacing": 35, "nodeSpacing": 40}}}%%
 flowchart TB
     agents["Agents of several users"]
+    pcs["Users' computers"]
     idp["Identity provider"]
     subgraph cluster["Kubernetes cluster"]
         mcpgw["MCP gateway"]
+        ing["Ingress, only for the sync"]
         prom["Prometheus"]
         pod["RAA pod, Service :8080"]
         vault[("Vault")]
@@ -485,6 +536,8 @@ flowchart TB
     agents -->|"HTTPS"| mcpgw
     agents -->|"login"| idp
     mcpgw -->|"HTTP /mcp"| pod
+    pcs -.->|"HTTPS"| ing
+    ing -.->|"HTTP /sync/v1"| pod
     prom -.->|":9090 /metrics"| pod
     idp -->|"public keys"| pod
     pod -->|"HTTPS, user's token"| vault
@@ -497,6 +550,8 @@ flowchart TB
   turn one on, and behind an MCP gateway you need neither.
 - **Turn on `networkPolicy`.** `from` lets only the MCP gateway in, `metricsFrom` only Prometheus. Going out, the policy keeps
   the browser away from private networks, so allow Vault, and a provider inside the cluster, in `extraEgress`.
+- **With the [sync](sync-server.md)**, users' computers come through an ingress that knows only `/sync/v1`, beside the MCP gateway.
+  Add it to `networkPolicy.from`.
 - **Write rules.** A user without any may sign in at every site where they have a passkey
   ([above](#a-sign-in-with-a-passkey)). That is the chart's default. Restrict it if a store also holds passkeys that are not
   for agents.
@@ -517,7 +572,8 @@ flowchart TB
    (`networkPolicy.from`).
 5. **Test with this one user:** `helm test`, connect a client ([clients](clients.md)), register a passkey at a site whose rule
    has `register: allow`, sign in again in a new session, and find both in the [audit](security.md#the-audit-trail).
-6. **Add the others,** and turn on [metrics](metrics.md) and the collection of the audit.
+6. **Optional:** let users [send their own passkeys](sync-server.md), instead of registering new ones for agents.
+7. **Add the others,** and turn on [metrics](metrics.md) and the collection of the audit.
 
 ## What an agent can and cannot get at
 

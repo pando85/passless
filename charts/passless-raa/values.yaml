@@ -113,6 +113,19 @@ workloadIdentity: []
 #         /kubernetes.io/namespace: agents
 #       shared: true
 
+## Let the users of `oidc` send passkeys from their own computers, with their own passless. They need a second client at
+## the identity provider, whose tokens agents never get, and the route has to pass /sync/v1 on (see `ingress`). Only for
+## `users` with a subject, and not with `pass.enabled`. Write `rules` first: without any, agents sign in at every site sent.
+## Ref: https://github.com/pando85/passless/blob/master/docs/raa/sync-server.md
+sync:
+  enabled: false
+  ## That client's issuer, which can be the one of `oidc`. Both must give a user the same `sub`.
+  issuer: ""
+  audiences: []
+  requiredScopes: [passless_sync]
+  ## Found through discovery when empty
+  jwksUrl: ""
+
 ## Keep each user's passkeys in HashiCorp Vault instead of on the volume. Needs `oidc.enabled`.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/vault.md
 vault:
@@ -126,6 +139,11 @@ vault:
   userClaim: sub
   ## Vault Enterprise namespace
   namespace: ""
+  ## The login of `sync.enabled`: a role that takes only its tokens. A client with an issuer of its own, as at Kanidm,
+  ## also needs its own mount; empty: `authMount`.
+  sync:
+    role: passless-sync
+    authMount: ""
 
 ## Use the passkeys of your password store (https://www.passwordstore.org), over git. For one user.
 ## Ref: https://github.com/pando85/passless/blob/master/docs/raa/deploy.md
@@ -303,7 +321,7 @@ ingress:
   hosts: []
   # - host: raa.example.com
   #   paths:
-  #     - path: /
+  #     - path: /            # only /sync/v1 for `sync`, if agents come through an MCP gateway
   #       pathType: Prefix
   tls: []
   # - secretName: raa-tls

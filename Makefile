@@ -149,7 +149,7 @@ publish:	## publish the crates that crates.io does not have at this version yet
 # Installation targets
 .PHONY: install-binary
 install-binary:	## install passless binary to ~/.cargo/bin
-	cargo install --path cmd/passless --features agent
+	cargo install --path cmd/passless --features agent,sync
 
 .PHONY: install
 install: install-binary install-sysusers install-udev install-systemd install-modules	## install everything (binary, sysusers, udev, systemd)

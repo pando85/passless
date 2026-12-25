@@ -113,6 +113,34 @@ caBundle:
   configMap: kube-root-ca.crt                  # the CA of the cluster's API
 ```
 
+## Passkeys that users send from their computers
+
+With `sync`, the passless of each user in `oidc.users` can send copies of their passkeys. It needs a second client at the
+identity provider, a role for it in Vault, and a public route to `/sync/v1` alone. What each part is for, and the settings
+of Vault and of the providers: [the operator's guide](https://github.com/pando85/passless/blob/master/docs/raa/sync-server.md).
+
+```yaml
+sync:
+  enabled: true
+  issuer: https://idp.example/oauth2/openid/passless-sync
+  audiences: [passless-sync]
+vault:
+  sync:
+    role: passless-sync
+    authMount: jwt-sync        # only if it has a login of its own in Vault
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: raa.example.com
+      paths: [{path: /sync/v1, pathType: Prefix}]
+networkPolicy:
+  enabled: true
+  from:                        # the MCP gateway, and the ingress controller
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: agentgateway-system}}
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
+```
+
 ## Reading signed-in pages with Firecrawl
 
 `firecrawl.url` and `firecrawl.sites` add a tool that returns pages behind a login as Markdown, read by a

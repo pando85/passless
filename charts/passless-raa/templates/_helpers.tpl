@@ -212,6 +212,17 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- if and $v.vault.enabled (or (not $v.oidc.enabled) (not $v.vault.address)) -}}
 {{- fail "vault.enabled needs vault.address and oidc.enabled: a user's access token opens their store" -}}
 {{- end -}}
+{{- if $v.sync.enabled -}}
+{{- if or (not $v.oidc.enabled) (not $v.sync.issuer) (not $v.sync.audiences) (not $v.sync.requiredScopes) -}}
+{{- fail "sync.enabled needs oidc.enabled, sync.issuer, sync.audiences and sync.requiredScopes" -}}
+{{- end -}}
+{{- if $v.pass.enabled -}}
+{{- fail "sync.enabled cannot be used with pass.enabled: git already brings the passkeys of a password store" -}}
+{{- end -}}
+{{- if and $v.vault.enabled (eq $v.vault.sync.role $v.vault.role) (eq ($v.vault.sync.authMount | default $v.vault.authMount) $v.vault.authMount) -}}
+{{- fail "vault.sync.role is vault.role: the sync needs a role of its own, which refuses the tokens of agents" -}}
+{{- end -}}
+{{- end -}}
 {{- if and $v.firecrawl.enabled (or (not $v.firecrawl.url) (not $v.firecrawl.sites)) -}}
 {{- fail "firecrawl.enabled needs firecrawl.url and firecrawl.sites" -}}
 {{- end -}}
@@ -235,6 +246,9 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- else if $v.vault.enabled -}}
 {{- fail (printf "users: %q needs a subject: with vault.enabled, their access token opens their store" .name) -}}
 {{- end -}}
+{{- end -}}
+{{- if and $v.sync.enabled (not $subjects) -}}
+{{- fail "sync.enabled needs users with a subject: others have no store of their own" -}}
 {{- end -}}
 {{- if and $v.oidc.enabled (not $subjects) (not $v.oidc.rules) -}}
 {{- fail "oidc.enabled needs users with a subject, or oidc.rules" -}}
@@ -289,6 +303,14 @@ prefix = {{ toJson $v.vault.prefix }}
 user_claim = {{ toJson $v.vault.userClaim }}
 {{- with $v.vault.namespace }}
 namespace = {{ toJson . }}
+{{- end }}
+{{- if $v.sync.enabled }}
+
+[agents.vault.sync]
+role = {{ toJson $v.vault.sync.role }}
+{{- with $v.vault.sync.authMount }}
+auth_mount = {{ toJson . }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if $v.firecrawl.enabled }}
@@ -399,6 +421,17 @@ subject = {{ toJson . }}
 blocked = true
 {{- end }}
 {{- include "passless-raa.claimRulesConfig" $v.oidc.rules }}
+{{- end }}
+{{- if $v.sync.enabled }}
+
+[sync]
+issuer = {{ toJson $v.sync.issuer }}
+audiences = {{ toJson $v.sync.audiences }}
+required_scopes = {{ toJson $v.sync.requiredScopes }}
+{{- with $v.sync.jwksUrl }}
+jwks_url = {{ toJson . }}
+{{- end }}
+users_of = {{ toJson $v.oidc.name }}
 {{- end }}
 {{- with $v.gateway.extraConfig }}
 

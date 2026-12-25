@@ -17,7 +17,7 @@ const { accessToken, refresh, serverMetadata } = require('./kanidm');
 const { MCP_URL, RP_ORIGIN } = process.env;
 const RAA_URL = process.env.RAA_URL || MCP_URL;
 const USERS = JSON.parse(process.env.USERS);
-const REGISTER = process.env.DRIVE_STEPS.includes('register');
+const REGISTER = (process.env.DRIVE_STEPS || '').includes('register');
 
 const log = (...args) => console.log('[drive]', ...args);
 function check(condition, message) {
@@ -76,6 +76,8 @@ class Agent {
     await this.request({ method: 'notifications/initialized' });
     await this.call('browser_navigate', { url: `${RP_ORIGIN}/login` });
   }
+
+  end() { return this.token().then(token => send(token, null, this.session)); }
 
   /** Press a button of the RP's page for `username`; returns the page's status line. */
   async press(button, username) {
@@ -147,13 +149,17 @@ async function main() {
     check((await send(unscoped, INITIALIZE, undefined, RAA_URL)).status === 403, 'raa-gateway itself refuses it too (403)');
   }
   for (const agent of agents) {
-    const ended = await send(await agent.token(), null, agent.session);
+    const ended = await agent.end();
     check(ended.ok, `${agent.name} ends the session (${ended.status})`);
   }
   log('PASS');
 }
 
-main().catch(err => {
-  console.error(`[drive] FAIL: ${err.stack || err}`);
-  process.exit(1);
-});
+module.exports = { Agent };
+
+if (require.main === module) {
+  main().catch(err => {
+    console.error(`[drive] FAIL: ${err.stack || err}`);
+    process.exit(1);
+  });
+}
