@@ -919,6 +919,7 @@ mod tests {
         Tools {
             access: Some(tool),
             scrape: None,
+            snapshots: None,
         }
     }
 
@@ -958,6 +959,7 @@ mod tests {
         let scraping = Relay::new(Tools {
             access: None,
             scrape: Some(Arc::new(FakeScrape)),
+            snapshots: None,
         });
         assert_eq!(names(&scraping), ["own", SCRAPE_TOOL_NAME]);
         assert_eq!(
@@ -1168,6 +1170,38 @@ mod tests {
         let (error, is_error) = text_of(&broken.answer(&json!(3), &json!({ "rp_id": "a.b" })));
         assert!(is_error);
         assert_eq!(error["message"], "the holder link is broken");
+    }
+
+    #[test]
+    fn a_link_to_a_snapshot_becomes_its_content() {
+        struct OneSnapshot;
+        impl Snapshots for OneSnapshot {
+            fn read(&self, stamp: &str) -> Option<String> {
+                (stamp == "1Z").then(|| "- button".to_string())
+            }
+        }
+        let relay = Relay::new(Tools {
+            snapshots: Some(Arc::new(OneSnapshot)),
+            ..Tools::default()
+        });
+        let line = |text: &str| {
+            let content = json!([{ "type": "text", "text": text }]);
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": content } }).to_string()
+        };
+        let link =
+            |stamp: &str| format!("### Snapshot\n- [Snapshot](.playwright-mcp/page-{stamp}.yml)");
+        let amended = relay.amend_server_line(line(&link("1Z")).as_bytes());
+        let amended: Value = serde_json::from_slice(&amended.unwrap()).unwrap();
+        let expected = line("### Snapshot\n```yaml\n- button\n```");
+        assert_eq!(amended, serde_json::from_str::<Value>(&expected).unwrap());
+        // One that is not there stays a link.
+        let missing = line(&link("2Z"));
+        let same = relay.amend_server_line(missing.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&same).unwrap(),
+            serde_json::from_str::<Value>(&missing).unwrap()
+        );
+        assert_eq!(relay.amend_server_line(line("no link").as_bytes()), None);
     }
 
     #[test]

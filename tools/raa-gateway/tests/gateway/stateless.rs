@@ -733,3 +733,18 @@ async fn a_browser_that_does_not_start_is_told_and_takes_no_place() {
     gateway.open(alice).await.unwrap();
     gateway.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_free_slot_the_gateway_is_full() {
+    let gateway = Gateway::start(Options::default()).await;
+    let alice = &gateway.alice;
+    let full = gateway.dir.path().join("fake-passless.no-slot");
+    std::fs::write(&full, "").unwrap();
+    let error = gateway.open(alice).await.unwrap_err();
+    assert!(error.contains("The gateway is busy"), "{error}");
+    let refused = gateway.post(Some(alice), None, &initialize(1)).await;
+    assert_eq!(refused.status, 503, "{}", refused.text());
+    std::fs::remove_file(&full).unwrap();
+    gateway.open(alice).await.unwrap();
+    gateway.stop().await;
+}

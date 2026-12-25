@@ -296,7 +296,7 @@ fn write_fake_wrapper(dir: &Path) -> PathBuf {
     write_script(
         &script,
         &format!(
-            "#!/bin/sh\n{FAKE_SYNC}[ ! -e \"$0.slow-start\" ] || sleep 1\n[ ! -e \"$0.mute\" ] || {{ head -n 1 >/dev/null; exec sleep 60; }}\n[ ! -e \"$0.no-start\" ] || {{ read -r _; echo '{NOT_STARTED}'; exec sleep 60; }}\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
+            "#!/bin/sh\n{FAKE_SYNC}[ ! -e \"$0.slow-start\" ] || sleep 1\n[ ! -e \"$0.mute\" ] || {{ head -n 1 >/dev/null; exec sleep 60; }}\n[ ! -e \"$0.no-start\" ] || {{ read -r _; echo '{NOT_STARTED}'; exec sleep 60; }}\n[ ! -e \"$0.no-slot\" ] || {{ read -r _; exit 75; }}\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
              --exact --nocapture --quiet --test-threads=1\n",
             exe.display()
         ),
