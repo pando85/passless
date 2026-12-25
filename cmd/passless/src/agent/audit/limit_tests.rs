@@ -451,6 +451,37 @@ fn a_change_in_the_newest_file_is_noticed() {
 }
 
 #[test]
+fn a_log_that_ends_before_its_anchor_is_refused() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("audit");
+    let gate = open(&dir, None).unwrap();
+    gate.record(start_event()).unwrap();
+    let path = dir.join(segment_name(0));
+    let shorter = fs::metadata(&path).unwrap().len();
+    gate.record(start_event()).unwrap();
+    drop(gate);
+    // Whole records are gone, so that nothing is left of them in the file.
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(shorter).unwrap();
+    let error = open(&dir, None).err().unwrap();
+    assert!(matches!(error, AuditError::AnchorViolation(_)), "{error}");
+}
+
+#[test]
+fn a_log_with_another_last_record_than_its_anchor_is_refused() {
+    let temp = TempDir::new().unwrap();
+    let [dir, other] = ["audit", "other"].map(|name| temp.path().join(name));
+    for (dir, profile) in [(&dir, "somebody"), (&other, "stranger")] {
+        let gate = open(dir, None).unwrap();
+        gate.record(profile_event(profile)).unwrap();
+    }
+    // A whole log that verifies, but not the one that the anchor is about.
+    fs::copy(other.join(segment_name(0)), dir.join(segment_name(0))).unwrap();
+    let error = open(&dir, None).err().unwrap();
+    assert!(matches!(error, AuditError::AnchorViolation(_)), "{error}");
+}
+
+#[test]
 fn a_file_without_a_whole_header_does_not_stop_the_next_start() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path().join("audit");

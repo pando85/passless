@@ -914,9 +914,10 @@ impl AuditGate {
     //     crash-forward recovery.  We truncate the file to the last valid
     //     offset, fsync, then durably append a `daemon.recover` event.
     //
-    //   * **Anchor attests into the truncated region** (anchor.sequence is
-    //     beyond the last valid record): this means the anchor was written
-    //     for data that is no longer intact.  We **fail closed** with an
+    //   * **Anchor attests a later record, or another one** (anchor.sequence
+    //     is beyond the last valid record, or its hash is not that record's):
+    //     the anchor was written for data that is no longer intact, whether
+    //     or not a partial record is left of it.  We **fail closed** with an
     //     `AnchorViolation`.
     //
     //   * **Anchor behind valid chain** (anchor.sequence < last_seq): the
@@ -976,13 +977,15 @@ impl AuditGate {
                     "anchor points to deleted segment".into(),
                 ));
             }
-            if has_tail_garbage
-                && anchor_state.segment_index == idx
-                && anchor_state.sequence > last_seq
-            {
+            if anchor_state.sequence > last_seq {
                 return Err(AuditError::AnchorViolation(format!(
-                    "anchor attests into truncated region: anchor seq {} > last valid seq {}",
+                    "the anchor attests record {}, but the last valid one is {}",
                     anchor_state.sequence, last_seq
+                )));
+            }
+            if anchor_state.sequence == last_seq && anchor_state.hash != next_hash {
+                return Err(AuditError::AnchorViolation(format!(
+                    "the anchor attests another record {last_seq}"
                 )));
             }
         }
