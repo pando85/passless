@@ -7055,6 +7055,21 @@ mod tests {
     }
 
     #[test]
+    fn no_relay_would_start_for_an_expired_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = test_clock();
+        let mut mgr = BrowserProcessManager::new(clock.clone());
+        let config = test_config(dir.path());
+        let lease_id = mgr.launch_pending(&config, test_profile_id()).unwrap();
+        let _browser_ends = mgr.set_silent_cdp(&lease_id);
+        assert!(mgr.would_start_relay(&lease_id).unwrap());
+        // Nobody has closed it yet.
+        clock.advance(Duration::from_secs(24 * 3600));
+        assert!(mgr.leases.contains_key(&lease_id));
+        assert!(!mgr.would_start_relay(&lease_id).unwrap());
+    }
+
+    #[test]
     fn the_relay_detaches_sessions_that_browser_control_had_not_read_yet() {
         let dir = tempfile::tempdir().unwrap();
         let mut mgr = BrowserProcessManager::new(test_clock());
