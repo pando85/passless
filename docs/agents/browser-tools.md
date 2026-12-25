@@ -360,14 +360,20 @@ daemon serves the browser to them through a relay on a loopback port, with a sec
   needs `browser_scope = "session"` (the default).
 - While an MCP server drives the browser, `browser-control` is refused.
 - What the filter refuses, such as the Passless extension or `chrome:` pages, fails in the MCP server
-  with an error and is audited. That includes `newCDPSession` in code for Playwright MCP's
-  `browser_run_code_unsafe`, because the filter allows no second session with the browser itself.
+  with an error and is audited (the first 64 of a browser). That includes `newCDPSession` in code for
+  Playwright MCP's `browser_run_code_unsafe`, because the filter allows no second session with the browser
+  itself.
+- The commands that the filter lets through are not recorded one by one, unlike those of `browser-control`.
 - One answer may have at most 64 MiB, which bounds a screenshot, a PDF or a trace. One request may
   have at most 16 MiB, which bounds a file that Playwright uploads to about 12 MB.
 - A browser context that the MCP server creates is closed when it disconnects.
 - `passless_scrape` reads the cookies through the daemon, with the site list of the daemon's
   configuration and at most about 15 KiB of cookies for a page. Each time is an audit record
   (`browser_cookies.read`, with the site and never a cookie).
+
+To keep the MCP servers away from a profile, set `browser_scope = "profile"` and leave
+`browser_cdp_expose` on `pipe`: the daemon refuses them, and agents use `browser-control`. All sessions of
+the profile then share one browser, with its sign-ins.
 
 Other tools (the Playwright library, browser-use) cannot attach. Inside a principal session
 `passless agent browser` starts the session's browser, waits for interception with `--wait`, and
