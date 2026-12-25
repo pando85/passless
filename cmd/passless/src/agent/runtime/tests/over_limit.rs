@@ -7,6 +7,8 @@ use super::super::super::profile_size::OVER_LIMIT;
 use super::session_end::{in_own_process, own_process, sleeping_session, start_runtime};
 use super::*;
 
+use passless_core::agent::config::FirecrawlConfig;
+
 use std::os::fd::OwnedFd;
 
 use serde_json::json;
@@ -161,6 +163,18 @@ fn a_relayed_browser_over_its_limit_is_ended_alone_and_its_agent_is_told() {
     // The agent is told once; then it may have a new browser. Its session goes on.
     assert_eq!(full.status(&runtime, &profile), "profile_over_limit");
     let profile_runtime = &runtime.profiles[&profile];
+    runtime.agent_config.write().unwrap().firecrawl = Some(FirecrawlConfig {
+        url: "http://127.0.0.1:3002".to_string(),
+        sites: vec!["rp.test".to_string()],
+        timeout: 60,
+    });
+    let read_cookies = || {
+        let url = "https://rp.test/";
+        let answer = runtime.handle_browser_cookies(&full.session, None, url, profile_runtime);
+        answer.unwrap_err().message
+    };
+    let told = read_cookies();
+    assert!(told.contains(OVER_LIMIT), "{told}");
     let told = runtime.handle_ensure_browser(
         &profile,
         &full.session,
@@ -175,6 +189,8 @@ fn a_relayed_browser_over_its_limit_is_ended_alone_and_its_agent_is_told() {
     let told = told.unwrap_err();
     assert!(told.message.contains(OVER_LIMIT), "{told:?}");
     assert_eq!(full.status(&runtime, &profile), "no_browser");
+    let told = read_cookies();
+    assert!(told.contains("has no browser"), "{told}");
     assert!(runs(full.process));
 
     // The other session of the profile keeps its browser, its relay and its client.
