@@ -1299,9 +1299,9 @@ impl Link for HolderLink {
 }
 
 /// Whether a holder's hello (protocol, uid, gid) is one this wrapper can use: its own protocol,
-/// and `own`, the wrapper's Unix user, if the MCP server runs as the wrapper's child. A holder of another protocol (passless was upgraded under a
-/// running MCP server, in either direction) is refused for good: restarting the MCP server is the
-/// fix.
+/// and `own`, the wrapper's Unix user, if the MCP server runs as the wrapper's child. A holder of
+/// another protocol (passless was upgraded under a running MCP server, in either direction) is
+/// refused for good: restarting the MCP server is the fix.
 fn check_hello(
     (protocol, uid, gid): (u32, u32, u32),
     own: Option<(u32, u32)>,
