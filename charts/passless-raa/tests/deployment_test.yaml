@@ -91,6 +91,20 @@ tests:
     asserts:
       - contains: {path: spec.template.spec.volumes, content: {name: data, persistentVolumeClaim: {claimName: old}}}
       - contains: {path: spec.template.spec.volumes, content: {name: config, configMap: {name: mine}}}
+  - it: Has room for the profiles of all browsers, in memory
+    template: templates/deployment.yaml
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: run, emptyDir: {medium: Memory, sizeLimit: 1024Mi}}}
+  - it: Has more room for more browsers, also without the value, as after an upgrade with old ones
+    template: templates/deployment.yaml
+    set: {runSize: null, gateway.maxSessions: 20}
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: run, emptyDir: {medium: Memory, sizeLimit: 2560Mi}}}
+  - it: Takes another size for the profiles
+    template: templates/deployment.yaml
+    set: {runSize: 2Gi}
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: run, emptyDir: {medium: Memory, sizeLimit: 2Gi}}}
   - it: Asks a lost DNS question again soon, and full names of services at once
     template: templates/deployment.yaml
     asserts:
