@@ -1,19 +1,24 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::Instant;
 
 use nix::dir::Dir;
 use nix::fcntl::{Flock, FlockArg, OFlag, renameat};
 use nix::sys::stat::{Mode, SFlag};
-use nix::unistd::dup;
+use nix::unistd::{UnlinkatFlags, dup, unlinkat};
 use sha2::{Digest, Sha256};
 
-use super::audit_events::{AuditEvent, DaemonRecoverBuilder, RecoveryReason};
+use super::audit_events::{
+    AuditDeleteMeta, AuditDeleteReason, AuditEvent, DaemonRecoverBuilder, ProfileRecords,
+    RecoveryReason,
+};
 use super::audit_lines;
 
 use passless_core::audit_stdout::{AuditStdout, ChainPosition, FLUSH_TIMEOUT};
@@ -38,6 +43,20 @@ use passless_core::metrics::Metrics;
 //     modification that does not also rewrite every downstream hash.
 //   * The domain prefixes (`passless/audit/record/v1`, etc.) prevent
 //     cross-context hash reuse between headers, records, and anchors.
+//
+// # Deleting old records
+//
+// With a limit (`agents.audit_max_mib`) the oldest file goes when the log would grow over it, or
+// when the disk is full.  First an `audit.delete` record is written like any other: it says which
+// records go, of which profiles and from when, and has the hash of the last of them.  Only once that
+// record is durable is the file deleted.  So:
+//
+//   * A log that does not begin with file 0 is accepted only if one of its records says that the
+//     file before its first one was deleted, and the hashes fit.  The record about the newest deleted
+//     file is always there: it is in a younger file, and the oldest goes first.
+//   * A crash between the record and the deletion leaves a file that the log says is deleted.  The
+//     next start deletes it.
+//   * At least one file besides the current one always stays.
 
 const AUDIT_DIR_MODE: u32 = 0o700;
 const AUDIT_FILE_MODE: u32 = 0o600;
@@ -51,6 +70,11 @@ const FRAME_OVERHEAD: usize = 8 + 8 + 8 + 4 + 32 + 32;
 const MAX_PAYLOAD_SIZE: u32 = 64 * 1024;
 const MAX_FRAME_SIZE: u64 = FRAME_OVERHEAD as u64 + MAX_PAYLOAD_SIZE as u64;
 const DEFAULT_MAX_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
+/// A log with a limit has at least this many files, so that little goes at a time.
+const FILES_IN_LIMIT: u64 = 8;
+/// Space that is given up on a full disk to write the record about the file that is deleted next.
+const RESERVE_FILE: &str = "audit.reserve";
+const MAX_RESERVE_SIZE: u64 = 256 * 1024;
 const HASH_DOMAIN: &str = "passless/audit/record/v1";
 const HEADER_DOMAIN: &str = "passless/audit/header/v1";
 const ANCHOR_DOMAIN: &str = "passless/audit/anchor/v1";
@@ -58,6 +82,10 @@ const ANCHOR_DOMAIN: &str = "passless/audit/anchor/v1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuditError {
     Io(String),
+    /// The disk or the quota is full.
+    NoSpace(String),
+    /// Records are not there, and none says that they were deleted.
+    RecordsMissing(String),
     SymlinkDetected(String),
     LockFailed(String),
     InvalidFrame(String),
@@ -88,6 +116,8 @@ impl std::fmt::Display for AuditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(msg) => write!(f, "I/O error: {}", msg),
+            Self::NoSpace(msg) => write!(f, "no space left: {}", msg),
+            Self::RecordsMissing(msg) => write!(f, "records are missing: {}", msg),
             Self::SymlinkDetected(msg) => write!(f, "symlink detected: {}", msg),
             Self::LockFailed(msg) => write!(f, "lock failed: {}", msg),
             Self::InvalidFrame(msg) => write!(f, "invalid frame: {}", msg),
@@ -116,13 +146,22 @@ impl std::error::Error for AuditError {}
 
 impl From<io::Error> for AuditError {
     fn from(err: io::Error) -> Self {
-        Self::Io(err.to_string())
+        io_error("audit log", err)
     }
 }
 
 impl From<nix::Error> for AuditError {
     fn from(err: nix::Error) -> Self {
-        Self::Io(err.to_string())
+        Self::from(io::Error::from(err))
+    }
+}
+
+fn io_error(context: &str, err: impl Into<io::Error>) -> AuditError {
+    let err = err.into();
+    let message = format!("{context}: {err}");
+    match err.raw_os_error() {
+        Some(libc::ENOSPC | libc::EDQUOT) => AuditError::NoSpace(message),
+        _ => AuditError::Io(message),
     }
 }
 
@@ -152,7 +191,7 @@ impl AnchorState {
 }
 
 trait AuditWriter {
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize>;
+    fn write_all_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
     fn sync_data(&mut self) -> io::Result<()>;
     fn truncate_to(&mut self, len: u64) -> io::Result<()>;
     fn current_offset(&mut self) -> io::Result<u64>;
@@ -171,11 +210,11 @@ impl FileWriter {
 }
 
 impl AuditWriter for FileWriter {
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize> {
+    fn write_all_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(offset))?;
-        let n = self.file.write(data)?;
-        self.offset = offset + n as u64;
-        Ok(n)
+        self.file.write_all(data)?;
+        self.offset = offset + data.len() as u64;
+        Ok(())
     }
 
     fn sync_data(&mut self) -> io::Result<()> {
@@ -205,11 +244,18 @@ pub enum FaultPoint {
     RenameAnchor,
     WriteHeader,
     FsyncHeader,
+    WriteReserve,
+    DeleteFile,
 }
 
 #[cfg(test)]
 pub trait FaultInjector: Send + Sync {
     fn should_fail(&self, point: FaultPoint) -> bool;
+
+    /// Whether `bytes` more do not fit on the disk.
+    fn is_full(&self, _bytes: usize) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -537,12 +583,124 @@ fn open_file_at(
     mode: Mode,
 ) -> Result<File, AuditError> {
     let fd = nix::fcntl::openat(dir_fd, name, flags, mode)
-        .map_err(|e| AuditError::Io(format!("openat {}: {}", name, e)))?;
+        .map_err(|e| io_error(&format!("openat {name}"), e))?;
     Ok(unsafe { File::from_raw_fd(fd.into_raw_fd()) })
 }
 
 fn fsync_dir(dir_fd: &OwnedFd) -> Result<(), AuditError> {
-    nix::unistd::fsync(dir_fd).map_err(|e| AuditError::Io(format!("fsync dir: {}", e)))
+    nix::unistd::fsync(dir_fd).map_err(|e| io_error("fsync dir", e))
+}
+
+fn segment_name(index: u64) -> String {
+    format!("audit-{index:06}.log")
+}
+
+/// The next record of a file; `None` at its end.
+fn read_frame(file: &mut impl Read) -> Result<Option<DecodedFrame>, AuditError> {
+    let mut frame = Vec::new();
+    file.by_ref().take(12).read_to_end(&mut frame)?;
+    if frame.is_empty() {
+        return Ok(None);
+    }
+    // A bad length is refused here, before it is used to read.
+    let length = match decode_frame(&frame) {
+        Err(AuditError::TruncatedRecord) if frame.len() == 12 => {
+            u64::from_le_bytes(frame[4..12].try_into().unwrap())
+        }
+        Err(e) => return Err(e),
+        Ok(record) => return Ok(Some(record)),
+    };
+    file.by_ref().take(length).read_to_end(&mut frame)?;
+    decode_frame(&frame).map(Some)
+}
+
+/// What is read of a file whose records do not all follow from each other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tail {
+    /// It is an error.
+    Strict,
+    /// The records before the first that does not: a crash can leave half a record.
+    Tolerant,
+}
+
+struct Segment {
+    index: u64,
+    header: SegmentHeader,
+    /// Of the record that comes after the last one.
+    next_sequence: u64,
+    last_hash: [u8; 32],
+    /// Where the last record ends.
+    end: u64,
+    size: u64,
+}
+
+impl Segment {
+    fn is_deleted_by(&self, record: &AuditDeleteMeta) -> bool {
+        record.segment == self.index
+            && record.last_sequence.checked_add(1) == Some(self.next_sequence)
+            && record.last_hash == hex::encode(self.last_hash)
+    }
+
+    fn follows_deleted(&self, record: &AuditDeleteMeta) -> bool {
+        record.segment.checked_add(1) == Some(self.index)
+            && record.last_sequence.checked_add(1) == Some(self.header.first_sequence)
+            && record.last_hash == hex::encode(self.header.previous_final_hash)
+    }
+}
+
+/// The whole log, verified.
+struct Log {
+    segments: Vec<Segment>,
+    records: u64,
+    /// What the `audit.delete` records in it say.
+    deletions: Vec<AuditDeleteMeta>,
+}
+
+fn audit_delete_in(record: &DecodedFrame) -> Option<AuditDeleteMeta> {
+    // Not in a string of the record: its quotes would be escaped.
+    const KIND: &[u8] = br#""kind":"audit.delete""#;
+    if !record.payload.windows(KIND.len()).any(|at| at == KIND) {
+        return None;
+    }
+    let event: AuditEvent = serde_json::from_slice(&record.payload).ok()?;
+    event.audit_delete().cloned()
+}
+
+/// A record before it has its place in the chain.
+struct Entry {
+    payload: Vec<u8>,
+    wall_time_ms: u64,
+}
+
+/// A file that is no longer written.
+#[derive(Clone, Copy)]
+struct ClosedSegment {
+    index: u64,
+    size: u64,
+}
+
+/// What [`AuditGate`] is opened with besides the directory.
+struct Settings {
+    max_segment_size: u64,
+    max_bytes: Option<u64>,
+    stdout: Option<AuditStdout>,
+    #[cfg(test)]
+    faults: Box<dyn FaultInjector + Sync>,
+}
+
+impl Settings {
+    fn new(stdout: Option<AuditStdout>, max_bytes: Option<u64>) -> Self {
+        let max_segment_size = max_bytes.map_or(DEFAULT_MAX_SEGMENT_SIZE, |max| {
+            (max / FILES_IN_LIMIT).min(DEFAULT_MAX_SEGMENT_SIZE)
+        });
+        Self {
+            max_segment_size,
+            max_bytes,
+            stdout,
+            #[cfg(test)]
+            faults: Box::new(NeverFail),
+        }
+    }
 }
 
 pub struct AuditGate {
@@ -557,6 +715,14 @@ pub struct AuditGate {
     circuit_broken: AtomicBool,
     epoch: Instant,
     max_segment_size: u64,
+    /// What all files together may take, if there is a limit.
+    max_bytes: Option<u64>,
+    /// The files before the current one, oldest first.
+    closed: Mutex<VecDeque<ClosedSegment>>,
+    /// Records that were deleted since the chain began.
+    deleted: AtomicU64,
+    /// Held to delete a file, and to read all of them. Taken after `append_lock`, or without it.
+    delete_lock: Mutex<()>,
     segment_index: Mutex<u64>,
     anchor: Mutex<AnchorState>,
     anchor_inode: Mutex<u64>,
@@ -582,23 +748,19 @@ impl Drop for AuditGate {
 }
 
 impl AuditGate {
+    #[cfg(test)]
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, AuditError> {
-        Self::open_with_stdout(dir, None)
+        Self::open_with(dir, None, None)
     }
 
-    /// As [`Self::open`], and write each record to `stdout` too.
-    pub fn open_with_stdout(
+    /// Write each record to `stdout` too, and delete the oldest ones when the files would take more
+    /// than `max_bytes`. Without `max_bytes` none is ever deleted.
+    pub fn open_with(
         dir: impl AsRef<Path>,
         stdout: Option<AuditStdout>,
+        max_bytes: Option<u64>,
     ) -> Result<Self, AuditError> {
-        #[cfg(test)]
-        {
-            Self::open_internal(dir, DEFAULT_MAX_SEGMENT_SIZE, stdout, None)
-        }
-        #[cfg(not(test))]
-        {
-            Self::open_internal(dir, DEFAULT_MAX_SEGMENT_SIZE, stdout)
-        }
+        Self::open_internal(dir, Settings::new(stdout, max_bytes))
     }
 
     #[cfg(test)]
@@ -606,7 +768,7 @@ impl AuditGate {
         dir: impl AsRef<Path>,
         max_segment_size: u64,
     ) -> Result<Self, AuditError> {
-        Self::open_internal(dir, max_segment_size, None, None)
+        Self::open_with_faults(dir, max_segment_size, Box::new(NeverFail))
     }
 
     #[cfg(test)]
@@ -615,7 +777,10 @@ impl AuditGate {
         max_segment_size: u64,
         faults: Box<dyn FaultInjector + Sync>,
     ) -> Result<Self, AuditError> {
-        Self::open_internal(dir, max_segment_size, None, Some(faults))
+        let mut settings = Settings::new(None, None);
+        settings.max_segment_size = max_segment_size;
+        settings.faults = faults;
+        Self::open_internal(dir, settings)
     }
 
     #[cfg(test)]
@@ -624,15 +789,12 @@ impl AuditGate {
         stdout: AuditStdout,
         faults: Box<dyn FaultInjector + Sync>,
     ) -> Result<Self, AuditError> {
-        Self::open_internal(dir, DEFAULT_MAX_SEGMENT_SIZE, Some(stdout), Some(faults))
+        let mut settings = Settings::new(Some(stdout), None);
+        settings.faults = faults;
+        Self::open_internal(dir, settings)
     }
 
-    fn open_internal(
-        dir: impl AsRef<Path>,
-        max_segment_size: u64,
-        stdout: Option<AuditStdout>,
-        #[cfg(test)] fault_injector: Option<Box<dyn FaultInjector + Sync>>,
-    ) -> Result<Self, AuditError> {
+    fn open_internal(dir: impl AsRef<Path>, settings: Settings) -> Result<Self, AuditError> {
         let dir = dir.as_ref().to_path_buf();
         Self::ensure_secure_dir(&dir)?;
 
@@ -652,9 +814,6 @@ impl AuditGate {
 
         let null_file = OpenOptions::new().write(true).open("/dev/null")?;
 
-        #[cfg(test)]
-        let fi = fault_injector.unwrap_or_else(|| Box::new(NeverFail));
-
         let mut gate = Self {
             dir: dir.clone(),
             dir_fd,
@@ -666,20 +825,29 @@ impl AuditGate {
             last_hash: Mutex::new([0u8; 32]),
             circuit_broken: AtomicBool::new(false),
             epoch: Instant::now(),
-            max_segment_size,
+            max_segment_size: settings.max_segment_size,
+            max_bytes: settings.max_bytes,
+            closed: Mutex::default(),
+            deleted: AtomicU64::new(0),
+            delete_lock: Mutex::new(()),
             segment_index: Mutex::new(0),
             anchor: Mutex::new(AnchorState::initial()),
             anchor_inode: Mutex::new(0),
             #[cfg(test)]
-            fault_injector: fi,
+            fault_injector: settings.faults,
             segment_file_ino: Mutex::new(0),
             append_lock: Mutex::new(()),
-            stdout,
+            stdout: settings.stdout,
             chain: OnceLock::new(),
             metrics: Arc::default(),
         };
 
         gate.initialize_or_verify()?;
+        if gate.max_bytes.is_some() {
+            gate.keep_reserve();
+        } else {
+            gate.release_reserve();
+        }
 
         Ok(gate)
     }
@@ -759,11 +927,10 @@ impl AuditGate {
     // Note: rollback of both the owner-writable log and anchor is **outside
     // the unkeyed threat model** (see module-level integrity comment).
     fn initialize_or_verify(&mut self) -> Result<(), AuditError> {
-        let segments = self.list_segments()?;
-
         let anchor = self.load_anchor()?;
+        self.remove_unfinished_segment(anchor.as_ref())?;
 
-        if segments.is_empty() {
+        if self.list_segments()?.is_empty() {
             if let Some(ref anchor_state) = anchor
                 && anchor_state.sequence > 0
             {
@@ -775,30 +942,33 @@ impl AuditGate {
             return Ok(());
         }
 
-        self.verify_all_segments(&segments)?;
-
-        let last_segment = segments.last().unwrap();
-        let seg_name = last_segment
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        let idx = Self::extract_segment_index(&seg_name)?;
-
-        let (last_seq, last_hash, last_valid_offset) =
-            self.read_last_valid_record_info(last_segment)?;
-
-        let file_size = fs::metadata(last_segment)?.len();
-        let has_tail_garbage = file_size > last_valid_offset;
-
-        let header = self.read_segment_header(last_segment)?;
-
-        let (next_seq, next_hash) = if last_valid_offset <= HEADER_SIZE as u64 {
-            (header.first_sequence, header.previous_final_hash)
-        } else {
-            (last_seq + 1, last_hash)
+        let mut log = self.walk_log(&mut |_| Ok(()))?;
+        self.finish_deletion(&mut log)?;
+        let Some(last) = log.segments.pop() else {
+            return Err(AuditError::RecordsMissing("no file is left".into()));
         };
+        let first = log.segments.first().unwrap_or(&last);
+        self.deleted
+            .store(first.header.first_sequence - 1, Ordering::Relaxed);
+        if let Some(deletion) = log.deletions.last() {
+            let _ = self.chain.set(deletion.chain.clone());
+        }
+        *self.closed.lock().unwrap() = log
+            .segments
+            .iter()
+            .map(|segment| ClosedSegment {
+                index: segment.index,
+                size: segment.size,
+            })
+            .collect();
+
+        let idx = last.index;
+        let seg_name = segment_name(idx);
+        let last_segment = self.dir.join(&seg_name);
+        let (last_seq, last_valid_offset, file_size) =
+            (last.next_sequence - 1, last.end, last.size);
+        let has_tail_garbage = file_size > last_valid_offset;
+        let (next_seq, next_hash) = (last.next_sequence, last.last_hash);
 
         if let Some(ref anchor_state) = anchor {
             if anchor_state.segment_index > idx {
@@ -829,7 +999,7 @@ impl AuditGate {
             drop(file);
         }
 
-        *self.current_segment.lock().unwrap() = last_segment.clone();
+        *self.current_segment.lock().unwrap() = last_segment;
         *self.current_segment_name.lock().unwrap() = seg_name.clone();
         *self.sequence.lock().unwrap() = next_seq - 1;
         *self.last_hash.lock().unwrap() = next_hash;
@@ -884,10 +1054,53 @@ impl AuditGate {
                 anchor.sequence,
             )
             .build();
-            self.record(event)?;
+            self.append_with_room(&Self::entry(&event)?)?;
         }
 
         Ok(())
+    }
+
+    /// A crash or a full disk while a file was begun can leave one without a whole header. It has no
+    /// record.
+    fn remove_unfinished_segment(&self, anchor: Option<&AnchorState>) -> Result<(), AuditError> {
+        let Some(&index) = self.list_segments()?.last() else {
+            return Ok(());
+        };
+        let name = segment_name(index);
+        check_file_at(&self.dir_fd, &name)?;
+        let size = fs::symlink_metadata(self.dir.join(&name))?.len();
+        if size < HEADER_SIZE as u64 && anchor.is_none_or(|anchor| anchor.segment_index < index) {
+            log::warn!("agent audit: {name} was not finished and has no record; removing it");
+            self.remove_file(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Delete the file that the log already says is deleted, if the daemon ended before it did so.
+    fn finish_deletion(&self, log: &mut Log) -> Result<(), AuditError> {
+        let first = log.segments[0].index;
+        for deletion in log.deletions.iter().filter(|d| d.segment >= first) {
+            let oldest = &log.segments[0];
+            if log.segments.len() < 2 || !oldest.is_deleted_by(deletion) {
+                return Err(AuditError::InvalidFrame(format!(
+                    "a record says that {} was deleted, but the log has another file of that name",
+                    segment_name(deletion.segment)
+                )));
+            }
+            self.remove_file(&segment_name(oldest.index))?;
+            log.segments.remove(0);
+        }
+        Ok(())
+    }
+
+    fn remove_file(&self, name: &str) -> Result<(), AuditError> {
+        #[cfg(test)]
+        if self.fault_injector.should_fail(FaultPoint::DeleteFile) {
+            return Err(AuditError::Io("injected delete failure".into()));
+        }
+        unlinkat(&self.dir_fd, name, UnlinkatFlags::NoRemoveDir)
+            .map_err(|e| io_error(&format!("delete {name}"), e))?;
+        fsync_dir(&self.dir_fd)
     }
 
     fn load_anchor(&self) -> Result<Option<AnchorState>, AuditError> {
@@ -947,6 +1160,10 @@ impl AuditGate {
         if self.fault_injector.should_fail(FaultPoint::WriteAnchor) {
             return Err(AuditError::Io("injected write anchor failure".into()));
         }
+        #[cfg(test)]
+        if self.fault_injector.is_full(ANCHOR_SIZE) {
+            return Err(AuditError::NoSpace("injected, anchor".into()));
+        }
 
         let tmp_fd = nix::fcntl::openat(
             &self.dir_fd,
@@ -954,7 +1171,7 @@ impl AuditGate {
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_NOFOLLOW,
             Mode::from_bits_truncate(AUDIT_FILE_MODE),
         )
-        .map_err(|e| AuditError::Io(format!("open anchor tmp: {}", e)))?;
+        .map_err(|e| io_error("open anchor tmp", e))?;
         let mut tmp_file = unsafe { File::from_raw_fd(tmp_fd.into_raw_fd()) };
         let encoded = encode_anchor(state);
         tmp_file.write_all(&encoded)?;
@@ -978,27 +1195,32 @@ impl AuditGate {
             &self.dir_fd,
             "audit.anchor",
         )
-        .map_err(|e| AuditError::Io(format!("renameat anchor: {}", e)))?;
+        .map_err(|e| io_error("renameat anchor", e))?;
         fsync_dir(&self.dir_fd)?;
 
         Ok(())
     }
 
-    fn list_segments(&self) -> Result<Vec<PathBuf>, AuditError> {
+    /// The numbers of the files, in order.
+    fn list_segments(&self) -> Result<Vec<u64>, AuditError> {
         let dup_fd = dup(&self.dir_fd)
             .map_err(|e| AuditError::Io(format!("dup dirfd for listing: {}", e)))?;
         let mut dir =
             Dir::from_fd(dup_fd).map_err(|e| AuditError::Io(format!("fdopendir: {}", e)))?;
 
-        let mut segments: Vec<PathBuf> = Vec::new();
+        let mut segments = Vec::new();
         for entry in dir.iter() {
             let entry = entry.map_err(|e| AuditError::Io(format!("readdir: {}", e)))?;
             let name = entry.file_name().to_str().unwrap_or("");
             if name.starts_with("audit-") && name.ends_with(".log") {
-                segments.push(self.dir.join(name));
+                let index = Self::extract_segment_index(name)?;
+                if name != segment_name(index) {
+                    return Err(AuditError::InvalidFrame(format!("bad segment name {name}")));
+                }
+                segments.push(index);
             }
         }
-        segments.sort();
+        segments.sort_unstable();
         Ok(segments)
     }
 
@@ -1012,273 +1234,143 @@ impl AuditGate {
             .map_err(|_| AuditError::InvalidFrame("bad segment index".into()))
     }
 
-    fn read_segment_header(&self, path: &Path) -> Result<SegmentHeader, AuditError> {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        let mut file = open_file_at(
+    /// Read the records of a file, each of which must follow from the one before.
+    fn walk_segment(
+        &self,
+        index: u64,
+        tail: Tail,
+        each: &mut dyn FnMut(&DecodedFrame) -> Result<(), AuditError>,
+    ) -> Result<Segment, AuditError> {
+        let name = segment_name(index);
+        check_file_at(&self.dir_fd, &name)?;
+        let file = open_file_at(
             &self.dir_fd,
-            name,
+            &name,
             OFlag::O_RDONLY | OFlag::O_NOFOLLOW,
             Mode::empty(),
         )?;
-        let mut buf = [0u8; HEADER_SIZE];
-        file.read_exact(&mut buf)?;
-        SegmentHeader::decode(&buf)
-    }
+        let size = file.metadata()?.len();
+        let mut file = BufReader::with_capacity(128 * 1024, file);
+        let mut header = [0u8; HEADER_SIZE];
+        file.read_exact(&mut header)?;
+        let header = SegmentHeader::decode(&header)?;
+        if header.segment_index != index {
+            return Err(AuditError::InvalidFrame(format!(
+                "header index {} != filename index {}",
+                header.segment_index, index
+            )));
+        }
 
-    fn verify_all_segments(&self, segments: &[PathBuf]) -> Result<(), AuditError> {
-        let mut expected_prev_hash = [0u8; 32];
-
-        for (i, segment_path) in segments.iter().enumerate() {
-            let seg_name = segment_path.file_name().unwrap().to_str().unwrap();
-            let idx = Self::extract_segment_index(seg_name)?;
-
-            if idx != i as u64 {
-                return Err(AuditError::SequenceGap {
-                    expected: i as u64,
-                    actual: idx,
-                });
-            }
-
-            check_file_at(&self.dir_fd, seg_name)?;
-
-            let header = self.read_segment_header(segment_path)?;
-
-            if header.segment_index != idx {
-                return Err(AuditError::InvalidFrame(format!(
-                    "header index {} != filename index {}",
-                    header.segment_index, idx
-                )));
-            }
-
-            if i == 0 {
-                if header.first_sequence != 1 {
+        let mut segment = Segment {
+            index,
+            next_sequence: header.first_sequence,
+            last_hash: header.previous_final_hash,
+            header,
+            end: HEADER_SIZE as u64,
+            size,
+        };
+        loop {
+            let next = read_frame(&mut file).and_then(|record| {
+                let Some(record) = record else {
+                    return Ok(None);
+                };
+                if record.previous_hash != segment.last_hash {
+                    return Err(AuditError::HashMismatch {
+                        expected: hex::encode(segment.last_hash),
+                        actual: hex::encode(record.previous_hash),
+                    });
+                }
+                if record.sequence != segment.next_sequence {
                     return Err(AuditError::SequenceGap {
-                        expected: 1,
-                        actual: header.first_sequence,
+                        expected: segment.next_sequence,
+                        actual: record.sequence,
                     });
                 }
-                if header.previous_final_hash != [0u8; 32] {
-                    return Err(AuditError::HashMismatch {
-                        expected: hex::encode([0u8; 32]),
-                        actual: hex::encode(header.previous_final_hash),
-                    });
-                }
-            } else {
-                if header.previous_final_hash != expected_prev_hash {
-                    return Err(AuditError::HashMismatch {
-                        expected: hex::encode(expected_prev_hash),
-                        actual: hex::encode(header.previous_final_hash),
-                    });
-                }
-            }
-
-            let is_last = i == segments.len() - 1;
-            let (last_seq, last_hash, _) = if is_last {
-                self.read_last_valid_record_info(segment_path)?
-            } else {
-                self.read_last_record_info(segment_path)?
+                Ok(Some(record))
+            });
+            let record = match next {
+                Ok(Some(record)) => record,
+                Ok(None) => break,
+                // What could not be read is not a bad tail.
+                Err(e @ AuditError::Io(_)) => return Err(e),
+                Err(_) if tail == Tail::Tolerant => break,
+                Err(e) => return Err(e),
             };
+            each(&record)?;
+            segment.next_sequence = record.sequence.checked_add(1).ok_or(AuditError::Overflow)?;
+            segment.last_hash = record.current_hash;
+            segment.end += (12 + FRAME_OVERHEAD + record.payload.len()) as u64;
+        }
+        Ok(segment)
+    }
 
-            if last_seq > 0 {
-                expected_prev_hash = last_hash;
+    /// Read and verify all files.
+    fn walk_log(
+        &self,
+        each: &mut dyn FnMut(&DecodedFrame) -> Result<(), AuditError>,
+    ) -> Result<Log, AuditError> {
+        let indices = self.list_segments()?;
+        let mut log = Log {
+            segments: Vec::with_capacity(indices.len()),
+            records: 0,
+            deletions: Vec::new(),
+        };
+        for (at, &index) in indices.iter().enumerate() {
+            let expected = indices[0] + at as u64;
+            if index != expected {
+                return Err(AuditError::RecordsMissing(format!(
+                    "{} is not there",
+                    segment_name(expected)
+                )));
+            }
+            let tail = if at + 1 == indices.len() {
+                Tail::Tolerant
             } else {
-                expected_prev_hash = header.previous_final_hash;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn count_records_in_segment(&self, path: &Path) -> Result<u64, AuditError> {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        let mut file = open_file_at(
-            &self.dir_fd,
-            name,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW,
-            Mode::empty(),
-        )?;
-        let file_size = file.metadata()?.len();
-        if file_size <= HEADER_SIZE as u64 {
-            return Ok(0);
-        }
-        let mut header_buf = [0u8; HEADER_SIZE];
-        file.read_exact(&mut header_buf)?;
-        let mut count = 0u64;
-        loop {
-            let mut magic_buf = [0u8; 4];
-            match file.read_exact(&mut magic_buf) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e.into()),
-            }
-            let magic = u32::from_le_bytes(magic_buf);
-            if magic != FRAME_MAGIC {
-                return Err(AuditError::InvalidFrame("bad frame magic".into()));
-            }
-            let mut len_buf = [0u8; 8];
-            file.read_exact(&mut len_buf)?;
-            let frame_len = u64::from_le_bytes(len_buf);
-            if frame_len < FRAME_OVERHEAD as u64 || frame_len > MAX_FRAME_SIZE {
-                return Err(AuditError::InvalidFrame(format!(
-                    "bad frame length: {}",
-                    frame_len
-                )));
-            }
-            let mut frame_buf = vec![0u8; frame_len as usize];
-            file.read_exact(&mut frame_buf)?;
-            count += 1;
-        }
-        Ok(count)
-    }
-
-    fn read_last_record_info(&self, path: &Path) -> Result<(u64, [u8; 32], u64), AuditError> {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        let mut file = open_file_at(
-            &self.dir_fd,
-            name,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW,
-            Mode::empty(),
-        )?;
-        let file_size = file.metadata()?.len();
-        if file_size <= HEADER_SIZE as u64 {
-            return Ok((0, [0u8; 32], HEADER_SIZE as u64));
-        }
-        let mut header_buf = [0u8; HEADER_SIZE];
-        file.read_exact(&mut header_buf)?;
-        let header = SegmentHeader::decode(&header_buf)?;
-
-        let mut seq = 0u64;
-        let mut last_hash = header.previous_final_hash;
-        let mut expected_prev_hash = header.previous_final_hash;
-        let mut expected_seq = header.first_sequence;
-        let mut offset = HEADER_SIZE as u64;
-
-        loop {
-            let mut magic_buf = [0u8; 4];
-            match file.read_exact(&mut magic_buf) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e.into()),
-            }
-            let magic = u32::from_le_bytes(magic_buf);
-            if magic != FRAME_MAGIC {
-                return Err(AuditError::InvalidFrame("bad frame magic".into()));
-            }
-            let mut len_buf = [0u8; 8];
-            file.read_exact(&mut len_buf)?;
-            let frame_len = u64::from_le_bytes(len_buf);
-            if frame_len < FRAME_OVERHEAD as u64 || frame_len > MAX_FRAME_SIZE {
-                return Err(AuditError::InvalidFrame(format!(
-                    "bad frame length: {}",
-                    frame_len
-                )));
-            }
-            let mut frame_buf = vec![0u8; frame_len as usize];
-            file.read_exact(&mut frame_buf)?;
-
-            let mut full_frame = Vec::new();
-            full_frame.extend_from_slice(&magic_buf);
-            full_frame.extend_from_slice(&len_buf);
-            full_frame.extend_from_slice(&frame_buf);
-            let record = decode_frame(&full_frame)?;
-
-            if record.previous_hash != expected_prev_hash {
+                Tail::Strict
+            };
+            let segment = self.walk_segment(index, tail, &mut |record| {
+                log.records += 1;
+                log.deletions.extend(audit_delete_in(record));
+                each(record)
+            })?;
+            let expected = log
+                .segments
+                .last()
+                .map_or(segment.header.previous_final_hash, |before| {
+                    before.last_hash
+                });
+            if segment.header.previous_final_hash != expected {
                 return Err(AuditError::HashMismatch {
-                    expected: hex::encode(expected_prev_hash),
-                    actual: hex::encode(record.previous_hash),
+                    expected: hex::encode(expected),
+                    actual: hex::encode(segment.header.previous_final_hash),
                 });
             }
-            if record.sequence != expected_seq {
+            log.segments.push(segment);
+        }
+
+        let Some(first) = log.segments.first() else {
+            return Ok(log);
+        };
+        if first.index == 0 {
+            if first.header.first_sequence != 1 {
                 return Err(AuditError::SequenceGap {
-                    expected: expected_seq,
-                    actual: record.sequence,
+                    expected: 1,
+                    actual: first.header.first_sequence,
                 });
             }
-
-            seq = record.sequence;
-            last_hash = record.current_hash;
-            expected_prev_hash = record.current_hash;
-            expected_seq += 1;
-            offset += 4 + 8 + frame_len;
+            if first.header.previous_final_hash != [0u8; 32] {
+                return Err(AuditError::HashMismatch {
+                    expected: hex::encode([0u8; 32]),
+                    actual: hex::encode(first.header.previous_final_hash),
+                });
+            }
+        } else if !log.deletions.iter().any(|d| first.follows_deleted(d)) {
+            return Err(AuditError::RecordsMissing(format!(
+                "the log begins with {}, and no record says that the files before it were deleted",
+                segment_name(first.index)
+            )));
         }
-
-        Ok((seq, last_hash, offset))
-    }
-
-    // Tolerant variant: reads as many valid, hash-chained frames as possible
-    // and returns the byte offset immediately after the last valid frame.
-    // Used during startup recovery to locate the truncation point when the
-    // tail may contain partial or garbage data.
-    fn read_last_valid_record_info(&self, path: &Path) -> Result<(u64, [u8; 32], u64), AuditError> {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        let mut file = open_file_at(
-            &self.dir_fd,
-            name,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW,
-            Mode::empty(),
-        )?;
-        let file_size = file.metadata()?.len();
-        if file_size <= HEADER_SIZE as u64 {
-            return Ok((0, [0u8; 32], HEADER_SIZE as u64));
-        }
-        let mut header_buf = [0u8; HEADER_SIZE];
-        file.read_exact(&mut header_buf)?;
-        let header = SegmentHeader::decode(&header_buf)?;
-
-        let mut seq = 0u64;
-        let mut last_hash = header.previous_final_hash;
-        let mut expected_prev_hash = header.previous_final_hash;
-        let mut expected_seq = header.first_sequence;
-        let mut offset = HEADER_SIZE as u64;
-
-        loop {
-            let frame_start = offset;
-            let mut magic_buf = [0u8; 4];
-            match file.read_exact(&mut magic_buf) {
-                Ok(_) => {}
-                Err(_) => break,
-            }
-            let magic = u32::from_le_bytes(magic_buf);
-            if magic != FRAME_MAGIC {
-                break;
-            }
-            let mut len_buf = [0u8; 8];
-            if file.read_exact(&mut len_buf).is_err() {
-                break;
-            }
-            let frame_len = u64::from_le_bytes(len_buf);
-            if frame_len < FRAME_OVERHEAD as u64 || frame_len > MAX_FRAME_SIZE {
-                break;
-            }
-            let mut frame_buf = vec![0u8; frame_len as usize];
-            if file.read_exact(&mut frame_buf).is_err() {
-                break;
-            }
-
-            let mut full_frame = Vec::new();
-            full_frame.extend_from_slice(&magic_buf);
-            full_frame.extend_from_slice(&len_buf);
-            full_frame.extend_from_slice(&frame_buf);
-            let record = match decode_frame(&full_frame) {
-                Ok(r) => r,
-                Err(_) => break,
-            };
-
-            if record.previous_hash != expected_prev_hash {
-                break;
-            }
-            if record.sequence != expected_seq {
-                break;
-            }
-
-            seq = record.sequence;
-            last_hash = record.current_hash;
-            expected_prev_hash = record.current_hash;
-            expected_seq += 1;
-            offset = frame_start + 4 + 8 + frame_len;
-        }
-
-        Ok((seq, last_hash, offset))
+        Ok(log)
     }
 
     fn create_initial_segment(&mut self) -> Result<(), AuditError> {
@@ -1344,169 +1436,299 @@ impl AuditGate {
         })
     }
 
-    pub fn record(&self, event: AuditEvent) -> Result<AuditReceipt, AuditError> {
-        if self.circuit_broken.load(Ordering::SeqCst) {
+    fn entry(event: &AuditEvent) -> Result<Entry, AuditError> {
+        let payload = serde_json::to_vec(event)
+            .map_err(|e| AuditError::SchemaViolation(format!("serialize event: {}", e)))?;
+        if payload.len() > MAX_PAYLOAD_SIZE as usize {
+            return Err(AuditError::SchemaViolation("payload too large".into()));
+        }
+        Ok(Entry {
+            payload,
+            wall_time_ms: event.timestamp_ms(),
+        })
+    }
+
+    fn check_circuit(&self) -> Result<(), AuditError> {
+        if self.is_circuit_broken() {
             return Err(AuditError::CircuitBroken(
                 "audit subsystem is in failed state".into(),
             ));
         }
+        Ok(())
+    }
 
-        let payload = serde_json::to_vec(&event).map_err(|e| {
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            AuditError::SchemaViolation(format!("serialize event: {}", e))
-        })?;
+    fn break_circuit(&self) {
+        self.circuit_broken.store(true, Ordering::SeqCst);
+    }
 
-        if payload.len() as u32 > MAX_PAYLOAD_SIZE {
-            return Err(AuditError::SchemaViolation("payload too large".into()));
-        }
-
-        let wall_time_ms = event.timestamp_ms();
-        let monotonic_ms = self.epoch.elapsed().as_millis() as u64;
+    pub fn record(&self, event: AuditEvent) -> Result<AuditReceipt, AuditError> {
+        self.check_circuit()?;
+        let entry = Self::entry(&event)?;
 
         let _append = self
             .append_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
+        // Another record may have failed while this one waited.
+        self.check_circuit()?;
+        let receipt = self
+            .append_with_room(&entry)
+            .inspect_err(|_| self.break_circuit())?;
+        // This record is written, so its operation may go on. The next one may not.
+        if let Err(e) = self.keep_to_limit() {
+            log::error!("agent audit: old records could not be deleted: {e}");
+            self.break_circuit();
+        }
+        Ok(receipt)
+    }
+
+    /// Append a record and the anchor. On a full disk, delete old records and try again.
+    fn append_with_room(&self, entry: &Entry) -> Result<AuditReceipt, AuditError> {
+        let receipt = self.with_room(|| self.append(entry))?;
+        // From here the record is durable: a failure of what follows is reported as
+        // `DurableUnacknowledged`, not as a failed write.
+        self.with_room(|| self.attest())
+            .map_err(|e| AuditError::DurableUnacknowledged(e.to_string()))?;
+        Ok(receipt)
+    }
+
+    /// `step`, again after each deletion while the disk is full and there is a file that may go.
+    fn with_room<T>(&self, step: impl Fn() -> Result<T, AuditError>) -> Result<T, AuditError> {
+        loop {
+            match step() {
+                Err(AuditError::NoSpace(why)) if self.may_delete()? => {
+                    log::warn!("agent audit: {why}; deleting the oldest records");
+                    let _delete = self
+                        .delete_lock
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    self.delete_oldest(AuditDeleteReason::DiskFull)?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Only with a limit, and never the last file before the current one: a restart looks there for
+    /// what was not finished.
+    fn may_delete(&self) -> Result<bool, AuditError> {
+        Ok(self.max_bytes.is_some() && self.lock_state(&self.closed)?.len() > 1)
+    }
+
+    /// Delete the oldest files until the current one can grow to its full size within the limit.
+    fn keep_to_limit(&self) -> Result<(), AuditError> {
+        let Some(max_bytes) = self.max_bytes else {
+            return Ok(());
+        };
+        while self.may_delete()? {
+            let closed: u64 = self.lock_state(&self.closed)?.iter().map(|c| c.size).sum();
+            if closed.saturating_add(self.max_segment_size) <= max_bytes {
+                break;
+            }
+            let _delete = match self.delete_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                // The files are being verified or exported. The next record tries again.
+                Err(TryLockError::WouldBlock) => break,
+            };
+            self.delete_oldest(AuditDeleteReason::Limit)?;
+        }
+        Ok(())
+    }
+
+    /// Write what goes, then delete it. Called under `append_lock` and `delete_lock`. Reads the whole
+    /// file, which takes a fraction of a second for the largest one.
+    fn delete_oldest(&self, reason: AuditDeleteReason) -> Result<(), AuditError> {
+        let Some(oldest) = self.lock_state(&self.closed)?.front().copied() else {
+            return Ok(());
+        };
+        let deletion = self.describe(oldest.index, reason)?;
+        let entry = Self::entry(&deletion.clone().into_event())?;
+        self.with_reserve(|| self.append(&entry))?;
+        self.with_reserve(|| self.attest())?;
+
+        let name = segment_name(oldest.index);
+        self.remove_file(&name)?;
+        self.lock_state(&self.closed)?.pop_front();
+        self.deleted
+            .store(deletion.last_sequence, Ordering::Relaxed);
+        self.keep_reserve();
+        log::warn!(
+            "agent audit: deleted {name}, records {} to {} ({} bytes)",
+            deletion.first_sequence,
+            deletion.last_sequence,
+            oldest.size
+        );
+        Ok(())
+    }
+
+    /// `step`, and once more with the space of the reserve if there is none left.
+    fn with_reserve<T>(&self, step: impl Fn() -> Result<T, AuditError>) -> Result<T, AuditError> {
+        match step() {
+            Err(AuditError::NoSpace(_)) if self.release_reserve() => step(),
+            result => result,
+        }
+    }
+
+    fn release_reserve(&self) -> bool {
+        unlinkat(&self.dir_fd, RESERVE_FILE, UnlinkatFlags::NoRemoveDir).is_ok()
+            && fsync_dir(&self.dir_fd).is_ok()
+    }
+
+    /// Less than a file, so that each deletion makes room for it again.
+    fn reserve_size(&self) -> usize {
+        (self.max_segment_size / 2).min(MAX_RESERVE_SIZE) as usize
+    }
+
+    /// Have the reserve on the disk, if there is room for it.
+    fn keep_reserve(&self) {
+        let present = nix::sys::stat::fstatat(
+            &self.dir_fd,
+            RESERVE_FILE,
+            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .is_ok_and(|stat| stat.st_size == self.reserve_size() as i64);
+        if present {
+            return;
+        }
+        if let Err(e) = self.write_reserve() {
+            log::warn!("agent audit: no space is kept for a full disk: {e}");
+            self.release_reserve();
+        }
+    }
+
+    fn write_reserve(&self) -> Result<(), AuditError> {
+        let size = self.reserve_size();
+        #[cfg(test)]
+        if self.fault_injector.should_fail(FaultPoint::WriteReserve)
+            || self.fault_injector.is_full(size)
+        {
+            return Err(AuditError::NoSpace("injected, reserve".into()));
+        }
+        // Hashes, because a file system that compresses would keep no space for zeros.
+        let mut content = Vec::with_capacity(size);
+        let mut block = Sha256::digest(RESERVE_FILE);
+        while content.len() < size {
+            content.extend_from_slice(&block);
+            block = Sha256::digest(block);
+        }
+        content.truncate(size);
+        let mut file = open_file_at(
+            &self.dir_fd,
+            RESERVE_FILE,
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_NOFOLLOW,
+            Mode::from_bits_truncate(AUDIT_FILE_MODE),
+        )?;
+        file.write_all(&content)?;
+        file.sync_all()?;
+        fsync_dir(&self.dir_fd)
+    }
+
+    fn describe(
+        &self,
+        index: u64,
+        reason: AuditDeleteReason,
+    ) -> Result<AuditDeleteMeta, AuditError> {
+        #[derive(serde::Deserialize)]
+        struct Names<'a> {
+            #[serde(default, borrow)]
+            profile_id: Option<Cow<'a, str>>,
+        }
+
+        let chain = self.chain_name()?.to_string();
+        let mut times = None;
+        let mut profiles: BTreeMap<String, u64> = BTreeMap::new();
+        let mut other_records = 0;
+        let segment = self.walk_segment(index, Tail::Strict, &mut |record| {
+            let (_, last) = times.get_or_insert((record.wall_time_ms, 0));
+            *last = record.wall_time_ms;
+            match serde_json::from_slice(&record.payload) {
+                Ok(Names {
+                    profile_id: Some(profile),
+                }) => *profiles.entry(profile.into_owned()).or_default() += 1,
+                _ => other_records += 1,
+            }
+            Ok(())
+        })?;
+        let (first_time_ms, last_time_ms) = times.unwrap_or_default();
+
+        let mut profiles: Vec<ProfileRecords> = profiles
+            .into_iter()
+            .map(|(profile_id, records)| ProfileRecords {
+                profile_id,
+                records,
+            })
+            .collect();
+        profiles.sort_by_key(|profile| std::cmp::Reverse(profile.records));
+        let listed = profiles.len().min(AuditDeleteMeta::MAX_PROFILES);
+        other_records += profiles.drain(listed..).map(|p| p.records).sum::<u64>();
+        Ok(AuditDeleteMeta {
+            reason,
+            segment: index,
+            first_sequence: segment.header.first_sequence,
+            last_sequence: segment.next_sequence - 1,
+            first_time_ms,
+            last_time_ms,
+            last_hash: hex::encode(segment.last_hash),
+            chain,
+            profiles,
+            other_records,
+        })
+    }
+
+    /// Write one record to the current file, or to a new one if it does not fit. If it fails, the log
+    /// is as before.
+    fn append(&self, entry: &Entry) -> Result<AuditReceipt, AuditError> {
+        let payload = &entry.payload;
+        let wall_time_ms = entry.wall_time_ms;
+        let monotonic_ms = self.epoch.elapsed().as_millis() as u64;
+        let frame_len = (12 + FRAME_OVERHEAD + payload.len()) as u64;
+
+        let used = self.lock_state(&self.writer)?.current_offset()?;
+        if used > HEADER_SIZE as u64 && used + frame_len > self.max_segment_size {
+            self.rotate_segment()?;
+        }
+
         let mut seq_guard = self.lock_state(&self.sequence)?;
         let mut hash_guard = self.lock_state(&self.last_hash)?;
         let mut writer_guard = self.lock_state(&self.writer)?;
-
         let next_seq = seq_guard.checked_add(1).ok_or(AuditError::Overflow)?;
         let prev_hash = *hash_guard;
-
         let current_hash =
-            compute_record_hash(&prev_hash, next_seq, wall_time_ms, monotonic_ms, &payload);
-
+            compute_record_hash(&prev_hash, next_seq, wall_time_ms, monotonic_ms, payload);
         let frame = encode_frame(
             next_seq,
             wall_time_ms,
             monotonic_ms,
-            &payload,
+            payload,
             &prev_hash,
             &current_hash,
         );
 
-        let current_seg_name = self.lock_state(&self.current_segment_name)?.clone();
-        let should_rotate = if let Ok(stat) = nix::sys::stat::fstatat(
-            &self.dir_fd,
-            current_seg_name.as_str(),
-            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-        ) {
-            stat.st_size as u64 + frame.len() as u64 > self.max_segment_size
-        } else {
-            false
-        };
-        drop(current_seg_name);
-
-        if should_rotate {
-            drop(writer_guard);
-            drop(hash_guard);
-            drop(seq_guard);
-            self.rotate_segment()?;
-            seq_guard = self.lock_state(&self.sequence)?;
-            hash_guard = self.lock_state(&self.last_hash)?;
-            writer_guard = self.lock_state(&self.writer)?;
+        let offset = writer_guard.current_offset()?;
+        if let Err(e) = self.write_frame(writer_guard.as_mut(), offset, &frame) {
+            let undone = writer_guard
+                .truncate_to(offset)
+                .and_then(|()| writer_guard.sync_data());
+            return Err(match undone {
+                Ok(()) => e,
+                // Not `NoSpace`, after which it would be tried again.
+                Err(undo) => AuditError::Io(format!("{e}, and then: {undo}")),
+            });
         }
-
-        let save_offset = writer_guard.current_offset().map_err(|e| {
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            AuditError::Io(format!("get offset: {}", e))
-        })?;
-
-        #[cfg(test)]
-        if self.fault_injector.should_fail(FaultPoint::WriteRecord) {
-            let _ = writer_guard.truncate_to(save_offset);
-            let _ = writer_guard.sync_data();
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            return Err(AuditError::Io("injected write failure (ENOSPC)".into()));
-        }
-
-        let write_result = writer_guard.write_at(save_offset, &frame);
-        match write_result {
-            Ok(n) if n == frame.len() => {}
-            Ok(_) => {
-                let _ = writer_guard.truncate_to(save_offset);
-                let _ = writer_guard.sync_data();
-                self.circuit_broken.store(true, Ordering::SeqCst);
-                return Err(AuditError::Io("partial write".into()));
-            }
-            Err(e) => {
-                let _ = writer_guard.truncate_to(save_offset);
-                let _ = writer_guard.sync_data();
-                self.circuit_broken.store(true, Ordering::SeqCst);
-                return Err(AuditError::Io(format!("write record: {}", e)));
-            }
-        }
-
-        #[cfg(test)]
-        if self.fault_injector.should_fail(FaultPoint::FlushRecord) {
-            let _ = writer_guard.truncate_to(save_offset);
-            let _ = writer_guard.sync_data();
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            return Err(AuditError::Io("injected flush failure".into()));
-        }
-
-        #[cfg(test)]
-        if self.fault_injector.should_fail(FaultPoint::FsyncRecord) {
-            let _ = writer_guard.truncate_to(save_offset);
-            let _ = writer_guard.sync_data();
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            return Err(AuditError::Io("injected fsync failure".into()));
-        }
-
-        if let Err(e) = writer_guard.sync_data() {
-            let _ = writer_guard.truncate_to(save_offset);
-            let _ = writer_guard.sync_data();
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            return Err(AuditError::Io(format!("fsync record: {}", e)));
-        }
+        *seq_guard = next_seq;
+        *hash_guard = current_hash;
+        drop((seq_guard, hash_guard, writer_guard));
 
         // The file has the record, whatever happens next.
         self.write_stdout(DecodedFrame {
             sequence: next_seq,
             wall_time_ms,
             monotonic_ms,
-            payload,
+            payload: payload.clone(),
             previous_hash: prev_hash,
             current_hash,
         });
-
-        #[cfg(test)]
-        if self.fault_injector.should_fail(FaultPoint::FsyncDir) {
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            return Err(AuditError::DurableUnacknowledged(
-                "injected fsync dir failure".into(),
-            ));
-        }
-
-        // From here the frame is durable: its data was fsynced above. A failure of the steps that
-        // follow is reported as `DurableUnacknowledged`, not as a failed write.
-        if let Err(e) = fsync_dir(&self.dir_fd) {
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            return Err(AuditError::DurableUnacknowledged(format!(
-                "fsync dir: {}",
-                e
-            )));
-        }
-
-        let seg_idx = *self.lock_state(&self.segment_index)?;
-        let new_anchor = AnchorState {
-            segment_index: seg_idx,
-            sequence: next_seq,
-            hash: current_hash,
-        };
-
-        if let Err(e) = self.write_anchor(&new_anchor) {
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            return Err(AuditError::DurableUnacknowledged(format!(
-                "write anchor: {}",
-                e
-            )));
-        }
-
-        *seq_guard = next_seq;
-        *hash_guard = current_hash;
-        *self.lock_state(&self.anchor)? = new_anchor;
 
         Ok(AuditReceipt {
             #[cfg(test)]
@@ -1516,28 +1738,67 @@ impl AuditGate {
         })
     }
 
+    fn write_frame(
+        &self,
+        writer: &mut dyn AuditWriter,
+        offset: u64,
+        frame: &[u8],
+    ) -> Result<(), AuditError> {
+        #[cfg(test)]
+        if self.fault_injector.should_fail(FaultPoint::WriteRecord) {
+            return Err(AuditError::Io("injected write failure".into()));
+        }
+        #[cfg(test)]
+        if self.fault_injector.is_full(frame.len()) {
+            // As a disk does: what fits is written.
+            writer.write_all_at(offset, &frame[..frame.len() / 2])?;
+            return Err(AuditError::NoSpace("injected, record".into()));
+        }
+        writer
+            .write_all_at(offset, frame)
+            .map_err(|e| io_error("write record", e))?;
+
+        #[cfg(test)]
+        if self.fault_injector.should_fail(FaultPoint::FlushRecord) {
+            return Err(AuditError::Io("injected flush failure".into()));
+        }
+        #[cfg(test)]
+        if self.fault_injector.should_fail(FaultPoint::FsyncRecord) {
+            return Err(AuditError::Io("injected fsync failure".into()));
+        }
+        writer.sync_data().map_err(|e| io_error("fsync record", e))
+    }
+
+    /// Make the anchor say that the log has the last record.
+    fn attest(&self) -> Result<(), AuditError> {
+        #[cfg(test)]
+        if self.fault_injector.should_fail(FaultPoint::FsyncDir) {
+            return Err(AuditError::Io("injected fsync dir failure".into()));
+        }
+        fsync_dir(&self.dir_fd)?;
+
+        let anchor = AnchorState {
+            segment_index: *self.lock_state(&self.segment_index)?,
+            sequence: *self.lock_state(&self.sequence)?,
+            hash: *self.lock_state(&self.last_hash)?,
+        };
+        self.write_anchor(&anchor)?;
+        *self.lock_state(&self.anchor)? = anchor;
+        Ok(())
+    }
+
     /// Hand a durable record to the standard output, which never delays or fails the record.
     fn write_stdout(&self, record: DecodedFrame) {
         let Some(stdout) = &self.stdout else { return };
-        let chain = self.chain.get_or_init(|| {
-            let first = if record.sequence == 1 {
-                Ok(record.current_hash)
-            } else {
-                self.first_record_hash()
-            };
-            first.map_or_else(
-                |e| {
-                    log::warn!("audit lines carry no chain name: {e}");
-                    String::new()
-                },
-                |hash| audit_lines::chain_id(&hash),
-            )
+        let chain = self.chain_name().unwrap_or_else(|e| {
+            log::warn!("audit lines carry no chain name: {e}");
+            ""
         });
         match audit_lines::to_lines(stdout, chain, &record) {
             Ok(lines) => stdout.push(
                 lines,
                 Some(ChainPosition {
-                    chain: chain.clone(),
+                    chain: chain.to_string(),
                     sequence: record.sequence,
                 }),
             ),
@@ -1545,18 +1806,28 @@ impl AuditGate {
         }
     }
 
-    /// The hash of the chain's first record, which opening the gate has verified.
-    fn first_record_hash(&self) -> Result<[u8; 32], AuditError> {
+    /// The name of the chain. As long as no file was deleted, the first one has the record that gives
+    /// it; later the `audit.delete` records keep it.
+    fn chain_name(&self) -> Result<&str, AuditError> {
+        if let Some(chain) = self.chain.get() {
+            return Ok(chain);
+        }
         let mut file = open_file_at(
             &self.dir_fd,
-            "audit-000000.log",
+            &segment_name(0),
             OFlag::O_RDONLY | OFlag::O_NOFOLLOW,
             Mode::empty(),
         )?;
         file.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
-        let mut frame = Vec::new();
-        file.take(12 + MAX_FRAME_SIZE).read_to_end(&mut frame)?;
-        Ok(decode_frame(&frame)?.current_hash)
+        let first = read_frame(&mut file)?.ok_or(AuditError::TruncatedRecord)?;
+        Ok(self
+            .chain
+            .get_or_init(|| audit_lines::chain_id(&first.current_hash)))
+    }
+
+    /// Records that are no longer in the files, because of the limit or a full disk.
+    pub fn deleted_records(&self) -> u64 {
+        self.deleted.load(Ordering::Relaxed)
     }
 
     /// Records that the standard output did not get; `None` when they are not written there.
@@ -1575,90 +1846,102 @@ impl AuditGate {
         }
     }
 
-    /// Called only from `record`, under `append_lock`.
+    /// Go on in a new file. Called under `append_lock`. If it fails, the old one stays the current one.
     fn rotate_segment(&self) -> Result<(), AuditError> {
-        let seg_idx = self.lock_state(&self.segment_index)?;
-        let mut writer_guard = self.lock_state(&self.writer)?;
-        let hash_guard = self.lock_state(&self.last_hash)?;
-        let seq_guard = self.lock_state(&self.sequence)?;
-
-        writer_guard.sync_data().map_err(|e| {
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            AuditError::RotationFailed(format!("sync current: {}", e))
-        })?;
-
-        let next_idx = *seg_idx + 1;
-        let next_seq = *seq_guard + 1;
-        let prev_hash = *hash_guard;
-        let seg_name = format!("audit-{:06}.log", next_idx);
-
+        let old_size = {
+            let mut writer = self.lock_state(&self.writer)?;
+            writer
+                .sync_data()
+                .map_err(|e| io_error("sync current segment", e))?;
+            writer.current_offset()?
+        };
+        let old_index = *self.lock_state(&self.segment_index)?;
+        let index = old_index + 1;
+        let name = segment_name(index);
         let header = SegmentHeader {
             version: SCHEMA_VERSION,
-            segment_index: next_idx,
-            first_sequence: next_seq,
-            previous_final_hash: prev_hash,
+            segment_index: index,
+            first_sequence: *self.lock_state(&self.sequence)? + 1,
+            previous_final_hash: *self.lock_state(&self.last_hash)?,
         };
-        let encoded = header.encode();
 
+        let mut file = open_file_at(
+            &self.dir_fd,
+            &name,
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW,
+            Mode::from_bits_truncate(AUDIT_FILE_MODE),
+        )?;
+        let written = self
+            .write_header(&mut file, &header.encode())
+            .and_then(|()| check_file_at(&self.dir_fd, &name));
+        let inode = match written {
+            Ok((inode, _)) => inode,
+            Err(e) => {
+                let _ = unlinkat(&self.dir_fd, name.as_str(), UnlinkatFlags::NoRemoveDir);
+                return Err(e);
+            }
+        };
+
+        *self.lock_state(&self.current_segment)? = self.dir.join(&name);
+        *self.lock_state(&self.current_segment_name)? = name;
+        *self.lock_state(&self.writer)? = Box::new(FileWriter::new(file));
+        *self.lock_state(&self.segment_index)? = index;
+        *self.lock_state(&self.segment_file_ino)? = inode;
+        self.lock_state(&self.closed)?.push_back(ClosedSegment {
+            index: old_index,
+            size: old_size,
+        });
+        Ok(())
+    }
+
+    fn write_header(&self, file: &mut File, header: &[u8]) -> Result<(), AuditError> {
         #[cfg(test)]
         if self.fault_injector.should_fail(FaultPoint::WriteHeader) {
-            self.circuit_broken.store(true, Ordering::SeqCst);
             return Err(AuditError::RotationFailed(
                 "injected header write failure".into(),
             ));
         }
-
-        let fd = nix::fcntl::openat(
-            &self.dir_fd,
-            seg_name.as_str(),
-            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW,
-            Mode::from_bits_truncate(AUDIT_FILE_MODE),
-        )
-        .map_err(|e| AuditError::RotationFailed(format!("create segment: {}", e)))?;
-        let mut new_file = unsafe { File::from_raw_fd(fd.into_raw_fd()) };
-        new_file.write_all(&encoded)?;
+        #[cfg(test)]
+        if self.fault_injector.is_full(header.len()) {
+            return Err(AuditError::NoSpace("injected, header".into()));
+        }
+        file.write_all(header)?;
 
         #[cfg(test)]
         if self.fault_injector.should_fail(FaultPoint::FsyncHeader) {
-            self.circuit_broken.store(true, Ordering::SeqCst);
             return Err(AuditError::RotationFailed(
                 "injected header fsync failure".into(),
             ));
         }
-
-        new_file.sync_all()?;
-        fsync_dir(&self.dir_fd)?;
-
-        drop(writer_guard);
-        drop(hash_guard);
-        drop(seg_idx);
-
-        let file_for_write = open_file_at(
-            &self.dir_fd,
-            seg_name.as_str(),
-            OFlag::O_WRONLY | OFlag::O_NOFOLLOW,
-            Mode::from_bits_truncate(AUDIT_FILE_MODE),
-        )?;
-
-        let seg_ino = check_file_at(&self.dir_fd, seg_name.as_str())?.0;
-
-        *self.lock_state(&self.current_segment)? = self.dir.join(&seg_name);
-        *self.lock_state(&self.current_segment_name)? = seg_name;
-        *self.lock_state(&self.writer)? = Box::new(FileWriter::new(file_for_write));
-        *self.lock_state(&self.segment_index)? = next_idx;
-        *self.lock_state(&self.segment_file_ino)? = seg_ino;
-
-        Ok(())
+        file.sync_all()?;
+        fsync_dir(&self.dir_fd)
     }
 
+    /// Verify all files and count their records.
     pub fn verify_all(&self) -> Result<u64, AuditError> {
-        let segments = self.list_segments()?;
-        self.verify_all_segments(&segments)?;
-        let mut total = 0u64;
-        for seg in &segments {
-            total += self.count_records_in_segment(seg)?;
+        Ok(self.walk_all(&mut |_| Ok(()))?.records)
+    }
+
+    /// [`Self::walk_log`] while other records may be written, but no file is deleted.
+    fn walk_all(
+        &self,
+        each: &mut dyn FnMut(&DecodedFrame) -> Result<(), AuditError>,
+    ) -> Result<Log, AuditError> {
+        let _delete = self
+            .delete_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let written = self.current_sequence();
+        let log = self.walk_log(each)?;
+        // The newest file may end in the record that is being written, but not before the last one
+        // that was finished when this began.
+        let readable = log.segments.last().map_or(0, |last| last.next_sequence - 1);
+        if readable < written {
+            return Err(AuditError::RecordsMissing(format!(
+                "{written} were written, but after {readable} they are damaged or gone"
+            )));
         }
-        Ok(total)
+        Ok(log)
     }
 
     pub fn current_sequence(&self) -> u64 {
@@ -1703,61 +1986,24 @@ impl AuditGate {
     /// `operation.terminal` record, found in the last `max_segments` segments (ADR 0014 section
     /// 12). A crash between a reservation and its terminal record leaves such an orphan at the end
     /// of the log; opening the gate may rotate to a new segment, so a bound of two segments always
-    /// reaches the previous run's tail. Older segments are not scanned. Nothing is verified or
-    /// modified here.
+    /// reaches the previous run's tail. Older segments are not scanned. Nothing is modified here.
     pub fn open_reservations(&self, max_segments: usize) -> Result<Vec<AuditEvent>, AuditError> {
         let segments = self.list_segments()?;
         let first = segments.len().saturating_sub(max_segments);
         let mut reservations: Vec<AuditEvent> = Vec::new();
         let mut closed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for seg_path in &segments[first..] {
-            let seg_name = seg_path.file_name().unwrap().to_str().unwrap();
-            check_file_at(&self.dir_fd, seg_name)?;
-            let mut file = open_file_at(
-                &self.dir_fd,
-                seg_name,
-                OFlag::O_RDONLY | OFlag::O_NOFOLLOW,
-                Mode::empty(),
-            )?;
-            if file.metadata()?.len() <= HEADER_SIZE as u64 {
-                continue;
-            }
-            let mut header_buf = [0u8; HEADER_SIZE];
-            file.read_exact(&mut header_buf)?;
-            SegmentHeader::decode(&header_buf)?;
-            loop {
-                let mut magic_buf = [0u8; 4];
-                match file.read_exact(&mut magic_buf) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => return Err(e.into()),
-                }
-                let mut len_buf = [0u8; 8];
-                file.read_exact(&mut len_buf)?;
-                let frame_len = u64::from_le_bytes(len_buf);
-                if u32::from_le_bytes(magic_buf) != FRAME_MAGIC
-                    || !(FRAME_OVERHEAD as u64..=MAX_FRAME_SIZE).contains(&frame_len)
-                {
-                    return Err(AuditError::InvalidFrame(
-                        "bad frame in reservation scan".into(),
-                    ));
-                }
-                let mut frame_buf = vec![0u8; frame_len as usize];
-                file.read_exact(&mut frame_buf)?;
-                let mut full_frame = Vec::with_capacity(12 + frame_buf.len());
-                full_frame.extend_from_slice(&magic_buf);
-                full_frame.extend_from_slice(&len_buf);
-                full_frame.extend_from_slice(&frame_buf);
-                let decoded = decode_frame(&full_frame)?;
-                let Ok(event) = serde_json::from_slice::<AuditEvent>(&decoded.payload) else {
-                    continue;
+        for &index in &segments[first..] {
+            self.walk_segment(index, Tail::Strict, &mut |record| {
+                let Ok(event) = serde_json::from_slice::<AuditEvent>(&record.payload) else {
+                    return Ok(());
                 };
                 if let Some(id) = event.terminal_request_id() {
                     closed.insert(id.to_string());
                 } else if event.reservation_request_id().is_some() {
                     reservations.push(event);
                 }
-            }
+                Ok(())
+            })?;
         }
         reservations.retain(|event| {
             event
@@ -1775,97 +2021,26 @@ impl AuditGate {
         const MAX_EXPORT_ENTRIES: u64 = 1_000_000;
         const MAX_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
 
-        let entry_count = self.verify_all()?;
-        if entry_count > MAX_EXPORT_ENTRIES {
-            return Err(AuditError::SchemaViolation(format!(
-                "export would exceed max entries: {} > {}",
-                entry_count, MAX_EXPORT_ENTRIES
-            )));
-        }
-
-        let segments = self.list_segments()?;
-        let mut rows: Vec<ExportRow> = Vec::with_capacity(entry_count as usize);
-
-        for seg_path in &segments {
-            let seg_name = seg_path.file_name().unwrap().to_str().unwrap();
-            check_file_at(&self.dir_fd, seg_name)?;
-
-            let mut file = open_file_at(
-                &self.dir_fd,
-                seg_name,
-                OFlag::O_RDONLY | OFlag::O_NOFOLLOW,
-                Mode::empty(),
-            )?;
-            let file_size = file.metadata()?.len();
-            if file_size <= HEADER_SIZE as u64 {
-                continue;
+        let mut rows: Vec<ExportRow> = Vec::new();
+        let mut bytes = 0u64;
+        self.walk_all(&mut |record| {
+            bytes += 64 + record.payload.len() as u64;
+            if rows.len() as u64 >= MAX_EXPORT_ENTRIES || bytes > MAX_EXPORT_BYTES {
+                return Err(AuditError::SchemaViolation(format!(
+                    "an export has at most {MAX_EXPORT_ENTRIES} entries and {MAX_EXPORT_BYTES} bytes"
+                )));
             }
-
-            let mut header_buf = [0u8; HEADER_SIZE];
-            file.read_exact(&mut header_buf)?;
-            let _header = SegmentHeader::decode(&header_buf)?;
-
-            loop {
-                let mut magic_buf = [0u8; 4];
-                match file.read_exact(&mut magic_buf) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => return Err(e.into()),
-                }
-                let magic = u32::from_le_bytes(magic_buf);
-                if magic != FRAME_MAGIC {
-                    return Err(AuditError::InvalidFrame("bad frame magic in export".into()));
-                }
-                let mut len_buf = [0u8; 8];
-                file.read_exact(&mut len_buf)?;
-                let frame_len = u64::from_le_bytes(len_buf);
-                if frame_len < FRAME_OVERHEAD as u64 || frame_len > MAX_FRAME_SIZE {
-                    return Err(AuditError::InvalidFrame(format!(
-                        "bad frame length in export: {}",
-                        frame_len
-                    )));
-                }
-                let mut frame_buf = vec![0u8; frame_len as usize];
-                file.read_exact(&mut frame_buf)?;
-
-                let mut full_frame = Vec::with_capacity(4 + 8 + frame_len as usize);
-                full_frame.extend_from_slice(&magic_buf);
-                full_frame.extend_from_slice(&len_buf);
-                full_frame.extend_from_slice(&frame_buf);
-                let decoded = decode_frame(&full_frame)?;
-
-                let event: AuditEvent = serde_json::from_slice(&decoded.payload).map_err(|e| {
-                    AuditError::SchemaViolation(format!("parse audit event payload: {}", e))
-                })?;
-
-                rows.push(ExportRow {
-                    sequence: decoded.sequence,
-                    wall_time_ms: decoded.wall_time_ms,
-                    monotonic_ms: decoded.monotonic_ms,
-                    event,
-                });
-
-                if rows.len() as u64 > MAX_EXPORT_ENTRIES {
-                    return Err(AuditError::SchemaViolation(
-                        "export exceeded max entry bound".into(),
-                    ));
-                }
-            }
-        }
-
-        let total_bytes_estimate: u64 = rows
-            .iter()
-            .map(|r| {
-                let event_json = serde_json::to_vec(&r.event).unwrap_or_default();
-                64 + event_json.len() as u64
-            })
-            .sum();
-        if total_bytes_estimate > MAX_EXPORT_BYTES {
-            return Err(AuditError::SchemaViolation(format!(
-                "export would exceed max bytes: {} > {}",
-                total_bytes_estimate, MAX_EXPORT_BYTES
-            )));
-        }
+            let event = serde_json::from_slice(&record.payload).map_err(|e| {
+                AuditError::SchemaViolation(format!("parse audit event payload: {}", e))
+            })?;
+            rows.push(ExportRow {
+                sequence: record.sequence,
+                wall_time_ms: record.wall_time_ms,
+                monotonic_ms: record.monotonic_ms,
+                event,
+            });
+            Ok(())
+        })?;
 
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1998,6 +2173,9 @@ fn csv_escape(s: &str) -> String {
         s.to_string()
     }
 }
+
+#[cfg(test)]
+mod limit_tests;
 
 /// Test helper: decode the frames of an audit directory into their JSON payloads.
 #[cfg(test)]
@@ -2220,7 +2398,7 @@ mod tests {
         let r1 = gate.record(simple_event()).unwrap();
         let r2 = gate.record(simple_event()).unwrap();
         let segments = gate.list_segments().unwrap();
-        let mut file = File::open(&segments[0]).unwrap();
+        let mut file = File::open(audit_dir.join(segment_name(segments[0]))).unwrap();
         let mut header_buf = [0u8; HEADER_SIZE];
         file.read_exact(&mut header_buf).unwrap();
         let mut magic_buf = [0u8; 4];
