@@ -73,7 +73,8 @@ sequenceDiagram
   operations stop, as without a limit.
 - **Exports are not counted.** They stay in the directory until you delete them.
 - **An older version does not start with a shortened log** (0.36.0 and before: `sequence gap: expected 0`). To
-  go back to one, move the audit directory away first and keep it: the daemon then begins a new chain.
+  go back to one, remove `audit_max_mib` from the configuration, which it does not know, and move the audit
+  directory away first. Keep it: the daemon then begins a new chain.
 
 ### Collected lines
 
