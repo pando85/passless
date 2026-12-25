@@ -24,7 +24,7 @@ const MAX_START_URL_LEN: usize = 2048;
 /// Minor 6: `AdminRequest::Sync` and `SyncKey`.
 /// Minor 7: `BrowserCookies`, and `EnsureBrowser { direct_cdp }` for a pipe-mode profile, which
 /// earlier daemons refuse.
-/// Minor 8: `Sites`.
+/// Minor 8: `Sites`, `AwaitSignIn` and `SignInResult`.
 pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 8 };
 
 const MAX_RP_ID_LEN: usize = 253;
@@ -701,6 +701,45 @@ pub enum PrincipalRequest {
     /// The sites at which this session's profile may sign in with a passkey, from the policy in force
     /// and the rules that a person granted.
     Sites,
+    /// Keep the result of the sign-ins at `rp_id` that begin in this session's browser from now on, for
+    /// `SignInResult`. The answer is `policy_denied` at once when the rules refuse every sign-in there.
+    AwaitSignIn {
+        rp_id: String,
+    },
+    /// What became of the newest sign-in since `AwaitSignIn`. Each result is given once.
+    SignInResult {
+        rp_id: String,
+    },
+}
+
+/// What the daemon knows about a sign-in that an agent waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInState {
+    /// The session did not send `AwaitSignIn` for this site.
+    NotAwaited,
+    /// The site has not asked for a passkey since, or its result was given already.
+    NoRequest,
+    InProgress,
+    /// A person has to approve it.
+    WaitingForApproval,
+    /// The browser got a signature for the site. The site may still refuse it.
+    PasskeyUsed,
+    /// The rules, their limits or a person refused it.
+    PolicyDenied,
+    Failed,
+}
+
+/// The answer to `AwaitSignIn` and `SignInResult`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignInStatus {
+    /// The normalized RP ID.
+    pub rp_id: String,
+    pub state: SignInState,
+    /// Why it was refused or failed, as in the audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Whether a profile may sign in at a site.
@@ -836,6 +875,7 @@ pub enum PrincipalResponse {
     SignAssertionResult(SignAssertionResponse),
     AccessRequest(AccessRequestStatus),
     Sites(SiteList),
+    SignIn(SignInStatus),
 }
 
 /// One cookie of a [`PrincipalResponse::BrowserCookies`]. Its value signs in as the user: it is not
@@ -1826,6 +1866,9 @@ impl Validate for PrincipalRequest {
             }
             Self::BrowserCookies { url } => {
                 check_str(url, "browser_cookies: url", MAX_START_URL_LEN, &mut errors);
+            }
+            Self::AwaitSignIn { rp_id } | Self::SignInResult { rp_id } => {
+                check_str(rp_id, "sign_in: rp_id", MAX_RP_ID_LEN, &mut errors);
             }
             Self::RequestAccess {
                 rp_id,
@@ -3725,6 +3768,36 @@ mod tests {
         });
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains(r#""sign_in":"asks_a_person""#), "{json}");
+        let decoded: PrincipalResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn an_awaited_sign_in_round_trips() {
+        let rp_id = || "example.org".to_string();
+        for (request, json) in [
+            (
+                PrincipalRequest::AwaitSignIn { rp_id: rp_id() },
+                r#"{"await_sign_in":{"rp_id":"example.org"}}"#,
+            ),
+            (
+                PrincipalRequest::SignInResult { rp_id: rp_id() },
+                r#"{"sign_in_result":{"rp_id":"example.org"}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), json);
+            assert!(request.validate().is_ok());
+        }
+        let rp_id = String::new();
+        assert!(PrincipalRequest::AwaitSignIn { rp_id }.validate().is_err());
+
+        let response = PrincipalResponse::SignIn(SignInStatus {
+            rp_id: "example.org".into(),
+            state: SignInState::PolicyDenied,
+            reason: Some("headless".into()),
+        });
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(json.contains(r#""state":"policy_denied""#), "{json}");
         let decoded: PrincipalResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, response);
     }

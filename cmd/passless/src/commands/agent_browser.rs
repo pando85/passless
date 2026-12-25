@@ -747,7 +747,8 @@ pub fn dispatch_mcp(
         }
         McpAdapterKind::ChromeDevtools => {
             let tools = Tools {
-                sites: with_site_tools.then(|| SessionTool::for_sites(profile)),
+                sites: with_site_tools
+                    .then(|| SessionTool::for_sites(profile, McpAdapterKind::ChromeDevtools)),
                 ..Tools::default()
             };
             run_chrome_devtools(

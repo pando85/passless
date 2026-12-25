@@ -66,7 +66,7 @@ use passless_core::agent::{
     BrowserCookie, ExternalPrincipal, PrincipalRequest, PrincipalResponse, PrincipalSessionId,
     ProfileId, SessionEndReason,
 };
-use passless_core::{Error, Result};
+use passless_core::{Error, McpAdapterKind, Result};
 
 use serde::{Deserialize, Serialize};
 
@@ -1385,9 +1385,12 @@ pub(super) fn run_playwright(
         scrape: SignedInScrape::configured(profile, KeeperTool { keeper: for_scrape })
             .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
         sites: with_site_tools.then(|| {
-            Arc::new(SiteTools::new(KeeperTool {
-                keeper: Arc::clone(&keeper),
-            }))
+            Arc::new(SiteTools::new(
+                KeeperTool {
+                    keeper: Arc::clone(&keeper),
+                },
+                McpAdapterKind::Playwright,
+            ))
         }),
     };
     let result = supervise(child_command, executable, &keeper, tools.any());

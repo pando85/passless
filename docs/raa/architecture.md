@@ -216,7 +216,7 @@ What is sent and deleted when: [the user's page](sync.md#what-is-sent-and-when).
 
 ## A sign-in with a passkey
 
-The agent has no tool that signs. It uses the site like a person, for example with a click on "Sign in with a passkey", and
+The agent has no tool that signs by itself. It uses the site like a person, for example with a click on "Sign in with a passkey", and
 the page asks the browser. In the diagram, look at the daemon: it decides, writes the audit, and only then signs.
 
 <p align="center">
@@ -236,7 +236,8 @@ the page asks the browser. In the diagram, look at the daemon: it decides, write
 - **Limits** apply to a session: its lifetime (`max_session_ttl`) and its number of passkey operations
   (`max_operations`), both in the [profile](../agents/configuration.md).
 - **No audit, no signature.** If the record cannot be written, for example on a full disk, nothing is signed.
-- **When it is refused**, the agent sees only that the site did not get a passkey. The reason is in the audit.
+- **When it is refused**, the page learns only that it gets no passkey. The reason is in the audit, and in the answer of
+  [`passless_sign_in`](#a-sign-in-with-a-result).
 - **Two audits** fit together. The gateway's says which user or token called which tool. The daemon's says which passkey
   signed for which site, with the same user or token as `external_principal`. See
   [the audit trail](security.md#the-audit-trail).
@@ -274,6 +275,45 @@ sequenceDiagram
 - A `request` rule counts as `not_allowed` in the container, where nobody can be asked.
 
 [The answer in detail](../agents/browser-tools.md#where-the-agent-may-sign-in).
+
+## A sign-in with a result
+
+With `passless_sign_in` the agent learns what became of a sign-in. In the diagram, look at the two ways: the page asks for the
+passkey as always, and the tool asks the daemon what came of it. The page has no part in the answer.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant W as passless agent mcp
+    participant B as MCP server, browser
+    participant D as passless daemon
+
+    A->>W: passless_sign_in(site, url), through the gateway
+    W->>D: from now on, keep the results for this site
+    alt the rules refuse the site
+        D->>D: audit: policy.deny
+        D-->>W: policy_denied, reason
+    else
+        W->>B: open the page
+        B-->>W: text of the page, dropped
+        B->>D: the page asks for a passkey: rules, audit, signature
+        loop until there is a result, or time is up
+            W->>D: result for this site?
+            D-->>W: none yet, or what the daemon did
+        end
+    end
+    W-->>A: state, reason and a fixed text
+```
+
+- **Which requests count:** of this session's browser, for exactly this site, from a page of the site itself, and begun after
+  the call. A page or frame of another site cannot make a result, nor hide one.
+- **`passkey_used` is not "signed in".** The daemon knows that it signed. Whether the site accepted it is on the page, and the
+  answer says so.
+- **It presses no button.** If the page waits for a click, the answer is `no_passkey_request`. The agent clicks and calls again
+  with `open = false`.
+- The gateway checks `site` and `url` like those of a navigation, so it opens no private address.
+
+[All answers](../agents/browser-tools.md#signing-in-with-a-result).
 
 ## Reading a signed-in page with Firecrawl
 

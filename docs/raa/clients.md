@@ -112,7 +112,8 @@ Chromium and the same passkey rules; they differ in tools.
 | Pages | the current tab | every call names a `pageId` (from `list_pages`) |
 | Use it for | the default; what the image's smoke tests sign in with | clients and prompts written for chrome-devtools-mcp |
 
-Both have `passless_list_sites`: [where the agent may sign in](architecture.md#where-may-i-sign-in).
+Both have `passless_list_sites` ([where the agent may sign in](architecture.md#where-may-i-sign-in)) and `passless_sign_in`
+([a sign-in with a result](architecture.md#a-sign-in-with-a-result)).
 With Firecrawl configured, `playwright` sessions also have `passless_scrape`, which reads a signed-in page
 as Markdown ([guide](firecrawl.md)).
 

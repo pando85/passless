@@ -42,6 +42,7 @@ pub mod runtime;
 pub mod safe_fs;
 pub mod session;
 pub mod sign;
+pub mod sign_ins;
 pub mod storage_factory;
 pub mod sync;
 pub mod transport;

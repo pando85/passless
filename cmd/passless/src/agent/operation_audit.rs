@@ -42,6 +42,7 @@ use super::granted_rules::RequestSource;
 use super::policy_engine::PolicyRuntime;
 use super::refusal_ledger::{RefusalKey, RefusalLedger, SummaryTemplate};
 use super::session::AgentSession;
+use super::sign_ins::{Ceremony, Progress};
 
 /// What an audit record says about where an operation ran (ADR 0014 sections 5 and 13): the two
 /// deployment axes and the backend. Every field is null when unknown.
@@ -154,6 +155,10 @@ struct State {
     counter_after: Option<u32>,
     /// The first failure noted after the reservation.
     failure: Option<PolicyDenyReason>,
+    /// The refusal before it.
+    refusal: Option<PolicyDenyReason>,
+    /// Where an agent that waits for this ceremony learns its result.
+    awaited: Option<Ceremony>,
     /// Set while a reservation is open: its terminal record is still owed.
     reservation: Option<Reservation>,
 }
@@ -222,15 +227,38 @@ impl CeremonyAudit {
         &self.request_id
     }
 
-    /// Record the escalation the ceremony waited on.
+    /// Record the escalation the ceremony waits on.
     pub fn escalation(&self, escalation_id: &str) {
         self.state.borrow_mut().escalation_id = Some(escalation_id.to_string());
+        self.progress(Progress::Asking);
+    }
+
+    /// An agent waits for the result of this ceremony.
+    pub fn awaited(&self, ceremony: Option<Ceremony>) {
+        self.state.borrow_mut().awaited = ceremony;
+    }
+
+    /// It has a replay key of its own and goes on.
+    pub fn running(&self) {
+        self.progress(Progress::Running);
+    }
+
+    /// It gets the outcome of an earlier request, which counts instead of it.
+    pub fn duplicate(&self) {
+        self.state.borrow_mut().awaited = None;
+    }
+
+    fn progress(&self, progress: Progress) {
+        if let Some(ceremony) = &self.state.borrow().awaited {
+            ceremony.set(progress);
+        }
     }
 
     /// Record that the operation runs on an approval raised by `source` (audit schema version
     /// 5): an approved escalation the ceremony waited on, or a consumed pre-approval.
     pub fn approval_source(&self, source: RequestSource) {
         self.state.borrow_mut().approval_source = Some(source);
+        self.running();
     }
 
     /// Record the credential the operation selected, how it was selected and the counter before.
@@ -337,6 +365,7 @@ impl CeremonyAudit {
                 state.failure.get_or_insert(reason);
                 return;
             }
+            state.refusal = Some(reason);
             // Those that are not written in full count too.
             self.count(reason.into());
             let op = self.base(&state, &Self::snapshot(target));
@@ -410,6 +439,21 @@ impl CeremonyAudit {
             ),
         };
         self.terminal(failure);
+        self.tell(outcome.is_ok());
+    }
+
+    /// The agent that waits for this ceremony learns how it ended.
+    fn tell(&self, succeeded: bool) {
+        let mut state = self.state.borrow_mut();
+        let Some(ceremony) = state.awaited.take() else {
+            return;
+        };
+        let reason = state.failure.or(state.refusal);
+        ceremony.set(if succeeded {
+            Progress::PasskeyUsed
+        } else {
+            Progress::Refused(reason.unwrap_or(PolicyDenyReason::InternalFailure))
+        });
     }
 
     fn count(&self, result: OperationResult) {
@@ -446,6 +490,7 @@ impl Drop for CeremonyAudit {
     /// A ceremony that unwinds with its reservation open still owes the terminal record.
     fn drop(&mut self) {
         self.terminal(Some(PolicyDenyReason::Abandoned));
+        self.tell(false);
     }
 }
 

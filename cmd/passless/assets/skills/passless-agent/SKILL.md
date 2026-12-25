@@ -36,6 +36,17 @@ the only passkey you will use there.
 If your tools include `passless_list_sites`, it says at which sites you may sign in: `allowed`, or
 `asks_a_person` when the user has to approve it. It does not say where the user has an account.
 
+If your tools include `passless_sign_in`, use it for sign-ins: give it the `site` and, if you know it, the `url` of the
+sign-in page. It opens the page and says what became of the passkey request:
+
+- `passkey_used`: check on the page that you are signed in. The site may still have refused.
+- `no_passkey_request`: you may be signed in already. If not, press the site's sign-in button with the browser tools, then
+  call the tool again with `open` set to `false`.
+- `waiting_for_approval`: tell the user that a request for the site is waiting, leave the page open, and call it again
+  with `open` set to `false`.
+- `policy_denied`: stop, and tell the user the site and the `reason`.
+- `failed`: look at the page and the `reason` before you try again.
+
 ## Asking before you navigate
 
 When you know a site will need a passkey sign-in (or to create one), you can ask the user first instead

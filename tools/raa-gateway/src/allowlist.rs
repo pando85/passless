@@ -82,14 +82,17 @@ impl McpServer {
         tools.contains(&tool)
     }
 
-    /// Whether `tool` answers in JSON and leaves the browser alone. Its result stays as it is.
+    /// Whether `tool` answers in JSON, without text of a page. Its result stays as it is.
     pub fn answers_in_json(self, tool: &str) -> bool {
         match self {
             Self::Playwright => matches!(
                 tool,
-                "passless_list_accounts" | "passless_list_sites" | "passless_request_access"
+                "passless_list_accounts"
+                    | "passless_list_sites"
+                    | "passless_request_access"
+                    | "passless_sign_in"
             ),
-            Self::ChromeDevtools => tool == "passless_list_sites",
+            Self::ChromeDevtools => matches!(tool, "passless_list_sites" | "passless_sign_in"),
         }
     }
 
@@ -118,7 +121,7 @@ impl fmt::Display for McpServer {
 
 /// Default Playwright MCP allowlist: tools that neither run arbitrary code nor expose raw CDP,
 /// plus the Passless access tool and the signed-in scrape (listed only when configured) and the list
-/// of the sites where the profile may sign in.
+/// of the sites where the profile may sign in, and the sign-in itself.
 pub const PLAYWRIGHT_TOOLS: &[&str] = &[
     "browser_navigate",
     "browser_navigate_back",
@@ -138,14 +141,15 @@ pub const PLAYWRIGHT_TOOLS: &[&str] = &[
     "passless_list_sites",
     "passless_request_access",
     "passless_scrape",
+    "passless_sign_in",
 ];
 
 /// The tools that a wrapper has with `--with-site-tools`.
-const SITE_TOOLS: &[&str] = &["passless_list_sites"];
+const SITE_TOOLS: &[&str] = &["passless_list_sites", "passless_sign_in"];
 
 /// Default chrome-devtools-mcp allowlist (tool names of chrome-devtools-mcp 1.12): navigation,
 /// page management, snapshots, input, waiting and screenshots; and the list of the sites where the
-/// profile may sign in.
+/// profile may sign in, and the sign-in itself.
 ///
 /// Left out: script evaluation (`evaluate_script`); network and console inspection, which shows
 /// request headers, cookies and page data (`list_network_requests`, `get_network_request`,
@@ -172,6 +176,7 @@ pub const CHROME_DEVTOOLS_TOOLS: &[&str] = &[
     "handle_dialog",
     "resize_page",
     "passless_list_sites",
+    "passless_sign_in",
 ];
 
 /// chrome-devtools-mcp arguments refused even on allowed tools: `navigate_page.initScript` runs a
@@ -205,16 +210,23 @@ pub const PLAYWRIGHT_DENIED_ARGUMENTS: &[(&str, &str)] = &[
     ("browser_drop", "paths"),
 ];
 
-/// Playwright MCP arguments that open a URL (`browser_tabs` with `action: "new"`).
+/// Playwright MCP arguments that open a URL (`browser_tabs` with `action: "new"`). `passless_sign_in` opens
+/// `https://<site>/` without a `url`; a host alone is checked like that URL.
 pub const PLAYWRIGHT_URL_ARGUMENTS: &[(&str, &str)] = &[
     ("browser_navigate", "url"),
     ("browser_tabs", "url"),
     ("passless_scrape", "url"),
+    ("passless_sign_in", "site"),
+    ("passless_sign_in", "url"),
 ];
 
 /// chrome-devtools-mcp arguments that open a URL (`navigate_page` with `type: "url"`).
-pub const CHROME_DEVTOOLS_URL_ARGUMENTS: &[(&str, &str)] =
-    &[("navigate_page", "url"), ("new_page", "url")];
+pub const CHROME_DEVTOOLS_URL_ARGUMENTS: &[(&str, &str)] = &[
+    ("navigate_page", "url"),
+    ("new_page", "url"),
+    ("passless_sign_in", "site"),
+    ("passless_sign_in", "url"),
+];
 
 /// JSON-RPC "invalid params", which MCP uses for an unknown tool.
 pub const REFUSED_CODE: i64 = -32602;
@@ -511,7 +523,40 @@ mod tests {
             assert_eq!(read_only, 5);
         }
         assert!(!McpServer::Playwright.is_read_only("browser_click"));
+        assert!(!McpServer::Playwright.is_read_only("passless_sign_in"));
         assert!(!McpServer::ChromeDevtools.is_read_only("browser_snapshot"));
+    }
+
+    #[test]
+    fn a_sign_in_opens_no_private_site() {
+        for server in McpServer::ALL {
+            let list = Allowlist::for_server(server, None);
+            let check = |arguments: Value| {
+                let params = json!({ "name": "passless_sign_in", "arguments": arguments });
+                list.check_call(Some(&params))
+                    .map_err(|refusal| refusal.outcome)
+            };
+            let allowed = Ok("passless_sign_in".to_string());
+            assert_eq!(check(json!({ "site": "example.com" })), allowed);
+            let url = "https://login.example.com/in";
+            assert_eq!(check(json!({ "site": "example.com", "url": url })), allowed);
+            for private in [
+                "localhost",
+                "127.0.0.1",
+                "10.0.0.1",
+                "0x7f.1",
+                "169.254.169.254",
+            ] {
+                assert_eq!(
+                    check(json!({ "site": private })),
+                    Err("url_refused"),
+                    "{private}"
+                );
+                let url = format!("https://{private}/");
+                let both = json!({ "site": "example.com", "url": url });
+                assert_eq!(check(both), Err("url_refused"), "{private}");
+            }
+        }
     }
 
     fn tools_list() -> Value {

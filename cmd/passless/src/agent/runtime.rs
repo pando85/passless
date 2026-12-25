@@ -55,6 +55,7 @@ use super::policy_engine::PolicyRuntime;
 use super::profile_size;
 use super::prompt::{NotificationPrompter, ProcessSpawner};
 use super::sign::SignContextRegistry;
+use super::sign_ins::SignIns;
 use super::storage_factory::{create_storage_bundle_with_options, key_provider_for_config};
 use super::transport::{ReadinessRegistry, SignTransportServer, TransportOptions};
 use passless_core::agent::config::CdpExposeMode;
@@ -1346,6 +1347,8 @@ pub struct AgentRuntime {
     pre_request_refusals: pre_request::PreRequestRefusals,
     /// The session account selections (`RequestAccess { account }`), in memory only.
     account_selections: Arc<AccountSelections>,
+    /// The sign-ins that agents wait for, in memory only.
+    sign_ins: Arc<SignIns>,
     sync: super::sync::SyncService,
 }
 
@@ -1904,6 +1907,7 @@ impl AgentRuntime {
             human_path_automatic,
             pre_request_refusals: pre_request::PreRequestRefusals::default(),
             account_selections: Arc::new(AccountSelections::default()),
+            sign_ins: Arc::default(),
             sync,
         });
 
@@ -2201,6 +2205,7 @@ impl AgentRuntime {
             .map(|(_, session_id)| {
                 let ended = self.escalation.end_principal_session(session_id);
                 self.account_selections.session_ended(session_id);
+                self.sign_ins.session_ended(session_id);
                 ((*session_id).clone(), ended)
             })
             .collect();
@@ -5073,6 +5078,7 @@ impl AgentRuntime {
                                 escalation: self.escalation.clone(),
                                 audit_deployment: profile.audit_deployment(),
                                 account_selections: self.account_selections.clone(),
+                                sign_ins: self.sign_ins.clone(),
                             });
                             if let Err(e) = self.sign_registry.register_pending(
                                 bearer_token.clone(),
@@ -5515,6 +5521,15 @@ impl PrincipalHandler for AgentRuntime {
                     },
                 )
             }
+            PrincipalRequest::AwaitSignIn { rp_id } => {
+                let requester = pre_request::Requester {
+                    session_id,
+                    deadline,
+                    external_principal,
+                };
+                self.await_sign_in(&profile_id, profile, &requester, rp_id)
+            }
+            PrincipalRequest::SignInResult { rp_id } => self.sign_in_result(&session_id, rp_id),
             PrincipalRequest::Sites => Ok(PrincipalResponse::Sites(
                 self.sites_of(&profile_id, profile),
             )),
