@@ -11,6 +11,9 @@ mod notification;
 mod pin_storage;
 mod prompt_text;
 mod storage;
+#[cfg(all(test, feature = "tpm"))]
+#[path = "../tests/swtpm/mod.rs"]
+mod swtpm;
 #[cfg(feature = "sync")]
 mod sync;
 mod util;

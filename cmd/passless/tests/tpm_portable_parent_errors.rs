@@ -2,13 +2,14 @@
 
 #![cfg(feature = "tpm")]
 
+mod swtpm;
+
+use swtpm::Swtpm;
+
 use passless_rs::storage::tpm::portable::PortableParent;
 use passless_rs::storage::tpm::portable::parent::{
     build_parent_public, compute_name, derive_parent_material,
 };
-
-use std::process::{Child, Command};
-use std::time::Duration;
 
 use tss_esapi::Context;
 use tss_esapi::attributes::ObjectAttributesBuilder;
@@ -24,112 +25,6 @@ use tss_esapi::structures::{
     PublicEccParametersBuilder, SymmetricDefinitionObject,
 };
 use tss_esapi::traits::Marshall;
-
-struct SwtpmInstance {
-    child: Child,
-    port: u16,
-    _dir: tempfile::TempDir,
-}
-
-impl SwtpmInstance {
-    fn new(port_pair: (u16, u16)) -> Self {
-        let (ctrl_port, server_port) = port_pair;
-        let dir = tempfile::tempdir().expect("create temp dir");
-
-        let flags = std::env::var("PASSLESS_TEST_SWTPM_FLAGS")
-            .unwrap_or_else(|_| "not-need-init,startup-clear".into());
-        let _tcti_kind = std::env::var("PASSLESS_TEST_TCTI").unwrap_or_else(|_| "swtpm".into());
-        let no_ctrl = std::env::var("PASSLESS_TEST_NO_CTRL").is_ok();
-        let use_unix = std::env::var("PASSLESS_TEST_UNIX_SOCKET").is_ok();
-
-        let mut cmd = Command::new("swtpm");
-        cmd.arg("socket")
-            .arg("--tpmstate")
-            .arg(format!("dir={}", dir.path().display()))
-            .arg("--tpm2");
-
-        if !no_ctrl {
-            cmd.arg("--ctrl")
-                .arg(format!("type=tcp,port={}", ctrl_port));
-        }
-
-        if use_unix {
-            let sock_path = dir.path().join("swtpm.sock");
-            cmd.arg("--server")
-                .arg(format!("type=unixio,path={}", sock_path.display()));
-        } else {
-            cmd.arg("--server")
-                .arg(format!("type=tcp,port={}", server_port));
-        }
-
-        if !flags.is_empty() {
-            cmd.arg("--flags").arg(&flags);
-        }
-
-        let pid_file = dir.path().join("swtpm.pid");
-        cmd.arg("--pid").arg(format!("file={}", pid_file.display()));
-
-        cmd.arg("--daemon");
-
-        let child = cmd.spawn().expect("spawn swtpm");
-
-        let mut ready = false;
-        for _ in 0..100 {
-            std::thread::sleep(Duration::from_millis(50));
-            if use_unix {
-                let sock_path = dir.path().join("swtpm.sock");
-                if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
-                    ready = true;
-                    break;
-                }
-            } else if std::net::TcpStream::connect(("127.0.0.1", server_port)).is_ok() {
-                ready = true;
-                break;
-            }
-        }
-
-        if !ready {
-            panic!("swtpm failed to start");
-        }
-
-        if !no_ctrl {
-            for _ in 0..50 {
-                std::thread::sleep(Duration::from_millis(50));
-                if std::net::TcpStream::connect(("127.0.0.1", ctrl_port)).is_ok() {
-                    break;
-                }
-            }
-        }
-
-        std::thread::sleep(Duration::from_millis(200));
-
-        Self {
-            child,
-            port: server_port,
-            _dir: dir,
-        }
-    }
-
-    fn tcti(&self) -> String {
-        let tcti_kind = std::env::var("PASSLESS_TEST_TCTI").unwrap_or_else(|_| "swtpm".into());
-        match tcti_kind.as_str() {
-            "mssim" => format!("mssim:host=127.0.0.1,port={}", self.port),
-            _ => format!("swtpm:host=127.0.0.1,port={}", self.port),
-        }
-    }
-}
-
-impl Drop for SwtpmInstance {
-    fn drop(&mut self) {
-        if let Ok(pid_str) = std::fs::read_to_string(self._dir.path().join("swtpm.pid"))
-            && let Ok(pid) = pid_str.trim().parse::<u32>()
-        {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn create_foreign_persistent(context: &mut Context, handle_value: u32) {
     let object_attributes = ObjectAttributesBuilder::new()
@@ -181,7 +76,7 @@ fn create_foreign_persistent(context: &mut Context, handle_value: u32) {
 fn test_collision_foreign_object_at_persistent_handle() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((24512, 24511));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
 
@@ -250,7 +145,7 @@ fn test_collision_foreign_object_at_persistent_handle() {
 fn test_missing_parent_metadata() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((24522, 24521));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
 
@@ -282,7 +177,7 @@ fn test_missing_parent_metadata() {
 fn test_wrong_parent_mismatch() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let swtpm = SwtpmInstance::new((24532, 24531));
+    let swtpm = Swtpm::new();
     let dir = tempfile::tempdir().expect("create temp dir");
     let storage_dir = dir.path().to_path_buf();
 
