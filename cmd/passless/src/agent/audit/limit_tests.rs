@@ -278,6 +278,34 @@ fn a_file_that_no_record_says_was_deleted_is_missed() {
 }
 
 #[test]
+fn a_record_is_about_one_file_only() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("audit");
+    let gate = AuditGate::open_with_max_size(&dir, 1024).unwrap();
+    while files(&dir).len() < 3 {
+        gate.record(start_event()).unwrap();
+    }
+    let log = gate.walk_all(&mut |_| Ok(())).unwrap();
+    let [deleted, next, _] = &log.segments[..] else {
+        panic!("three files");
+    };
+    let record = gate.describe(0, AuditDeleteReason::Limit).unwrap();
+    assert!(deleted.is_deleted_by(&record) && next.follows_deleted(&record));
+    assert!(!next.is_deleted_by(&record) && !deleted.follows_deleted(&record));
+    let changes: [fn(&mut AuditDeleteMeta); 3] = [
+        |record| record.segment += 1,
+        |record| record.last_sequence += 1,
+        |record| record.last_hash = "00".repeat(32),
+    ];
+    for change in changes {
+        let mut other = record.clone();
+        change(&mut other);
+        assert!(!deleted.is_deleted_by(&other), "{other:?}");
+        assert!(!next.follows_deleted(&other), "{other:?}");
+    }
+}
+
+#[test]
 fn a_crash_before_the_deletion_is_made_good() {
     for limit in [Some(LIMIT), None] {
         let temp = TempDir::new().unwrap();
@@ -395,6 +423,7 @@ fn a_full_disk_deletes_nothing_without_a_limit() {
     assert!(gate.is_circuit_broken());
     assert!(files(&dir).len() > 3);
     assert_eq!(first_file(&dir), 0);
+    assert!(!gate.may_delete().unwrap());
     gate.verify_all().unwrap();
 }
 
@@ -430,6 +459,22 @@ fn the_files_can_be_read_while_old_ones_go() {
     gate.record(start_event()).unwrap();
     assert!(size(&dir) <= LIMIT);
     assert!(first_file(&dir) > 0);
+}
+
+#[test]
+fn a_record_that_waited_for_one_that_failed_is_refused() {
+    let temp = TempDir::new().unwrap();
+    let gate = open(&temp.path().join("audit"), None).unwrap();
+    std::thread::scope(|scope| {
+        let writing = gate.append_lock.lock().unwrap();
+        let waiting = scope.spawn(|| gate.record(start_event()));
+        std::thread::sleep(Duration::from_millis(200));
+        gate.break_circuit();
+        drop(writing);
+        let result = waiting.join().unwrap();
+        assert!(matches!(result, Err(AuditError::CircuitBroken(_))));
+    });
+    assert_eq!(gate.current_sequence(), 0);
 }
 
 #[test]
