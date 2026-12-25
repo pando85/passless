@@ -51,9 +51,59 @@ pub struct DaemonMetrics {
     pub browser_start_failures: u64,
     /// Browsers that exited by themselves.
     pub browser_crashes: u64,
+    /// Browsers that were ended because their profile took more than `agents.browser_profile_mib`.
+    pub browsers_over_limit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browsers: Option<Browsers>,
+    /// The volume with the browsers' profiles, or the fullest one of several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_volume: Option<Volume>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit: Option<Audit>,
+    /// Audit records that were deleted.
+    pub audit_deleted: BTreeMap<AuditDeleteReason, u64>,
     /// Audit records that standard output did not get; absent when they are not written there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_stdout_dropped: Option<u64>,
+}
+
+/// The browsers that run now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Browsers {
+    pub running: u64,
+    /// The memory that their processes do not share, in bytes.
+    pub memory: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Volume {
+    pub used: u64,
+    pub size: u64,
+}
+
+impl Volume {
+    /// Between 0 and 1.
+    pub fn part_used(&self) -> f64 {
+        self.used as f64 / self.size as f64
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Audit {
+    /// Records can be written. If not, the daemon signs nothing until it is started again.
+    pub works: bool,
+    /// What its files take, in bytes.
+    pub size: u64,
+}
+
+/// Why old audit records were deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditDeleteReason {
+    /// The log had reached `agents.audit_max_mib`.
+    Limit,
+    /// There was no space left for a new record.
+    DiskFull,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -165,7 +215,8 @@ display_as_serialized!(
     StorageOperation,
     StorageResult,
     VaultOperation,
-    VaultResult
+    VaultResult,
+    AuditDeleteReason
 );
 
 /// Counts. The lock is a leaf (`agent/LOCKING.md`): it is held to add a number or to copy them.
@@ -235,6 +286,14 @@ impl Metrics {
 
     pub fn browser_crash(&self) {
         self.update(|metrics| metrics.browser_crashes += 1);
+    }
+
+    pub fn browser_over_limit(&self) {
+        self.update(|metrics| metrics.browsers_over_limit += 1);
+    }
+
+    pub fn audit_deleted(&self, reason: AuditDeleteReason, records: u64) {
+        self.update(|metrics| *metrics.audit_deleted.entry(reason).or_default() += records);
     }
 }
 

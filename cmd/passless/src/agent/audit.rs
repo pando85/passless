@@ -16,13 +16,12 @@ use nix::unistd::{UnlinkatFlags, dup, unlinkat};
 use sha2::{Digest, Sha256};
 
 use super::audit_events::{
-    AuditDeleteMeta, AuditDeleteReason, AuditEvent, DaemonRecoverBuilder, DeletedInAll, DeletedOf,
-    RecoveryReason,
+    AuditDeleteMeta, AuditEvent, DaemonRecoverBuilder, DeletedInAll, DeletedOf, RecoveryReason,
 };
 use super::audit_lines;
 
 use passless_core::audit_stdout::{AuditStdout, ChainPosition, FLUSH_TIMEOUT};
-use passless_core::metrics::Metrics;
+use passless_core::metrics::{self, AuditDeleteReason, Metrics};
 
 // # Integrity model
 //
@@ -59,6 +58,8 @@ use passless_core::metrics::Metrics;
 //   * At least one file besides the current one always stays.
 //   * A full disk costs one file for a record.  If there is no space after that either, no other file
 //     goes, also not after a restart: something else took what it freed, or a snapshot still has it.
+//     And only two files go for this reason in a day, so that a disk that fills again and again
+//     does not cost the whole log.
 //   * Each `audit.delete` record also has the totals since the first deletion, because the ones before
 //     it are deleted in their turn.
 
@@ -81,6 +82,10 @@ const RESERVE_FILE: &str = "audit.reserve";
 /// Of the file that an export is written to first.
 const EXPORT_TMP_PREFIX: &str = ".audit-export-";
 const MAX_RESERVE_SIZE: u64 = 256 * 1024;
+/// So many files at most go for a full disk within [`DISK_FULL_PERIOD_MS`], also over restarts. If it is
+/// full more often than that, the operator has to look. A file is an eighth of the limit at most.
+const DISK_FULL_DELETIONS: usize = 2;
+const DISK_FULL_PERIOD_MS: u64 = 24 * 60 * 60 * 1000;
 const HASH_DOMAIN: &str = "passless/audit/record/v1";
 const HEADER_DOMAIN: &str = "passless/audit/header/v1";
 const ANCHOR_DOMAIN: &str = "passless/audit/anchor/v1";
@@ -663,6 +668,14 @@ struct Log {
     deletions: Vec<AuditDeleteMeta>,
     /// The last record is such a one, for a full disk: the record that needed the space is missing.
     ends_with_full_disk: bool,
+    /// When the files went that a full disk cost.
+    disk_full_at: Vec<u64>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 fn audit_delete_in(record: &DecodedFrame) -> Option<AuditDeleteMeta> {
@@ -795,6 +808,8 @@ pub struct AuditGate {
     deleted_in_all: Mutex<Option<DeletedInAll>>,
     /// The last file went for a record on a full disk, and that record is not written yet.
     waits_for_space: AtomicBool,
+    /// When the last [`DISK_FULL_DELETIONS`] files went that a full disk cost.
+    disk_full_at: Mutex<VecDeque<u64>>,
     /// Held to delete a file, and to read all of them. Taken after `append_lock`, or without it.
     delete_lock: Mutex<()>,
     segment_index: Mutex<u64>,
@@ -906,6 +921,7 @@ impl AuditGate {
             undeleted: Mutex::default(),
             deleted_in_all: Mutex::default(),
             waits_for_space: AtomicBool::new(false),
+            disk_full_at: Mutex::default(),
             delete_lock: Mutex::new(()),
             segment_index: Mutex::new(0),
             anchor: Mutex::new(AnchorState::initial()),
@@ -1035,6 +1051,9 @@ impl AuditGate {
         }
         self.waits_for_space
             .store(log.ends_with_full_disk, Ordering::Relaxed);
+        for at in log.disk_full_at {
+            self.disk_cost_a_file(at)?;
+        }
         *self.closed.lock().unwrap() = log
             .segments
             .iter()
@@ -1192,6 +1211,8 @@ impl AuditGate {
                 *self.lock_state(&self.undeleted)? = Some(deletion.clone());
                 break;
             }
+            let records = deletion.last_sequence - deletion.first_sequence + 1;
+            self.metrics.audit_deleted(deletion.reason, records);
             log.segments.remove(0);
         }
         Ok(())
@@ -1426,6 +1447,7 @@ impl AuditGate {
             records: 0,
             deletions: Vec::new(),
             ends_with_full_disk: false,
+            disk_full_at: Vec::new(),
         };
         for (at, &index) in indices.iter().enumerate() {
             let expected = indices[0] + at as u64;
@@ -1446,6 +1468,9 @@ impl AuditGate {
                 log.ends_with_full_disk = deletion
                     .as_ref()
                     .is_some_and(|d| d.reason == AuditDeleteReason::DiskFull);
+                if log.ends_with_full_disk {
+                    log.disk_full_at.push(record.wall_time_ms);
+                }
                 log.deletions.extend(deletion);
                 each(record)
             })?;
@@ -1547,8 +1572,9 @@ impl AuditGate {
     /// operation and storage locks (ADR 0014 invariant 23).
     fn lock_state<'a, T>(&self, mutex: &'a Mutex<T>) -> Result<MutexGuard<'a, T>, AuditError> {
         mutex.lock().map_err(|_| {
-            self.circuit_broken.store(true, Ordering::SeqCst);
-            AuditError::CircuitBroken("audit state lock poisoned".into())
+            let error = AuditError::CircuitBroken("audit state lock poisoned".into());
+            self.break_circuit(&error);
+            error
         })
     }
 
@@ -1573,8 +1599,13 @@ impl AuditGate {
         Ok(())
     }
 
-    fn break_circuit(&self) {
-        self.circuit_broken.store(true, Ordering::SeqCst);
+    /// The callers do not pass on why, so the log has to say it.
+    fn break_circuit(&self, why: &AuditError) {
+        if !self.circuit_broken.swap(true, Ordering::SeqCst) {
+            log::error!(
+                "agent audit: {why}. Agents can sign nothing until the daemon is restarted"
+            );
+        }
     }
 
     pub fn record(&self, event: AuditEvent) -> Result<AuditReceipt, AuditError> {
@@ -1589,14 +1620,14 @@ impl AuditGate {
         self.check_circuit()?;
         let receipt = self
             .append_with_room(&entry)
-            .inspect_err(|_| self.break_circuit())?;
+            .inspect_err(|e| self.break_circuit(e))?;
         // This record is written, so its operation may go on. The next one may not, unless only the
         // file is still there: the log is whole then, and takes more space than it should.
         if let Err(e) = self.keep_to_limit()
             && self.lock_state(&self.undeleted)?.is_none()
         {
             log::error!("agent audit: old records could not be deleted: {e}");
-            self.break_circuit();
+            self.break_circuit(&e);
         }
         Ok(receipt)
     }
@@ -1624,6 +1655,12 @@ impl AuditGate {
                          space, or a snapshot keeps it"
                     )));
                 }
+                if self.lock_state(&self.undeleted)?.is_none() && self.disk_was_full_too_often()? {
+                    return Err(AuditError::NoSpace(format!(
+                        "{why}, and {DISK_FULL_DELETIONS} old files were deleted for that within a day: \
+                         no more go"
+                    )));
+                }
                 log::warn!("agent audit: {why}; deleting the oldest records");
                 // Waits for a verification or an export: without space nothing goes on anyway.
                 let _delete = self
@@ -1636,6 +1673,22 @@ impl AuditGate {
             }
             result => result,
         }
+    }
+
+    fn disk_cost_a_file(&self, at: u64) -> Result<(), AuditError> {
+        let mut times = self.lock_state(&self.disk_full_at)?;
+        times.push_back(at);
+        if times.len() > DISK_FULL_DELETIONS {
+            times.pop_front();
+        }
+        Ok(())
+    }
+
+    /// A time in the future, after the clock was set back, counts as just now.
+    fn disk_was_full_too_often(&self) -> Result<bool, AuditError> {
+        let times = self.lock_state(&self.disk_full_at)?;
+        Ok(times.len() == DISK_FULL_DELETIONS
+            && now_ms().saturating_sub(times[0]) < DISK_FULL_PERIOD_MS)
     }
 
     /// Only with a limit, and never the last file before the current one: a restart looks there for
@@ -1679,6 +1732,9 @@ impl AuditGate {
                 let deletion = self.describe(oldest.index, reason)?;
                 let entry = Self::entry(&deletion.clone().into_event())?;
                 self.with_reserve(|| self.append(&entry))?;
+                if reason == AuditDeleteReason::DiskFull {
+                    self.disk_cost_a_file(now_ms())?;
+                }
                 *self.lock_state(&self.deleted_in_all)? = Some(deletion.in_all.clone());
                 self.with_reserve(|| self.attest())?;
                 deletion
@@ -1697,6 +1753,8 @@ impl AuditGate {
         self.lock_state(&self.closed)?.pop_front();
         self.deleted
             .store(deletion.last_sequence, Ordering::Relaxed);
+        let records = deletion.last_sequence - deletion.first_sequence + 1;
+        self.metrics.audit_deleted(deletion.reason, records);
         self.keep_reserve();
         log::warn!(
             "agent audit: deleted {name}, records {} to {} ({} bytes)",
@@ -1786,9 +1844,7 @@ impl AuditGate {
         let mut times = None;
         let before = self.lock_state(&self.deleted_in_all)?.clone();
         let before = before.unwrap_or_else(|| DeletedInAll {
-            since_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_millis() as u64),
+            since_ms: now_ms(),
             profiles: Vec::new(),
             other_records: 0,
         });
@@ -2006,6 +2062,31 @@ impl AuditGate {
 
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    /// Whether records can be written, and what the files take. Waits for a record under way.
+    pub fn status(&self) -> metrics::Audit {
+        let _append = self
+            .append_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let closed: u64 = self
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|segment| segment.size)
+            .sum();
+        let name = self
+            .current_segment_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let flags = nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW;
+        let current = nix::sys::stat::fstatat(&self.dir_fd, name.as_str(), flags);
+        metrics::Audit {
+            works: !self.is_circuit_broken(),
+            size: closed + current.map_or(0, |stat| stat.st_size as u64),
+        }
     }
 
     /// Before the process ends: give the standard output a moment to take the last records.

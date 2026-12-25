@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use log::warn;
 use passless_core::agent::BrowserLeaseId;
+use passless_core::metrics::{Browsers, Volume};
 
 use super::cdp_owner::numeric_proc_entries;
 use super::safe_fs::{Dir, MAX_COUNT_DEPTH, Space};
@@ -91,6 +92,39 @@ pub fn volume_is_full(path: &Path) -> bool {
     Dir::open_path(path)
         .and_then(|dir| dir.filesystem_free())
         .is_ok_and(|free| free < FULL_VOLUME_LEFT)
+}
+
+/// How full the volume of `path` is; `None` if there is no such directory yet.
+pub fn volume(path: &Path) -> Option<Volume> {
+    Dir::open_path(path).ok()?.filesystem().ok()
+}
+
+/// How many browsers run and what memory they take.
+pub fn browsers(profiles: &[OpenProfile]) -> Browsers {
+    let sessions = match profiles {
+        [] => Sessions::new(),
+        _ => sessions(),
+    };
+    let pids = profiles
+        .iter()
+        .filter_map(|profile| sessions.get(&profile.pid));
+    Browsers {
+        running: profiles.len() as u64,
+        memory: pids.flatten().map(|pid| own_memory(*pid)).sum(),
+    }
+}
+
+/// The memory in RAM that `pid` has for itself, in bytes: without files and what processes share, which
+/// would count once for each of them. Unlike `smaps`, everybody may read this of Chromium's sandboxed
+/// processes.
+fn own_memory(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:"))?;
+            line.trim().strip_suffix(" kB")?.parse::<u64>().ok()
+        })
+        .map_or(0, |kib| kib << 10)
 }
 
 /// The profile of a browser that runs.
@@ -420,11 +454,8 @@ mod tests {
         assert!(watch.is_due(&profile, later).is_some());
     }
 
-    #[test]
-    fn a_deleted_file_counts_while_the_browser_has_it_open() {
-        let (dir, other) = (tempdir(), tempdir());
-        let script =
-            "exec 3>file 4<file; head -c 2097152 /dev/zero >&3; rm file; echo; exec sleep 60";
+    /// A shell that leads a session of its own in `dir`, once `script` has printed a line.
+    fn start_session(dir: &tempfile::TempDir, script: &str) -> std::process::Child {
         let mut command = std::process::Command::new("/bin/sh");
         command
             .args(["-c", script])
@@ -437,10 +468,50 @@ mod tests {
                 Ok(())
             })
         };
-        let mut browser = command.spawn().unwrap();
+        let mut child = command.spawn().unwrap();
         let mut line = String::new();
-        let mut out = std::io::BufReader::new(browser.stdout.take().unwrap());
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
         std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+        child
+    }
+
+    #[test]
+    fn the_memory_of_a_browser_is_that_of_its_whole_session() {
+        assert_eq!(browsers(&[]), Browsers::default());
+        let dir = tempdir();
+        // The one with the memory is not the first process.
+        let script =
+            "(x=$(head -c 20000000 /dev/zero | tr '\\0' x); echo; sleep 60; echo $x) & wait";
+        let mut browser = start_session(&dir, script);
+        let mut profiles = [open(&dir), open(&dir)];
+        profiles[0].pid = browser.id();
+        profiles[1].pid = u32::MAX;
+        let found = browsers(&profiles);
+        crate::agent::browser::kill_with_descendants(browser.id());
+        browser.wait().unwrap();
+        assert_eq!(found.running, 2);
+        assert!(
+            (20_000_000..200_000_000).contains(&found.memory),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_volume_has_a_size() {
+        let dir = tempdir();
+        let volume = volume(&dir.path().canonicalize().unwrap()).unwrap();
+        assert!(volume.used <= volume.size && volume.size > 0);
+        assert!((0.0..=1.0).contains(&volume.part_used()));
+        assert_eq!(super::volume(Path::new("/nonexistent")), None);
+    }
+
+    #[test]
+    fn a_deleted_file_counts_while_the_browser_has_it_open() {
+        let (dir, other) = (tempdir(), tempdir());
+        let mut browser = start_session(
+            &dir,
+            "exec 3>file 4<file; head -c 2097152 /dev/zero >&3; rm file; echo; exec sleep 60",
+        );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 
         let mut profiles = [open(&dir), open(&other)];

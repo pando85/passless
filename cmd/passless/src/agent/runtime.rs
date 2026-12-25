@@ -1041,6 +1041,14 @@ fn resolve_user(username: &str) -> Result<ResolvedUser, RuntimeError> {
     })
 }
 
+/// Where the profiles of the browsers of an agent profile are.
+fn browser_runtime_root(config: &AgentProfileConfig) -> PathBuf {
+    config
+        .browser_runtime_root
+        .clone()
+        .unwrap_or_else(|| super::browser::default_runtime_root().1)
+}
+
 fn validate_browser_runtime_root_at_startup(
     path: &std::path::Path,
     expected_uid: u32,
@@ -2035,6 +2043,27 @@ impl AgentRuntime {
         );
     }
 
+    /// What was counted, and how things are now.
+    fn numbers(&self) -> DaemonMetrics {
+        // Reads `/proc` and asks file systems, so without a lock.
+        let profiles = self.manager().open_profiles();
+        let roots: BTreeSet<_> = self
+            .profiles
+            .values()
+            .map(|profile| browser_runtime_root(&profile.profile_config))
+            .collect();
+        DaemonMetrics {
+            browsers: Some(profile_size::browsers(&profiles)),
+            profile_volume: roots
+                .iter()
+                .filter_map(|root| profile_size::volume(root))
+                .max_by(|a, b| a.part_used().total_cmp(&b.part_used())),
+            audit: Some(self.audit_gate.status()),
+            audit_stdout_dropped: self.audit_gate.stdout_dropped(),
+            ..self.audit_gate.metrics().snapshot()
+        }
+    }
+
     /// End a browser at once, whose profile is over the limit.
     fn close_over_limit(&self, lease_id: &BrowserLeaseId) {
         let mut taken = {
@@ -2056,6 +2085,7 @@ impl AgentRuntime {
         };
         stop_browsers(taken.iter_mut().map(|(lease, _)| lease), timeouts);
         for (lease, _) in &taken {
+            self.audit_gate.metrics().browser_over_limit();
             warn!(
                 "browser lease {} of profile {} ended: its profile took more space, or had more \
                  files, than agents.browser_profile_mib allows",
@@ -4811,10 +4841,7 @@ impl AgentRuntime {
         let executable = launch.executable;
         let extra_args = launch.extra_args;
 
-        let runtime_root = profile_config
-            .browser_runtime_root
-            .clone()
-            .unwrap_or_else(|| super::browser::default_runtime_root().1);
+        let runtime_root = browser_runtime_root(profile_config);
 
         let browser_uid = profile.browser_uid.unwrap_or(profile.daemon_uid);
         let browser_gid = profile.browser_gid.unwrap_or(profile.daemon_gid);
@@ -5303,10 +5330,7 @@ impl AdminHandler for AgentRuntime {
             } => self.handle_launch_browser(profile_id, start_url.as_deref()),
             AdminRequest::Shutdown => self.handle_shutdown(),
             AdminRequest::SessionEnd { session_id } => self.handle_session_end(session_id),
-            AdminRequest::Metrics => Ok(AdminResponse::Metrics(DaemonMetrics {
-                audit_stdout_dropped: self.audit_gate.stdout_dropped(),
-                ..self.audit_gate.metrics().snapshot()
-            })),
+            AdminRequest::Metrics => Ok(AdminResponse::Metrics(self.numbers())),
         }
     }
 }

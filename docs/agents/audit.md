@@ -73,7 +73,9 @@ sequenceDiagram
 - **On a full disk** the daemon deletes the oldest file even below the limit and tries again. It keeps 256 KiB for
   the record about that, in `audit.reserve`. It never deletes the newest two files. If one deletion does not help, it
   deletes no more, and agent operations stop, as without a limit. Something else then takes the space, or a snapshot
-  of the file system (btrfs, ZFS, LVM) still holds the deleted file.
+  of the file system (btrfs, ZFS, LVM) still holds the deleted file. At most two files, a quarter of the
+  log, go this way within 24 hours, also over restarts. If agent operations stop, make room and restart the daemon: its
+  log says why it stopped.
 - **An old file that cannot be deleted** is tried again after each record and at each start, and the log takes more than
   its limit until then. The daemon's log has the error.
 - **An old file that is damaged** is not deleted, since nobody could say what was in it. Agent operations stop, and the

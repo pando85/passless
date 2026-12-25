@@ -271,10 +271,7 @@ impl AgentRuntime {
         // distinct-UID principal only gets a root-owned, principal-unwritable binary (V-H7).
         let launch = self.resolve_browser_launch(profile, profile_config, headed)?;
 
-        let runtime_root = profile_config
-            .browser_runtime_root
-            .clone()
-            .unwrap_or_else(|| crate::agent::browser::default_runtime_root().1);
+        let runtime_root = super::browser_runtime_root(profile_config);
         let rp_ids = profile_config.rule_rp_ids();
         let config = BrowserConfig {
             executable: launch.executable,

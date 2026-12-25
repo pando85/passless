@@ -9,11 +9,14 @@ use crate::audit::{Audit, Event};
 use crate::daemon::Daemon;
 use crate::peer::forward::Forwards;
 
-use passless_core::metrics::{Calls, DaemonMetrics};
+use passless_core::metrics::{
+    AuditDeleteReason, Calls, CeremonyAction, DaemonMetrics, OperationResult, VaultOperation,
+    VaultResult,
+};
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -30,6 +33,16 @@ const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 /// Upper bounds in seconds: from a tool that only reads the page to one that waits for it. The last one
 /// is beyond what most clients wait.
 const BUCKETS: [f64; 10] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
+
+/// How the start of a session can fail.
+const START_FAILURES: [&str; 6] = [
+    "unlock_failed",
+    "spawn_failed",
+    "error",
+    "timeout",
+    "wrapper_exited",
+    "response_too_large",
+];
 
 /// Counters with one label. Each [`Event`] of the audit has one.
 struct Family {
@@ -99,6 +112,8 @@ pub struct Metrics {
     events: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
     responses: Mutex<BTreeMap<u16, u64>>,
     durations: Mutex<BTreeMap<&'static str, Histogram>>,
+    audit_deleted: AtomicU64,
+    audit_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -129,6 +144,14 @@ impl Metrics {
         *lock(&self.events)
             .entry((family.name, outcome))
             .or_default() += 1;
+    }
+
+    pub fn audit_deleted(&self, records: u64) {
+        self.audit_deleted.fetch_add(records, Ordering::Relaxed);
+    }
+
+    pub fn audit_failed(&self) {
+        self.audit_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn response(&self, status: StatusCode) {
@@ -171,7 +194,13 @@ impl Metrics {
         let since = self.draining_since.get().map(Instant::elapsed);
         sample(out, name, &[], since.unwrap_or_default().as_secs_f64())?;
 
-        let events = lock(&self.events);
+        let mut events = lock(&self.events).clone();
+        // From the start: Prometheus does not see the first step of a series that begins with it, and an
+        // alert waits for these.
+        events.entry((AUTH_BACKOFFS.name, "blocked")).or_default();
+        for outcome in START_FAILURES {
+            events.entry((SESSION_STARTS.name, outcome)).or_default();
+        }
         for family in &FAMILIES {
             describe(out, family.name, "counter", family.help)?;
             for ((name, value), count) in events.iter() {
@@ -180,7 +209,6 @@ impl Metrics {
                 }
             }
         }
-        drop(events);
 
         let name = "raa_gateway_http_responses_total";
         describe(out, name, "counter", "Responses at /mcp.")?;
@@ -205,6 +233,14 @@ impl Metrics {
             sample(out, &format!("{name}_count"), &[method], count)?;
         }
 
+        let name = "raa_gateway_audit_deleted_total";
+        let help = "Audit records that were deleted with the oldest file.";
+        describe(out, name, "counter", help)?;
+        sample(out, name, &[], self.audit_deleted.load(Ordering::Relaxed))?;
+        let name = "raa_gateway_audit_failures_total";
+        let help = "Audit records that could not be written to the log.";
+        describe(out, name, "counter", help)?;
+        sample(out, name, &[], self.audit_failures.load(Ordering::Relaxed))?;
         if let Some(dropped) = audit_dropped {
             let name = "raa_gateway_audit_dropped_total";
             let help = "Audit records that standard output did not get; the file has them.";
@@ -225,8 +261,33 @@ fn write_forwards(out: &mut String, forwards: &Forwards) -> fmt::Result {
     Ok(())
 }
 
+const VAULT_OPERATIONS: [VaultOperation; 6] = [
+    VaultOperation::Login,
+    VaultOperation::Revoke,
+    VaultOperation::List,
+    VaultOperation::Read,
+    VaultOperation::Write,
+    VaultOperation::Delete,
+];
+
 /// `daemon`: its numbers, if it gave any.
-fn write_daemon(out: &mut String, daemon: Option<DaemonMetrics>) -> fmt::Result {
+fn write_daemon(out: &mut String, mut daemon: Option<DaemonMetrics>) -> fmt::Result {
+    if let Some(daemon) = &mut daemon {
+        // Alerts wait for these too.
+        for action in [CeremonyAction::Register, CeremonyAction::Authenticate] {
+            let results = daemon.ceremonies.entry(action).or_default();
+            results.entry(OperationResult::Error).or_default();
+        }
+        // Not without Vault.
+        if !daemon.vault.is_empty() {
+            for operation in VAULT_OPERATIONS {
+                let results = &mut daemon.vault.entry(operation).or_default().results;
+                results.entry(VaultResult::Refused).or_default();
+                results.entry(VaultResult::Unavailable).or_default();
+            }
+        }
+    }
+
     let name = "passless_up";
     describe(out, name, "gauge", "Whether the daemon told its numbers.")?;
     sample(out, name, &[], u8::from(daemon.is_some()))?;
@@ -269,6 +330,11 @@ fn write_daemon(out: &mut String, daemon: Option<DaemonMetrics>) -> fmt::Result 
             Some(daemon.browser_crashes),
         ),
         (
+            "passless_browsers_over_limit_total",
+            "Browsers that were ended because their profile took too much space.",
+            Some(daemon.browsers_over_limit),
+        ),
+        (
             "passless_audit_dropped_total",
             "Audit records that standard output did not get; the file has them.",
             daemon.audit_stdout_dropped,
@@ -277,6 +343,54 @@ fn write_daemon(out: &mut String, daemon: Option<DaemonMetrics>) -> fmt::Result 
         if let Some(count) = count {
             describe(out, name, "counter", help)?;
             sample(out, name, &[], count)?;
+        }
+    }
+
+    if daemon.audit.is_some() {
+        let name = "passless_audit_deleted_total";
+        let help = "Audit records that were deleted with the oldest file.";
+        describe(out, name, "counter", help)?;
+        // From the start too, for an alert.
+        for reason in [AuditDeleteReason::Limit, AuditDeleteReason::DiskFull] {
+            let count = daemon.audit_deleted.get(&reason).unwrap_or(&0);
+            sample(out, name, &[("reason", &reason)], count)?;
+        }
+    }
+    for (name, help, value) in [
+        (
+            "passless_browsers",
+            "Browsers that run.",
+            daemon.browsers.map(|browsers| browsers.running),
+        ),
+        (
+            "passless_browser_memory_bytes",
+            "Memory of all browsers, without what their processes share.",
+            daemon.browsers.map(|browsers| browsers.memory),
+        ),
+        (
+            "passless_profile_volume_used_bytes",
+            "What is used of the volume with the browsers' profiles.",
+            daemon.profile_volume.map(|volume| volume.used),
+        ),
+        (
+            "passless_profile_volume_size_bytes",
+            "The size of the volume with the browsers' profiles.",
+            daemon.profile_volume.map(|volume| volume.size),
+        ),
+        (
+            "passless_audit_size_bytes",
+            "What the files of the audit take.",
+            daemon.audit.map(|audit| audit.size),
+        ),
+        (
+            "passless_audit_works",
+            "0 when the daemon could not write its audit: it signs nothing until it is restarted.",
+            daemon.audit.map(|audit| u64::from(audit.works)),
+        ),
+    ] {
+        if let Some(value) = value {
+            describe(out, name, "gauge", help)?;
+            sample(out, name, &[], value)?;
         }
     }
     Ok(())
@@ -382,7 +496,7 @@ pub async fn serve(
 mod tests {
     use super::*;
 
-    use passless_core::metrics::{CeremonyAction, OperationResult, VaultOperation, VaultResult};
+    use passless_core::metrics::{Browsers, Volume};
 
     #[test]
     fn renders_the_text_format() {
@@ -394,6 +508,9 @@ mod tests {
         metrics.event(Event::SessionEnd, "deleted");
         metrics.event(Event::Refusal, "refused");
         metrics.response(StatusCode::OK);
+        metrics.audit_deleted(9);
+        metrics.audit_deleted(1);
+        metrics.audit_failed();
         for millis in [50, 51, 200_000] {
             metrics.request_took("tools/call", Duration::from_millis(millis));
         }
@@ -405,6 +522,8 @@ mod tests {
             "# TYPE raa_gateway_session_ends_total counter\n\
              raa_gateway_session_ends_total{reason=\"deleted\"} 2\n",
             "raa_gateway_refusals_total{reason=\"refused\"} 1\n",
+            "raa_gateway_auth_backoffs_total{outcome=\"blocked\"} 0\n",
+            "raa_gateway_session_starts_total{outcome=\"spawn_failed\"} 0\n",
             "raa_gateway_http_responses_total{code=\"200\"} 1\n",
             "_bucket{method=\"tools/call\",le=\"0.05\"} 1\n",
             "_bucket{method=\"tools/call\",le=\"0.1\"} 2\n",
@@ -413,11 +532,46 @@ mod tests {
             "_sum{method=\"tools/call\"} 200.101\n",
             "_count{method=\"tools/call\"} 3\n",
             "raa_gateway_audit_dropped_total 3\n",
+            "\nraa_gateway_audit_deleted_total 10\n",
+            "\nraa_gateway_audit_failures_total 1\n",
         ] {
             assert!(text.contains(expected), "{expected}\nin\n{text}");
         }
         // Without lines on standard output none can be lost.
         assert!(!metrics.render(8, None).contains("audit_dropped"));
+    }
+
+    #[test]
+    fn renders_what_the_daemon_has_now() {
+        let mut daemon = DaemonMetrics {
+            browsers_over_limit: 2,
+            browsers: Some(Browsers {
+                running: 3,
+                memory: 1 << 30,
+            }),
+            profile_volume: Some(Volume { used: 10, size: 40 }),
+            audit: Some(passless_core::metrics::Audit {
+                works: false,
+                size: 77,
+            }),
+            ..DaemonMetrics::default()
+        };
+        daemon.audit_deleted.insert(AuditDeleteReason::DiskFull, 5);
+        let mut text = String::new();
+        write_daemon(&mut text, Some(daemon)).unwrap();
+        for expected in [
+            "\npassless_browsers_over_limit_total 2\n",
+            "# TYPE passless_browsers gauge\npassless_browsers 3\n",
+            "\npassless_browser_memory_bytes 1073741824\n",
+            "\npassless_profile_volume_used_bytes 10\n",
+            "\npassless_profile_volume_size_bytes 40\n",
+            "\npassless_audit_size_bytes 77\n",
+            "\npassless_audit_works 0\n",
+            "passless_audit_deleted_total{reason=\"limit\"} 0\n\
+             passless_audit_deleted_total{reason=\"disk_full\"} 5\n",
+        ] {
+            assert!(text.contains(expected), "{expected}\nin\n{text}");
+        }
     }
 
     #[test]
@@ -443,8 +597,10 @@ mod tests {
         for expected in [
             "passless_up 1\n",
             "passless_ceremonies_total{action=\"authenticate\",result=\"replay_served\"} 2\n",
-            "# TYPE passless_vault_requests_total counter\n\
-             passless_vault_requests_total{operation=\"read\",result=\"unavailable\"} 3\n",
+            "passless_ceremonies_total{action=\"register\",result=\"error\"} 0\n",
+            "# TYPE passless_vault_requests_total counter\n",
+            "passless_vault_requests_total{operation=\"read\",result=\"unavailable\"} 3\n",
+            "passless_vault_requests_total{operation=\"login\",result=\"refused\"} 0\n",
             "passless_vault_requests_seconds_total{operation=\"read\"} 1.5\n",
             "\npassless_sign_count_conflicts_total 4\n",
             "\npassless_browser_starts_total 0\n",
@@ -452,6 +608,17 @@ mod tests {
             assert!(text.contains(expected), "{expected}\nin\n{text}");
         }
         assert!(!text.contains("audit_dropped"));
+        assert!(!render(Some(DaemonMetrics::default())).contains("vault_requests_total{"));
+        for name in [
+            "passless_browsers ",
+            "passless_audit_",
+            "passless_profile_volume",
+        ] {
+            assert!(
+                !text.contains(name),
+                "{name} of a daemon that does not tell it"
+            );
+        }
         assert!(render(None).ends_with("passless_up 0\n"));
     }
 }
