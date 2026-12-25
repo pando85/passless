@@ -1639,22 +1639,50 @@ async fn handles_protocol_versions_like_an_http_client() {
     gateway.stop().await;
 }
 
-fn fast_backoff() -> BackoffConfig {
+/// The third failure starts a wait that no test sees the end of.
+fn long_backoff() -> BackoffConfig {
     BackoffConfig {
         after: 3,
-        initial: Duration::from_millis(400),
-        max: Duration::from_secs(1),
+        initial: Duration::from_secs(60),
         ..BackoffConfig::default()
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn backs_off_repeated_authentication_failures() {
+    // On a busy machine a wait can be over before the test sees it. Then again, with a longer one.
+    for wait in [400, 4_000, 40_000].map(Duration::from_millis) {
+        if backs_off_for(wait).await {
+            return;
+        }
+    }
+    panic!("never seen in time");
+}
+
+/// Whether both waits were seen: `wait`, and twice as long after the next failure. Neither may be shorter.
+async fn backs_off_for(wait: Duration) -> bool {
     let gateway = Gateway::start(Options {
-        backoff: fast_backoff(),
+        backoff: BackoffConfig {
+            after: 3,
+            initial: wait,
+            max: wait * 2,
+            ..BackoffConfig::default()
+        },
         ..Options::default()
     })
     .await;
+    let is_over = |since: std::time::Instant, wait: Duration, status: u16| {
+        if status == 429 {
+            return false;
+        }
+        assert!(
+            since.elapsed() >= wait,
+            "{status} after {:?}",
+            since.elapsed()
+        );
+        true
+    };
+    let seconds = |wait: Duration| wait.as_secs_f64().ceil() as u64;
     // Missing or non-Bearer credentials do not count (clients probe for an auth scheme).
     for _ in 0..5 {
         assert_eq!(gateway.post(None, None, &initialize(1)).await.status, 401);
@@ -1670,7 +1698,9 @@ async fn backs_off_repeated_authentication_failures() {
         assert_eq!(basic.status, 401);
     }
     // Wrong bearer tokens do; `X-Forwarded-For` from an untrusted peer changes nothing.
+    let mut failed = std::time::Instant::now();
     for i in 0..3 {
+        failed = std::time::Instant::now();
         let forwarded = format!("X-Forwarded-For: 203.0.113.{i}");
         let wrong = gateway
             .request_with(
@@ -1687,20 +1717,31 @@ async fn backs_off_repeated_authentication_failures() {
     let throttled = gateway
         .post(Some(&gateway.alice), None, &initialize(1))
         .await;
-    assert_eq!(throttled.status, 429, "{}", throttled.text());
-    assert_eq!(throttled.header("retry-after"), Some("1"));
+    if is_over(failed, wait, throttled.status) {
+        gateway.stop().await;
+        return false;
+    }
+    let retry_after = throttled.header("retry-after").unwrap();
+    assert!((1..=seconds(wait)).contains(&retry_after.parse().unwrap()));
     let throttled = gateway
         .request("DELETE", Some(&gateway.alice), Some("x"), None)
         .await;
-    assert_eq!(throttled.status, 429);
+    if is_over(failed, wait, throttled.status) {
+        gateway.stop().await;
+        return false;
+    }
 
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(wait + Duration::from_millis(50)).await;
     gateway.initialize(&gateway.alice).await;
     // The failures are not forgotten on success: the next wrong token waits twice as long.
+    let failed = std::time::Instant::now();
     let wrong = gateway.post(Some("wrong"), None, &initialize(1)).await;
     assert_eq!(wrong.status, 401);
     let throttled = gateway.post(Some(&gateway.bob), None, &initialize(1)).await;
-    assert_eq!(throttled.status, 429);
+    if is_over(failed, wait * 2, throttled.status) {
+        gateway.stop().await;
+        return false;
+    }
 
     let audit = gateway.audit_lines();
     let failures = audit
@@ -1725,27 +1766,20 @@ async fn backs_off_repeated_authentication_failures() {
         })
         .collect();
     // One `throttled` record per wait, however many requests it refuses.
-    assert_eq!(
-        backoff,
-        [
-            ("blocked", 1),
-            ("throttled", 1),
-            ("blocked", 1),
-            ("throttled", 1)
-        ]
-    );
+    let outcomes = backoff.iter().map(|(outcome, _)| *outcome);
+    let waits: Vec<_> = backoff.iter().map(|(_, seconds)| *seconds).collect();
+    assert!(outcomes.eq(["blocked", "throttled", "blocked", "throttled"]));
+    assert_eq!([waits[0], waits[2]], [seconds(wait), seconds(wait * 2)]);
+    assert!((1..=waits[0]).contains(&waits[1]) && (1..=waits[2]).contains(&waits[3]));
     gateway.stop().await;
+    true
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_guesses_do_not_outrun_the_backoff() {
     let gateway = Arc::new(
         Gateway::start(Options {
-            backoff: BackoffConfig {
-                after: 3,
-                initial: Duration::from_secs(60),
-                ..BackoffConfig::default()
-            },
+            backoff: long_backoff(),
             ..Options::default()
         })
         .await,
@@ -1781,7 +1815,7 @@ async fn concurrent_guesses_do_not_outrun_the_backoff() {
 #[tokio::test(flavor = "multi_thread")]
 async fn backoff_follows_forwarded_for_from_trusted_proxies() {
     let gateway = Gateway::start(Options {
-        backoff: fast_backoff(),
+        backoff: long_backoff(),
         trusted_proxies: TrustedProxies::new(vec!["127.0.0.1".parse().unwrap()]),
         ..Options::default()
     })
@@ -3433,8 +3467,7 @@ async fn a_refusal_does_not_wait_for_the_body() {
         oidc: idp.oidc(),
         backoff: BackoffConfig {
             after: 2,
-            initial: Duration::from_secs(60),
-            ..fast_backoff()
+            ..long_backoff()
         },
         ..Options::default()
     })
