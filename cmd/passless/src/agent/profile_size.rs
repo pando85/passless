@@ -411,6 +411,8 @@ mod tests {
         let later = now + LOOK_INTERVAL;
         seen(&mut watch, 0, later);
         assert!(watch.is_due(&profile, now).is_some(), "it grew fast");
+        // More than the other tests store meanwhile, which must not look like fast growth.
+        fs::write(dir.path().join("cache"), vec![1; 16 * LIMIT as usize]).unwrap();
         let used = profile.dir.filesystem_used().unwrap();
         profile.limit = 4 * used;
         seen(&mut watch, 0, later);
