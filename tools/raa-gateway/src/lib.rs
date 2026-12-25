@@ -11,6 +11,7 @@ pub mod backoff;
 pub mod config;
 pub mod connections;
 pub mod daemon;
+pub mod drain;
 pub mod files;
 pub mod handle;
 mod logfile;

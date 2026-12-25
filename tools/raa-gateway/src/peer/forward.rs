@@ -12,7 +12,7 @@ use crate::lookup;
 use crate::share::{Full, Limits, Share, Shares};
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -30,14 +30,17 @@ use hyper::body::{Frame, Incoming};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 /// To connect, the TLS handshake included. A gateway that takes longer counts as gone.
 const CONNECT_LIMIT: Duration = Duration::from_secs(2);
+/// Between attempts to reach the others at the start.
+const RETRY: Duration = Duration::from_secs(1);
 /// How long a gateway that could not be reached gets no new sessions.
 const SKIP: Duration = Duration::from_secs(10);
 /// How long a user is not asked for again whom all gateways refused. Anyone at the identity provider can have
@@ -204,14 +207,11 @@ impl Others {
     ///
     /// Also returns whether these are all that there are.
     pub async fn in_order(&self, user: &str) -> (Vec<IpAddr>, bool) {
-        let (addresses, mut complete) = self.addresses().await;
+        let (others, mut complete) = self.others().await;
         let mut unreachable = self.lock_unreachable();
         unreachable.retain(|_, since| since.elapsed() < SKIP);
-        let mut all: Vec<_> = addresses
-            .iter()
-            .map(IpAddr::to_canonical)
-            // With two address families each gateway is listed twice.
-            .filter(|address| address.is_ipv4() == self.own.is_ipv4() && *address != self.own)
+        let mut all: Vec<_> = others
+            .into_iter()
             .filter(|address| {
                 let skipped = unreachable.contains_key(address);
                 complete &= !skipped;
@@ -220,8 +220,69 @@ impl Others {
             .chain([self.own])
             .collect();
         all.sort_by_cached_key(|address| Reverse(weight(user, *address)));
-        all.dedup();
         (all, complete)
+    }
+
+    /// The addresses of the others, and whether these are surely all.
+    async fn others(&self) -> (BTreeSet<IpAddr>, bool) {
+        let (addresses, all) = self.addresses().await;
+        let others = addresses
+            .iter()
+            .map(IpAddr::to_canonical)
+            // With two address families each gateway is listed twice.
+            .filter(|address| address.is_ipv4() == self.own.is_ipv4() && *address != self.own);
+        (others.collect(), all)
+    }
+
+    /// Wait until this gateway has reached each of the others once, for `limit` at most. A network policy may let it
+    /// through only a while after its start, and until then clients would lose the sessions that others have.
+    pub async fn reach(&self, limit: Duration) {
+        if limit.is_zero() {
+            return;
+        }
+        let mut reached = BTreeSet::new();
+        let mut missing = BTreeMap::new();
+        let reaching = async {
+            loop {
+                let (others, all) = self.others().await;
+                missing = others
+                    .difference(&reached)
+                    .map(|to| (*to, "no answer yet".to_string()))
+                    .collect();
+                let mut attempts = JoinSet::new();
+                for to in missing.keys().copied() {
+                    let greet = greet(self.tls.clone(), SocketAddr::new(to, self.port));
+                    attempts.spawn(async move { (to, greet.await) });
+                }
+                while let Some(Ok((to, answered))) = attempts.join_next().await {
+                    match answered {
+                        Ok(()) => {
+                            missing.remove(&to);
+                            reached.insert(to);
+                        }
+                        Err(e) => _ = missing.insert(to, e.to_string()),
+                    }
+                }
+                if all && missing.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(RETRY).await;
+            }
+        };
+        if tokio::time::timeout(limit, reaching).await.is_ok() {
+            return;
+        }
+        if missing.is_empty() {
+            log::info!(
+                "peers: the name of the others cannot be looked up; this may be the first gateway"
+            );
+        } else {
+            let missing: Vec<_> = missing.iter().map(|(to, e)| format!("{to}: {e}")).collect();
+            let missing = missing.join("; ");
+            log::warn!(
+                "peers: could not reach every gateway, clients may lose their sessions: {missing}"
+            );
+        }
     }
 
     /// Remember that no gateway knows `user`.
@@ -312,7 +373,7 @@ impl Others {
             Full::User => Failed::Busy,
             Full::All => Failed::Overloaded,
         })?;
-        let stream = match self.connect(to).await {
+        let stream = match connect(self.tls.clone(), SocketAddr::new(to, self.port)).await {
             Ok(stream) => {
                 self.lock_unreachable().remove(&to);
                 stream
@@ -405,21 +466,6 @@ impl Others {
             .unwrap_or_else(|e| Err(lost(&e)))
     }
 
-    /// A connection to the peer at `to`, which has shown the peers' certificate: whatever else has the
-    /// address by now gets nothing, above all not the user's token.
-    async fn connect(&self, to: IpAddr) -> std::io::Result<TlsStream<TcpStream>> {
-        let connect = async {
-            let stream = TcpStream::connect(SocketAddr::new(to, self.port)).await?;
-            keep_alive(&stream)?;
-            TlsConnector::from(self.tls.current().client)
-                .connect(self.tls.name().clone(), stream)
-                .await
-        };
-        tokio::time::timeout(CONNECT_LIMIT, connect)
-            .await
-            .unwrap_or_else(|_| Err(std::io::Error::other("no answer in time")))
-    }
-
     /// While a gateway is gone, each request for its sessions finds that out again.
     fn tell_unreachable(&self, problem: fmt::Arguments<'_>) {
         let level = if self.unreachable_told.now() {
@@ -429,6 +475,39 @@ impl Others {
         };
         log::log!(level, "peers: {problem}");
     }
+}
+
+/// A connection to the peer at `to`, which has shown the peers' certificate: whatever else has the address by
+/// now gets nothing, above all not the user's token.
+async fn connect(tls: PeerTls, to: SocketAddr) -> std::io::Result<TlsStream<TcpStream>> {
+    let connect = async {
+        let stream = TcpStream::connect(to).await?;
+        keep_alive(&stream)?;
+        TlsConnector::from(tls.current().client)
+            .connect(tls.name().clone(), stream)
+            .await
+    };
+    tokio::time::timeout(CONNECT_LIMIT, connect)
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("no answer in time")))
+}
+
+/// Get any answer from the peer at `to`. The handshake alone does not show that it takes this gateway's
+/// certificate: in TLS 1.3 this end is through before the other one has checked it.
+async fn greet(tls: PeerTls, to: SocketAddr) -> std::io::Result<()> {
+    let mut stream = connect(tls, to).await?;
+    let ask = async {
+        let request = b"GET / HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n";
+        stream.write_all(request).await?;
+        // Nothing is served there, and 404 is an answer.
+        match stream.read(&mut [0; 512]).await? {
+            0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            _ => Ok(()),
+        }
+    };
+    tokio::time::timeout(CONNECT_LIMIT, ask)
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("no answer in time")))
 }
 
 /// Whether this gateway lacks something, so that nothing was found out about the other one.
@@ -626,6 +705,7 @@ mod tests {
             members,
             tls: PeerTls::load(files, "peers.test").unwrap(),
             reload: crate::tls::DEFAULT_RELOAD,
+            reach: Duration::ZERO,
             forwards: Arc::default(),
         };
         let limits = super::super::limits(1, 1);
@@ -634,6 +714,21 @@ mod tests {
 
     fn fixed(addresses: &[&str]) -> Members {
         Members::Fixed(addresses.iter().map(|a| a.parse().unwrap()).collect())
+    }
+
+    /// A lookup that fails may hide the others, so it is tried again, but not for ever.
+    #[tokio::test]
+    async fn waits_for_a_lookup_that_works() {
+        let limit = Duration::from_millis(1500);
+        let took = async |members| {
+            let started = Instant::now();
+            others("10.0.0.1", members).reach(limit).await;
+            started.elapsed()
+        };
+        assert!(took(fixed(&["10.0.0.1"])).await < limit);
+        // Fails without a question to a name server.
+        let failing = took(Members::Name("\0".to_string())).await;
+        assert!((limit..limit * 3).contains(&failing), "{failing:?}");
     }
 
     #[tokio::test]

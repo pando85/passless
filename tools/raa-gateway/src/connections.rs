@@ -78,7 +78,7 @@ pub struct Limits {
     pub body: Duration,
     /// When a client is gone: it answers no probe, or takes nothing of what it is sent.
     pub dead: Duration,
-    /// For the requests that are open when the server stops.
+    /// For the requests that are open when the ports close.
     pub last: Duration,
 }
 
@@ -371,7 +371,7 @@ pub fn overloaded(text: &'static str) -> Response {
 }
 
 /// Serve `app` on `listener`, over HTTPS if there is a certificate, until `shutdown` completes, and then the
-/// requests that are still open, for [`Limits::last`]. The connections of those that take longer are returned;
+/// requests that are still open, until `last` does. The connections of those that take longer are returned;
 /// dropping them closes them.
 ///
 /// Handlers whose requests may take long, or have a body, need [`Place::receive`] or [`Place::accept`], and before it
@@ -382,6 +382,7 @@ pub async fn serve(
     limits: Limits,
     app: Router,
     shutdown: impl Future<Output = ()>,
+    last: impl Future<Output = ()>,
 ) -> JoinSet<()> {
     let room = Arc::new(Room {
         places: Arc::new(Semaphore::new(limits.connections)),
@@ -430,8 +431,12 @@ pub async fn serve(
         while connections.try_join_next().is_some() {}
     }
     drop(listener);
-    let end = tokio::time::Instant::now() + limits.last;
-    if !all_end(&mut connections, LAST_REQUESTS.min(limits.last)).await {
+    let mut last = std::pin::pin!(last);
+    let over = tokio::select! {
+        ended = all_end(&mut connections, LAST_REQUESTS) => ended,
+        () = &mut last => true,
+    };
+    if !connections.is_empty() {
         while let Some((id, _)) = {
             let waiting = room.waiting();
             waiting.replaceable()
@@ -440,9 +445,20 @@ pub async fn serve(
                 let _ = waiter.close.send(());
             }
         }
-        all_end(&mut connections, end - tokio::time::Instant::now()).await;
+    }
+    if !over {
+        ended_before(&mut connections, last).await;
     }
     connections
+}
+
+/// Wait until all `connections` have ended or `last` completes.
+pub async fn ended_before(connections: &mut JoinSet<()>, last: impl Future<Output = ()>) {
+    let all = async { while connections.join_next().await.is_some() {} };
+    tokio::select! {
+        () = all => {}
+        () = last => {}
+    }
 }
 
 /// Wait until all `connections` have ended; false if that takes longer than `limit`.
@@ -672,7 +688,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let left = serve(listener, tls, limits, app, async { _ = stopped.await }).await;
+            let shutdown = async { _ = stopped.await };
+            let last = async { tokio::time::sleep(limits.last).await };
+            let left = serve(listener, tls, limits, app, shutdown, last).await;
             left.len()
         });
         Server {

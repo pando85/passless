@@ -447,7 +447,7 @@ is used twice. A site may still see two sign-ins arrive in the other order, whic
 under a key that all pods share. A gateway connects only to an address it can verify, so a client cannot name
 one, and a session on a pod that started a second ago is found without waiting for DNS. A bad MAC, which includes
 another user's handle, is answered like an unknown session. Logs show the random part. Done, as are the rules for new sessions and
-the hop below, except that no gateway says `draining` yet.
+the hop below.
 
 **New sessions** go to the user's pod. A headless `Service` lists the pods, also the ones that are not ready;
 each gateway orders them in a way that depends only on the user (rendezvous hashing on issuer and subject)
@@ -489,13 +489,13 @@ where the handle travels.
 - **Draining**, only with several pods: refuse new sessions, keep serving, and stop when no session is left or
   after `drain_timeout` (10 minutes). A session idle for 5 minutes counts as finished; both are settings. What
   is left then ends in parallel. With one pod the default is 0: the new pod waits for the old one, so draining
-  would be an outage. If the daemon dies, the gateway stops at once.
-- **`/readyz`:** the daemon answers, the gateway is not draining, and it has had the keys of one identity
-  provider and, with [slots](#v2-b-process-separation), a slot once. One provider is enough, so that another that is
-  down does not keep out everybody; the log names it. With several replicas, a pod without the keys of one provider can
-  then get its users: the high availability gate looks at this again. Not whether Vault or the provider answer now: an
-  outage would take every pod out together. The keys do not count while there are static tokens. Done, except for
-  draining and slots.
+  would be an outage. If the daemon dies, the gateway stops at once. Done.
+- **`/readyz`:** the daemon answers, the gateway is not draining, and it has had the keys of one identity provider
+  and, with [slots](#v2-b-process-separation), a slot once. At its start, a gateway with peers also waits until each
+  of them has answered it once, 15 seconds at most. One provider is enough, so that another that is down does not keep
+  out everybody; the log names it. With several replicas, a pod without the keys of one provider can then get its
+  users: the high availability gate looks at this again. Not whether Vault or the provider answer now: an outage would
+  take every pod out together. The keys do not count while there are static tokens. Done, except for slots.
 - **Chart:** `replicaCount`, `RollingUpdate`, `PodDisruptionBudget`, spread over nodes, a grace period derived
   from the drain limit. Refused at install unless users come from `oidc`, passkeys are in Vault, and the peer
   certificate and key are set. `/data` is an `emptyDir`.
