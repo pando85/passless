@@ -132,6 +132,8 @@ pub type ClientCheck = Arc<dyn Fn(SocketAddr, SocketAddr) -> Result<(), String> 
 pub struct BrowserPipes {
     pub to_browser: File,
     pub from_browser: File,
+    /// What the browser has not taken yet.
+    pub unsent: VecDeque<u8>,
     /// What was read and is not a whole message yet.
     pub unread: Vec<u8>,
     /// What comes first is the rest of a message that nobody wants.
@@ -293,7 +295,7 @@ impl CdpRelay {
             next_daemon_id: DAEMON_ID_BASE,
             to_browser: pipes.to_browser,
             from_browser: pipes.from_browser,
-            outgoing: VecDeque::new(),
+            outgoing: pipes.unsent,
             incoming: pipes.unread,
             skipping: pipes.skip_first,
             scanned: 0,
@@ -399,7 +401,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 }
 
 /// Write what `queue` holds until `sink` takes no more or it `is_over`.
-fn write_queue(
+pub(super) fn write_queue(
     queue: &mut VecDeque<u8>,
     sink: &mut impl Write,
     is_over: impl Fn() -> bool,

@@ -134,6 +134,7 @@ fn start_for(
         BrowserPipes {
             to_browser,
             from_browser,
+            unsent: Default::default(),
             unread: Vec::new(),
             skip_first: false,
             filter,
@@ -583,6 +584,7 @@ fn the_rest_of_an_unwanted_message_is_skipped() {
         BrowserPipes {
             to_browser,
             from_browser,
+            unsent: Default::default(),
             unread: Vec::new(),
             skip_first: true,
             filter: ExtensionCdpFilter::new(EXTENSION),

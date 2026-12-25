@@ -5705,6 +5705,7 @@ mod tests {
 
     mod over_limit;
     mod session_end;
+    mod stopped_browser;
 
     /// A storage that only reports a credential count.
     struct CountOnlyStorage(usize);
