@@ -850,14 +850,17 @@ fn a_client_that_reads_too_slowly_goes() {
     );
     let endpoint = setup.relay.endpoint();
     let mut client = connect(endpoint, None).unwrap();
-    let request = json!({"id": 1, "method": "Test.big", "params": {"size": 32 * 1024 * 1024}});
+    let size = 32 * 1024 * 1024;
+    let request = json!({"id": 1, "method": "Test.big", "params": {"size": size}});
     client.send(Message::text(request.to_string())).unwrap();
-    // It takes a little all the time, and the relay makes progress with every read.
+    // It takes a little all the time, and the relay makes progress with every read. To take all
+    // of it would need more than 25 seconds.
     let start = Instant::now();
     let mut buffer = vec![0; 64 * 1024];
+    let mut taken = 0;
     let mut next = None;
-    while start.elapsed() < 8 * stall && next.is_none() {
-        let _ = client.get_mut().read(&mut buffer);
+    while taken < size && start.elapsed() < 12 * WAIT && next.is_none() {
+        taken += client.get_mut().read(&mut buffer).unwrap_or(0);
         std::thread::sleep(Duration::from_millis(50));
         next = connect(endpoint, None).ok();
     }
