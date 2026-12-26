@@ -84,6 +84,9 @@ sequenceDiagram
 - **An older version does not start with a shortened log** (0.36.0 and before: `sequence gap: expected 0`). To
   go back to one, remove `audit_max_mib` from the configuration, which it does not know, and move the audit
   directory away first. Keep it: the daemon then begins a new chain.
+- **An older version cannot export records that it does not know.** After going back from 0.38.0 to 0.37.1, agents sign in and
+  `verify` passes, but `export` fails with `unknown variant` once the log has a `quota.reached` or `browser_lease.relay`
+  record. Nothing is lost: 0.38.0 exports all of it again.
 
 ### A quota for each user
 
