@@ -69,8 +69,12 @@ node --test tools/agent-validation/tests/test-cdp-event-capture.js
 echo "=== Phase 2c: node tests (Gate C real-RP driver) ===" >&2
 node --test tools/agent-validation/tests/test-gate-c-real-rp.js
 
-echo "=== Phase 3: cargo test (parallel) ===" >&2
-timeout 600s cargo test --all-features -- \
+# Built with a limit of its own: a slow build is not a test that hangs.
+echo "=== Phase 3: build the tests ===" >&2
+timeout 1200s cargo test --all-features --no-run
+
+echo "=== Phase 3b: cargo test (parallel) ===" >&2
+timeout 900s cargo test --all-features -- \
     --skip agent::prompt::dbus_tests \
     --skip tpm_portable_missing_parent_errors \
     --skip agent::browser::tests::test_cdp_pipes_drop_closes_fds \
