@@ -948,6 +948,27 @@ fn a_profile_that_a_reload_removes_ends_at_once_and_stays_out() {
 }
 
 #[test]
+fn a_disabled_profile_is_not_synced_until_it_is_enabled() {
+    let daemon = Daemon::start();
+    let token = daemon.dir.path().join("token");
+    std::fs::write(&token, "token\n").unwrap();
+    let refused_as_disabled = || {
+        let sync = daemon
+            .passless(&["agent-admin", "sync", "info", "many"])
+            .stdin(std::fs::File::open(&token).unwrap())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&sync.stderr).contains("'many' is disabled")
+    };
+    assert!(!refused_as_disabled());
+    daemon.admin_ok(&["profile", "disable", "many"]);
+    assert!(refused_as_disabled());
+    daemon.admin_ok(&["profile", "enable", "many"]);
+    assert!(!refused_as_disabled());
+}
+
+#[test]
 fn a_finished_session_leaves_no_descriptor_open() {
     let mut daemon = Daemon::start();
     let launch = |daemon: &mut Daemon| {
