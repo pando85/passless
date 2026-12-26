@@ -75,7 +75,12 @@ fn a_user_without_quota_begins_nothing_and_ends_as_always() {
             profile,
         )
     };
-    assert_eq!(browser(&alice).unwrap_err().message, refused.message);
+    // The minutes can be others than a moment ago.
+    let without_minutes = |message: &str| message.replace(|c: char| c.is_ascii_digit(), "");
+    assert_eq!(
+        without_minutes(&browser(&alice).unwrap_err().message),
+        without_minutes(&refused.message)
+    );
 
     let kinds = || {
         let records = read_audit_events(&dir.join("audit"));
