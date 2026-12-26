@@ -107,7 +107,7 @@ impl Part {
 }
 
 /// What the browser's proxy lets through beside the public Internet, and what it does not. The texts are those of
-/// [`PrivateSite`](crate::addresses::PrivateSite) and [`IpNet`](crate::addresses::IpNet).
+/// [`PrivateSite`] and [`IpNet`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
