@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 const VERSION: libc::c_uint = 1;
@@ -64,8 +65,48 @@ pub fn read_only_below(paths: &[&str]) -> io::Result<()> {
         3 | 4 => 15,
         _ => 16,
     };
+    let paths = paths.iter().map(PathBuf::from).collect();
+    restrict((1 << kinds) - 1, READ_FILE | READ_DIR, paths)
+}
+
+/// What a program may read of `/proc` beside its own directory: nothing there is about a process.
+const GENERAL: [&str; 9] = [
+    "cpuinfo",
+    "filesystems",
+    "loadavg",
+    "meminfo",
+    "stat",
+    "sys",
+    "uptime",
+    "version",
+    "vmstat",
+];
+
+/// From now on this process and what it starts read no file about another process: `/proc` names those outside of
+/// its PID namespace too, and `/proc/PID/net` has the connections of their network. Chromium's sandbox lists
+/// directories there, which goes on. Does nothing if there is no Landlock.
+pub fn hide_processes() -> io::Result<()> {
+    if version()?.is_none() {
+        return Ok(());
+    }
+    // Landlock only knows what is allowed.
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir("/")? {
+        let path = entry?.path();
+        if path != Path::new("/proc") {
+            paths.push(path);
+        }
+    }
+    let proc = Path::new("/proc");
+    paths.extend(GENERAL.iter().map(|name| proc.join(name)));
+    paths.push(proc.join("self"));
+    restrict(READ_FILE, READ_FILE, paths)
+}
+
+/// Refuse the kinds of access in `handled`, but `allowed` below `paths`.
+fn restrict(handled: u64, allowed: u64, paths: Vec<PathBuf>) -> io::Result<()> {
     let rules = Ruleset {
-        handled_access_fs: (1 << kinds) - 1,
+        handled_access_fs: handled,
     };
     let check = |result: i64| match result {
         0.. => Ok(result),
@@ -91,7 +132,7 @@ pub fn read_only_below(paths: &[&str]) -> io::Result<()> {
             result => result?,
         };
         let rule = PathBeneath {
-            allowed_access: READ_FILE | READ_DIR,
+            allowed_access: allowed,
             parent_fd: dir.as_raw_fd(),
         };
         // SAFETY: a plain call with a valid pointer.

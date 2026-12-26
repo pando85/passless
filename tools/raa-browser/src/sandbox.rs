@@ -8,6 +8,7 @@
 //!    process outside of it: not to stop it, and not to change its limits or its priority.
 //! 3. The program.
 
+use crate::landlock;
 use crate::seccomp::{self, Filter};
 
 use std::ffi::OsString;
@@ -204,6 +205,8 @@ fn run_program(program: &[OsString]) -> Result<i32, String> {
     let child = match unsafe { libc::fork() } {
         -1 => return Err(failed("cannot start a process")),
         0 => {
+            landlock::hide_processes()
+                .map_err(|e| format!("cannot hide the processes of the slot: {e}"))?;
             let error = Command::new(&program[0]).args(&program[1..]).exec();
             return Err(format!("cannot run {}: {error}", program[0].display()));
         }

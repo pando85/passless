@@ -827,12 +827,6 @@ fn program() {
                 libc::getpriority(libc::PRIO_PROCESS, 0)
             }));
             say(format!("cpus {:?}", std::thread::available_parallelism()));
-            for file in ["autogroup", "oom_score_adj", "coredump_filter"] {
-                let value = fs::read_to_string(format!("/proc/1/{file}"));
-                // The number of the group is of no interest.
-                let value = value.map(|v| v.split_whitespace().last().map(String::from));
-                say(format!("{file} {value:?}"));
-            }
             hear();
         }
         // Leave something where no volume is.
@@ -986,8 +980,7 @@ fn program() {
                         "listens".into()
                     }
                     "abstract" => failure(UnixStream::connect_addr(&abstract_name())),
-                    "attack" => attack(PROXY),
-                    "capabilities" => capabilities(PROXY),
+                    "attack" => attack(),
                     "flood" => {
                         let start = Instant::now();
                         (0..360).for_each(|_| drop(through_proxy(to)));
@@ -1027,36 +1020,30 @@ fn through_proxy(to: &str) -> String {
     format!("{} {text}", answer[3])
 }
 
-/// What the process that was started as `program` may do in its user namespace.
-fn capabilities(program: &str) -> String {
-    let is_it =
-        |path: &Path| fs::read_to_string(path.join("cmdline")).is_ok_and(|line| line == program);
-    let mut paths = fs::read_dir("/proc")
-        .unwrap()
-        .map(|entry| entry.unwrap().path());
-    let status =
-        fs::read_to_string(paths.find(|path| is_it(path)).unwrap().join("status")).unwrap();
-    let sets = status.lines().filter(|line| {
-        ["CapInh", "CapPrm", "CapEff", "CapAmb"]
-            .iter()
-            .any(|set| line.starts_with(set))
+/// Look into all processes of the slot but this one and the first process of its PID namespace, and do all to them
+/// that a user may do to processes of its own.
+fn attack() -> String {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let own = ["Pid:", "PPid:"].map(|name| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        line.unwrap().trim().to_string()
     });
-    let all = sets.map(|line| line.split_once(':').unwrap().1.trim());
-    all.map(|set| u64::from_str_radix(set, 16).unwrap().to_string())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Do all that a user may do to processes of its own to the one that was started as `victim`.
-fn attack(victim: &str) -> String {
     let (mut seen, mut won) = (0, Vec::new());
     for entry in fs::read_dir("/proc").unwrap() {
         let path = entry.unwrap().path();
-        if fs::read_to_string(path.join("cmdline")).ok().as_deref() != Some(victim) {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let Ok(pid) = name.parse::<i32>() else {
+            continue;
+        };
+        if own.iter().any(|own| own == name) {
             continue;
         }
         seen += 1;
-        for file in ["mem", "environ", "auxv", "maps", "syscall"] {
+        // Those in `net` have the connections of everything in the network of that process.
+        for file in [
+            "mem", "environ", "auxv", "maps", "syscall", "cmdline", "status", "net/tcp",
+            "net/tcp6", "net/unix",
+        ] {
             let mut one = [0];
             let read = fs::File::open(path.join(file)).and_then(|mut f| f.read(&mut one));
             // The memory at address 0 cannot be read, but whoever gets that far can read the rest.
@@ -1081,7 +1068,6 @@ fn attack(victim: &str) -> String {
             }
         }
         // Its number out there names nothing here, or another process.
-        let pid = path.file_name().unwrap().to_str().unwrap().parse().unwrap();
         // SAFETY: plain calls. The first process of this PID namespace ignores the signal.
         unsafe {
             libc::kill(pid, libc::SIGSTOP);
@@ -1561,19 +1547,24 @@ fn a_second_sigterm_ends_the_session() {
 #[ignore = "needs bubblewrap"]
 fn a_session_cannot_tamper_with_its_launcher() {
     let (_dir, _daemon, mut container, link) = slot();
-    let limits = || {
+    let limits = |container: &Container| {
         let mut program = link.start(Part::Browser, "limits");
-        let limits: Vec<_> = (0..8).map(|_| program.hear().unwrap()).collect();
+        let mut limits: Vec<_> = (0..5).map(|_| program.hear().unwrap()).collect();
+        for file in ["autogroup", "oom_score_adj", "coredump_filter"] {
+            let value = fs::read_to_string(format!("/proc/{}/{file}", container.pid())).unwrap();
+            // The number of the group is of no interest.
+            limits.push(format!("{file} {:?}", value.split_whitespace().last()));
+        }
         // It says neither `Leaving` nor goodbye.
         link.end();
         limits
     };
-    let before = limits();
+    let before = limits(&container);
     for part in [Part::Server, Part::Browser] {
         link.start(part, "tamper").hears("tampered");
     }
     link.end();
-    assert_eq!(limits(), before);
+    assert_eq!(limits(&container), before);
     // The signals of the container's runtime still work.
     container.signal(libc::SIGTERM);
     assert!(container.wait().success());
@@ -1883,6 +1874,12 @@ fn each_browser_has_a_proxy_of_its_own_as_long_as_it_runs() {
         // The filter comes last of what it gives up.
         let status = fs::read_to_string(format!("/proc/{proxy}/status")).unwrap();
         assert!(status.contains("Seccomp:\t2\n"), "{status}");
+        for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+            assert!(
+                status.contains(&format!("{set}:\t0000000000000000\n")),
+                "{status}"
+            );
+        }
         (browser, proxy)
     };
 
@@ -1955,7 +1952,8 @@ const INSIDE: &str = "RAA_TEST_SLOT_INSIDE";
 /// of the "container" as far as it knows.
 const NETWORK: &str = "ip link set lo up && ip route add local 203.0.113.0/24 dev lo && \
      ip route add local 198.51.100.0/24 dev lo && ip route add local 10.7.0.0/16 dev lo && \
-     ip -6 route add local 2001:db8::/32 dev lo && ip address add 203.0.113.9/32 dev lo && exec \"$@\"";
+     ip -6 route add local 2001:db8::/32 dev lo && ip address add 203.0.113.9/32 dev lo && \
+     ip address add 192.0.2.9/24 dev lo && ip address add 198.51.100.9/24 dev lo && exec \"$@\"";
 
 /// Two browsers in containers that share a network, as those of a pod do, and look for ways out of theirs.
 #[test]
@@ -2062,11 +2060,15 @@ fn a_browser_gets_out_through_its_proxy_only() {
     other.hears("works");
     browser.tell("abstract other");
     browser.hears("ConnectionRefused");
-    // The proxy belongs to the same user, in another user and PID namespace.
+    // The launcher and the proxy belong to the same user, in another user and PID namespace, and are in the
+    // container's network.
     browser.tell("attack");
-    browser.hears("1 seen, won []");
-    browser.tell("capabilities");
-    browser.hears("0 0 0 0");
+    browser.hears("2 seen, won []");
+    let mut server = link.start(Part::Server, "escape");
+    server.hears("up");
+    server.tell("attack");
+    // The browser is two processes.
+    server.hears("4 seen, won []");
     assert!(connections.try_recv().is_err());
     assert!(outside.accept().is_err());
     udp.set_nonblocking(true).unwrap();
@@ -2094,6 +2096,13 @@ fn a_browser_gets_out_through_its_proxy_only() {
     // The log counts, and says nothing about where the browser went.
     let log = container.log();
     assert!(log.contains("proxy refused 1 connections"), "{log}");
+    // It names the own network that is open and may have machines of the operator, and not the blocked one.
+    assert_eq!(
+        log.matches("public network 192.0.2.0/24").count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(log.matches("public network").count(), 1, "{log}");
     for secret in [".test", "10.7.", "203.0.113", "198.51", "169.254"] {
         assert!(!log.contains(secret), "{log}");
     }

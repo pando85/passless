@@ -348,6 +348,9 @@ exact RP IDs to `*`, `register = "deny"` where the agent only signs in, and
   passkeys; for different permissions, define another profile and bind tokens to it.
 - **A stolen token for the sync can keep its user from syncing.** Each user has one request at a time, and a slow one can take 10
   seconds. The user's own sign-ins, and their agents, do not notice.
+- **Browser slots without Landlock** ([in development](slots.md#the-network)). Without this part of the kernel, a browser that was taken
+  over sees which addresses the browsers of other users in the same pod are connected to. People who must not share that need pods
+  of their own.
 - **No prompts.** `request` rules and escalations cannot be approved from the container.
 - **Unprivileged user namespaces** must be allowed on the host for Chromium's sandbox
   ([requirements](deploy.md#requirements)).

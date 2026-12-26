@@ -18,6 +18,18 @@ pub struct IpNet {
 }
 
 impl IpNet {
+    /// The network of `ip` with a prefix of this length, at most that of the whole address.
+    pub fn around(ip: IpAddr, prefix: u8) -> Self {
+        let (addr, bits) = match ip.to_canonical() {
+            IpAddr::V4(ip) => (Ipv4Addr::from(mask_v4(ip, prefix.min(32))).into(), 32),
+            IpAddr::V6(ip) => (Ipv6Addr::from(mask_v6(ip, prefix.min(128))).into(), 128),
+        };
+        Self {
+            addr,
+            prefix: prefix.min(bits),
+        }
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, ip.to_canonical()) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -402,6 +414,15 @@ mod tests {
         assert!(v6.contains(ip("fdab::1")));
         assert!(!v6.contains(ip("fe80::1")));
         assert_eq!(v6.to_string(), "fd00::/8");
+        for (address, prefix, network) in [
+            ("203.0.113.77", 24, "203.0.113.0/24"),
+            ("203.0.113.77", 99, "203.0.113.77"),
+            ("203.0.113.77", 0, "0.0.0.0/0"),
+            ("2001:db8:1:2:3::4", 64, "2001:db8:1:2::/64"),
+        ] {
+            let around = IpNet::around(ip(address), prefix);
+            assert_eq!(around.to_string(), network);
+        }
         let all: IpNet = "0.0.0.0/0".parse().unwrap();
         assert!(all.contains(ip("203.0.113.1")));
         for bad in ["", "10.0.0.0/33", "::/129", "10.0.0/8", "host", "1.2.3.4/x"] {

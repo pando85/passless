@@ -48,21 +48,8 @@ impl Outside for Container {
     }
 
     fn own_addresses(&self) -> io::Result<Vec<IpAddr>> {
-        // SAFETY: the list is read before it is freed.
-        unsafe {
-            let mut list = ptr::null_mut();
-            if libc::getifaddrs(&mut list) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut addresses = Vec::new();
-            let mut entry = list;
-            while !entry.is_null() {
-                addresses.extend(ip((*entry).ifa_addr));
-                entry = (*entry).ifa_next;
-            }
-            libc::freeifaddrs(list);
-            Ok(addresses)
-        }
+        let interfaces = interfaces()?.into_iter();
+        Ok(interfaces.map(|(address, _)| address).collect())
     }
 
     async fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
@@ -89,6 +76,33 @@ impl Outside for Container {
             };
         }
         Ok(server)
+    }
+}
+
+/// The addresses of the container, each with the length of its network's prefix.
+pub fn interfaces() -> io::Result<Vec<(IpAddr, u8)>> {
+    // SAFETY: the list is read before it is freed.
+    unsafe {
+        let mut list = ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut addresses = Vec::new();
+        let mut entry = list;
+        while !entry.is_null() {
+            if let Some(address) = ip((*entry).ifa_addr) {
+                let ones = match ip((*entry).ifa_netmask) {
+                    Some(IpAddr::V4(mask)) => u32::from(mask).count_ones(),
+                    Some(IpAddr::V6(mask)) => u128::from(mask).count_ones(),
+                    None => 128,
+                };
+                let most = if address.is_ipv4() { 32 } else { 128 };
+                addresses.push((address, ones.min(most) as u8));
+            }
+            entry = (*entry).ifa_next;
+        }
+        libc::freeifaddrs(list);
+        Ok(addresses)
     }
 }
 

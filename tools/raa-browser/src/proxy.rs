@@ -32,7 +32,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use passless_core::addresses::{AddressRules, embedded_v4};
+use passless_core::addresses::{AddressRules, IpNet, embedded_v4};
 use passless_core::slot::{self, Network};
 use tokio::io::{AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
@@ -169,6 +169,20 @@ fn prepare(rules: AddressRules) -> Result<Ready, String> {
         .map_err(|e| format!("cannot listen for the browser: {e}"))?;
     drop(entered);
     Ok((runtime, listener, Proxy::new(rules, Container, LIMITS)))
+}
+
+/// The networks of this container that `rules` leave open.
+pub fn own_networks(rules: AddressRules) -> Vec<IpNet> {
+    let mut networks = Vec::new();
+    for (ip, prefix) in outside::interfaces().unwrap_or_default() {
+        let bits = if ip.is_ipv4() { 32 } else { 128 };
+        let network = IpNet::around(ip, prefix);
+        // A pod often has a network for itself alone.
+        if prefix < bits && rules.check(ip, None).is_ok() && !networks.contains(&network) {
+            networks.push(network);
+        }
+    }
+    networks
 }
 
 // --- The proxy ----------------------------------------------------------------------------------------------------

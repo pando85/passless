@@ -73,6 +73,7 @@ pub fn run(socket: &Path) -> Result<(), String> {
         server: None,
         browser: None,
         proxy: None,
+        named_networks: false,
         ended: Vec::new(),
         limits,
         leaving: false,
@@ -96,9 +97,9 @@ pub fn run(socket: &Path) -> Result<(), String> {
     }
     if !landlock::is_available() {
         log(
-            "WARNING: there is no Landlock here, so the browser's proxy could read the files of its session if \
-             somebody took it over: use a kernel that has it (5.13 or newer, with `landlock` in `lsm`) and a seccomp \
-             profile that allows it",
+            "WARNING: there is no Landlock here. Whoever takes over a browser can see the connections of this \
+             container's network, and whoever takes over its proxy the files of the session: use a kernel that has \
+             it (5.13 or newer, with `landlock` in `lsm`) and a seccomp profile that allows it",
         );
     }
     if slot.volumes.total() >= limits.memory {
@@ -312,6 +313,8 @@ struct Slot {
     browser: Option<i32>,
     /// The browser's way to the network. It lives as long as the browser does.
     proxy: Option<i32>,
+    /// Whether the log has the container's own public networks.
+    named_networks: bool,
     /// Children that ended and are not dealt with yet.
     ended: Vec<Ended>,
     limits: Limits,
@@ -553,6 +556,7 @@ impl Slot {
             let listener = listeners.remove(0);
             if let (Some(network), Some(inside)) = (network, listeners.pop()) {
                 self.proxy = Some(self.start_proxy(&network, inside)?);
+                self.name_networks(&network);
             }
             Ok(listener)
         });
@@ -566,6 +570,19 @@ impl Slot {
             processes::kill_children_but(&session, &mut self.ended)?;
         }
         result
+    }
+
+    /// Say once which networks of the container itself its browsers can open, now that the settings are known.
+    fn name_networks(&mut self, network: &Network) {
+        if std::mem::replace(&mut self.named_networks, true) {
+            return;
+        }
+        for network in network.rules().map(proxy::own_networks).unwrap_or_default() {
+            log(format_args!(
+                "WARNING: this container is in the public network {network}, so browsers can open the machines \
+                 there: if they are yours, list it in `blocked_networks`, here and for the gateway"
+            ));
+        }
     }
 
     /// Start the browser's proxy. `inside` listens in the browser's network.

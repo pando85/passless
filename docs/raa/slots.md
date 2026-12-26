@@ -69,7 +69,7 @@ flowchart LR
 | A session and the passkeys, keys and tokens | The slot's container: it has no volume or secret of the daemon |
 | Two sessions at the same time | Two containers with two users: files, processes, memory limit |
 | A session and the next one in the slot | The launcher kills everything and empties all that a session can write to |
-| A session and its launcher | A user and a PID namespace, and another process group: the session cannot look into the launcher, and cannot name it to stop it or to change its limits. What it can see is the list of [connections](#the-network) |
+| A session and its launcher | A user and a PID namespace, and another process group: the session cannot look into the launcher, and cannot name it to stop it or to change its limits. With Landlock it reads no file about it in `/proc` either |
 | The MCP server and the browser of a session | The same two namespaces, and a network for each. They share the volumes |
 | A browser and everything else on the network | It has none, but a proxy that connects to checked addresses: see [below](#the-network) |
 
@@ -341,10 +341,11 @@ What the network of a slot does not do:
 - **It does not know which public services trust you.** A site that lets in your outgoing address without a password lets in the
   browser as well.
 - **It cannot tell sites of `allow_private` apart by user.** They are open for all.
-- **It does not hide the connections of the container.** Whoever took over a browser can read the kernel's lists of connections
-  through the launcher and the proxy (`/proc/<pid>/net`), and cannot use them. Containers of a pod share a network. So there the
-  lists show the addresses that the browsers of *other* users are connected to, with the Unix user of the slot, and those of the
-  gateway's clients. With compose, each slot has a network of its own and shows only itself.
+- **It hides the connections of other users only with Landlock.** The containers of a pod share a network, and the kernel lists its
+  connections in `/proc/<pid>/net` of every process there. A session cannot read these files of other processes. Without Landlock it
+  can: whoever took over a browser, with code outside of Chromium's own sandbox, then sees which addresses the browsers of *other*
+  users are connected to, with the Unix user of their slot, and the addresses of the gateway's clients. They cannot use or read these
+  connections. People who must not share that need pods of their own there.
 
 | Limit for each browser | Value | Over it |
 | --- | --- | --- |
@@ -368,7 +369,8 @@ blocked_networks = ["2001:db8:5::/48"]                  # nodes, pods and servic
 them, so there are the gateway's port and the metrics.
 
 **List your own machines in `blocked_networks` if they have public addresses**: the nodes of a cluster, or the one Docker host, such as
-a rented server. The proxy cannot know them, and a container often reaches services there that the firewall closes to the outside.
+a rented server. The proxy cannot know them, and a container often reaches services there that the firewall closes to the outside. The
+slot only logs a warning if its own container has an address in a public network.
 
 The proxy is in `tools/raa-browser/src/proxy.rs`, and the rules for addresses, which the gateway uses too, are in
 `passless-core/src/addresses.rs`.
@@ -577,6 +579,7 @@ The launcher tries out what a session needs before it connects, and says in the 
 | `WARNING: the container may swap` | It connects all the same. Turn swap off, see [above](#what-a-browser-can-fill-up) |
 | `/ can be written to` | Make the root of the container read-only |
 | `WARNING: there is no Landlock here` | It connects all the same. Use a kernel that has it and the seccomp profile `contrib/raa/seccomp.json`, see [above](#the-network) |
+| `WARNING: this container is in the public network ...` | It says this with the first browser. If the machines there are yours, list the network in `blocked_networks`, see [above](#the-network) |
 | `/data can be written to`, or another path | Mount nothing there that the slot's user can write to. The image declares a volume at `/data`, so a container has one even with a read-only root: mount an empty one over it, read-only (`--tmpfs /data:ro,size=4k`, or an `emptyDir` with `readOnly: true`) |
 | `the container has no memory limit` | Set one that covers the volumes and the browser |
 | `cannot read the memory limit` | The host needs control groups of version 2 |
