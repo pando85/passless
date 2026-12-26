@@ -4,6 +4,7 @@ use super::*;
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -171,6 +172,50 @@ fn the_reader_stops_before_a_descriptor() {
     let ours = PeerFd::new(ours, &Arc::default());
     let mut reader = PlainReader::new(&ours).unwrap();
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+}
+
+/// The descriptor is sent at a different moment of the read each time, also between its look at what
+/// is there and the taking of it.
+#[test]
+fn a_descriptor_that_comes_during_a_read_is_not_taken() {
+    const ROUNDS: usize = 10_000;
+
+    let (sent, _other) = UnixStream::pair().unwrap();
+    let closer = Arc::default();
+    let reads = AtomicUsize::new(0);
+    let (to_sender, sockets) = mpsc::channel::<UnixStream>();
+    thread::scope(|scope| {
+        let (sent, reads) = (&sent, &reads);
+        scope.spawn(move || {
+            for (round, socket) in sockets.iter().enumerate() {
+                while reads.load(Ordering::Acquire) <= round {
+                    thread::yield_now();
+                }
+                for _ in 0..round % 256 {
+                    std::hint::spin_loop();
+                }
+                send_with(&socket, b"!", sent.as_fd(), 0).unwrap();
+            }
+        });
+        for _ in 0..ROUNDS {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let ours = PeerFd::new(ours, &closer);
+            let mut reader = PlainReader::new(&ours).unwrap();
+            (&theirs).write_all(b"plain").unwrap();
+            to_sender.send(theirs).unwrap();
+            reads.fetch_add(1, Ordering::AcqRel);
+            let mut buf = [0; 16];
+            let error = match reader.read(&mut buf) {
+                Ok(read) => {
+                    assert_eq!(&buf[..read], b"plain");
+                    reader.read(&mut buf).unwrap_err()
+                }
+                Err(e) => e,
+            };
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+        drop(to_sender);
+    });
 }
 
 #[test]
