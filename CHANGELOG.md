@@ -40,6 +40,28 @@ Nothing in your configuration has to change, except in these cases:
 - **Programs that read the audit of agents:** they must accept two new kinds of records, `browser_cookies.read` and `audit.delete`, and schema version 12 (0.36.0 had 9). The log of raa-gateway has the new event `audit_deleted`. See [Other records](https://github.com/pando85/passless/blob/v0.37.0/docs/agents/audit.md#other-records) ([#752](https://github.com/pando85/passless/pull/752)) ([#850](https://github.com/pando85/passless/pull/850)).
 - **Agents on your own computer, with a profile that has no `browser_cdp_expose` or has it on `pipe`:** `passless agent mcp` refused such a profile and now works with it. The audit then has only the commands of the MCP server that the daemon refuses, and of these the first 64 of each browser, not each command as with `browser-control`. To keep MCP servers away from a profile, set `browser_scope = "profile"`; all its sessions then share one browser, with its sign-ins. See [Pipe mode](https://github.com/pando85/passless/blob/v0.37.0/docs/agents/browser-tools.md#pipe-mode) ([#752](https://github.com/pando85/passless/pull/752)).
 
+### Security
+
+**raa-gateway 0.31.0 to 0.36.0, and the Helm chart since 0.32.0: strangers could get a profile through a public identity provider** (#842) ([9650e28](https://github.com/pando85/passless/commit/9650e283dfaf4b804dab2c4cec7f2b7d500d9240))
+
+You are affected only if an `[[oidc]]` table (in the chart: `oidc` or `workloadIdentity`) is for one of these providers:
+
+- **GitHub Actions**, with a rule or user that goes only by a `sub` that does not begin with the repository or its owner, such as `environment:production`. Every repository chooses the format of its own `sub`, so others can get the same one. The default format (`repo:...`) was safe, and so was a rule that also names the repository or its owner. In 0.33.0, rules without any such claim were accepted too.
+- **gitlab.com, Google, personal Microsoft accounts, HCP Terraform or Buildkite**, with a rule that does not name the owner, such as `ref = "main"` alone.
+
+A stranger whose token matched could use the profile: sign in with its passkeys at the sites that its rules allow. The passkeys themselves were not handed out.
+
+What to do:
+
+1. Before you upgrade, copy `/data/gateway-audit.jsonl*` and `/data/agent-audit`: the new limit can delete old records.
+2. Upgrade, and correct the rules that the gateway refuses. If you can't upgrade yet, add `repository_id`, or the claim that names you at your provider, to each rule now.
+3. Look in the copies for users `oidc:<name>:<sub>` that you don't know. Old lines may already be gone.
+4. If you find one, end all sessions at the sites of that profile, look there for changes such as added passkeys, and replace the profile's passkeys.
+
+**Exports (0.15.0 to 0.36.0) and the sync (0.35.0 and 0.36.0): passkeys could leave without a clear question** (#845) ([fa042c0](https://github.com/pando85/passless/commit/fa042c07d3afd45b8e56e5493e2c1ef8332942d9))
+
+The prompt for an export did not say that a passkey leaves Passless, and with a PIN there was no prompt. When the sync got a new server, a new key or more sites, Passless told you, but sent at once. Both now wait for your yes. If you sync, check the server and the sites in `[sync]`: the upgrade does not ask about a place that is already in use. A program that runs as your own user can still get around these questions: run programs that you don't trust as another user.
+
 ### Added
 
 - Let MCP servers drive a browser that opens no port. Before, Playwright MCP and chrome-devtools-mcp needed port mode, where any program on the computer that finds the port controls the browser. In pipe mode, the default, only a program of the session that started the browser gets to it, through the daemon, which refuses commands that reach for the Passless extension. Set it up with `passless agent mcp install`. Tools that connect to the browser themselves, such as browser-use, still need port mode. An upload with Playwright may have about 12 MB. See [Pipe mode](https://github.com/pando85/passless/blob/v0.37.0/docs/agents/browser-tools.md#pipe-mode) (#752) ([c6ba0fa](https://github.com/pando85/passless/commit/c6ba0fa893c22771edf0db3a0819440acbd558ec)) (#841) ([23f4d79](https://github.com/pando85/passless/commit/23f4d799f8cd50221a83bbe2c5f3a1fe52d1fa45))
