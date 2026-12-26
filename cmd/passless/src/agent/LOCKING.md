@@ -318,7 +318,8 @@ happens under the lifecycle lock (10), and the order of the table above is uncha
 - The spawn of a process is handed to the long-lived launcher thread and waited for over a channel
   (`spawn_on_launcher_thread`, defect B1). That thread takes no lock, so the hand-off adds no lock
   edge. The launch of a principal session waits for it under its profile's slot (5): one `fork` and
-  `exec`.
+  `exec`. Before the `exec` other processes of the new one's user can hold it up. If one stops it, it is
+  killed after a few looks, 100 ms apart, and in any other case after 30 s (`EXEC_LIMIT`).
 - A revocation waits for a key use that already passed its re-check (rule 6): one signature or
   one credential write.
 - A pipe-mode `browser-control` request is checked and written under `browser_manager` (30)

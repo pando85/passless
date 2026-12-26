@@ -2,13 +2,13 @@ use crate::util::constant_time_eq;
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::process::{Child, Command};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use std::ffi::CString;
@@ -976,6 +976,12 @@ unsafe fn cloexec_range(lo: RawFd, hi: RawFd) -> Result<(), io::Error> {
 /// One job of the launcher thread: a command to spawn, and where to send the result.
 type LauncherJob = (Command, std::sync::mpsc::Sender<io::Result<Child>>);
 
+/// How long a new process may take to its `exec`. That is a matter of milliseconds, but a disk can be
+/// slow, and the only harm of a long limit is that others wait for one that is held up on purpose.
+const EXEC_LIMIT: Duration = Duration::from_secs(30);
+/// How often a caller looks at a process that did not get to its `exec` yet.
+const EXEC_LOOK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Spawn `command` from the daemon's long-lived launcher thread and return the child.
 ///
 /// Linux delivers `PR_SET_PDEATHSIG` when the *thread* that forked the child exits, not the
@@ -987,9 +993,20 @@ type LauncherJob = (Command, std::sync::mpsc::Sender<io::Result<Child>>);
 /// lifetime is otherwise bounded by its lease (revocation, expiry, principal exit and shutdown
 /// terminate it explicitly).
 ///
-/// The caller blocks until the spawn returned (one `fork`/`exec`); the thread takes no lock, so
-/// this wait may happen under any lock (LOCKING.md, "Known bounded waits").
-pub(crate) fn spawn_on_launcher_thread(command: Command) -> io::Result<Child> {
+/// The caller blocks until the process runs its program; the thread takes no lock, so this wait may
+/// happen under any lock (LOCKING.md, "Known bounded waits"). As soon as `in_child` changed the user,
+/// other processes of that user can stop the new one, and this thread, which waits for its `exec`,
+/// with it. So a process that is stopped then, or takes longer than [`EXEC_LIMIT`], is killed. For the
+/// same reason every child that changes its user is started here: a child of another thread could keep
+/// a copy of the pipe that tells of the `exec`.
+///
+/// # Safety
+///
+/// `in_child` runs in the new process as with [`CommandExt::pre_exec`]: only async-signal-safe calls.
+pub(crate) unsafe fn spawn_on_launcher_thread(
+    mut command: Command,
+    in_child: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
+) -> io::Result<Child> {
     static LAUNCHER: std::sync::OnceLock<Result<std::sync::mpsc::Sender<LauncherJob>, String>> =
         std::sync::OnceLock::new();
     let sender = LAUNCHER
@@ -1009,13 +1026,99 @@ pub(crate) fn spawn_on_launcher_thread(command: Command) -> io::Result<Child> {
         })
         .as_ref()
         .map_err(|why| io::Error::other(why.clone()))?;
+    // The new process says its pid here.
+    // SAFETY: a new descriptor, which is checked and which nothing else owns.
+    let pid = unsafe {
+        let fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fs::File::from_raw_fd(fd)
+    };
+    let pid_fd = pid.as_raw_fd();
+    // SAFETY: plain system calls, with `pid` open until the process runs its program. The caller
+    // answers for `in_child`.
+    unsafe {
+        command.pre_exec(move || {
+            let pid = u64::from(std::process::id()).to_ne_bytes();
+            if libc::write(pid_fd, pid.as_ptr().cast(), pid.len()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        command.pre_exec(in_child);
+    }
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     sender
         .send((command, reply_tx))
         .map_err(|_| io::Error::other("the launcher thread is gone"))?;
-    reply_rx
-        .recv()
-        .map_err(|_| io::Error::other("the launcher thread dropped the spawn"))?
+    wait_for_exec(&reply_rx, pid, EXEC_LIMIT)
+}
+
+/// Wait for the launcher thread's answer, and kill the process that says its pid on `pid` if it does
+/// not get to its `exec`.
+fn wait_for_exec(
+    reply: &std::sync::mpsc::Receiver<io::Result<Child>>,
+    mut pid: fs::File,
+    limit: Duration,
+) -> io::Result<Child> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let gone = || io::Error::other("the launcher thread dropped the spawn");
+    // Not from here on, but once it is this one's turn.
+    let mut started: Option<(u32, Instant)> = None;
+    let mut was_stopped = false;
+    let (pid, why) = loop {
+        match reply.recv_timeout(EXEC_LOOK_INTERVAL) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => return Err(gone()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let Some((pid, since)) = started else {
+            let mut said = [0; 8];
+            started = (pid.read_exact(&mut said).ok())
+                .and_then(|()| u32::try_from(u64::from_ne_bytes(said)).ok())
+                .map(|pid| (pid, Instant::now()));
+            continue;
+        };
+        // Twice in a row: a terminal stops the daemon and its new child together.
+        let stopped = is_stopped(pid);
+        if stopped && was_stopped {
+            break (pid, "another process stopped it".to_string());
+        }
+        was_stopped = stopped;
+        if since.elapsed() >= limit {
+            break (pid, format!("it took longer than {} s", limit.as_secs()));
+        }
+    };
+    // It is the daemon's child, and is reaped only after the answer: the pid is still its own.
+    // SAFETY: a plain system call.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    if let Ok(mut child) = reply.recv().map_err(|_| gone())? {
+        end(&mut child);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("the new process was killed before it ran its program: {why}"),
+    ))
+}
+
+/// Kill `child` and reap it. Not longer than 3 s: also the end of a process can wait, for a file of a
+/// filesystem that it serves itself.
+pub(crate) fn end(child: &mut Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether a signal stopped `pid`.
+fn is_stopped(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('T'))
+    })
 }
 
 pub fn dup_fd_cloexec(fd: RawFd) -> Result<OwnedFd, LauncherError> {
@@ -1335,8 +1438,9 @@ pub fn spawn_principal(config: SpawnConfig) -> Result<PrincipalSession, Launcher
     }
 
     let parent = std::process::id() as libc::pid_t;
-    unsafe {
-        cmd.pre_exec(move || {
+    let in_child = move || {
+        // SAFETY: plain system calls in the new process, with descriptors that are open there.
+        unsafe {
             if child_fd != CONTROL_FD {
                 if libc::dup2(child_fd, CONTROL_FD) < 0 {
                     return Err(io::Error::last_os_error());
@@ -1348,12 +1452,15 @@ pub fn spawn_principal(config: SpawnConfig) -> Result<PrincipalSession, Launcher
             }
 
             setup.apply(&[0, 1, 2, CONTROL_FD], parent)
-        });
-    }
+        }
+    };
 
     // Not from this request's thread, whose end would send the child its parent-death signal.
-    let child = spawn_on_launcher_thread(cmd).map_err(|e| LauncherError::SpawnFailed {
-        detail: format!("exec {} failed: {}", config.program.display(), e),
+    // SAFETY: `in_child` is async-signal-safe.
+    let child = unsafe { spawn_on_launcher_thread(cmd, in_child) }.map_err(|e| {
+        LauncherError::SpawnFailed {
+            detail: format!("exec {} failed: {}", config.program.display(), e),
+        }
     })?;
 
     let child_pid = child.id() as i32;
@@ -1599,6 +1706,8 @@ mod tests {
 
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
+
+    use crate::agent::browser::{ChildState, child_state};
 
     fn make_identity(uid: u32, gid: u32, pid: i32, start_time: u64, cgroup: &str) -> PeerIdentity {
         PeerIdentity::new(
@@ -2985,7 +3094,10 @@ mod tests {
     }
 
     /// A `sleep 30` whose pre-exec arms `PR_SET_PDEATHSIG(SIGTERM)` as the browser spawn does.
-    fn sleeper_with_parent_death_signal() -> Command {
+    fn sleeper_with_parent_death_signal() -> (
+        Command,
+        impl FnMut() -> io::Result<()> + Send + Sync + 'static,
+    ) {
         let parent = std::process::id() as libc::pid_t;
         let mut command = Command::new("sleep");
         command
@@ -2994,10 +3106,8 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // SAFETY: `bind_parent_death` is async-signal-safe and runs pre-exec.
-        unsafe {
-            command.pre_exec(move || bind_parent_death(libc::SIGTERM, parent));
-        }
-        command
+        let in_child = move || unsafe { bind_parent_death(libc::SIGTERM, parent) };
+        (command, in_child)
     }
 
     /// Defect B1 regression: a browser spawned for a request on a short-lived IPC handler thread
@@ -3005,15 +3115,18 @@ mod tests {
     /// directly on such a thread gets its parent-death signal as soon as the thread exits.
     #[test]
     fn a_child_spawned_on_the_launcher_thread_outlives_the_requesting_thread() {
-        let mut direct = std::thread::spawn(|| sleeper_with_parent_death_signal().spawn())
-            .join()
-            .unwrap()
-            .unwrap();
-        let mut launched =
-            std::thread::spawn(|| spawn_on_launcher_thread(sleeper_with_parent_death_signal()))
-                .join()
-                .unwrap()
-                .unwrap();
+        let direct = || {
+            let (mut command, in_child) = sleeper_with_parent_death_signal();
+            // SAFETY: it is async-signal-safe.
+            unsafe { command.pre_exec(in_child) }.spawn()
+        };
+        let mut direct = std::thread::spawn(direct).join().unwrap().unwrap();
+        let launched = || {
+            let (command, in_child) = sleeper_with_parent_death_signal();
+            // SAFETY: it is async-signal-safe.
+            unsafe { spawn_on_launcher_thread(command, in_child) }
+        };
+        let mut launched = std::thread::spawn(launched).join().unwrap().unwrap();
 
         // The control dies of SIGTERM once its forking thread is gone (wait reaps it).
         let control = direct.wait().unwrap();
@@ -3031,5 +3144,72 @@ mod tests {
         assert!(launched.try_wait().unwrap().is_none());
         let _ = launched.kill();
         let _ = launched.wait();
+    }
+
+    /// A process that `in_child` holds up before its `exec`, and how long the start took.
+    fn held_up(
+        in_child: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
+    ) -> (io::Result<Child>, Duration) {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            // SAFETY: the tests only make plain system calls in it.
+            let child = unsafe { spawn_on_launcher_thread(Command::new("true"), in_child) };
+            let _ = done.send((child, started.elapsed()));
+        });
+        let result = result.recv_timeout(2 * EXEC_LIMIT);
+        result.expect("the start does not return")
+    }
+
+    fn assert_starts_go_on() {
+        let (child, _) = held_up(|| Ok(()));
+        assert!(child.unwrap().wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_process_that_is_stopped_before_its_program_runs_holds_up_no_other_start() {
+        // SAFETY: a plain system call.
+        let stop = || match unsafe { libc::raise(libc::SIGSTOP) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        };
+        let (child, took) = held_up(stop);
+        let error = child.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("stopped"), "{error}");
+        assert!(took < EXEC_LIMIT, "{took:?}");
+        assert_starts_go_on();
+    }
+
+    #[test]
+    fn a_process_that_does_not_get_to_its_program_is_killed_at_the_limit() {
+        let (reply, answer) = std::sync::mpsc::channel();
+        let mut command = Command::new("sleep");
+        let child = command.arg("60").spawn().unwrap();
+        let id = u64::from(child.id());
+        // SAFETY: a new descriptor that nothing else owns.
+        let pid = unsafe { fs::File::from_raw_fd(libc::eventfd(id as u32, libc::EFD_NONBLOCK)) };
+        std::thread::spawn(move || {
+            while child_state(id as u32) != ChildState::Exited {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = reply.send(Ok(child));
+        });
+        let error = wait_for_exec(&answer, pid, Duration::from_secs(1)).unwrap_err();
+        assert!(error.to_string().contains("longer than 1 s"), "{error}");
+        assert!(!alive(id as u32));
+    }
+
+    #[test]
+    fn a_slow_start_is_no_error() {
+        let slow = || {
+            // SAFETY: a plain system call. No signal comes.
+            unsafe { libc::usleep(900_000) };
+            unsafe { libc::usleep(900_000) };
+            Ok(())
+        };
+        let (child, took) = held_up(slow);
+        assert!(child.unwrap().wait().unwrap().success());
+        assert!(took >= Duration::from_millis(1800));
     }
 }
