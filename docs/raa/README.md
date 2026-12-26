@@ -36,3 +36,5 @@ browser](architecture.md#how-an-agent-names-its-browser), and [TLS inside the cl
 Reference: [the image](../../contrib/raa/README.md) (build, `docker run` flags, variables, smoke
 tests), [raa-gateway](../../tools/raa-gateway/README.md) (configuration, allowlists, HTTP
 behaviour), [agent rules](../agents/rules.md) and [ADR 0015](../decisions/0015-remote-agent-authentication.md).
+
+What is done and what comes next: [status and roadmap](../plans/raa-status.md).
