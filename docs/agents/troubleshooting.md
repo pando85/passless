@@ -99,7 +99,8 @@ check <profile>` checks the live profile.
     larger, or give each browser less ([The space of a browser](configuration.md#the-space-of-a-browser)).
   - `class` `profile_over_limit`: the websites in the agent's browser stored more than
     `agents.browser_profile_mib`, so the daemon ended it. The next call gets a new browser. If a site
-    needs that much, raise the limit.
+    needs that much, raise the limit. The same happens with directories nested deeper than 64 levels: then
+    the daemon log says so.
   - `class` `launch_failed`: see `passless doctor --agents` and the daemon log.
   - `class` `grant_limit` (`max concurrent grants exceeded (limit: <n>)`): every `max_concurrent_grants`
     slot is held by a live browser session. Close a browser you are not using, or list and revoke stale

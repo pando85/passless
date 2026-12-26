@@ -376,7 +376,7 @@ fn hint_for(class: &str) -> String {
         }
         "profile_over_limit" => {
             "the browser was closed because its websites stored more than one browser may \
-             (agents.browser_profile_mib). Its pages and sign-ins are gone. Try again for a new \
+             (agents.browser_profile_mib), or directories nested too deep. Its pages and sign-ins are gone. Try again for a new \
              browser, and avoid the page that stores so much"
         }
         "launch_failed" => {

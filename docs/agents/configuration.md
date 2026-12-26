@@ -85,6 +85,8 @@ A browser's profile is in `browser_runtime_root`, usually in memory. `agents.bro
   so when it asks for a browser again, and gets a new one with the request after that.
 - A profile may also have one file for each 8 KiB of the limit, and at most 65536: 16384 at 128 MiB. Files that are deleted
   but still open count too.
+- Directories nested deeper than 64 levels are not counted, so the daemon ends a browser with such a profile too, and its log says so.
+  Chromium itself needs 7 levels, however deep a site nests its own.
 
 The default of 512 MiB is new in 0.36.0; before, a profile had no limit. At 128 MiB, as in the RAA image and the Helm chart, one
 site can store about 47 MiB in IndexedDB (never more than 64 MiB). That fits together with a long session at a hundred other sites:

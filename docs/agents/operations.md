@@ -171,7 +171,9 @@ Disabling agent support does not delete your credentials.
 ## Recovery
 
 - **Stale or quarantined browser runtime**: run `passless agent-admin profile check <profile>`. Inspect
-  the reported path and process before deleting anything.
+  the reported path and process before deleting anything. A directory `removing-…` in the browsers' runtime
+  directory is one that the daemon could not delete: it tries again at its next start,
+  and when a browser finds the volume full.
 - **Audit discontinuity**: stop relying on the trail, preserve the files, find the gap and repair the
   audit storage before more agent use.
 - **Daemon restart**: sessions, budgets and browser bindings are in memory. Re-run the pre-flight and

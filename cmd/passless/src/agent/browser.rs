@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 #[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(test)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -60,6 +60,9 @@ const MAX_LOGIN_TIMEOUT_SECS: u64 = 600;
 const MIN_LOGIN_TIMEOUT_SECS: u64 = 10;
 const MANIFEST_FILENAME: &str = "browser-manifest.json";
 const QUARANTINE_PREFIX: &str = "quarantine";
+/// Of a directory that is being deleted. What is left of it is deleted at the next start of the daemon, or
+/// of a browser that finds the volume full.
+const REMOVING_PREFIX: &str = "removing";
 const AGENT_EXTENSION_DIR: &str = "agent-extension";
 const CDP_FD_READ: RawFd = 3;
 const CDP_FD_WRITE: RawFd = 4;
@@ -304,10 +307,10 @@ impl Drop for LaunchDirGuard {
         if !self.armed {
             return;
         }
-        // Never follow a symlink; `remove_dir_all` does not follow symlinks inside the tree either.
+        // Never follow a symlink; `remove_dir` does not follow symlinks inside the tree either.
         match fs::symlink_metadata(&self.runtime_dir) {
             Ok(meta) if meta.file_type().is_dir() => {
-                if let Err(e) = fs::remove_dir_all(&self.runtime_dir) {
+                if let Err(e) = remove_dir(&self.runtime_dir) {
                     log::warn!(
                         "failed to remove runtime dir {} after a failed launch: {}",
                         self.runtime_dir.display(),
@@ -1080,7 +1083,7 @@ pub fn clean_up_lease(lease: &BrowserLease) -> CleanupSafety {
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let q_name = generate_quarantine_name(&dir_name);
+    let q_name = random_name(REMOVING_PREFIX, &dir_name);
 
     let c_old = match CString::new(dir_name.as_bytes()) {
         Ok(c) => c,
@@ -1111,10 +1114,13 @@ pub fn clean_up_lease(lease: &BrowserLease) -> CleanupSafety {
     }
 
     let quarantine_full = parent.join(&q_name);
-    match fs::remove_dir_all(&quarantine_full) {
+    match remove_dir(&quarantine_full) {
         Ok(()) => CleanupSafety::Clean,
         Err(e) => CleanupSafety::Quarantined {
-            reason: format!("quarantined but deletion failed: {}", e),
+            reason: format!(
+                "not deleted, tried again at the next start or when the volume is full: {}",
+                e
+            ),
             quarantine_path: quarantine_full,
         },
     }
@@ -1570,6 +1576,9 @@ impl BrowserLauncher {
             LaunchError::RuntimeRootInvalid(format!("{}: {}", config.runtime_root.display(), e))
         })?;
 
+        if volume_is_full(&config.runtime_root) {
+            remove_leftovers(&config.runtime_root, config.target_uid);
+        }
         // Chromium would not say so, but hang or end.
         if volume_is_full(&config.runtime_root) {
             let cause = "it is full".to_string();
@@ -2255,8 +2264,8 @@ impl BrowserProcessManager {
         let (browser_read, to_browser) = io::pipe().unwrap();
         let (from_browser, browser_write) = io::pipe().unwrap();
         self.leases.get_mut(lease_id).unwrap().cdp = Some(DaemonCdpEndpoints::new(
-            std::os::fd::OwnedFd::from(to_browser).into(),
-            std::os::fd::OwnedFd::from(from_browser).into(),
+            OwnedFd::from(to_browser).into(),
+            OwnedFd::from(from_browser).into(),
         ));
         (browser_read, browser_write)
     }
@@ -4371,6 +4380,38 @@ fn verify_path_safety(path: &Path, expected_fp: &ProfileFingerprint) -> CleanupS
     CleanupSafety::Clean
 }
 
+/// Remove `dir`, in which a browser wrote what it wanted. Not with `fs::remove_dir_all`: that takes a
+/// descriptor and a part of the stack for each level.
+fn remove_dir(dir: &Path) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    // SAFETY: a new descriptor that nothing else owns.
+    let parent = unsafe { OwnedFd::from_raw_fd(open_dir_fd(parent)?) };
+    Dir::from(parent).remove_tree(name)
+}
+
+/// Delete what could not be deleted before below `runtime_root`, which belongs to `uid`.
+pub fn remove_leftovers(runtime_root: &Path, uid: u32) {
+    let Ok(root) = open_runtime_root(runtime_root, uid) else {
+        // There is none yet, or a launch says what is wrong.
+        return;
+    };
+    let Ok(entries) = fs::read_dir(runtime_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|n| n.starts_with(REMOVING_PREFIX)) else {
+            continue;
+        };
+        if let Err(e) = root.remove_tree(name) {
+            log::warn!("{} is not deleted: {e}", entry.path().display());
+        }
+    }
+}
+
 fn quarantine_runtime_dir(runtime_dir: &Path, reason: &str) -> CleanupSafety {
     let parent = runtime_dir.parent().unwrap_or(Path::new("/tmp"));
     let dir_name = runtime_dir
@@ -4378,7 +4419,7 @@ fn quarantine_runtime_dir(runtime_dir: &Path, reason: &str) -> CleanupSafety {
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let q_name = generate_quarantine_name(&dir_name);
+    let q_name = random_name(QUARANTINE_PREFIX, &dir_name);
     let q_path = parent.join(&q_name);
 
     match fs::rename(runtime_dir, &q_path) {
@@ -4396,13 +4437,10 @@ fn quarantine_runtime_dir(runtime_dir: &Path, reason: &str) -> CleanupSafety {
     }
 }
 
-fn generate_quarantine_name(original_name: &str) -> String {
+fn random_name(prefix: &str, original_name: &str) -> String {
     let mut rng = rand::thread_rng();
     let random_suffix: u64 = rng.r#gen();
-    format!(
-        "{}-{:016x}-{}",
-        QUARANTINE_PREFIX, random_suffix, original_name
-    )
+    format!("{}-{:016x}-{}", prefix, random_suffix, original_name)
 }
 
 fn open_dir_fd(path: &Path) -> io::Result<RawFd> {
@@ -4839,9 +4877,11 @@ fn set_nonblocking(fd: RawFd, nonblocking: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs as unix_fs;
 
     use super::super::launcher::ProbeResult;
+    use super::super::safe_fs::tests::nest;
+
+    use std::os::unix::fs as unix_fs;
 
     thread_local! {
         /// Makes `generate_agent_extension` drop the extension directory (see `simulate_missing_extension`).
@@ -5619,15 +5659,15 @@ mod tests {
 
     #[test]
     fn test_quarantine_path_format() {
-        let name = generate_quarantine_name("lease-abc");
+        let name = random_name(QUARANTINE_PREFIX, "lease-abc");
         assert!(name.starts_with(QUARANTINE_PREFIX));
         assert!(name.contains("lease-abc"));
     }
 
     #[test]
     fn test_quarantine_path_unique() {
-        let n1 = generate_quarantine_name("lease-abc");
-        let n2 = generate_quarantine_name("lease-abc");
+        let n1 = random_name(QUARANTINE_PREFIX, "lease-abc");
+        let n2 = random_name(QUARANTINE_PREFIX, "lease-abc");
         assert_ne!(n1, n2);
     }
 
@@ -5841,6 +5881,40 @@ mod tests {
         let safety = mgr.cleanup(&lease_id).unwrap();
         assert!(matches!(safety, CleanupSafety::Clean));
         assert!(!runtime_dir.exists());
+    }
+
+    #[test]
+    fn test_the_profile_of_a_browser_is_removed_however_deep_it_is() {
+        // In memory: that many directories take long on a disk.
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let mut mgr = BrowserProcessManager::new(test_clock());
+        let config = test_config(dir.path());
+        let lease_id = mgr.launch(&config, test_profile_id()).unwrap();
+        let manifest = mgr.leases[&lease_id].manifest.clone();
+        nest(&manifest.profile_dir, 20_000);
+        mgr.terminate(&lease_id).unwrap();
+        let safety = mgr.cleanup(&lease_id).unwrap();
+        assert!(matches!(safety, CleanupSafety::Clean), "{safety:?}");
+        let root = manifest.runtime_dir.parent().unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_what_was_not_deleted_is_deleted_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = test_config(dir.path()).runtime_root;
+        for name in ["removing-1-a", "quarantine-2-b", "c"] {
+            fs::create_dir_all(root.join(name).join("profile/Default")).unwrap();
+        }
+        // SAFETY: no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        remove_leftovers(&root, uid + 1);
+        assert!(root.join("removing-1-a").exists());
+        remove_leftovers(&root, uid);
+        assert!(!root.join("removing-1-a").exists());
+        // Kept to be looked at, and of a browser that may run.
+        assert!(root.join("quarantine-2-b").exists() && root.join("c").exists());
+        remove_leftovers(&root.join("missing"), uid);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use log::warn;
 use passless_core::agent::BrowserLeaseId;
 
 use super::cdp_owner::numeric_proc_entries;
-use super::safe_fs::{Dir, Space};
+use super::safe_fs::{Dir, MAX_COUNT_DEPTH, Space};
 
 /// What a session is told whose browser was over its limit; the MCP server knows the reason by it.
 pub const OVER_LIMIT: &str =
@@ -245,6 +245,13 @@ impl ProfileWatch {
                 }
             }
             let over = used.space.is_over(&limit);
+            if used.too_deep {
+                warn!(
+                    "browser lease {}: its profile has directories nested deeper than \
+                     {MAX_COUNT_DEPTH} levels, which are not counted, so the browser is ended",
+                    profile.lease_id
+                );
+            }
             let unread = used.unread;
             let was_logged = self
                 .seen
@@ -324,7 +331,10 @@ mod tests {
     fn over_limit(profiles: &[OpenProfile]) -> Vec<BrowserLeaseId> {
         let mut watch = ProfileWatch::default();
         let passes = profiles.iter().map(|_| watch.over_limit(profiles));
-        passes.flatten().collect()
+        let mut over: Vec<_> = passes.flatten().collect();
+        // Another test that writes to this filesystem makes the watch look again.
+        over.dedup();
+        over
     }
 
     #[test]

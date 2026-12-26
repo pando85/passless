@@ -19,6 +19,7 @@
 //! Directories the daemon writes into stay owned by the daemon; only the browser profile is handed
 //! to the browser user, after the daemon's writes into it and before the browser starts.
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -26,9 +27,29 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
-/// The deepest directory tree [`Dir::remove_tree`] descends into.
+use super::capacity::RESERVED_DESCRIPTORS;
+
+/// How deep a tree is walked to remove it: each level takes a descriptor and a part of the stack, and a
+/// browser decides how deep its profile is. Directories below are moved up.
 const MAX_REMOVE_DEPTH: usize = 16;
+/// How deep the space of a tree is counted, where nothing can be moved. This only protects the daemon,
+/// so nothing that is meant to work may get there: Chromium itself needs 7 levels, however deep a site
+/// nests its own, but the directories of an extension are as deep as its author made them. Each level
+/// takes a descriptor here too, and one more lists the last: about half of those that are kept for
+/// administrative requests, so that these still work.
+pub const MAX_COUNT_DEPTH: usize = 64;
+const _: () = assert!(MAX_COUNT_DEPTH as u64 <= RESERVED_DESCRIPTORS / 2);
+/// How many directories below [`MAX_REMOVE_DEPTH`] are removed at most. More than a profile may have files, so
+/// only a process that adds them all the time gets there.
+const MOST_DEEP: usize = 128 << 10;
+/// How long a removal may take. Long enough for a full profile on a slow disk, but not endless: a process
+/// that adds files all the time can hold it up.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long it may take from the first directory that is moved up: then all is looked through again, so
+/// added files hold it up the most. Milliseconds are normal, and Chromium's own directories never get there.
+const MOVE_UP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a file or directory counts at least: an empty one takes space too.
 const SPACE_OF_AN_ENTRY: u64 = 4096;
@@ -61,6 +82,8 @@ pub struct SpaceUsed {
     pub on_disk: u64,
     /// Why a part of it could not be read, which does not count.
     pub unread: Option<io::Error>,
+    /// It is deeper than [`MAX_COUNT_DEPTH`].
+    pub too_deep: bool,
 }
 
 impl SpaceUsed {
@@ -76,6 +99,31 @@ impl SpaceUsed {
 #[derive(Debug)]
 pub struct Dir {
     fd: OwnedFd,
+}
+
+/// One [`Dir::remove_tree`].
+struct Removal {
+    started: Instant,
+    timeout: Duration,
+    /// How many directories were moved up, and when the first one was.
+    moved: Cell<usize>,
+    moving_since: Cell<Option<Instant>>,
+}
+
+impl Removal {
+    fn is_late(&self) -> bool {
+        let moving_since = self.moving_since.get();
+        self.started.elapsed() >= self.timeout
+            || moving_since.is_some_and(|since| since.elapsed() >= MOVE_UP_TIMEOUT)
+            || self.moved.get() >= MOST_DEEP
+    }
+}
+
+/// An open directory that the caller reached safely.
+impl From<OwnedFd> for Dir {
+    fn from(fd: OwnedFd) -> Self {
+        Self { fd }
+    }
 }
 
 fn cstr(name: &str) -> io::Result<CString> {
@@ -329,13 +377,34 @@ impl Dir {
     /// Remove the entry `name` below this directory, recursively when it is a directory, without
     /// following a symlink anywhere (a symlink is unlinked itself) and without leaving the
     /// filesystem of this directory. A missing entry is not an error.
+    ///
+    /// The tree can have any depth: a directory below [`MAX_REMOVE_DEPTH`] is moved up to `name` first.
+    /// What takes longer than [`REMOVE_TIMEOUT`] is an error, and the rest stays.
     pub fn remove_tree(&self, name: &str) -> io::Result<()> {
-        let c_name = cstr(name)?;
-        let dev = self.stat()?.st_dev;
-        self.remove_entry(&c_name, dev, 0)
+        self.remove_tree_within(name, REMOVE_TIMEOUT)
     }
 
-    fn remove_entry(&self, name: &CStr, dev: libc::dev_t, depth: usize) -> io::Result<()> {
+    fn remove_tree_within(&self, name: &str, timeout: Duration) -> io::Result<()> {
+        let c_name = cstr(name)?;
+        let dev = self.stat()?.st_dev;
+        let removal = Removal {
+            started: Instant::now(),
+            timeout,
+            moved: Cell::new(0),
+            moving_since: Cell::new(None),
+        };
+        self.remove_entry(&c_name, dev, 0, None, &removal)
+    }
+
+    /// `top` is the directory at depth 0 that this entry is in.
+    fn remove_entry(
+        &self,
+        name: &CStr,
+        dev: libc::dev_t,
+        depth: usize,
+        top: Option<&Self>,
+        removal: &Removal,
+    ) -> io::Result<()> {
         // SAFETY: `stat` is plain data; `name` is NUL-terminated; the result is checked.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
@@ -355,19 +424,41 @@ impl Dir {
             };
         }
         let flags = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            if depth >= MAX_REMOVE_DEPTH {
-                return Err(io::Error::other("directory tree is too deep to remove"));
-            }
             if st.st_dev != dev {
                 return Err(io::Error::other(
                     "refusing to remove across a filesystem boundary",
                 ));
             }
-            let child = Self {
-                fd: open_dir_at(self.fd.as_raw_fd(), name)?,
+            if depth >= MAX_REMOVE_DEPTH
+                && let Some(top) = top
+            {
+                return self.move_up(name, top, removal);
+            }
+            let child = match open_dir_at(self.fd.as_raw_fd(), name) {
+                Ok(fd) => Self { fd },
+                // Another thread can remove the same leftovers.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
             };
-            for entry in child.entry_names(usize::MAX)? {
-                child.remove_entry(&entry, dev, depth + 1)?;
+            loop {
+                let before = removal.moved.get();
+                for entry in child.entry_names(usize::MAX, || !removal.is_late())? {
+                    if removal.is_late() {
+                        break;
+                    }
+                    let top = Some(top.unwrap_or(&child));
+                    child.remove_entry(&entry, dev, depth + 1, top, removal)?;
+                }
+                if removal.is_late() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "it took too long to remove all files",
+                    ));
+                }
+                // What was moved up is in the directory at depth 0.
+                if depth > 0 || removal.moved.get() == before {
+                    break;
+                }
             }
             libc::AT_REMOVEDIR
         } else {
@@ -383,9 +474,38 @@ impl Dir {
         Ok(())
     }
 
+    /// Move the directory `name` to `top`, which is looked through again then.
+    fn move_up(&self, name: &CStr, top: &Self, removal: &Removal) -> io::Result<()> {
+        // Whoever fills the tree must not know the name, and have something there already.
+        let to = cstr(&format!("deep-{:032x}", rand::random::<u128>()))?;
+        // SAFETY: NUL-terminated names and open directories; the result is checked.
+        let renamed = unsafe {
+            libc::renameat(
+                self.fd.as_raw_fd(),
+                name.as_ptr(),
+                top.fd.as_raw_fd(),
+                to.as_ptr(),
+            )
+        };
+        if renamed != 0 {
+            let err = io::Error::last_os_error();
+            return if err.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(err)
+            };
+        }
+        removal.moved.set(removal.moved.get() + 1);
+        if removal.moving_since.get().is_none() {
+            removal.moving_since.set(Some(Instant::now()));
+        }
+        Ok(())
+    }
+
     /// The space that everything below this directory takes, or a part of it that is over `limit`, so
     /// that the time this takes is bounded. It follows no symlink and does not leave the filesystem of
-    /// this directory.
+    /// this directory. A tree that is deeper than [`MAX_COUNT_DEPTH`] is `too_deep` and over every
+    /// limit: what is below is not counted.
     pub fn space_used(&self, limit: &Space) -> SpaceUsed {
         let mut used = SpaceUsed::default();
         match self.stat() {
@@ -397,7 +517,7 @@ impl Dir {
 
     fn add_space_used(&self, dev: libc::dev_t, limit: &Space, depth: usize, used: &mut SpaceUsed) {
         let most = usize::try_from(limit.entries - used.space.entries).unwrap_or(usize::MAX);
-        let names = match self.entry_names(most.saturating_add(1)) {
+        let names = match self.entry_names(most.saturating_add(1), || true) {
             Ok(names) => names,
             Err(e) => return used.not_read(e),
         };
@@ -426,9 +546,10 @@ impl Dir {
                 return;
             }
             if directory {
-                if depth >= MAX_REMOVE_DEPTH {
-                    used.not_read(io::Error::other("directory tree is too deep"));
-                    continue;
+                if depth >= MAX_COUNT_DEPTH {
+                    used.too_deep = true;
+                    used.space.entries = u64::MAX;
+                    return;
                 }
                 match open_dir_at(self.fd.as_raw_fd(), &name) {
                     Ok(fd) => Self { fd }.add_space_used(dev, limit, depth + 1, used),
@@ -466,8 +587,9 @@ impl Dir {
         Ok(st)
     }
 
-    /// The names of the entries of this directory (not `.` and `..`), `most` of them.
-    fn entry_names(&self, most: usize) -> io::Result<Vec<CString>> {
+    /// The names of the entries of this directory (not `.` and `..`), `most` of them, and only as long as
+    /// `go_on` says so.
+    fn entry_names(&self, most: usize, go_on: impl Fn() -> bool) -> io::Result<Vec<CString>> {
         // SAFETY: a plain syscall; the result is checked.
         let dup = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
@@ -485,7 +607,7 @@ impl Dir {
         // SAFETY: `dirp` is a valid stream.
         unsafe { libc::rewinddir(dirp) };
         let mut names = Vec::new();
-        while names.len() < most {
+        while names.len() < most && go_on() {
             // SAFETY: `dirp` is a valid stream; the entry is read before the next call.
             let entry = unsafe { libc::readdir(dirp) };
             if entry.is_null() {
@@ -603,7 +725,7 @@ impl Dir {
 
     /// `stat` what each entry of this directory is, or leads to. One that is gone is left out.
     pub fn stat_entries(self) -> io::Result<impl Iterator<Item = libc::stat>> {
-        let names = self.entry_names(usize::MAX)?;
+        let names = self.entry_names(usize::MAX, || true)?;
         Ok(names.into_iter().filter_map(move |name| {
             // SAFETY: `stat` is plain data; `name` is NUL-terminated; the result is checked.
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -628,9 +750,10 @@ pub fn chown_file(file: &File, uid: u32, gid: u32) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
@@ -706,19 +829,128 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_that_cannot_be_read_is_reported() {
+    fn a_tree_that_is_too_deep_to_count_is_over_the_limit() {
+        let limit = Space {
+            bytes: 1 << 30,
+            entries: 1000,
+        };
+        for (levels, over) in [(MAX_COUNT_DEPTH, false), (MAX_COUNT_DEPTH + 1, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().canonicalize().unwrap();
+            let mut deep = path.clone();
+            deep.extend(std::iter::repeat_n("d", levels));
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(path.join("d").join("file"), b"x").unwrap();
+            let used = Dir::open_path(&path).unwrap().space_used(&limit);
+            assert!(used.unread.is_none());
+            assert_eq!(used.space.is_over(&limit), over, "{levels} levels");
+            assert_eq!(used.too_deep, over);
+        }
+    }
+
+    /// `levels` directories in each other below `path`, with a file in every hundredth.
+    pub(crate) fn nest(path: &Path, levels: usize) {
+        let mut dir = Dir::open_path(&path.canonicalize().unwrap()).unwrap();
+        for level in 0..levels {
+            if level % 100 == 0 {
+                dir.create_file("file", 0o600, b"x").unwrap();
+            }
+            dir = dir.create_dir("d", 0o700).unwrap();
+        }
+    }
+
+    /// How long the removal of a tree of `levels` takes while others add files at its top.
+    fn removed_while_files_are_added(levels: usize, timeout: Duration) -> Duration {
+        // In memory: there the files get more the fastest.
+        let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
+        let tree = tmp.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        nest(&tree, levels);
+        let end = AtomicBool::new(false);
+        let parent = Dir::open_path(&tmp.path().canonicalize().unwrap()).unwrap();
+        let took = std::thread::scope(|scope| {
+            for i in 0..4 {
+                let (tree, end) = (&tree, &end);
+                scope.spawn(move || {
+                    for n in 0.. {
+                        if end.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // There is no directory any more once it is removed.
+                        let _ = File::create(tree.join(format!("{i}-{n}")));
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let started = Instant::now();
+            let _ = parent.remove_tree_within("tree", timeout);
+            let took = started.elapsed();
+            end.store(true, Ordering::Relaxed);
+            took
+        });
+        parent.remove_tree("tree").unwrap();
+        assert!(!tree.exists());
+        took
+    }
+
+    #[test]
+    fn a_process_that_adds_files_does_not_hold_up_a_removal() {
+        let deep = removed_while_files_are_added(60, REMOVE_TIMEOUT);
+        assert!(deep < 2 * MOVE_UP_TIMEOUT, "{deep:?}");
+        let flat = removed_while_files_are_added(1, Duration::from_secs(1));
+        assert!(flat < Duration::from_secs(5), "{flat:?}");
+    }
+
+    #[test]
+    fn one_of_two_threads_finishes_the_removal_of_a_tree() {
+        let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        for _ in 0..100 {
+            fs::create_dir(path.join("tree")).unwrap();
+            nest(&path.join("tree"), 300);
+            let remove = || Dir::open_path(&path).unwrap().remove_tree("tree");
+            std::thread::scope(|scope| {
+                let other = scope.spawn(remove);
+                let (this, other) = (remove(), other.join().unwrap());
+                // One may find what the other just moved up, and leaves the rest to it.
+                assert!(this.is_ok() || other.is_ok(), "{this:?}, {other:?}");
+            });
+            assert!(!path.join("tree").exists());
+        }
+    }
+
+    #[test]
+    fn a_removal_that_takes_too_long_leaves_the_rest_for_another_one() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().canonicalize().unwrap();
-        let mut deep = path.clone();
-        deep.extend(["d"; MAX_REMOVE_DEPTH + 2]);
-        fs::create_dir_all(&deep).unwrap();
-        let limit = Space {
-            bytes: u64::MAX,
-            entries: u64::MAX,
-        };
-        let used = Dir::open_path(&path).unwrap().space_used(&limit);
-        assert!(used.unread.is_some());
-        assert_eq!(used.space.entries, MAX_REMOVE_DEPTH as u64 + 1);
+        fs::create_dir_all(path.join("tree/a")).unwrap();
+        fs::write(path.join("tree/a/file"), b"x").unwrap();
+        let parent = Dir::open_path(&path).unwrap();
+        let late = parent.remove_tree_within("tree", Duration::ZERO);
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(path.join("tree/a/file").exists());
+        parent.remove_tree("tree").unwrap();
+        assert!(!path.join("tree").exists());
+    }
+
+    #[test]
+    fn a_tree_of_any_depth_is_removed_with_few_descriptors_and_a_small_stack() {
+        // In memory: that many directories take long on a disk.
+        let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
+        let tree = tmp.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        // Two of them, and more than fit into the stack of a thread with one call for each.
+        for branch in ["a", "b"] {
+            fs::create_dir(tree.join(branch)).unwrap();
+            nest(&tree.join(branch), 20_000);
+        }
+        let dir = Dir::open_path(&tmp.path().canonicalize().unwrap()).unwrap();
+        let removed = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || dir.remove_tree("tree"));
+        removed.unwrap().join().unwrap().unwrap();
+        assert!(!tree.exists());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]
