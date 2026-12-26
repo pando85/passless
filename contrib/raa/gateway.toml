@@ -36,6 +36,9 @@ idle_timeout = 900
 # max_concurrent_sessions (passless config) must be at least one higher.
 max_sessions_per_token = 4
 
+# Sessions that each token or user may start in an hour, after 20 in a row (over it: 429). 0: any number.
+max_session_starts_per_hour = 60
+
 # Live sessions of all tokens together (over it: 503). Each is a Chromium of a few hundred MB in
 # this container; the gateway's default is 32.
 max_sessions = 8

@@ -212,3 +212,15 @@ tests:
           - {labels: '{alertname="PasslessBrowsersCrash"}', value: 1}
           - {labels: '{alertname="PasslessTokensTried"}', value: 1}
           - {labels: '{alertname="PasslessPodsLoseRequests"}', value: 1}
+
+  - name: one user starts too many sessions, others now and then
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x60}
+      - {series: 'raa_gateway_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="session_limit"}', values: 0+5x60}
+      - {series: 'raa_gateway_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="start_limit"}', values: 0 0 1x18 2+1x39}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 20m, exp_samples: []}
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 30m
+        exp_samples: [{labels: '{alertname="PasslessUserOverQuota"}', value: 1}]

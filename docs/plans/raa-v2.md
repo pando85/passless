@@ -378,7 +378,8 @@ socket: a check that cannot fail proves nothing.
 
 - **Quotas per user:** live sessions (all of a user's tokens and agents together), session starts, what they write into the
   audit, and browser memory. A user at the limit is refused without affecting the others. Not operations per day: a session
-  has its limit of them already, and the two quotas before bound the rest.
+  has its limit of them already, and the two quotas before bound the rest. Built: session starts
+  (`max_session_starts_per_hour`), and `max_sessions` of a claim rule.
 - **Audit per user:** the daemon's audit can be queried and exported by external principal, and the
   gateway logs the same principal, so one user's activity can be handed out without the others'.
 - `/healthz` for liveness; `/readyz` for readiness ([V2-F3](#v2-f3-upgrades-without-cutting-sessions)).

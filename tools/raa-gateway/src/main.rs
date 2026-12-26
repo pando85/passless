@@ -27,6 +27,7 @@ use raa_gateway::server::{
     DEFAULT_MAX_LINE, REPLACE_AFTER, START_LIMIT, ServeConfig, serve, warn_of_shared_profiles,
 };
 use raa_gateway::session::Wrapper;
+use raa_gateway::starts::Starts;
 use raa_gateway::tls::{CertFiles, DEFAULT_RELOAD, ServerTls};
 use raa_gateway::token::TokenFile;
 use tokio::signal::unix::{SignalKind, signal};
@@ -113,6 +114,9 @@ struct ServeArgs {
     /// Live sessions allowed per token [default: 4].
     #[arg(long, env = "RAA_GATEWAY_MAX_SESSIONS_PER_TOKEN")]
     max_sessions_per_token: Option<usize>,
+    /// Sessions that each token may start in an hour, after 20 in a row; 0: any number [default: 0].
+    #[arg(long, env = "RAA_GATEWAY_MAX_SESSION_STARTS_PER_HOUR")]
+    max_session_starts_per_hour: Option<u32>,
     /// Live sessions allowed on the gateway, all tokens together [default: 32].
     #[arg(long, env = "RAA_GATEWAY_MAX_SESSIONS")]
     max_sessions: Option<usize>,
@@ -329,6 +333,7 @@ fn settings(args: &ServeArgs) -> Result<(Settings, Settings), String> {
         server: args.server,
         idle_timeout: args.idle_timeout,
         max_sessions_per_token: args.max_sessions_per_token,
+        max_session_starts_per_hour: args.max_session_starts_per_hour,
         max_sessions: args.max_sessions,
         max_connections: args.max_connections,
         with_access_tool: args.with_access_tool,
@@ -495,6 +500,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
         max_sessions_per_token: resolved.max_sessions_per_token,
+        starts: Starts::new(resolved.max_session_starts_per_hour),
         replace_after: REPLACE_AFTER,
         start_limit: START_LIMIT,
         max_sessions: resolved.max_sessions,

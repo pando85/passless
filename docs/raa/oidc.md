@@ -72,6 +72,7 @@ claims = { "/realm_access/roles" = ["raa-staff", "raa-admins"] }
 profile = "team"
 shared = true
 # server = "chrome-devtools"       # optional, as for a user
+# max_sessions = 2                 # optional: sessions of each person at a time, up to max_sessions_per_token
 
 [[oidc.users]]
 subject = "c81e728d-..."
