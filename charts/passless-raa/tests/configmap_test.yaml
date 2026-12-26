@@ -108,6 +108,18 @@ tests:
       - matchRegex: {path: 'data["gateway.toml"]', pattern: 'subject = "a"\nprofile = "alice"\n\n\[\[oidc.users\]\]\nsubject = "m"\nblocked = true\n\n\[\[oidc.users\]\]\nsubject = "n"\nblocked = true\n\n\[\[oidc.rules\]\]\nclaims = \{ "role" = "staff" \}'}
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[\[agents.profiles."agents".rules\]\]\nrp_id = "a.example"'}
       - notMatchRegex: {path: 'data["config.toml"]', pattern: '(?s)\[agents.profiles."agents"\]\n.*\[agents.profiles."agents"\]\n'}
+  - it: Blocks a user who keeps their profile
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s]}
+      users: [{name: alice, subject: a, blocked: true}, {name: bob, subject: b, blocked: false}]
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\nreload_on_change = true\nrestart_id = "[0-9a-f]{64}"\n(?s:.*)\nsubject = "a"\nprofile = "alice"\nblocked = true\n\n\[\[oidc.users\]\]\nsubject = "b"\nprofile = "bob"\n?$'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."alice"\]\n'}
+  - it: Follows no file if the pods are to be replaced
+    set: {passless.reloadRules: false}
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\nreload_on_change = false\n'}
+      - notMatchRegex: {path: 'data["gateway.toml"]', pattern: 'restart_id'}
   - it: Accepts a comment about the tables that it refuses
     set:
       users: []

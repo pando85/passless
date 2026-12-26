@@ -32,3 +32,18 @@ tests:
     release: {namespace: new, upgrade: false}
     asserts:
       - notMatchRegexRaw: {pattern: WARNING}
+  - it: Says that a rule can still let in a user who was deleted
+    set: &both
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true}]}
+      users: [{name: alice, subject: a}]
+      vault.enabled: false
+      peers.enabled: false
+      replicaCount: 1
+    asserts:
+      - matchRegexRaw: {pattern: "still has access if one of `oidc.rules` matches"}
+  - it: Does not without listed users
+    set:
+      <<: *both
+      users: []
+    asserts:
+      - notMatchRegexRaw: {pattern: "still has access"}

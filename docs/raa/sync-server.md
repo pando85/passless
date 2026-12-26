@@ -350,7 +350,7 @@ end it there. The user's other computers may have to log in again too.
 | Entra ID (from its docs) | [Revoke the user's sessions](https://learn.microsoft.com/en-us/graph/api/user-revokesigninsessions), which ends all their refresh tokens | |
 
 raa-gateway and Vault take an access token that was issued before until it expires, usually for some minutes. To stop it
-before that, set `blocked = true` for the user and restart raa-gateway.
+before that, [block the user](oidc.md#removing-a-user).
 
 ## When a user leaves
 

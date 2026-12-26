@@ -36,6 +36,13 @@ every passkey that the user sends. Write `rules` before they do.
 {{- end }}
 {{- end }}
 {{- end }}
+{{- $listed := false }}
+{{- range .Values.users }}{{ if .subject }}{{ $listed = true }}{{ end }}{{ end }}
+{{- if and $listed .Values.oidc.rules (not .Values.existingConfigMap) }}
+
+Somebody whom you delete from `users` still has access if one of `oidc.rules` matches their token. To end the access of a
+user, keep the entry and add `blocked: true`.
+{{- end }}
 {{- if include "passless-raa.peers" . }}
 {{- $before := lookup "apps/v1" "Deployment" .Release.Namespace $name }}
 {{- if and (gt (int .Values.replicaCount) 1) (eq (dig "spec" "strategy" "type" "" $before) "Recreate") }}

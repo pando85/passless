@@ -99,9 +99,9 @@ blocked = true                     # refused, whatever the rules say
 - Give the profile its own `storage`, as in step 3. It cannot be the profile of a listed user, nor
   be used with `unlock_store`: a store in Vault belongs to one user.
 
-In the Helm chart the rules are `oidc.rules`, and the blocked subjects `oidc.blocked`. As a diagram:
-[from a token to a profile](architecture.md#from-a-token-to-a-profile). Complete examples for [Keycloak](#example-keycloak) and
-[Kanidm](#example-kanidm) are below.
+In the Helm chart the rules are `oidc.rules`. To block somebody whom a rule matches, list the subject in `oidc.blocked`; a user in
+`users` gets `blocked: true` there. As a diagram: [from a token to a profile](architecture.md#from-a-token-to-a-profile). Complete
+examples for [Keycloak](#example-keycloak) and [Kanidm](#example-kanidm) are below.
 
 ### agentgateway
 
@@ -586,7 +586,9 @@ In short, from when on somebody has no access, and gets no new browser either:
 | --- | --- |
 | `profile disable`, below | At once. Until a restart |
 | Remove the profile from `config.toml`, then `passless agent-admin policy reload PROFILE` | At once, and it stays so ([policy reload](../agents/configuration.md#policy-reload)) |
-| Remove the user or the rule from `[[oidc]]`, or set `blocked` | When `raa-gateway` was restarted: it reads its file only then. With several gateways, when the last old one is gone |
+| Set `blocked` for the user, or remove a rule, **with `reload_on_change`** | About 10 seconds after the file changed, in the Helm chart within two minutes. It stays so |
+| The same without `reload_on_change` | When `raa-gateway` was restarted. With several gateways, when the last old one is gone |
+| Delete the user from `[[oidc.users]]` | The same, **but only if no rule matches their token** |
 | Remove the scope, group or claim at the provider | With the first token that does not have it any more |
 | Only make the rules for sites tighter | They still get a browser, with the new rules |
 
@@ -599,18 +601,49 @@ docker compose exec raa passless agent-admin profile disable alice    # ends the
 This stops their agents, but not their [sync](sync-server.md#when-a-user-leaves): their computers can still send passkeys,
 which nobody can use then. Removing the profile, or the next step, ends both.
 
-To make it last, remove the subject from `[[oidc.users]]` and restart, which ends everyone's sessions. With
-passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) does it without a restart. If a rule may match
-the user, set `blocked = true` instead of removing the subject (in the Helm chart: `blocked`). Disabling the profile of a rule stops everyone who uses it.
+To make it last, block them:
 
-With [several gateways](../../tools/raa-gateway/README.md#several-gateways) a subject that was removed or `blocked` keeps
-access until **the last gateway with the old configuration is gone**: a request that reaches it is served. The new ones
-refuse a blocked user, but send one whom they do not know on to it. The user can even open a session on another one of
-the old ones. A rolling update may leave them running for `drain_timeout`, 10 minutes, or longer. To end access at once,
-change the configuration and wait until Kubernetes stops the old pods. Then tell these to stop without draining any
-longer: `kubectl exec POD -c raa -- sh -c 'kill -INT 1'` ([for all of them](high-availability.md#removing-a-user-at-once)).
-That ends the sessions of all their users. A pod that is not being stopped yet would only start its container again, and
-`kubectl delete pod --now` does not shorten a drain that has begun.
+```toml
+[[oidc.users]]
+subject = "9b7d3c44-..."
+profile = "bob"
+blocked = true
+```
+
+With [`reload_on_change = true`](../../tools/raa-gateway/README.md#changing-users-without-a-restart) this ends their sessions, their
+sync and nothing else. Without it, restart, which ends everyone's sessions.
+
+**Do not just delete a user.** Whoever is not listed is a case for the rules, and one may match them. In the diagram, look at
+the difference between the two ways:
+
+```mermaid
+flowchart LR
+    del["entry deleted"] --> rule{"does a rule<br/>match the token?"}
+    rule -- yes --> in["still has access, with<br/>the profile of the rule"]
+    rule -- no --> out["refused"]
+    block["blocked = true"] --> out
+```
+
+The gateway's log says when that may have happened: `user 'bob-id' of 'idp' is no longer listed, but still allowed by rule 1
+(profile 'team'); to block them: blocked = true`. It knows the token only of somebody with an open session; of others it says that a
+rule may match.
+
+- With passkeys in Vault, [disabling the user there](vault.md#how-it-behaves) also works without a restart.
+- Disabling the profile of a rule stops everyone who uses it.
+- **In the Helm chart** the running pods apply `blocked`. Block in an upgrade of its own: one that also changes
+  something else replaces the pods, and the old ones then apply nothing. Deleting an entry replaces them too.
+- **Block first, add others later.** A file applies as a whole or not at all. If it also gives somebody a profile that the daemon
+  does not have yet, it blocks nobody until the daemon has it. The log says so, and names who still has access.
+
+With [several gateways](../../tools/raa-gateway/README.md#several-gateways) whose configuration changes by a restart, a
+subject that was removed or `blocked` keeps access until **the last gateway with the old configuration is gone**: a
+request that reaches it is served. The new ones refuse a blocked user, but send one whom they do not know on to it. The
+user can even open a session on another one of the old ones. A rolling update may leave them running for
+`drain_timeout`, 10 minutes, or longer. To end access at once, change the configuration and wait until Kubernetes stops
+the old pods. Then tell these to stop without draining any longer: `kubectl exec POD -c raa -- sh -c 'kill -INT 1'`
+([for all of them](high-availability.md#removing-a-user-at-once)). That ends the sessions of all their users. A pod that
+is not being stopped yet would only start its container again, and `kubectl delete pod --now` does not shorten a drain
+that has begun.
 
 ## Security
 

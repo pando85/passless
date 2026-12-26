@@ -1,4 +1,5 @@
-//! When a changed configuration file is to be applied (`agents.reload_on_change`).
+//! When a changed configuration file is to be applied: that of the daemon (`agents.reload_on_change`), and
+//! that of raa-gateway (`reload_on_change`).
 
 use std::fs::OpenOptions;
 use std::io;
@@ -35,7 +36,7 @@ pub enum Look {
 }
 
 /// Remembers what the last look found. The content at the first look counts as a change: the file may
-/// have changed since the daemon read it at its start.
+/// have changed since it was read at the start.
 #[derive(Debug, Default)]
 pub struct ConfigWatch {
     /// The content that was returned or [tried](Self::tried) last, whether it could be applied or not.

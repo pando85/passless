@@ -286,7 +286,7 @@ pub unsafe fn take_env_keys() -> EnvKeys {
 mod tests {
     use super::*;
 
-    use crate::token::Credential;
+    use crate::token::{Credential, TokenClaims};
 
     const HERE: &str = "10.0.0.7";
     const THERE: &str = "10.0.0.8";
@@ -298,6 +298,7 @@ mod tests {
             server: None,
             credential: Credential::Oidc { unlock_store: true },
             rule: None,
+            claims: TokenClaims::default(),
         }
     }
 

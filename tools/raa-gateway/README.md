@@ -51,6 +51,7 @@ tokens = "tokens.toml"
 audit_log = "/var/log/raa-gateway/audit.jsonl"
 audit_max_bytes = 52428800       # 50 MiB; 0: never rotated (see below)
 audit_stdout = false             # true: to standard output too, for a log collector
+reload_on_change = false         # true: apply changed users and rules without a restart (file only; see below)
 listen = "127.0.0.1:8080"
 # tls_cert = "tls.crt"           # HTTPS on `listen` instead of plain HTTP (see "HTTPS")
 # tls_key = "tls.key"
@@ -106,6 +107,23 @@ something else rotates the log. Lines on standard output do not depend on any of
 [clients sign in by themselves](../../docs/raa/oidc.md#clients-that-sign-in-by-themselves), and `sole_audience`, which
 refuses [tokens that are also for others](../../docs/raa/oidc.md#which-audiences-are-accepted). In the audit
 log its users appear in `token_id` as `oidc:<name>:<subject>`; "token" below means them too.
+
+### Changing users without a restart
+
+With `reload_on_change = true` the gateway looks at its file every 5 seconds, and applies a change once it was the same twice.
+
+- **Applied are** `[[oidc.users]]`, `blocked` included, and `[[oidc.rules]]`. A session ends if its user would now be refused or
+  get another profile; the audit has `session_end` with `access_changed`. All others go on.
+- **Any other change needs a restart.** Then nothing of the file applies, not even a user who is blocked in it. The same goes for
+  a mistake in the file, and for a profile that the passless daemon does not have. For that one the gateway asks again every 30
+  seconds. A tool that writes this file together with the daemon's can put another text into `restart_id`, so that neither
+  applies before the restart ([the same key of the daemon](../../docs/agents/configuration.md#agents)).
+- **The log says** what was applied or why not, and who still has access although the file no longer gives it to them. Two
+  [metrics](../../docs/raa/metrics.md) tell the same without names.
+- **Whoever is only deleted from the list may still have access,** through a rule that matches their token: [how to remove a
+  user](../../docs/raa/oidc.md#removing-a-user).
+- **In a container, mount the directory** with the file, not the file alone: most editors replace a file, and the container
+  would keep the old one.
 
 `--allow-tool [SERVER:]NAME` (`RAA_GATEWAY_ALLOW_TOOLS`, comma-separated) does the same from the
 command line; a name without `SERVER:` belongs to the default server.

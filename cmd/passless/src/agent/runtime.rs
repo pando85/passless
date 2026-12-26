@@ -23,6 +23,7 @@ use passless_core::agent::{
 };
 use passless_core::audit_stdout::AuditStdout;
 use passless_core::config::SecurityConfig;
+use passless_core::config_watch;
 use passless_core::metrics::{DaemonMetrics, Metrics};
 use passless_core::{AppConfig, Args};
 
@@ -63,7 +64,6 @@ use passless_core::agent::config::CdpExposeMode;
 
 use crate::storage::{CANNOT_OPEN, CredentialStorage, for_each_readable, passed_over};
 mod browser_ensure;
-mod config_watch;
 mod gates;
 mod interception;
 mod launches;

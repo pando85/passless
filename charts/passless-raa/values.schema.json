@@ -144,6 +144,10 @@
             "type": "string",
             "description": "The user's `sub` at the identity provider."
           },
+          "blocked": {
+            "type": "boolean",
+            "description": "Refuse this user, and end their sessions. Needs a `subject`."
+          },
           "rules": {
             "type": "array",
             "description": "Rules for this user only.",
@@ -762,7 +766,7 @@
         },
         "reloadRules": {
           "type": "boolean",
-          "description": "Apply a change of the rules for sites in the running pods. False: replace the pods."
+          "description": "Apply a change of the rules, and of who is blocked, in the running pods. False: replace the pods."
         },
         "browserCommand": {
           "type": "array",

@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use raa_gateway::allowlist::{Allowlists, McpServer};
 use raa_gateway::audit::Audit;
 use raa_gateway::backoff::{BackoffConfig, TrustedProxies};
+use raa_gateway::config::{FollowedFile, Settings};
 use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
 use raa_gateway::handle::{EnvKeys, Handles};
@@ -40,6 +41,8 @@ use tokio::sync::oneshot;
 const NOT_STARTED: &str =
     r#"{"jsonrpc":"2.0","id":"initialize","error":{"code":-32000,"message":"no browser"}}"#;
 
+#[path = "gateway/follow.rs"]
+mod follow;
 #[path = "stateless/mod.rs"]
 mod requests;
 #[path = "gateway/stateless.rs"]
@@ -233,6 +236,8 @@ struct Options {
     trusted_proxies: TrustedProxies,
     backoff: BackoffConfig,
     oidc: Oidc,
+    /// A config file whose changes are applied. Its providers take the place of `oidc`.
+    config: Option<String>,
     refusal_window: Duration,
     handles: Handles,
 }
@@ -255,6 +260,7 @@ impl Default for Options {
             trusted_proxies: TrustedProxies::default(),
             backoff: BackoffConfig::default(),
             oidc: Oidc::default(),
+            config: None,
             refusal_window: WINDOW,
             handles: Handles::default(),
         }
@@ -296,13 +302,21 @@ fn write_fake_wrapper(dir: &Path) -> PathBuf {
     write_script(
         &script,
         &format!(
-            "#!/bin/sh\n{FAKE_SYNC}[ ! -e \"$0.slow-start\" ] || sleep 1\n[ ! -e \"$0.mute\" ] || {{ head -n 1 >/dev/null; exec sleep 60; }}\n[ ! -e \"$0.no-start\" ] || {{ read -r _; echo '{NOT_STARTED}'; exec sleep 60; }}\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
+            "#!/bin/sh\n{FAKE_SYNC}{FAKE_PROFILES}[ ! -e \"$0.slow-start\" ] || sleep 1\n[ ! -e \"$0.mute\" ] || {{ head -n 1 >/dev/null; exec sleep 60; }}\n[ ! -e \"$0.no-start\" ] || {{ read -r _; echo '{NOT_STARTED}'; exec sleep 60; }}\nexport RAA_FAKE_MCP=1\nexport RAA_FAKE_ARGV=\"$*\"\nexport RAA_FAKE_ADMIN_LOG=\"$0.log\"\nexec '{}' fake_mcp_child \
              --exact --nocapture --quiet --test-threads=1\n",
             exe.display()
         ),
     );
     script
 }
+
+/// The names of the daemon's profiles, one in each line, are in `.profiles`; without it the daemon does not answer.
+const FAKE_PROFILES: &str = r#"if [ "$1 $2 $3" = "agent-admin profile list" ]; then
+    list=$(sed 's/.*/{"enabled":true,"profile_id":"&"},/' "$0.profiles") || exit 1
+    echo '{"data":{"profiles":['"${list%,}"']}}'
+    exit
+fi
+"#;
 
 impl Gateway {
     async fn start(options: Options) -> Self {
@@ -322,9 +336,23 @@ impl Gateway {
             .unwrap();
         file.store(&tokens).unwrap();
 
+        let follow = options.config.map(|text| {
+            let path = dir.path().join("gateway.toml");
+            std::fs::write(&path, text).unwrap();
+            FollowedFile {
+                settings: Settings::load(&path).unwrap(),
+                path,
+                over: Settings::default(),
+                interval: Duration::from_millis(50),
+            }
+        });
+        let oidc = follow.as_ref().map(|file| {
+            let resolved = file.settings.clone().resolve();
+            resolved.unwrap().oidc
+        });
         let config = ServeConfig {
             tokens: tokens.clone(),
-            oidc: options.oidc,
+            oidc: oidc.unwrap_or(options.oidc),
             wrapper: Wrapper {
                 program: write_fake_wrapper(dir.path()),
                 with_access_tool: options.with_access_tool,
@@ -334,6 +362,7 @@ impl Gateway {
             peers: None,
             drain: None,
             cut: Arc::default(),
+            follow,
             tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: options.server,

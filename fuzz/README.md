@@ -32,6 +32,13 @@ cargo install cargo-fuzz --locked
 
 ## Run locally
 
+This crate is not part of the workspace, so `cargo clippy` and `cargo test` do not compile it. CI does. Before you push a change
+of a type that it uses:
+
+```console
+cargo check --manifest-path fuzz/Cargo.toml --bins
+```
+
 From the repository root:
 
 ```console

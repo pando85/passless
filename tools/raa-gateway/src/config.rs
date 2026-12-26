@@ -19,7 +19,7 @@ use crate::server::normalize_origin;
 use crate::session::check_pass_env;
 use crate::tls::CertFiles;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -113,6 +113,14 @@ pub struct Settings {
     /// Identity providers (`[[oidc]]`); config file only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oidc: Vec<IssuerSettings>,
+    /// Apply a change of the `users` and `rules` in this file while the gateway runs ([`crate::server`]); config
+    /// file only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reload_on_change: bool,
+    /// Any text: a file with another one, or without it, applies only with a restart. For a tool that writes this file
+    /// together with the daemon's; config file only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_id: Option<String>,
     /// The sync of users' own passkeys, at `/sync/v1` (`[sync]`); config file only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<SyncSettings>,
@@ -212,7 +220,12 @@ impl Settings {
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let settings = Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse_file(path, &text)
+    }
+
+    /// The settings of the config file at `path`, which has this content.
+    fn parse_file(path: &Path, text: &str) -> Result<Self, String> {
+        let settings = Self::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
         Ok(settings.relative_to(base))
     }
@@ -286,8 +299,29 @@ impl Settings {
             } else {
                 self.oidc
             },
+            reload_on_change: self.reload_on_change || lower.reload_on_change,
+            restart_id: self.restart_id.or(lower.restart_id),
             sync: self.sync.or(lower.sync),
         }
+    }
+
+    /// The keys in which `self` and `next` differ, without what can change while the gateway runs: the users and
+    /// rules of the providers.
+    fn restart_only_changes(&self, next: &Self) -> Vec<String> {
+        let fixed = |settings: &Self| {
+            let mut settings = settings.clone().with_defaults();
+            for issuer in &mut settings.oidc {
+                issuer.users.clear();
+                issuer.rules.clear();
+            }
+            toml::Table::try_from(settings).unwrap_or_default()
+        };
+        let (now, next) = (fixed(self), fixed(next));
+        let keys: BTreeSet<_> = now.keys().chain(next.keys()).collect();
+        let changed = keys
+            .into_iter()
+            .filter(|key| now.get(*key) != next.get(*key));
+        changed.cloned().collect()
     }
 
     /// Every unset option at its default (the allowlist of every server included), so that
@@ -518,6 +552,47 @@ impl Settings {
     }
 }
 
+/// A config file whose changes are applied (`reload_on_change`), and what the gateway has of it.
+#[derive(Debug, Clone)]
+pub struct FollowedFile {
+    pub path: PathBuf,
+    /// Flags and environment, which win over the file.
+    pub over: Settings,
+    /// What is in force.
+    pub settings: Settings,
+    /// How often the file is read.
+    pub interval: Duration,
+}
+
+/// Why a changed config file was not applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotApplied {
+    pub reason: String,
+    /// The providers of a file that can be read, as it is.
+    pub next: Option<Vec<IssuerSettings>>,
+}
+
+impl FollowedFile {
+    /// The settings with this content of the file, and their providers, if nothing changed that needs a restart.
+    /// `None`: nothing changed at all.
+    pub fn next(&self, content: &str) -> Result<Option<(Settings, Oidc)>, NotApplied> {
+        let refused = |next| move |reason| NotApplied { reason, next };
+        let file = Settings::parse_file(&self.path, content).map_err(refused(None))?;
+        let settings = self.over.clone().merge(file);
+        if settings == self.settings {
+            return Ok(None);
+        }
+        let changed = self.settings.restart_only_changes(&settings);
+        if !changed.is_empty() {
+            let reason = format!("a change of {} waits for the restart", changed.join(", "));
+            return Err(refused(Some(settings.oidc))(reason));
+        }
+        let resolved = settings.clone().resolve();
+        let resolved = resolved.map_err(refused(Some(settings.oidc.clone())))?;
+        Ok(Some((settings, resolved.oidc)))
+    }
+}
+
 /// `--allow-tool [SERVER:]NAME` values as per-server lists; an unqualified name belongs to
 /// `default_server`.
 pub fn allow_tool_flags(
@@ -597,6 +672,82 @@ initial_ms = 500
 [allowlist]
 chrome-devtools = ["navigate_page", "take_snapshot"]
 "#;
+
+    #[test]
+    fn only_users_and_rules_change_without_a_restart() {
+        const USERS: &str = "[[oidc]]\nname = \"idp\"\nissuer = \"https://idp.example\"\naudiences = [\"mcp\"]\n\
+            [[oidc.users]]\nsubject = \"a\"\nprofile = \"a\"\n";
+        const RULE: &str =
+            "[[oidc.rules]]\nclaims = { role = \"b\" }\nprofile = \"b\"\nshared = true\n";
+        let path = Path::new("/etc/raa-gateway/config.toml");
+        let top = "tokens = \"t\"\nmax_sessions = 8\nreload_on_change = true\n";
+        let over = Settings {
+            idle_timeout: Some(60),
+            ..Settings::default()
+        };
+        let file = |text: &str| Settings::parse_file(path, text).unwrap();
+        let followed = FollowedFile {
+            path: path.into(),
+            over: over.clone(),
+            settings: over.merge(file(&format!("{top}{USERS}"))),
+            interval: Duration::ZERO,
+        };
+        let same = [
+            format!("{top}{USERS}"),
+            format!("{top}# a comment\n{USERS}"),
+        ];
+        for text in same {
+            assert!(followed.next(&text).unwrap().is_none(), "{text}");
+        }
+        let (settings, oidc) = followed
+            .next(&format!("{top}{USERS}{RULE}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.idle_timeout, Some(60), "a flag still wins");
+        assert_eq!(settings.oidc[0].rules.len(), 1);
+        assert_eq!(oidc.profiles().len(), 2);
+
+        let refused = |text: String| followed.next(&text).unwrap_err();
+        for (text, keys) in [
+            (
+                format!("{}{USERS}{RULE}", top.replace('8', "9")),
+                "max_sessions",
+            ),
+            (format!("{top}audit_stdout = true\n{USERS}"), "audit_stdout"),
+            (
+                format!("{top}restart_id = \"2\"\n{USERS}{RULE}"),
+                "restart_id",
+            ),
+            (
+                format!("tokens = \"other\"\n{USERS}"),
+                "max_sessions, reload_on_change, tokens",
+            ),
+            (format!("{top}{}", USERS.replace("mcp", "other")), "oidc"),
+            (top.to_string(), "oidc"),
+        ] {
+            let why = refused(text.clone());
+            // The limits that follow from others are named too.
+            assert!(
+                why.reason.ends_with(" waits for the restart")
+                    && keys.split(", ").all(|key| why.reason.contains(key)),
+                "{text}: {}",
+                why.reason
+            );
+            assert_eq!(why.next, Some(file(&text).oidc));
+        }
+        // What is set to its default is the same as what is not set.
+        let default = format!("{top}audit_stdout = false\n{USERS}{RULE}");
+        assert!(followed.next(&default).unwrap().is_some());
+        let twice = format!("{top}{USERS}[[oidc.users]]\nsubject = \"a\"\nprofile = \"c\"\n");
+        assert!(refused(twice).reason.contains("listed twice"));
+        let half = refused(format!("{top}{USERS}[[oidc.users]]\nsubj"));
+        assert!(
+            half.reason.starts_with("/etc/raa-gateway/config.toml: "),
+            "{}",
+            half.reason
+        );
+        assert_eq!(half.next, None);
+    }
 
     #[test]
     fn parses_a_file_and_resolves_paths_against_it() {
