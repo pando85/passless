@@ -11,6 +11,7 @@
 // RAA_CONTAINER  the RAA container
 // RAA_SLOTS      the containers of the slots
 // RP_ORIGIN      a page that the browsers can open
+// RAA_NO_LANDLOCK  if set, the kernel's Landlock is too old: the slots must say so
 
 const { execFileSync, spawnSync } = require('node:child_process');
 
@@ -70,12 +71,14 @@ const inSlot = (slot, command) => execFileSync('docker', ['exec', slot, 'sh', '-
 /** The programs of a session cannot read the files of another process, while anybody else in the container can. */
 function hidesProcesses(slot) {
   const { stdout, stderr } = spawnSync('docker', ['logs', slot], { encoding: 'utf8' });
-  const active = /Landlock is active \(ABI \d+\)/.exec(stdout + stderr);
-  check(active, `${slot}: ${active?.[0] ?? 'Landlock is not active'}`);
+  const says = /Landlock is active \(ABI \d+\)|WARNING: Landlock is not active/.exec(stdout + stderr)?.[0];
+  const active = !process.env.RAA_NO_LANDLOCK;
+  check(says?.startsWith(active ? 'Landlock is active' : 'WARNING'), `${slot}: ${says}`);
   const files = ['status', 'cmdline', 'net/tcp'];
   for (const file of files) inSlot(slot, `cat /proc/1/${file} >/dev/null`);
   const seen = inSlot(slot, 'cat /tmp/look-at-launcher').trim();
-  check(seen === files.map(file => `${file}: refused`).join('\n'), `${slot}: a session sees nothing of the launcher (${seen.replaceAll('\n', ', ')})`);
+  const expected = files.map(file => `${file}: ${active ? 'refused' : 'read'}`).join('\n');
+  check(seen === expected, `${slot}: a session sees ${active ? 'nothing of' : 'files about'} the launcher (${seen.replaceAll('\n', ', ')})`);
 }
 
 async function main() {

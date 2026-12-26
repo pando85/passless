@@ -190,6 +190,8 @@ jobs:
         run: |
           CHROMIUM=$(ls -d "$GITHUB_WORKSPACE"/target/agent-e2e-cache/ms-playwright/chromium-*/chrome-linux64/chrome)
           export CHROMIUM
+          # One test takes memory from a control group of its own.
+          sudo loginctl enable-linger "$USER"
           cargo test -p raa-browser --test slot -- --ignored
 
       - name: Show AppArmor denials
@@ -272,6 +274,8 @@ jobs:
           if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
             sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
           fi
+          # One test takes memory from a control group of its own.
+          sudo loginctl enable-linger "$USER"
           cargo test -p raa-browser --test slot -- --ignored --skip chromium
 
       - name: Test managed vault mount lifecycle
@@ -550,6 +554,12 @@ jobs:
       - name: Smoke test (local backend)
         env:
           SMOKE_SKIP_BUILD: 1
+        run: contrib/raa/smoke.sh
+
+      - name: Smoke test (browsers and MCP servers in slots)
+        env:
+          SMOKE_SKIP_BUILD: 1
+          SMOKE_SLOTS: 2
         run: contrib/raa/smoke.sh
 
       - name: Show AppArmor denials

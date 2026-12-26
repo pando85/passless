@@ -9,6 +9,7 @@
 # SMOKE_SKIP_BUILD=1 reuses the images; SMOKE_KEEP=1 keeps containers for inspection.
 # SMOKE_CDP_EXPOSE=pipe runs it with the daemon's CDP relay instead of the browser's DevTools port.
 # SMOKE_SLOTS=2 runs the browsers and MCP servers in that many slots (docs/raa/slots.md), which needs the relay.
+# SMOKE_NO_LANDLOCK=1 is for a kernel older than 5.19: the slots must then warn that not everything is protected.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -205,7 +206,8 @@ RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" \
 if [ "$slots" != 0 ]; then
 	say "one session in each slot"
 	RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_CONTAINER="$raa" \
-		RAA_SLOTS="${slot_names[*]}" RP_ORIGIN="https://$rp_id" node "$here/smoke/slots.js"
+		RAA_SLOTS="${slot_names[*]}" RP_ORIGIN="https://$rp_id" RAA_NO_LANDLOCK="${SMOKE_NO_LANDLOCK:-}" \
+		node "$here/smoke/slots.js"
 
 	say "ways out of the browser's network"
 	docker logs "$site"
@@ -236,7 +238,7 @@ if [ "$slots" != 0 ]; then
 	# Every session is over, and each slot was cleaned and never lost.
 	[ "$(free_slots)" = "$slots" ]
 	grep -q '^passless_browser_slots_lost_total 0$' <<<"$metrics"
-	grep -q '^passless_browser_slots_without_landlock 0$' <<<"$metrics"
+	grep -q "^passless_browser_slots_without_landlock $([ -z "${SMOKE_NO_LANDLOCK:-}" ] && echo 0 || echo "$slots")\$" <<<"$metrics"
 fi
 if grep -E "smoke|remote|$rp_id" <<<"$metrics"; then
 	echo "unexpected: a metric names a token, profile or site" >&2
