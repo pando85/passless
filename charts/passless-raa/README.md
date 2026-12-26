@@ -254,7 +254,8 @@ Each session is a browser. What websites store in it, and its cache, are in a vo
 | `gateway.maxSessions` | 8 | Browsers at the same time |
 | `passless.browserProfileMib` | 128 | MiB that each may take there. One that takes more is ended, and its agent is told why |
 | `runSize` | empty | Size of the volume. Empty: the limit above for each session, and for at least eight |
-| `resources.limits.memory` | none | For the whole pod, with this volume in it. We suggest 8Gi for eight sessions |
+| `tmpSize` | empty | Size of `/tmp`, in memory too, with the temporary files of the MCP servers. Empty: 64 MiB for each session, and for at least eight |
+| `resources.limits.memory` | none | For the whole pod, with these volumes in it. We suggest 8Gi for eight sessions |
 
 If your agents use a site that keeps a lot offline, such as a map or a mail program, raise `browserProfileMib`. The volume then grows
 with it, unless `runSize` is set. [What the limit does, and what not](https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-space-of-a-browser),

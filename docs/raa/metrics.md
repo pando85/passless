@@ -16,6 +16,7 @@ user, site, tool, token or session. The [audit](security.md#the-audit-trail) doe
 | Metric | Labels | |
 | --- | --- | --- |
 | `raa_gateway_sessions` | | Live sessions, each a browser |
+| `raa_gateway_temp_volume_used_bytes`, `raa_gateway_temp_volume_size_bytes` | | The volume with the [temporary files of the MCP servers](security.md#temporary-files), `/tmp` in the container |
 | `raa_gateway_sessions_limit` | | `max_sessions`: at this number, new sessions get 503 |
 | `raa_gateway_draining_seconds` | | How long a gateway that stops has let its sessions go on (`drain_timeout`); 0 if it is not draining. What happens in its last seconds is only in the audit, as nobody reads its numbers any more |
 | `raa_gateway_session_starts_total` | `outcome` | `ok`, or why it failed: `unlock_failed` (the user's Vault store), `spawn_failed`, `error`, `timeout` (no answer to `initialize` in 120 seconds), `wrapper_exited`, `response_too_large` |
@@ -127,6 +128,7 @@ Like the metrics, neither names a user or a site: the audit does.
 | `PasslessManyRefusals` | More than 30 requests a minute of valid users or tokens refused for half an hour: an agent that repeats a refused call, or somebody who wants to fill the audit. The gateway's audit names them, also in the lines with `suppressed`. Expired tokens and a full gateway do not count |
 | `PasslessSessionsFail`, `PasslessSignInsFail`, `PasslessVaultFails` | More than three sessions, sign-ins or requests to Vault failed |
 | `PasslessProfileVolumeFull` | The volume with the browsers' profiles is more than 90 % full |
+| `PasslessTempVolumeFull` | The volume with the temporary files is more than 90 % full |
 | `PasslessBrowsersDoNotStart` | More than three browsers of a pod did not start within 15 minutes |
 | `PasslessBrowsersCrash` | More than five browsers of a pod crashed in an hour, often for lack of memory |
 | `PasslessTokensTried` | A client sent so many wrong tokens that it has to wait |

@@ -63,6 +63,23 @@ The daemon notices afterwards that a browser is over its limit, so this is not a
   closed. Browsers of other users may then not start (`no_space`), and those that run can end. A larger volume (`runSize` in
   the chart) makes this less likely.
 
+## Temporary files
+
+The MCP servers write screenshots, snapshots and logs to `/tmp`, which is in memory and has a size: 512 MiB in `compose.yaml` and,
+for eight sessions, in the chart (`tmpSize`). The sessions share it, so the gateway keeps them apart:
+
+- Each session has a directory of its own there. File arguments of the MCP servers, for tools that you allow yourself, reach
+  only this one, also through symlinks.
+- The directory goes with the session. If the gateway is killed, the next one deletes what is left.
+- After each call, the oldest files go if a session has more than 32 MiB or 1000 files. The newest one and those of the last ten
+  seconds stay. Agents do not notice: they cannot open the files, only read their paths in some answers.
+
+Only a few tools that are off by default open a file of an earlier call, such as the heap snapshots of chrome-devtools-mcp. If that
+file is gone, the call says that it does not exist, and the agent has to take it again.
+
+If `/tmp` is full all the same, calls fail in all sessions until some of them end. The agent gets a note that says so, the
+gateway logs a warning, and [metrics](metrics.md) show how full it is. A single call that writes a very large file can do that for a moment.
+
 ## What the shared user exposes
 
 Web pages are untrusted, and Chromium's sandbox is what keeps one from the rest of the container. The MCP

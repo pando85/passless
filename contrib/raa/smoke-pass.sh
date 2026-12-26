@@ -128,7 +128,7 @@ raa_run() {
 	shift
 	docker run --network "$net" \
 		--security-opt seccomp="$here/seccomp.json" --security-opt no-new-privileges --cap-drop ALL \
-		--read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 --shm-size 256m \
+		--read-only --tmpfs /tmp:size=512m --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 --shm-size 256m \
 		-v "$work/config.toml:/etc/passless/config.toml:ro" \
 		-v "$keys/deploy:/run/secrets/raa_pass_ssh_key:ro" \
 		-v "$keys/gpg-passkeys.asc:/run/secrets/raa_pass_gpg_key:ro" \

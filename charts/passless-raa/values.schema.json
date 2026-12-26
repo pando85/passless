@@ -1057,6 +1057,11 @@
       "description": "Size of /run/passless, which holds the profiles of the browsers. Empty: by passless.browserProfileMib and gateway.maxSessions.",
       "pattern": "^([0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?)?$"
     },
+    "tmpSize": {
+      "type": "string",
+      "description": "Size of /tmp, which holds the temporary files of the MCP servers. Empty: by gateway.maxSessions.",
+      "pattern": "^([0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?)?$"
+    },
     "resources": {
       "type": "object",
       "description": "Resources of the container."

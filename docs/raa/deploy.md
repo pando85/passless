@@ -173,6 +173,9 @@ docker compose up -d
   `audit_mib_per_day = 8` above the first `[table]` does [the same for requests](security.md#the-audit-trail).
 - **From 0.37.1 or older:** an agent can no longer create a passkey in a store that has
   [512 or more](../agents/rules.md#at-most-512-passkeys). Sign-ins with all of them still work.
+- **From 0.37.1 or older:** [`/tmp` is in memory and has a size](security.md#temporary-files), 512 MiB for eight sessions. In the Helm
+  chart it was on the node's disk, so a pod can now take that much more memory: look at its limit. In your own `compose.yaml` or
+  `docker run`, write `/tmp:size=512m` in place of `/tmp`.
 - **From 0.37.1 or older, with the image's own `config.toml` or the Helm chart:** the MCP servers now reach the browser
   through the daemon, and [the browser opens no port](../agents/browser-tools.md#pipe-mode). Playwright MCP,
   chrome-devtools-mcp and `passless_scrape`, all that the image has, work with it. A few things are smaller or refused:

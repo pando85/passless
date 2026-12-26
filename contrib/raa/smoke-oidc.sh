@@ -151,7 +151,7 @@ chmod 644 "$work"/*.toml "$work"/*.yaml
 key=$(openssl rand -base64 32)
 start_raa() {
 	docker run -d --name "$run_id-raa" --network "container:$run_id-vault" --security-opt seccomp="$here/seccomp.json" --security-opt no-new-privileges --cap-drop ALL \
-		--read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 --shm-size 256m \
+		--read-only --tmpfs /tmp:size=512m --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 --shm-size 256m \
 		-v "$run_id-data:/data" -v "$work/idp/ca.pem:/ca.pem:ro" -e SSL_CERT_FILE=/ca.pem \
 		-v "$work/config.toml:/etc/passless/config.toml:ro" \
 		-v "$work/gateway.toml:/etc/raa-gateway/config.toml:ro" \

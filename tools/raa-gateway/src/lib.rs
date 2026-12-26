@@ -31,6 +31,7 @@ pub mod session;
 pub mod share;
 pub mod snapshot;
 pub mod starts;
+pub mod temp_files;
 pub mod tls;
 pub mod token;
 pub mod unlock;

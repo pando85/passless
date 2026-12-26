@@ -173,6 +173,7 @@ fn fake_mcp_child() {
                         "principal": principal,
                         "client_capabilities": message["params"]["capabilities"],
                         "cwd": std::env::current_dir().ok(),
+                        "temp_dirs": [std::env::var("TMPDIR").ok(), std::env::var("PASSLESS_AGENT_TEMP_DIR").ok()],
                         "env": std::env::vars_os()
                             .map(|(name, _)| name.to_string_lossy().into_owned())
                             .collect::<Vec<_>>(),
@@ -1146,6 +1147,65 @@ async fn delete_ends_the_wrapper() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_call_deletes_the_oldest_files_of_a_session_with_too_many() {
+    for server in [McpServer::Playwright, McpServer::ChromeDevtools] {
+        let gateway = Gateway::start(Options {
+            server,
+            ..Options::default()
+        })
+        .await;
+        let (session, _, info) = gateway.initialize(&gateway.alice).await;
+        let dir = PathBuf::from(info["cwd"].as_str().unwrap());
+        let write = |name: &str, age: u64| {
+            let mut file = std::fs::File::create(dir.join(name)).unwrap();
+            std::io::Write::write_all(&mut file, &vec![1; 12 << 20]).unwrap();
+            let changed = std::time::SystemTime::now() - Duration::from_secs(age);
+            file.set_modified(changed).unwrap();
+        };
+        let there = |name: &str| dir.join(name).exists();
+        let tool = match server {
+            McpServer::Playwright => "browser_snapshot",
+            McpServer::ChromeDevtools => "take_snapshot",
+        };
+        let look = || async {
+            let call = call(9, tool, json!({}));
+            let answer = gateway
+                .post(Some(&gateway.alice), Some(&session), &call)
+                .await;
+            assert_eq!(answer.status, 200);
+        };
+        write("1.png", 90);
+        write("2.png", 80);
+        look().await;
+        assert!(there("1.png") && there("2.png"), "24 MiB are fine");
+        write("3.png", 70);
+        look().await;
+        assert!(!there("1.png") && !there("2.png") && there("3.png"));
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_deletes_what_a_killed_one_left() {
+    // No gateway holds the lock of this one.
+    let left = tempfile::Builder::new()
+        .prefix("raa-tmp-")
+        .tempdir()
+        .unwrap()
+        .keep();
+    std::fs::write(left.join("page.png"), "x").unwrap();
+    let gateway = Gateway::start(Options::default()).await;
+    let gone = async {
+        while left.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(10), gone).await;
+    assert!(waited.is_ok(), "{} is still there", left.display());
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wrapper_runs_in_a_private_directory_with_a_reduced_environment() {
     // `cargo test` runs this binary with CARGO_* variables: none reaches the wrapper unless
     // passed by name.
@@ -1178,6 +1238,7 @@ async fn wrapper_runs_in_a_private_directory_with_a_reduced_environment() {
             raa_gateway::session::WRAPPER_ENV.contains(name)
                 || name.starts_with("LC_")
                 || *name == "PASSLESS_AGENT_EXTERNAL_PRINCIPAL"
+                || *name == "PASSLESS_AGENT_TEMP_DIR"
                 || *name == "CARGO_PKG_NAME"
                 || script_env.contains(name),
             "{name} reached the wrapper: {env:?}"
@@ -1189,9 +1250,10 @@ async fn wrapper_runs_in_a_private_directory_with_a_reduced_environment() {
     let dir = PathBuf::from(info["cwd"].as_str().expect("cwd"));
     let other_dir = PathBuf::from(other["cwd"].as_str().expect("cwd"));
     assert_ne!(dir, other_dir, "one directory per session");
+    assert_eq!(info["temp_dirs"], json!([dir, dir]));
     for dir in [&dir, &other_dir] {
         let name = dir.file_name().unwrap().to_string_lossy();
-        assert!(name.starts_with("raa-session-"), "{}", dir.display());
+        assert!(name.starts_with("raa-tmp-"), "{}", dir.display());
         let meta = std::fs::metadata(dir).unwrap();
         assert!(meta.is_dir());
         assert_eq!(

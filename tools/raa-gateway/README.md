@@ -488,12 +488,20 @@ now. The container does so too when the passless daemon exits, since no browser 
 
 ## Wrapper processes
 
-Each session's wrapper runs in a fresh `raa-session-*` directory (mode 0700) in the gateway's
-temp dir, removed with its contents when the session ends. A Playwright MCP server started by
-the wrapper inherits it and writes its output (`.playwright-mcp/`) there, so sessions do not
-see each other's files. A profile whose sessions run as another Unix user runs its MCP server
-inside the daemon's principal session instead, and chrome-devtools-mcp always does; this
-directory does not apply to them.
+Each session's wrapper runs in a fresh `raa-tmp-*` directory (mode 0700) in the gateway's
+temp dir, removed with its contents when the session ends. The MCP servers write their output and their
+temporary files there, so the files of sessions do not mix. After each call the gateway deletes the oldest of
+them if a session has more than 32 MiB or 1000 files, but not the newest one, nor those of the last ten seconds. Agents
+cannot open these files anyway.
+
+The gateway holds a lock (`flock`) on each directory. At its start and every minute it deletes those without one: their
+gateway was killed, or a process still wrote there when the session ended. Several gateways can share a temp dir.
+
+A profile whose sessions run as another Unix user is an exception: its MCP servers cannot write to this
+directory, and nothing deletes their files.
+
+`raa_gateway_temp_volume_used_bytes` and `raa_gateway_temp_volume_size_bytes` tell how full the volume of the temp dir
+is. When it is full, calls fail in all sessions. The gateway then logs a warning, and adds a note to each call that failed.
 
 The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, `LOGNAME`,
 `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_{CONFIG,DATA,STATE,CACHE}_HOME`,
@@ -501,7 +509,8 @@ The wrapper's environment is not the gateway's: it gets `PATH`, `HOME`, `USER`, 
 `PLAYWRIGHT_BROWSERS_PATH`, `CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS` and
 `CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS` when set, the variables named by `pass_env`
 (`--pass-env NAME`, `RAA_GATEWAY_PASS_ENV`, comma-separated), and
-`PASSLESS_AGENT_EXTERNAL_PRINCIPAL`, which only the gateway sets.
+`PASSLESS_AGENT_EXTERNAL_PRINCIPAL`, which only the gateway sets. `TMPDIR` and `PASSLESS_AGENT_TEMP_DIR` are the directory of the
+session.
 
 ## HTTP behaviour
 

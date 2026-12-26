@@ -37,7 +37,7 @@ tests.
 docker run -d --name raa --stop-timeout 45 \
   --security-opt seccomp=contrib/raa/seccomp.json \
   --security-opt no-new-privileges --cap-drop ALL \
-  --read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 \
+  --read-only --tmpfs /tmp:size=512m --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 \
   --shm-size 256m \
   -v raa-data:/data \
   -e PASSLESS_ENCRYPTION_KEY \
