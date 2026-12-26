@@ -1,7 +1,8 @@
 //! `raa-browser`: the launcher of a browser slot, PID 1 of a container of its own.
 //!
 //! It connects to the passless daemon and runs what the daemon says, one agent session at a time:
-//! the MCP server and the browser, each in namespaces of its own. After a session it kills
+//! the MCP server and the browser, each in namespaces of its own, and the proxy that is the browser's only
+//! way to the network. After a session it kills
 //! everything and empties the volumes, and only then is the slot free again. The messages are in
 //! `passless_core::slot`; docs/raa/slots.md explains the whole.
 //!
@@ -11,6 +12,7 @@ mod container;
 mod launcher;
 mod mounts;
 mod processes;
+mod proxy;
 mod sandbox;
 mod seccomp;
 mod volumes;
@@ -28,6 +30,7 @@ fn main() -> ExitCode {
     match words.as_slice() {
         [Some(sandbox::INNER), Some(part), _, ..] => sandbox::inner(part, &args[2..]),
         [Some(sandbox::NESTED)] => sandbox::nested(),
+        [Some(proxy::PROXY)] => proxy::run(),
         [Some(path)] if path.starts_with('/') => match launcher::run(path.as_ref()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(why) => {

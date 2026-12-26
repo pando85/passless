@@ -1839,12 +1839,12 @@ impl AgentRuntime {
                     .chain(browser_users)
                     .map(|user| user.uid)
                     .collect();
-                let slots = SlotPool::listen(path, daemon_uid, group, profile_uids)
+                let network = agent_config.slot_network.clone().unwrap_or_default();
+                let slots = SlotPool::listen(path, daemon_uid, group, profile_uids, network)
                     .map_err(|e| RuntimeError::Config(format!("agents.launcher_socket: {e}")))?;
                 warn!(
                     "agents.launcher_socket is unfinished and not for use: browsers and MCP servers run \
-                     in the slots that connect at {}, but the browsers with the network of the slot's \
-                     container",
+                     in the slots that connect at {}",
                     path.display()
                 );
                 super::lock_order::lock(

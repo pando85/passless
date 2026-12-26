@@ -23,6 +23,8 @@ net=$run_id
 raa=$run_id-raa
 rp=$run_id-rp
 launch=$run_id-launch
+site=$run_id-site
+private=$run_id-private
 slot_names=()
 for i in $(seq 1 "$slots"); do slot_names+=("$run_id-slot$i"); done
 work=$(mktemp -d "${TMPDIR:-/tmp}/raa-smoke.XXXXXX")
@@ -42,9 +44,9 @@ cleanup() {
 		docker exec "$raa" cat /data/gateway-audit.jsonl 2>/dev/null | tail -n 20 >&2 || true
 	fi
 	if [ "${SMOKE_KEEP:-0}" != 1 ]; then
-		docker rm -f -v "$raa" "$rp" "${slot_names[@]}" >/dev/null 2>&1 || true
+		docker rm -f -v "$raa" "$rp" "$site" "${slot_names[@]}" >/dev/null 2>&1 || true
 		docker volume rm "$launch" >/dev/null 2>&1 || true
-		docker network rm "$net" >/dev/null 2>&1 || true
+		docker network rm "$net" "$private" >/dev/null 2>&1 || true
 		rm -rf "$work"
 	fi
 	exit "$status"
@@ -104,7 +106,18 @@ EOF
 chmod 644 "$work/config.toml"
 
 say "start the relying party and the RAA container"
-docker network create "$net" >/dev/null
+if [ "$slots" = 0 ]; then
+	docker network create "$net" >/dev/null
+else
+	# An "Internet" with addresses that count as public, and a site that also has a private address.
+	docker network create --subnet 203.0.113.0/24 "$net" >/dev/null
+	docker network create "$private" >/dev/null
+	docker create --name "$site" --network "$net" --ip 203.0.113.50 --network-alias open.test \
+		-v "$here/smoke:/smoke:ro" -v "$tls:/tls:ro" --entrypoint sh "$rp_image" -c \
+		'exec node /smoke/egress-server.js 203.0.113.50 "$(getent hosts private.test | cut -d" " -f1)" /tls/leaf.key /tls/chain.pem' >/dev/null
+	docker network connect --alias private.test "$private" "$site"
+	docker start "$site" >/dev/null
+fi
 docker run -d --name "$rp" --network "$net" --network-alias "$rp_id" \
 	-v "$tls:/tls:ro" -p 127.0.0.1::443 \
 	"$rp_image" "$rp_id" /tls/leaf.key /tls/chain.pem >/dev/null
@@ -140,7 +153,8 @@ for slot in "${slot_names[@]}"; do
 		--read-only --memory 2g --memory-swap 2g --shm-size 128m \
 		--tmpfs /browser:size=256m,mode=1777 --tmpfs /tmp:size=64m,mode=1777 --tmpfs /data:ro,size=4k \
 		--mount "type=volume,src=$launch,dst=/run/launch,volume-subpath=slots,readonly" \
-		"$image" /run/launch/launcher.sock >/dev/null
+		--dns 203.0.113.50 "$image" /run/launch/launcher.sock >/dev/null
+	docker network connect "$private" "$slot"
 done
 
 for _ in $(seq 1 100); do
@@ -187,6 +201,10 @@ if [ "$slots" != 0 ]; then
 	say "one session in each slot"
 	RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_CONTAINER="$raa" \
 		RAA_SLOTS="${slot_names[*]}" RP_ORIGIN="https://$rp_id" node "$here/smoke/slots.js"
+
+	say "ways out of the browser's network"
+	docker logs "$site"
+	RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_SLOTS="${slot_names[*]}" node "$here/smoke/egress.js"
 fi
 
 # The browser's own endpoints and the container's files stay out of reach (Chromium policy).

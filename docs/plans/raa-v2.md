@@ -283,8 +283,8 @@ sandbox already needs the unprivileged user namespaces that this takes, so it ad
 
 - **The proxy** supports only `CONNECT` with TCP. Chromium gives it names, not addresses. It resolves the name,
   refuses it if any of its addresses is loopback, private, CGNAT, link-local, metadata or the container's own, and
-  connects to an address it checked. The rules are those of the gateway (`tools/raa-gateway/src/navigation.rs`),
-  moved to a place that both use.
+  connects to an address it checked. The rules are those of the gateway,
+  now in `passless-core/src/addresses.rs`, which both use.
 - **`allow_private`** must be the same list in both. The daemon sends it with the start; the chart fills both from
   one value. The gateway keeps its check, for a clear message to the agent.
 - **More networks to refuse** are a setting too, which the chart fills from `networkPolicy.blockedNetworks` and

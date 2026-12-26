@@ -9,6 +9,7 @@ description = "Launcher of a browser slot: runs the browser of one agent session
 libc.workspace = true
 passless-core = { workspace = true, features = ["slot"] }
 serde.workspace = true
+tokio = { version = "1.0", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
 
 [dev-dependencies]
 serde_json.workspace = true

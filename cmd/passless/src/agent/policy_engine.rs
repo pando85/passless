@@ -1022,6 +1022,7 @@ mod tests {
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,

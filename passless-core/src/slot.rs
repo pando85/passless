@@ -22,12 +22,15 @@
 //! The socket type is part of the protection: the processes of a session cannot make a socket of
 //! this type, so none of them can pose as a launcher.
 
+use crate::addresses::{AddressRules, IpNet, PrivateSite};
+
 use std::io::{self, ErrorKind};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::time::Duration;
 
+use passless_config_doc::ConfigDoc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +57,8 @@ pub const SIGN_SOCKET: &str = "/browser/browser/sign.sock";
 /// Where the MCP server reaches the daemon, on the loopback of its own network namespace, in which nothing
 /// else listens.
 pub const RELAY_PORT: u16 = 9222;
+/// Where the browser finds its proxy, on the loopback of its own network namespace: the only way out of it.
+pub const PROXY_PORT: u16 = 1080;
 /// Where Playwright MCP puts its snapshots, in [`SERVER_DIR`].
 pub const SNAPSHOT_DIR: &str = ".playwright-mcp";
 /// The largest snapshot that is read.
@@ -101,6 +106,34 @@ impl Part {
     }
 }
 
+/// What the browser's proxy lets through beside the public Internet, and what it does not. The texts are those of
+/// [`PrivateSite`](crate::addresses::PrivateSite) and [`IpNet`](crate::addresses::IpNet).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    /// Private sites that a browser may open: IP networks, or names with their subdomains. The addresses of the
+    /// machine and of the slot itself stay closed.
+    #[serde(default)]
+    pub allow_private: Vec<String>,
+    /// IP networks that are treated as private ones: those of a cluster's nodes, pods and services, if they have
+    /// public addresses.
+    #[serde(default)]
+    pub blocked_networks: Vec<String>,
+}
+
+impl Network {
+    pub fn rules(&self) -> Result<AddressRules, String> {
+        let allow_private: Result<Vec<PrivateSite>, _> =
+            self.allow_private.iter().map(|site| site.parse()).collect();
+        let blocked: Result<Vec<IpNet>, _> = self
+            .blocked_networks
+            .iter()
+            .map(|net| net.parse())
+            .collect();
+        Ok(AddressRules::new(allow_private?, blocked?))
+    }
+}
+
 /// A file to write before a start.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,13 +163,15 @@ pub enum ToSlot {
     Refused { why: String },
     /// Run a program, once `files` are written. `args` starts with the program's path. The
     /// environment is `env` and nothing else. `limit`: how many bytes `/browser` may hold before the
-    /// launcher says `OverLimit`, below the size of the volume.
+    /// launcher says `OverLimit`, below the size of the volume. `network` is for the browser, which does not
+    /// start without it. The MCP server has no network.
     Start {
         part: Part,
         args: Vec<String>,
         env: Vec<(String, String)>,
         files: Vec<SlotFile>,
         limit: Option<u64>,
+        network: Option<Network>,
     },
     /// Kill the browser. The answer is `Exited`.
     StopBrowser,

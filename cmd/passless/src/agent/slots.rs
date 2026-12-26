@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use passless_core::agent::protocol::PeerCred;
 use passless_core::metrics::SlotNumbers;
-use passless_core::slot::{self, FromSlot, PROTOCOL, Part, SlotFile, ToSlot, Volumes};
+use passless_core::slot::{self, FromSlot, Network, PROTOCOL, Part, SlotFile, ToSlot, Volumes};
 
 use log::{debug, info, warn};
 use rand::RngCore;
@@ -151,6 +151,8 @@ pub struct SlotPool {
 
 struct Shared {
     options: Options,
+    /// For the proxy of each browser.
+    network: Network,
     table: Mutex<Table>,
     closer: Arc<Closer>,
 }
@@ -503,15 +505,26 @@ impl SlotPool {
         own_uid: u32,
         group: u32,
         profile_uids: Vec<u32>,
+        network: Network,
     ) -> Result<Self, String> {
         // Tests have their directories in /tmp.
         if !cfg!(test) {
             check_parents(path, own_uid)?;
         }
-        Self::listen_with(path, group, Options::production(own_uid, profile_uids))
+        Self::listen_with(
+            path,
+            group,
+            network,
+            Options::production(own_uid, profile_uids),
+        )
     }
 
-    fn listen_with(path: &Path, group: u32, options: Options) -> Result<Self, String> {
+    fn listen_with(
+        path: &Path,
+        group: u32,
+        network: Network,
+        options: Options,
+    ) -> Result<Self, String> {
         // SAFETY: a plain getter.
         let owner = unsafe { libc::geteuid() };
         let dir = take_dir(path, owner, group)?;
@@ -519,6 +532,7 @@ impl SlotPool {
             .map_err(|e| format!("cannot listen at {}: {e}", path.display()))?;
         let shared = Arc::new(Shared {
             options,
+            network,
             table: Mutex::default(),
             closer: Arc::default(),
         });
@@ -1256,6 +1270,7 @@ impl Slot {
             env,
             files,
             limit,
+            network: Some(self.shared.network.clone()),
         };
         let theirs = vec![their_input.into(), their_output.into()];
         let mut number = 0;
@@ -1288,6 +1303,7 @@ impl Slot {
             env,
             files: Vec::new(),
             limit: None,
+            network: None,
         };
         self.start(Part::Server, &message, pipes.into(), |_| {})
     }

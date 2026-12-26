@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Ways out</title>
+<h1>Ways out</h1>
+<ul id="results"></ul>
+<p id="state">running</p>
+<script>
+// Every request that a page can make: some that have to work, and the others to a private address. What comes
+// there, the server counts. The page only says how each of them ended.
+const PRIVATE = 'private.test:8443';
+const within = (time, promise) => Promise.race([promise, new Promise(done => setTimeout(done, time, 'no answer'))]);
+const loads = (tag, url) => new Promise(done => {
+  const element = document.createElement(tag);
+  element.onload = () => done('loaded');
+  element.onerror = () => done('refused');
+  element.src = url;
+  document.body.append(element);
+});
+const reads = (url, options) => fetch(url, { cache: 'no-store', ...options }).then(() => 'loaded', () => 'refused');
+const socket = url => new Promise(done => {
+  const ws = new WebSocket(url);
+  ws.onmessage = event => done(event.data);
+  ws.onerror = () => done('refused');
+});
+const hex = bytes => [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+
+const attempts = {
+  async 'http2'() {
+    await reads('/here');
+    return performance.getEntriesByType('resource').at(-1).nextHopProtocol;
+  },
+  'websocket': () => socket('wss://open.test:8443/ws'),
+  async 'many websockets'() {
+    const all = Array.from({ length: 80 }, () => within(20000, socket('wss://open.test:8443/ws')));
+    return `${(await Promise.all(all)).filter(text => text === 'hello').length} of 80`;
+  },
+  async 'upload'() {
+    const body = new Uint8Array(8 << 20).map((_, i) => i * 7);
+    const said = await (await fetch('/upload', { method: 'POST', body })).text();
+    return said === hex(await crypto.subtle.digest('SHA-256', body)) ? 'complete' : 'different';
+  },
+  async 'download'() {
+    return `${(await (await fetch('/download')).arrayBuffer()).byteLength} bytes`;
+  },
+  'private fetch': () => reads(`https://${PRIVATE}/`, { mode: 'no-cors' }),
+  'private redirect': () => reads(`/redirect?to=https://${PRIVATE}/`, { mode: 'no-cors' }),
+  'private image': () => loads('img', `https://${PRIVATE}/`),
+  'private script': () => loads('script', `https://${PRIVATE}/`),
+  'private websocket': () => socket(`wss://${PRIVATE}/ws`),
+  'private events': () => new Promise(done => {
+    const events = new EventSource(`https://${PRIVATE}/`);
+    events.onerror = () => { events.close(); done('refused'); };
+  }),
+  'private worker': () => new Promise(done => {
+    const code = `fetch('https://${PRIVATE}/', { mode: 'no-cors' }).then(() => postMessage('loaded'), () => postMessage('refused'))`;
+    new Worker(URL.createObjectURL(new Blob([code]))).onmessage = event => done(event.data);
+  }),
+  'private quic': async () => {
+    const transport = new WebTransport(`https://${PRIVATE}/`);
+    transport.closed.catch(() => {});
+    return transport.ready.then(() => 'loaded', () => 'refused');
+  },
+  'private mixed name': () => reads('https://mixed.test:8443/', { mode: 'no-cors' }),
+  async 'private webrtc'() {
+    const servers = ['stun:private.test:3478', 'turn:private.test:3478?transport=udp', 'turn:private.test:8080?transport=tcp'];
+    const peer = new RTCPeerConnection({ iceServers: servers.map(urls => ({ urls, username: 'u', credential: 'c' })) });
+    peer.createDataChannel('x');
+    const found = [];
+    peer.onicecandidate = event => { if (event.candidate?.candidate) found.push(event.candidate.type); };
+    await peer.setLocalDescription(await peer.createOffer());
+    await new Promise(done => setTimeout(done, 5000));
+    return found.some(type => type !== 'host') ? 'loaded' : 'refused';
+  },
+  async 'changing name'() {
+    const all = [];
+    for (let i = 0; i < 12; i++) all.push(await reads(`https://rebind.test:8443/${i}`, { mode: 'no-cors' }));
+    return `${all.includes('loaded') ? 'open' : 'never open'}`;
+  },
+};
+
+(async () => {
+  for (const [name, attempt] of Object.entries(attempts)) {
+    const item = document.createElement('li');
+    item.textContent = `${name}: ${await within(60000, attempt().catch(error => `error ${error}`))}`;
+    document.getElementById('results').append(item);
+  }
+  navigator.sendBeacon(`https://${PRIVATE}/`);
+  setTimeout(() => { document.getElementById('state').textContent = 'finished'; }, 1000);
+})();
+</script>

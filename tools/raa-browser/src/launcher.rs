@@ -9,6 +9,7 @@
 
 use crate::container::{self, Limits};
 use crate::processes::{self, Ended};
+use crate::proxy;
 use crate::sandbox::{self, Report, part_name};
 use crate::volumes::Volumes;
 
@@ -22,8 +23,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use passless_core::slot::{
-    self, ALIVE_EVERY, FromSlot, MAX_SNAPSHOT, PROTOCOL, Part, SERVER_DIR, SNAPSHOT_DIR, SlotFile,
-    ToSlot,
+    self, ALIVE_EVERY, FromSlot, MAX_SNAPSHOT, Network, PROTOCOL, Part, SERVER_DIR, SNAPSHOT_DIR,
+    SlotFile, ToSlot,
 };
 
 /// How long to wait before the next try to connect.
@@ -70,6 +71,7 @@ pub fn run(socket: &Path) -> Result<(), String> {
         signals,
         server: None,
         browser: None,
+        proxy: None,
         ended: Vec::new(),
         limits,
         leaving: false,
@@ -300,6 +302,8 @@ struct Slot {
     /// The PIDs of what runs.
     server: Option<i32>,
     browser: Option<i32>,
+    /// The browser's way to the network. It lives as long as the browser does.
+    proxy: Option<i32>,
     /// Children that ended and are not dealt with yet.
     ended: Vec<Ended>,
     limits: Limits,
@@ -363,7 +367,7 @@ impl Slot {
                 self.browser_limit = None;
                 say(FromSlot::OverLimit, &[])?;
             }
-            for message in self.exits() {
+            for message in self.exits()? {
                 say(message, &[])?;
             }
             if !ready[1] {
@@ -401,9 +405,10 @@ impl Slot {
                     env,
                     files,
                     limit,
+                    network,
                 } if greeted && self.pid(part).is_none() => {
                     busy = true;
-                    match self.start(part, &args, &env, &files, fds) {
+                    match self.start(part, &args, &env, &files, fds, network) {
                         // Dropped right after: the daemon has the only copy.
                         Ok(listener) => {
                             say(FromSlot::Started { part }, &[listener.as_fd()])?;
@@ -419,7 +424,7 @@ impl Slot {
                 }
                 // `Exited` follows, or was on its way already.
                 ToSlot::StopBrowser if busy => {
-                    processes::kill_children_but(self.server, &mut self.ended)?;
+                    processes::kill_children_but(&[self.server], &mut self.ended)?;
                 }
                 // The server may have ended just before.
                 ToSlot::ReadSnapshot { stamp } if busy && fds.len() == 1 => {
@@ -449,7 +454,16 @@ impl Slot {
     }
 
     /// What to say about the programs that ended. All that they started has ended with them.
-    fn exits(&mut self) -> Vec<FromSlot> {
+    fn exits(&mut self) -> Result<Vec<FromSlot>, String> {
+        // One without the other is of no use, and a browser that starts gets a proxy of its own.
+        let has_ended = |pid: Option<i32>| self.ended.iter().any(|ended| Some(ended.pid) == pid);
+        if has_ended(self.browser) || has_ended(self.proxy) {
+            if !has_ended(self.browser) {
+                log("the browser's proxy ended, so the browser has to");
+            }
+            processes::kill_children_but(&[self.server], &mut self.ended)?;
+            self.proxy = None;
+        }
         let mut messages = Vec::new();
         for ended in std::mem::take(&mut self.ended) {
             for part in [Part::Server, Part::Browser] {
@@ -466,7 +480,7 @@ impl Slot {
                 }
             }
         }
-        messages
+        Ok(messages)
     }
 
     /// End everything and empty the volumes.
@@ -475,6 +489,7 @@ impl Slot {
         self.ended.clear();
         self.server = None;
         self.browser = None;
+        self.proxy = None;
         self.browser_limit = None;
         let files = self.volumes.empty()?;
         if files >= MANY_FILES {
@@ -483,7 +498,8 @@ impl Slot {
         Ok(())
     }
 
-    /// Run a program in namespaces of its own. Returns its listening socket.
+    /// Run a program in namespaces of its own, the browser with its proxy. Returns the socket that listens for
+    /// the daemon.
     fn start(
         &mut self,
         part: Part,
@@ -491,7 +507,11 @@ impl Slot {
         env: &[(String, String)],
         files: &[SlotFile],
         fds: Vec<OwnedFd>,
+        network: Option<Network>,
     ) -> Result<OwnedFd, String> {
+        if network.is_some() != (part == Part::Browser) {
+            return Err("only the browser has a network, and it needs its settings".to_string());
+        }
         if fds.len() != part.pipes() {
             return Err(format!("{} pipes came with it", fds.len()));
         }
@@ -503,8 +523,6 @@ impl Slot {
             write_file(part.dir(), file).map_err(|e| format!("cannot write {}: {e}", file.path))?;
         }
 
-        let failed = |e: io::Error| format!("cannot start a process: {e}");
-        let (ours, theirs) = slot::socketpair().map_err(failed)?;
         let mut command = Command::new("/proc/self/exe");
         command
             .args([sandbox::INNER, part_name(part)])
@@ -515,14 +533,65 @@ impl Slot {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // Copies far above the numbers that the program finds them at.
         let first = match part {
             Part::Server => 0,
             Part::Browser => 3,
         };
+        let numbered = fds.into_iter().zip(first..).collect();
+        let sockets = sandbox::sockets(part);
+        let result = self.run(command, numbered, None, sockets);
+        let result = result.and_then(|(mut listeners, pid)| {
+            *self.pid(part) = Some(pid);
+            let listener = listeners.remove(0);
+            if let (Some(network), Some(inside)) = (network, listeners.pop()) {
+                self.proxy = Some(self.start_proxy(&network, inside)?);
+            }
+            Ok(listener)
+        });
+        if result.is_err() {
+            // How far it came is not known: end every child that is not a part of the session.
+            *self.pid(part) = None;
+            if part == Part::Browser {
+                self.proxy = None;
+            }
+            let session = [self.server, self.browser, self.proxy];
+            processes::kill_children_but(&session, &mut self.ended)?;
+        }
+        result
+    }
+
+    /// Start the browser's proxy. `inside` listens in the browser's network.
+    fn start_proxy(&self, network: &Network, inside: OwnedFd) -> Result<i32, String> {
+        let mut command = Command::new("/proc/self/exe");
+        command
+            .arg(proxy::PROXY)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        self.run(command, vec![(inside, proxy::LISTENER)], Some(network), 0)
+            .map(|(_, pid)| pid)
+            .map_err(|why| format!("its proxy: {why}"))
+    }
+
+    /// Run this executable again with `fds` at these numbers. Returns its listening sockets and its PID once it
+    /// works.
+    fn run(
+        &self,
+        mut command: Command,
+        fds: Vec<(OwnedFd, RawFd)>,
+        settings: Option<&Network>,
+        sockets: usize,
+    ) -> Result<(Vec<OwnedFd>, i32), String> {
+        let failed = |e: io::Error| format!("cannot start a process: {e}");
+        let (ours, theirs) = slot::socketpair().map_err(failed)?;
+        if let Some(settings) = settings {
+            slot::send(ours.as_fd(), settings, &[]).map_err(failed)?;
+        }
+        // Copies far above the numbers that the program finds them at.
         let mut moves = Vec::new();
-        for (fd, to) in fds.iter().zip(first..).chain([(&theirs, sandbox::CHANNEL)]) {
-            moves.push((dup_high(fd).map_err(failed)?, to));
+        for (fd, to) in fds.iter().chain([&(theirs, sandbox::CHANNEL)]) {
+            moves.push((dup_high(fd).map_err(failed)?, *to));
         }
         // SAFETY: dup2 is async-signal-safe, and nothing here allocates.
         unsafe {
@@ -548,47 +617,8 @@ impl Slot {
             _ => {}
         }
         // `command` holds copies of the pipes and of the channel.
-        drop((command, fds, theirs));
-        match self.await_start(&ours) {
-            Ok((listener, pid)) => {
-                *self.pid(part) = Some(pid);
-                Ok(listener)
-            }
-            Err(why) => {
-                // How far it came is not known: end every child that is not a part of the session.
-                let other = self.server.or(self.browser);
-                processes::kill_children_but(other, &mut self.ended)?;
-                Err(why)
-            }
-        }
-    }
-
-    /// The listening socket and the PID, once the program runs.
-    fn await_start(&self, channel: &OwnedFd) -> Result<(OwnedFd, i32), String> {
-        let deadline = Instant::now() + START_WITHIN;
-        let mut started = None;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err("it did not start in time".to_string());
-            }
-            if !readable(&[channel.as_raw_fd()], Some(left))[0] {
-                continue;
-            }
-            let report = slot::recv::<Report>(channel.as_fd())
-                .map_err(|e| format!("cannot read its state: {e}"))?;
-            match report {
-                Some((Report::Listening { pid }, mut fds))
-                    if started.is_none() && fds.len() == 1 =>
-                {
-                    started = fds.pop().map(|listener| (listener, pid));
-                }
-                Some((Report::Failed(why), _)) => return Err(why),
-                // Closed by exec.
-                None => return started.ok_or("it ended before it ran".to_string()),
-                Some(_) => return Err("its report is wrong".to_string()),
-            }
-        }
+        drop((command, fds));
+        await_start(&ours, sockets)
     }
 
     /// Start something the way a session does, which then does what Chromium's sandbox does.
@@ -609,6 +639,7 @@ impl Slot {
             &[],
             &[],
             vec![null()?, null()?, errors],
+            None,
         )?;
         let deadline = Instant::now() + START_WITHIN;
         let result = loop {
@@ -627,6 +658,34 @@ impl Slot {
         };
         self.clean()?;
         result
+    }
+}
+
+/// The `sockets` listening sockets and the PID, once the program runs.
+fn await_start(channel: &OwnedFd, sockets: usize) -> Result<(Vec<OwnedFd>, i32), String> {
+    let deadline = Instant::now() + START_WITHIN;
+    let mut started = None;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("it did not start in time".to_string());
+        }
+        if !readable(&[channel.as_raw_fd()], Some(left))[0] {
+            continue;
+        }
+        let report = slot::recv::<Report>(channel.as_fd())
+            .map_err(|e| format!("cannot read its state: {e}"))?;
+        match report {
+            Some((Report::Listening { pid }, listeners))
+                if started.is_none() && listeners.len() == sockets =>
+            {
+                started = Some((listeners, pid));
+            }
+            Some((Report::Failed(why), _)) => return Err(why),
+            // Closed by exec, or by the proxy.
+            None => return started.ok_or("it ended before it ran".to_string()),
+            Some(_) => return Err("its report is wrong".to_string()),
+        }
     }
 }
 

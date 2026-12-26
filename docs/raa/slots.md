@@ -1,8 +1,7 @@
 # Browser slots
 
 **In development, not for use yet.** By default no session runs in a slot. With the setting `agents.launcher_socket` the
-browsers of sessions and their MCP servers do, but nothing limits a browser's network yet. The launcher is in the image, and
-compose and the chart do not start it. This page is for people who work on RAA or review it. What there is
+browsers of sessions and their MCP servers do. The launcher is in the image, and compose and the chart do not start it yet. This page is for people who work on RAA or review it. What there is
 today, and its limits, is in the [architecture](architecture.md) and in [security](security.md).
 
 Today the browsers, the gateway and the daemon are processes of one container with one user. A page that takes over its
@@ -15,13 +14,14 @@ decisions behind this are in the [V2 plan](../plans/raa-v2.md#v2-b-process-separ
 | The daemon's side: who may connect, and which slot is free | This page |
 | The browser in a slot | This page |
 | The MCP server in a slot | This page |
-| No network but a proxy that checks addresses | Before slots can be used |
+| No network but a proxy that checks addresses | This page |
 | Compose and chart | Last |
 
 - [What a slot is](#what-a-slot-is)
 - [A session in a slot](#a-session-in-a-slot)
 - [The MCP server](#the-mcp-server)
 - [The browser](#the-browser)
+- [The network](#the-network)
 - [When there is no slot for a session](#when-there-is-no-slot-for-a-session)
 - [Which slot is free](#which-slot-is-free)
 - [Between the launcher and a program](#between-the-launcher-and-a-program)
@@ -47,6 +47,7 @@ flowchart LR
             mcp["MCP server"]
             chromium["Chromium"]
         end
+        proxy["Proxy: the only way<br/>to the network"]
         vol[("Memory volumes with a size<br/>/browser, /tmp, /dev/shm")]
     end
     subgraph slot2["Slot 2, user 10012"]
@@ -58,6 +59,8 @@ flowchart LR
     chromium ---|"pipes: CDP"| daemon
     chromium ---|"sign socket"| daemon
     mcp ---|"relay socket"| daemon
+    chromium -->|"names, no addresses"| proxy
+    proxy --> net(["Public Internet"])
     s --- vol
 ```
 
@@ -67,7 +70,8 @@ flowchart LR
 | Two sessions at the same time | Two containers with two users: files, processes, memory limit |
 | A session and the next one in the slot | The launcher kills everything and empties all that a session can write to |
 | A session and its launcher | A user and a PID namespace, and another process group: the session cannot look into the launcher, and cannot name it to stop it or to change its limits |
-| The MCP server and the browser of a session | The same two namespaces. They share the volumes |
+| The MCP server and the browser of a session | The same two namespaces, and a network for each. They share the volumes |
+| A browser and everything else on the network | It has none, but a proxy that connects to checked addresses: see [below](#the-network) |
 
 ## A session in a slot
 
@@ -125,7 +129,7 @@ What a session could leave behind, and what happens to it:
 | `/dev/termination-log`, a file on the node's disk | Emptied, whatever its mode is |
 | Swap on the host's disk | Not cleared: see [below](#what-a-browser-can-fill-up) |
 | Kernel keyrings: the launcher's own is shared with what it starts | The filter refuses all calls to them |
-| System V memory, semaphores and queues, abstract sockets | Gone with the session's namespaces. The browser's abstract sockets go with its processes, as long as it has the container's network |
+| System V memory, semaphores and queues, abstract sockets | Gone with the session's namespaces |
 | The flags `nodump` and `noatime` of a volume's directory | Stay, if the slot's user owns the directory. They are two bits |
 | Every other place | Not writable: the launcher checks the list of mounts, and does not connect if one is |
 
@@ -271,8 +275,82 @@ The daemon does not start, and takes no changed configuration, with:
 | --- | --- |
 | `browser_cdp_expose = "port"` | The port would be in another container |
 | `browser_scope = "profile"` | A slot belongs to one session, and this shares a browser among several |
+| Proxy flags in `browser_command` | The browser has the slot's own proxy |
 
 A browser with a window (`headed`) is refused when an agent asks for it: a slot has no screen.
+
+## The network
+
+A browser runs what any website sends it, and it sits next to services that trust whoever can reach them: a cluster's
+Services, the cloud's metadata address, the router at home. So the browser of a slot has no network. In its network
+namespace there is a loopback interface and one port, behind which a small proxy listens. Look at the border: the proxy is
+outside of the browser's namespaces, and what crosses is one socket that it listens at.
+
+```mermaid
+flowchart LR
+    subgraph slot["Slot"]
+        subgraph ns["Network of the browser: loopback only"]
+            b["Chromium"] -->|"SOCKS5 CONNECT<br/>site.example:443"| s["127.0.0.1:1080"]
+        end
+        s --- p["Proxy<br/>raa-browser proxy"]
+    end
+    p -->|"asks"| dns["DNS"]
+    p -->|"connects to the address<br/>that it checked"| site(["site.example"])
+    p -.->|"refuses"| priv["Private and blocked networks,<br/>the pod itself, other slots"]
+```
+
+What happens with each connection:
+
+```mermaid
+flowchart TB
+    a["CONNECT to a name or an address"] --> n{"A name?"}
+    n -->|"yes"| d["Ask DNS once"] --> r{"Any answer<br/>within 6 s?"}
+    r -->|"no"| u["Refused: host unreachable"]
+    r -->|"yes"| c
+    n -->|"no"| c{"Is any address the slot's own,<br/>loopback or link-local?"}
+    c -->|"yes"| no["Refused: not allowed"]
+    c -->|"no"| p{"Is any address private<br/>or in blocked_networks?"}
+    p -->|"yes, and allow_private<br/>does not list it"| no
+    p -->|"no, or it is listed"| ok["Connect to these addresses,<br/>without another question to DNS"]
+```
+
+- **A name that changes gets nowhere.** A site can give its name another address after a check (DNS rebinding). The proxy connects to
+  the address that it checked, and every connection is checked again.
+- **It sees every request**, not only what the agent opens: links, redirects, `fetch`, WebSocket, workers, frames and downloads. The
+  gateway's [own check](security.md#your-network) stays, because it gives the agent a clear message.
+- **Nothing goes around it.** The proxy passes on TCP connections and no packets, so there is no UDP: QUIC falls back to HTTP/2, and
+  WebRTC finds no address to connect from. Chromium's settings are not what protects: a browser that was taken over is still in a
+  network without any interface.
+- **IPv4 addresses inside IPv6 ones** (mapped, NAT64, 6to4) count as what they are inside.
+- **The proxy has a user, PID and IPC namespace of its own**, and a stricter filter: it starts no program and has no Unix sockets. The
+  browser cannot look into it or stop it. It is one process for each browser, and ends with it.
+- **It logs no site.** At most once a minute it writes how many connections it refused and how often DNS did not answer.
+- **What it does not do**: it does not limit what is sent to public addresses, and it cannot tell sites of `allow_private` apart by
+  user.
+
+| Limit for each browser | Value | Over it |
+| --- | --- | --- |
+| Connections at once | 256 | More wait until one ends |
+| Questions to DNS at once | 32 | More wait, up to the 6 s |
+| Time to say where to go | 10 s | The connection is closed |
+| Time for DNS, then to connect | 6 s, 10 s | Host unreachable |
+| Addresses tried for a name | 8, each 300 ms after the one before | |
+
+The settings are in the daemon's configuration, and the daemon sends them with each start of a browser. Give the gateway the
+same two lists (`allow_private` and `blocked_networks`), so that both say the same:
+
+```toml
+[agents.slot_network]
+allow_private = ["10.20.0.0/16", "wiki.corp.example"]   # networks, or names with their subdomains
+blocked_networks = ["2001:db8:5::/48"]                  # nodes, pods and services with public addresses
+```
+
+`allow_private` can open parts of `blocked_networks` too. Nothing opens the slot's own addresses: the containers of a pod share
+them, so there are the gateway's port and the metrics. **If the nodes of a cluster have public addresses, list them in
+`blocked_networks`**: the proxy cannot know them.
+
+The proxy is in `tools/raa-browser/src/proxy.rs`, and the rules for addresses, which the gateway uses too, are in
+`passless-core/src/addresses.rs`.
 
 ## When there is no slot for a session
 
@@ -383,8 +461,8 @@ flowchart TB
     a["Helper starts: only the program's pipes,<br/>and an environment from the daemon"]
     b["Session and process group of its own, no terminal,<br/>signals as a program expects them"]
     b2["User namespace that knows one user,<br/>PID namespace"]
-    c["IPC namespace; for the MCP server<br/>a network with only a loopback"]
-    d["Open the listening socket, hand it to the daemon,<br/>close the own copy"]
+    c["IPC namespace, and a network<br/>with only a loopback"]
+    d["Open the listening sockets, hand them to the daemon<br/>and to the browser's proxy, close the own copies"]
     e["First process of the PID namespace:<br/>seccomp filter, for good"]
     f["The program, with no capability"]
     a --> b --> b2 --> c --> d --> e -->|"starts, and waits for its end"| f
@@ -401,8 +479,6 @@ The filter refuses:
 | 32-bit system calls | Their numbers mean something else |
 
 It works together with the container's own seccomp profile, and also where there is none (`Unconfined`).
-
-Until the proxy exists, the browser still has the network of its container. That is why slots cannot be used before.
 
 ## Nobody can pose as a launcher
 
@@ -457,6 +533,7 @@ All that a session can write to is memory with a hard size: a tmpfs for each of 
 | What happens | Then |
 | --- | --- |
 | The browser ends | The launcher tells the daemon. The next call gets a new browser in the same slot |
+| The browser's proxy ends | The launcher ends the browser, as above |
 | The MCP server ends | The launcher tells the daemon, which ends the browser and the slot. The wrapper ends |
 | The wrapper ends or is killed | The daemon ends the browser and the slot |
 | The browser stores more than it may | The launcher tells the daemon, which ends the browser |

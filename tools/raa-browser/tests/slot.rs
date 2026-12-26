@@ -8,7 +8,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::size_of;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,8 +19,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use passless_core::slot::{
-    self, ALIVE_EVERY, BROWSER_DIR, FromSlot, MAX_SNAPSHOT, PROTOCOL, Part, RELAY_PORT, SERVER_DIR,
-    SIGN_SOCKET, SNAPSHOT_DIR, SlotFile, ToSlot,
+    self, ALIVE_EVERY, BROWSER_DIR, FromSlot, MAX_SNAPSHOT, Network, PROTOCOL, PROXY_PORT, Part,
+    RELAY_PORT, SERVER_DIR, SIGN_SOCKET, SNAPSHOT_DIR, SlotFile, ToSlot,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -200,7 +200,12 @@ impl Link {
     }
 
     fn start(&self, part: Part, role: &str) -> Program {
-        let (program, answer) = self.try_start(part, role, "/app/program");
+        let network = (part == Part::Browser).then(Network::default);
+        self.start_with(part, role, network)
+    }
+
+    fn start_with(&self, part: Part, role: &str, network: Option<Network>) -> Program {
+        let (program, answer) = self.try_start(part, role, "/app/program", network);
         let (FromSlot::Started { part: started }, mut fds) = answer else {
             panic!("{answer:?}");
         };
@@ -211,7 +216,13 @@ impl Link {
         }
     }
 
-    fn try_start(&self, part: Part, role: &str, path: &str) -> (Program, (FromSlot, Vec<OwnedFd>)) {
+    fn try_start(
+        &self,
+        part: Part,
+        role: &str,
+        path: &str,
+        network: Option<Network>,
+    ) -> (Program, (FromSlot, Vec<OwnedFd>)) {
         let (their_in, our_in) = std::io::pipe().unwrap();
         let (our_out, their_out) = std::io::pipe().unwrap();
         let (their_in, their_out) = (OwnedFd::from(their_in), OwnedFd::from(their_out));
@@ -229,6 +240,7 @@ impl Link {
                 content: format!("for the {part:?}"),
             }],
             limit: (role == "store").then_some(LIMIT),
+            network,
         };
         match part {
             Part::Server => self.say(&message, &[&their_in, &their_out, &error]),
@@ -950,8 +962,110 @@ fn program() {
                 say(format!("{written} {error:?}"));
             }
         }
+        // Look for a way out of the browser's network.
+        "escape" => {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::SocketAddr;
+            say("up".into());
+            let mut own = Vec::new();
+            loop {
+                let line = hear();
+                let (what, to) = line.split_once(' ').unwrap_or((&line, ""));
+                let abstract_name = || SocketAddr::from_abstract_name(to).unwrap();
+                say(match what {
+                    "socks" => through_proxy(to),
+                    "tcp" => failure(TcpStream::connect(to)),
+                    "udp" => failure(
+                        UdpSocket::bind("0.0.0.0:0").and_then(|socket| socket.send_to(b"x", to)),
+                    ),
+                    "udp6" => failure(
+                        UdpSocket::bind("[::]:0").and_then(|socket| socket.send_to(b"x", to)),
+                    ),
+                    "listen" => {
+                        own.push(UnixListener::bind_addr(&abstract_name()).unwrap());
+                        "listens".into()
+                    }
+                    "abstract" => failure(UnixStream::connect_addr(&abstract_name())),
+                    "attack" => attack(PROXY),
+                    _ => panic!("{line}"),
+                });
+            }
+        }
         other => panic!("no role {other}"),
     }
+}
+
+/// How the launcher starts a proxy.
+const PROXY: &str = "/proc/self/exe\0proxy\0";
+
+fn failure<T>(result: std::io::Result<T>) -> String {
+    match result {
+        Ok(_) => "works".into(),
+        Err(e) => format!("{:?}", e.kind()),
+    }
+}
+
+/// What the browser's proxy answers when asked for `HOST PORT`, and what the server there says.
+fn through_proxy(to: &str) -> String {
+    let (host, port) = to.split_once(' ').unwrap();
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, PROXY_PORT)).unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    let mut request = vec![5, 1, 0, 5, 1, 0, 3, host.len() as u8];
+    request.extend(host.as_bytes());
+    request.extend(port.parse::<u16>().unwrap().to_be_bytes());
+    client.write_all(&request).unwrap();
+    let mut answer = [0; 12];
+    client.read_exact(&mut answer).unwrap();
+    let mut text = String::new();
+    client.read_to_string(&mut text).unwrap();
+    format!("{} {text}", answer[3])
+}
+
+/// Do all that a user may do to processes of its own to the one that was started as `victim`.
+fn attack(victim: &str) -> String {
+    let (mut seen, mut won) = (0, Vec::new());
+    for entry in fs::read_dir("/proc").unwrap() {
+        let path = entry.unwrap().path();
+        if fs::read_to_string(path.join("cmdline")).ok().as_deref() != Some(victim) {
+            continue;
+        }
+        seen += 1;
+        for file in ["mem", "environ", "auxv", "maps", "syscall"] {
+            let mut one = [0];
+            let read = fs::File::open(path.join(file)).and_then(|mut f| f.read(&mut one));
+            // The memory at address 0 cannot be read, but whoever gets that far can read the rest.
+            if read.is_ok() || file == "mem" && fs::File::open(path.join(file)).is_ok() {
+                won.push(file.to_string());
+            }
+        }
+        for dir in ["fd", "map_files", "cwd", "root"] {
+            if fs::read_dir(path.join(dir)).is_ok() {
+                won.push(dir.to_string());
+            }
+        }
+        for (space, kind) in [
+            ("net", libc::CLONE_NEWNET),
+            ("user", libc::CLONE_NEWUSER),
+            ("pid", libc::CLONE_NEWPID),
+        ] {
+            if let Ok(file) = fs::File::open(path.join("ns").join(space)) {
+                // SAFETY: a plain call. Should it work, this process is one that the test ends.
+                let entered = unsafe { libc::setns(file.as_raw_fd(), kind) } == 0;
+                won.push(format!("namespace {space}, entered: {entered}"));
+            }
+        }
+        // Its number out there names nothing here, or another process.
+        let pid = path.file_name().unwrap().to_str().unwrap().parse().unwrap();
+        // SAFETY: plain calls. The first process of this PID namespace ignores the signal.
+        unsafe {
+            libc::kill(pid, libc::SIGSTOP);
+            libc::kill(pid, libc::SIGKILL);
+            if libc::ptrace(libc::PTRACE_SEIZE, pid, 0, 0) == 0 {
+                won.push("trace".to_string());
+            }
+        }
+    }
+    format!("{seen} seen, won {won:?}")
 }
 
 /// How many processes there are in the slot, without the launcher, this one and the first process of its
@@ -1110,6 +1224,7 @@ fn a_program_has_only_what_it_was_given() {
         assert!(!inodes.any(|inode| inode == log.to_string()));
     }
     server.hears("network lo");
+    browser.hears("network lo");
 }
 
 #[test]
@@ -1471,7 +1586,12 @@ fn a_start_that_hangs_ends_at_its_deadline() {
         });
         // On a busy computer it can come too late.
         let answer = loop {
-            let (_, (answer, _)) = link.try_start(Part::Browser, "echo", "/app/program");
+            let (_, (answer, _)) = link.try_start(
+                Part::Browser,
+                "echo",
+                "/app/program",
+                Some(Network::default()),
+            );
             if !matches!(answer, FromSlot::Started { .. }) {
                 break answer;
             }
@@ -1563,6 +1683,7 @@ fn output(link: &Link, args: &[&str]) -> String {
         env: vec![("PATH".into(), "/usr/local/bin:/usr/bin".into())],
         files: Vec::new(),
         limit: None,
+        network: None,
     };
     link.say(&message, &[&their_in.into(), &their_out.into(), &error]);
     link.hears(FromSlot::Started { part: Part::Server });
@@ -1661,7 +1782,7 @@ fn a_browser_fills_up_no_more_than_its_volumes() {
 fn a_program_that_does_not_start_is_reported() {
     let (_dir, _daemon, _container, link) = slot();
     for path in ["/app/none", "program"] {
-        let (_, (answer, fds)) = link.try_start(Part::Server, "echo", path);
+        let (_, (answer, fds)) = link.try_start(Part::Server, "echo", path, None);
         assert!(
             matches!(
                 &answer,
@@ -1681,6 +1802,7 @@ fn a_program_that_does_not_start_is_reported() {
         env: Vec::new(),
         files: Vec::new(),
         limit: None,
+        network: None,
     };
     link.say(&message, &[&link.0]);
     assert!(matches!(
@@ -1704,6 +1826,240 @@ fn a_message_out_of_turn_ends_the_connection() {
     assert!(link.hear().is_none());
     assert_eq!(server.hear(), None);
     daemon.accept(WAIT).unwrap().challenge();
+}
+
+/// The proxies of a container.
+fn proxies(container: &Container) -> Vec<i32> {
+    let parent = format!("PPid:\t{}\n", container.pid());
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok())
+        .filter(|pid| {
+            let read = |file| fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
+            read("cmdline") == PROXY && read("status").contains(&parent)
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn each_browser_has_a_proxy_of_its_own_as_long_as_it_runs() {
+    let (_dir, _daemon, container, link) = slot();
+    let mut server = link.start(Part::Server, "echo");
+    server.hears("up");
+    assert!(proxies(&container).is_empty());
+    let start = || {
+        let mut browser = link.start(Part::Browser, "echo");
+        browser.hears("up");
+        let [proxy] = proxies(&container)[..] else {
+            panic!("{:?}", proxies(&container));
+        };
+        (browser, proxy)
+    };
+
+    let (mut browser, first) = start();
+    browser.tell("exit");
+    link.hears(exited(Part::Browser, Some(7), None));
+    assert!(proxies(&container).is_empty());
+
+    // A browser without a way to the network is of no use, and the daemon is told how it ended.
+    let (mut browser, second) = start();
+    assert_ne!(first, second);
+    // SAFETY: a plain signal to a process of this test.
+    assert_eq!(unsafe { libc::kill(second, libc::SIGKILL) }, 0);
+    link.hears(exited(Part::Browser, None, Some(libc::SIGKILL)));
+    assert_eq!(browser.hear(), None);
+    let log = container.log();
+    assert!(log.contains("the browser's proxy ended"), "{log}");
+
+    let (_browser, third) = start();
+    assert_ne!(second, third);
+    link.say(&ToSlot::StopBrowser, &[]);
+    link.hears(exited(Part::Browser, None, Some(libc::SIGKILL)));
+    assert!(proxies(&container).is_empty());
+    server.tell("still here");
+    server.hears("still here");
+
+    let (_browser, _) = start();
+    link.end();
+    assert!(proxies(&container).is_empty());
+}
+
+#[test]
+#[ignore = "needs bubblewrap"]
+fn only_the_browser_has_a_network_and_never_without_valid_settings() {
+    let (_dir, _daemon, container, link) = slot();
+    let with = |allow_private: &str, blocked: &str| {
+        Some(Network {
+            allow_private: vec![allow_private.into()],
+            blocked_networks: vec![blocked.into()],
+        })
+    };
+    for (part, network, why) in [
+        (Part::Server, Some(Network::default()), "only the browser"),
+        (Part::Browser, None, "needs its settings"),
+        (
+            Part::Browser,
+            with("10.0.0.0/33", "10.0.0.0/8"),
+            "its proxy: ",
+        ),
+        (
+            Part::Browser,
+            with("10.0.0.0/8", "a.example"),
+            "its proxy: ",
+        ),
+    ] {
+        let (_, (answer, fds)) = link.try_start(part, "echo", "/app/program", network);
+        let FromSlot::StartFailed { why: said, .. } = &answer else {
+            panic!("{answer:?}");
+        };
+        assert!(said.contains(why), "{said}");
+        assert!(fds.is_empty());
+        assert!(proxies(&container).is_empty());
+    }
+    link.start(Part::Browser, "echo").hears("up");
+}
+
+/// Set in the process that has a network of its own.
+const INSIDE: &str = "RAA_TEST_SLOT_INSIDE";
+/// The addresses of the test's network. All of them lead to the test itself, and only the last one is an address
+/// of the "container" as far as it knows.
+const NETWORK: &str = "ip link set lo up && ip route add local 203.0.113.0/24 dev lo && \
+     ip route add local 198.51.100.0/24 dev lo && ip route add local 10.7.0.0/16 dev lo && \
+     ip -6 route add local 2001:db8::/32 dev lo && ip address add 203.0.113.9/32 dev lo && exec \"$@\"";
+
+/// Two browsers in containers that share a network, as those of a pod do, and look for ways out of theirs.
+#[test]
+#[ignore = "needs bubblewrap, unshare and ip"]
+fn a_browser_gets_out_through_its_proxy_only() {
+    if std::env::var_os(INSIDE).is_none() {
+        let test = "a_browser_gets_out_through_its_proxy_only";
+        let status = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--net"])
+            .args(["sh", "-ec", NETWORK, "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env(INSIDE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    // Servers for everything that comes, by the address that it came to.
+    let (reached, connections) = std::sync::mpsc::channel();
+    let tcp = TcpListener::bind("[::]:0").unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let udp = UdpSocket::bind(("::", port)).unwrap();
+    std::thread::spawn(move || {
+        for connection in tcp.incoming() {
+            let mut connection = connection.unwrap();
+            let to = connection.local_addr().unwrap().ip().to_canonical();
+            write!(connection, "{to}").unwrap();
+            reached.send(to.to_string()).unwrap();
+        }
+    });
+    let outside = {
+        use std::os::linux::net::SocketAddrExt;
+        let name = std::os::unix::net::SocketAddr::from_abstract_name("outside").unwrap();
+        UnixListener::bind_addr(&name).unwrap()
+    };
+    outside.set_nonblocking(true).unwrap();
+
+    let files = tempfile::tempdir().unwrap();
+    let hosts = "203.0.113.5 site.test\n10.7.0.1 private.test\n203.0.113.5 mixed.test\n\
+                 10.7.0.1 mixed.test\n127.0.0.1 localhost\n203.0.113.9 own.test\n10.7.0.2 wiki.test\n\
+                 2001:db8::5 six.test\n";
+    fs::write(files.path().join("hosts"), hosts).unwrap();
+    fs::write(files.path().join("nsswitch.conf"), "hosts: files\n").unwrap();
+    let path = files.path().display();
+    let options = || Options {
+        extra: words(&format!(
+            "--uid 1000 --gid 1000 --ro-bind {path}/hosts /etc/hosts \
+             --ro-bind {path}/nsswitch.conf /etc/nsswitch.conf"
+        )),
+        ..Options::default()
+    };
+    let network = Network {
+        allow_private: vec!["wiki.test".into()],
+        blocked_networks: vec!["198.51.100.0/24".into()],
+    };
+    let (_dir, _daemon, container, link) = slot_with(options());
+    let (_other_dir, _other_daemon, _other_container, other_link) = slot_with(options());
+    let mut browser = link.start_with(Part::Browser, "escape", Some(network.clone()));
+    let mut other = other_link.start_with(Part::Browser, "escape", Some(network));
+    browser.hears("up");
+    other.hears("up");
+
+    // Refused by the proxy.
+    for host in [
+        "private.test",
+        "mixed.test",
+        "own.test",
+        "localhost",
+        "127.0.0.1",
+        "127.1",
+        "::1",
+        "0.0.0.0",
+        "10.7.0.1",
+        "::ffff:10.7.0.1",
+        "203.0.113.9",
+        "198.51.100.1",
+        "169.254.169.254",
+    ] {
+        browser.tell(&format!("socks {host} {port}"));
+        assert_eq!(browser.hear().as_deref(), Some("2 "), "{host}");
+    }
+    browser.tell(&format!("socks unknown.test {port}"));
+    browser.hears("4 ");
+    // Without the proxy there is no way, and its own loopback has nothing but the proxy.
+    for (way, result) in [
+        (format!("tcp 203.0.113.5:{port}"), "NetworkUnreachable"),
+        (format!("tcp 10.7.0.2:{port}"), "NetworkUnreachable"),
+        (format!("tcp [2001:db8::5]:{port}"), "NetworkUnreachable"),
+        (format!("tcp 127.0.0.1:{port}"), "ConnectionRefused"),
+        (format!("tcp [::1]:{port}"), "AddrNotAvailable"),
+        (format!("udp 203.0.113.5:{port}"), "NetworkUnreachable"),
+        (format!("udp 203.0.113.5:{port}"), "NetworkUnreachable"),
+        (format!("udp6 [2001:db8::5]:{port}"), "NetworkUnreachable"),
+        ("abstract outside".into(), "ConnectionRefused"),
+    ] {
+        browser.tell(&way);
+        assert_eq!(browser.hear().as_deref(), Some(result), "{way}");
+    }
+    // Nor to the other slot.
+    other.tell("listen other");
+    other.hears("listens");
+    other.tell("abstract other");
+    other.hears("works");
+    browser.tell("abstract other");
+    browser.hears("ConnectionRefused");
+    // The proxy belongs to the same user, in another user and PID namespace.
+    browser.tell("attack");
+    browser.hears("1 seen, won []");
+    assert!(connections.try_recv().is_err());
+    assert!(outside.accept().is_err());
+    udp.set_nonblocking(true).unwrap();
+    assert!(udp.recv(&mut [0; 9]).is_err());
+
+    // It goes on, and connects to what is open.
+    for (host, address) in [
+        ("site.test", "203.0.113.5"),
+        ("SITE.test.", "203.0.113.5"),
+        ("203.0.113.77", "203.0.113.77"),
+        ("::ffff:203.0.113.77", "203.0.113.77"),
+        ("wiki.test", "10.7.0.2"),
+        ("six.test", "2001:db8::5"),
+    ] {
+        browser.tell(&format!("socks {host} {port}"));
+        assert_eq!(browser.hear(), Some(format!("0 {address}")), "{host}");
+        assert_eq!(connections.recv_timeout(WAIT).unwrap(), address);
+    }
+    // The log counts, and says nothing about where the browser went.
+    let log = container.log();
+    assert!(log.contains("proxy refused 1 connections"), "{log}");
+    for secret in [".test", "10.7.", "203.0.113", "198.51", "169.254"] {
+        assert!(!log.contains(secret), "{log}");
+    }
 }
 
 /// A launcher that cannot protect a session does not offer itself.
@@ -1846,6 +2202,7 @@ fn chromium_runs_in_a_slot() {
             env: vec![("HOME".into(), BROWSER_DIR.into())],
             files: Vec::new(),
             limit: None,
+            network: Some(Network::default()),
         };
         link.say(&message, &[&their_in.into(), &their_out.into()]);
         link.hears(FromSlot::Started {

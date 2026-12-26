@@ -16,13 +16,14 @@ use super::{
 use crate::agent::slots::{Exit, Left, Slot, SlotEvent};
 use crate::agent::transport::{BrowserSockets, ServedSocket};
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use passless_core::agent::config::CdpExposeMode;
 use passless_core::agent::{BrowserLeaseId, ProfileId};
-use passless_core::slot::{BROWSER_DIR, Part, SlotFile};
+use passless_core::slot::{BROWSER_DIR, PROXY_PORT, Part, SlotFile};
 
 /// The profile, below [`BROWSER_DIR`].
 const PROFILE: &str = "profile";
@@ -322,9 +323,26 @@ fn files(
     ])
 }
 
+/// `localhost` goes to the proxy as well, which refuses it. Chromium would go there itself.
+fn proxy_args() -> [String; 2] {
+    [
+        format!("--proxy-server=socks5://127.0.0.1:{PROXY_PORT}"),
+        "--proxy-bypass-list=<-loopback>".to_string(),
+    ]
+}
+
 fn command_line(config: &BrowserConfig) -> Result<Vec<String>, LaunchError> {
+    let is_of_proxy = |arg: &String| arg.contains("-proxy-") || arg.starts_with("--proxy-");
+    if let Some(arg) = config.extra_args.iter().find(|arg| is_of_proxy(arg)) {
+        return Err(LaunchError::InvalidArg(format!(
+            "{arg}: a browser in a slot reaches the network through the slot's own proxy; remove it from \
+             browser_command"
+        )));
+    }
     let command = browser_command(config, &Path::new(BROWSER_DIR).join(PROFILE))?;
+    let proxy = proxy_args().map(OsString::from);
     std::iter::once(command.get_program())
+        .chain(proxy.iter().map(OsString::as_os_str))
         .chain(command.get_args())
         .map(|arg| {
             arg.to_str().map(str::to_string).ok_or_else(|| {
@@ -360,6 +378,31 @@ mod tests {
             sign_socket: None,
             ended: None,
             over_limit: false,
+        }
+    }
+
+    #[test]
+    fn the_only_way_to_the_network_is_the_slots_proxy() {
+        let config = BrowserConfig {
+            executable: "/usr/bin/chromium".into(),
+            ..BrowserConfig::default()
+        };
+        let args = command_line(&config).unwrap();
+        assert_eq!(args[0], "/usr/bin/chromium");
+        for arg in proxy_args() {
+            assert!(args.contains(&arg), "{args:?}");
+        }
+        for arg in [
+            "--proxy-server=http://other",
+            "--no-proxy-server",
+            "--proxy-pac-url=x",
+        ] {
+            let config = BrowserConfig {
+                extra_args: vec![arg.to_string()],
+                ..config.clone()
+            };
+            let error = command_line(&config).unwrap_err().to_string();
+            assert!(error.contains(arg), "{error}");
         }
     }
 

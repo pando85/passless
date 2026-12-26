@@ -47,12 +47,12 @@ pub fn kill_all(ended: &mut Vec<Ended>) -> Result<(), String> {
     })
 }
 
-/// Kill the children of the launcher but `keep`, and wait until they are gone. Each program is in a
+/// Kill the children of the launcher but those in `keep`, and wait until they are gone. Each program is in a
 /// PID namespace whose first process is such a child, and which the kernel ends with it: nothing that
 /// the program started is left either.
-pub fn kill_children_but(keep: Option<i32>, ended: &mut Vec<Ended>) -> Result<(), String> {
+pub fn kill_children_but(keep: &[Option<i32>], ended: &mut Vec<Ended>) -> Result<(), String> {
     until_gone(ended, |left| {
-        left.retain(|process| process.is_child && Some(process.pid) != keep);
+        left.retain(|process| process.is_child && !keep.contains(&Some(process.pid)));
         for process in left {
             // SAFETY: a plain signal to a child that is not reaped yet, so its PID is still its own.
             unsafe { libc::kill(process.pid, libc::SIGKILL) };

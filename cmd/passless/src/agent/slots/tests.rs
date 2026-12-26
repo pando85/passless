@@ -49,6 +49,13 @@ fn options(peer: &Arc<AtomicU32>) -> Options {
     }
 }
 
+fn network() -> Network {
+    Network {
+        allow_private: vec!["wiki.corp.example".to_string()],
+        blocked_networks: vec!["203.0.113.0/24".to_string()],
+    }
+}
+
 pub(crate) fn daemon() -> Daemon {
     daemon_with(|_| {})
 }
@@ -61,7 +68,7 @@ fn daemon_with(change: impl FnOnce(&mut Options)) -> Daemon {
     change(&mut options);
     // SAFETY: a plain getter.
     let gid = unsafe { libc::getgid() };
-    let pool = SlotPool::listen_with(&path, gid, options).unwrap();
+    let pool = SlotPool::listen_with(&path, gid, network(), options).unwrap();
     Daemon {
         pool,
         path,
@@ -536,7 +543,7 @@ fn the_kernel_says_who_connects() {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("slots/launcher.sock");
-    let _pool = SlotPool::listen(&path, uid, gid, Vec::new()).unwrap();
+    let _pool = SlotPool::listen(&path, uid, gid, Vec::new(), network()).unwrap();
     let launcher = Launcher(connect(&path).unwrap());
     let (ToSlot::Refused { why }, _) = launcher.hear().unwrap() else {
         panic!("the daemon's own user is a slot");
@@ -1094,7 +1101,15 @@ fn only_a_browser_with_a_limit_is_over_it_and_once() {
             let args = vec!["/program".to_string()];
             let running = scope.spawn(|| slot.start_browser(args, vec![], vec![], Some(7), None));
             let (message, _pipes) = launcher.hear().unwrap();
-            assert!(matches!(message, ToSlot::Start { limit: Some(7), .. }));
+            let ToSlot::Start {
+                limit: Some(7),
+                network: Some(given),
+                ..
+            } = message
+            else {
+                panic!("{message:?}");
+            };
+            assert_eq!(given, network());
             let part = Part::Browser;
             launcher.say(FromSlot::Started { part }, &[&listener(part)]);
             running.join().unwrap().unwrap()
@@ -1280,7 +1295,7 @@ fn only_a_directory_of_the_daemon_is_taken_for_the_socket() {
     // SAFETY: a plain getter.
     let gid = unsafe { libc::getgid() };
     let peer = Arc::new(AtomicU32::new(ALICE));
-    let listen = |path: &Path| SlotPool::listen_with(path, gid, options(&peer));
+    let listen = |path: &Path| SlotPool::listen_with(path, gid, network(), options(&peer));
     let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
 
     let own = dir.path().join("own");
@@ -1330,7 +1345,7 @@ fn the_socket_is_for_a_group_that_the_daemon_is_a_member_of() {
     let dir = tempfile::tempdir().unwrap();
     let peer = Arc::new(AtomicU32::new(ALICE));
     let socket = dir.path().join("slots/sock");
-    let listen = |group| SlotPool::listen_with(&socket, group, options(&peer));
+    let listen = |group| SlotPool::listen_with(&socket, group, network(), options(&peer));
     let mut groups = [0; 64];
     // SAFETY: plain getters, and the buffer has the size that is said.
     let (own, count, is_root) = unsafe {

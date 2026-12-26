@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::ids::{CredentialRef, ProfileId};
 use super::resolve::{GrantSource, MatchedRule, resolve_rules};
 use crate::error::{Error, Result};
+use crate::slot::Network;
 
 const MAX_DURATION_SECS: u64 = 86_400 * 365;
 const MIN_DURATION_SECS: u64 = 1;
@@ -1620,6 +1621,11 @@ pub struct AgentConfig {
     /// else. The daemon's own group if not set. Read when the daemon starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_group: Option<String>,
+
+    /// Where the browsers in the slots of `launcher_socket` may go beside the public Internet, and where not.
+    /// Read when the daemon starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_network: Option<Network>,
 }
 
 /// Default seconds a Firecrawl scrape may take.
@@ -1812,6 +1818,7 @@ impl Default for AgentConfig {
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
         }
     }
 }
@@ -2091,6 +2098,9 @@ impl AgentConfig {
         if self.launcher_group != next.launcher_group {
             return Some("agents.launcher_group changed".to_string());
         }
+        if self.slot_network != next.slot_network {
+            return Some("agents.slot_network changed".to_string());
+        }
         if !self.profiles.keys().eq(next.profiles.keys()) {
             return Some("the set of agent profiles changed".to_string());
         }
@@ -2258,6 +2268,19 @@ impl AgentConfig {
                      {unfit}"
                 )));
             }
+        }
+
+        if let Some(ref network) = self.slot_network {
+            if self.launcher_socket.is_none() {
+                return Err(Error::Config(
+                    "agents.slot_network has no effect without agents.launcher_socket: only browsers in slots \
+                     have a proxy"
+                        .to_string(),
+                ));
+            }
+            network
+                .rules()
+                .map_err(|e| Error::Config(format!("agents.slot_network: {e}")))?;
         }
 
         if let Some(ref socket) = self.launcher_socket {
@@ -2896,6 +2919,7 @@ mod tests {
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -2978,6 +3002,7 @@ product_id = 22136
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3187,6 +3212,7 @@ verbose = false
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3250,6 +3276,7 @@ verbose = false
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3303,6 +3330,7 @@ product_id = 2
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles: BTreeMap::new(),
@@ -3329,6 +3357,7 @@ product_id = 2
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: false,
             profiles: BTreeMap::new(),
@@ -3387,6 +3416,7 @@ product_id = 2
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3579,6 +3609,7 @@ backend_type = "local"
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3652,6 +3683,7 @@ backend_type = "local"
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -3717,6 +3749,7 @@ backend_type = "local"
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -4112,6 +4145,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -4236,6 +4270,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -4297,6 +4332,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             vault: None,
             launcher_socket: None,
             launcher_group: None,
+            slot_network: None,
             limits: Default::default(),
             enabled: true,
             profiles,
@@ -6156,6 +6192,12 @@ register = "request"
             Some("agents.launcher_group changed")
         );
         let mut next = current.clone();
+        next.slot_network = Some(Network::default());
+        assert_eq!(
+            current.reload_incompatibility(&next).as_deref(),
+            Some("agents.slot_network changed")
+        );
+        let mut next = current.clone();
         next.escalation_cooldown = 60;
         next.escalation_timeout = Some(300);
         next.profiles.get_mut("coding").unwrap().max_granted_rules = 8;
@@ -6185,6 +6227,30 @@ register = "request"
             config.launcher_socket = Some(PathBuf::from(path));
             let error = config.validate(None).unwrap_err().to_string();
             assert!(error.contains(why), "{path}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_network_of_slots_is_checked_and_needs_slots() {
+        let mut config = escalation_config("agent", None);
+        let with = |allow_private: &str, blocked: &str| {
+            Some(Network {
+                allow_private: vec![allow_private.to_string()],
+                blocked_networks: vec![blocked.to_string()],
+            })
+        };
+        config.slot_network = with("wiki.corp.example", "203.0.113.0/24");
+        let error = config.validate(None).unwrap_err().to_string();
+        assert!(error.contains("agents.launcher_socket"), "{error}");
+        config.launcher_socket = Some(PathBuf::from("/run/launch/sock"));
+        config.validate(None).unwrap();
+        for wrong in [
+            with("*.corp.example", "10.0.0.0/8"),
+            with("10.0.0.0/8", "wiki.corp.example"),
+        ] {
+            config.slot_network = wrong;
+            let error = config.validate(None).unwrap_err().to_string();
+            assert!(error.contains("agents.slot_network"), "{error}");
         }
     }
 
