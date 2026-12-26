@@ -40,9 +40,10 @@ impl Echoing {
             session_id: session.clone(),
             ended: None,
         };
-        let browsers = &runtime.profiles[profile].active_browser;
+        let profile_runtime = runtime.profiles.get(profile).unwrap();
+        let browsers = &profile_runtime.active_browser;
         browsers.lock().unwrap().insert(session.clone(), active);
-        let slot = &runtime.managed_sessions[profile];
+        let slot = &profile_runtime.sessions;
         slot.lock().unwrap().push(managed);
         Self { session, browser }
     }
@@ -74,7 +75,7 @@ fn control(
         "params": {"expression": "x".repeat(7000)},
     })
     .to_string();
-    let profile_runtime = &runtime.profiles[profile];
+    let profile_runtime = &runtime.profiles.get(profile).unwrap();
     runtime.handle_browser_control(
         profile,
         session,

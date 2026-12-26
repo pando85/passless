@@ -90,6 +90,14 @@ impl Launches {
         let _ = self.finished.wait_timeout(self.lock(), timeout);
     }
 
+    /// For whoever has the only reference: it takes no lock.
+    pub(super) fn is_empty(&mut self) -> bool {
+        self.unfinished
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
     /// Cancel the launches of `session`, or all of the profile's.
     pub(super) fn cancel(&self, session: Option<&PrincipalSessionId>) -> Cancelled {
         let mut created = Cancelled::default();

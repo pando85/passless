@@ -148,7 +148,7 @@ impl AgentRuntime {
         let relayed = direct_cdp && mode == CdpExposeMode::Pipe;
         // The endpoint for this caller, of a lease that is in the bookkeeping.
         let endpoint_for_caller = |lease_id: &BrowserLeaseId, endpoint: Option<String>| {
-            self.while_wanted(profile_id, profile, session_id, &turn, || {
+            self.while_wanted(profile, session_id, &turn, || {
                 if !relayed {
                     return Ok(endpoint);
                 }
@@ -176,7 +176,7 @@ impl AgentRuntime {
                     // A degraded lease is withheld until its worker re-attaches.
                     let (interception, incognito_allowed) =
                         self.require_attached_interception(&lease_id)?;
-                    self.while_wanted(profile_id, profile, session_id, &turn, || {
+                    self.while_wanted(profile, session_id, &turn, || {
                         {
                             let mut shared = profile
                                 .shared_browsers
@@ -335,7 +335,7 @@ impl AgentRuntime {
             escalation: self.escalation.clone(),
             audit_deployment: profile.audit_deployment(),
         });
-        self.while_wanted(profile_id, profile, session_id, &turn, || {
+        self.while_wanted(profile, session_id, &turn, || {
             turn.set_bearer(&bearer_token);
             self.sign_registry
                 .register_pending_registration(
@@ -384,7 +384,7 @@ impl AgentRuntime {
                 // The start URL is opened only now that interception is attached and the bearer's
                 // contexts are registered (defect B2).
                 self.open_deferred_start_url(&lease_id);
-                self.while_wanted(profile_id, profile, session_id, &turn, || Ok(response))
+                self.while_wanted(profile, session_id, &turn, || Ok(response))
             });
 
         if result.is_err() {
@@ -449,9 +449,7 @@ impl AgentRuntime {
         loop {
             let turn = {
                 let _slot = match session_id {
-                    Some(session_id) => {
-                        Some(self.live_session_slot(profile_id, profile, session_id)?)
-                    }
+                    Some(session_id) => Some(self.live_session_slot(profile, session_id)?),
                     None => None,
                 };
                 let _lifecycle = lock(&profile.lifecycle_lock, LockLevel::ProfileLifecycle);
@@ -477,15 +475,12 @@ impl AgentRuntime {
     }
 
     /// The profile's session slot, locked, if `session_id` is live in it and the profile enabled.
-    pub(super) fn live_session_slot(
+    pub(super) fn live_session_slot<'a>(
         &self,
-        profile_id: &ProfileId,
-        profile: &ProfileRuntime,
+        profile: &'a ProfileRuntime,
         session_id: &PrincipalSessionId,
-    ) -> Result<impl Sized + '_, ProtocolError> {
-        self.managed_sessions
-            .get(profile_id)
-            .map(|slot| lock(slot, LockLevel::ManagedSession))
+    ) -> Result<impl Sized + 'a, ProtocolError> {
+        Some(lock(&profile.sessions, LockLevel::ManagedSession))
             .filter(|sessions| {
                 profile.enabled.load(Ordering::Acquire)
                     && sessions.iter().any(|s| s.session_id == *session_id)
@@ -498,13 +493,12 @@ impl AgentRuntime {
     /// did so before, or finds what `commit` recorded.
     fn while_wanted<T>(
         &self,
-        profile_id: &ProfileId,
         profile: &ProfileRuntime,
         session_id: &PrincipalSessionId,
         turn: &LaunchTurn<'_>,
         commit: impl FnOnce() -> Result<T, ProtocolError>,
     ) -> Result<T, ProtocolError> {
-        let _slot = self.live_session_slot(profile_id, profile, session_id)?;
+        let _slot = self.live_session_slot(profile, session_id)?;
         let _lifecycle = lock(&profile.lifecycle_lock, LockLevel::ProfileLifecycle);
         if turn.is_cancelled() {
             return Err(launch_cancelled());
@@ -647,10 +641,7 @@ impl AgentRuntime {
             &profile.profile_id,
             url,
             answer,
-            || {
-                self.live_session_slot(&profile.profile_id, profile, session_id)
-                    .map(drop)
-            },
+            || self.live_session_slot(profile, session_id).map(drop),
         )
     }
 
@@ -762,7 +753,7 @@ impl AgentRuntime {
 
         // Nothing below waits. From here on the end of the session finds the lease and its grant in
         // the bookkeeping, or this finds the session gone and grants nothing.
-        self.while_wanted(profile_id, profile, session_id, turn, || {
+        self.while_wanted(profile, session_id, turn, || {
             let dynamic_credential_scope = profile_config.credential_refs.is_none();
             // With a `*` rule the pins constrain exact-rule matches only and the sign path reads them
             // from the live policy, so the grant is created even when no pinned credential is in the
