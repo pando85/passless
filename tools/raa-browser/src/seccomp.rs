@@ -242,7 +242,8 @@ mod tests {
             install(Filter::Proxy).unwrap();
             let code = |error: io::Error| error.raw_os_error();
             let refused = Some(libc::EPERM);
-            assert_eq!(code(Command::new("/bin/true").exec()), refused);
+            // There is no such program: one that starts would take the place of the tests, and look like success.
+            assert_eq!(code(Command::new("/none").exec()), refused);
             assert_eq!(code(UnixStream::pair().unwrap_err()), refused);
             let unix = UnixStream::connect("/none").unwrap_err();
             assert_eq!(code(unix), Some(libc::EAFNOSUPPORT));

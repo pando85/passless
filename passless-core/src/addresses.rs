@@ -300,11 +300,13 @@ mod tests {
             "64:ff9b::8.8.8.8",
         ] {
             assert_eq!(check(&[], ip, None), Err(Refused::Private), "{ip}");
-            assert_eq!(
-                check(&["a.example"], ip, Some("b.example")),
-                Err(Refused::Private),
-                "{ip}"
-            );
+            for other in ["b.example", "aa.example", "a.example.com"] {
+                assert_eq!(
+                    check(&["a.example"], ip, Some(other)),
+                    Err(Refused::Private),
+                    "{ip} {other}"
+                );
+            }
             assert_eq!(
                 check(&["a.example"], ip, Some("X.A.example.")),
                 Ok(()),

@@ -168,7 +168,8 @@ impl Setup {
         let mut client = TcpStream::connect(self.proxy).await.unwrap();
         client.write_all(&request(host)).await.unwrap();
         let mut answer = [0; 12];
-        client.read_exact(&mut answer).await.unwrap();
+        let heard = timeout(Duration::from_secs(10), client.read_exact(&mut answer));
+        heard.await.expect(host).unwrap();
         assert_eq!(answer[..3], [5, 0, 5], "{host}");
         // Nothing about the proxy itself.
         assert_eq!(answer[4..], [0, 1, 0, 0, 0, 0, 0, 0], "{host}");
@@ -557,6 +558,9 @@ fn the_proxy_reads_what_the_resolver_needs_and_no_file_of_the_session() {
         refused(std::fs::remove_file(&cookies));
         refused(std::fs::write(cookies.with_file_name("new"), "x"));
         refused(std::fs::read("/proc/self/environ").map(drop));
+        // The proxy's own filter: that of a session allows these.
+        let pair = std::os::unix::net::UnixStream::pair().unwrap_err();
+        assert_eq!(pair.raw_os_error(), Some(libc::EPERM));
     });
     confined.join().unwrap();
 }
