@@ -260,3 +260,105 @@ async fn blocking_a_user_also_ends_their_sync() {
     assert_eq!(gateway.put(&alice).await.status, 200);
     gateway.stop().await;
 }
+
+/// Of a profile with a store of its own: `home` belongs to alice, and then to bob while a session of hers takes
+/// its time to end. `is_forgotten`: the daemon has locked her store by itself.
+async fn assert_next_user_waits(is_forgotten: bool) {
+    let idp = Idp::start().await;
+    let home = |subject: &str| {
+        let users = format!("unlock_store = true\n{}", user(subject, "home"));
+        config(&idp, "", &users)
+    };
+    let gateway = Gateway::start(Options {
+        config: Some(home("alice-id")),
+        allowlists: with_fake_tools(),
+        ..Options::default()
+    })
+    .await;
+    let file = |extension: &str| {
+        gateway
+            .dir
+            .path()
+            .join(format!("fake-passless.{extension}"))
+    };
+    let [alice, bob] = ["alice-id", "bob-id"].map(|subject| idp.token(subject, json!({})));
+    let (session, pid, _) = gateway.initialize(&alice).await;
+    let hang = call(2, "fake_hang", json!({}));
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if is_forgotten {
+            std::fs::remove_file(file("open-home")).unwrap();
+        }
+        gateway.change(&home("bob-id"));
+        for _ in 0..200 {
+            let reply = gateway.post(Some(&bob), None, &initialize(1)).await;
+            if reply.status != 403 {
+                return (reply, process_gone(pid));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the change is not in force");
+    };
+    let (_, (reply, is_gone)) =
+        tokio::join!(gateway.post(Some(&alice), Some(&session), &hang), change);
+    assert!(is_gone, "the sessions of two users overlap");
+    assert_eq!(reply.status, 200, "at the first try: {}", reply.text());
+
+    // Also after all that is left of alice's session.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(gateway.ended("oidc:idp:alice-id"), ["access_changed"]);
+    let open = std::fs::read_to_string(file("open-home"));
+    assert_eq!(open.expect("bob's store is open"), "bob-id");
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_who_gets_a_profile_waits_for_the_sessions_of_the_one_before() {
+    assert_next_user_waits(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_who_gets_a_profile_whose_store_is_locked_waits_too() {
+    assert_next_user_waits(true).await;
+}
+
+/// Neither the same user nor the others of a shared profile, which has no store of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_slowly_keeps_nobody_else_waiting() {
+    let idp = Idp::start().await;
+    for (top, people) in [
+        ("unlock_store = true\n", user("alice-id", "alice")),
+        ("", rule("staff")),
+    ] {
+        let gateway = Gateway::start(Options {
+            config: Some(config(&idp, "", &format!("{top}{people}"))),
+            allowlists: with_fake_tools(),
+            max_sessions_per_token: 2,
+            ..Options::default()
+        })
+        .await;
+        let token = |subject: &str| idp.token(subject, json!({ "groups": "staff" }));
+        let next = if top.is_empty() { "bob-id" } else { "alice-id" };
+        let (first, next) = (token("alice-id"), token(next));
+        let (session, pid, _) = gateway.initialize(&first).await;
+        let hang = call(2, "fake_hang", json!({}));
+        let end = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            gateway
+                .request("DELETE", Some(&first), Some(&session), None)
+                .await
+        };
+        let start = async {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            gateway.initialize(&next).await;
+            process_gone(pid)
+        };
+        let (_, _, is_gone) = tokio::join!(
+            gateway.post(Some(&first), Some(&session), &hang),
+            end,
+            start
+        );
+        assert!(!is_gone, "{next} waited");
+        gateway.stop().await;
+    }
+}

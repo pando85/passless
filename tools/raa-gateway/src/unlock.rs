@@ -60,18 +60,20 @@ impl fmt::Display for Failure {
 #[derive(Default)]
 struct Store {
     unlocked: Option<Instant>,
-    /// The profile, set before the command starts: a failed one may have opened the store.
+    /// The token ID of the user it is open for, set before the command starts: a failed one may have opened
+    /// the store.
     maybe_open: Option<String>,
     failed: Option<Instant>,
     /// Counts the attempts to open or to lock it. One that locks it later gives up when there was another.
     attempts: u64,
 }
 
-/// The stores of the users with sessions, by token ID.
+/// The stores of the users with sessions, by profile. A profile belongs to one user at a time, but a change of
+/// the configuration can give it to another.
 #[derive(Default)]
 pub struct Stores {
-    /// A store's lock is held while its command runs: one user's unlock and lock never cross, and
-    /// users do not wait for each other.
+    /// A store's lock is held while its command runs: the unlocks and locks of a profile never cross, and
+    /// users with different ones do not wait for each other.
     stores: StdMutex<HashMap<String, Arc<Mutex<Store>>>>,
     /// The gateway is stopping: nothing opens a store any more.
     stopping: AtomicBool,
@@ -80,20 +82,19 @@ pub struct Stores {
 impl Stores {
     fn store(&self, principal: &Principal) -> Arc<Mutex<Store>> {
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
-        stores
-            .entry(principal.token_id.clone())
-            .or_default()
-            .clone()
+        stores.entry(principal.profile.clone()).or_default().clone()
     }
 
     /// Open the store with `token`, unless it was opened a moment ago and this is not a `new_session`,
-    /// which must not find that the daemon has locked it meanwhile.
+    /// which must not find that the daemon has locked it meanwhile. Not if the user is not `allowed` any more:
+    /// it may be another user's now.
     pub async fn unlock(
         &self,
         wrapper: &Wrapper,
         principal: &Principal,
         token: &str,
         new_session: bool,
+        allowed: impl Fn() -> bool,
     ) -> Result<(), Failure> {
         let store = self.store(principal);
         let mut store = store.lock().await;
@@ -105,10 +106,19 @@ impl Stores {
         if !new_session && recent(store.unlocked, UNLOCK_AGAIN) {
             return Ok(());
         }
+        if !allowed() {
+            return Err("the user's access was changed".to_string().into());
+        }
+        let user = Some(&principal.token_id);
+        if store.maybe_open.is_some() && store.maybe_open.as_ref() != user {
+            // The daemon opens it for one user at a time. If this fails, it says so below.
+            close(wrapper, &principal.profile, &mut store).await;
+            store.failed = None;
+        }
         if recent(store.failed, RETRY) {
             return Err("the last attempt failed".to_string().into());
         }
-        store.maybe_open = Some(principal.profile.clone());
+        store.maybe_open = user.cloned();
         store.attempts += 1;
         match run(wrapper, "unlock", &principal.profile, Some(token)).await {
             Ok(()) => {
@@ -123,8 +133,9 @@ impl Stores {
         }
     }
 
-    /// Lock the store, unless `in_use` once no unlock is running. If that fails, go on trying in the
-    /// background until it is locked, the user opens it again, there is no use in it or the gateway stops.
+    /// Lock the store that is open for this user, unless `in_use` once no unlock is running. If that fails, go
+    /// on trying in the background until it is locked, it is opened again, there is no use in it or the gateway
+    /// stops.
     pub async fn lock(&self, wrapper: &Wrapper, principal: &Principal, in_use: impl Fn() -> bool) {
         if self.stopping.load(Ordering::SeqCst) {
             // `stop` does it, with all others.
@@ -132,14 +143,17 @@ impl Stores {
         }
         let store = self.store(principal);
         let mut locked = store.lock().await;
-        if in_use() || close(wrapper, &principal.token_id, &mut locked).await != Closed::NotYet {
+        if locked.maybe_open.as_ref() != Some(&principal.token_id) || in_use() {
+            return;
+        }
+        if close(wrapper, &principal.profile, &mut locked).await != Closed::NotYet {
             return;
         }
         let attempts = locked.attempts;
         drop(locked);
         tokio::spawn(lock_later(
             wrapper.clone(),
-            principal.token_id.clone(),
+            principal.profile.clone(),
             store,
             attempts,
         ));
@@ -159,10 +173,10 @@ impl Stores {
             stores.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
         let mut closing = JoinSet::new();
-        for (token_id, store) in stores {
+        for (profile, store) in stores {
             let wrapper = wrapper.clone();
             closing.spawn(async move {
-                close(&wrapper, &token_id, &mut *store.lock().await).await;
+                close(&wrapper, &profile, &mut *store.lock().await).await;
             });
         }
         let all = async { while closing.join_next().await.is_some() {} };
@@ -185,14 +199,14 @@ enum Closed {
 }
 
 /// Lock a store that may be open.
-async fn close(wrapper: &Wrapper, token_id: &str, store: &mut Store) -> Closed {
-    let Some(profile) = &store.maybe_open else {
+async fn close(wrapper: &Wrapper, profile: &str, store: &mut Store) -> Closed {
+    let Some(user) = &store.maybe_open else {
         return Closed::Done;
     };
     store.unlocked = None;
     store.attempts += 1;
     if let Err(e) = run(wrapper, "lock", profile, None).await {
-        log::warn!("the passkey store of '{token_id}' could not be locked: {e}");
+        log::warn!("the passkey store of '{user}' could not be locked: {e}");
         return if e.lasting {
             Closed::Never
         } else {
@@ -206,7 +220,7 @@ async fn close(wrapper: &Wrapper, token_id: &str, store: &mut Store) -> Closed {
 /// Lock a store after the last attempt, number `attempts`, failed.
 async fn lock_later(
     wrapper: Wrapper,
-    token_id: String,
+    profile: String,
     store: Arc<Mutex<Store>>,
     mut attempts: u64,
 ) {
@@ -218,9 +232,9 @@ async fn lock_later(
         if store.attempts != attempts {
             return;
         }
-        match close(&wrapper, &token_id, &mut store).await {
+        match close(&wrapper, &profile, &mut store).await {
             Closed::Done => {
-                log::info!("the passkey store of '{token_id}' is locked now");
+                log::info!("the passkey store of profile '{profile}' is locked now");
                 return;
             }
             Closed::NotYet => {}
@@ -384,14 +398,45 @@ mod tests {
         }
     }
 
+    /// For a new session.
+    async fn open(stores: &Stores, wrapper: &Wrapper, user: &Principal) -> Result<(), Failure> {
+        stores.unlock(wrapper, user, "t", true, || true).await
+    }
+
+    #[tokio::test]
+    async fn a_store_that_another_user_has_now_is_left_to_them() {
+        let (admin, stores) = (Admin::new(), Stores::default());
+        let wrapper = &admin.wrapper;
+        let [alice, bob] = ["alice", "bob"].map(|name| Principal {
+            profile: "home".into(),
+            ..user(name)
+        });
+        open(&stores, wrapper, &alice).await.unwrap();
+        open(&stores, wrapper, &bob).await.unwrap();
+        let log = ["unlock home", "lock home", "unlock home"];
+        assert_eq!(admin.log(), log, "for one user at a time");
+
+        // What is left of alice's last session and requests.
+        stores.lock(wrapper, &alice, || false).await;
+        for new_session in [false, true] {
+            let _ = stores
+                .unlock(wrapper, &alice, "t", new_session, || false)
+                .await;
+        }
+        assert_eq!(admin.log(), log);
+        stores.lock(wrapper, &bob, || false).await;
+        assert_eq!(admin.log().last().unwrap(), "lock home");
+        assert_eq!(admin.log().len(), 4);
+    }
+
     #[tokio::test]
     async fn stopping_locks_what_is_open_and_opens_no_more() {
         let (admin, alice, stores) = (Admin::new(), alice(), Stores::default());
         let wrapper = &admin.wrapper;
-        stores.unlock(wrapper, &alice, "t", true).await.unwrap();
+        open(&stores, wrapper, &alice).await.unwrap();
         stores.stop(wrapper).await;
         stores.stop(wrapper).await;
-        assert!(stores.unlock(wrapper, &alice, "t", true).await.is_err());
+        assert!(open(&stores, wrapper, &alice).await.is_err());
         assert_eq!(admin.log(), ["unlock alice", "lock alice"]);
     }
 
@@ -400,7 +445,7 @@ mod tests {
         let (admin, alice, stores) = (Admin::new(), alice(), Stores::default());
         let wrapper = &admin.wrapper;
         admin.break_lock(true);
-        stores.unlock(wrapper, &alice, "t", true).await.unwrap();
+        open(&stores, wrapper, &alice).await.unwrap();
         stores.lock(wrapper, &alice, || false).await;
         assert!(admin.log_of(4).await.len() >= 4);
         admin.break_lock(false);
@@ -417,10 +462,10 @@ mod tests {
         let (admin, alice, stores) = (Admin::new(), alice(), Stores::default());
         let wrapper = &admin.wrapper;
         admin.break_lock(true);
-        stores.unlock(wrapper, &alice, "t", true).await.unwrap();
+        open(&stores, wrapper, &alice).await.unwrap();
         stores.lock(wrapper, &alice, || false).await;
         admin.log_of(3).await;
-        stores.unlock(wrapper, &alice, "t", true).await.unwrap();
+        open(&stores, wrapper, &alice).await.unwrap();
         assert_eq!(admin.last_log().await.last().unwrap(), "unlock alice");
     }
 
@@ -428,7 +473,7 @@ mod tests {
     async fn a_store_that_is_not_there_any_more_is_not_locked_again() {
         let (admin, alice, stores) = (Admin::new(), alice(), Stores::default());
         let wrapper = &admin.wrapper;
-        stores.unlock(wrapper, &alice, "t", true).await.unwrap();
+        open(&stores, wrapper, &alice).await.unwrap();
         let error = "Error: protocol error: [not_found] profile 'alice' does not exist\n";
         std::fs::write(admin.dir.path().join("broken"), error).unwrap();
         stores.lock(wrapper, &alice, || false).await;
@@ -441,7 +486,7 @@ mod tests {
         let wrapper = &admin.wrapper;
         for i in 0..8 {
             let user = user(&format!("user{i}"));
-            stores.unlock(wrapper, &user, "t", true).await.unwrap();
+            open(&stores, wrapper, &user).await.unwrap();
         }
         std::fs::write(admin.dir.path().join("slow"), "").unwrap();
         let started = Instant::now();
@@ -454,7 +499,7 @@ mod tests {
     async fn stopping_does_not_wait_for_a_store_for_ever() {
         let (admin, alice, stores) = (Admin::new(), alice(), Stores::default());
         let wrapper = &admin.wrapper;
-        stores.unlock(wrapper, &alice, "t", true).await.unwrap();
+        open(&stores, wrapper, &alice).await.unwrap();
         let store = stores.store(&alice);
         let _busy = store.lock().await;
         let stopped = tokio::time::timeout(STOP_TIMEOUT * 2, stores.stop(wrapper)).await;
@@ -466,7 +511,7 @@ mod tests {
         let (admin, alice, stores) = (Admin::new(), alice(), Stores::default());
         let wrapper = &admin.wrapper;
         admin.break_lock(true);
-        stores.unlock(wrapper, &alice, "t", true).await.unwrap();
+        open(&stores, wrapper, &alice).await.unwrap();
         stores.lock(wrapper, &alice, || false).await;
         let before = admin.log().len();
         stores.stop(wrapper).await;

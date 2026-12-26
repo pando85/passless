@@ -105,6 +105,8 @@ refuses static tokens for them.
   minutes after they were last active. Locking revokes the Vault token, which its `default` policy must allow.
   If locking fails, the gateway logs it and tries again, after 5 seconds and then less and less often, until it
   works or the user starts a session. It does not if the daemon does not know the profile any more.
+- A changed `gateway.toml` can give a profile to another user, also while the gateway runs. A user who gets a profile
+  waits until the sessions of the one before have ended. Then their own store opens.
 - While a store is open, the daemon keeps the list of passkeys and the encrypted passkeys for a minute.
   Within it, a sign-in reads nothing from Vault and only writes the signature counter. Private keys are
   decrypted for each use only.

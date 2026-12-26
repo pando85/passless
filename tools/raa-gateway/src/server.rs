@@ -610,6 +610,7 @@ struct Reservation<'a> {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Starting {
     token_id: String,
+    profile: String,
     /// It lists the tools, and takes no place from others.
     is_list: bool,
 }
@@ -619,9 +620,19 @@ impl Starting {
     fn of(principal: &Principal) -> Self {
         Self {
             token_id: principal.token_id.clone(),
+            profile: principal.profile.clone(),
             is_list: false,
         }
     }
+}
+
+/// How many sessions of `user` are being started that take a place. Their limit counts all profiles that they
+/// have had.
+fn started_by(user: &Principal, starting: &HashMap<Starting, usize>) -> usize {
+    let mine = starting
+        .iter()
+        .filter(|(starting, _)| starting.token_id == user.token_id && !starting.is_list);
+    mine.map(|(_, count)| count).sum()
 }
 
 impl Drop for Reservation<'_> {
@@ -916,7 +927,7 @@ impl Gateway {
             .filter(|session| session.principal.token_id == principal.token_id)
             .filter(|session| session.purpose != Purpose::List)
             .count()
-            + starting.get(&Starting::of(principal)).copied().unwrap_or(0);
+            + started_by(principal, &starting);
         let is_limited = purpose != Purpose::List;
         let full = is_limited && mine >= self.most_sessions(principal);
         let may_go = |session: &Session, idle: Duration| match (purpose, session.purpose) {
@@ -1037,6 +1048,7 @@ impl Gateway {
     /// Before a new session of `user` starts, wait for their sessions that are ending, if together they
     /// are over the limit: the profile may allow no more either, and would refuse the new browser.
     async fn wait_for_ending(&self, user: &Principal) {
+        self.wait_for_user_before(user).await;
         let mine = |session: &&Arc<Session>| session.principal.token_id == user.token_id;
         let ending: Vec<_> = {
             let sessions = self.lock_sessions();
@@ -1048,8 +1060,7 @@ impl Gateway {
             // The daemon counts those too, and they end soon.
             ending.extend(lists.into_iter().cloned());
             // The new one is among them.
-            let starting = self.lock_starting().get(&Starting::of(user)).copied();
-            let live = live.len() + starting.unwrap_or(0);
+            let live = live.len() + started_by(user, &self.lock_starting());
             if live + ending.len() <= self.most_sessions(user) {
                 return;
             }
@@ -1058,6 +1069,28 @@ impl Gateway {
         let grace = self.config.shutdown_grace;
         for session in ending {
             session.wait_gone(grace).await;
+        }
+    }
+
+    /// Wait until no session is left of whoever had the profile of `user` before a change of the configuration.
+    /// An open store serves its profile, so sessions of two users must not overlap. Other profiles may be shared.
+    async fn wait_for_user_before(&self, user: &Principal) {
+        if !user.unlocks_store() {
+            return;
+        }
+        let before = |session: &&Arc<Session>| {
+            session.principal.profile == user.profile && session.principal.token_id != user.token_id
+        };
+        let (mut ending, live): (Vec<_>, Vec<_>) = {
+            let sessions = self.lock_sessions();
+            let ending = self.lock_ending().iter().filter(before).cloned().collect();
+            (ending, sessions.values().filter(before).cloned().collect())
+        };
+        // Those that the change is about to end.
+        let ends = |session: &Arc<Session>| !self.config.oidc.keeps(&session.principal);
+        ending.extend(live.into_iter().filter(ends));
+        for session in ending {
+            session.wait_gone(self.config.shutdown_grace).await;
         }
     }
 
@@ -1088,7 +1121,7 @@ impl Gateway {
         self.close_store(&session.principal).await;
     }
 
-    /// Lock the user's passkey store unless they have another session.
+    /// Lock the user's passkey store unless they have another session on this profile.
     async fn close_store(&self, principal: &Principal) {
         if !principal.unlocks_store() {
             return;
@@ -1099,7 +1132,10 @@ impl Gateway {
                 || sessions
                     .values()
                     .filter(|session| session.purpose != Purpose::List)
-                    .any(|session| session.principal.token_id == principal.token_id)
+                    .map(|session| &session.principal)
+                    .any(|other| {
+                        other.token_id == principal.token_id && other.profile == principal.profile
+                    })
         };
         self.stores
             .lock(&self.config.wrapper, principal, in_use)
@@ -1231,6 +1267,7 @@ impl Gateway {
                     &principal,
                     &token,
                     session.is_none(),
+                    || gateway.config.oidc.keeps(&principal),
                 )
                 .await;
             if let Err(e) = &unlocked {
@@ -1525,7 +1562,11 @@ impl Gateway {
         if needs_store && !self.open_store(user, token, None).await {
             drop(reservation);
             self.close_store(user).await;
-            return Err(NotOpened::Store);
+            return Err(if self.config.oidc.keeps(user) {
+                NotOpened::Store
+            } else {
+                NotOpened::AccessChanged
+            });
         }
         let server = self.server_of(user);
         // Spawned without the sessions lock: other sessions are served meanwhile.
