@@ -599,8 +599,8 @@ To end access at once, do not wait for the provider:
 docker compose exec raa passless agent-admin profile disable alice    # ends their sessions; until a restart
 ```
 
-This stops their agents, but not their [sync](sync-server.md#when-a-user-leaves): their computers can still send passkeys,
-which nobody can use then. Removing the profile, or the next step, ends both.
+This stops their agents and their [sync](sync-server.md#when-a-user-leaves), and so does removing the profile. Their
+computers try to sync again later. A sync that had begun before may still finish and store its passkey, also with `blocked`.
 
 To make it last, block them:
 

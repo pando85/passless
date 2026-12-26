@@ -146,7 +146,7 @@ lifecycles.
 ## Disable and revoke
 
 ```bash
-passless agent-admin profile disable <profile>
+passless agent-admin profile disable <profile>          # ends its sessions, and lets no agent or sync in until a restart
 passless agent-admin sessions revoke <grant-id> --confirm
 passless agent-admin principals revoke <session-id> --confirm
 passless agent-admin grants list [--profile <profile>]
