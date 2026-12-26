@@ -243,7 +243,7 @@ part_sync() {
 	local one two id begun account="alice at home"
 	drain_timeout=20
 	cluster 2
-	kind load docker-image --name "$cluster" --quiet "$pc_image"
+	kind load docker-image --name "$cluster" "$pc_image" >>"$work/step-kind.log" 2>&1
 	start 2 --set gateway.maxSessions=1
 	mapfile -t addresses < <(pods address)
 	one=${addresses[0]} two=${addresses[1]}
@@ -505,7 +505,7 @@ part_builds() {
 		extra_image=$next_image
 	fi
 	cluster 3
-	[ -z "${extra_image:-}" ] || kind load docker-image --name "$cluster" --quiet "$extra_image"
+	[ -z "${extra_image:-}" ] || kind load docker-image --name "$cluster" "$extra_image" >>"$work/step-kind.log" 2>&1
 	# A daemon refuses settings that it does not know, so an older one needs the chart that belongs to it.
 	if [[ $image == ghcr.io/pando85/passless-raa:* ]]; then
 		helm pull oci://ghcr.io/pando85/helm-charts/passless-raa --version "${image##*:}" --untar --untardir "$work/released" >/dev/null 2>&1
