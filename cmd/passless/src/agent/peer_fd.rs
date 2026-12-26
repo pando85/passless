@@ -15,6 +15,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use log::warn;
 
@@ -25,9 +26,16 @@ pub(crate) mod tests;
 /// ones. In normal use a close takes no time.
 const MAX_CLOSING: usize = 8;
 
+/// How often the log may say that peers of one listener sent descriptors.
+const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Closes the descriptors of one listener.
 #[derive(Default)]
 pub struct Closer {
+    /// The listener, for the log.
+    name: String,
+    /// When the log last said that a peer sent descriptors.
+    refused_logged: Mutex<Option<Instant>>,
     /// How many are being closed or wait for it.
     closing: AtomicUsize,
     /// Those for which no thread could be started.
@@ -38,6 +46,36 @@ pub struct Closer {
 }
 
 impl Closer {
+    pub fn new(name: String) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            ..Self::default()
+        })
+    }
+
+    /// Log `error` of [`peek`] or [`PlainReader`] if descriptors came. A peer can send them all the
+    /// time, so not each of them.
+    pub fn log_refused(&self, error: &io::Error) -> bool {
+        if error.kind() != ErrorKind::InvalidData {
+            return false;
+        }
+        let mut logged = self
+            .refused_logged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if logged.is_some_and(|at| at.elapsed() < REFUSED_LOG_INTERVAL) {
+            return false;
+        }
+        *logged = Some(Instant::now());
+        warn!(
+            "ended a connection to {} that sent descriptors; more of them in the next {} s are not \
+             logged",
+            self.name,
+            REFUSED_LOG_INTERVAL.as_secs()
+        );
+        true
+    }
+
     /// Whether too much is stuck to take a new connection. Also tries again to close what had to wait.
     pub fn is_stuck(self: &Arc<Self>) -> bool {
         let waiting = std::mem::take(&mut *self.waiting());
@@ -140,7 +178,6 @@ pub fn peek(socket: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
     let read = usize::try_from(read).map_err(|_| io::Error::last_os_error())?;
     // There was no room for what came with it. Only looked at, it stays open in the message.
     if flags & libc::MSG_CTRUNC != 0 {
-        warn!("ending a connection of an agent or a browser that sent descriptors");
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "descriptors are not accepted here",
@@ -150,10 +187,10 @@ pub fn peek(socket: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Reads a stream up to the first descriptor, which is an error.
-pub struct PlainReader<'a>(&'a UnixStream);
+pub struct PlainReader<'a>(&'a PeerFd<UnixStream>);
 
 impl<'a> PlainReader<'a> {
-    pub fn new(stream: &'a UnixStream) -> io::Result<Self> {
+    pub fn new(stream: &'a PeerFd<UnixStream>) -> io::Result<Self> {
         let on: libc::c_int = 1;
         // Urgent data is otherwise not seen by `peek`, but a read closes what came with it.
         // SAFETY: the option takes an int.
@@ -175,10 +212,12 @@ impl<'a> PlainReader<'a> {
 
 impl Read for PlainReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let ready = peek(self.0.as_fd(), buf)?;
+        let ready = peek(self.0.as_fd(), buf).inspect_err(|e| {
+            self.0.closer.log_refused(e);
+        })?;
         if ready == 0 {
             return Ok(0);
         }
-        self.0.read(&mut buf[..ready])
+        (&**self.0).read(&mut buf[..ready])
     }
 }

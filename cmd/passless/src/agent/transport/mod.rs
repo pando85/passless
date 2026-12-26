@@ -216,6 +216,9 @@ struct Listener {
     socket: PeerFd<UnixListener>,
     path: PathBuf,
     closer: Arc<Closer>,
+    /// Open connections. Counted for each listener, so that the browsers of one user cannot take the
+    /// places of the others.
+    open_connections: Arc<AtomicUsize>,
 }
 
 /// The listening sockets of the sign transport: the daemon-UID socket, plus one socket per
@@ -324,8 +327,8 @@ impl SignTransportServer {
         Ok(socket_path)
     }
 
-    /// Serve until shutdown. Connections beyond [`RequestLimiter::max_connections`] get
-    /// `error{busy}` and are closed (plan R11). On shutdown every open connection is closed, which
+    /// Serve until shutdown. Connections beyond [`RequestLimiter::max_connections`] of one listener
+    /// get `error{busy}` and are closed (plan R11). On shutdown every open connection is closed, which
     /// cancels its in-flight requests.
     pub fn serve(
         mut self,
@@ -346,7 +349,6 @@ impl SignTransportServer {
             peer_uid: self.peer_uid.clone(),
             connections: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(1),
-            open_connections: AtomicUsize::new(0),
         });
         thread::spawn(move || {
             for listener in &listeners {
@@ -362,7 +364,8 @@ impl SignTransportServer {
                     match listener.socket.accept() {
                         Ok((stream, _addr)) => {
                             idle = false;
-                            shared.admit(PeerFd::new(stream, &listener.closer));
+                            let stream = PeerFd::new(stream, &listener.closer);
+                            shared.admit(stream, &listener.open_connections);
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(e) => warn!("sign transport accept error: {}", e),
@@ -393,11 +396,12 @@ fn bind_socket(path: &Path) -> Result<Listener, String> {
     let listener = UnixListener::bind(path).map_err(|e| format!("bind failed: {}", e))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("set socket permissions: {}", e))?;
-    let closer = Arc::default();
+    let closer = Closer::new(format!("the sign socket {}", path.display()));
     Ok(Listener {
         socket: PeerFd::new(listener, &closer),
         path: path.to_path_buf(),
         closer,
+        open_connections: Arc::default(),
     })
 }
 
@@ -442,29 +446,28 @@ struct Shared {
     /// Open connections by id (a leaf lock, `LockLevel::TransportConnection`).
     connections: Mutex<HashMap<u64, Arc<Connection>>>,
     next_connection: AtomicU64,
-    open_connections: AtomicUsize,
 }
 
 impl Shared {
-    fn admit(self: &Arc<Self>, stream: PeerFd<UnixStream>) {
+    /// `open` counts the connections of the listener that `stream` came from.
+    fn admit(self: &Arc<Self>, stream: PeerFd<UnixStream>, open: &Arc<AtomicUsize>) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_write_timeout(Some(self.options.write_timeout));
-        if descriptors_low()
-            || !try_increment(&self.open_connections, self.limiter.max_connections())
-        {
+        if descriptors_low() || !try_increment(open, self.limiter.max_connections()) {
             self.limiter.note_overflow(BusyScope::Connections);
             reject_connection(stream, "busy");
             return;
         }
         let shared = self.clone();
+        let counted = open.clone();
         let spawned = thread::Builder::new()
             .name("agent-sign-conn".to_string())
             .spawn(move || {
                 shared.serve_connection(stream);
-                decrement(&shared.open_connections);
+                decrement(&counted);
             });
         if let Err(e) = spawned {
-            decrement(&self.open_connections);
+            decrement(open);
             warn!("sign transport: failed to spawn a connection thread: {}", e);
         }
     }
@@ -976,6 +979,10 @@ impl Connection {
     /// Close the connection, first sending `error{code}` when given. Cancels every in-flight
     /// request; none of them writes a result afterwards.
     fn close(&self, code: Option<&str>) {
+        if code.is_none() {
+            // First: this ends a write that waits for the peer.
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
         let writing = lock_order::lock(&self.writing, LockLevel::TransportWrite);
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
