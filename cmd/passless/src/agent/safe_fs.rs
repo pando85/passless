@@ -919,6 +919,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// Nothing is moved up here, so nobody finds a directory that is not empty.
+    #[test]
+    fn two_threads_that_remove_the_same_files_do_not_fail() {
+        let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        for _ in 0..50 {
+            for branch in 0..200 {
+                fs::create_dir_all(path.join(format!("tree/{branch}/below"))).unwrap();
+            }
+            let remove = || Dir::open_path(&path).unwrap().remove_tree("tree");
+            std::thread::scope(|scope| {
+                let other = scope.spawn(remove);
+                remove().unwrap();
+                other.join().unwrap().unwrap();
+            });
+            assert!(!path.join("tree").exists());
+        }
+    }
+
     #[test]
     fn a_removal_that_takes_too_long_leaves_the_rest_for_another_one() {
         let tmp = tempfile::tempdir().unwrap();
