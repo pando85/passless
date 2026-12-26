@@ -4926,12 +4926,12 @@ mod tests {
     #[test]
     fn test_all_event_kinds_constructible() {
         let events = all_test_events();
-        assert_eq!(events.len(), 70);
+        assert_eq!(events.len(), 71);
         let mut kinds = HashSet::new();
         for event in &events {
             kinds.insert(event.kind_name().to_string());
         }
-        assert_eq!(kinds.len(), 70, "duplicate kind names detected");
+        assert_eq!(kinds.len(), 71, "duplicate kind names detected");
     }
 
     #[test]
