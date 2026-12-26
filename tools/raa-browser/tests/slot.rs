@@ -2020,9 +2020,9 @@ fn a_browser_gets_out_through_its_proxy_only() {
         (format!("tcp 10.7.0.2:{port}"), "NetworkUnreachable"),
         (format!("tcp [2001:db8::5]:{port}"), "NetworkUnreachable"),
         (format!("tcp 127.0.0.1:{port}"), "ConnectionRefused"),
-        (format!("tcp [::1]:{port}"), "AddrNotAvailable"),
+        (format!("tcp [::1]:{port}"), "ConnectionRefused"),
         (format!("udp 203.0.113.5:{port}"), "NetworkUnreachable"),
-        (format!("udp 203.0.113.5:{port}"), "NetworkUnreachable"),
+        (format!("udp 10.7.0.2:{port}"), "NetworkUnreachable"),
         (format!("udp6 [2001:db8::5]:{port}"), "NetworkUnreachable"),
         ("abstract outside".into(), "ConnectionRefused"),
     ] {

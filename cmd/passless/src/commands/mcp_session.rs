@@ -1390,6 +1390,7 @@ pub(super) fn run_server(
             .flatten()
             .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
         snapshots: None,
+        has_slot_proxy: false,
     };
     if slots {
         return super::mcp_slot::run(kind, command, &keeper, tools).map(Some);

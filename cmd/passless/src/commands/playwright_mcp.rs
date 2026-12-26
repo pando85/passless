@@ -71,6 +71,7 @@ pub(super) fn run_as_principal(
         )
         .map(|tool| Arc::new(tool) as Arc<dyn ScrapeTool>),
         snapshots: None,
+        has_slot_proxy: false,
     };
     let result = supervise_watching(
         child_command,

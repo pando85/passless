@@ -364,6 +364,7 @@ fn environment() -> Vec<(String, String)> {
 mod tests {
     use super::*;
 
+    use crate::agent::browser::tests::test_config;
     use crate::agent::slots::tests::daemon;
 
     use std::sync::mpsc::channel;
@@ -382,12 +383,10 @@ mod tests {
 
     #[test]
     fn the_only_way_to_the_network_is_the_slots_proxy() {
-        let config = BrowserConfig {
-            executable: "/usr/bin/chromium".into(),
-            ..BrowserConfig::default()
-        };
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
         let args = command_line(&config).unwrap();
-        assert_eq!(args[0], "/usr/bin/chromium");
+        assert_eq!(args[0], "/bin/true");
         for arg in proxy_args() {
             assert!(args.contains(&arg), "{args:?}");
         }

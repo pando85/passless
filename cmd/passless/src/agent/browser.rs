@@ -4965,7 +4965,7 @@ mod tests {
         Arc::new(MockClock::new())
     }
 
-    fn test_config(dir: &Path) -> BrowserConfig {
+    pub(super) fn test_config(dir: &Path) -> BrowserConfig {
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
         BrowserConfig {
