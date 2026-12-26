@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 906" role="img" aria-labelledby="title desc">
+  <title id="title">From a token to a profile</title>
+  <desc id="desc">raa-gateway asks up to seven questions about an access token, and the first match decides. Is its iss an issuer of an [[oidc]] table? If so, only this table counts from here. Is it signed with this issuer's key, in its lifetime, for an accepted audience, and with sole_audience for no other? A no to one of these two is 401: get a new token. If its sub is blocked, or it does not have all required_scopes, it is 403: this user or client has no access. If its sub is in [[oidc.users]], it gets the profile of this user. If not, and it has all claims of rule 1, it gets the shared profile of rule 1. Rule 2 and the others follow in the same way. If none matches, it is 403.</desc>
+  <!-- Made from token-profile.flow by tools/diagrams/build.py. Change that file, not this one. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #eef1f5; }
+    .t { font-size: 16.5px; font-weight: 600; }
+    .s { font-size: 14px; fill: #a3acb9; }
+    .l { font-size: 14.5px; }
+    .m { text-anchor: middle; }
+    .e { text-anchor: end; }
+    .head { font-size: 20px; font-weight: 700; fill: #12151a; }
+    .head-note { font-size: 14px; fill: #12151a; opacity: .75; text-anchor: end; }
+    .card { fill: #1b2028; stroke: #3a424e; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #8892a0; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .shell { fill: #12161c; stroke: #eef1f5; stroke-width: 2.5; }
+    .bar { fill: #eef1f5; }
+    .bar-icon { fill: none; stroke: #12151a; stroke-width: 2.2; stroke-linecap: round; }
+    .icon { fill: none; stroke: #eef1f5; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon .dot, .origin { stroke: none; fill: #eef1f5; }
+    .origin { fill: #8892a0; }
+    .life { fill: none; stroke: #3a424e; stroke-width: 2; }
+    .wire { fill: none; stroke: #8892a0; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .strong { stroke: #eef1f5; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #2a313c; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #143d26; } .yes-t { fill: #6fe09a; }
+    .no { fill: #4c1f1c; } .no-t { fill: #ff9c94; }
+  </style>
+  <rect class="shell" x="230" y="12" width="762" height="882" rx="18"/>
+  <path class="bar" d="M230 62v-32a18 18 0 0 1 18-18h726a18 18 0 0 1 18 18v32z"/>
+  <rect class="card" x="10" y="84" width="160" height="64" rx="12"/>
+  <text class="t m" x="90" y="121.5">Access token</text>
+  <g class="bar-icon" transform="translate(268 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
+  <text class="head" x="292" y="44">RAA container</text>
+  <rect class="card" x="254" y="84" width="360" height="64" rx="32"/>
+  <text class="t m" x="434" y="111">Issuer of an [[oidc]] table?</text>
+  <text class="s m" x="434" y="132">the iss of the token</text>
+  <rect class="card" x="254" y="194" width="360" height="112" rx="56"/>
+  <text class="t m" x="434" y="224">Genuine and for this server?</text>
+  <text class="s m" x="434" y="245">signed with this issuer's key,</text>
+  <text class="s m" x="434" y="266">in its lifetime, for an accepted audience,</text>
+  <text class="s m" x="434" y="287">with sole_audience: for no other</text>
+  <rect class="card" x="254" y="348" width="360" height="54" rx="27"/>
+  <text class="t m" x="434" y="380.5">Is its sub blocked?</text>
+  <rect class="card" x="254" y="444" width="360" height="54" rx="27"/>
+  <text class="t m" x="434" y="476.5">All required_scopes?</text>
+  <rect class="card" x="254" y="540" width="360" height="54" rx="27"/>
+  <text class="t m" x="434" y="572.5">Is its sub in [[oidc.users]]?</text>
+  <rect class="card" x="254" y="636" width="360" height="54" rx="27"/>
+  <text class="t m" x="434" y="668.5">Rule 1: has all its claims?</text>
+  <rect class="card" x="254" y="732" width="360" height="54" rx="27"/>
+  <text class="t m" x="434" y="764.5">Rule 2, and so on</text>
+  <rect class="card" x="712" y="84" width="256" height="222" rx="12"/>
+  <rect class="no" x="800" y="162" width="80" height="25" rx="12.5"/>
+  <text class="chip no-t" x="840" y="179.5">401</text>
+  <text class="s m" x="840" y="212">get a new token</text>
+  <rect class="card" x="712" y="348" width="256" height="150" rx="12"/>
+  <rect class="no" x="800" y="384" width="80" height="25" rx="12.5"/>
+  <text class="chip no-t" x="840" y="401.5">403</text>
+  <text class="s m" x="840" y="434">this user or client</text>
+  <text class="s m" x="840" y="454">has no access</text>
+  <rect class="card" x="712" y="532" width="256" height="70" rx="12"/>
+  <text class="t m" x="840" y="572.5">The profile of this user</text>
+  <rect class="card" x="712" y="628" width="256" height="70" rx="12"/>
+  <text class="t m" x="840" y="658">The shared profile</text>
+  <text class="s m" x="840" y="679">of rule 1</text>
+  <rect class="card" x="712" y="724" width="256" height="70" rx="12"/>
+  <text class="t m" x="840" y="754">The shared profile</text>
+  <text class="s m" x="840" y="775">of that rule</text>
+  <rect class="card" x="329" y="830" width="210" height="46" rx="12"/>
+  <rect class="no" x="345" y="840.5" width="60" height="25" rx="12.5"/>
+  <text class="chip no-t" x="375" y="858">403</text>
+  <text class="s" x="418" y="858">has no access</text>
+  <path class="wire" d="M178 116L246 116"/>
+  <path class="wire" d="M239 109l7 7 -7 7"/>
+  <path class="wire" d="M622 116L704 116"/>
+  <path class="wire" d="M697 109l7 7 -7 7"/>
+  <text class="s m" x="663" y="105">no</text>
+  <path class="wire" d="M434 156L434 186"/>
+  <path class="wire" d="M427 179l7 7 7 -7"/>
+  <text class="s" x="446" y="176">yes: only this table counts from here</text>
+  <path class="wire" d="M622 250L704 250"/>
+  <path class="wire" d="M697 243l7 7 -7 7"/>
+  <text class="s m" x="663" y="239">no</text>
+  <path class="wire" d="M434 314L434 340"/>
+  <path class="wire" d="M427 333l7 7 7 -7"/>
+  <text class="s" x="446" y="332">yes</text>
+  <path class="wire" d="M622 375L704 375"/>
+  <path class="wire" d="M697 368l7 7 -7 7"/>
+  <text class="s m" x="663" y="364">yes</text>
+  <path class="wire" d="M434 410L434 436"/>
+  <path class="wire" d="M427 429l7 7 7 -7"/>
+  <text class="s" x="446" y="428">no</text>
+  <path class="wire" d="M622 471L704 471"/>
+  <path class="wire" d="M697 464l7 7 -7 7"/>
+  <text class="s m" x="663" y="460">no</text>
+  <path class="wire" d="M434 506L434 532"/>
+  <path class="wire" d="M427 525l7 7 7 -7"/>
+  <text class="s" x="446" y="524">yes</text>
+  <path class="wire" d="M622 567L704 567"/>
+  <path class="wire" d="M697 560l7 7 -7 7"/>
+  <text class="s m" x="663" y="556">yes</text>
+  <path class="wire" d="M434 602L434 628"/>
+  <path class="wire" d="M427 621l7 7 7 -7"/>
+  <text class="s" x="446" y="620">no</text>
+  <path class="wire" d="M622 663L704 663"/>
+  <path class="wire" d="M697 656l7 7 -7 7"/>
+  <text class="s m" x="663" y="652">yes</text>
+  <path class="wire" d="M434 698L434 724"/>
+  <path class="wire" d="M427 717l7 7 7 -7"/>
+  <text class="s" x="446" y="716">no</text>
+  <path class="wire" d="M622 759L704 759"/>
+  <path class="wire" d="M697 752l7 7 -7 7"/>
+  <text class="s m" x="663" y="748">yes</text>
+  <path class="wire" d="M434 794L434 822"/>
+  <path class="wire" d="M427 815l7 7 7 -7"/>
+  <text class="s" x="446" y="813">none matches</text>
+</svg>

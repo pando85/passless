@@ -58,5 +58,8 @@ legend 14 384 "optional"
 - `card` is a part, `optional` a dashed one, `question` a decision, `shell` the box with the black header, `group` a plain one.
 - An arrow goes from one side of a card to another, `+20` or `-20` away from the middle. `->` is plain, `-->` optional, `==>`
   thick, `<->` and `<-->` go both ways.
+- For cards with more than a title and a line below it: `title x y text`, `text x y text` (`middle` at the end centres them),
+  `icon name x y`, `dots x y width` for a dotted line, `yes`, `ask` or `no x y width text` for a coloured label, and
+  `tick x y text`.
 - `turn=391` is where an arrow bends. `label=left` (or `right`, `above`, `below`), `dx=`, `dy=` and `on=` (the part of the
   arrow, from 0) move its label.

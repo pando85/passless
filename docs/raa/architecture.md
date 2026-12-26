@@ -108,24 +108,12 @@ Setting it up, the refusals, and what happens when the provider is down: [OIDC](
 raa-gateway decides again for every request which profile a token stands for. **The first match decides**, from the top of the
 diagram to the bottom. The first two steps say whether the token is genuine and for this server, the others who it is.
 
-```mermaid
-flowchart TD
-    T([access token]) --> I{"its iss is an issuer of an [[oidc]] table?"}
-    I -- no --> R401["401: get a new token"]
-    I -- "yes: only this table counts from here" --> V{"signed with this issuer's key,<br/>in its lifetime, for an accepted audience?<br/>with sole_audience: for no other"}
-    V -- no --> R401
-    V -- yes --> B{"sub is blocked?"}
-    B -- yes --> R403["403: this user or client has no access"]
-    B -- no --> S{"has all required_scopes?"}
-    S -- no --> R403
-    S -- yes --> U{"sub is in [[oidc.users]]?"}
-    U -- yes --> P1(["the profile of this user"])
-    U -- no --> C1{"rule 1: has all its claims?"}
-    C1 -- yes --> P2(["the shared profile of rule 1"])
-    C1 -- no --> C2{"rule 2, and so on"}
-    C2 -- yes --> P3(["the shared profile of that rule"])
-    C2 -- "none matches" --> R403
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/token-profile-dark.svg">
+    <img src="images/token-profile-light.svg" alt="raa-gateway asks questions about an access token, one after the other. If its issuer is not that of an oidc table, or it is not signed with this issuer's key, in its lifetime and for an accepted audience, the answer is 401: get a new token. If its sub is blocked, or a required scope is missing, it is 403: no access. If the sub is in oidc.users, the token gets the profile of this user. Otherwise the first rule whose claims it all has decides, and it gets the shared profile of that rule. If no rule matches, it is 403." width="860">
+  </picture>
+</p>
 
 - **Nobody gets in by omission.** A token that no user entry and no rule matches is refused, and so is one whose claim is missing
   or neither text nor a list of texts.

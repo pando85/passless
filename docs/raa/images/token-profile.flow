@@ -1,0 +1,50 @@
+title: From a token to a profile
+desc: raa-gateway asks up to seven questions about an access token, and the first match decides. Is its iss an issuer of
+desc: an [[oidc]] table? If so, only this table counts from here. Is it signed with this issuer's key, in its lifetime, for
+desc: an accepted audience, and with sole_audience for no other? A no to one of these two is 401: get a new token. If its sub is
+desc: blocked, or it does not have all required_scopes, it is 403: this user or client has no access. If its sub is in
+desc: [[oidc.users]], it gets the profile of this user. If not, and it has all claims of rule 1, it gets the shared profile
+desc: of rule 1. Rule 2 and the others follow in the same way. If none matches, it is 403.
+
+height 906
+
+card token 10 84 160 64 - "Access token"
+
+shell gw 230 12 762 882 "RAA container"
+question issuer 254 84 360 64 - "Issuer of an [[oidc]] table?" "the iss of the token"
+question genuine 254 194 360 112 - "Genuine and for this server?" "signed with this issuer's key,|in its lifetime, for an accepted audience,|with sole_audience: for no other"
+question blocked 254 348 360 54 - "Is its sub blocked?"
+question scopes 254 444 360 54 - "All required_scopes?"
+question user 254 540 360 54 - "Is its sub in [[oidc.users]]?"
+question first 254 636 360 54 - "Rule 1: has all its claims?"
+question others 254 732 360 54 - "Rule 2, and so on"
+
+card renew 712 84 256 222 - ""
+no 800 162 80 "401"
+text 840 212 "get a new token" middle
+card refused 712 348 256 150 - ""
+no 800 384 80 "403"
+text 840 434 "this user or client" middle
+text 840 454 "has no access" middle
+card own 712 532 256 70 - "The profile of this user"
+card shared 712 628 256 70 - "The shared profile" "of rule 1"
+card other 712 724 256 70 - "The shared profile" "of that rule"
+card none 329 830 210 46 - ""
+no 345 840.5 60 "403"
+text 418 858 "has no access"
+
+arrow token.right -> issuer.left
+arrow issuer.right -> renew.left-79 "no"
+arrow issuer.bottom -> genuine.top "yes: only this table counts from here"
+arrow genuine.right -> renew.left+55 "no"
+arrow genuine.bottom -> blocked.top "yes"
+arrow blocked.right -> refused.left-48 "yes"
+arrow blocked.bottom -> scopes.top "no"
+arrow scopes.right -> refused.left+48 "no"
+arrow scopes.bottom -> user.top "yes"
+arrow user.right -> own.left "yes"
+arrow user.bottom -> first.top "no"
+arrow first.right -> shared.left "yes"
+arrow first.bottom -> others.top "no"
+arrow others.right -> other.left "yes"
+arrow others.bottom -> none.top "none matches"

@@ -1,0 +1,39 @@
+title: How AI agents use Passless on a server
+desc: AI agents connect over MCP, through an MCP gateway or an HTTPS proxy, to one container. Its gateway checks who
+desc: is calling and gives each session a new browser. When a site asks for a passkey, the rules allow or deny it, and
+desc: Passless signs. Optional parts: an identity provider, Vault as the encrypted store, and your computer, which
+desc: sends copies of your passkeys.
+
+height 436
+
+card agents 4 76 160 72 agent "AI agents"
+card front 218 76 168 72 - "MCP gateway" "or HTTPS proxy"
+optional idp 218 190 168 72 - "Identity provider" "OpenID Connect"
+optional computer 4 318 208 72 computer "Your computer" "with Passless"
+
+shell server 434 12 364 412 "Passless server" "one container"
+card gw 454 80 324 66 gateway "Gateway" "checks who is calling, each time"
+card browser 454 193 324 66 browser "Browser" "a new one for each session"
+card rules 454 306 324 98 - ""
+icon key 485 355
+title 512 333 "Rules and passkeys"
+yes 512 345 64 "allow"
+no 584 345 64 "deny"
+text 658 362 "for each site"
+text 512 391 "keys never go to the agent"
+
+card site 862 164 132 124 - ""
+icon site 928 195
+title 928 237 "Website" middle
+tick 885 267 "Signed in"
+optional vault 862 318 132 72 - "Vault" "encrypted store"
+
+arrow agents.right -> front.left "MCP" dx=-1 dy=-3
+arrow front.right -> server.left-106
+arrow agents.bottom --> idp.left "log in"
+arrow computer.right --> server.left+136 "copies of your passkeys"
+arrow gw.bottom-133 -> browser.top-133 "browser tools: open, click, read" dx=17
+arrow browser.bottom-133 <-> rules.top-133 "a site asks for a passkey" dx=17
+arrow server.right+8 -> site.left
+arrow server.right+136 <--> vault.left
+legend 14 418 "optional"

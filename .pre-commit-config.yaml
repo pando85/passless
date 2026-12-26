@@ -16,10 +16,10 @@ repos:
     hooks:
       - id: diagrams
         name: pictures match their sources
-        description: Fails if a picture in docs/ was not drawn again with "make diagrams"
+        description: Fails if a picture in docs/ or assets/ was not drawn again with "make diagrams"
         entry: python3 tools/diagrams/build.py --check
         language: system
-        files: ^(docs/.*\.(seq|flow|svg)|tools/diagrams/build\.py)$
+        files: ^((docs|assets)/.*\.(seq|flow|svg)|tools/diagrams/build\.py)$
         pass_filenames: false
 
   - repo: https://github.com/adrienverge/yamllint

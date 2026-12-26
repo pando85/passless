@@ -1,101 +1,101 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 436" role="img" aria-labelledby="title desc">
   <title id="title">How AI agents use Passless on a server</title>
   <desc id="desc">AI agents connect over MCP, through an MCP gateway or an HTTPS proxy, to one container. Its gateway checks who is calling and gives each session a new browser. When a site asks for a passkey, the rules allow or deny it, and Passless signs. Optional parts: an identity provider, Vault as the encrypted store, and your computer, which sends copies of your passkeys.</desc>
-  <!-- remote-agents-light.svg and remote-agents-dark.svg differ only in this style block. -->
+  <!-- Made from remote-agents.flow by tools/diagrams/build.py. Change that file, not this one. -->
   <style>
     text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #16181d; }
     .t { font-size: 16.5px; font-weight: 600; }
     .s { font-size: 14px; fill: #59616e; }
+    .l { font-size: 14.5px; }
     .m { text-anchor: middle; }
+    .e { text-anchor: end; }
     .head { font-size: 20px; font-weight: 700; fill: #ffffff; }
+    .head-note { font-size: 14px; fill: #ffffff; opacity: .75; text-anchor: end; }
     .card { fill: #ffffff; stroke: #cfd4dc; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #7b8494; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #cfd4dc; stroke-width: 2; }
     .shell { fill: #f5f6f8; stroke: #16181d; stroke-width: 2.5; }
     .bar { fill: #16181d; }
     .bar-icon { fill: none; stroke: #ffffff; stroke-width: 2.2; stroke-linecap: round; }
     .icon { fill: none; stroke: #16181d; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-    .dot { fill: #16181d; }
+    .icon .dot, .origin { stroke: none; fill: #16181d; }
+    .origin { fill: #7b8494; }
+    .life { fill: none; stroke: #cfd4dc; stroke-width: 2; }
     .wire { fill: none; stroke: #7b8494; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-    .yes { fill: #d9f5e3; } .yes-t { fill: #13703a; } .yes-i { fill: none; stroke: #13703a; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
-    .ask { fill: #ffebc2; } .ask-t { fill: #8a5200; }
-    .no { fill: #fde0dd; } .no-t { fill: #b3261e; }
-    .pill { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .strong { stroke: #16181d; stroke-width: 3.5; }
     .dash { stroke-dasharray: 5 6; }
-    .opt { fill: none; stroke: #7b8494; stroke-width: 1.5; stroke-dasharray: 5 5; }
-    .note { font-size: 14px; fill: #ffffff; opacity: .75; text-anchor: end; }
+    .note { fill: #e6e9ee; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #d9f5e3; } .yes-t { fill: #13703a; }
+    .no { fill: #fde0dd; } .no-t { fill: #b3261e; }
+    .tick { fill: none; stroke: #13703a; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
   </style>
-
-  <!-- AI agents -->
-  <rect class="card" x="10" y="76" width="150" height="72" rx="12"/>
-  <g class="icon"><rect x="26" y="104" width="28" height="21" rx="6"/><path d="M40 104v-7M22 112v5M58 112v5"/></g>
-  <g class="dot"><circle cx="40" cy="95" r="2.6"/><circle cx="34.5" cy="114.5" r="2.3"/><circle cx="45.5" cy="114.5" r="2.3"/></g>
-  <text class="t" x="69" y="118">AI agents</text>
-
-  <!-- What terminates HTTPS -->
-  <rect class="card" x="222" y="76" width="162" height="72" rx="12"/>
-  <text class="t m" x="303" y="107">MCP gateway</text>
-  <text class="s m" x="303" y="129">or HTTPS proxy</text>
-
-  <!-- Identity provider -->
-  <rect class="opt" x="222" y="190" width="162" height="72" rx="12"/>
-  <text class="t m" x="303" y="221">Identity provider</text>
-  <text class="s m" x="303" y="243">OpenID Connect</text>
-
-  <!-- Your computer -->
-  <rect class="opt" x="10" y="318" width="204" height="72" rx="12"/>
-  <g class="icon"><rect x="27" y="338" width="30" height="21" rx="3"/><path d="M22 368h40"/></g>
-  <text class="t" x="74" y="349">Your computer</text>
-  <text class="s" x="74" y="370">with Passless</text>
-
-  <!-- Remote agent access -->
-  <rect class="shell" x="434" y="12" width="350" height="412" rx="18"/>
-  <path class="bar" d="M434 62V30a18 18 0 0 1 18-18h314a18 18 0 0 1 18 18v32z"/>
-  <g class="bar-icon"><path d="M461 43v-5a11 11 0 0 1 22 0v4"/><path d="M466 48v-10a6 6 0 0 1 12 0v7"/><path d="M472 38v12"/></g>
+  <rect class="shell" x="434" y="12" width="364" height="412" rx="18"/>
+  <path class="bar" d="M434 62v-32a18 18 0 0 1 18-18h328a18 18 0 0 1 18 18v32z"/>
+  <rect class="card" x="4" y="76" width="160" height="72" rx="12"/>
+  <g class="icon" transform="translate(38 112)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t" x="68" y="117.5">AI agents</text>
+  <rect class="card" x="218" y="76" width="168" height="72" rx="12"/>
+  <text class="t m" x="302" y="107">MCP gateway</text>
+  <text class="s m" x="302" y="128">or HTTPS proxy</text>
+  <rect class="opt" x="218" y="190" width="168" height="72" rx="12"/>
+  <text class="t m" x="302" y="221">Identity provider</text>
+  <text class="s m" x="302" y="242">OpenID Connect</text>
+  <rect class="opt" x="4" y="318" width="208" height="72" rx="12"/>
+  <g class="icon" transform="translate(38 354)"><rect x="-15" y="-14" width="30" height="21" rx="3"/><path d="M-20 14h40"/></g>
+  <text class="t" x="68" y="349">Your computer</text>
+  <text class="s" x="68" y="370">with Passless</text>
+  <g class="bar-icon" transform="translate(472 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
   <text class="head" x="496" y="44">Passless server</text>
-  <text class="note" x="766" y="43">one container</text>
-
-  <rect class="card" x="454" y="80" width="310" height="66" rx="12"/>
-  <g class="icon"><path d="M483 98l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM477 113l4.5 4.5 8-8.5"/></g>
-  <text class="t" x="512" y="108">Gateway</text>
-  <text class="s" x="512" y="130">checks who is calling, each time</text>
-
-  <rect class="card" x="454" y="193" width="310" height="66" rx="12"/>
-  <g class="icon"><rect x="467" y="213" width="32" height="26" rx="4"/><path d="M467 221h32"/></g>
-  <text class="t" x="512" y="221">Browser</text>
-  <text class="s" x="512" y="243">a new one for each session</text>
-
-  <rect class="card" x="454" y="306" width="310" height="98" rx="12"/>
-  <g class="icon"><circle cx="474" cy="355" r="7"/><path d="M481 355h18M493 355v7M499 355v5"/></g>
+  <text class="head-note" x="780" y="43">one container</text>
+  <rect class="card" x="454" y="80" width="324" height="66" rx="12"/>
+  <g class="icon" transform="translate(488 113)"><path d="M0-17l13 5v10c0 9-6 14-13 17-7-3-13-8-13-17v-10zM-6-2l4.5 4.5 8-8.5"/></g>
+  <text class="t" x="518" y="108">Gateway</text>
+  <text class="s" x="518" y="129">checks who is calling, each time</text>
+  <rect class="card" x="454" y="193" width="324" height="66" rx="12"/>
+  <g class="icon" transform="translate(488 226)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-16-5h32"/></g>
+  <text class="t" x="518" y="221">Browser</text>
+  <text class="s" x="518" y="242">a new one for each session</text>
+  <rect class="card" x="454" y="306" width="324" height="98" rx="12"/>
+  <g class="icon" transform="translate(485 355)"><circle cx="-11" cy="0" r="7"/><path d="M-4 0h20M9 0v7M16 0v5"/></g>
   <text class="t" x="512" y="333">Rules and passkeys</text>
-  <rect class="yes" x="512" y="345" width="64" height="24" rx="12"/><text class="pill yes-t" x="544" y="362">allow</text>
-  <rect class="no" x="584" y="345" width="64" height="24" rx="12"/><text class="pill no-t" x="616" y="362">deny</text>
+  <rect class="yes" x="512" y="345" width="64" height="25" rx="12.5"/>
+  <text class="chip yes-t" x="544" y="362.5">allow</text>
+  <rect class="no" x="584" y="345" width="64" height="25" rx="12.5"/>
+  <text class="chip no-t" x="616" y="362.5">deny</text>
   <text class="s" x="658" y="362">for each site</text>
   <text class="s" x="512" y="391">keys never go to the agent</text>
-
-  <!-- Website -->
-  <rect class="card" x="854" y="164" width="136" height="124" rx="12"/>
-  <g class="icon"><circle cx="922" cy="195" r="15"/><path d="M907 195h30M922 180c-9 9-9 21 0 30M922 180c9 9 9 21 0 30"/></g>
-  <text class="t m" x="922" y="237">Website</text>
-  <path class="yes-i" d="M880 262l4.5 4.5 8-9"/>
-  <text class="pill yes-t" x="931" y="267">Signed in</text>
-
-  <!-- Vault -->
-  <rect class="opt" x="854" y="318" width="136" height="72" rx="12"/>
-  <text class="t m" x="922" y="349">Vault</text>
-  <text class="s m" x="922" y="371">encrypted store</text>
-
-  <!-- Arrows -->
-  <path class="wire" d="M168 112h46M207 105l7 7-7 7"/>
-  <text class="s m" x="191" y="96">MCP</text>
-  <path class="wire" d="M392 112h32M417 105l7 7-7 7"/>
-  <path class="wire dash" d="M85 156v58a12 12 0 0 0 12 12h117"/><path class="wire" d="M207 219l7 7-7 7"/>
-  <text class="s m" x="152" y="216">log in</text>
-  <path class="wire dash" d="M222 354h202"/><path class="wire" d="M417 347l7 7-7 7"/>
-  <text class="s m" x="323" y="342">copies of your passkeys</text>
-  <path class="wire" d="M483 152v35M476 180l7 7 7-7"/>
-  <text class="s" x="512" y="175">browser tools: open, click, read</text>
-  <path class="wire" d="M483 265v35M476 272l7-7 7 7M476 293l7 7 7-7"/>
-  <text class="s" x="512" y="288">a site asks for a passkey</text>
-  <path class="wire" d="M793 226h51M837 219l7 7-7 7"/>
-  <path class="wire dash" d="M793 354h51"/><path class="wire" d="M800 347l-7 7 7 7M837 347l7 7-7 7"/>
-  <path class="wire dash" d="M14 418h34"/><text class="s" x="58" y="423">optional</text>
+  <rect class="card" x="862" y="164" width="132" height="124" rx="12"/>
+  <g class="icon" transform="translate(928 195)"><circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/></g>
+  <text class="t m" x="928" y="237">Website</text>
+  <path class="tick" d="M885 262l4.5 4.5 8-9"/>
+  <text class="chip yes-t" x="936" y="267">Signed in</text>
+  <rect class="opt" x="862" y="318" width="132" height="72" rx="12"/>
+  <text class="t m" x="928" y="349">Vault</text>
+  <text class="s m" x="928" y="370">encrypted store</text>
+  <path class="wire" d="M172 112L210 112"/>
+  <path class="wire" d="M203 105l7 7 -7 7"/>
+  <text class="s m" x="190" y="98">MCP</text>
+  <path class="wire" d="M394 112L426 112"/>
+  <path class="wire" d="M419 105l7 7 -7 7"/>
+  <path class="wire dash" d="M84 156L84 214Q84 226 96 226L210 226"/>
+  <path class="wire" d="M203 219l7 7 -7 7"/>
+  <text class="s m" x="147" y="215">log in</text>
+  <path class="wire dash" d="M220 354L426 354"/>
+  <path class="wire" d="M419 347l7 7 -7 7"/>
+  <text class="s m" x="323" y="343">copies of your passkeys</text>
+  <path class="wire" d="M483 154L483 185"/>
+  <path class="wire" d="M476 178l7 7 7 -7"/>
+  <text class="s" x="512" y="174.5">browser tools: open, click, read</text>
+  <path class="wire" d="M483 267L483 298"/>
+  <path class="wire" d="M476 291l7 7 7 -7"/>
+  <path class="wire" d="M476 274l7 -7 7 7"/>
+  <text class="s" x="512" y="287.5">a site asks for a passkey</text>
+  <path class="wire" d="M806 226L854 226"/>
+  <path class="wire" d="M847 219l7 7 -7 7"/>
+  <path class="wire dash" d="M806 354L854 354"/>
+  <path class="wire" d="M847 347l7 7 -7 7"/>
+  <path class="wire" d="M813 347l-7 7 7 7"/>
+  <path class="wire dash" d="M14 418h34"/>
+  <text class="s" x="58" y="423">optional</text>
 </svg>
