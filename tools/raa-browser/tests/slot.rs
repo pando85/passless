@@ -1854,6 +1854,9 @@ fn each_browser_has_a_proxy_of_its_own_as_long_as_it_runs() {
         let [proxy] = proxies(&container)[..] else {
             panic!("{:?}", proxies(&container));
         };
+        // The filter comes last of what it gives up.
+        let status = fs::read_to_string(format!("/proc/{proxy}/status")).unwrap();
+        assert!(status.contains("Seccomp:\t2\n"), "{status}");
         (browser, proxy)
     };
 

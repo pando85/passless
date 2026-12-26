@@ -7,7 +7,8 @@
 //! - **It resolves names itself and connects to an address that it checked**, so a name that changes its address
 //!   in between gets nowhere. If one address of a name is refused, the name is. No answer means no connection.
 //! - **It is hostile input all the way**: whoever took over the browser talks to it. It has a user, PID and IPC
-//!   namespace of its own, a seccomp filter without programs and Unix sockets, and nothing of the daemon.
+//!   namespace of its own, a seccomp filter without programs and Unix sockets, no files of the session, and
+//!   nothing of the daemon.
 //! - **It never says where a browser went.** Its log has numbers and the kind of an error.
 //!
 //! [`PROXY_PORT`]: passless_core::slot::PROXY_PORT
@@ -17,6 +18,7 @@ mod socks;
 #[cfg(test)]
 mod tests;
 
+use crate::landlock;
 use crate::sandbox::{self, Report};
 use crate::seccomp::{self, Filter};
 
@@ -43,6 +45,9 @@ use tokio::time::{Instant, sleep, timeout};
 pub const PROXY: &str = "proxy";
 /// Where this process finds the socket that listens in the browser's network.
 pub const LISTENER: RawFd = 3;
+
+/// What the system's resolver reads: its settings, and libraries.
+const RESOLVER_FILES: [&str; 4] = ["/etc", "/usr", "/lib", "/lib64"];
 
 /// How many addresses of a name are tried.
 const MAX_ADDRESSES: usize = 8;
@@ -128,10 +133,17 @@ fn start(channel: BorrowedFd) -> Result<Option<Ready>, String> {
     }
 }
 
-fn prepare(rules: AddressRules) -> Result<Ready, String> {
+/// Give up what a proxy does not need, for good: whoever took over the browser talks to it.
+fn confine() -> Result<(), String> {
     sandbox::protect()?;
-    seccomp::install(Filter::Proxy)
-        .map_err(|e| format!("cannot install the seccomp filter: {e}"))?;
+    // The files of the session, with its cookies, are not among them.
+    landlock::read_only_below(&RESOLVER_FILES)
+        .map_err(|e| format!("cannot give up the files of the slot: {e}"))?;
+    seccomp::install(Filter::Proxy).map_err(|e| format!("cannot install the seccomp filter: {e}"))
+}
+
+fn prepare(rules: AddressRules) -> Result<Ready, String> {
+    confine()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(LIMITS.lookups)

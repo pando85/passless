@@ -324,6 +324,9 @@ flowchart TB
 - **IPv4 addresses inside IPv6 ones** (mapped, NAT64, 6to4) count as what they are inside.
 - **The proxy has a user, PID and IPC namespace of its own**, and a stricter filter: it starts no program and has no Unix sockets. The
   browser cannot look into it or stop it. It is one process for each browser, and ends with it.
+- **The proxy cannot open the files of its session**, such as cookies: with the kernel's Landlock it gives up all but `/etc` and the
+  system's libraries. A kernel without Landlock (older than 5.13, or without `landlock` in its `lsm` list) works too, and the
+  launcher then logs a warning at its start. A proxy that was taken over could read those files there.
 - **It logs no site.** At most once a minute it writes how many connections it refused and how often DNS did not answer.
 - **What it does not do**: it does not limit what is sent to public addresses, and it cannot tell sites of `allow_private` apart by
   user.
@@ -555,6 +558,7 @@ The launcher tries out what a session needs before it connects, and says in the 
 | `... is used by another slot` | Two slots share a volume: give each its own |
 | `WARNING: the container may swap` | It connects all the same. Turn swap off, see [above](#what-a-browser-can-fill-up) |
 | `/ can be written to` | Make the root of the container read-only |
+| `WARNING: there is no Landlock here` | It connects all the same. Use a kernel that has it, see [above](#the-network) |
 | `/data can be written to`, or another path | Mount nothing there that the slot's user can write to. The image declares a volume at `/data`, so a container has one even with a read-only root: mount an empty one over it, read-only (`--tmpfs /data:ro,size=4k`, or an `emptyDir` with `readOnly: true`) |
 | `the container has no memory limit` | Set one that covers the volumes and the browser |
 | `cannot read the memory limit` | The host needs control groups of version 2 |

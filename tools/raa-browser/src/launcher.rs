@@ -8,6 +8,7 @@
 //! launcher reaps its children, so a PID stays that of the same process until then.
 
 use crate::container::{self, Limits};
+use crate::landlock;
 use crate::processes::{self, Ended};
 use crate::proxy;
 use crate::sandbox::{self, Report, part_name};
@@ -91,6 +92,12 @@ pub fn run(socket: &Path) -> Result<(), String> {
         log(
             "WARNING: the container may swap, so what a session has in memory can get to the disk of the \
              host: turn swap off, on the host or for this container",
+        );
+    }
+    if !landlock::is_available() {
+        log(
+            "WARNING: there is no Landlock here, so the browser's proxy could read the files of its session if \
+             somebody took it over: use a kernel that has it (5.13 or newer, with `landlock` in `lsm`)",
         );
     }
     if slot.volumes.total() >= limits.memory {

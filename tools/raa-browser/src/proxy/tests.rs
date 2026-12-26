@@ -533,3 +533,27 @@ fn the_system_resolver_and_its_own_addresses() {
             .contains(&ip("127.0.0.1"))
     );
 }
+
+/// Landlock and the filter hold for the thread that takes them on.
+#[test]
+fn the_proxy_reads_what_the_resolver_needs_and_no_file_of_the_session() {
+    assert!(landlock::is_available(), "this kernel has no Landlock");
+    let dir = tempfile::tempdir().unwrap();
+    let cookies = dir.path().join("cookies");
+    std::fs::write(&cookies, "secret").unwrap();
+    let confined = std::thread::spawn(move || {
+        confine().unwrap();
+        std::fs::read("/etc/passwd").unwrap();
+        assert_eq!(Container.look_up("127.0.0.1").unwrap().len(), 1);
+        let refused = |result: io::Result<()>| {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        };
+        refused(std::fs::read(&cookies).map(drop));
+        refused(std::fs::write(&cookies, "x"));
+        refused(std::fs::read_dir(cookies.parent().unwrap()).map(drop));
+        refused(std::fs::remove_file(&cookies));
+        refused(std::fs::write(cookies.with_file_name("new"), "x"));
+        refused(std::fs::read("/proc/self/environ").map(drop));
+    });
+    confined.join().unwrap();
+}
