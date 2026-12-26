@@ -1394,28 +1394,35 @@ fn kill_verified_process_group(pid: i32) {
     }
 }
 
+/// The daemon's and the child's end of the socket for the capability. The child can only read: a
+/// descriptor that it sent would be closed with the daemon's end, which then may have to wait
+/// ([`super::peer_fd`]).
+fn control_sockets() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+    // SAFETY: the array has room for both descriptors, which are new and owned by nothing else.
+    let (ours, childs) = unsafe {
+        if libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+    };
+    // SAFETY: a plain system call on a descriptor that is open.
+    if unsafe { libc::shutdown(ours.as_raw_fd(), libc::SHUT_RD) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((ours, childs))
+}
+
 pub fn spawn_principal(config: SpawnConfig) -> Result<PrincipalSession, LauncherError> {
     let setup = config.hardening();
     setup.validate()?;
 
-    let mut fds = [0 as RawFd; 2];
-    let ret = unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-            0,
-            fds.as_mut_ptr(),
-        )
-    };
-    if ret < 0 {
-        return Err(LauncherError::SpawnFailed {
-            detail: format!("socketpair failed: {}", io::Error::last_os_error()),
-        });
-    }
-    let parent_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let (parent_fd, child_end) = control_sockets().map_err(|e| LauncherError::SpawnFailed {
+        detail: format!("cannot create the control socket: {e}"),
+    })?;
     // The child has its own copy (`pre_exec`). This one is kept until the capability is sent, so
     // that a command that ends at once does not fail its launch, and is then closed.
-    let child_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     let child_fd = child_end.as_raw_fd();
 
     let capability = SessionCapability::generate();
@@ -1704,10 +1711,12 @@ pub fn verify_process_ancestry(
 mod tests {
     use super::*;
 
+    use std::os::fd::AsFd;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
 
     use crate::agent::browser::{ChildState, child_state};
+    use crate::agent::peer_fd::tests::{lingering, send_with};
 
     fn make_identity(uid: u32, gid: u32, pid: i32, start_time: u64, cgroup: &str) -> PeerIdentity {
         PeerIdentity::new(
@@ -3211,5 +3220,25 @@ mod tests {
         let (child, took) = held_up(slow);
         assert!(child.unwrap().wait().unwrap().success());
         assert!(took >= Duration::from_millis(1800));
+    }
+
+    #[test]
+    fn a_program_cannot_send_the_daemon_a_descriptor_over_its_control_socket() {
+        let (ours, childs) = control_sockets().unwrap();
+        let (stuck, _deaf) = lingering();
+        let sent = send_with(&childs, &[1], stuck.as_fd(), 0);
+        drop(stuck);
+        let (done, closed) = std::sync::mpsc::channel();
+        let capability = SessionCapability::generate();
+        send_capability(ours.as_raw_fd(), &capability).unwrap();
+        std::thread::spawn(move || {
+            drop(ours);
+            let _ = done.send(());
+        });
+        closed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the close waits");
+        assert_eq!(sent.unwrap_err().raw_os_error(), Some(libc::EPIPE));
+        assert!(recv_capability(childs.as_raw_fd()).is_ok());
     }
 }
