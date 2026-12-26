@@ -168,7 +168,7 @@ docker compose up -d
   keep them, copy `/data/agent-audit` first, or leave `audit_max_mib` out of your `config.toml`. The first start then takes
   longer, and 0.36.0 does not start with a log that was shortened:
   [going back](../agents/audit.md#deleting-old-records).
-- **From 0.37.0 or older, with your own `config.toml`:** add `[agents.quota]` with `audit_mib_per_day = 8`, so that no user
+- **From 0.37.1 or older, with your own `config.toml`:** add `[agents.quota]` with `audit_mib_per_day = 8`, so that no user
   can [push out the audit records of the others](../agents/audit.md#a-quota-for-each-user). In your own `gateway.toml`, the key
   `audit_mib_per_day = 8` above the first `[table]` does [the same for requests](security.md#the-audit-trail).
 - Live MCP sessions end on restart. A client's next request on its old session gets 404, and it

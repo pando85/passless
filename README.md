@@ -160,6 +160,9 @@ The [agent quick start](docs/agents/quick-start.md) has the whole setup, also fo
   [revoke it](docs/agents/rules.md#granted-rules). For a new passkey you can be asked each time.
 - **Accounts:** you can limit an agent to [some of your passkeys](docs/agents/same-user.md#credential-scope).
 - **Limits:** a session has a maximum time (`max_session_ttl`) and a maximum number of sign-ins (`max_operations`).
+- **Results for the agent, off by default:** with `--with-site-tools`, `passless_list_sites` tells the agent
+  [where it may sign in](docs/agents/browser-tools.md#where-the-agent-may-sign-in), and `passless_sign_in` opens a site and
+  says [what became of the sign-in](docs/agents/browser-tools.md#signing-in-with-a-result). On a server both are on.
 - **Extra tools with Playwright MCP, off by default:** `passless_request_access` asks you
   [before the agent opens a site](docs/agents/browser-tools.md#asking-before-navigating), `passless_list_accounts` shows which
   accounts it may choose, and `passless_scrape` [reads signed-in pages](docs/agents/browser-tools.md#reading-signed-in-pages) through Firecrawl.

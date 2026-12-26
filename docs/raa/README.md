@@ -29,8 +29,10 @@ browser](architecture.md#how-an-agent-names-its-browser), and [TLS inside the cl
    For operators: [setting it up at the server](sync-server.md).
 7. [Reading signed-in pages with Firecrawl](firecrawl.md) (optional): page text behind a login, without
    showing the agent the session.
-8. [Metrics](metrics.md) (optional): sessions, refusals and durations for Prometheus.
+8. [Metrics](metrics.md) (optional): sessions, refusals and durations for Prometheus, with
+   [alerts and a dashboard](metrics.md#alerts-and-a-dashboard).
 9. [Kubernetes](../../charts/passless-raa/README.md): the Helm chart, instead of compose.
+   [Changed rules and blocked users](../../charts/passless-raa/README.md#changing-the-rules) replace no pod.
 10. [High availability](high-availability.md) (optional): several pods in Kubernetes, and updates that cut no session.
 
 Reference: [the image](../../contrib/raa/README.md) (build, `docker run` flags, variables, smoke

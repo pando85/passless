@@ -106,6 +106,16 @@ tell your users:
 - **The audit schema goes to version 13.** The new kind `browser_lease.relay` says that an MCP server gets a
   pipe-mode browser. A reader that rejects unknown record kinds must accept it. See [Audit](audit.md#other-records).
 
+## Upgrading to reloads and quotas for each profile
+
+- **A reload ends only what it changes.** The sessions of profiles whose effective policy stays the same go on
+  ([Policy reload](configuration.md#policy-reload)).
+- **A profile that is missing in a reloaded file loses its access at once,** and stays disabled until a restart. Before, the
+  daemon refused such a file.
+- **`agent-admin profile disable` also stops the [sync](../raa/sync-server.md) into the profile,** until `profile enable` or a restart.
+- **The audit schema goes to version 14.** The new kind `quota.reached` says that a user has used up
+  [their quota](audit.md#a-quota-for-each-user). A reader that rejects unknown record kinds must accept it.
+
 ## Upgrading to the pipe-mode relay
 
 - **Profiles in pipe mode now work with the MCP servers.** Pipe is the default of `browser_cdp_expose`, and before,

@@ -93,7 +93,7 @@ dashboards from ConfigMaps, as that of `kube-prometheus-stack` does.
 flowchart LR
     subgraph chart["From the chart"]
         sm["ServiceMonitor"]
-        rule["PrometheusRule<br>17 alerts"]
+        rule["PrometheusRule<br>19 alerts"]
         cm["ConfigMap<br>dashboard"]
         svc["Service :9090<br>all pods"]
     end
