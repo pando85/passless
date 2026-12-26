@@ -2087,13 +2087,15 @@ fn programs_read_proc_after_memory_was_short() {
     for program in &mut programs {
         program.hears("up");
     }
-    // It frees all that it can, and says so if that is less.
-    let _ = fs::write(
-        Path::new("/sys/fs/cgroup")
-            .join(group)
-            .join("memory.reclaim"),
-        "1G",
-    );
+    let reclaim = Path::new("/sys/fs/cgroup")
+        .join(group)
+        .join("memory.reclaim");
+    match fs::write(&reclaim, "1G") {
+        Ok(()) => {}
+        // It freed all that it could, and that was less.
+        Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {}
+        Err(e) => panic!("cannot reclaim memory with {}: {e}", reclaim.display()),
+    }
     for program in &mut programs {
         program.tell(
             "read /proc/self/stat /proc/self/maps /proc/cpuinfo /proc/meminfo /proc/stat \
