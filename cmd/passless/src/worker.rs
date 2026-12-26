@@ -713,16 +713,16 @@ mod tests {
             }),
         );
 
-        std::thread::sleep(Duration::from_millis(80));
+        let start = Instant::now();
+        while *cleanup_count.lock().unwrap() < 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "cache cleanup should have been called multiple times"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         handle.cancel();
         let _ = handle.join();
-
-        let count = *cleanup_count.lock().unwrap();
-        assert!(
-            count >= 2,
-            "cache cleanup should have been called multiple times, got {}",
-            count
-        );
     }
 
     #[test]

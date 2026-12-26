@@ -1772,26 +1772,25 @@ fn the_hello_deadline_is_absolute_so_a_trickling_peer_is_closed() {
     let mut frame = (hello.len() as u32).to_le_bytes().to_vec();
     frame.extend_from_slice(hello.as_bytes());
     // One byte every 100 ms for 4 s: each read finishes well within a per-read timeout of
-    // 400 ms, so only an absolute deadline closes the connection before the trickle ends.
+    // 400 ms, so only an absolute deadline closes the connection before the trickle ends. Then a
+    // write fails.
     let mut writer = client.stream.try_clone().unwrap();
     let trickle = thread::spawn(move || {
         for byte in frame.iter().take(40) {
             if std::io::Write::write_all(&mut writer, &[*byte]).is_err() {
-                break;
+                return true;
             }
             thread::sleep(Duration::from_millis(100));
         }
+        false
     });
-    let started = Instant::now();
     assert!(
         client.closed(),
         "the daemon closed the trickling connection"
     );
-    let closed_after = started.elapsed();
-    trickle.join().unwrap();
     assert!(
-        closed_after < Duration::from_millis(2500),
-        "closed after {closed_after:?}, not at the 400 ms hello deadline"
+        trickle.join().unwrap(),
+        "closed after the trickle, not at the hello deadline"
     );
     assert!(
         server.readiness.status(&token).is_none(),

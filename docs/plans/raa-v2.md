@@ -111,7 +111,7 @@ server = "chrome-devtools"         # optional, as for a user
 | Provider | What to match | Checked |
 |---|---|---|
 | Kanidm | `scope`, which a scope map gives to a group. Its access tokens have no `groups`, even with that scope; only the ID token has | Tested, 1.12.4 |
-| Keycloak | `/realm_access/roles`, or a claim of a group mapper | Not tested |
+| Keycloak | `/realm_access/roles`, or a claim of a group mapper. Both also after a refresh or a token exchange, which look at the roles again | Tested, 26.7.5 |
 | Entra ID | `roles`. `groups` holds object IDs, and is missing for people in more than 200 groups, who are then refused | Its documentation |
 | Kubernetes | `/kubernetes.io/namespace`; for one service account, its subject in `[[oidc.users]]` | Its documentation |
 | GitHub Actions | `repository_id` and `ref`. Not `repository`, a name that others can take once it is free, nor `sub`, whose format can be changed | Its documentation |
@@ -786,7 +786,8 @@ minutes. If a user comes back under another template, the old profile is ended f
 **Kanidm does not look at the group again** (tested with 1.12.4): a refreshed token has the scopes of the login. An agent
 that keeps working keeps its access until the login session ends, by default after a day (from its code, not tested;
 the account policy can shorten it). To be faster, disable the account, which refuses the next refresh (tested), or use
-one of the other rows. What Keycloak and Entra ID put into a refreshed token is not verified.
+one of the other rows. Keycloak looks at the roles again at each refresh
+and token exchange (tested with 26.7.5). What Entra ID does is not verified.
 
 Two changes make the last two rows true:
 

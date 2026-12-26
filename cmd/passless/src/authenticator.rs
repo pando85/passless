@@ -4494,69 +4494,110 @@ mod pin_state_tests {
         assert_eq!(stored().unwrap().min_pin_length, 4, "not stored");
     }
 
+    /// Runs `test` with an auto-lock of a few seconds. It returns false when that was over before the test
+    /// could see the lock, because the machine was busy, and then runs again with a longer one.
+    fn with_an_auto_lock(test: impl Fn(u32) -> bool) {
+        assert!([2, 20, 200].into_iter().any(test), "never seen in time");
+    }
+
+    /// Whether the PIN is blocked by an auto-lock of `seconds` that started after `before`. It may only be
+    /// over when its time is.
+    fn is_locked<S: CredentialStorage + 'static, P: PinStorage + 'static>(
+        service: &mut AuthenticatorService<S, P>,
+        pin: &str,
+        before: Instant,
+        seconds: u32,
+    ) -> bool {
+        if use_pin(service, pin) == Err(StatusCode::PinBlocked as u8) {
+            return true;
+        }
+        // The end is in whole milliseconds, rounded down.
+        let passed = before.elapsed() + Duration::from_millis(1);
+        assert!(passed >= Duration::from_secs(seconds.into()), "{passed:?}");
+        false
+    }
+
+    /// Until an auto-lock of `seconds` that has started is over.
+    fn wait_for_the_end(seconds: u32) {
+        std::thread::sleep(Duration::from_secs(seconds.into()) + Duration::from_millis(100));
+    }
+
     /// Blocked without `pin.auto_lock_timeout`, which is set now. The wait starts with Passless.
     #[test]
     fn the_auto_lock_also_ends_an_older_block() {
-        for writable in [true, false] {
+        let ends = |writable: bool, seconds: u32| {
             let storage = Breakable::new(PinState {
                 retries: 0,
                 ..pin_state("9999")
             });
             *storage.writable.lock().unwrap() = writable;
             let dir = tempfile::tempdir().unwrap();
+            let before = Instant::now();
             let mut service = AuthenticatorService::with_pin_storage(
                 LocalStorageAdapter::new(dir.path().to_path_buf()).unwrap(),
                 Some(Arc::new(Mutex::new(storage.clone()))),
                 SecurityConfig::default(),
                 PinConfig {
-                    auto_lock_timeout: 2,
+                    auto_lock_timeout: seconds,
                     ..PinConfig::default()
                 },
             )
             .unwrap();
             service.set_prompts(Accepting::default());
 
-            let blocked = Err(StatusCode::PinBlocked as u8);
-            assert_eq!(use_pin(&mut service, "9999"), blocked, "{writable}");
+            if !is_locked(&mut service, "9999", before, seconds) {
+                return false;
+            }
             let saved = storage.state.lock().unwrap().locked_until;
             assert_eq!(saved.is_some(), writable);
             *storage.writable.lock().unwrap() = true;
-            std::thread::sleep(Duration::from_millis(2_100));
+            wait_for_the_end(seconds);
             assert_eq!(use_pin(&mut service, "9999"), Ok(()), "{writable}");
+            true
+        };
+        for writable in [true, false] {
+            with_an_auto_lock(|seconds| ends(writable, seconds));
         }
     }
 
     #[test]
     fn a_blocked_pin_works_again_after_the_auto_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let start = || {
-            let service = AuthenticatorService::with_pin_storage(
-                LocalStorageAdapter::new(dir.path().to_path_buf()).unwrap(),
-                Some(Arc::new(Mutex::new(LocalPinStorage::new(
-                    dir.path().to_path_buf(),
-                )))),
-                SecurityConfig::default(),
-                PinConfig {
-                    max_retries: 2,
-                    auto_lock_timeout: 2,
-                    ..PinConfig::default()
-                },
-            )
-            .unwrap();
-            service.set_prompts(Accepting::default());
-            service
-        };
-        let mut service = start();
-        assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
-        assert!(use_pin(&mut service, "0000").is_err());
-        let blocked = Err(StatusCode::PinBlocked as u8);
-        assert_eq!(use_pin(&mut service, "0000"), blocked);
-        drop(service);
-        let mut service = start();
-        assert_eq!(use_pin(&mut service, "1234"), blocked, "after a restart");
-        std::thread::sleep(Duration::from_millis(2_100));
-        assert_eq!(pin_retries(&mut service), 2);
-        assert_eq!(use_pin(&mut service, "1234"), Ok(()));
+        with_an_auto_lock(|seconds| {
+            let dir = tempfile::tempdir().unwrap();
+            let start = || {
+                let service = AuthenticatorService::with_pin_storage(
+                    LocalStorageAdapter::new(dir.path().to_path_buf()).unwrap(),
+                    Some(Arc::new(Mutex::new(LocalPinStorage::new(
+                        dir.path().to_path_buf(),
+                    )))),
+                    SecurityConfig::default(),
+                    PinConfig {
+                        max_retries: 2,
+                        auto_lock_timeout: seconds,
+                        ..PinConfig::default()
+                    },
+                )
+                .unwrap();
+                service.set_prompts(Accepting::default());
+                service
+            };
+            let mut service = start();
+            assert_eq!(platform::set_pin(&mut service, "1234"), 0x00);
+            assert!(use_pin(&mut service, "0000").is_err());
+            let before = Instant::now();
+            let blocked = Err(StatusCode::PinBlocked as u8);
+            assert_eq!(use_pin(&mut service, "0000"), blocked);
+            drop(service);
+            let mut service = start();
+            // Also after a restart.
+            if !is_locked(&mut service, "1234", before, seconds) {
+                return false;
+            }
+            wait_for_the_end(seconds);
+            assert_eq!(pin_retries(&mut service), 2);
+            assert_eq!(use_pin(&mut service, "1234"), Ok(()));
+            true
+        });
     }
 
     /// The steps for a blocked or forgotten PIN in docs/PIN.md: remove `files`, the first of which
