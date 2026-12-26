@@ -2819,8 +2819,8 @@ impl AgentRuntime {
         let pid = session.child.id();
         let session_id = PrincipalSessionId::new();
         let now = Instant::now();
-        let ttl_secs = profile
-            .profile_config
+        let ttl_secs = self
+            .live_profile_config(profile)
             .max_session_ttl
             .map(|ttl| ttl.as_secs())
             .unwrap_or(3600);
@@ -4834,7 +4834,8 @@ impl AgentRuntime {
     ) -> Result<AdminResponse, ProtocolError> {
         check_descriptors()?;
 
-        let profile_config = &profile.profile_config;
+        // In force now: the wait for the turn may have been long, too.
+        let profile_config = &self.live_profile_config(profile);
 
         // The same selection and refusals as the principal's `EnsureBrowser` (R14, V-H7).
         let launch = self.resolve_browser_launch(profile, profile_config, false)?;
