@@ -242,9 +242,11 @@ passless:
   ## Seconds and operations after which an agent's session ends
   maxSessionTtl: 3600
   maxOperations: 32
-  ## A change of `rules` alone, here or in `users`, `oidc.rules` and `workloadIdentity`, reaches the running pods within
-  ## about two minutes, and closes only the browsers of the users whom it concerns. With false it replaces the pods, as every
-  ## other change does.
+  ## Applied by the running pods within about two minutes, and only the users whom it concerns lose their browsers or
+  ## sessions:
+  ## - `rules`, here and in `users`, `oidc.rules` and `workloadIdentity`
+  ## - `blocked` and the subject of a user, `oidc.blocked`, and the claims in `oidc.rules` and `workloadIdentity`
+  ## Every other change replaces the pods, also a new or deleted user. With false, these do too.
   reloadRules: true
   ## Replaces the browser's command and its default flags; keep --headless=new
   browserCommand: []

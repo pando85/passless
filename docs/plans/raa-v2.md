@@ -376,8 +376,9 @@ socket: a check that cannot fail proves nothing.
 
 ## V2-E. Operations and users
 
-- **Quotas per user:** live sessions (all of a user's tokens and agents together), session starts, operations per
-  day and browser memory. A user at the limit is refused without affecting the others.
+- **Quotas per user:** live sessions (all of a user's tokens and agents together), session starts, what they write into the
+  audit, and browser memory. A user at the limit is refused without affecting the others. Not operations per day: a session
+  has its limit of them already, and the two quotas before bound the rest.
 - **Audit per user:** the daemon's audit can be queried and exported by external principal, and the
   gateway logs the same principal, so one user's activity can be handed out without the others'.
 - `/healthz` for liveness; `/readyz` for readiness ([V2-F3](#v2-f3-upgrades-without-cutting-sessions)).
@@ -394,7 +395,8 @@ socket: a check that cannot fail proves nothing.
 - Gateway audit with rotation and a JSON-lines stdout option for cluster log collection; the daemon's
   hash-chained audit stays in `/data`.
 - Policy changes from the ConfigMap applied with the daemon's policy reload where it allows them,
-  instead of always rolling the pod.
+  instead of always rolling the pod. Built: `reload_on_change`, in the daemon for the rules for sites and in the gateway for
+  users and claim rules ([in the chart](../../charts/passless-raa/README.md#changing-the-rules)).
 
 ## V2-F. High availability with Vault
 
@@ -697,8 +699,8 @@ register = "allow"
   by one claim, and it must be the one that never changes.
 - `local`, `pass` and static tokens stay as they are, with profiles written by hand. A directory or a password store
   per user has to be set up by somebody, and a static token cannot open Vault.
-- A policy reload applies a template's new rules to its live users. Adding or removing a template needs a restart, as
-  profiles do.
+- A policy reload applies a template's new rules to its live users. It can also add a template, or remove one, which ends the
+  access of its users as with a profile that is removed. A new profile needs a restart.
 
 ### Opening a profile
 
@@ -721,8 +723,8 @@ gateway: starts the session with that name, as today
    the one in the external principal, which until now is only the gateway's word. A session for the profile with another
    principal is refused, so no static token can use it.
 5. The profile gets what others get at start: socket, policy, session list, audit record. That does not count as a
-   policy change: the generation, its digest and the revocation epoch cover the configuration only, or each new user
-   would end everyone's sessions.
+   policy change: the generation and its digest cover the configuration only. Each profile has a revocation epoch of its own,
+   so nobody else's session ends.
 6. Making a profile, starting a session in it, disabling it and dropping it exclude each other. The login to Vault
    runs before, without that lock, and what it found is checked again under it. So a login that ends after a
    `profile disable` makes nothing, and no session starts in a profile that is being dropped: the gateway is told that
@@ -751,6 +753,10 @@ subject, the key is the instance's, and a folder that does not exist is an empty
 - One Vault login serves one identity provider, since `[agents.vault]` has one `auth_mount`. Folders are named by
   subject alone, so do not let one mount accept two providers. Kanidm has an issuer for each OAuth client: all agents
   use the same client.
+- **Users who [sync](../raa/sync-server.md)** need the same: a template for the sync, which leads to the same folder as the one of
+  their agents. Its rules do not count, since the sync signs nothing.
+- **If the provider changes a person's subject,** for example with another client or a new installation, they are a new user with
+  an empty store. The old folder has to be copied in Vault.
 - **A subject must stay with one person.** Who gets the subject of somebody who left gets their passkeys. Two that
   differ only in case are one user for Vault (tested). Random IDs, the default of most providers, are fine; user names
   or email addresses as `sub` are not.
@@ -758,7 +764,7 @@ subject, the key is the instance's, and a folder that does not exist is an empty
   user's token opens no other folder.
 - **Users with a profile written by hand** keep it: `[[oidc.users]]` comes first. If their entry is removed and a rule
   matches, they get a profile from the template with the same passkeys, since the folder follows the subject. Their own
-  rules are replaced by the template's. In the audit the profile's name changes, the principal does not. During the
+  rules are replaced by the template's. So deleting an entry is no way to remove a person: that is `blocked`. In the audit the profile's name changes, the principal does not. During the
   rollout both can be in use, in different pods, which V2-F1 allows. Passkeys in a `local` store do not move.
 
 ### What a compromised gateway can do
@@ -779,8 +785,9 @@ minutes. If a user comes back under another template, the old profile is ended f
 |---|---|---|
 | The account is disabled at the provider | Refused when the last access token expires | Get no more requests from then on; the browser ends after `idle_timeout` (15 minutes) |
 | The user leaves the group | The same, **if the provider looks at the group when a client refreshes its token** | The same |
-| `blocked` in the configuration | Refused by the new pods; an old one accepts them until it drains | End with the old pods, which drain (10 minutes) |
-| Their rule is removed | The same, but a new pod still sends them to an old one that accepts them | The same |
+| `blocked` in the configuration | Refused by every pod once it has the new file, within two minutes | End at the same time |
+| Their rule is removed | The same | The same |
+| They are deleted from `[[oidc.users]]`, but a rule matches | **Accepted**, with a profile from the template | End, and may start again |
 | Their entity is disabled in Vault | Refused at once, in every pod | A sign-in fails at its next write to Vault (with `constant_signature_counter`, within a minute); the session ends when the store is opened again, within 5 minutes of use |
 | `profile disable` in a pod | Refused by that pod until its daemon restarts | End at once |
 
@@ -826,11 +833,11 @@ same rules, except during a rollout, when a pod that does not know a user asks t
 | New profiles | One Vault login each. A user's openings wait for each other, a failed one for 5 seconds, and all need a place in `max_sessions` before the login, so there are never more at once than sessions |
 | Memory | 22 kB in the daemon for a profile with a locked store and five rules (measured); an open one was not measured. Browsers are limited by their slots |
 
-Each session start is a login to Vault and a few audit records, and the daemon keeps every audit file: size `/data`
-for the group. A limit on session starts comes with the quotas of [V2-E](#v2-e-operations-and-users).
+Each session start is a login to Vault and a few audit records. The daemon deletes its oldest records over 512 MiB
+(`audit_max_mib`). A limit on session starts comes with the quotas of [V2-E](#v2-e-operations-and-users).
 
 Two users with four sessions each fill a pod of eight slots. For a large group, set `max_sessions_per_token` to 1 or 2.
-Budgets per day are part of [V2-E](#v2-e-operations-and-users).
+A budget for what one user writes into the audit is part of [V2-E](#v2-e-operations-and-users).
 
 ### Audit
 
@@ -864,7 +871,7 @@ says how to write the Vault role.
 - Patterns, negative rules and numbers in claims, and asking the provider about a user (userinfo, introspection, SCIM).
 - An upper age of the login (`auth_time`), after which the user must sign in again. The provider's own session limit
   does that.
-- A block that all pods share, other than Vault's. Changing rules without replacing the pods: V2-E.
+- A block that all pods share, other than Vault's.
 - A setting for the 64, and quotas per group.
 
 ### How V2-G is built

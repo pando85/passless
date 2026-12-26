@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 cat >"$work/values.yaml" <<'EOT'
 encryption: {existingSecret: raa-key}
 rules: [{rpId: a.example, authenticate: allow}]
-users: [{name: alice, subject: a, rules: [{rpId: b.example, authenticate: allow}]}]
+users: [{name: carol, subject: c}, {name: alice, subject: a, rules: [{rpId: b.example, authenticate: allow}]}]
 oidc:
   enabled: true
   issuer: https://idp.example
@@ -44,15 +44,23 @@ changes() {
 always=() follow=1
 changes no --set-json 'rules=[]'
 changes no --set-json 'rules=[{"rpId":"*","authenticate":"allow"},{"rpId":"a.example","register":"allow"}]'
-changes no --set-json 'users[0].rules=[]'
+changes no --set-json 'users[1].rules=[]'
 changes no --set-json 'oidc.rules[0].rules=[{"rpId":"c.example","register":"allow"}]'
 changes no --set-json 'workloadIdentity[0].rules[0].rules=[]'
-changes yes --set-json 'users[1]={"name":"bob","subject":"b"}'
-changes yes --set 'oidc.rules[0].claims.role=ops'
-changes yes --set 'workloadIdentity[0].rules[0].claims.ns=other'
+changes no --set 'users[1].blocked=true'
+changes no --set 'users[1].subject=other'
+changes no --set-json 'oidc.blocked=["m"]'
+changes no --set-json 'workloadIdentity[0].blocked=["m"]'
+changes no --set 'oidc.rules[0].claims.role=ops'
+changes no --set 'workloadIdentity[0].rules[0].claims.ns=other'
+changes yes --set-json 'users[2]={"name":"bob","subject":"b"}'
+changes yes --set-json 'users=[{"name":"carol","subject":"c"}]'
+changes yes --set 'oidc.rules[0].name=other'
+changes yes --set 'oidc.audiences[0]=other'
 changes yes --set passless.maxOperations=5
 changes yes --set gateway.maxSessions=9
 changes yes --set passless.reloadRules=false
 
 always=(--set passless.reloadRules=false) follow=
 changes yes --set-json 'rules=[]'
+changes yes --set 'users[1].blocked=true'

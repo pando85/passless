@@ -8,7 +8,8 @@
 #
 # Two users register and sign in with their own passkeys, and can use neither the other's passkey nor their
 # session; a user who is not listed and one without the scope are refused. Then the pod is replaced, without
-# a volume, and both sign in again. A token for the sync of a user's own passkeys (docs/raa/sync-server.md) opens
+# a volume, and both sign in again. When bob is blocked, his session ends in the running pod, and alice's goes on. A token
+# for the sync of a user's own passkeys (docs/raa/sync-server.md) opens
 # /sync/v1 and Vault, and nothing else.
 #
 # Needs docker, kind, kubectl, helm, node (>= 20) and openssl, and the images of lib.sh.
@@ -126,5 +127,56 @@ say "replace the pod, which has no volume: the passkeys are in Vault"
 k delete pod -l app.kubernetes.io/instance=passless-raa >/dev/null
 k rollout status deploy/passless-raa --timeout=90s >/dev/null
 drive signin
+
+say "bob is blocked: the running pod ends his session, and alice's goes on"
+uid=$(k get pod -l app.kubernetes.io/component=gateway -o jsonpath='{.items[*].metadata.uid}')
+# shellcheck disable=SC2016 # JavaScript
+kubectl -n agents exec agent -- node -e '
+	const { accessToken, syncToken } = require("/app/kanidm.js");
+	const users = JSON.parse(process.env.USERS);
+	const post = async (token, session, method, params) => {
+		const headers = { authorization: `Bearer ${token}`, "content-type": "application/json",
+			accept: "application/json, text/event-stream", ...(session && { "mcp-session-id": session }) };
+		const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
+		const res = await fetch(process.env.MCP_URL, { method: "POST", headers, body });
+		await res.text();
+		return res;
+	};
+	const connect = async name => {
+		const token = (await accessToken(name, users[name].password)).access_token;
+		const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } };
+		const res = await post(token, undefined, "initialize", params);
+		if (res.status !== 200) throw new Error(`${name}: ${res.status}`);
+		return async () => (await post(token, res.headers.get("mcp-session-id"), "tools/list", {})).status;
+	};
+	(async () => {
+		const [alice, bob] = [await connect("alice"), await connect("bob")];
+		if (await alice() !== 200 || await bob() !== 200) throw new Error("no sessions");
+		console.log("both have a session");
+		while (await bob() === 200) await new Promise(done => setTimeout(done, 1000));
+		console.log("bob:", await bob(), "alice:", await alice());
+		if (await bob() !== 403 || await alice() !== 200) throw new Error("the wrong session ended");
+		const token = (await syncToken("bob", users.bob.password)).access_token;
+		const url = new URL("/sync/v1/info", process.env.MCP_URL);
+		const { status } = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
+		console.log("his sync:", status);
+		if (status !== 403) throw new Error("he can still sync");
+	})().catch(err => { console.error(err.message); process.exit(1); });' >"$work/blocked.log" 2>&1 &
+waiting=$!
+until grep -q "both have a session" "$work/blocked.log"; do
+	kill -0 "$waiting"
+	sleep 1
+done
+helm upgrade passless-raa "$chart" -n "$ns" -f "$work/values.yaml" --set 'users[1].blocked=true' >/dev/null
+changed=$SECONDS
+wait "$waiting" || {
+	cat "$work/blocked.log" >&2
+	k logs deploy/passless-raa -c raa | grep -v '"audit":' | tail -n 20 >&2
+	exit 1
+}
+echo "after $((SECONDS - changed)) s"
+cat "$work/blocked.log"
+k logs deploy/passless-raa -c raa | grep "are in force; 1 session(s) end"
+test "$(k get pods -l app.kubernetes.io/component=gateway -o jsonpath='{.items[*].metadata.uid}')" = "$uid"
 
 say "PASS"

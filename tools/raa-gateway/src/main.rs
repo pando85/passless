@@ -1,29 +1,31 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand};
 use passless_core::audit_stdout::AuditStdout;
+use passless_core::config_watch;
 use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
 use raa_gateway::backoff::IpNet;
-use raa_gateway::config::{BackoffSettings, Resolved, Settings, allow_tool_flags};
+use raa_gateway::config::{BackoffSettings, FollowedFile, Resolved, Settings, allow_tool_flags};
 use raa_gateway::connections::Limits;
-use raa_gateway::daemon::Daemon;
-use raa_gateway::files::{open_files, raise_limit, restore_limit};
+use raa_gateway::daemon::{Daemon, daemon_profiles};
+use raa_gateway::files::{open_files, raise_limit};
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
 use raa_gateway::navigation::{LOOKUPS, PrivateSite};
 use raa_gateway::peer::{DEFAULT_REACH, Members, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
-use raa_gateway::server::{DEFAULT_MAX_LINE, REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
+use raa_gateway::server::{
+    DEFAULT_MAX_LINE, REPLACE_AFTER, START_LIMIT, ServeConfig, serve, warn_of_shared_profiles,
+};
 use raa_gateway::session::Wrapper;
 use raa_gateway::tls::{CertFiles, DEFAULT_RELOAD, ServerTls};
 use raa_gateway::token::TokenFile;
@@ -308,8 +310,8 @@ fn run(cli: Cli, handle_keys: EnvKeys) -> Result<(), String> {
     }
 }
 
-/// Flags and environment over the config file.
-fn settings(args: &ServeArgs) -> Result<Settings, String> {
+/// Flags and environment, and the settings with the config file below them.
+fn settings(args: &ServeArgs) -> Result<(Settings, Settings), String> {
     let file = match &args.config {
         Some(path) => Settings::load(path)?,
         None => Settings::default(),
@@ -356,9 +358,11 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         allowlist,
         // Config file only.
         oidc: Vec::new(),
+        reload_on_change: false,
+        restart_id: None,
         sync: None,
     };
-    Ok(flags.merge(file))
+    Ok((flags.clone(), flags.merge(file)))
 }
 
 /// The certificate for clients.
@@ -391,7 +395,7 @@ fn peers(resolved: &Resolved, handle_keys: &EnvKeys) -> Result<(Handles, Option<
 }
 
 fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
-    let settings = settings(&args)?;
+    let (over, settings) = settings(&args)?;
     if args.print_config {
         // Validate first: never print settings `serve` would refuse.
         let resolved = settings.clone().resolve()?;
@@ -401,6 +405,13 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         print!("{text}");
         return Ok(());
     }
+    let follow = args.config.clone().filter(|_| settings.reload_on_change);
+    let follow = follow.map(|path| FollowedFile {
+        path,
+        over,
+        settings: settings.clone(),
+        interval: config_watch::INTERVAL,
+    });
     let resolved = settings.resolve()?;
     let (handles, peers) = peers(&resolved, handle_keys)?;
     let tls = tls(&resolved)?;
@@ -414,29 +425,14 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         );
     }
     warn_if_open(&resolved.tokens);
-    for (rule, profile) in resolved.oidc.rule_profiles() {
-        for token in tokens.tokens.iter().filter(|t| t.profile == profile) {
-            log::warn!(
-                "token '{}' uses the profile '{profile}' of {rule}: they share its passkeys",
-                token.id
-            );
-        }
-    }
-    for (user, profile) in resolved.oidc.sync_profiles() {
-        for token in tokens.tokens.iter().filter(|t| t.profile == profile) {
-            log::warn!(
-                "token '{}' is refused: its profile '{profile}' is for the passkeys that {user} syncs",
-                token.id
-            );
-        }
-    }
+    warn_of_shared_profiles(&resolved.oidc, &tokens);
     if let Some(known) = daemon_profiles(&resolved.passless) {
         let owners = tokens
             .tokens
             .iter()
-            .map(|token| (format!("token '{}'", token.id), token.profile.as_str()));
+            .map(|token| (format!("token '{}'", token.id), token.profile.clone()));
         for (owner, profile) in owners.chain(resolved.oidc.profiles()) {
-            if !known.contains(profile) {
+            if !known.contains(&profile) {
                 log::warn!(
                     "{owner} uses the profile '{profile}', which the passless daemon does not have: \
                      its sessions will fail"
@@ -494,6 +490,7 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
         tls,
         drain: resolved.drain,
         cut: cut.clone(),
+        follow,
         daemon_socket: daemon_socket(),
         server: resolved.server,
         idle_timeout: resolved.idle_timeout,
@@ -567,37 +564,6 @@ fn stop_signal(cut: Arc<Notify>) -> std::io::Result<impl Future<Output = ()> + S
             cut.notify_one();
         });
     })
-}
-
-/// The IDs of the daemon's enabled profiles; `None` when it does not answer.
-fn daemon_profiles(passless: &Path) -> Option<BTreeSet<String>> {
-    let mut command = Process::new(passless);
-    command
-        .args(["agent-admin", "profile", "list"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    restore_limit(&mut command);
-    let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        let read = stdout.read_to_string(&mut text);
-        let _ = sender.send(read.map(|_| text));
-    });
-    let text = receiver.recv_timeout(Duration::from_secs(5));
-    let _ = child.kill();
-    let _ = child.wait();
-    let answer: serde_json::Value = serde_json::from_str(&text.ok()?.ok()?).ok()?;
-    let profiles = answer.pointer("/data/profiles")?.as_array()?;
-    Some(
-        profiles
-            .iter()
-            .filter(|profile| profile["enabled"] == true)
-            .filter_map(|profile| Some(profile["profile_id"].as_str()?.to_string()))
-            .collect(),
-    )
 }
 
 /// A Secret mounted in Kubernetes belongs to root and is readable by the gateway's group, which is as

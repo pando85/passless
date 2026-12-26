@@ -31,7 +31,7 @@ use raa_gateway::peer::{
 };
 use raa_gateway::server::{REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
-use raa_gateway::token::{Credential, Principal, TokenFile};
+use raa_gateway::token::{Credential, Principal, TokenClaims, TokenFile};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::{Value, json};
@@ -347,6 +347,7 @@ impl Group {
             }),
             drain: options.drain,
             cut: options.cut,
+            follow: None,
             tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: McpServer::Playwright,
@@ -439,6 +440,7 @@ fn principal(user: &str) -> Principal {
             sha256: String::new(),
         },
         rule: None,
+        claims: TokenClaims::default(),
     }
 }
 

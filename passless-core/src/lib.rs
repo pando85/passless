@@ -2,6 +2,7 @@
 pub mod agent;
 pub mod audit_stdout;
 pub mod config;
+pub mod config_watch;
 pub mod error;
 pub mod metrics;
 #[cfg(feature = "slot")]

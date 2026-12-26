@@ -15,6 +15,7 @@ use crate::audit::{Audit, Event, Extra};
 use crate::backoff::{
     Attempt, Backoff, BackoffConfig, ClientKey, Throttled, TrustedProxies, retry_after_secs,
 };
+use crate::config::FollowedFile;
 use crate::connections::{self, Place as Connection, all_end};
 use crate::drain::Drain;
 use crate::handle::{Handles, Place};
@@ -53,8 +54,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
+mod follow;
 mod stateless;
 mod sync;
+
+pub use follow::warn_of_shared_profiles;
 
 pub const SESSION_HEADER: &str = "mcp-session-id";
 pub const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
@@ -157,6 +161,8 @@ pub struct ServeConfig {
     pub drain: Option<Drain>,
     /// Notified to end sessions and requests at once that may still go on when the gateway stops.
     pub cut: Arc<Notify>,
+    /// The config file, if the changes of its users and rules are applied.
+    pub follow: Option<FollowedFile>,
     /// The certificate of the port for clients; without it, that port speaks plain HTTP.
     pub tls: Option<ServerTls>,
     /// The daemon's administrative socket, watched for `/readyz`.
@@ -217,6 +223,8 @@ enum NotOpened {
     /// The user's passkey store cannot be opened.
     Store,
     Spawn,
+    /// The configuration changed while the session was opened, and the user has no access any more, or another profile.
+    AccessChanged,
 }
 
 impl NotOpened {
@@ -228,6 +236,7 @@ impl NotOpened {
             Self::Draining => (Event::Refusal, "gateway_stopping"),
             Self::Store => (Event::SessionStart, "unlock_failed"),
             Self::Spawn => (Event::SessionStart, "spawn_failed"),
+            Self::AccessChanged => (Event::Refusal, "access_changed"),
         }
     }
 
@@ -247,6 +256,10 @@ impl NotOpened {
                 "your passkey store cannot be opened; ask the operator of this gateway",
             ),
             Self::Spawn => plain(StatusCode::BAD_GATEWAY, "cannot start the MCP server"),
+            Self::AccessChanged => plain(
+                StatusCode::FORBIDDEN,
+                "your access was changed meanwhile; ask again",
+            ),
         }
     }
 }
@@ -462,7 +475,8 @@ impl Unserved {
             Self::UnknownUser => "unknown_user",
             Self::NotOpened(NotOpened::UserLimit) => "user_limit",
             Self::NotOpened(NotOpened::Store) => "store_closed",
-            Self::NotOpened(NotOpened::Spawn) => "not_started",
+            // Without one of its own, for older gateways.
+            Self::NotOpened(NotOpened::Spawn | NotOpened::AccessChanged) => "not_started",
             Self::Overloaded => peer::OVERLOADED,
             Self::Busy => "busy",
             // Nobody can say this of itself.
@@ -481,7 +495,12 @@ impl Unserved {
             Self::UnknownSession
             | Self::SessionEnded
             | Self::Busy
-            | Self::NotOpened(NotOpened::UserLimit | NotOpened::Store | NotOpened::Spawn) => false,
+            | Self::NotOpened(
+                NotOpened::UserLimit
+                | NotOpened::Store
+                | NotOpened::Spawn
+                | NotOpened::AccessChanged,
+            ) => false,
         }
     }
 
@@ -607,6 +626,8 @@ enum EndReason {
     Exited,
     Replaced,
     InitializeFailed,
+    /// The configuration changed, and its user has no access any more, or another profile.
+    AccessChanged,
     /// It was idle while the gateway drained.
     Drained,
     /// Whoever asked for the browser was gone before it was open.
@@ -625,6 +646,7 @@ impl EndReason {
             Self::Exited => "wrapper_exited",
             Self::Replaced => "replaced",
             Self::InitializeFailed => "initialize_failed",
+            Self::AccessChanged => "access_changed",
             Self::Drained => "drained",
             Self::Abandoned => "abandoned",
             Self::Listed => "tools_listed",
@@ -717,6 +739,11 @@ pub async fn serve(
         // In this order: it is not ready before it knows what to wait for.
         tokio::join!(biased; reach, readiness.watch(config));
     });
+    let follower = gateway
+        .config
+        .follow
+        .clone()
+        .map(|file| tokio::spawn(follow::follow(gateway.clone(), file)));
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(readyz))
@@ -772,6 +799,9 @@ pub async fn serve(
     reaper.abort();
     keys.abort();
     watcher.abort();
+    if let Some(follower) = follower {
+        follower.abort();
+    }
     if let Some(certificate) = certificate {
         certificate.abort();
     }
@@ -1115,6 +1145,21 @@ impl Gateway {
         }
     }
 
+    /// End the sessions of users who would not get them any more with the configuration of now. How many.
+    fn end_changed(self: &Arc<Self>) -> usize {
+        let sessions: Vec<_> = self.lock_sessions().values().cloned().collect();
+        let mut ended = 0;
+        for session in sessions {
+            if !self.config.oidc.keeps(&session.principal) {
+                self.retire(&session);
+                let gateway = self.clone();
+                tokio::spawn(async move { gateway.end(&session, EndReason::AccessChanged).await });
+                ended += 1;
+            }
+        }
+        ended
+    }
+
     /// Open the user's passkey store with the token of this request, if their provider is set to:
     /// always for a new session (`None`), else when it was opened a while ago.
     ///
@@ -1449,6 +1494,11 @@ impl Gateway {
                 self.lock_sessions()
                     .insert(SessionKey::of(&session), session.clone());
                 drop(reservation);
+                // After it can be seen: a change from now on ends it like all others.
+                if !self.config.oidc.keeps(user) {
+                    self.end(&session, EndReason::AccessChanged).await;
+                    return Err(NotOpened::AccessChanged);
+                }
                 Ok(session)
             }
             Err(e) => {

@@ -85,8 +85,8 @@ impl State {
         if self.problem(oidc).is_some() {
             return Vec::new();
         }
-        let failing = oidc.failing().into_iter().map(str::to_string);
-        failing
+        oidc.failing()
+            .into_iter()
             .filter(|name| self.missing.insert(name.clone()))
             .collect()
     }
