@@ -53,9 +53,17 @@ async function call(name, args = {}) {
 
 const open = url => call('browser_navigate', { url });
 
+/** What came to the private address so far. The error page of the call before can interrupt this one. */
 async function reached() {
-  const text = await open(`${SITE}/reached`);
-  return /reached: ([^.]*)\./.exec(text)?.[1] ?? text;
+  let text;
+  for (let i = 0; i < 5; i++) {
+    text = await open(`${SITE}/reached`);
+    const found = /reached: ([^.]*)\./.exec(text);
+    if (found) return found[1];
+    log(`asked again: ${text.split('\n').slice(0, 3).join(' | ')}`);
+    await new Promise(done => setTimeout(done, 500));
+  }
+  throw new Error(`the site did not say what came to it: ${text}`);
 }
 
 async function main() {
@@ -93,7 +101,8 @@ async function main() {
     check(/can't be reached from the browser's network/.test(text), `${url} opens nothing, and the agent learns why`);
   }
   check(/can't be reached from the browser's network/.test(await open('https://unknown.test/')), 'a name that does not exist gets the same answer');
-  check(await reached() === 'nothing', 'nothing came to the private address');
+  const before = await reached();
+  check(before === 'nothing', `what came to the private address: ${before}`);
 
   // That is the proxy's work: the container has a way there.
   for (const url of ['http://private.test:8080/', env('BLOCKED_URL')]) {

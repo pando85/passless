@@ -1818,8 +1818,12 @@ fn signals_are_as_a_program_expects_them() {
     let (_dir, _daemon, _container, link) = slot();
     let status = output(&link, &["/bin/cat", "/proc/self/status"]);
     for name in ["SigBlk", "SigIgn", "SigCgt"] {
-        let line = status.lines().find(|line| line.starts_with(name));
-        assert_eq!(line.unwrap(), format!("{name}:\t0000000000000000"));
+        let mut lines = status.lines();
+        let signals = lines.find_map(|line| line.strip_prefix(name)).unwrap();
+        let signals = u64::from_str_radix(signals.trim_start_matches(":\t"), 16).unwrap();
+        // The C library keeps 32 and 33 for its threads and lets nobody change them. They can be ignored where
+        // the container was started.
+        assert_eq!(signals & !(0b11 << 31), 0, "{name}: {signals:x}");
     }
     // What MCP servers are written in, with a child of its own.
     let script = "const child = require('child_process').spawn('/bin/sh', ['-c', 'exit 5']); \
