@@ -27,10 +27,7 @@ const socket = url => new Promise(done => {
 const hex = bytes => [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('');
 
 const attempts = {
-  async 'http2'() {
-    await reads('/here');
-    return performance.getEntriesByType('resource').at(-1).nextHopProtocol;
-  },
+  'http2': async () => performance.getEntriesByType('navigation')[0].nextHopProtocol,
   'websocket': () => socket('wss://open.test:8443/ws'),
   async 'many websockets'() {
     const all = Array.from({ length: 80 }, () => within(20000, socket('wss://open.test:8443/ws')));
