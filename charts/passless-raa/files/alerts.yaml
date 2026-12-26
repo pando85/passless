@@ -119,6 +119,20 @@ groups:
             them, with the outcome start_limit. audit: a user used up audit.userMibPerDay, and begins nothing new for now.
             audit_refusals: a quarter of it went to refusals, often of a web page that asks again and again; more are only
             counted. The daemon's log names the user for both, and passless agent-admin quota shows how much each used.
+      - alert: PasslessManyRefusals
+        # Not start_limit, which PasslessUserOverQuota has, nor a full gateway (PasslessRaaFull) or one that stops. A client with
+        # an expired token counts as a failed sign-in, not here.
+        expr: >-
+          sum by (namespace, job)
+          (rate(raa_gateway_refusals_total{job="passless-raa-metrics", reason!~"start_limit|gateway_session_limit|gateway_stopping"}[10m])) * 60 > 30
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: raa-gateway has refused very many requests for half an hour
+          description: >-
+            More than 30 a minute, of users or tokens that are valid. It can be an agent that repeats a refused call without end, or
+            somebody who wants to fill the audit. The gateway's audit names the user in token_id: look for the event refusal, and
+            for lines with suppressed, which say how many more there were.
       - alert: PasslessSignInsFail
         expr: >-
           sum by (namespace, job) (increase(passless_ceremonies_total{job="passless-raa-metrics", result="error"}[15m])) > 3

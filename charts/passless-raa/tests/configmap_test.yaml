@@ -190,7 +190,7 @@ tests:
   - it: Rotates the gateway's audit log, with the key before the tables
     values: [values/all.yaml]
     asserts:
-      - matchRegex: {path: 'data["gateway.toml"]', pattern: '^listen = .*\naudit_log = .*\naudit_max_bytes = 52428800\n'}
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '^listen = .*\naudit_log = .*\naudit_max_bytes = 52428800\naudit_mib_per_day = 8\n'}
   - it: Rotates the gateway's audit log at another size
     set: {audit.gatewayMaxBytes: 1073741824}
     asserts:
@@ -221,6 +221,7 @@ tests:
     set: {audit.userMibPerDay: 0}
     asserts:
       - matchRegex: {path: 'data["config.toml"]', pattern: '\naudit_mib_per_day = 0\n'}
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\naudit_mib_per_day = 0\n'}
   - it: Leaves out the tables that the operator writes, which TOML allows only once
     set:
       passless.extraConfig: "[agents.limits]\nmax_requests_per_profile = 8\n\n [ agents.quota ]\naudit_mib_per_day = 16"

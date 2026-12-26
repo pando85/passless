@@ -861,7 +861,7 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 1024,
-          "description": "MiB that each user may write into the daemon's audit log in a day; 0: any amount."
+          "description": "MiB that each user may write into the daemon's audit log in a day, and their requests into the gateway's; 0: any amount."
         }
       }
     },

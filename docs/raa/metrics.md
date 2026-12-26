@@ -124,6 +124,7 @@ Like the metrics, neither names a user or a site: the audit does.
 | `PasslessAuditIncomplete` | Records could not be written to the gateway's file, or your log collector misses some |
 | `PasslessRaaFull` | No room for more sessions for 10 minutes |
 | `PasslessUserOverQuota` | A user or token starts too many sessions (the gateway's audit names them, with the outcome `start_limit`), or has used up [their part of the audit](../agents/audit.md#a-quota-for-each-user) |
+| `PasslessManyRefusals` | More than 30 requests a minute of valid users or tokens refused for half an hour: an agent that repeats a refused call, or somebody who wants to fill the audit. The gateway's audit names them, also in the lines with `suppressed`. Expired tokens and a full gateway do not count |
 | `PasslessSessionsFail`, `PasslessSignInsFail`, `PasslessVaultFails` | More than three sessions, sign-ins or requests to Vault failed |
 | `PasslessProfileVolumeFull` | The volume with the browsers' profiles is more than 90 % full |
 | `PasslessBrowsersDoNotStart` | More than three browsers of a pod did not start within 15 minutes |

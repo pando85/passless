@@ -35,6 +35,7 @@ pub const DEFAULT_MAX_SESSIONS: usize = 32;
 pub const DEFAULT_AUDIT_MAX_BYTES: u64 = 50 * 1024 * 1024;
 /// A smaller one is a mistake, such as a number of megabytes, and would keep almost nothing.
 const MIN_AUDIT_MAX_BYTES: u64 = 1024 * 1024;
+const MAX_AUDIT_MIB_PER_DAY: u32 = 1024;
 
 /// All `serve` options, each optional until defaults are applied.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +71,9 @@ pub struct Settings {
     pub audit_log: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_max_bytes: Option<u64>,
+    /// MiB that the requests of each user may write into the audit file in a day ([`crate::audit_share`]); 0: any amount.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_mib_per_day: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_stdout: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,6 +184,7 @@ pub struct Resolved {
     pub audit_log: Option<PathBuf>,
     /// 0: not rotated.
     pub audit_max_bytes: u64,
+    pub audit_mib_per_day: u32,
     pub audit_stdout: bool,
     /// Where to serve the metrics; `None`: nowhere.
     pub metrics_listen: Option<SocketAddr>,
@@ -285,6 +290,7 @@ impl Settings {
             with_access_tool: self.with_access_tool.or(lower.with_access_tool),
             audit_log: self.audit_log.or(lower.audit_log),
             audit_max_bytes: self.audit_max_bytes.or(lower.audit_max_bytes),
+            audit_mib_per_day: self.audit_mib_per_day.or(lower.audit_mib_per_day),
             audit_stdout: self.audit_stdout.or(lower.audit_stdout),
             metrics_listen: self.metrics_listen.or(lower.metrics_listen),
             shutdown_grace: self.shutdown_grace.or(lower.shutdown_grace),
@@ -371,6 +377,7 @@ impl Settings {
                 .or_else(|| Some(fitting(open_files(), max_sessions, peer_files).max(MIN))),
             with_access_tool: self.with_access_tool.or(Some(false)),
             audit_max_bytes: self.audit_max_bytes.or(Some(DEFAULT_AUDIT_MAX_BYTES)),
+            audit_mib_per_day: self.audit_mib_per_day.or(Some(0)),
             audit_stdout: self.audit_stdout.or(Some(false)),
             shutdown_grace: self.shutdown_grace.or(Some(DEFAULT_SHUTDOWN_GRACE)),
             allowed_origins: self.allowed_origins.or(Some(Vec::new())),
@@ -425,6 +432,12 @@ impl Settings {
         let max_connections = settings.max_connections.unwrap_or(MIN);
         if !(MIN..=MAX).contains(&max_connections) {
             return Err(format!("max_connections must be from {MIN} to {MAX}"));
+        }
+        let audit_mib_per_day = settings.audit_mib_per_day.unwrap_or(0);
+        if audit_mib_per_day > MAX_AUDIT_MIB_PER_DAY {
+            return Err(format!(
+                "audit_mib_per_day must be at most {MAX_AUDIT_MIB_PER_DAY}, or 0 for any amount"
+            ));
         }
         let audit_max_bytes = settings.audit_max_bytes.unwrap_or(DEFAULT_AUDIT_MAX_BYTES);
         if (1..MIN_AUDIT_MAX_BYTES).contains(&audit_max_bytes) {
@@ -555,6 +568,7 @@ impl Settings {
             with_access_tool: settings.with_access_tool.unwrap_or(false),
             audit_log: settings.audit_log,
             audit_max_bytes,
+            audit_mib_per_day,
             audit_stdout: settings.audit_stdout.unwrap_or(false),
             metrics_listen: settings.metrics_listen,
             shutdown_grace: Duration::from_secs(
@@ -675,6 +689,7 @@ server = "chrome-devtools"
 idle_timeout = 60
 max_sessions_per_token = 2
 max_session_starts_per_hour = 60
+audit_mib_per_day = 8
 max_sessions = 8
 with_access_tool = true
 audit_log = "/var/log/raa/audit.jsonl"
@@ -790,6 +805,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.idle_timeout, Duration::from_secs(60));
         assert_eq!(resolved.max_sessions_per_token, 2);
         assert_eq!(resolved.max_session_starts_per_hour, 60);
+        assert_eq!(resolved.audit_mib_per_day, 8);
         assert_eq!(resolved.max_sessions, 8);
         assert_eq!(resolved.fitting_connections(1024), 80, "464 without peers");
         assert!(resolved.with_access_tool);
@@ -875,6 +891,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
                 "max_connections must",
             ),
             ("audit_max_bytes = 50", "audit_max_bytes must"),
+            ("audit_mib_per_day = 1025", "audit_mib_per_day must"),
             ("allowed_origins = [\"claude.ai\"]", "invalid origin"),
             ("[allowlist]\nfirefox = []", "unknown server"),
             ("[allowlist]\nplaywright = [\"\"]", "invalid tool"),
