@@ -99,7 +99,9 @@ blocked = true                     # refused, whatever the rules say
 - Give the profile its own `storage`, as in step 3. It cannot be the profile of a listed user, nor
   be used with `unlock_store`: a store in Vault belongs to one user.
 
-In the Helm chart the rules are `oidc.rules`, and the blocked subjects `oidc.blocked`.
+In the Helm chart the rules are `oidc.rules`, and the blocked subjects `oidc.blocked`. As a diagram:
+[from a token to a profile](architecture.md#from-a-token-to-a-profile). Complete examples for [Keycloak](#example-keycloak) and
+[Kanidm](#example-kanidm) are below.
 
 ### agentgateway
 
@@ -186,8 +188,191 @@ for this server is accepted for the listed users.
 With [passkeys in Vault](vault.md), the exchanged token is also what logs in there: set `bound_audiences` of the role to
 the same name. Vault needs only one match, so it still accepts a token that names other audiences too.
 
-In agentgateway, `oauthTokenExchange` with `audiences: [raa]` takes the place of `passthrough` in `backendAuth`. Keycloak
-exchanges tokens since 26.2. Both by their documentation; this combination was not tested.
+agentgateway can do the exchange, and Keycloak offers it since 26.2: [an example](#keycloak-with-token-exchange).
+
+## Example: Keycloak
+
+Two groups of people share one profile each: administrators get `admins`, all other staff `staff`. Tried with Keycloak 26.7.5
+and real logins. In the realm `company`, with Keycloak's `kcadm.sh` and `jq`:
+
+```bash
+kcadm.sh config credentials --server https://idp.example --realm master --user admin
+kc() { kcadm.sh "$@" -r company; }
+
+# The two roles. Give them to people or groups.
+kc create roles -s name=raa-staff
+kc create roles -s name=raa-admins
+roles=$(kc get roles | jq -c '[.[] | select(.name == "raa-staff" or .name == "raa-admins")]')
+
+# The scope of this server, only for people with one of the roles. It puts `mcp` into the token's `aud`.
+scope=$(kc create client-scopes -i -s name=mcp_passless -s protocol=openid-connect \
+  -s 'attributes={"include.in.token.scope":"true"}')
+kc create "client-scopes/$scope/protocol-mappers/models" -s name=audience -s protocol=openid-connect \
+  -s protocolMapper=oidc-audience-mapper \
+  -s 'config={"included.custom.audience":"mcp","access.token.claim":"true"}'
+kc create "client-scopes/$scope/scope-mappings/realm" -b "$roles"
+
+# The client of the agents, which log in with PKCE and ask for the scope.
+client=$(kc create clients -i -s clientId=mcp -s publicClient=true \
+  -s 'redirectUris=["http://127.0.0.1/callback"]' -s 'attributes={"pkce.code.challenge.method":"S256"}')
+kc update "clients/$client/optional-client-scopes/$scope"
+```
+
+```toml
+[[oidc]]
+name = "keycloak"
+issuer = "https://idp.example/realms/company"
+audiences = ["mcp"]
+required_scopes = ["mcp_passless"]
+
+[[oidc.rules]]                     # the narrowest first: administrators are staff too
+claims = { "/realm_access/roles" = "raa-admins" }
+profile = "admins"
+shared = true
+
+[[oidc.rules]]
+claims = { "/realm_access/roles" = "raa-staff" }
+profile = "staff"
+shared = true
+```
+
+- **Someone without a role** can log in, but their token has neither the scope nor the audience. raa-gateway answers 401,
+  `wrong_audience`.
+- **Taking a role away** works from the next refresh, at most one lifetime of an access token later (5 minutes by default):
+  Keycloak looks at the roles again each time.
+- **Not `sole_audience`:** Keycloak also puts `account` into `aud`, for its own account pages, so every token would be refused
+  (`other_audience`). For that, exchange the tokens, as below.
+- **Groups instead of roles:** add a *Group Membership* mapper to the scope, with the claim name `groups`. With *Full group path*
+  the values begin with a slash: `claims = { groups = "/raa-team" }`.
+
+### Keycloak with token exchange
+
+Agents get a token for the MCP gateway only. For each server behind it, agentgateway asks Keycloak for another one, with the
+same user and roles. raa-gateway then accepts only tokens that are for it and for nothing else.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant M as agentgateway
+    participant K as Keycloak
+    participant G as raa-gateway
+
+    A->>M: initialize, token with aud agentgateway
+    M->>M: check the token
+    M->>K: exchange it for one with aud raa
+    K->>K: look at the user's roles again
+    K-->>M: token with the same sub, aud raa
+    M->>G: initialize, with the new token
+    G->>G: check it, sole_audience, rules
+    G-->>A: Mcp-Session-Id, through agentgateway
+```
+
+Tried with Keycloak 26.7.5 and agentgateway 1.8.1. After the roles and the client of the example above:
+
+```bash
+# What agents ask for now, instead of mcp_passless: a token for agentgateway.
+gateway=$(kc create clients -i -s clientId=agentgateway -s standardFlowEnabled=false \
+  -s 'attributes={"standard.token.exchange.enabled":"true"}')
+kc get "clients/$gateway/client-secret"
+kc create clients -s clientId=raa -s standardFlowEnabled=false      # only a name for the audience
+incoming=$(kc create client-scopes -i -s name=mcp_gateway -s protocol=openid-connect \
+  -s 'attributes={"include.in.token.scope":"true"}')
+kc create "client-scopes/$incoming/protocol-mappers/models" -s name=audience -s protocol=openid-connect \
+  -s protocolMapper=oidc-audience-mapper \
+  -s 'config={"included.client.audience":"agentgateway","access.token.claim":"true"}'
+kc update "clients/$client/optional-client-scopes/$incoming"
+
+# What agentgateway gets for it, again only for people with one of the roles.
+outgoing=$(kc create client-scopes -i -s name=raa_passless -s protocol=openid-connect \
+  -s 'attributes={"include.in.token.scope":"true"}')
+kc create "client-scopes/$outgoing/protocol-mappers/models" -s name=audience -s protocol=openid-connect \
+  -s protocolMapper=oidc-audience-mapper \
+  -s 'config={"included.client.audience":"raa","access.token.claim":"true"}'
+kc create "client-scopes/$outgoing/scope-mappings/realm" -b "$roles"
+kc update "clients/$gateway/default-client-scopes/$outgoing"
+```
+
+```yaml
+policies:
+  mcpAuthentication:
+    mode: strict
+    issuer: https://idp.example/realms/company
+    audiences: [agentgateway]
+    jwks: {url: "https://idp.example/realms/company/protocol/openid-connect/certs"}
+    resourceMetadata:
+      resource: https://mcp.example/passless/mcp
+      scopesSupported: [mcp_gateway]
+  authorization:
+    rules:
+      - require: "has(jwt.scope) && jwt.scope.split(' ').exists(s, s == 'mcp_gateway')"
+  requestHeaderModifier: {remove: [Authorization, Cookie]}
+  backendAuth:
+    oauthTokenExchange:
+      host: idp.example:443
+      policies: {backendTLS: {}}
+      path: /realms/company/protocol/openid-connect/token
+      clientAuth: {clientId: agentgateway, clientSecret: "...", method: clientSecretBasic}
+      audiences: [raa]
+      subjectToken: {source: {expression: jwt.rawToken.unredacted()}}    # the token that was checked above
+```
+
+```toml
+[[oidc]]
+name = "keycloak"
+issuer = "https://idp.example/realms/company"
+audiences = ["raa"]
+sole_audience = true
+required_scopes = ["raa_passless"]
+# the rules as above
+```
+
+- **`subjectToken` is needed.** agentgateway takes the token out of the request when it has checked it, and the exchange
+  then finds none. Without this line every request ends with a 400, `invalid request`, and only its debug log says why.
+- **Someone without a role** gets the same 400 from agentgateway, since Keycloak refuses the exchange
+  (`Requested audience not available`). raa-gateway does not see the request.
+- **The user stays the same:** the new token has the same `sub`, so `[[oidc.users]]`, sessions and audits work as before.
+- The secret lets its holder turn every token for agentgateway into one for this server. Keep it like a password.
+
+## Example: Kanidm
+
+The same two profiles. Kanidm's access tokens name no groups, but a scope can stand for one. Tried with Kanidm 1.12.4 and real
+logins:
+
+```bash
+kanidm group create raa_staff
+kanidm group create raa_admins
+kanidm group add-members raa_staff alice bob
+kanidm group add-members raa_admins alice
+
+kanidm system oauth2 create-public raa "RAA" https://raa.example.org
+kanidm system oauth2 enable-localhost-redirects raa
+kanidm system oauth2 update-scope-map raa raa_staff openid mcp_passless
+kanidm system oauth2 update-sup-scope-map raa raa_admins mcp_passless_admin
+```
+
+```toml
+[[oidc]]
+name = "kanidm"
+issuer = "https://idp.example/oauth2/openid/raa"
+audiences = ["raa"]
+sole_audience = true
+required_scopes = ["mcp_passless"]
+
+[[oidc.rules]]
+claims = { scope = "mcp_passless_admin" }
+profile = "admins"
+shared = true
+
+[[oidc.rules]]
+claims = { scope = "mcp_passless" }
+profile = "staff"
+shared = true
+```
+
+- **Agents ask for `openid mcp_passless` only.** The scope of the second map, a *supplementary* one, comes by itself for
+  administrators, who must also be in `raa_staff`.
+- **Someone outside `raa_staff`** does not get a token: Kanidm refuses the login.
+- **Taking somebody out of a group** changes nothing until their login ends: [removing a user](#removing-a-user).
 
 ## Workloads
 
@@ -389,7 +574,8 @@ from each refresh.
 - **Disabled at the provider:** access ends when the last access token expires.
 - **Removed from the group that gives the scope:** some providers check the group only at login, and keep
   the scope in every refreshed token. Access then lasts until the login session ends, which can take a day or more.
-  Kanidm 1.12 does so. End the user's sessions at the provider, or disable the account.
+  Kanidm 1.12 does so. End the user's sessions at the provider, or disable the account. Keycloak 26.7 looks at the roles
+  again at each refresh and each token exchange, so there access ends with the last access token.
 - **Without the claim of their [rule](#one-profile-for-a-group):** the same. Every request is checked again: from the first
   token without the claim, none reaches the user's sessions, and these end after `idle_timeout` (15 minutes). The
   same happens when the new token matches a rule with another profile.

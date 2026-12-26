@@ -168,8 +168,8 @@ passless agent mcp playwright --profile coding --print-config claude-code   # th
 
 The entry runs `passless agent mcp playwright --profile coding`, which starts a Passless-managed
 Chromium on the first browser tool call and points Playwright MCP at it. It is named `playwright`, as
-`install` names it, so the tools stay `mcp__playwright__*`. A profile that is not in port mode is
-refused here, as by `install`.
+`install` names it, so the tools stay `mcp__playwright__*`. A profile whose browser
+no MCP server can use (pipe mode with `browser_scope = "profile"`) is refused here, as by `install`.
 
 The entry's `command` is the absolute path of the `passless` you ran (for a `cargo install`,
 `~/.cargo/bin/passless`), so the client needs nothing on its `PATH`. If you move or reinstall the
