@@ -216,6 +216,8 @@ fn slots_without_landlock_are_counted_as_long_as_they_are_connected() {
     let _alice = daemon.slot(ALICE);
     assert_eq!(daemon.pool.numbers().without_landlock, 0);
     let (bob, challenge) = daemon.connect(BOB);
+    // It has not said yet what it has.
+    assert_eq!(daemon.pool.numbers().without_landlock, 0);
     let ToSlot::Challenge { protocol, nonce } = challenge else {
         panic!("{challenge:?}");
     };
