@@ -682,6 +682,49 @@ fn browsers_can_be_launched_at_the_same_time() {
     }
 }
 
+/// Also what only a new session or `browser launch` looks at.
+#[test]
+fn a_policy_reload_counts_for_new_sessions_and_browsers() {
+    let mut daemon = Daemon::start();
+    let ttl = |daemon: &mut Daemon| {
+        let id = daemon.run("many", &["/usr/bin/sleep", "120"]);
+        let shown = daemon.admin_ok(&["principals", "show", &id]);
+        let number = |name: &str| -> u64 {
+            let mut lines = shown.lines();
+            let value = lines.find_map(|line| line.strip_prefix(name));
+            value
+                .unwrap_or_else(|| panic!("no {name} in {shown}"))
+                .parse()
+                .unwrap()
+        };
+        number("expires_at: ") - number("created_at: ")
+    };
+    assert!(ttl(&mut daemon) > 3500);
+
+    let path = daemon.dir.path().join("config.toml");
+    let table = "[agents.profiles.many]\n";
+    let other = daemon.dir.path().join("other-browser");
+    let script = std::fs::read_to_string(daemon.dir.path().join("browser")).unwrap();
+    let script = script.replace("echo $$", "touch \"$0.started\"; echo $$");
+    std::fs::write(&other, script).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let changed = format!(
+        "{table}max_session_ttl = 60\nbrowser_command = [{:?}]\n",
+        other.display().to_string()
+    );
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, config.replace(table, &changed)).unwrap();
+    daemon.admin_ok(&["policy", "reload", "many"]);
+
+    let ttl = ttl(&mut daemon);
+    assert!((58..=60).contains(&ttl), "{ttl}");
+    let launch = ["agent-admin", "browser", "launch", "--profile", "many"];
+    let launch = daemon.passless(&launch).spawn().unwrap();
+    daemon.children.push(launch);
+    daemon.wait_for("the browser", |d| !d.browsers().is_empty());
+    assert!(daemon.dir.path().join("other-browser.started").exists());
+}
+
 #[test]
 fn a_disabled_profile_gets_no_new_session() {
     let mut daemon = Daemon::start();

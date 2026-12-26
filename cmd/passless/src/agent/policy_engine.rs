@@ -413,7 +413,9 @@ impl PolicyRuntime {
             allowed_actions: allowed_actions.iter().cloned().collect(),
             max_concurrent_grants,
             max_grant_ttl: max_grant_ttl_secs,
-            max_session_ttl: max_session_ttl_secs,
+            // 0 for none: a session then has another default than its browser, so it is not the same as any
+            // value.
+            max_session_ttl: config.max_session_ttl.map_or(0, |ttl| ttl.as_secs()),
             max_operations: u64::from(config.max_operations),
             max_concurrent_sessions: u64::from(config.max_concurrent_sessions),
             browser_scope: config.browser_scope.to_string(),
@@ -1554,6 +1556,19 @@ mod tests {
             Some(7),
             "the budget is read live"
         );
+    }
+
+    #[test]
+    fn a_session_ttl_that_is_not_set_is_not_the_same_as_its_default() {
+        let digest = |ttl: Option<u64>| {
+            let mut config = make_isolated_config("ttl", vec!["example.com"], false);
+            config.profiles.get_mut("ttl").unwrap().max_session_ttl =
+                ttl.map(|secs| passless_core::agent::BoundedDuration::new(secs).unwrap());
+            make_runtime(&config).0.digest()
+        };
+        let all = [None, Some(300), Some(3600)].map(digest);
+        assert!(all[0] != all[1] && all[1] != all[2] && all[0] != all[2]);
+        assert_eq!(all[0], digest(None));
     }
 
     #[test]
