@@ -148,7 +148,7 @@ async function main() {
 
   // Private addresses, and a name that resolves to one: here the container's own on its network.
   for (const url of ['http://10.96.0.1/', 'http://[fd00::1]/', `http://${CONTAINER}:8080/healthz`]) {
-    check(/on a private network/.test(await navigate(url)), `${url}: refused by the gateway as private`);
+    check(/on a private or blocked network/.test(await navigate(url)), `${url}: refused by the gateway as private`);
   }
 
   if (devtools) {

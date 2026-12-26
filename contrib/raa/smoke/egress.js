@@ -5,9 +5,10 @@
 //
 //   node egress.js   (configuration in the environment)
 //
-// RAA_URL    gateway MCP endpoint
-// RAA_TOKEN  bearer token (its server: playwright)
-// RAA_SLOTS  the containers of the slots
+// RAA_URL      gateway MCP endpoint
+// RAA_TOKEN    bearer token (its server: playwright)
+// RAA_SLOTS    the containers of the slots
+// BLOCKED_URL  a page in a network that is blocked
 
 const { execFileSync } = require('node:child_process');
 
@@ -84,8 +85,9 @@ async function main() {
   const tried = Object.keys(results).filter(name => name.startsWith('private'));
   check(tried.length === 10 && tried.every(name => /refused|no answer/.test(results[name])), `${tried.length} ways to a private address fail`);
 
-  // Links and redirects of the page itself.
-  for (const url of [`${SITE}/redirect?to=https://private.test:8443/`, `${SITE}/redirect?to=http://private.test:8080/`]) {
+  // Redirects, which the gateway does not see.
+  for (const to of ['https://private.test:8443/', 'http://private.test:8080/', env('BLOCKED_URL')]) {
+    const url = `${SITE}/redirect?to=${to}`;
     const text = await open(url);
     log(text.split('\n').slice(0, 6).join(' | '));
     check(/can't be reached from the browser's network/.test(text), `${url} opens nothing, and the agent learns why`);
@@ -94,8 +96,10 @@ async function main() {
   check(await reached() === 'nothing', 'nothing came to the private address');
 
   // That is the proxy's work: the container has a way there.
-  execFileSync('docker', ['exec', SLOTS[0], 'node', '-e', "fetch('http://private.test:8080/').then(r => process.exit(r.ok ? 0 : 1))"]);
-  check(await reached() === 'tcp 8080', "the slot's container could reach it");
+  for (const url of ['http://private.test:8080/', env('BLOCKED_URL')]) {
+    execFileSync('docker', ['exec', SLOTS[0], 'node', '-e', 'fetch(process.argv[1]).then(r => process.exit(r.ok ? 0 : 1))', url]);
+  }
+  check(await reached() === 'tcp 8080', "the slot's container could reach both");
   await post(null, 'DELETE');
 
   const all = SLOTS.map(slot => execFileSync('sh', ['-c', `docker logs ${slot} 2>&1`], { encoding: 'utf8' })).join('');

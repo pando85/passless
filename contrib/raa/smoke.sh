@@ -74,7 +74,11 @@ spki=$(node -p 'JSON.parse(process.argv[1]).spki' "$tls_json")
 
 say "daemon configuration: allow $rp_id (authenticate and register)"
 slot_setting=
-[ "$slots" = 0 ] || slot_setting='launcher_socket = "/run/launch/slots/launcher.sock"'
+# The address of the RAA container counts as public with slots, see below.
+raa_ip=203.0.113.40
+[ "$slots" = 0 ] || slot_setting="launcher_socket = \"/run/launch/slots/launcher.sock\"
+[agents.slot_network]
+blocked_networks = [\"$raa_ip\"]"
 cat >"$work/config.toml" <<EOF
 backend_type = "local"
 agents_only = true
@@ -127,7 +131,7 @@ if [ "$slots" != 0 ]; then
 	docker volume create "$launch" >/dev/null
 	docker run --rm --network none --user 0 --entrypoint install -v "$launch:/launch" "$image" \
 		-d -o 10001 -g 10001 -m 0700 /launch/slots
-	run_options+=(-v "$launch:/run/launch")
+	run_options+=(-v "$launch:/run/launch" --ip "$raa_ip" -e RAA_GATEWAY_BLOCKED_NETWORKS="$raa_ip")
 fi
 start_ms=$(date +%s%3N)
 # The run flags of README.md.
@@ -204,7 +208,8 @@ if [ "$slots" != 0 ]; then
 
 	say "ways out of the browser's network"
 	docker logs "$site"
-	RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_SLOTS="${slot_names[*]}" node "$here/smoke/egress.js"
+	RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_SLOTS="${slot_names[*]}" \
+		BLOCKED_URL="http://$raa_ip:8080/healthz" node "$here/smoke/egress.js"
 fi
 
 # The browser's own endpoints and the container's files stay out of reach (Chromium policy).
