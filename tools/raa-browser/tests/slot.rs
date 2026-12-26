@@ -1056,6 +1056,11 @@ fn attack() -> String {
                 won.push(dir.to_string());
             }
         }
+        for link in ["fd/0", "exe", "cwd", "root"] {
+            if fs::read_link(path.join(link)).is_ok() {
+                won.push(format!("link {link}"));
+            }
+        }
         for (space, kind) in [
             ("net", libc::CLONE_NEWNET),
             ("user", libc::CLONE_NEWUSER),
@@ -2067,8 +2072,8 @@ fn a_browser_gets_out_through_its_proxy_only() {
     let mut server = link.start(Part::Server, "escape");
     server.hears("up");
     server.tell("attack");
-    // The browser is two processes.
-    server.hears("4 seen, won []");
+    // The browser is two processes. The server can list the numbers of the browser's descriptors, but not what they are.
+    server.hears(r#"4 seen, won ["fd", "map_files"]"#);
     assert!(connections.try_recv().is_err());
     assert!(outside.accept().is_err());
     udp.set_nonblocking(true).unwrap();
