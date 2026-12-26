@@ -221,6 +221,18 @@ tests:
       - {series: 'raa_gateway_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="start_limit"}', values: 0 0 1x18 2+1x39}
     promql_expr_test:
       - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 20m, exp_samples: []}
-      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+      - expr: count by (alertname, quota) (ALERTS{alertstate="firing"})
         eval_time: 30m
-        exp_samples: [{labels: '{alertname="PasslessUserOverQuota"}', value: 1}]
+        exp_samples: [{labels: '{alertname="PasslessUserOverQuota", quota="sessions"}', value: 1}]
+
+  - name: one user has used up their part of the audit, and a page causes refusals now and then
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x60}
+      - {series: 'passless_quota_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", quota="audit"}', values: 0x18 0+1x40}
+      - {series: 'passless_quota_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", quota="audit_refusals"}', values: 0x18 1x40}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 18m, exp_samples: []}
+      - expr: count by (alertname, quota) (ALERTS{alertstate="firing"})
+        eval_time: 30m
+        exp_samples: [{labels: '{alertname="PasslessUserOverQuota", quota="audit"}', value: 1}]

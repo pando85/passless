@@ -394,6 +394,14 @@ Limit of the daemon's audit log in MiB; 0: none. Not `default`, which takes 0 fo
 {{- end -}}
 
 {{/*
+What each user may write into it in a day, in MiB; 0: any amount.
+*/}}
+{{- define "passless-raa.userMibPerDay" -}}
+{{- $max := .Values.audit.userMibPerDay -}}
+{{- if kindIs "invalid" $max -}}8{{- else -}}{{ int $max }}{{- end -}}
+{{- end -}}
+
+{{/*
 What the pod must start again for: both files, but without what the daemon and the gateway apply while they run. That is the
 rules for sites, and who gets which of the profiles.
 */}}
@@ -458,6 +466,18 @@ acknowledge_same_user_registration = {{ toJson . }}
 {{- end }}
 {{- with $everywhere }}
 acknowledge_global_same_user = {{ toJson . }}
+{{- end }}
+
+{{- /* TOML allows a table only once, so one in `extraConfig` replaces it. */ -}}
+{{- if not (regexMatch `(?m)^\s*\[\s*["']?agents["']?\s*\.\s*["']?limits["']?\s*\]` ($v.passless.extraConfig | default "")) }}
+
+[agents.limits]
+max_requests_per_session = 2
+{{- end }}
+{{- if not (regexMatch `(?m)^\s*\[\s*["']?agents["']?\s*\.\s*["']?quota["']?\s*\]` ($v.passless.extraConfig | default "")) }}
+
+[agents.quota]
+audit_mib_per_day = {{ include "passless-raa.userMibPerDay" . }}
 {{- end }}
 {{- if $v.vault.enabled }}
 

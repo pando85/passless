@@ -202,6 +202,7 @@ impl SettingsOfAll {
             vault: _,
             // The space of new browsers, which decides nothing.
             browser_profile_mib: _,
+            quota: _,
         } = config;
         Self {
             allow_automatic_human_path: *allow_automatic_human_path,
@@ -1178,6 +1179,7 @@ mod tests {
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: 512,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,

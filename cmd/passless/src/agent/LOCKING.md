@@ -44,7 +44,7 @@ checks (for example `sign_path_follows_the_lock_order`, and the `lock_order` uni
    files in place while they are verified or exported: `record` takes it under `append_lock`, and
    only tries to, except on a full disk; a reader takes it without `append_lock`. With `audit_stdout` it also takes the queue lock of
    `AuditStdout`, a leaf held only to add a record: the output is written by a thread that holds no
-   lock. A ceremony's records go through one
+   lock. The accounts of `AuditQuota` (`quota.rs`) are a leaf too, and never held while a record is written. A ceremony's records go through one
    `CeremonyAudit` (`operation_audit.rs`, ADR 0014 section 12): a refusal (`policy.deny`) and the
    reservation (`policy.allow`) are written where the ceremony stands, as before; the terminal
    record (`operation.terminal`) is written once by the ceremony's exit point

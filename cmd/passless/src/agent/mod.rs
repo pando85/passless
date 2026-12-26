@@ -36,6 +36,7 @@ pub mod peer_fd;
 pub mod policy_engine;
 pub mod profile_size;
 pub mod prompt;
+mod quota;
 pub mod refusal_ledger;
 pub mod register;
 pub mod runtime;

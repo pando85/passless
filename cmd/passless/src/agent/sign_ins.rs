@@ -74,6 +74,7 @@ fn is_policy(reason: PolicyDenyReason) -> bool {
             | R::GrantRevoked
             | R::PolicyRevoked
             | R::BudgetExhausted
+            | R::QuotaReached
     )
 }
 
@@ -336,6 +337,7 @@ mod tests {
             PolicyDenyReason::ActionNotAllowed,
             PolicyDenyReason::EscalationDenied,
             PolicyDenyReason::BudgetExhausted,
+            PolicyDenyReason::QuotaReached,
         ] {
             assert_eq!(state(reason), (SignInState::PolicyDenied, Some(reason)));
         }

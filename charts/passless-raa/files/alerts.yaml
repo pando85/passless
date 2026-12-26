@@ -106,15 +106,19 @@ groups:
           description: More than three sessions did not start within 15 minutes, for the reason above. Look at the log of the pods.
       - alert: PasslessUserOverQuota
         expr: >-
-          sum by (namespace, job)
-          (increase(raa_gateway_refusals_total{job="passless-raa-metrics", reason="start_limit"}[15m])) > 3
+          sum by (namespace, job, quota)
+          (label_replace(increase(raa_gateway_refusals_total{job="passless-raa-metrics", reason="start_limit"}[15m]),
+          "quota", "sessions", "", "")
+          or increase(passless_quota_refusals_total{job="passless-raa-metrics"}[15m])) > 3
         labels: {severity: warning}
         annotations:
-          summary: A user starts too many sessions
+          summary: A user has used up a quota ({{ $labels.quota }})
           description: >-
-            A user or token used up gateway.maxSessionStartsPerHour, and more than three new sessions were refused within 15
-            minutes. The gateway's audit names them, with the outcome start_limit. Often it is an agent that opens a session
-            for each call.
+            More than three requests were over it within 15 minutes. sessions: a user or token used up
+            gateway.maxSessionStartsPerHour, often with an agent that opens a session for each call. The gateway's audit names
+            them, with the outcome start_limit. audit: a user used up audit.userMibPerDay, and begins nothing new for now.
+            audit_refusals: a quarter of it went to refusals, often of a web page that asks again and again; more are only
+            counted. The daemon's log names the user for both, and passless agent-admin quota shows how much each used.
       - alert: PasslessSignInsFail
         expr: >-
           sum by (namespace, job) (increase(passless_ceremonies_total{job="passless-raa-metrics", result="error"}[15m])) > 3

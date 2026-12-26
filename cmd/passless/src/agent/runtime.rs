@@ -83,6 +83,8 @@ const MAX_COMPLETED_SESSIONS: usize = 256;
 const COMPLETED_SESSION_TTL: Duration = Duration::from_secs(600);
 /// Connections accepted from one socket before it is the next one's turn.
 const ACCEPTS_PER_SOCKET: usize = 8;
+/// How often the runtime looks for records about quotas that are due.
+const QUOTAS_INTERVAL: Duration = Duration::from_secs(60);
 /// How often the runtime looks for connections, ended sessions and expired leases.
 const LOOP_INTERVAL: Duration = Duration::from_millis(50);
 /// The same after the administrative socket had a full share of connections, so more may wait: each
@@ -1513,8 +1515,13 @@ impl AgentRuntime {
             mib => Some(u64::from(mib) << 20),
         };
         let audit_gate = Arc::new(
-            AuditGate::open_with(audit_path, stdout, audit_max_bytes)
-                .map_err(|e| RuntimeError::Audit(format!("failed to open audit gate: {}", e)))?,
+            AuditGate::open_with(
+                audit_path,
+                stdout,
+                audit_max_bytes,
+                agent_config.quota.audit_mib_per_day,
+            )
+            .map_err(|e| RuntimeError::Audit(format!("failed to open audit gate: {}", e)))?,
         );
 
         // Close the reservations that the previous run left open, before this run writes.
@@ -2074,6 +2081,7 @@ impl AgentRuntime {
 
     fn runtime_loop(self: &Arc<Self>) {
         info!("Agent runtime loop started");
+        let mut quotas_written = Instant::now();
 
         while !self.shutdown.load(Ordering::Acquire) {
             if self.shutdown_requested.load(Ordering::Acquire) {
@@ -2089,6 +2097,10 @@ impl AgentRuntime {
             self.prune_completed_sessions();
             // Write the late-use refusal counts of revoked bearers whose window has ended.
             self.sign_registry.flush_due_revoked_refusals();
+            if quotas_written.elapsed() > QUOTAS_INTERVAL {
+                self.audit_gate.write_due_quotas(false);
+                quotas_written = Instant::now();
+            }
 
             let dead = {
                 let mut browser_mgr = self.manager();
@@ -2602,6 +2614,7 @@ impl AgentRuntime {
         self.close_leases(&lease_ids, RevokeReason::DaemonShutdown);
         self.answer_pending_waits(true);
 
+        self.audit_gate.write_due_quotas(true);
         let stop_event = DaemonStopBuilder::new(StopReason::GracefulShutdown, 0).build();
         let _ = self.audit_gate.record(stop_event);
         self.audit_gate.flush_stdout();
@@ -2837,6 +2850,7 @@ impl AgentRuntime {
         // Reap exited/expired principals before applying the configured live-session limit.
         self.reap_expired_sessions();
         check_descriptors()?;
+        self.audit_gate.begin(profile_id, external_principal)?;
 
         let session_slot = self.managed_sessions.get(profile_id).ok_or_else(|| {
             ProtocolError::new(
@@ -4282,6 +4296,7 @@ impl AgentRuntime {
                 })?;
             self.set_config_applied(true, Some(0));
             self.escalation.set_cooldown(config.escalation_cooldown());
+            self.audit_gate.quota().set(config.quota.audit_mib_per_day);
             let removed: Vec<_> = current
                 .profiles_missing_in(&config)
                 .iter()
@@ -5639,6 +5654,7 @@ impl AdminHandler for AgentRuntime {
             AdminRequest::ShowSession { session_id } => self.handle_show_session(session_id),
             AdminRequest::RevokeSession { session_id } => self.handle_revoke_session(session_id),
             AdminRequest::RevokeAllSessions => self.handle_revoke_all_sessions(),
+            AdminRequest::Quota => Ok(AdminResponse::Quota(self.audit_gate.quota_report())),
             AdminRequest::AuditStatus => self.handle_audit_status(),
             AdminRequest::AuditVerify => self.handle_audit_verify(),
             AdminRequest::AuditExport { format } => self.handle_audit_export(format),
@@ -5779,6 +5795,17 @@ impl PrincipalHandler for AgentRuntime {
         let external_principal = managed.external_principal.clone();
         let client_roots = managed.client_roots();
         drop(sessions);
+
+        // Each of these is recorded. `EnsureBrowser` too, but only if it launches one.
+        if matches!(
+            request,
+            PrincipalRequest::BrowserCookies { .. }
+                | PrincipalRequest::BrowserControl { .. }
+                | PrincipalRequest::RequestAccess { .. }
+        ) {
+            self.audit_gate
+                .begin(&profile_id, external_principal.as_ref())?;
+        }
 
         match request {
             PrincipalRequest::Ping => Ok(PrincipalResponse::Pong),
@@ -6100,6 +6127,7 @@ mod tests {
     use crate::storage::tests::{BOTH_ORDERS, Damaged};
 
     mod over_limit;
+    mod quota;
     mod reload;
     mod session_end;
     mod sites;

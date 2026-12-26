@@ -379,7 +379,7 @@ socket: a check that cannot fail proves nothing.
 - **Quotas per user:** live sessions (all of a user's tokens and agents together), session starts, what they write into the
   audit, and browser memory. A user at the limit is refused without affecting the others. Not operations per day: a session
   has its limit of them already, and the two quotas before bound the rest. Built: session starts
-  (`max_session_starts_per_hour`), and `max_sessions` of a claim rule.
+  (`max_session_starts_per_hour`), `max_sessions` of a claim rule, and the audit (`agents.quota`).
 - **Audit per user:** the daemon's audit can be queried and exported by external principal, and the
   gateway logs the same principal, so one user's activity can be handed out without the others'.
 - `/healthz` for liveness; `/readyz` for readiness ([V2-F3](#v2-f3-upgrades-without-cutting-sessions)).
@@ -835,10 +835,9 @@ same rules, except during a rollout, when a pod that does not know a user asks t
 | Memory | 22 kB in the daemon for a profile with a locked store and five rules (measured); an open one was not measured. Browsers are limited by their slots |
 
 Each session start is a login to Vault and a few audit records. The daemon deletes its oldest records over 512 MiB
-(`audit_max_mib`). A limit on session starts comes with the quotas of [V2-E](#v2-e-operations-and-users).
+(`audit_max_mib`), and each user may write 8 MiB a day (`agents.quota`).
 
 Two users with four sessions each fill a pod of eight slots. For a large group, set `max_sessions_per_token` to 1 or 2.
-A budget for what one user writes into the audit is part of [V2-E](#v2-e-operations-and-users).
 
 ### Audit
 

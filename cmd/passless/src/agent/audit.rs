@@ -13,15 +13,19 @@ use nix::dir::Dir;
 use nix::fcntl::{Flock, FlockArg, OFlag, renameat};
 use nix::sys::stat::{Mode, SFlag};
 use nix::unistd::{UnlinkatFlags, dup, unlinkat};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::audit_events::{
-    AuditDeleteMeta, AuditEvent, DaemonRecoverBuilder, DeletedInAll, DeletedOf, RecoveryReason,
+    AuditDeleteMeta, AuditEvent, AuditEventClass, DaemonRecoverBuilder, DeletedInAll, DeletedOf,
+    RecoveryReason,
 };
 use super::audit_lines;
+use super::quota::{AuditQuota, Owner, Reached};
 
+use passless_core::agent::{ExternalPrincipal, ProfileId, QuotaReport};
 use passless_core::audit_stdout::{AuditStdout, ChainPosition, FLUSH_TIMEOUT};
-use passless_core::metrics::{self, AuditDeleteReason, Metrics};
+use passless_core::metrics::{self, AuditDeleteReason, Metrics, Quota};
 
 // # Integrity model
 //
@@ -176,7 +180,7 @@ fn io_error(context: &str, err: impl Into<io::Error>) -> AuditError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AuditReceipt {
     #[cfg(test)]
     pub sequence: u64,
@@ -672,7 +676,7 @@ struct Log {
     disk_full_at: Vec<u64>,
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
@@ -765,6 +769,7 @@ struct Settings {
     max_segment_size: u64,
     max_bytes: Option<u64>,
     stdout: Option<AuditStdout>,
+    quota: AuditQuota,
     #[cfg(test)]
     faults: Box<dyn FaultInjector + Sync>,
 }
@@ -778,6 +783,7 @@ impl Settings {
             max_segment_size,
             max_bytes,
             stdout,
+            quota: AuditQuota::default(),
             #[cfg(test)]
             faults: Box::new(NeverFail),
         }
@@ -827,6 +833,8 @@ pub struct AuditGate {
     stdout: Option<AuditStdout>,
     /// [`audit_lines::chain_id`], once known.
     chain: OnceLock<String>,
+    /// What each user wrote within a day.
+    quota: AuditQuota,
     metrics: Arc<Metrics>,
 }
 
@@ -839,17 +847,21 @@ impl Drop for AuditGate {
 impl AuditGate {
     #[cfg(test)]
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, AuditError> {
-        Self::open_with(dir, None, None)
+        Self::open_with(dir, None, None, 0)
     }
 
     /// Write each record to `stdout` too, and delete the oldest ones when the files would take more
-    /// than `max_bytes`. Without `max_bytes` none is ever deleted.
+    /// than `max_bytes`. Without `max_bytes` none is ever deleted. `quota_mib`: what each user may write
+    /// a day; 0: no quota.
     pub fn open_with(
         dir: impl AsRef<Path>,
         stdout: Option<AuditStdout>,
         max_bytes: Option<u64>,
+        quota_mib: u32,
     ) -> Result<Self, AuditError> {
-        Self::open_internal(dir, Settings::new(stdout, max_bytes))
+        let mut settings = Settings::new(stdout, max_bytes);
+        settings.quota = AuditQuota::new(quota_mib);
+        Self::open_internal(dir, settings)
     }
 
     #[cfg(test)]
@@ -932,6 +944,7 @@ impl AuditGate {
             append_lock: Mutex::new(()),
             stdout: settings.stdout,
             chain: OnceLock::new(),
+            quota: settings.quota,
             metrics: Arc::default(),
         };
 
@@ -1037,7 +1050,17 @@ impl AuditGate {
             return Ok(());
         }
 
-        let mut log = self.walk_log(&mut |_| Ok(()))?;
+        let yesterday = now_ms().saturating_sub(24 * 60 * 60 * 1000);
+        let counts = self.quota.is_on();
+        let mut log = self.walk_log(&mut |record| {
+            if counts && record.wall_time_ms > yesterday {
+                let event = serde_json::from_slice::<AuditEvent>(&record.payload);
+                if let Ok(event) = event {
+                    self.charge(event.class(), &record.payload, record.wall_time_ms);
+                }
+            }
+            Ok(())
+        })?;
         self.finish_deletion(&mut log)?;
         let Some(last) = log.segments.pop() else {
             return Err(AuditError::RecordsMissing("no file is left".into()));
@@ -1608,10 +1631,99 @@ impl AuditGate {
         }
     }
 
+    /// Write a record. A refusal is only counted if its user has no more of the quota for them.
     pub fn record(&self, event: AuditEvent) -> Result<AuditReceipt, AuditError> {
         self.check_circuit()?;
+        let class = event.class();
         let entry = Self::entry(&event)?;
+        if class == AuditEventClass::Refusal
+            && let Some((owner, _)) = self.owner_in(&entry.payload)
+            && let Err(due) =
+                self.quota
+                    .may_write_refusal(&owner, event.refusals(), entry.wall_time_ms)
+        {
+            self.metrics.quota_refusal(Quota::AuditRefusals);
+            for event in due {
+                log::warn!(
+                    "agent audit: {owner} causes more refusals than agents.quota allows; further ones are only counted"
+                );
+                self.write(Self::entry(&event)?)?;
+            }
+            return Ok(AuditReceipt::default());
+        }
+        let (payload, at) = (entry.payload.clone(), entry.wall_time_ms);
+        let receipt = self.write(entry)?;
+        self.charge(class, &payload, at);
+        Ok(receipt)
+    }
 
+    /// Whether something new may begin for this user, such as a session or a signature: whatever ends has
+    /// to be recorded, so nothing begins without room for that.
+    pub fn begin(
+        &self,
+        profile: &ProfileId,
+        principal: Option<&ExternalPrincipal>,
+    ) -> Result<(), Reached> {
+        let owner = Owner::new(profile, principal);
+        let Err((reached, due)) = self.quota.begin(&owner, profile, now_ms()) else {
+            return Ok(());
+        };
+        self.metrics.quota_refusal(Quota::Audit);
+        for event in due {
+            log::warn!(
+                "agent audit: {owner} has used up agents.quota.audit_mib_per_day: nothing new begins for {} s",
+                reached.free_in.as_secs()
+            );
+            let _ = self.record(event);
+        }
+        Err(reached)
+    }
+
+    /// Write how much the quotas refused, once an hour, and all at the `end` of the daemon.
+    pub fn write_due_quotas(&self, end: bool) {
+        for event in self.quota.due(now_ms(), end) {
+            let _ = self.record(event);
+        }
+    }
+
+    pub fn quota_report(&self) -> QuotaReport {
+        QuotaReport::new(self.quota.a_day(), self.quota.uses(now_ms()))
+    }
+
+    pub fn quota(&self) -> &AuditQuota {
+        &self.quota
+    }
+
+    /// Whose record it is, if there is a quota.
+    fn owner_in(&self, payload: &[u8]) -> Option<(Owner, Option<ProfileId>)> {
+        #[derive(Deserialize)]
+        struct Whose {
+            profile_id: Option<ProfileId>,
+            external_principal: Option<ExternalPrincipal>,
+        }
+        if !self.quota.is_on() {
+            return None;
+        }
+        let whose: Whose = serde_json::from_slice(payload).ok()?;
+        let owner = match (&whose.external_principal, &whose.profile_id) {
+            (Some(principal), _) => Owner::Principal(principal.clone()),
+            (None, Some(profile)) => Owner::Profile(profile.clone()),
+            // The end of a browser that no gateway's user had: its launch was charged.
+            (None, None) => return None,
+        };
+        Some((owner, whose.profile_id))
+    }
+
+    fn charge(&self, class: AuditEventClass, payload: &[u8], at: u64) {
+        if class != AuditEventClass::Daemon
+            && let Some((owner, profile)) = self.owner_in(payload)
+        {
+            let bytes = (12 + FRAME_OVERHEAD + payload.len()) as u64;
+            self.quota.charge(owner, profile, class, bytes, at);
+        }
+    }
+
+    fn write(&self, entry: Entry) -> Result<AuditReceipt, AuditError> {
         let _append = self
             .append_lock
             .lock()

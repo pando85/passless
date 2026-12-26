@@ -265,6 +265,7 @@ impl AgentRuntime {
         // authority profile. They are intentionally outside this principal's ownership namespace.
 
         check_descriptors()?;
+        self.audit_gate.begin(profile_id, external_principal)?;
 
         // The browser binary: the profile's `browser_command`, else `agents.browser_path`, else
         // auto-detection. Branded Google Chrome and chrome-headless-shell are refused (R14), and a
