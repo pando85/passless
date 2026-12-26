@@ -14,7 +14,7 @@ name: raa
 
 services:
   raa:
-    image: ${RAA_IMAGE:-ghcr.io/pando85/passless-raa:latest}
+    image: ${RAA_IMAGE:-ghcr.io/pando85/passless-raa:latest@sha256:c6ea161ffdb06991761fd44cf17e4631cc3f0bb89de62d815d3e23dbc9fc048d}
     restart: unless-stopped
     # Open calls, then the sessions and their browsers, end first (tools/raa-gateway/README.md, "Stopping").
     stop_grace_period: 45s
