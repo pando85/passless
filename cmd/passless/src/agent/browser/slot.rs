@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use passless_core::agent::config::CdpExposeMode;
+use passless_core::agent::config::{CdpExposeMode, is_proxy_flag};
 use passless_core::agent::{BrowserLeaseId, ProfileId};
 use passless_core::slot::{BROWSER_DIR, PROXY_PORT, Part, SlotFile};
 
@@ -332,8 +332,7 @@ fn proxy_args() -> [String; 2] {
 }
 
 fn command_line(config: &BrowserConfig) -> Result<Vec<String>, LaunchError> {
-    let is_of_proxy = |arg: &String| arg.contains("-proxy-") || arg.starts_with("--proxy-");
-    if let Some(arg) = config.extra_args.iter().find(|arg| is_of_proxy(arg)) {
+    if let Some(arg) = config.extra_args.iter().find(|arg| is_proxy_flag(arg)) {
         return Err(LaunchError::InvalidArg(format!(
             "{arg}: a browser in a slot reaches the network through the slot's own proxy; remove it from \
              browser_command"

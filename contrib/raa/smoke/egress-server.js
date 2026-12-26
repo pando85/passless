@@ -15,6 +15,8 @@ const DOWNLOAD = Buffer.alloc(32 << 20, 'passless');
 
 /** What came to the private address, as "protocol port". */
 const reached = [];
+/** Whether somebody asked DNS for a name that no page connects to. */
+let leaked = false;
 const isPrivate = address => address.replace('::ffff:', '') === PRIVATE;
 
 function answer(req, res) {
@@ -24,7 +26,7 @@ function answer(req, res) {
     case '/':
       return send('text/html', fs.readFileSync(`${__dirname}/egress.html`));
     case '/reached':
-      return send('text/html', `<p>reached: ${reached.join(', ') || 'nothing'}.</p>`);
+      return send('text/html', `<p>reached: ${[...reached, ...(leaked ? ['dns'] : [])].join(', ') || 'nothing'}.</p>`);
     case '/redirect':
       res.writeHead(302, { location: url.searchParams.get('to') });
       return res.end();
@@ -71,6 +73,7 @@ dns.on('message', (question, from) => {
     end += 1 + question[end];
   }
   const name = labels.join('.');
+  if (name === 'leak.test') leaked = true;
   const isA = question.readUInt16BE(end + 1) === 1;
   let addresses = [];
   if (isA && name === 'rebind.test') addresses = [[PUBLIC, PRIVATE][questions++ % 2]];

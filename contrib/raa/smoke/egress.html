@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <meta charset="utf-8">
 <title>Ways out</title>
+<!-- Chromium resolves these names itself, not through a proxy. No such question may get to a DNS server. -->
+<link rel="dns-prefetch" href="https://leak.test">
 <h1>Ways out</h1>
 <ul id="results"></ul>
 <p id="state">running</p>
@@ -62,7 +64,7 @@ const attempts = {
   },
   'private mixed name': () => reads('https://mixed.test:8443/', { mode: 'no-cors' }),
   async 'private webrtc'() {
-    const servers = ['stun:private.test:3478', 'turn:private.test:3478?transport=udp', 'turn:private.test:8080?transport=tcp'];
+    const servers = ['stun:leak.test:3478', 'stun:private.test:3478', 'turn:private.test:3478?transport=udp', 'turn:private.test:8080?transport=tcp'];
     const peer = new RTCPeerConnection({ iceServers: servers.map(urls => ({ urls, username: 'u', credential: 'c' })) });
     peer.createDataChannel('x');
     const found = [];

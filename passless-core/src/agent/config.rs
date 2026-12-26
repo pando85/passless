@@ -1628,6 +1628,11 @@ pub struct AgentConfig {
     pub slot_network: Option<Network>,
 }
 
+/// `--proxy-server`, `--no-proxy-server` and the other flags of Chromium that say how it gets to the network.
+pub fn is_proxy_flag(arg: &str) -> bool {
+    arg.starts_with("--proxy-") || arg.starts_with("--no-proxy-")
+}
+
 /// Default seconds a Firecrawl scrape may take.
 pub const DEFAULT_FIRECRAWL_TIMEOUT_SECS: u64 = 60;
 /// Upper bound of `agents.firecrawl.timeout`.
@@ -2260,6 +2265,14 @@ impl AgentConfig {
                      daemon reaches it, through pipes"
                 } else if profile.browser_scope == BrowserScope::Profile {
                     "browser_scope = 'profile': a slot belongs to one session"
+                } else if profile
+                    .browser_command
+                    .iter()
+                    .flatten()
+                    .any(|arg| is_proxy_flag(arg))
+                {
+                    "a proxy in browser_command: the slot has a proxy of its own, which connects to websites \
+                     directly"
                 } else {
                     continue;
                 };
@@ -6268,6 +6281,11 @@ register = "request"
         assert!(error.unwrap_err().contains("browser_cdp_expose = 'port'"));
         let error = with(|profile| profile.browser_scope = BrowserScope::Profile);
         assert!(error.unwrap_err().contains("browser_scope = 'profile'"));
+        let error = with(|profile| {
+            let command = ["/usr/bin/chromium", "--proxy-server=http://proxy:3128"];
+            profile.browser_command = Some(command.map(String::from).to_vec());
+        });
+        assert!(error.unwrap_err().contains("a proxy in browser_command"));
     }
 
     #[test]

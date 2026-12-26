@@ -1840,6 +1840,19 @@ impl AgentRuntime {
                     .map(|user| user.uid)
                     .collect();
                 let network = agent_config.slot_network.clone().unwrap_or_default();
+                // Without slots, Chromium follows them.
+                let proxy = ["https_proxy", "http_proxy", "all_proxy"]
+                    .into_iter()
+                    .find(|name| {
+                        [name.to_string(), name.to_uppercase()].iter().any(|name| {
+                            std::env::var_os(name).is_some_and(|value| !value.is_empty())
+                        })
+                    });
+                if let Some(name) = proxy {
+                    warn!(
+                        "{name} is set, but browsers in slots do not use it: they connect to websites directly"
+                    );
+                }
                 let slots = SlotPool::listen(path, daemon_uid, group, profile_uids, network)
                     .map_err(|e| RuntimeError::Config(format!("agents.launcher_socket: {e}")))?;
                 warn!(
