@@ -9,16 +9,13 @@
 //! nor a name that resolves differently for the browser; the browser policy and the network policy of
 //! the deployment are the control for those.
 
-use crate::backoff::IpNet;
 use crate::lookup::{self, Family, LookupError};
 use crate::share::{Full, Limits};
 
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
-use std::str::FromStr;
+use std::net::IpAddr;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use passless_core::addresses::{AddressRules, Refused};
 use url::{Host, ParseError, Url};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
@@ -27,85 +24,6 @@ pub const LOOKUPS: Limits = Limits {
     all: 128,
     per_user: 16,
 };
-
-/// One `allow_private` entry: an address, a network, or a host name with its subdomains.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub enum PrivateSite {
-    Network(IpNet),
-    Name(String),
-}
-
-impl FromStr for PrivateSite {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if let Ok(network) = text.parse() {
-            return Ok(Self::Network(network));
-        }
-        // A mistyped address must not become a name that matches nothing.
-        match Host::parse(text) {
-            Ok(Host::Domain(name)) if !name.contains('*') && !name.starts_with('.') => {
-                Ok(Self::Name(name.trim_end_matches('.').to_string()))
-            }
-            _ => Err(format!(
-                "invalid private site '{text}': use an address, a network or a host name (which \
-                 includes its subdomains)"
-            )),
-        }
-    }
-}
-
-impl TryFrom<String> for PrivateSite {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, Self::Error> {
-        text.parse()
-    }
-}
-
-impl From<PrivateSite> for String {
-    fn from(site: PrivateSite) -> Self {
-        site.to_string()
-    }
-}
-
-impl fmt::Display for PrivateSite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Network(network) => network.fmt(f),
-            Self::Name(name) => name.fmt(f),
-        }
-    }
-}
-
-/// The private sites the browser may open. Never the gateway machine itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AllowPrivate {
-    networks: Vec<IpNet>,
-    names: Vec<String>,
-}
-
-impl AllowPrivate {
-    pub fn new(sites: Vec<PrivateSite>) -> Self {
-        let mut allow = Self::default();
-        for site in sites {
-            match site {
-                PrivateSite::Network(network) => allow.networks.push(network),
-                PrivateSite::Name(name) => allow.names.push(name),
-            }
-        }
-        allow
-    }
-
-    fn names(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.');
-        self.names.iter().any(|name| {
-            host.strip_suffix(name.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-        })
-    }
-}
 
 /// Why a navigation URL is refused. The text is shown to the client; it never repeats the URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +50,7 @@ impl UrlRefusal {
                 "loopback, link-local and unspecified addresses and localhost are not allowed"
             }
             Self::Private => {
-                "the site is on a private network (the operator can list it in `allow_private`)"
+                "the site is on a private or blocked network (the operator can list it in `allow_private`)"
             }
             Self::LookupTimeout => "the address of the site could not be checked in time",
             Self::NoAnswer(Family::V4) => {
@@ -156,6 +74,15 @@ impl UrlRefusal {
     }
 }
 
+impl From<Refused> for UrlRefusal {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Local => Self::LocalHost,
+            Refused::Private => Self::Private,
+        }
+    }
+}
+
 /// Check a navigation URL as given to a tool.
 ///
 /// Every reading the browser side could make of the text must pass: the URL as parsed by a
@@ -164,7 +91,7 @@ impl UrlRefusal {
 /// or `https://` to such URLs; the host, and so the verdict, is the same for both).
 ///
 /// Returns the host names whose addresses are still to be checked with [`check_name`].
-pub fn check_url(raw: &str, allow: &AllowPrivate) -> Result<Vec<String>, UrlRefusal> {
+pub fn check_url(raw: &str, rules: &AddressRules) -> Result<Vec<String>, UrlRefusal> {
     // What a URL parser ignores: leading and trailing C0 controls and spaces, and every tab or
     // newline.
     let text: String = raw
@@ -177,13 +104,13 @@ pub fn check_url(raw: &str, allow: &AllowPrivate) -> Result<Vec<String>, UrlRefu
     if !has_scheme_prefix(&text) {
         // Without a scheme the host comes first: any reading that parses must be allowed.
         if let Ok(url) = Url::parse(&format!("https://{text}")) {
-            names.extend(check_parsed(&url, allow)?);
+            names.extend(check_parsed(&url, rules)?);
             readings += 1;
         }
     }
     match Url::parse(&text) {
         Ok(url) => {
-            names.extend(check_parsed(&url, allow)?);
+            names.extend(check_parsed(&url, rules)?);
             readings += 1;
         }
         Err(ParseError::RelativeUrlWithoutBase) => {}
@@ -214,7 +141,7 @@ fn has_scheme_prefix(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
 }
 
-fn check_parsed(url: &Url, allow: &AllowPrivate) -> Result<Option<String>, UrlRefusal> {
+fn check_parsed(url: &Url, rules: &AddressRules) -> Result<Option<String>, UrlRefusal> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(UrlRefusal::Scheme);
     }
@@ -231,20 +158,13 @@ fn check_parsed(url: &Url, allow: &AllowPrivate) -> Result<Option<String>, UrlRe
                 Ok(Some(domain))
             }
         }
-        Some(Host::Ipv4(ip)) => check_address(ip.into(), allow).map(|()| None),
-        Some(Host::Ipv6(ip)) => check_address(ip.into(), allow).map(|()| None),
+        Some(Host::Ipv4(ip)) => check_address(ip.into(), rules).map(|()| None),
+        Some(Host::Ipv6(ip)) => check_address(ip.into(), rules).map(|()| None),
     }
 }
 
-fn check_address(ip: IpAddr, allow: &AllowPrivate) -> Result<(), UrlRefusal> {
-    let ip = embedded_v4(ip);
-    if is_local(ip) {
-        Err(UrlRefusal::LocalHost)
-    } else if is_private(ip) && !allow.networks.iter().any(|net| net.contains(ip)) {
-        Err(UrlRefusal::Private)
-    } else {
-        Ok(())
-    }
+fn check_address(ip: IpAddr, rules: &AddressRules) -> Result<(), UrlRefusal> {
+    Ok(rules.check(ip, None)?)
 }
 
 /// Resolve a host name that [`check_url`] returned and check its addresses. One refused address is
@@ -259,20 +179,20 @@ fn check_address(ip: IpAddr, allow: &AllowPrivate) -> Result<(), UrlRefusal> {
 /// Each question to the resolver takes a `place` (see [`LOOKUPS`]).
 pub async fn check_name<P: Send + 'static>(
     name: &str,
-    allow: &AllowPrivate,
+    rules: &AddressRules,
     place: impl Fn() -> Result<P, Full>,
 ) -> Result<(), UrlRefusal> {
     let answer = lookup::all_addresses(name, LOOKUP_TIMEOUT, place).await;
-    check_answer(name, answer, allow)
+    check_answer(name, answer, rules)
 }
 
 fn check_answer(
     name: &str,
     answer: Result<Vec<IpAddr>, LookupError>,
-    allow: &AllowPrivate,
+    rules: &AddressRules,
 ) -> Result<(), UrlRefusal> {
     match answer {
-        Ok(addresses) => check_resolved(name, addresses.into_iter(), allow),
+        Ok(addresses) => check_resolved(name, addresses.into_iter(), rules),
         Err(LookupError::Answer(_)) => Ok(()),
         Err(LookupError::Late) => Err(UrlRefusal::LookupTimeout),
         Err(LookupError::Without(family)) => Err(UrlRefusal::NoAnswer(family)),
@@ -283,72 +203,12 @@ fn check_answer(
 fn check_resolved(
     name: &str,
     addresses: impl Iterator<Item = IpAddr>,
-    allow: &AllowPrivate,
+    rules: &AddressRules,
 ) -> Result<(), UrlRefusal> {
-    let listed = allow.names(name);
     for ip in addresses {
-        match check_address(ip, allow) {
-            Err(UrlRefusal::Private) if listed => {}
-            other => other?,
-        }
+        rules.check(ip, Some(name))?;
     }
     Ok(())
-}
-
-/// The IPv4 address inside an IPv4-mapped, IPv4-compatible, NAT64 (`64:ff9b::/96`) or 6to4
-/// (`2002::/16`) address.
-fn embedded_v4(ip: IpAddr) -> IpAddr {
-    let IpAddr::V6(v6) = ip else { return ip };
-    if v6.is_loopback() || v6.is_unspecified() {
-        return ip;
-    }
-    let [a, b, c, d, e, f, high, low] = v6.segments();
-    if [a, b, c, d, e, f] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        return Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)).into();
-    }
-    if a == 0x2002 {
-        return Ipv4Addr::from((u32::from(b) << 16) | u32::from(c)).into();
-    }
-    v6.to_ipv4().map_or(ip, IpAddr::V4)
-}
-
-/// `127.0.0.0/8`, `0.0.0.0/8`, `169.254.0.0/16`, `::1`, `::` and `fe80::/10`.
-fn is_local(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.octets()[0] == 0 || ip.is_link_local(),
-        IpAddr::V6(ip) => {
-            ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
-        }
-    }
-}
-
-/// Azure's platform (VM agent, DNS, health probes): only its machines reach it, but it is in a public
-/// range. <https://learn.microsoft.com/azure/virtual-network/what-is-ip-address-168-63-129-16>
-const AZURE_PLATFORM: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
-
-/// Networks that are not part of the public Internet: private use, shared address space, protocol
-/// assignments, benchmarking, multicast, reserved, unique local, site-local and local NAT64; and
-/// [`AZURE_PLATFORM`]. Some clusters number their pods from the less usual ones. The metadata services
-/// of other clouds are in these networks or link-local.
-fn is_private(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            ip.is_private()
-                || (a == 100 && (b & 0xc0) == 64)
-                || [a, b, c] == [192, 0, 0]
-                || (a == 198 && (b & 0xfe) == 18)
-                || a >= 224
-                || ip == AZURE_PLATFORM
-        }
-        IpAddr::V6(ip) => {
-            let [a, b, c, ..] = ip.segments();
-            (a & 0xfe00) == 0xfc00
-                || (a & 0xffc0) == 0xfec0
-                || (a & 0xff00) == 0xff00
-                || [a, b, c] == [0x64, 0xff9b, 1]
-        }
-    }
 }
 
 #[cfg(test)]
@@ -356,11 +216,14 @@ mod tests {
     use super::*;
 
     fn check_url(url: &str) -> Result<(), UrlRefusal> {
-        super::check_url(url, &AllowPrivate::default()).map(|_| ())
+        super::check_url(url, &AddressRules::default()).map(|_| ())
     }
 
-    fn allow(sites: &[&str]) -> AllowPrivate {
-        AllowPrivate::new(sites.iter().map(|site| site.parse().unwrap()).collect())
+    fn allow(sites: &[&str]) -> AddressRules {
+        AddressRules::new(
+            sites.iter().map(|site| site.parse().unwrap()).collect(),
+            vec![],
+        )
     }
 
     #[test]
@@ -481,34 +344,17 @@ mod tests {
     fn every_address_of_a_name_is_checked() {
         let addresses = ["8.8.8.8", "10.0.0.1"].map(|ip| ip.parse().unwrap());
         assert_eq!(
-            check_resolved("a.example", addresses.into_iter(), &AllowPrivate::default()),
+            check_resolved("a.example", addresses.into_iter(), &AddressRules::default()),
             Err(UrlRefusal::Private)
         );
     }
 
     #[test]
     fn returns_the_names_to_resolve() {
-        let names = |url| super::check_url(url, &AllowPrivate::default()).unwrap();
+        let names = |url| super::check_url(url, &AddressRules::default()).unwrap();
         assert_eq!(names("https://Example.COM./x"), ["example.com."]);
         assert_eq!(names("example.com/x"), ["example.com"]);
         assert!(names("http://8.8.8.8/").is_empty());
-    }
-
-    #[test]
-    fn parses_private_sites() {
-        for site in ["10.0.0.0/8", "10.0.0.1", "fd00::/8", "grafana", "a.example"] {
-            assert_eq!(site.parse::<PrivateSite>().unwrap().to_string(), site);
-        }
-        for site in [
-            "",
-            "10.0.0.0/33",
-            "*.a.example",
-            ".a.example",
-            "http://a.example",
-            "a b",
-        ] {
-            assert!(site.parse::<PrivateSite>().is_err(), "{site}");
-        }
     }
 
     #[test]
@@ -610,7 +456,7 @@ mod tests {
 
     #[test]
     fn a_name_without_an_answer_is_refused() {
-        let answer = |answer| check_answer("a.example", answer, &AllowPrivate::default());
+        let answer = |answer| check_answer("a.example", answer, &AddressRules::default());
         assert_eq!(
             answer(Err(LookupError::Late)),
             Err(UrlRefusal::LookupTimeout)

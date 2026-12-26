@@ -68,6 +68,11 @@ trusted_proxies = []
 allow_private = []
 # allow_private = ["192.168.1.0/24", "wiki.corp.example"]
 
+# Networks that are treated as private ones: those of your own machines, if they have public addresses, which is
+# usual with IPv6.
+blocked_networks = []
+# blocked_networks = ["2001:db8:5::/48"]
+
 # Users of an identity provider, by access token (docs/raa/oidc.md), besides the static tokens.
 # [[oidc]]
 # name = "idp"

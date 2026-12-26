@@ -1,3 +1,5 @@
+#[cfg(feature = "slot")]
+pub mod addresses;
 #[cfg(feature = "agent")]
 pub mod agent;
 pub mod audit_stdout;

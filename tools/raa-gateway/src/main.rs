@@ -10,17 +10,17 @@ use std::time::{Duration, SystemTime};
 
 use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand};
+use passless_core::addresses::{IpNet, PrivateSite};
 use passless_core::audit_stdout::AuditStdout;
 use raa_gateway::allowlist::McpServer;
 use raa_gateway::audit::{Audit, rfc3339_seconds};
-use raa_gateway::backoff::IpNet;
 use raa_gateway::config::{BackoffSettings, Resolved, Settings, allow_tool_flags};
 use raa_gateway::connections::Limits;
 use raa_gateway::daemon::Daemon;
 use raa_gateway::files::{open_files, raise_limit, restore_limit};
 use raa_gateway::handle::{EnvKeys, Handles, forbid_dumps, take_env_keys};
 use raa_gateway::metrics;
-use raa_gateway::navigation::{LOOKUPS, PrivateSite};
+use raa_gateway::navigation::LOOKUPS;
 use raa_gateway::peer::{DEFAULT_REACH, Members, PeerTls, Peers};
 use raa_gateway::ready::daemon_socket;
 use raa_gateway::server::{DEFAULT_MAX_LINE, REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
@@ -185,6 +185,15 @@ struct ServeArgs {
         value_delimiter = ','
     )]
     allow_private: Vec<PrivateSite>,
+    /// Network that is treated as a private one (repeatable): of a cluster's nodes, pods or services, if they
+    /// have public addresses.
+    #[arg(
+        long = "blocked-network",
+        value_name = "NETWORK",
+        env = "RAA_GATEWAY_BLOCKED_NETWORKS",
+        value_delimiter = ','
+    )]
+    blocked_networks: Vec<IpNet>,
     /// Environment variable passed to the wrappers (repeatable), besides PATH, HOME, the locale,
     /// XDG_* and the PASSLESS_* / browser variables they need; the rest of the gateway's
     /// environment is not.
@@ -338,6 +347,8 @@ fn settings(args: &ServeArgs) -> Result<Settings, String> {
         allowed_origins: (!args.allowed_origins.is_empty()).then(|| args.allowed_origins.clone()),
         trusted_proxies: (!args.trusted_proxies.is_empty()).then(|| args.trusted_proxies.clone()),
         allow_private: (!args.allow_private.is_empty()).then(|| args.allow_private.clone()),
+        blocked_networks: (!args.blocked_networks.is_empty())
+            .then(|| args.blocked_networks.clone()),
         pass_env: (!args.pass_env.is_empty()).then(|| args.pass_env.clone()),
         peer_address: args.peer_address,
         peer_service: args.peer_service.clone(),

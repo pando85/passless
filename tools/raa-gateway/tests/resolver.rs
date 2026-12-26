@@ -2,13 +2,14 @@
 //! namespaces of its own, with other files in `/etc`: it needs `unshare`, `mount` and `ip`, and user namespaces.
 
 use raa_gateway::lookup::Family;
-use raa_gateway::navigation::{AllowPrivate, UrlRefusal, check_name};
+use raa_gateway::navigation::{UrlRefusal, check_name};
 
 use std::collections::HashSet;
 use std::net::UdpSocket;
 use std::process::Command;
 use std::time::Duration;
 
+use passless_core::addresses::AddressRules;
 use tokio::task::JoinSet;
 
 /// Set in the process that has the namespaces.
@@ -207,7 +208,7 @@ async fn check(cases: &'static [Case]) {
     let mut checks = JoinSet::new();
     for (name, expected) in cases {
         checks.spawn(async move {
-            let checked = check_name(name, &AllowPrivate::default(), || Ok(())).await;
+            let checked = check_name(name, &AddressRules::default(), || Ok(())).await;
             (name, checked, expected)
         });
     }

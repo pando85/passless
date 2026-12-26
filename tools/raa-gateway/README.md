@@ -63,6 +63,7 @@ max_connections = 416            # see "Connections"; without it, what the open 
 allowed_origins = ["https://claude.ai"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
 allow_private = ["wiki.corp.example"]  # private sites agents may open: addresses, networks, names
+blocked_networks = ["203.0.113.0/24"]  # treated as private: public addresses of your own cluster or network
 pass_env = ["HTTPS_PROXY"]       # extra variables for the wrappers (see below)
 
 [backoff]
@@ -136,7 +137,7 @@ name resolves to may be:
   (`169.254.0.0/16`, `fe80::/10`), `localhost` and `*.localhost`;
 - private: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7` and the other networks
   outside the public Internet (`192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/3`, `fec0::/10`, `ff00::/8`), and
-  Azure's platform address (`168.63.129.16`), unless `allow_private` lists the address, its network, or the host
+  Azure's platform address (`168.63.129.16`), and what `blocked_networks` lists, unless `allow_private` lists the address, its network, or the host
   name (which includes its subdomains).
 
 Any spelling counts (numeric, hex or short IPv4, IPv4 inside IPv6, trailing dots, case, user info). A name

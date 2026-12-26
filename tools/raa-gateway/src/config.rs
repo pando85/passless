@@ -8,11 +8,10 @@
 //! name is looked up in `PATH`).
 
 use crate::allowlist::{Allowlists, McpServer};
-use crate::backoff::{BackoffConfig, IpNet, TrustedProxies};
+use crate::backoff::{BackoffConfig, TrustedProxies};
 use crate::connections::{MAX, MIN, fitting};
 use crate::drain::{self, Drain};
 use crate::files::open_files;
-use crate::navigation::{AllowPrivate, PrivateSite};
 use crate::oidc::{IssuerSettings, Oidc, SyncSettings};
 use crate::peer::{self, DEFAULT_PORT, PeerFiles};
 use crate::server::normalize_origin;
@@ -24,6 +23,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use passless_core::addresses::{AddressRules, IpNet, PrivateSite};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
@@ -80,6 +80,9 @@ pub struct Settings {
     /// Private sites the browser may open; the others are refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_private: Option<Vec<PrivateSite>>,
+    /// Networks that are treated as private ones, such as those of a cluster with public addresses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_networks: Option<Vec<IpNet>>,
     /// Environment variables passed to wrappers besides the built-in list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pass_env: Option<Vec<String>>,
@@ -270,6 +273,7 @@ impl Settings {
             allowed_origins: self.allowed_origins.or(lower.allowed_origins),
             trusted_proxies: self.trusted_proxies.or(lower.trusted_proxies),
             allow_private: self.allow_private.or(lower.allow_private),
+            blocked_networks: self.blocked_networks.or(lower.blocked_networks),
             pass_env: self.pass_env.or(lower.pass_env),
             peer_address: self.peer_address.or(lower.peer_address),
             peer_service: self.peer_service.or(lower.peer_service),
@@ -333,6 +337,7 @@ impl Settings {
             allowed_origins: self.allowed_origins.or(Some(Vec::new())),
             trusted_proxies: self.trusted_proxies.or(Some(Vec::new())),
             allow_private: self.allow_private.or(Some(Vec::new())),
+            blocked_networks: self.blocked_networks.or(Some(Vec::new())),
             pass_env: self.pass_env.or(Some(Vec::new())),
             peer_listen: self.peer_listen.or(self
                 .peer_address
@@ -510,8 +515,9 @@ impl Settings {
             peers,
             drain,
             backoff,
-            allowlists: Allowlists::new(overrides).allow_private(AllowPrivate::new(
+            allowlists: Allowlists::new(overrides).addresses(AddressRules::new(
                 settings.allow_private.unwrap_or_default(),
+                settings.blocked_networks.unwrap_or_default(),
             )),
             oidc,
         })
@@ -583,6 +589,8 @@ audit_log = "/var/log/raa/audit.jsonl"
 shutdown_grace = 3
 allowed_origins = ["https://Claude.ai/"]
 trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
+allow_private = ["10.1.0.0/16", "203.0.113.8/29"]
+blocked_networks = ["203.0.113.0/24"]
 pass_env = ["HTTPS_PROXY"]
 peer_address = "10.0.0.7"
 peer_service = "raa-peers.raa.svc"
@@ -645,6 +653,17 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
                 .collect::<Vec<_>>(),
             ["navigate_page", "take_snapshot"]
         );
+        for (ip, opens) in [
+            ("10.1.2.3", true),
+            ("10.2.2.3", false),
+            ("203.0.113.9", true),
+            ("203.0.113.1", false),
+            ("203.0.112.1", true),
+        ] {
+            let call = serde_json::json!({"name": "navigate_page", "arguments": {"url": format!("http://{ip}/")}});
+            let list = resolved.allowlists.get(McpServer::ChromeDevtools);
+            assert_eq!(list.check_call(Some(&call)).is_ok(), opens, "{ip}");
+        }
         // Unlisted servers keep their default.
         assert!(
             resolved

@@ -15,12 +15,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::str::FromStr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use passless_core::addresses::IpNet;
 
 /// Back-off parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,106 +61,6 @@ impl BackoffConfig {
     }
 }
 
-/// An IP network: an address and a prefix length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct IpNet {
-    addr: IpAddr,
-    prefix: u8,
-}
-
-impl IpNet {
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, canonical(ip)) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                mask_v4(ip, self.prefix) == mask_v4(net, self.prefix)
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                mask_v6(ip, self.prefix) == mask_v6(net, self.prefix)
-            }
-            _ => false,
-        }
-    }
-}
-
-impl FromStr for IpNet {
-    type Err = String;
-
-    /// `ADDRESS` or `ADDRESS/PREFIX`.
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let invalid = || format!("invalid address or network '{text}'");
-        let (addr, prefix) = match text.split_once('/') {
-            Some((addr, prefix)) => (addr, Some(prefix)),
-            None => (text, None),
-        };
-        let addr = canonical(addr.parse::<IpAddr>().map_err(|_| invalid())?);
-        let bits = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
-            Some(prefix) => prefix
-                .parse::<u8>()
-                .ok()
-                .filter(|prefix| *prefix <= bits)
-                .ok_or_else(invalid)?,
-            None => bits,
-        };
-        Ok(Self { addr, prefix })
-    }
-}
-
-impl TryFrom<String> for IpNet {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, Self::Error> {
-        text.parse()
-    }
-}
-
-impl From<IpNet> for String {
-    fn from(net: IpNet) -> Self {
-        net.to_string()
-    }
-}
-
-impl fmt::Display for IpNet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bits = if self.addr.is_ipv4() { 32 } else { 128 };
-        if self.prefix == bits {
-            write!(f, "{}", self.addr)
-        } else {
-            write!(f, "{}/{}", self.addr, self.prefix)
-        }
-    }
-}
-
-fn mask_v4(ip: Ipv4Addr, prefix: u8) -> u32 {
-    let bits = u32::from(ip);
-    if prefix == 0 {
-        0
-    } else {
-        bits & (u32::MAX << (32 - u32::from(prefix)))
-    }
-}
-
-fn mask_v6(ip: Ipv6Addr, prefix: u8) -> u128 {
-    let bits = u128::from(ip);
-    if prefix == 0 {
-        0
-    } else {
-        bits & (u128::MAX << (128 - u32::from(prefix)))
-    }
-}
-
-/// IPv4-mapped IPv6 addresses as IPv4.
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        v4 => v4,
-    }
-}
-
 /// Which hops may say who the client is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustedProxies {
@@ -186,7 +85,7 @@ impl TrustedProxies {
     /// reaches: walking from the peer leftwards, the first hop that is not trusted is the client.
     /// An unparsable hop stops the walk at the last address known.
     pub fn client<'a>(&self, peer: IpAddr, forwarded: impl IntoIterator<Item = &'a str>) -> IpAddr {
-        let mut client = canonical(peer);
+        let mut client = peer.to_canonical();
         if !self.trusts(client) {
             return client;
         }
@@ -211,11 +110,11 @@ impl TrustedProxies {
 /// `1.2.3.4`, `1.2.3.4:5678`, `2001:db8::1` or `[2001:db8::1]:5678`.
 fn parse_hop(hop: &str) -> Option<IpAddr> {
     if let Ok(ip) = hop.parse::<IpAddr>() {
-        return Some(canonical(ip));
+        return Some(ip.to_canonical());
     }
     hop.parse::<SocketAddr>()
         .ok()
-        .map(|addr| canonical(addr.ip()))
+        .map(|addr| addr.ip().to_canonical())
 }
 
 /// The key a client's failures are counted under: its address, or its /64 for IPv6.
@@ -224,8 +123,8 @@ pub struct ClientKey(IpAddr);
 
 impl ClientKey {
     pub fn new(ip: IpAddr) -> Self {
-        match canonical(ip) {
-            IpAddr::V6(v6) => Self(IpAddr::V6(Ipv6Addr::from(mask_v6(v6, 64)))),
+        match ip.to_canonical() {
+            IpAddr::V6(v6) => Self(IpAddr::V6(Ipv6Addr::from(u128::from(v6) >> 64 << 64))),
             v4 => Self(v4),
         }
     }
@@ -416,37 +315,14 @@ pub fn retry_after_secs(wait: Duration) -> u64 {
 mod tests {
     use super::*;
 
+    use std::net::Ipv4Addr;
+
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
     }
 
     fn key(text: &str) -> ClientKey {
         ClientKey::new(ip(text))
-    }
-
-    #[test]
-    fn parses_networks() {
-        let net: IpNet = "10.0.0.0/8".parse().unwrap();
-        assert!(net.contains(ip("10.1.2.3")));
-        assert!(net.contains(ip("::ffff:10.9.9.9")));
-        assert!(!net.contains(ip("11.0.0.1")));
-        assert!(!net.contains(ip("::1")));
-        let host: IpNet = "127.0.0.1".parse().unwrap();
-        assert!(host.contains(ip("127.0.0.1")));
-        assert!(!host.contains(ip("127.0.0.2")));
-        assert_eq!(host.to_string(), "127.0.0.1");
-        let v6: IpNet = "fd00::/8".parse().unwrap();
-        assert!(v6.contains(ip("fdab::1")));
-        assert!(!v6.contains(ip("fe80::1")));
-        assert_eq!(v6.to_string(), "fd00::/8");
-        let all: IpNet = "0.0.0.0/0".parse().unwrap();
-        assert!(all.contains(ip("203.0.113.1")));
-        for bad in ["", "10.0.0.0/33", "::/129", "10.0.0/8", "host", "1.2.3.4/x"] {
-            assert!(bad.parse::<IpNet>().is_err(), "{bad}");
-        }
-        let parsed: Vec<IpNet> = serde_json::from_str(r#"["::1", "10.0.0.0/8"]"#).unwrap();
-        assert_eq!(parsed.len(), 2);
-        assert!(serde_json::from_str::<IpNet>(r#""nope""#).is_err());
     }
 
     #[test]

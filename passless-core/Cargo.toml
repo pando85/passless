@@ -11,8 +11,9 @@ version.workspace = true
 default = []
 tpm = []
 agent = ["dep:psl", "dep:url", "slot", "sync"]
-# The messages between the daemon and the launcher of a browser slot (tools/raa-browser).
-slot = []
+# The messages between the daemon and the launcher of a browser slot (tools/raa-browser), and which addresses
+# its browser may open.
+slot = ["dep:url"]
 sync = ["dep:base64", "dep:hpke", "dep:serde_bytes", "dep:soft-fido2-ctap", "dep:url", "dep:zeroize"]
 
 [dependencies]

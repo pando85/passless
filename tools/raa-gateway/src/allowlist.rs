@@ -4,12 +4,13 @@
 //! advertised schema), where that one argument would undo the reason the tool is safe, and URL
 //! arguments it checks (see [`crate::navigation`]).
 
-use crate::navigation::{AllowPrivate, UrlRefusal, check_name, check_url};
+use crate::navigation::{UrlRefusal, check_name, check_url};
 use crate::share::Full;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use passless_core::addresses::AddressRules;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -210,7 +211,7 @@ pub struct Allowlist {
     /// Tool name to its arguments that must be an allowed navigation URL.
     url_arguments: BTreeMap<String, BTreeSet<String>>,
     /// The private sites those URLs may name.
-    allow_private: AllowPrivate,
+    addresses: AddressRules,
 }
 
 impl Default for Allowlist {
@@ -237,7 +238,7 @@ impl Allowlist {
             tools: tools.into_iter().collect(),
             denied_arguments: BTreeMap::new(),
             url_arguments: BTreeMap::new(),
-            allow_private: AllowPrivate::default(),
+            addresses: AddressRules::default(),
         }
     }
 
@@ -304,8 +305,8 @@ impl Allowlist {
                 continue;
             };
             let refused = |refusal| url_refusal(&tool, argument, refusal);
-            for name in check_url(url, &self.allow_private).map_err(refused)? {
-                check_name(&name, &self.allow_private, &place)
+            for name in check_url(url, &self.addresses).map_err(refused)? {
+                check_name(&name, &self.addresses, &place)
                     .await
                     .map_err(refused)?;
             }
@@ -342,7 +343,7 @@ impl Allowlist {
                     .filter(|(key, _)| urls.is_some_and(|urls| urls.contains(key.as_str())))
                 {
                     let checked = match value {
-                        Value::String(url) => check_url(url, &self.allow_private).map(|_| ()),
+                        Value::String(url) => check_url(url, &self.addresses).map(|_| ()),
                         _ => Err(UrlRefusal::NotAString),
                     };
                     if let Err(refusal) = checked {
@@ -436,9 +437,9 @@ impl Allowlists {
     }
 
     /// Let the browser of every server open these private sites.
-    pub fn allow_private(mut self, allow: AllowPrivate) -> Self {
+    pub fn addresses(mut self, rules: AddressRules) -> Self {
         for list in self.lists.values_mut() {
-            list.allow_private = allow.clone();
+            list.addresses = rules.clone();
         }
         self
     }
