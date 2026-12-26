@@ -553,6 +553,7 @@ register = {{ .register | default "deny" | toJson }}
 listen = "0.0.0.0:8080"
 audit_log = "/data/gateway-audit.jsonl"
 audit_max_bytes = {{ int64 $v.audit.gatewayMaxBytes }}
+audit_mib_per_day = {{ include "passless-raa.userMibPerDay" . }}
 server = {{ toJson $v.gateway.server }}
 idle_timeout = {{ int $v.gateway.idleTimeout }}
 max_sessions_per_token = {{ int $v.gateway.maxSessionsPerUser }}

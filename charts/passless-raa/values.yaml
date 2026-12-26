@@ -287,7 +287,7 @@ audit:
   daemonMaxMib: 512
   ## MiB of these that each user may write in a day: 8 are about 4000 sign-ins. A user over it gets no new session, browser
   ## or sign-in until some is free again, about 160 sign-ins an hour. So nobody can push out the records of the others.
-  ## 0: any amount.
+  ## Requests may write as much into the gateway's log. Over it they are served, but only counted there. 0: any amount.
   userMibPerDay: 8
 
 ## Prometheus metrics, at /metrics on port 9090 of the pod: sessions, refused requests, durations. They name no

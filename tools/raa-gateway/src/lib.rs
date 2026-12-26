@@ -7,6 +7,7 @@
 
 pub mod allowlist;
 pub mod audit;
+pub mod audit_share;
 pub mod backoff;
 pub mod config;
 pub mod connections;

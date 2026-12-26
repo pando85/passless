@@ -236,3 +236,30 @@ tests:
       - expr: count by (alertname, quota) (ALERTS{alertstate="firing"})
         eval_time: 30m
         exp_samples: [{labels: '{alertname="PasslessUserOverQuota", quota="audit"}', value: 1}]
+
+  - name: a client with an expired token tries without end, an agent repeats a refused call for a while, one a little all the time, and many find no room
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x180}
+      - {series: 'raa_gateway_auth_failures_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="expired_token"}', values: 0+300x180}
+      - {series: 'raa_gateway_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="refused"}', values: 0x60 0+300x15 4500x105}
+      - {series: 'raa_gateway_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="url_refused"}', values: 0+20x180}
+      - {series: 'raa_gateway_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="gateway_session_limit"}', values: 0+300x180}
+      - {series: 'raa_gateway_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="gateway_stopping"}', values: 0+300x180}
+    promql_expr_test:
+      - {expr: 'count_over_time(ALERTS{alertstate="firing"}[3h])', eval_time: 180m, exp_samples: []}
+
+  - name: somebody causes refusals without end, at two pods
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x90}
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 1x90}
+      - {series: 'raa_gateway_refusals_total{job="passless-raa-metrics", namespace="raa", pod="a", reason="refused"}', values: 0x10 0+20x80}
+      - {series: 'raa_gateway_refusals_total{job="passless-raa-metrics", namespace="raa", pod="b", reason="method_not_allowed"}', values: 0x10 0+20x80}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 40m, exp_samples: []}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 60m
+        exp_samples:
+          - labels: ALERTS{alertname="PasslessManyRefusals", alertstate="firing", severity="warning", namespace="raa", job="passless-raa-metrics"}
+            value: 1
