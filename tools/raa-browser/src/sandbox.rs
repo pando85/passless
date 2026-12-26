@@ -4,7 +4,8 @@
 //!    program's listening sockets and hands them up. It ends as soon as the next one is there, which then
 //!    is a child of the launcher.
 //! 2. The first process of the new PID namespace waits for the program and ends with its exit code. The
-//!    kernel then ends all that the program started. From inside the namespace nobody can name a
+//!    kernel then ends all that the program started. Until then it keeps open what the program's Landlock rules
+//!    are about. From inside the namespace nobody can name a
 //!    process outside of it: not to stop it, and not to change its limits or its priority.
 //! 3. The program.
 
@@ -14,12 +15,12 @@ use crate::seccomp::{self, Filter};
 use std::ffi::OsString;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixListener;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
-use passless_core::slot::{self, PROXY_PORT, Part, RELAY_PORT, SIGN_SOCKET};
+use passless_core::slot::{self, MAX_FDS, PROXY_PORT, Part, RELAY_PORT, SIGN_SOCKET};
 use serde::{Deserialize, Serialize};
 
 /// `raa-browser inner server|browser PROGRAM [ARG...]`
@@ -201,17 +202,26 @@ fn run_program(program: &[OsString]) -> Result<i32, String> {
     // The program must not trace this process, which has the channel for a moment more. A program that is
     // executed starts without this mark.
     protect()?;
+    let (to_keep, kept) = UnixStream::pair().map_err(|e| format!("cannot make a socket: {e}"))?;
+    // Nobody reads it. What the program puts in there stays open until this process ends.
+    let _kept = above_channel(kept.into()).map_err(|e| format!("cannot copy a socket: {e}"))?;
     // SAFETY: this process has one thread.
     let child = match unsafe { libc::fork() } {
         -1 => return Err(failed("cannot start a process")),
         0 => {
             landlock::hide_processes()
+                .and_then(|entries| {
+                    let entries: Vec<_> = entries.iter().map(AsFd::as_fd).collect();
+                    let mut some = entries.chunks(MAX_FDS);
+                    some.try_for_each(|some| slot::send(to_keep.as_fd(), &(), some))
+                })
                 .map_err(|e| format!("cannot hide the processes of the slot: {e}"))?;
             let error = Command::new(&program[0]).args(&program[1..]).exec();
             return Err(format!("cannot run {}: {error}", program[0].display()));
         }
         child => child,
     };
+    drop(to_keep);
     // The program has them. A pipe ends only when nobody has it, and the launcher waits for the end of
     // the channel.
     for fd in 0..=CHANNEL {
@@ -227,6 +237,17 @@ fn run_program(program: &[OsString]) -> Result<i32, String> {
             _ if libc::WIFSTOPPED(status) => {}
             _ if libc::WIFSIGNALED(status) => return Ok(128 + libc::WTERMSIG(status)),
             _ => return Ok(libc::WEXITSTATUS(status)),
+        }
+    }
+}
+
+/// The same with a number that is not among the descriptors of a program.
+fn above_channel(fd: OwnedFd) -> io::Result<OwnedFd> {
+    // SAFETY: a plain call; the descriptor is new.
+    unsafe {
+        match libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, CHANNEL + 1) {
+            -1 => Err(io::Error::last_os_error()),
+            copy => Ok(OwnedFd::from_raw_fd(copy)),
         }
     }
 }

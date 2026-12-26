@@ -97,13 +97,20 @@ pub fn run(socket: &Path) -> Result<(), String> {
     }
     match landlock::active() {
         Some(version) => log(format_args!("Landlock is active (ABI {version})")),
-        None => log(
-            "WARNING: Landlock is not active, so two things are not protected here. Whoever takes over a browser can \
-             read in /proc which addresses other browsers and the clients of the gateway are connected to, if they \
-             share this container's network. Whoever takes over the proxy of a browser can read the files of its \
-             session, such as cookies. Use a kernel that has it (5.13 or newer, with `landlock` in `lsm`) and a \
-             seccomp profile that allows it",
-        ),
+        None => {
+            // An old one is enough for the proxy.
+            let proxy = if landlock::is_available() {
+                ""
+            } else {
+                "Whoever takes over the proxy of a browser can read the files of its session, such as cookies. "
+            };
+            log(format_args!(
+                "WARNING: Landlock is not active for sessions, so not everything is protected here. Whoever takes over \
+                 a browser can read in /proc which addresses other browsers and the clients of the gateway are \
+                 connected to, if they share this container's network. {proxy}Full protection needs Linux 5.19 or newer \
+                 with `landlock` in `lsm`, and a seccomp profile that allows it"
+            ));
+        }
     }
     if slot.volumes.total() >= limits.memory {
         log(

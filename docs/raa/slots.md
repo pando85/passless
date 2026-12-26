@@ -329,14 +329,16 @@ flowchart TB
 - **The proxy cannot open the files of its session**, such as cookies: with the kernel's Landlock it gives up all but `/etc` and the
   system's libraries. It works without Landlock too (a kernel older than 5.13 or without `landlock` in its `lsm` list, or a seccomp
   profile that refuses it), and a proxy that was taken over could then read those files.
-- **The slot says at its start whether Landlock is active**: `Landlock is active (ABI 5)`, or a warning that names what is not
-  protected. The metric `passless_browser_slots_without_landlock` counts the slots without it.
+- **Full protection needs Linux 5.19 or newer.** On 5.13 to 5.18 Landlock protects the files from the proxy, but not the connections of
+  other users from a session ([below](#what-the-network-of-a-slot-does-not-do)): there it would keep every program from moving a file
+  to another directory. The slot says at its start what it has: `Landlock is active (ABI 5)`, or a warning that names what is not protected.
+  The metric `passless_browser_slots_without_landlock` counts the slots with that warning.
 - **It logs no site.** At most once a minute it writes to the slot's log how many connections to private or blocked addresses it
   refused, and how often DNS did not answer. If sites of yours stopped working, look there, and list them in `allow_private`.
 - **An agent learns that a site can't be reached, and not why.** A private name, one that does not exist and one without an answer
   look the same to it, so that no page can find out what there is on your network.
 
-What the network of a slot does not do:
+### What the network of a slot does not do
 
 - **It does not limit what is sent to public addresses.** A question to DNS is a way out too: a name such as
   `secret.attacker.example` gets to the attacker's DNS server.
@@ -344,10 +346,15 @@ What the network of a slot does not do:
   browser as well.
 - **It cannot tell sites of `allow_private` apart by user.** They are open for all.
 - **It hides the connections of other users only with Landlock.** The containers of a pod share a network, and the kernel lists its
-  connections in `/proc/<pid>/net` of every process there. A session cannot read these files of other processes. Without Landlock it
-  can: whoever took over a browser, with code outside of Chromium's own sandbox, then sees which addresses the browsers of *other*
+  connections in `/proc/<pid>/net` of every process there. A session cannot read these files of other processes. Without Landlock, or
+  on a kernel older than 5.19, it can: whoever took over a browser, with code outside of Chromium's own sandbox, then sees which addresses the browsers of *other*
   users are connected to, with the Unix user of their slot, and the addresses of the gateway's clients. They cannot use or read these
   connections. People who must not share that need pods of their own there.
+- **It does not hide how much the pod sends and receives.** `/sys/class/net` has the sums for its network interfaces, with no addresses.
+- **It was not tested on hosts with IPv6 only.** NAT64 with the usual prefix `64:ff9b::/96` is recognised, so private IPv4 addresses behind it are
+  refused. If yours has another prefix, list that in `blocked_networks`.
+
+### Its limits and settings
 
 | Limit for each browser | Value | Over it |
 | --- | --- | --- |
@@ -581,7 +588,8 @@ The launcher tries out what a session needs before it connects, and says in the 
 | `... is used by another slot` | Two slots share a volume: give each its own |
 | `WARNING: the container may swap` | It connects all the same. Turn swap off, see [above](#what-a-browser-can-fill-up) |
 | `/ can be written to` | Make the root of the container read-only |
-| `WARNING: Landlock is not active` | It connects all the same. Use a kernel that has it and the seccomp profile `contrib/raa/seccomp.json`, see [above](#the-network) |
+| `WARNING: Landlock is not active` | It connects all the same. Use Linux 5.19 or newer with `landlock` in its `lsm` list, and the seccomp profile `contrib/raa/seccomp.json`, see [above](#the-network) |
+| An MCP server or a program of its own says `EACCES` for a file in `/proc` | With Landlock, only the first program of a session can read about itself in `/proc/self`, and what it starts cannot. Both read general files such as `/proc/meminfo` |
 | `WARNING: this container is in the public network ...` | It says this with the first browser. If the machines there are yours, list the network in `blocked_networks`, see [above](#the-network) |
 | `/data can be written to`, or another path | Mount nothing there that the slot's user can write to. The image declares a volume at `/data`, so a container has one even with a read-only root: mount an empty one over it, read-only (`--tmpfs /data:ro,size=4k`, or an `emptyDir` with `readOnly: true`) |
 | `the container has no memory limit` | Set one that covers the volumes and the browser |

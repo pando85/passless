@@ -12,6 +12,11 @@ const VERSION: libc::c_uint = 1;
 const RULE_PATH_BENEATH: libc::c_int = 1;
 const READ_FILE: u64 = 1 << 2;
 const READ_DIR: u64 = 1 << 3;
+/// To move or link a file to another directory. Landlock refuses that to everybody whom it restricts at all, unless
+/// a rule allows it.
+const REFER: u64 = 1 << 13;
+/// The first version that has `REFER`, from Linux 5.19 on.
+const WITH_REFER: i64 = 2;
 
 /// `struct landlock_ruleset_attr` of the first version, which newer kernels take too.
 #[repr(C)]
@@ -48,9 +53,19 @@ fn version() -> io::Result<Option<i64>> {
     }
 }
 
-/// The version of Landlock that restricts what runs in this slot. `None`: nothing does.
+/// Whether the proxy can give up its files.
+pub fn is_available() -> bool {
+    matches!(version(), Ok(Some(_)))
+}
+
+/// The version of Landlock that hides processes from the sessions of this slot. `None`: nothing does.
 pub fn active() -> Option<u32> {
-    let version = version().ok().flatten()?;
+    for_sessions(version().ok().flatten())
+}
+
+/// With the first version no program could move a file to another directory, and working programs come first.
+fn for_sessions(version: Option<i64>) -> Option<u32> {
+    let version = version.filter(|version| *version >= WITH_REFER)?;
     version.try_into().ok()
 }
 
@@ -67,8 +82,8 @@ pub fn read_only_below(paths: &[&str]) -> io::Result<()> {
         3 | 4 => 15,
         _ => 16,
     };
-    let paths = paths.iter().map(PathBuf::from).collect();
-    restrict((1 << kinds) - 1, READ_FILE | READ_DIR, paths)
+    let rules = paths.iter().map(|path| (path.into(), READ_FILE | READ_DIR));
+    restrict((1 << kinds) - 1, rules.collect()).map(drop)
 }
 
 /// What a program may read of `/proc` beside its own directory: nothing there is about a process.
@@ -85,28 +100,33 @@ const GENERAL: [&str; 9] = [
 ];
 
 /// From now on this process and what it starts read no file about another process: `/proc` names those outside of
-/// its PID namespace too, and `/proc/PID/net` has the connections of their network. Chromium's sandbox lists
-/// directories there, which goes on. Does nothing if there is no Landlock.
-pub fn hide_processes() -> io::Result<()> {
-    if version()?.is_none() {
-        return Ok(());
+/// its PID namespace too, and `/proc/PID/net` has the connections of their network. What it starts cannot read
+/// about itself either. Chromium's sandbox lists directories there, which goes on. Does nothing if there is no
+/// Landlock for sessions.
+///
+/// Somebody has to keep what this returns open for as long as the program runs. A rule belongs to an inode, and the
+/// kernel makes a new one for an entry of `/proc` that it had dropped from its cache: without a rule, so the program
+/// could not read it any more.
+pub fn hide_processes() -> io::Result<Vec<OwnedFd>> {
+    if for_sessions(version()?).is_none() {
+        return Ok(Vec::new());
     }
     // Landlock only knows what is allowed.
-    let mut paths = Vec::new();
+    let mut rules = Vec::new();
     for entry in std::fs::read_dir("/")? {
         let path = entry?.path();
         if path != Path::new("/proc") {
-            paths.push(path);
+            rules.push((path, READ_FILE | REFER));
         }
     }
     let proc = Path::new("/proc");
-    paths.extend(GENERAL.iter().map(|name| proc.join(name)));
-    paths.push(proc.join("self"));
-    restrict(READ_FILE, READ_FILE, paths)
+    let names = GENERAL.iter().chain(&["self"]);
+    rules.extend(names.map(|name| (proc.join(name), READ_FILE)));
+    restrict(READ_FILE | REFER, rules)
 }
 
-/// Refuse the kinds of access in `handled`, but `allowed` below `paths`.
-fn restrict(handled: u64, allowed: u64, paths: Vec<PathBuf>) -> io::Result<()> {
+/// Refuse the kinds of access in `handled`, but those of each rule below its path. Returns the paths that exist, open.
+fn restrict(handled: u64, paths: Vec<(PathBuf, u64)>) -> io::Result<Vec<OwnedFd>> {
     let rules = Ruleset {
         handled_access_fs: handled,
     };
@@ -124,8 +144,9 @@ fn restrict(handled: u64, allowed: u64, paths: Vec<PathBuf>) -> io::Result<()> {
         ))?;
         OwnedFd::from_raw_fd(fd as i32)
     };
-    for path in paths {
-        let dir = match File::options()
+    let mut open = Vec::new();
+    for (path, allowed) in paths {
+        let entry = match File::options()
             .read(true)
             .custom_flags(libc::O_PATH)
             .open(path)
@@ -133,9 +154,15 @@ fn restrict(handled: u64, allowed: u64, paths: Vec<PathBuf>) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             result => result?,
         };
+        // The kernel takes no rule about directories for a file.
+        let files_only = !entry.metadata()?.is_dir();
         let rule = PathBeneath {
-            allowed_access: allowed,
-            parent_fd: dir.as_raw_fd(),
+            allowed_access: if files_only {
+                allowed & READ_FILE
+            } else {
+                allowed
+            },
+            parent_fd: entry.as_raw_fd(),
         };
         // SAFETY: a plain call with a valid pointer.
         check(unsafe {
@@ -147,6 +174,7 @@ fn restrict(handled: u64, allowed: u64, paths: Vec<PathBuf>) -> io::Result<()> {
                 0,
             )
         })?;
+        open.push(entry.into());
     }
     // SAFETY: plain calls.
     unsafe {
@@ -157,5 +185,16 @@ fn restrict(handled: u64, allowed: u64, paths: Vec<PathBuf>) -> io::Result<()> {
             0,
         ))?;
     }
-    Ok(())
+    Ok(open)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_need_a_landlock_that_lets_them_move_files() {
+        let versions = [None, Some(1), Some(2), Some(7)];
+        assert_eq!(versions.map(for_sessions), [None, None, Some(2), Some(7)]);
+    }
 }

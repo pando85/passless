@@ -173,7 +173,7 @@ impl Link {
     }
 
     fn challenge(&self) -> slot::Volumes {
-        self.challenge_with(true)
+        self.challenge_with(landlock_for_sessions())
     }
 
     fn challenge_with(&self, has_landlock: bool) -> slot::Volumes {
@@ -325,7 +325,10 @@ struct Options {
     read_only: &'static [&'static str],
     /// Which of the launcher's standard descriptors is a terminal.
     terminal: Option<RawFd>,
-    landlock: bool,
+    /// The error that all calls of Landlock get, and not the kernel's own answer.
+    no_landlock: Option<i32>,
+    /// Run in a control group of its own, which the test can take memory from.
+    own_group: bool,
 }
 
 impl Default for Options {
@@ -336,15 +339,23 @@ impl Default for Options {
             memory: MEMORY.to_string(),
             read_only: &["/", "/dev"],
             terminal: None,
-            landlock: true,
+            no_landlock: None,
+            own_group: false,
         }
     }
 }
 
+/// Whether this kernel has a Landlock that is good enough for sessions: from Linux 5.19 on.
+fn landlock_for_sessions() -> bool {
+    let (none, version) = (std::ptr::null::<u8>(), 1);
+    // SAFETY: with this flag the call only returns a number.
+    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, none, 0usize, version) >= 2 }
+}
+
 /// As if the kernel had no Landlock, for this process and what it starts.
-fn without_landlock() -> std::io::Result<()> {
+fn without_landlock(error: i32) -> std::io::Result<()> {
     let step = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
-    let refuse = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+    let refuse = libc::SECCOMP_RET_ERRNO | error as u32;
     let mut steps = [
         step((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0, 0, 0),
         step(
@@ -392,6 +403,15 @@ impl Container {
         fs::write(groups.join("memory.max"), options.memory + "\n").unwrap();
         fs::write(groups.join("memory.swap.max"), format!("{SWAP}\n")).unwrap();
         let mut command = Command::new("bwrap");
+        if options.own_group {
+            command = Command::new("systemd-run");
+            // SAFETY: a plain call.
+            let user = unsafe { libc::getuid() };
+            // It becomes the program that it starts.
+            command
+                .env("XDG_RUNTIME_DIR", format!("/run/user/{user}"))
+                .args(["--user", "--scope", "--quiet", "--collect", "bwrap"]);
+        }
         command
             .args([
                 "--unshare-user",
@@ -442,9 +462,9 @@ impl Container {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap());
-        if !options.landlock {
+        if let Some(error) = options.no_landlock {
             // SAFETY: only system calls, and nothing is allocated.
-            unsafe { command.pre_exec(without_landlock) };
+            unsafe { command.pre_exec(move || without_landlock(error)) };
         }
         let mut other_end = None;
         if let Some(fd) = options.terminal {
@@ -522,7 +542,7 @@ fn slot() -> (tempfile::TempDir, Daemon, Container, Link) {
 fn slot_with(options: Options) -> (tempfile::TempDir, Daemon, Container, Link) {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::listen(dir.path());
-    let landlock = options.landlock;
+    let landlock = landlock_for_sessions() && options.no_landlock.is_none();
     let container = Container::start(dir.path(), options);
     let link = daemon
         .accept(WAIT)
@@ -1012,6 +1032,7 @@ fn program() {
             use std::os::linux::net::SocketAddrExt;
             use std::os::unix::net::SocketAddr;
             say("up".into());
+            let dir = Path::new(own);
             let mut own = Vec::new();
             loop {
                 let line = hear();
@@ -1032,6 +1053,12 @@ fn program() {
                     }
                     "abstract" => failure(UnixStream::connect_addr(&abstract_name())),
                     "attack" => attack(to.parse().unwrap()),
+                    "move" => move_files(dir),
+                    // By this process itself: the rules know its own directory, and not those of its children.
+                    "read" => {
+                        let refused = to.split(' ').filter(|path| fs::read(path).is_err());
+                        format!("cannot read {:?}", refused.collect::<Vec<_>>())
+                    }
                     "flood" => {
                         let start = Instant::now();
                         (0..360).for_each(|_| drop(through_proxy(to)));
@@ -1069,6 +1096,20 @@ fn through_proxy(to: &str) -> String {
     let mut text = String::new();
     client.read_to_string(&mut text).unwrap();
     format!("{} {text}", answer[3])
+}
+
+/// Move and link files between two directories, as programs do to put a finished file in its place.
+fn move_files(dir: &Path) -> String {
+    let [from, to] = ["from", "to"].map(|name| dir.join(name));
+    let results = || {
+        fs::create_dir(&from)?;
+        fs::create_dir(&to)?;
+        fs::write(from.join("file"), "x")?;
+        fs::hard_link(from.join("file"), to.join("link"))?;
+        fs::rename(from.join("file"), to.join("file"))?;
+        fs::rename(&from, to.join("dir"))
+    };
+    failure(results())
 }
 
 /// Look into all processes of the slot but this one and the first process of its PID namespace, and do all to them
@@ -1230,7 +1271,7 @@ fn programs_reach_the_daemon_through_the_sockets_that_it_got() {
     link.end();
     assert!(
         container.log().contains("/browser can take 32 MiB")
-            && container.log().contains("Landlock is active (ABI ")
+            && container.log().contains("Landlock is active (ABI ") == landlock_for_sessions()
             && container.log().contains("the container may swap") == (swap() > 0),
         "{}",
         container.log()
@@ -2014,12 +2055,64 @@ const NETWORK: &str = "ip link set lo up && ip route add local 203.0.113.0/24 de
      ip -6 route add local 2001:db8::/32 dev lo && ip address add 203.0.113.9/32 dev lo && \
      ip address add 192.0.2.9/24 dev lo && ip address add 198.51.100.9/24 dev lo && exec \"$@\"";
 
+#[test]
+#[ignore = "needs bubblewrap"]
+fn programs_move_files_between_directories() {
+    let (_dir, _daemon, _container, link) = slot();
+    for part in [Part::Server, Part::Browser] {
+        let mut program = link.start(part, "escape");
+        program.hears("up");
+        program.tell("move");
+        program.hears("works");
+    }
+    link.end();
+}
+
+/// The kernel drops entries of `/proc` from its cache then, and a rule of Landlock does not hold for a new one.
+#[test]
+#[ignore = "needs bubblewrap and the user's systemd"]
+fn programs_read_proc_after_memory_was_short() {
+    let (_dir, _daemon, container, link) = slot_with(Options {
+        own_group: true,
+        ..Options::default()
+    });
+    let group = fs::read_to_string(format!("/proc/{}/cgroup", container.child.id())).unwrap();
+    let group = group.trim().strip_prefix("0::/").unwrap();
+    assert!(group.contains("run-"), "{group}");
+    let mut programs = [Part::Server, Part::Browser].map(|part| link.start(part, "escape"));
+    for program in &mut programs {
+        program.hears("up");
+    }
+    // It frees all that it can, and says so if that is less.
+    let _ = fs::write(
+        Path::new("/sys/fs/cgroup")
+            .join(group)
+            .join("memory.reclaim"),
+        "1G",
+    );
+    for program in &mut programs {
+        program.tell(
+            "read /proc/self/stat /proc/self/maps /proc/cpuinfo /proc/meminfo /proc/stat \
+             /proc/sys/kernel/osrelease /proc/loadavg /proc/uptime /proc/version",
+        );
+        program.hears("cannot read []");
+    }
+    link.end();
+}
+
 /// It works, and says what is not protected.
 #[test]
 #[ignore = "needs bubblewrap"]
 fn a_slot_without_landlock_says_so() {
+    // The kernel has none, it is not among the security modules, or a seccomp profile refuses it.
+    for error in [libc::ENOSYS, libc::EOPNOTSUPP, libc::EPERM] {
+        without_landlock_says_so(error);
+    }
+}
+
+fn without_landlock_says_so(error: i32) {
     let (_dir, _daemon, container, link) = slot_with(Options {
-        landlock: false,
+        no_landlock: Some(error),
         ..Options::default()
     });
     let log = container.log();
@@ -2153,12 +2246,17 @@ fn a_browser_gets_out_through_its_proxy_only() {
     // The launcher and the proxy belong to the same user, in another user and PID namespace, and are in the
     // container's network.
     browser.tell("attack 2");
-    browser.hears("won []");
+    let won = browser.hear().unwrap();
+    assert_eq!(won == "won []", landlock_for_sessions(), "{won}");
     let mut server = link.start(Part::Server, "escape");
     server.hears("up");
     server.tell("attack 4");
-    // The browser is two processes. The server can list the numbers of the browser's descriptors, but not what they are.
-    server.hears(r#"won ["fd", "map_files"]"#);
+    if !landlock_for_sessions() {
+        assert!(server.hear().unwrap().contains("\"net/tcp\""));
+    } else {
+        // The browser is two processes. The server can list the numbers of the browser's descriptors, but not what they are.
+        server.hears(r#"won ["fd", "map_files"]"#);
+    }
     assert!(connections.try_recv().is_err());
     assert!(outside.accept().is_err());
     udp.set_nonblocking(true).unwrap();
