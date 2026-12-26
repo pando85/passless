@@ -429,7 +429,7 @@ lost_questions() {
 # question that is repeated is never lost again, so no failure is bad luck. First without the chart's DNS settings, where
 # the system's resolver waits 5 seconds and the programs must ask again themselves.
 part_dns() {
-	local options lost resolver
+	local options lost resolver settings
 	cluster 1
 	start 1
 	for options in 'dnsConfig.options=[]' ''; do
@@ -439,10 +439,9 @@ part_dns() {
 		resolver=$(k exec deploy/passless-raa -c raa -- grep '^options' /etc/resolv.conf)
 		echo "$resolver"
 		# The sign-ins alone do not tell whether the pod has the chart's settings: they must work without them too.
-		case $resolver in
-		*ndots:4*timeout:1*attempts:4*) [ -z "$options" ] ;;
-		*) [ -n "$options" ] ;;
-		esac
+		# Each of the three exactly once. The kubelet writes them in any order.
+		settings=$(tr ' ' '\n' <<<"$resolver" | grep -E '^(attempts|ndots|timeout):' | sort | xargs)
+		if [ "$settings" = "attempts:4 ndots:4 timeout:1" ]; then [ -z "$options" ]; else [ -n "$options" ]; fi
 		lose_questions
 		gate lossy alice bob
 		lost=$(lost_questions)
