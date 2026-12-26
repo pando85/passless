@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.37.1](https://github.com/pando85/passless/tree/v0.37.1) - 2026-12-26
+
+This release keeps the daemon responsive when a browser or an agent's program misbehaves. Nothing in your configuration has to change.
+
+### Changed
+
+- End a browser that no longer reads what the daemon sends it for `passless agent browser-control`. The agent is told, and can start a new one (#856)
+- End a program of an agent or a browser that does not start within 30 seconds, or is stopped before. The error says what happened (#856)
+- End a browser whose profile has directories nested deeper than 64 levels. The daemon's log says so. Chromium itself needs 7, however deep a website nests its own. See [The space of a browser](https://github.com/pando85/passless/blob/v0.37.1/docs/agents/configuration.md#the-space-of-a-browser) (#856)
+- Stop after 30 seconds when the profile of a browser is deleted. What is left is named `removing-…` in the browsers' runtime directory, and is deleted at the next start of the daemon or when a browser finds the volume full (#856)
+- Give the browsers of each `browser_user` their own limit of open connections for sign-ins, 48 by default. Before, all browsers shared one (#856)
+- Build the RAA image on newer base images (#702) ([a1a09df](https://github.com/pando85/passless/commit/a1a09df6dab4c14f43a74726b7ff74fd9dfb0e13))
+
+### Fixed
+
+- Answer all other agents while one browser hangs that is driven with `passless agent browser-control` (#856)
+- Delete the profile of a browser completely also if its directories are nested deeply (#856)
+- Write the last audit records also when a browser does not read its answer while the daemon stops (#856)
+
 ## [v0.37.0](https://github.com/pando85/passless/tree/v0.37.0) - 2026-12-26
 
 Agents can now use Playwright MCP and chrome-devtools-mcp with a browser that opens no port on your computer. Passless asks you before a passkey is exported, and before the sync sends passkeys to a new place. The audit logs can have a limit. Agent mode, remote agent access (RAA) and the sync are still experimental.
