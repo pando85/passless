@@ -171,6 +171,21 @@ docker compose up -d
 - **From 0.37.0 or older, with your own `config.toml`:** add `[agents.quota]` with `audit_mib_per_day = 8`, so that no user
   can [push out the audit records of the others](../agents/audit.md#a-quota-for-each-user). In your own `gateway.toml`, the key
   `audit_mib_per_day = 8` above the first `[table]` does [the same for requests](security.md#the-audit-trail).
+- **From 0.37.1 or older:** an agent can no longer create a passkey in a store that has
+  [512 or more](../agents/rules.md#at-most-512-passkeys). Sign-ins with all of them still work.
+- **From 0.37.1 or older:** [`/tmp` is in memory and has a size](security.md#temporary-files), 512 MiB for eight sessions. In the Helm
+  chart it was on the node's disk, so a pod can now take that much more memory: look at its limit. In your own `compose.yaml` or
+  `docker run`, write `/tmp:size=512m` in place of `/tmp`.
+- **From 0.37.1 or older, with the image's own `config.toml` or the Helm chart:** the MCP servers now reach the browser
+  through the daemon, and [the browser opens no port](../agents/browser-tools.md#pipe-mode). Playwright MCP,
+  chrome-devtools-mcp and `passless_scrape`, all that the image has, work with it. A few things are smaller or refused:
+  - a file that an agent uploads to a site can have about 12 MB at most, and a screenshot or a PDF 64 MB;
+  - `passless_scrape` sends at most about 15 KiB of cookies for a page;
+  - `newCDPSession` fails in code for `browser_run_code_unsafe`, a tool that is off unless you allow it.
+
+  To go back, set `browser_cdp_expose = "port"` in your own `config.toml`, or `passless.browserCdpExpose: port` in the chart.
+  **If you use this chart with an image older than 0.37.0, you must do that:** its MCP servers cannot
+  reach the browser without the port.
 - Live MCP sessions end on restart. A client's next request on its old session gets 404, and it
   must initialize a new one.
 

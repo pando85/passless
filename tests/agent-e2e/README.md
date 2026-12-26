@@ -247,7 +247,7 @@ E2E-77 (RAA V1 security review): navigation URLs naming the gateway host (every 
 link-local) or another scheme than http(s) are refused (-32602, audit `url_refused`) and never reach Playwright MCP or a
 loopback listener.
 E2E-78 (RAA V1 security review): Playwright file arguments (`filename` of screenshots and snapshots) are refused and hidden;
-each wrapper and its Playwright MCP server run in a private `raa-session-*` directory removed with the session, with the
+each wrapper and its Playwright MCP server run in a private `raa-tmp-*` directory removed with the session, with the
 gateway's environment reduced to its allowlist.
 E2E-79 (RAA V1 security review): against the real Playwright MCP, requests other than ping, tools/list and tools/call
 get -32601, other notifications than `notifications/initialized` are dropped, client responses get 400, each audited as a

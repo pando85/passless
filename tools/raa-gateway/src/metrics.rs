@@ -8,6 +8,7 @@
 use crate::audit::{Audit, Event};
 use crate::daemon::Daemon;
 use crate::peer::forward::Forwards;
+use crate::temp_files;
 
 use passless_core::metrics::{
     AuditDeleteReason, Calls, CeremonyAction, DaemonMetrics, OperationResult, Quota,
@@ -198,6 +199,17 @@ impl Metrics {
         let name = "raa_gateway_sessions_limit";
         describe(out, name, "gauge", "Most live sessions, max_sessions.")?;
         sample(out, name, &[], max_sessions)?;
+
+        if let Some(volume) = temp_files::volume() {
+            let name = "raa_gateway_temp_volume_used_bytes";
+            let help = "What is used of the volume with the temporary files of sessions.";
+            describe(out, name, "gauge", help)?;
+            sample(out, name, &[], volume.used)?;
+            let name = "raa_gateway_temp_volume_size_bytes";
+            let help = "The size of the volume with the temporary files of sessions.";
+            describe(out, name, "gauge", help)?;
+            sample(out, name, &[], volume.size)?;
+        }
 
         let name = "raa_gateway_draining_seconds";
         let help = "How long the gateway has been draining; 0 if it is not.";

@@ -23,12 +23,12 @@ Inside the container:
   container's user can read. With [Vault](vault.md) the key alone opens nothing.
 - **Nothing reaches the host's authenticator.** There is no `/dev/uhid` and no D-Bus: the host sees
   no security key, and the container cannot sign for a browser outside it.
-- **The browser's DevTools port** (`browser_cdp_expose = "port"`) is bound to 127.0.0.1 inside the
-  container. Do not publish it, and see [the browser's own endpoints](#the-browsers-own-endpoints)
-  for why the agent's browser must not reach it either. With `browser_cdp_expose = "pipe"` in the
-  profile the browser opens no such port: the MCP servers reach it through the daemon's filtering
-  [relay](../agents/browser-tools.md#pipe-mode), which refuses every other process and every request
-  of a web page. `port` stays the setting of the image for now.
+- **The browser opens no DevTools port.** In the image's configuration and in the chart the MCP servers
+  reach the browser through the daemon's filtering [relay](../agents/browser-tools.md#pipe-mode)
+  (`browser_cdp_expose = "pipe"`), which refuses every other process and every request of a web page.
+  With `"port"` the browser listens on 127.0.0.1 inside the container instead. Do not publish that port, and
+  see [the browser's own endpoints](#the-browsers-own-endpoints) for why the agent's browser must not reach
+  it either.
 
 The compose file runs the container with no capabilities, `no-new-privileges`, a read-only root
 file system and a seccomp profile that adds only what Chromium's sandbox needs. Only Caddy publishes
@@ -62,6 +62,23 @@ The daemon notices afterwards that a browser is over its limit, so this is not a
 - **One user with four sessions** that all write at full speed can fill the volume for a moment, until the browsers are
   closed. Browsers of other users may then not start (`no_space`), and those that run can end. A larger volume (`runSize` in
   the chart) makes this less likely.
+
+## Temporary files
+
+The MCP servers write screenshots, snapshots and logs to `/tmp`, which is in memory and has a size: 512 MiB in `compose.yaml` and,
+for eight sessions, in the chart (`tmpSize`). The sessions share it, so the gateway keeps them apart:
+
+- Each session has a directory of its own there. File arguments of the MCP servers, for tools that you allow yourself, reach
+  only this one, also through symlinks.
+- The directory goes with the session. If the gateway is killed, the next one deletes what is left.
+- After each call, the oldest files go if a session has more than 32 MiB or 1000 files. The newest one and those of the last ten
+  seconds stay. Agents do not notice: they cannot open the files, only read their paths in some answers.
+
+Only a few tools that are off by default open a file of an earlier call, such as the heap snapshots of chrome-devtools-mcp. If that
+file is gone, the call says that it does not exist, and the agent has to take it again.
+
+If `/tmp` is full all the same, calls fail in all sessions until some of them end. The agent gets a note that says so, the
+gateway logs a warning, and [metrics](metrics.md) show how full it is. A single call that writes a very large file can do that for a moment.
 
 ## What the shared user exposes
 
@@ -106,8 +123,9 @@ Caddy's fixed address, so a client cannot choose the address it is throttled and
 
 ## The browser's own endpoints
 
-"Navigate anywhere" includes the container itself. The DevTools port is on the browser's loopback,
-and the browser reads the container's files, so an agent with only allowlisted tools could:
+"Navigate anywhere" includes the container itself. The browser reads the container's files, and with
+`browser_cdp_expose = "port"` its DevTools port is on its own loopback. So without the layers below, an agent
+with only allowlisted tools could:
 
 - open `http://127.0.0.1:<port>/json/list` or the DevTools inspector, and drive the browser
   through its CDP WebSocket with every command the gateway's allowlist refuses;
@@ -115,7 +133,7 @@ and the browser reads the container's files, so an agent with only allowlisted t
 - through CDP, make the browser download files into `/data`, for example a `.gitconfig` that runs
   a command on the next git operation of the `pass` backend.
 
-Three layers close this:
+Three layers close this, with either setting:
 
 - **Chromium policy in the image.** A managed policy
   ([chromium-policy.json](../../contrib/raa/chromium-policy.json), installed root-owned and
@@ -133,7 +151,7 @@ Three layers close this:
   the URL in the call: a page that redirects to `http://127.0.0.1:<port>/` gets past it, and the
   policy stops that.
 
-Do not set `browser_cdp_port` in the RAA profile. Unset, every browser picks a random loopback
+With `"port"`, do not set `browser_cdp_port` in the RAA profile. Unset, every browser picks a random loopback
 port, so a page does not know where the endpoint is (a fixed one would be in this documentation),
 and concurrent sessions, each with its own browser, do not collide: the daemon refuses a fixed
 port with more than one session per profile.

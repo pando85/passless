@@ -513,7 +513,7 @@ timeout = {{ int $v.firecrawl.timeout }}
 [{{ $profile }}]
 mode = "same-user"
 principal_user = "passless"
-browser_cdp_expose = "port"
+browser_cdp_expose = {{ $v.passless.browserCdpExpose | default "pipe" | toJson }}
 max_session_ttl = {{ int $v.passless.maxSessionTtl }}
 max_operations = {{ int $v.passless.maxOperations }}
 {{- with $v.passless.browserCommand }}

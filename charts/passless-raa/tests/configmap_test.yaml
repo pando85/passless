@@ -162,6 +162,17 @@ tests:
       passless.browserCommand: ["/bin/sh", 'a "quoted" \ arg']
     asserts:
       - matchRegex: {path: 'data["config.toml"]', pattern: 'browser_command = \["/bin/sh","a \\"quoted\\" \\\\ arg"\]'}
+  - it: Opens no port for a browser
+    set: {users: [{name: alice}, {name: bob}]}
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'agents.profiles."alice"\]\n(.+\n)*browser_cdp_expose = "pipe"\n'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'agents.profiles."bob"\]\n(.+\n)*browser_cdp_expose = "pipe"\n'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '"port"'}
+  - it: Opens a port for a browser when asked to
+    set: {users: [{name: alice}], passless.browserCdpExpose: port}
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: 'browser_cdp_expose = "port"\n'}
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: '"pipe"'}
   - it: Lets one user sign in at every site
     set:
       users:

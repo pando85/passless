@@ -96,7 +96,7 @@ auth_mount = "jwt-sync"
 [agents.profiles.alice]
 mode = "same-user"
 principal_user = "passless"
-browser_cdp_expose = "port"
+browser_cdp_expose = "pipe"
 pre_request_actions = ["authenticate"]
 # The test CA is trusted for this browser only, by key pin.
 browser_command = ["/usr/local/bin/chromium", "--headless=new", "--ignore-certificate-errors-spki-list=$spki"]
@@ -137,7 +137,7 @@ printf '%s\n' 'https://raa.test {' 'tls /tls/chain.pem /tls/key.pem' \
 chmod 644 "$work"/*.toml "$work/Caddyfile"
 docker run -d --name "$run_id-raa" --network "$run_id" --network-alias gateway.test -p 127.0.0.1::8080 \
 	--security-opt seccomp="$here/seccomp.json" --security-opt no-new-privileges --cap-drop ALL \
-	--read-only --tmpfs /tmp --tmpfs /data:uid=10001,gid=10001,mode=0700 --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 \
+	--read-only --tmpfs /tmp:size=512m --tmpfs /data:uid=10001,gid=10001,mode=0700 --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 \
 	--shm-size 256m -v "$work/idp/ca.pem:/ca.pem:ro" -e SSL_CERT_FILE=/ca.pem \
 	-v "$work/config.toml:/etc/passless/config.toml:ro" -v "$work/gateway.toml:/etc/raa-gateway/config.toml:ro" \
 	-e PASSLESS_ENCRYPTION_KEY="$(openssl rand -base64 32)" "$image" >/dev/null

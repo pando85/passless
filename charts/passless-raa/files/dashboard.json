@@ -1316,8 +1316,8 @@
   {
    "id": 23,
    "type": "timeseries",
-   "title": "Volume for browser profiles",
-   "description": "How full it is in each pod",
+   "title": "Volumes for browser profiles and temporary files",
+   "description": "How full they are in each pod",
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
@@ -1336,7 +1336,16 @@
       "uid": "${datasource}"
      },
      "expr": "passless_profile_volume_used_bytes{namespace=\"$namespace\", job=\"$job\", pod=~\"$pod\"} / passless_profile_volume_size_bytes{namespace=\"$namespace\", job=\"$job\", pod=~\"$pod\"}",
-     "legendFormat": "{{pod}}"
+     "legendFormat": "{{pod}}: browsers"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     },
+     "expr": "raa_gateway_temp_volume_used_bytes{namespace=\"$namespace\", job=\"$job\", pod=~\"$pod\"} / raa_gateway_temp_volume_size_bytes{namespace=\"$namespace\", job=\"$job\", pod=~\"$pod\"}",
+     "legendFormat": "{{pod}}: temporary files"
     }
    ],
    "fieldConfig": {

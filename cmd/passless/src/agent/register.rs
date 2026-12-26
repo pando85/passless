@@ -11,6 +11,7 @@ use passless_core::agent::protocol::{
 use passless_core::agent::{CredentialRef, ProfileId, RuleAction, RuleIdentity};
 use passless_core::config::SecurityConfig;
 use passless_core::metrics::StorageOperation;
+use passless_core::sync::MAX_PASSKEYS;
 
 use super::audit::AuditGate;
 use super::audit_events::{AuditAction, EscalationDenyCause, PolicyDenyReason};
@@ -145,6 +146,22 @@ struct Fresh<'a> {
     algorithm: i32,
     user_id: Vec<u8>,
     guard: &'a mut ClaimGuard,
+}
+
+/// The refusal of a passkey for a store that has [`MAX_PASSKEYS`] or more. The sync has the same limit,
+/// so whatever an agent creates can be synced.
+fn passkey_limit() -> (PolicyDenyReason, ProtocolError) {
+    (
+        PolicyDenyReason::PasskeyLimit,
+        ProtocolError::new(
+            ErrorCode::Forbidden,
+            format!(
+                "this store has {MAX_PASSKEYS} passkeys or more, so an agent cannot create another one; \
+                 sign-ins still work"
+            ),
+            RecommendedAction::Abort,
+        ),
+    )
 }
 
 /// The attestation inside a replayed or joined outcome.
@@ -291,7 +308,8 @@ impl RegisterHandler {
     /// 5. replay key, then budget; for `request`, the replay key only, then this ceremony's own
     ///    escalation (not joinable), and after approval the budget and the one-use approval that
     ///    the pre-key-use re-check requires ([`Self::register_escalated`]);
-    /// 6. backend operation lock, `excludeCredentials` (`InvalidStateError`);
+    /// 6. backend operation lock, `excludeCredentials` (`InvalidStateError`), [`MAX_PASSKEYS`]; for
+    ///    `request`, this limit also before a person is asked;
     /// 7. durable audit reservation;
     /// 8. immediately before key use: revocation epoch, live re-resolve, session validity;
     /// 9. key generation, then a final session check before the credential is written.
@@ -539,6 +557,8 @@ impl RegisterHandler {
             Claim::Fresh(mut guard) => {
                 let mut key_used = false;
                 let prepared = match prepared {
+                    // Before a person is asked, or a pre-approval is spent, for nothing.
+                    Some(_) if self.is_full() => Err(self.deny(target, passkey_limit())),
                     Some(Prepared::PreApprovalAvailable) => {
                         match self.take_pre_approval(ctx, &matched.rule, target, &req.origin, audit)
                         {
@@ -723,6 +743,12 @@ impl RegisterHandler {
             }
         }
         Ok(response)
+    }
+
+    /// Whether the store has as many passkeys as an agent may fill it with.
+    fn is_full(&self) -> bool {
+        let storage = lock_order::lock(&self.credential_storage, LockLevel::Storage);
+        storage.count_credentials() >= MAX_PASSKEYS
     }
 
     /// Whether this bearer's principal session has a usable pre-approval for the RP: the look
@@ -930,6 +956,11 @@ impl RegisterHandler {
             ));
         }
 
+        // After the exclude list: a site then still learns that the account has a passkey.
+        if storage.count_credentials() >= MAX_PASSKEYS {
+            return Err(self.deny(target, passkey_limit()));
+        }
+
         // 7. Durable audit reservation before key use (invariant 16). From here every exit path
         //    ends in the ceremony's terminal record (`CeremonyAudit::conclude`).
         target.audit.reserve(target)?;
@@ -1066,6 +1097,24 @@ impl RegisterHandler {
                 RecommendedAction::Retry,
             )
         })?;
+        // The locks cover this daemon. In Vault, another one or the sync may have stored a passkey since
+        // the check above. Both then see too many here, and both can be refused: the next try succeeds.
+        match storage.count_now() {
+            Ok(count) if count > MAX_PASSKEYS => {
+                if let Err(e) = storage.delete(&credential_id) {
+                    warn!(
+                        "profile '{}': cannot delete the passkey for {normalized_rp} that is over the limit of \
+                         {MAX_PASSKEYS}, and that the site never got: {e}",
+                        ctx.profile_id
+                    );
+                }
+                let (reason, error) = passkey_limit();
+                target.audit.fail(reason);
+                return Err(error);
+            }
+            Ok(_) => {}
+            Err(e) => debug!("cannot count the passkeys again after a registration: {e}"),
+        }
         target
             .audit
             .created(CredentialRef::with_default_domain(&credential_id));
@@ -1224,8 +1273,11 @@ pub(crate) mod tests {
     use crate::agent::escalation::{EscalationService, PromptEvent};
     use crate::agent::granted_rules::{GrantKind, GrantedRulesStore};
     use crate::storage::CredentialStorage;
+    use crate::storage::envelope::tests::keyring;
     use crate::storage::local::tests::credential;
     use crate::storage::tests::Damaged;
+    use crate::storage::vault::VaultStorage;
+    use crate::storage::vault::tests::{FakeVault, jwt};
     use passless_core::agent::config::ANY_RP_ID as WILDCARD_RP_ID;
     use passless_core::agent::{
         AgentConfig, AgentMode, AgentProfileConfig, AgentRpRule, BrowserScope, CredentialSelection,
@@ -1804,6 +1856,129 @@ pub(crate) mod tests {
             "a credential of another RP in excludeCredentials must be ignored: {:?}",
             result.err()
         );
+    }
+
+    /// Fill the store of `f` with `count` passkeys of another site.
+    fn fill(f: &RegisterTestFixture, count: usize) {
+        let mut storage = f.storage.lock().unwrap();
+        for n in 0..count {
+            let mut passkey = credential(0);
+            passkey.id = n.to_be_bytes().to_vec();
+            passkey.rp.id = "other.example".into();
+            storage
+                .write(crate::storage::credential_ref(&passkey))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_agent_creates_no_passkey_in_a_full_store() {
+        let f = RegisterTestFixture::new();
+        fill(&f, MAX_PASSKEYS - 1);
+        let ctx = f.make_ctx();
+        let register = |challenge: &[u8]| {
+            let request = req_with_challenge(&f, challenge);
+            f.make_handler().register(&ctx, &request)
+        };
+        let count = || f.storage.lock().unwrap().count_credentials();
+        let last = register(b"the last one").unwrap();
+        assert_eq!(count(), MAX_PASSKEYS);
+
+        let error = register(b"one too many").unwrap_err();
+        assert_eq!(error.code, ErrorCode::Forbidden);
+        assert!(error.message.contains("512 passkeys"), "{error:?}");
+        assert_eq!(count(), MAX_PASSKEYS);
+        assert_eq!(ctx.session.operations_used(), 1, "it costs no operation");
+        let refused = ("example.com".into(), "passkey_limit".into());
+        assert_eq!(deny_reasons(&f).last(), Some(&refused));
+        // The duplicate of a request that succeeded still gets its passkey.
+        let again = register(b"the last one").unwrap();
+        assert_eq!(again.credential_id_b64u, last.credential_id_b64u);
+
+        // With more than that, from before the limit, too. One less than the limit is enough.
+        fill(&f, MAX_PASSKEYS + 3);
+        let before = count();
+        assert!(before > MAX_PASSKEYS);
+        assert!(register(b"far too many").is_err());
+        assert_eq!(count(), before, "nothing is deleted");
+        for n in 0..=before - MAX_PASSKEYS {
+            let id = n.to_be_bytes();
+            f.storage.lock().unwrap().delete(&id).unwrap();
+        }
+        register(b"there is space again").unwrap();
+    }
+
+    #[test]
+    fn of_registrations_at_the_same_time_only_those_that_fit_succeed() {
+        let f = RegisterTestFixture::new();
+        fill(&f, MAX_PASSKEYS - 3);
+        let ctx = f.make_ctx();
+        let start = std::sync::Barrier::new(8);
+        let created = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8u8)
+                .map(|n| {
+                    let (handler, request) = (f.make_handler(), req_with_challenge(&f, &[n]));
+                    let (start, ctx) = (&start, &ctx);
+                    scope.spawn(move || {
+                        start.wait();
+                        handler.register(ctx, &request).is_ok()
+                    })
+                })
+                .collect();
+            let results = threads.into_iter().map(|thread| thread.join().unwrap());
+            results.filter(|created| *created).count()
+        });
+        assert_eq!(created, 3);
+        assert_eq!(f.storage.lock().unwrap().count_credentials(), MAX_PASSKEYS);
+    }
+
+    /// The sync, and another daemon with the same Vault, write without the locks of this one.
+    #[test]
+    fn a_passkey_that_is_one_too_many_in_vault_by_then_is_taken_back() {
+        let (vault, config) = FakeVault::start();
+        let mut store = VaultStorage::new(config, keyring(1, None), Arc::default()).unwrap();
+        store.unlock(&jwt("alice")).unwrap();
+        let mut f = RegisterTestFixture::new();
+        f.storage = Arc::new(Mutex::new(Box::new(store)));
+        let ctx = f.make_ctx();
+        let register = |others: usize, challenge: &[u8]| {
+            vault.lock().unwrap().before_write = Some(Box::new(move |secrets| {
+                secrets.clear();
+                secrets.extend((0..others).map(|n| {
+                    let name = format!("alice/other.example:ff{n:06x}");
+                    (name, (1, serde_json::json!({})))
+                }));
+            }));
+            let request = req_with_challenge(&f, challenge);
+            f.make_handler().register(&ctx, &request)
+        };
+        let count = || vault.lock().unwrap().secrets.len();
+
+        let error = register(MAX_PASSKEYS, b"too many by now").unwrap_err();
+        assert!(error.message.contains("512 passkeys"), "{error:?}");
+        assert_eq!(count(), MAX_PASSKEYS, "only the new one is deleted");
+        let refused = ("example.com".into(), "passkey_limit".into());
+        assert_eq!(deny_reasons(&f).last(), Some(&refused));
+
+        // Somebody has deleted one: the list is not older than the failure.
+        let name = "alice/other.example:ff000000";
+        vault.lock().unwrap().secrets.remove(name);
+        f.storage.lock().unwrap().count_now().unwrap();
+        register(MAX_PASSKEYS - 1, b"it fits").unwrap();
+        assert_eq!(count(), MAX_PASSKEYS);
+    }
+
+    #[test]
+    fn nobody_is_asked_about_a_passkey_for_a_full_store() {
+        let f = make_fixture_with_config(register_request_config());
+        fill(&f, MAX_PASSKEYS);
+        let ceremony = register_on_thread(&f, &f.make_ctx(), f.make_req());
+        while !ceremony.is_finished() && f.prompter.shown() == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(f.prompter.shown(), 0);
+        let error = ceremony.join().unwrap().unwrap_err();
+        assert!(error.message.contains("512 passkeys"), "{error:?}");
     }
 
     /// The site only learns that the account has a passkey, as it does of one that can be opened.

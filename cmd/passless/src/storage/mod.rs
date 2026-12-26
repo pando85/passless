@@ -494,6 +494,12 @@ pub trait CredentialStorage: Send + Sync {
     /// Count total number of stored credentials
     fn count_credentials(&self) -> usize;
 
+    /// [`Self::count_credentials`] as it is now, with what others have written to the same store meanwhile.
+    #[cfg(feature = "agent")]
+    fn count_now(&mut self) -> Result<usize> {
+        Ok(self.count_credentials())
+    }
+
     /// How many credentials the store holds for exactly `rp_id`, when the backend can tell
     /// without decrypting or unsealing anything (ADR 0014 amendment section 5.2).
     ///
@@ -675,6 +681,11 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 
     fn count_credentials(&self) -> usize {
         (**self).count_credentials()
+    }
+
+    #[cfg(feature = "agent")]
+    fn count_now(&mut self) -> Result<usize> {
+        (**self).count_now()
     }
 
     fn count_for_rp(&self, rp_id: &str) -> Option<usize> {

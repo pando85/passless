@@ -2135,6 +2135,10 @@ pub enum McpAdapter {
             env = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL"
         )]
         external_principal: Option<crate::agent::ExternalPrincipal>,
+        /// Where chrome-devtools-mcp puts its temporary files, such as large screenshots. Set by a gateway,
+        /// which deletes them with the session
+        #[arg(long, value_name = "DIR", env = "PASSLESS_AGENT_TEMP_DIR", hide = true)]
+        temp_dir: Option<std::path::PathBuf>,
         /// Print a ready-to-paste MCP server entry for a client instead of running the server
         #[arg(long, value_enum, value_name = "CLIENT")]
         print_config: Option<McpConfigTarget>,

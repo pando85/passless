@@ -620,6 +620,10 @@ impl CredentialStorage for VaultStorage {
         self.names.len()
     }
 
+    fn count_now(&mut self) -> soft_fido2::Result<usize> {
+        self.list().map(|all| all.len()).map_err(reported)
+    }
+
     fn count_for_rp(&self, rp_id: &str) -> Option<usize> {
         self.session.as_ref()?;
         let rp_id = rp_id.trim();

@@ -12,12 +12,11 @@ use crate::allowlist::{Allowlist, McpServer, error_response};
 use crate::files::restore_limit;
 use crate::handle::Handle;
 use crate::share::{Full, Share};
+use crate::temp_files::SessionDir;
 use crate::token::Principal;
 
 use std::ffi::{OsStr, OsString};
-use std::fs::Permissions;
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +24,6 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, watch};
@@ -38,6 +36,9 @@ const METHOD_NOT_FOUND: i64 = -32601;
 /// Environment variable through which the wrapper learns the external principal it launches its
 /// principal sessions for (RAA V1-A). Older wrappers ignore it.
 pub const EXTERNAL_PRINCIPAL_ENV: &str = "PASSLESS_AGENT_EXTERNAL_PRINCIPAL";
+/// The directory for the temporary files of an MCP server that the daemon starts, which does not inherit the
+/// wrapper's environment. Older wrappers ignore it.
+pub const TEMP_DIR_ENV: &str = "PASSLESS_AGENT_TEMP_DIR";
 
 /// The gateway's environment variables a wrapper gets (when set), besides `LC_*` and the
 /// operator's `pass_env`: what `passless agent mcp` needs to find its configuration, the daemon,
@@ -226,7 +227,7 @@ pub struct Session {
     protocol_version: OnceLock<String>,
     pid: Option<u32>,
     /// The wrapper's working directory, removed when the session ends.
-    workdir: StdMutex<Option<TempDir>>,
+    workdir: StdMutex<Option<SessionDir>>,
     max_line: usize,
     /// Held for the whole of a request: serializes requests and owns the wrapper's stdout.
     turn: Mutex<Reader>,
@@ -244,10 +245,10 @@ impl Session {
     /// Start the wrapper in a fresh private directory. Its stderr goes to the gateway's stderr;
     /// its environment is [`Wrapper::environment`] plus the external principal of the token.
     ///
-    /// The directory confines the files a same-user Playwright MCP server writes (it inherits the
-    /// wrapper's working directory and writes its output under it): one session cannot read
-    /// another's, and none survive the session. No `--output-dir` is passed: the wrapper's
-    /// command line is `passless agent mcp`'s, and a server that runs as another Unix user (inside
+    /// The directory confines the files that a same-user MCP server writes, its output and its temporary
+    /// files: they do not mix with those of another session, and none survive the session. chrome-devtools-mcp
+    /// takes file arguments below its `TMPDIR` only, so this also bounds them for tools that an operator
+    /// allows. No `--output-dir` is passed: the wrapper's command line is `passless agent mcp`'s, and a server that runs as another Unix user (inside
     /// the principal session) could not write to a 0700 directory of the gateway's user anyway.
     pub fn spawn(
         handle: Handle,
@@ -258,10 +259,7 @@ impl Session {
         allowlist: &Allowlist,
         max_line: usize,
     ) -> std::io::Result<Self> {
-        let workdir = tempfile::Builder::new()
-            .prefix("raa-session-")
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir()?;
+        let workdir = SessionDir::new()?;
         let mut command = Command::new(&wrapper.program);
         command
             .args(wrapper.args(server, &principal.profile, allowlist))
@@ -269,6 +267,8 @@ impl Session {
             .env_clear()
             .envs(wrapper.environment(std::env::vars_os()))
             .env(EXTERNAL_PRINCIPAL_ENV, principal.external())
+            .env("TMPDIR", workdir.path())
+            .env(TEMP_DIR_ENV, workdir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -328,7 +328,7 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(dir) = dir
-            && let Err(e) = dir.close()
+            && let Err(e) = dir.remove()
         {
             log::warn!(
                 "session {}: cannot remove its working directory: {e}",

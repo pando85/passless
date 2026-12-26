@@ -55,12 +55,13 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 /// - 13: new kind `browser_lease.relay`, written once for a pipe-mode browser, before the daemon serves it
 ///   to an MCP server.
 /// - 14: `quota.reached`, when a user has no more of `[agents.quota]`.
+/// - 15: `policy.deny` gains `passkey_limit`.
 ///
 /// A version is never used for two things, but versions may be released in another order than their
 /// numbers: 11 is taken by work that is not released yet. Nothing compares versions.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 14;
+pub const AUDIT_SCHEMA_VERSION: u32 = 15;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -1421,6 +1422,7 @@ impl From<PolicyDenyReason> for OperationResult {
             | R::Abandoned => Self::Error,
             R::PreRequestRateLimited | R::QuotaReached => Self::Busy,
             R::DefaultDeny
+            | R::PasskeyLimit
             | R::NotRequestable
             | R::PreRequestNotEnabled
             | R::ActionNotAllowed
@@ -1785,6 +1787,8 @@ pub enum PolicyDenyReason {
     BudgetExhausted,
     /// The RP asked for an option or extension the agent authenticator cannot honor.
     UnsupportedOption,
+    /// The store has as many passkeys as an agent may fill it with.
+    PasskeyLimit,
     /// A credential in `excludeCredentials` already exists.
     CredentialExcluded,
     /// Not a denial of the RP request: a duplicate of a completed or in-flight request was served
@@ -4514,7 +4518,7 @@ mod tests {
 
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
-        assert_eq!(AUDIT_SCHEMA_VERSION, 14, "`quota.reached`");
+        assert_eq!(AUDIT_SCHEMA_VERSION, 15, "`passkey_limit`");
     }
 
     fn external() -> ExternalPrincipal {
@@ -4856,6 +4860,7 @@ mod tests {
             (R::QuotaReached, OperationResult::Busy),
             (R::EscalationDenied, OperationResult::Denied),
             (R::ActionNotAllowed, OperationResult::Denied),
+            (R::PasskeyLimit, OperationResult::Denied),
             (R::OriginInvalid, OperationResult::Denied),
             (R::SigningFailed, OperationResult::Error),
             (R::CounterPersistenceFailure, OperationResult::Error),
@@ -5111,6 +5116,7 @@ mod tests {
                 "escalation_unavailable",
             ),
             (PolicyDenyReason::Headless, "headless"),
+            (PolicyDenyReason::PasskeyLimit, "passkey_limit"),
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), expected);
         }
