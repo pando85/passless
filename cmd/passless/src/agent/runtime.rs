@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::ops::ControlFlow;
 use std::os::unix::io::AsRawFd;
@@ -1909,8 +1909,31 @@ impl AgentRuntime {
         runtime.spawn_loop("agent-accept-loop", Self::accept_loop)?;
         runtime.spawn_loop("agent-runtime-loop", Self::runtime_loop)?;
         runtime.spawn_loop("agent-profile-size", Self::profile_size_loop)?;
+        runtime.remove_browser_leftovers();
 
         Ok(runtime)
+    }
+
+    /// What an earlier daemon could not delete of its browsers. Not waited for: it can be much.
+    fn remove_browser_leftovers(&self) {
+        let roots: BTreeSet<(PathBuf, u32)> = (self.profiles.values())
+            .map(|profile| {
+                let root = profile.profile_config.browser_runtime_root.clone();
+                (
+                    root.unwrap_or_else(|| super::browser::default_runtime_root().1),
+                    profile.browser_uid.unwrap_or(profile.daemon_uid),
+                )
+            })
+            .collect();
+        let remove = move || {
+            for (root, uid) in roots {
+                super::browser::remove_leftovers(&root, uid);
+            }
+        };
+        let thread = std::thread::Builder::new().name("browser-leftovers".to_string());
+        if let Err(e) = thread.spawn(remove) {
+            warn!("cannot look for what is left of earlier browsers: {e}");
+        }
     }
 
     fn spawn_loop(self: &Arc<Self>, name: &str, run: fn(&Arc<Self>)) -> Result<(), RuntimeError> {

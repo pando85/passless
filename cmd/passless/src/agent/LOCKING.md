@@ -320,6 +320,10 @@ happens under the lifecycle lock (10), and the order of the table above is uncha
   edge. The launch of a principal session waits for it under its profile's slot (5): one `fork` and
   `exec`. Before the `exec` other processes of the new one's user can hold it up. If one stops it, it is
   killed after a few looks, 100 ms apart, and in any other case after 30 s (`EXEC_LIMIT`).
+- The profile of a browser that ended is deleted by the thread that ended it, which can be the runtime
+  loop. The time this takes grows with the number of files, which `agents.browser_profile_mib` limits,
+  and it ends after 30 s, or 5 s after a directory was moved up in a tree that is too deep
+  (`Dir::remove_tree`). The rest is deleted at the next start, or when the volume is full.
 - A revocation waits for a key use that already passed its re-check (rule 6): one signature or
   one credential write.
 - A pipe-mode `browser-control` request is checked and written under `browser_manager` (30)

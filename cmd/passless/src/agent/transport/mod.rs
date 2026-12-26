@@ -307,14 +307,9 @@ impl SignTransportServer {
         // handed to the browser user last (review H1).
         let name = uid.to_string();
         let uid_dir = sign_dir.join(&name);
-        match std::fs::symlink_metadata(&uid_dir) {
-            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&uid_dir)
-                .map_err(|e| format!("remove stale {}: {e}", uid_dir.display()))?,
-            Ok(_) => std::fs::remove_file(&uid_dir)
-                .map_err(|e| format!("remove stale {}: {e}", uid_dir.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("inspect {}: {e}", uid_dir.display())),
-        }
+        self.sign_dir
+            .remove_tree(&name)
+            .map_err(|e| format!("remove stale {}: {e}", uid_dir.display()))?;
         let pinned = self
             .sign_dir
             .create_dir(&name, 0o700)

@@ -53,7 +53,7 @@ impl BusyScope {
 
 /// File descriptors kept for the administrative socket and the audit log, so that both still work
 /// when sessions, browsers and connections have used up the rest.
-const RESERVED_DESCRIPTORS: u64 = 128;
+pub const RESERVED_DESCRIPTORS: u64 = 128;
 
 /// Whether only the reserve is left. What agents can cause without another bound (a session, a
 /// browser, a connection) is refused then.

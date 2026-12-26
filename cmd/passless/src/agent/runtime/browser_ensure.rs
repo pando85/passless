@@ -961,7 +961,7 @@ fn browser_over_limit() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Internal,
         format!(
-            "{OVER_LIMIT} (agents.browser_profile_mib). Its pages and sign-ins are gone; the next \
+            "{OVER_LIMIT} (agents.browser_profile_mib), or directories nested too deep. Its pages and sign-ins are gone; the next \
              request for a browser starts a new one"
         ),
         RecommendedAction::Retry,
