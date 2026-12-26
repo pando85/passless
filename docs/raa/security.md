@@ -214,10 +214,27 @@ flowchart LR
 about 4000 sign-ins. Whoever has used that up begins nothing new until some is free again, and [a record says
 so](../agents/audit.md#a-quota-for-each-user). In your own `config.toml` this is off until you set it.
 
-**Only collected logs keep everything.** The gateway's log has a line for each request, and no such quota: a user with very many
-requests pushes out older lines, their own and those of others. The daemon's older records go in time too. The newest record about
-a deletion says how many were deleted of whom, since the first one. To keep all of them, turn on [standard
-output](#the-audit-on-standard-output) and collect it elsewhere.
+**In the gateway's log, very many requests of one user do not push out the lines of the others.** They may write 8 MiB a day too
+(the same key in `gateway.toml`), about 30,000 requests. Over that nobody is refused, but the file has only numbers of them:
+
+```mermaid
+flowchart LR
+    q["request, sync"] --> s{"8 MiB of this user<br>used up?"}
+    s -->|"no"| f["A line each<br>in the file"]
+    s -->|"yes"| c["Every 10 minutes: how many of each<br>session, method, tool and outcome"]
+    e["Starts, ends, refusals,<br>failed sign-ins"] --> f2["As before<br>in the file"]
+    q -->|"each one, if turned on"| o["Standard output"]
+```
+
+- **What is only counted:** requests that were served, and calls of the sync. What is missing is the time of each one, not that
+  there were some, of whom, in which session and with which tool. Of a user with more than 40
+  different ones in ten minutes, it has the others by session and outcome, and after 20 more by outcome alone. The gateway's log warns when somebody is only counted.
+- **What still has its lines:** each session's start and end, also the end because somebody was blocked, refusals within [their own
+  limits](../../tools/raa-gateway/README.md#http-behaviour) and failed sign-ins. All that was signed is in the daemon's audit.
+
+**Only collected logs keep everything.** Older records of both logs go in time. The newest record about a deletion says how many
+were deleted of whom, since the first one. To keep all of them, turn on [standard output](#the-audit-on-standard-output) and collect
+it elsewhere: it has every request, also those that the file only counts.
 
 **When the volume is full**, nothing is signed any more. The daemon first deletes its oldest file, also below its limit,
 and tries again, but only twice in 24 hours. Once it has stopped, make room and restart it. So watch the free space: both

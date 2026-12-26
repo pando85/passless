@@ -151,6 +151,10 @@ struct ServeArgs {
     /// never [default: 52428800].
     #[arg(long, env = "RAA_GATEWAY_AUDIT_MAX_BYTES")]
     audit_max_bytes: Option<u64>,
+    /// MiB that the requests of each token or user may write into the audit log file in a day. Over it they are only counted;
+    /// 0: any amount [default: 0].
+    #[arg(long, env = "RAA_GATEWAY_AUDIT_MIB_PER_DAY")]
+    audit_mib_per_day: Option<u32>,
     /// Write the audit to standard output too, as JSON lines for a log collector [default: false].
     #[arg(
         long,
@@ -339,6 +343,7 @@ fn settings(args: &ServeArgs) -> Result<(Settings, Settings), String> {
         with_access_tool: args.with_access_tool,
         audit_log: args.audit_log.clone(),
         audit_max_bytes: args.audit_max_bytes,
+        audit_mib_per_day: args.audit_mib_per_day,
         audit_stdout: args.audit_stdout,
         metrics_listen: args.metrics_listen,
         shutdown_grace: args.shutdown_grace,
@@ -448,7 +453,8 @@ fn serve_command(args: ServeArgs, handle_keys: &EnvKeys) -> Result<(), String> {
     let mut audit = match &resolved.audit_log {
         Some(path) => Audit::file(path)
             .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?
-            .with_max_bytes(resolved.audit_max_bytes),
+            .with_max_bytes(resolved.audit_max_bytes)
+            .with_share(u64::from(resolved.audit_mib_per_day) << 20),
         None => Audit::stderr(),
     };
     if resolved.audit_stdout {

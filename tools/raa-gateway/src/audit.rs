@@ -2,6 +2,7 @@
 //! tool) and the outcome. Never the token, tool arguments or results. On request each line goes to
 //! standard output too, for a log collector ([`AuditStdout`]).
 
+use crate::audit_share::{self, AuditShare, Kind};
 use crate::logfile::{self, LogFile};
 use crate::metrics::Metrics;
 use crate::refusals::{Key, Refusals, Suppressed, WINDOW};
@@ -60,7 +61,7 @@ pub struct Extra<'a> {
     /// Seconds the client must wait (back-off).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
-    /// This many events like this one were not written (see [`crate::refusals`]).
+    /// This many events like this one were not written (see [`crate::refusals`] and [`crate::audit_share`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<u64>,
     /// What the deleted file had.
@@ -213,6 +214,8 @@ enum Sink {
 pub struct Audit {
     sink: Mutex<Sink>,
     refusals: Mutex<Refusals>,
+    /// Only of the file.
+    share: Option<Mutex<AuditShare>>,
     stdout: Option<AuditStdout>,
     metrics: Metrics,
 }
@@ -222,6 +225,7 @@ impl Audit {
         Self {
             sink: Mutex::new(Sink::Stderr),
             refusals: Mutex::new(Refusals::new(WINDOW)),
+            share: None,
             stdout: None,
             metrics: Metrics::default(),
         }
@@ -232,6 +236,7 @@ impl Audit {
         Ok(Self {
             sink: Mutex::new(Sink::File(LogFile::open(path, 0)?)),
             refusals: Mutex::new(Refusals::new(WINDOW)),
+            share: None,
             stdout: None,
             metrics: Metrics::default(),
         })
@@ -247,6 +252,19 @@ impl Audit {
     pub fn with_max_bytes(self, max_bytes: u64) -> Self {
         if let Sink::File(file) = &mut *self.sink.lock().unwrap_or_else(|e| e.into_inner()) {
             file.set_max_bytes(max_bytes);
+        }
+        self
+    }
+
+    /// Write only so many bytes a day into the file about the requests of each user, and count the others; 0: write all.
+    pub fn with_share(self, bytes_a_day: u64) -> Self {
+        self.with_share_and_window(bytes_a_day, audit_share::WINDOW)
+    }
+
+    fn with_share_and_window(mut self, bytes_a_day: u64, window: Duration) -> Self {
+        let sink = self.sink.get_mut().unwrap_or_else(|e| e.into_inner());
+        if matches!(sink, Sink::File(_)) {
+            self.share = AuditShare::new(bytes_a_day, window).map(Mutex::new);
         }
         self
     }
@@ -286,8 +304,8 @@ impl Audit {
         )
     }
 
-    /// Returns whether the event was written: refusals beyond a limit are only counted. The metrics
-    /// have them all, and `outcome` as a label: hence `'static`.
+    /// Returns whether the event was written: refusals beyond a limit are only counted, and so are requests in the
+    /// file, but not on standard output. The metrics have them all, and `outcome` as a label: hence `'static`.
     #[allow(clippy::too_many_arguments)]
     pub fn log_with(
         &self,
@@ -321,7 +339,7 @@ impl Audit {
                 return false;
             }
         }
-        self.write(&Record {
+        let record = Record {
             time: rfc3339(SystemTime::now()),
             event,
             token_id,
@@ -330,20 +348,70 @@ impl Audit {
             tool,
             outcome,
             extra,
-        });
-        true
+        };
+        let line = file_line(&record);
+        let kind = || Kind {
+            event,
+            outcome,
+            session_id: session_id.map(str::to_string),
+            method: method.map(str::to_string),
+            tool: tool.map(str::to_string),
+        };
+        let admitted = match (event, token_id, &self.share) {
+            (Event::Request | Event::Sync, Some(user), Some(share)) => {
+                let mut share = share.lock().unwrap_or_else(|e| e.into_inner());
+                share.admit(user, kind(), line.len(), Instant::now())
+            }
+            _ => true,
+        };
+        if admitted {
+            self.append(&line);
+        }
+        self.write_stdout(&record);
+        admitted
     }
 
-    /// Write the counts of refusals whose window ended.
+    /// Write the counts of refusals and requests whose window ended.
     pub fn flush_due(&self) {
-        let due = self.lock_refusals().take_due(Instant::now());
+        let now = Instant::now();
+        let due = self.lock_refusals().take_due(now);
         self.write_suppressed(due);
+        self.write_counted(|share| share.take_due(now));
     }
 
-    /// Write every pending count of refusals.
+    /// Write every pending count of refusals and requests.
     pub fn flush(&self) {
         let pending = self.lock_refusals().take();
         self.write_suppressed(pending);
+        self.write_counted(AuditShare::take);
+    }
+
+    /// Only into the file: standard output has had the requests themselves.
+    fn write_counted(&self, take: impl FnOnce(&mut AuditShare) -> Vec<audit_share::Counted>) {
+        let Some(share) = &self.share else {
+            return;
+        };
+        let counted = take(&mut share.lock().unwrap_or_else(|e| e.into_inner()));
+        for audit_share::Counted {
+            token_id,
+            kind,
+            count,
+        } in counted
+        {
+            self.append(&file_line(&Record {
+                time: rfc3339(SystemTime::now()),
+                event: kind.event,
+                token_id: Some(&token_id),
+                session_id: kind.session_id.as_deref(),
+                method: kind.method.as_deref(),
+                tool: kind.tool.as_deref(),
+                outcome: kind.outcome,
+                extra: Extra {
+                    suppressed: Some(count),
+                    ..Extra::default()
+                },
+            }));
+        }
     }
 
     /// The last call, before the process ends: [`Self::flush`], and give standard output a moment to
@@ -379,24 +447,23 @@ impl Audit {
     }
 
     fn write(&self, record: &Record<'_>) {
-        let Ok(mut line) = serde_json::to_vec(record) else {
-            return;
-        };
-        line.push(b'\n');
+        self.append(&file_line(record));
+        self.write_stdout(record);
+    }
+
+    fn append(&self, line: &[u8]) {
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         let result = match &mut *sink {
-            Sink::Stderr => std::io::stderr().write_all(&line),
+            Sink::Stderr => std::io::stderr().write_all(line),
             Sink::File(file) => {
                 let path = file.path().to_path_buf();
-                file.append(&line, &mut |oldest| self.farewell(&path, oldest))
+                file.append(line, &mut |oldest| self.farewell(&path, oldest))
             }
         };
         if let Err(e) = result {
             log::error!("cannot write the audit log: {e}");
             self.metrics.audit_failed();
         }
-        drop(sink);
-        self.write_stdout(record);
     }
 
     fn write_stdout(&self, record: &Record<'_>) {
@@ -441,10 +508,15 @@ impl Audit {
             ..deleted.clone()
         };
         self.write_stdout(&line(&short));
-        let mut line = serde_json::to_vec(&line(&deleted)).unwrap_or_default();
-        line.push(b'\n');
-        line
+        file_line(&line(&deleted))
     }
+}
+
+/// `record` as a line of the file.
+fn file_line(record: &Record<'_>) -> Vec<u8> {
+    let mut line = serde_json::to_vec(record).unwrap_or_default();
+    line.push(b'\n');
+    line
 }
 
 /// `record` as a line of at most [`MAX_LINE`] bytes. What makes one longer is a name that the client
@@ -584,6 +656,81 @@ mod tests {
         assert_eq!(lines[1]["event"], "auth_failure");
         assert!(lines[1]["token_id"].is_null());
         assert!(lines[1]["time"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn requests_over_the_share_are_only_counted_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let output = Output::default();
+        let stdout =
+            AuditStdout::with_output("gateway", "pod".to_string(), output.clone(), 1 << 20)
+                .unwrap();
+        let audit = Audit::file(&path)
+            .unwrap()
+            .with_share_and_window(1000, Duration::ZERO)
+            .with_stdout(stdout);
+        let log = |event, user, tool, outcome| {
+            audit.log(
+                event,
+                Some(user),
+                Some("s1"),
+                Some("tools/call"),
+                tool,
+                outcome,
+            )
+        };
+        let click = |user| log(Event::Request, user, Some("browser_click"), "ok");
+        let written = (0..50).filter(|_| click("alice")).count();
+        assert!((4..=7).contains(&written), "{written}");
+        assert!(click("bob"), "a share each");
+        assert!(!log(
+            Event::Request,
+            "alice",
+            Some("browser_type"),
+            "tool_error"
+        ));
+        assert!(!log(Event::Sync, "alice", None, "stored"));
+        // Whoever has used up their share is still seen.
+        for (event, outcome) in [
+            (Event::SessionEnd, "access_changed"),
+            (Event::SessionStart, "ok"),
+            (Event::Refusal, "refused"),
+            (Event::AuthFailure, "access_denied"),
+        ] {
+            assert!(log(event, "alice", None, outcome), "{outcome}");
+        }
+        audit.flush_due();
+        audit.finish();
+
+        let lines = |text: &str| -> Vec<serde_json::Value> {
+            let lines = text.lines().map(serde_json::from_str);
+            lines.collect::<Result<_, _>>().unwrap()
+        };
+        let file = lines(&std::fs::read_to_string(&path).unwrap());
+        let mut counted: Vec<_> = file
+            .iter()
+            .filter(|line| line["suppressed"].is_u64())
+            .collect();
+        counted.sort_by_key(|line| line["suppressed"].as_u64());
+        assert_eq!(counted.len(), 3, "{counted:?}");
+        assert_eq!(counted[2]["suppressed"], 50 - written as u64);
+        for (field, value) in [
+            ("event", "request"),
+            ("token_id", "alice"),
+            ("session_id", "s1"),
+            ("method", "tools/call"),
+            ("tool", "browser_click"),
+            ("outcome", "ok"),
+        ] {
+            assert_eq!(counted[2][field], value);
+        }
+        assert_eq!(file.len(), written + 1 + 4 + 3);
+        // Every one of them, and no counts.
+        let output = output.0.lock().unwrap().clone();
+        let output = lines(std::str::from_utf8(&output).unwrap());
+        assert_eq!(output.len(), 50 + 1 + 2 + 4);
+        assert!(output.iter().all(|line| line.get("suppressed").is_none()));
     }
 
     #[derive(Clone, Default)]

@@ -50,6 +50,7 @@ included, and exits; `serve --help` lists the flags and their variables.
 tokens = "tokens.toml"
 audit_log = "/var/log/raa-gateway/audit.jsonl"
 audit_max_bytes = 52428800       # 50 MiB; 0: never rotated (see below)
+audit_mib_per_day = 0            # for the requests of each token; over it they are only counted (see below). 0: any amount
 audit_stdout = false             # true: to standard output too, for a log collector
 reload_on_change = false         # true: apply changed users and rules without a restart (file only; see below)
 listen = "127.0.0.1:8080"
@@ -102,6 +103,13 @@ the one before, 0600 at first. If rotation fails, for example because the gatewa
 holds the file's lock for a minute, it goes on in the same file, logs an error and tries again after ten minutes.
 A symbolic link or a device is not rotated. Set 0 if
 something else rotates the log. Lines on standard output do not depend on any of this.
+
+With `audit_mib_per_day` (at most 1024), the requests of each token or user write only so much into the file in a day, and what they
+have used comes back evenly over the day. Over it they are served as before. Every ten minutes, a line with `suppressed` says how many
+there were of each session, method, tool and outcome; after 40 of these lines for a user,
+the others name only the session and the outcome, and after 20 more only the outcome. The gateway's log names whoever is only counted, at most once an hour. This
+concerns `request` and `sync` alone: all other events are written as before, and standard output gets every line. A restart begins
+with a full share for everybody. If the gateway is killed, the counts of the last ten minutes are lost.
 
 `[[oidc]]` is described in [Users from an identity provider](../../docs/raa/oidc.md), also `[[oidc.rules]]`, which gives
 [one profile to a group](../../docs/raa/oidc.md#one-profile-for-a-group), `resource`, which lets
