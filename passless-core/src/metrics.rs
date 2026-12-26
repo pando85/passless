@@ -67,6 +67,8 @@ pub struct SlotNumbers {
     pub used: u64,
     /// The session ended, and the slot is not empty yet.
     pub cleaning: u64,
+    /// Those of the three above where the kernel's Landlock is not active.
+    pub without_landlock: u64,
     /// Slots whose connection ended and that had not said that they leave.
     pub lost: u64,
     /// Browsers that did not start because no slot was free.

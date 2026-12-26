@@ -1,7 +1,8 @@
 'use strict';
 // Sessions in browser slots, for contrib/raa/smoke.sh with SMOKE_SLOTS: one session in each slot at the same
 // time, one more that finds none, and one that gets the slot of a session that ended. No browser and no MCP
-// server may run next to the daemon.
+// server may run next to the daemon. The kernel's Landlock must be active in each slot, and hide the launcher from
+// a session: slot-npx.sh looks there first.
 //
 //   node slots.js   (configuration in the environment)
 //
@@ -11,7 +12,7 @@
 // RAA_SLOTS      the containers of the slots
 // RP_ORIGIN      a page that the browsers can open
 
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 
 const env = name => {
   const value = process.env[name];
@@ -64,6 +65,19 @@ const end = session => request('DELETE', session);
 const processes = container => execFileSync('docker', ['exec', container, 'sh', '-c',
   "for p in /proc/[0-9]*/cmdline; do tr '\\0' ' ' <$p 2>/dev/null; echo; done"], { encoding: 'utf8' });
 
+const inSlot = (slot, command) => execFileSync('docker', ['exec', slot, 'sh', '-c', command], { encoding: 'utf8' });
+
+/** The programs of a session cannot read the files of another process, while anybody else in the container can. */
+function hidesProcesses(slot) {
+  const { stdout, stderr } = spawnSync('docker', ['logs', slot], { encoding: 'utf8' });
+  const active = /Landlock is active \(ABI \d+\)/.exec(stdout + stderr);
+  check(active, `${slot}: ${active?.[0] ?? 'Landlock is not active'}`);
+  const files = ['status', 'cmdline', 'net/tcp'];
+  for (const file of files) inSlot(slot, `cat /proc/1/${file} >/dev/null`);
+  const seen = inSlot(slot, 'cat /tmp/look-at-launcher').trim();
+  check(seen === files.map(file => `${file}: refused`).join('\n'), `${slot}: a session sees nothing of the launcher (${seen.replaceAll('\n', ', ')})`);
+}
+
 async function main() {
   const sessions = [];
   for (const _ of SLOTS) {
@@ -75,6 +89,7 @@ async function main() {
   for (const slot of SLOTS) {
     const running = processes(slot);
     check(/remote-debugging-pipe/.test(running) && /playwright/i.test(running), `${slot} has a browser and an MCP server`);
+    hidesProcesses(slot);
   }
   check(!/remote-debugging|--cdp-endpoint/.test(processes(CONTAINER).replace(/.*agent mcp.*/g, '')),
     'no browser and no MCP server runs next to the daemon');

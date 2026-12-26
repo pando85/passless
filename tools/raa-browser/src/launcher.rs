@@ -95,12 +95,15 @@ pub fn run(socket: &Path) -> Result<(), String> {
              host: turn swap off, on the host or for this container",
         );
     }
-    if !landlock::is_available() {
-        log(
-            "WARNING: there is no Landlock here. Whoever takes over a browser can see the connections of this \
-             container's network, and whoever takes over its proxy the files of the session: use a kernel that has \
-             it (5.13 or newer, with `landlock` in `lsm`) and a seccomp profile that allows it",
-        );
+    match landlock::active() {
+        Some(version) => log(format_args!("Landlock is active (ABI {version})")),
+        None => log(
+            "WARNING: Landlock is not active, so two things are not protected here. Whoever takes over a browser can \
+             read in /proc which addresses other browsers and the clients of the gateway are connected to, if they \
+             share this container's network. Whoever takes over the proxy of a browser can read the files of its \
+             session, such as cookies. Use a kernel that has it (5.13 or newer, with `landlock` in `lsm`) and a \
+             seccomp profile that allows it",
+        ),
     }
     if slot.volumes.total() >= limits.memory {
         log(
@@ -404,6 +407,7 @@ impl Slot {
                         volumes: self.volumes.info,
                         memory: self.limits.memory,
                         swap: self.limits.swap,
+                        landlock: landlock::active(),
                     };
                     say(hello, &[])?;
                 }

@@ -173,6 +173,10 @@ impl Link {
     }
 
     fn challenge(&self) -> slot::Volumes {
+        self.challenge_with(true)
+    }
+
+    fn challenge_with(&self, has_landlock: bool) -> slot::Volumes {
         self.say(
             &ToSlot::Challenge {
                 protocol: PROTOCOL,
@@ -188,7 +192,8 @@ impl Link {
                 volumes,
                 memory: MEMORY,
                 swap: Some(allowed),
-            } if allowed == swap() => {
+                landlock,
+            } if allowed == swap() && landlock.is_some() == has_landlock => {
                 assert_eq!(
                     (version.as_str(), nonce.as_str()),
                     (env!("CARGO_PKG_VERSION"), "n-1")
@@ -320,6 +325,7 @@ struct Options {
     read_only: &'static [&'static str],
     /// Which of the launcher's standard descriptors is a terminal.
     terminal: Option<RawFd>,
+    landlock: bool,
 }
 
 impl Default for Options {
@@ -330,8 +336,48 @@ impl Default for Options {
             memory: MEMORY.to_string(),
             read_only: &["/", "/dev"],
             terminal: None,
+            landlock: true,
         }
     }
+}
+
+/// As if the kernel had no Landlock, for this process and what it starts.
+fn without_landlock() -> std::io::Result<()> {
+    let step = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let refuse = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+    let mut steps = [
+        step((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0, 0, 0),
+        step(
+            (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            0,
+            1,
+            libc::SYS_landlock_create_ruleset as u32,
+        ),
+        step((libc::BPF_RET | libc::BPF_K) as u16, 0, 0, refuse),
+        step(
+            (libc::BPF_RET | libc::BPF_K) as u16,
+            0,
+            0,
+            libc::SECCOMP_RET_ALLOW,
+        ),
+    ];
+    let filter = libc::sock_fprog {
+        len: steps.len() as u16,
+        filter: steps.as_mut_ptr(),
+    };
+    // SAFETY: plain calls with a valid pointer.
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            || libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &raw const filter,
+            ) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -396,6 +442,10 @@ impl Container {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap());
+        if !options.landlock {
+            // SAFETY: only system calls, and nothing is allocated.
+            unsafe { command.pre_exec(without_landlock) };
+        }
         let mut other_end = None;
         if let Some(fd) = options.terminal {
             let (mut ours, mut theirs) = (-1, -1);
@@ -472,11 +522,12 @@ fn slot() -> (tempfile::TempDir, Daemon, Container, Link) {
 fn slot_with(options: Options) -> (tempfile::TempDir, Daemon, Container, Link) {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::listen(dir.path());
+    let landlock = options.landlock;
     let container = Container::start(dir.path(), options);
     let link = daemon
         .accept(WAIT)
         .unwrap_or_else(|| panic!("no launcher:\n{}", container.log()));
-    link.challenge();
+    link.challenge_with(landlock);
     (dir, daemon, container, link)
 }
 
@@ -1179,6 +1230,7 @@ fn programs_reach_the_daemon_through_the_sockets_that_it_got() {
     link.end();
     assert!(
         container.log().contains("/browser can take 32 MiB")
+            && container.log().contains("Landlock is active (ABI ")
             && container.log().contains("the container may swap") == (swap() > 0),
         "{}",
         container.log()
@@ -1961,6 +2013,37 @@ const NETWORK: &str = "ip link set lo up && ip route add local 203.0.113.0/24 de
      ip route add local 198.51.100.0/24 dev lo && ip route add local 10.7.0.0/16 dev lo && \
      ip -6 route add local 2001:db8::/32 dev lo && ip address add 203.0.113.9/32 dev lo && \
      ip address add 192.0.2.9/24 dev lo && ip address add 198.51.100.9/24 dev lo && exec \"$@\"";
+
+/// It works, and says what is not protected.
+#[test]
+#[ignore = "needs bubblewrap"]
+fn a_slot_without_landlock_says_so() {
+    let (_dir, _daemon, container, link) = slot_with(Options {
+        landlock: false,
+        ..Options::default()
+    });
+    let log = container.log();
+    assert!(!log.contains("Landlock is active"), "{log}");
+    for expected in [
+        "WARNING: Landlock is not active",
+        "which addresses other browsers and the clients of the gateway are connected to",
+        "can read the files of its session, such as cookies",
+    ] {
+        assert!(log.contains(expected), "{expected}: {log}");
+    }
+    link.start(Part::Browser, "echo").hears("up");
+    // What it warns of: with Landlock, a program reads nothing of these.
+    let mut server = link.start(Part::Server, "escape");
+    server.hears("up");
+    server.tell("attack 2");
+    let won = server.hear().unwrap();
+    assert!(won.contains("\"net/tcp\""), "{won}");
+    // The rest of the protection does not depend on it.
+    for other in ["mem", "environ", "link", "namespace", "trace"] {
+        assert!(!won.contains(other), "{won}");
+    }
+    link.end();
+}
 
 /// Two browsers in containers that share a network, as those of a pod do, and look for ways out of theirs.
 #[test]

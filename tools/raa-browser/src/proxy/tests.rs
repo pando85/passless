@@ -565,7 +565,7 @@ fn the_system_resolver_and_its_own_addresses() {
 /// Landlock and the filter hold for the thread that takes them on.
 #[test]
 fn the_proxy_reads_what_the_resolver_needs_and_no_file_of_the_session() {
-    assert!(landlock::is_available(), "this kernel has no Landlock");
+    assert!(landlock::active().is_some(), "this kernel has no Landlock");
     let dir = tempfile::tempdir().unwrap();
     let cookies = dir.path().join("cookies");
     std::fs::write(&cookies, "secret").unwrap();

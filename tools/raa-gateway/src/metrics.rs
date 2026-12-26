@@ -294,6 +294,10 @@ fn write_slots(out: &mut String, slots: SlotNumbers) -> fmt::Result {
     ] {
         sample(out, name, &[("state", &state)], count)?;
     }
+    let name = "passless_browser_slots_without_landlock";
+    let help = "Connected browser slots where the kernel's Landlock is not active.";
+    describe(out, name, "gauge", help)?;
+    sample(out, name, &[], slots.without_landlock)?;
     for (name, help, count) in [
         (
             "passless_browser_slots_lost_total",
@@ -491,6 +495,7 @@ mod tests {
                 free: 0,
                 used: 3,
                 cleaning: 1,
+                without_landlock: 4,
                 lost: 2,
                 refusals: 5,
             }),
@@ -500,6 +505,7 @@ mod tests {
             "# TYPE passless_browser_slots gauge\npassless_browser_slots{state=\"free\"} 0\n",
             "passless_browser_slots{state=\"used\"} 3\n",
             "passless_browser_slots{state=\"cleaning\"} 1\n",
+            "# TYPE passless_browser_slots_without_landlock gauge\npassless_browser_slots_without_landlock 4\n",
             "\npassless_browser_slots_lost_total 2\n",
             "\npassless_browser_slot_refusals_total 5\n",
         ] {

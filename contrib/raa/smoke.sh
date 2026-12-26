@@ -157,6 +157,7 @@ for slot in "${slot_names[@]}"; do
 		--read-only --memory 2g --memory-swap 2g --shm-size 128m \
 		--tmpfs /browser:size=256m,mode=1777 --tmpfs /tmp:size=64m,mode=1777 --tmpfs /data:ro,size=4k \
 		--mount "type=volume,src=$launch,dst=/run/launch,volume-subpath=slots,readonly" \
+		-v "$here/smoke/slot-npx.sh:/usr/local/bin/npx:ro" -v "$here/npx:/usr/local/bin/npx.image:ro" \
 		--dns 203.0.113.50 "$image" /run/launch/launcher.sock >/dev/null
 	docker network connect "$private" "$slot"
 done
@@ -235,6 +236,7 @@ if [ "$slots" != 0 ]; then
 	# Every session is over, and each slot was cleaned and never lost.
 	[ "$(free_slots)" = "$slots" ]
 	grep -q '^passless_browser_slots_lost_total 0$' <<<"$metrics"
+	grep -q '^passless_browser_slots_without_landlock 0$' <<<"$metrics"
 fi
 if grep -E "smoke|remote|$rp_id" <<<"$metrics"; then
 	echo "unexpected: a metric names a token, profile or site" >&2

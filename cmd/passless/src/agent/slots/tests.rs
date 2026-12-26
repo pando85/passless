@@ -206,7 +206,32 @@ pub(crate) fn hello(protocol: u32, version: &str, nonce: &str) -> FromSlot {
         },
         memory: 1 << 30,
         swap: Some(0),
+        landlock: Some(1),
     }
+}
+
+#[test]
+fn slots_without_landlock_are_counted_as_long_as_they_are_connected() {
+    let daemon = daemon();
+    let _alice = daemon.slot(ALICE);
+    assert_eq!(daemon.pool.numbers().without_landlock, 0);
+    let (bob, challenge) = daemon.connect(BOB);
+    let ToSlot::Challenge { protocol, nonce } = challenge else {
+        panic!("{challenge:?}");
+    };
+    let mut hello = hello(protocol, env!("CARGO_PKG_VERSION"), &nonce);
+    if let FromSlot::Hello { landlock, .. } = &mut hello {
+        *landlock = None;
+    }
+    bob.say(hello, &[]);
+    daemon.wait_for(|table| matches!(table.slots[&BOB].state, State::Free { .. }));
+    assert_eq!(daemon.pool.numbers().without_landlock, 1);
+    let _both = [daemon.pool.take(), daemon.pool.take()].map(Option::unwrap);
+    assert_eq!(daemon.pool.numbers().without_landlock, 1);
+    bob.say(FromSlot::Leaving, &[]);
+    drop(bob);
+    daemon.wait_until_gone(BOB);
+    assert_eq!(daemon.pool.numbers().without_landlock, 0);
 }
 
 /// The hello of a slot whose `/browser`, `/tmp` and `/dev/shm` are `devices`.

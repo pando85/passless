@@ -201,6 +201,8 @@ struct Entry {
     devices: [u64; 3],
     /// The size of `/browser` in bytes.
     space: u64,
+    /// Whether the kernel's Landlock is active there.
+    landlock: bool,
     /// When it said something.
     heard: Instant,
     /// Its container stops when the session is over.
@@ -419,11 +421,12 @@ impl Table {
         };
         for entry in self.slots.values() {
             match &entry.state {
-                State::Greeting { .. } | State::Refused => {}
+                State::Greeting { .. } | State::Refused => continue,
                 State::Free { .. } => numbers.free += 1,
                 State::Taken(lease) if lease.ending.is_some() => numbers.cleaning += 1,
                 State::Taken(_) => numbers.used += 1,
             }
+            numbers.without_landlock += u64::from(!entry.landlock);
         }
         numbers
     }
@@ -874,6 +877,7 @@ impl Shared {
                 },
                 devices: [0; 3],
                 space: 0,
+                landlock: false,
                 heard: Instant::now(),
                 leaving: false,
             },
@@ -1050,6 +1054,7 @@ impl Shared {
                     volumes,
                     memory,
                     swap,
+                    landlock,
                 },
             ) if fds.is_empty() && answer == *nonce => {
                 if let Err(why) =
@@ -1061,6 +1066,9 @@ impl Shared {
                     return Err(why);
                 }
                 table.refused.remove(&uid);
+                if let Some(entry) = table.slots.get_mut(&uid) {
+                    entry.landlock = landlock.is_some();
+                }
                 drop(table);
                 info!(
                     "the browser slot of user {uid} is free, with {}",
@@ -1070,6 +1078,12 @@ impl Shared {
                     warn!(
                         "the browser slot of user {uid} may swap, so what a session has in memory can get \
                          to the disk of the host: turn swap off, on the host or for the slot"
+                    );
+                }
+                if landlock.is_none() {
+                    warn!(
+                        "Landlock is not active in the browser slot of user {uid}: its log says what is not \
+                         protected then"
                     );
                 }
                 Ok(())

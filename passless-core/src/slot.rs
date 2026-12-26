@@ -230,6 +230,9 @@ pub enum FromSlot {
         memory: u64,
         /// How much it may swap out on top, in bytes. `None`: no limit.
         swap: Option<u64>,
+        /// The version of the kernel's Landlock. `None`: a part of the protection is missing
+        /// (docs/raa/slots.md, "The network").
+        landlock: Option<u32>,
     },
     /// The program runs. Brings one listening socket.
     Started { part: Part },

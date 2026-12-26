@@ -48,8 +48,10 @@ fn version() -> io::Result<Option<i64>> {
     }
 }
 
-pub fn is_available() -> bool {
-    matches!(version(), Ok(Some(_)))
+/// The version of Landlock that restricts what runs in this slot. `None`: nothing does.
+pub fn active() -> Option<u32> {
+    let version = version().ok().flatten()?;
+    version.try_into().ok()
 }
 
 /// From now on this thread and what it starts open nothing but files below `paths`, and only to read. What is open

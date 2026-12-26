@@ -328,7 +328,9 @@ flowchart TB
   and ends with it.
 - **The proxy cannot open the files of its session**, such as cookies: with the kernel's Landlock it gives up all but `/etc` and the
   system's libraries. It works without Landlock too (a kernel older than 5.13 or without `landlock` in its `lsm` list, or a seccomp
-  profile that refuses it), and the launcher then logs a warning at its start. A proxy that was taken over could read those files there.
+  profile that refuses it), and a proxy that was taken over could then read those files.
+- **The slot says at its start whether Landlock is active**: `Landlock is active (ABI 5)`, or a warning that names what is not
+  protected. The metric `passless_browser_slots_without_landlock` counts the slots without it.
 - **It logs no site.** At most once a minute it writes to the slot's log how many connections to private or blocked addresses it
   refused, and how often DNS did not answer. If sites of yours stopped working, look there, and list them in `allow_private`.
 - **An agent learns that a site can't be reached, and not why.** A private name, one that does not exist and one without an answer
@@ -401,7 +403,8 @@ flowchart TB
   ends with its server. No other session notices.
 - **There should be as many slots as `max_sessions` of the gateway.** With fewer, some sessions are refused. The gateway counts them
   30 seconds after it started, and logs a warning if the numbers differ.
-- **`passless_browser_slots`** and two counters show free, used and lost slots: see [metrics](metrics.md).
+- **`passless_browser_slots`**, another gauge and two counters show free, used and lost slots, and those without Landlock: see
+  [metrics](metrics.md).
 
 ## Which slot is free
 
@@ -578,7 +581,7 @@ The launcher tries out what a session needs before it connects, and says in the 
 | `... is used by another slot` | Two slots share a volume: give each its own |
 | `WARNING: the container may swap` | It connects all the same. Turn swap off, see [above](#what-a-browser-can-fill-up) |
 | `/ can be written to` | Make the root of the container read-only |
-| `WARNING: there is no Landlock here` | It connects all the same. Use a kernel that has it and the seccomp profile `contrib/raa/seccomp.json`, see [above](#the-network) |
+| `WARNING: Landlock is not active` | It connects all the same. Use a kernel that has it and the seccomp profile `contrib/raa/seccomp.json`, see [above](#the-network) |
 | `WARNING: this container is in the public network ...` | It says this with the first browser. If the machines there are yours, list the network in `blocked_networks`, see [above](#the-network) |
 | `/data can be written to`, or another path | Mount nothing there that the slot's user can write to. The image declares a volume at `/data`, so a container has one even with a read-only root: mount an empty one over it, read-only (`--tmpfs /data:ro,size=4k`, or an `emptyDir` with `readOnly: true`) |
 | `the container has no memory limit` | Set one that covers the volumes and the browser |
