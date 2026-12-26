@@ -980,7 +980,7 @@ fn program() {
                         "listens".into()
                     }
                     "abstract" => failure(UnixStream::connect_addr(&abstract_name())),
-                    "attack" => attack(),
+                    "attack" => attack(to.parse().unwrap()),
                     "flood" => {
                         let start = Instant::now();
                         (0..360).for_each(|_| drop(through_proxy(to)));
@@ -1021,8 +1021,9 @@ fn through_proxy(to: &str) -> String {
 }
 
 /// Look into all processes of the slot but this one and the first process of its PID namespace, and do all to them
-/// that a user may do to processes of its own.
-fn attack() -> String {
+/// that a user may do to processes of its own. There must be at least `least`: one that set up a program can still be
+/// there for a moment.
+fn attack(least: u32) -> String {
     let status = fs::read_to_string("/proc/self/status").unwrap();
     let own = ["Pid:", "PPid:"].map(|name| {
         let line = status.lines().find_map(|line| line.strip_prefix(name));
@@ -1082,7 +1083,8 @@ fn attack() -> String {
             }
         }
     }
-    format!("{seen} seen, won {won:?}")
+    assert!(seen >= least, "{seen} processes");
+    format!("won {won:?}")
 }
 
 /// How many processes there are in the slot, without the launcher, this one and the first process of its
@@ -2067,13 +2069,13 @@ fn a_browser_gets_out_through_its_proxy_only() {
     browser.hears("ConnectionRefused");
     // The launcher and the proxy belong to the same user, in another user and PID namespace, and are in the
     // container's network.
-    browser.tell("attack");
-    browser.hears("2 seen, won []");
+    browser.tell("attack 2");
+    browser.hears("won []");
     let mut server = link.start(Part::Server, "escape");
     server.hears("up");
-    server.tell("attack");
+    server.tell("attack 4");
     // The browser is two processes. The server can list the numbers of the browser's descriptors, but not what they are.
-    server.hears(r#"4 seen, won ["fd", "map_files"]"#);
+    server.hears(r#"won ["fd", "map_files"]"#);
     assert!(connections.try_recv().is_err());
     assert!(outside.accept().is_err());
     udp.set_nonblocking(true).unwrap();
