@@ -16,6 +16,7 @@ use raa_gateway::navigation::LOOKUPS;
 use raa_gateway::oidc::{IssuerSettings, Oidc, UserSettings};
 use raa_gateway::server::{REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
+use raa_gateway::starts::Starts;
 use raa_gateway::token::TokenFile;
 use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -168,6 +169,7 @@ impl Gateway {
             server: McpServer::Playwright,
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
+            starts: Starts::default(),
             replace_after: REPLACE_AFTER,
             start_limit: START_LIMIT,
             max_sessions: 1,

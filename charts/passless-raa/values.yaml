@@ -117,6 +117,8 @@ oidc:
   #   shared: true
   #   ## playwright or chrome-devtools; `gateway.server` when absent
   #   server: playwright
+  #   ## Live sessions of each of them; `gateway.maxSessionsPerUser` when absent, which is also the most
+  #   maxSessions: 2
   #   ## Sites for this profile only, besides the shared `rules` above. Several entries may name one profile, but
   #   ## only one may set its sites: they belong to the profile, and so to everyone who gets it by any entry.
   #   rules: []
@@ -215,6 +217,8 @@ gateway:
   idleTimeout: 900
   ## Live sessions of each user or token
   maxSessionsPerUser: 4
+  ## Sessions that each user or token may start in an hour, after 20 in a row. 0: any number.
+  maxSessionStartsPerHour: 60
   ## Live sessions together. Each is a Chromium of a few hundred MB: see `runSize` and `resources`.
   maxSessions: 8
   ## Browser origins allowed to call the gateway. MCP clients that are not web pages need none.

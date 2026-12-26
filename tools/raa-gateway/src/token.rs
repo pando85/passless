@@ -93,6 +93,8 @@ pub struct Principal {
     pub credential: Credential,
     /// The number of the claim rule that chose the profile, for the log.
     pub rule: Option<usize>,
+    /// Live sessions that they may have, if fewer than others.
+    pub max_sessions: Option<usize>,
     /// Of the token that this is from, if a provider signed it.
     pub claims: TokenClaims,
 }
@@ -119,7 +121,7 @@ impl std::fmt::Debug for TokenClaims {
 }
 
 /// Without the rule: if a new token matches another one with the same profile, the user keeps their session. Nor
-/// with the claims, which differ from token to token.
+/// with the number of sessions, and the claims, which differ from token to token.
 impl PartialEq for Principal {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -128,6 +130,7 @@ impl PartialEq for Principal {
             server,
             credential,
             rule: _,
+            max_sessions: _,
             claims: _,
         } = self;
         *token_id == other.token_id
@@ -305,6 +308,7 @@ impl TokenFile {
                 sha256: entry.sha256.clone(),
             },
             rule: None,
+            max_sessions: None,
             claims: TokenClaims::default(),
         })
     }
@@ -438,6 +442,7 @@ mod tests {
                 unlock_store: false,
             },
             rule: Some(1),
+            max_sessions: None,
             claims: TokenClaims::default(),
         };
         let with = |change: fn(&mut Principal)| {

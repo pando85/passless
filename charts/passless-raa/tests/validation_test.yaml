@@ -175,6 +175,10 @@ tests:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], blocked: [a]}
       users: [{name: alice, subject: a}]
     asserts: [{failedTemplate: {errorPattern: "also in oidc.blocked"}}]
+  - it: Refuses more sessions for a rule than each user may have
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true, maxSessions: 5}]}
+    asserts: [{failedTemplate: {errorPattern: "over gateway.maxSessionsPerUser"}}]
   - it: Refuses to block a user who connects with a token
     set: {users: [{name: alice, blocked: true}]}
     asserts: [{failedTemplate: {errorPattern: "revoke the token instead"}}]

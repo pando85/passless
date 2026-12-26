@@ -57,6 +57,9 @@ pub struct Settings {
     pub idle_timeout: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sessions_per_token: Option<usize>,
+    /// Sessions that each token may start in an hour, after [`crate::starts::AT_ONCE`] in a row; 0: any number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_session_starts_per_hour: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sessions: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -169,6 +172,8 @@ pub struct Resolved {
     pub server: McpServer,
     pub idle_timeout: Duration,
     pub max_sessions_per_token: usize,
+    /// 0: no limit.
+    pub max_session_starts_per_hour: u32,
     pub max_sessions: usize,
     pub max_connections: usize,
     pub with_access_tool: bool,
@@ -272,6 +277,9 @@ impl Settings {
             server: self.server.or(lower.server),
             idle_timeout: self.idle_timeout.or(lower.idle_timeout),
             max_sessions_per_token: self.max_sessions_per_token.or(lower.max_sessions_per_token),
+            max_session_starts_per_hour: self
+                .max_session_starts_per_hour
+                .or(lower.max_session_starts_per_hour),
             max_sessions: self.max_sessions.or(lower.max_sessions),
             max_connections: self.max_connections.or(lower.max_connections),
             with_access_tool: self.with_access_tool.or(lower.with_access_tool),
@@ -356,6 +364,7 @@ impl Settings {
             server: self.server.or(Some(McpServer::default())),
             idle_timeout: self.idle_timeout.or(Some(DEFAULT_IDLE_TIMEOUT)),
             max_sessions_per_token: Some(max_sessions_per_token),
+            max_session_starts_per_hour: self.max_session_starts_per_hour.or(Some(0)),
             max_sessions: Some(max_sessions),
             max_connections: self
                 .max_connections
@@ -512,6 +521,18 @@ impl Settings {
             }
             overrides.insert(server, tools);
         }
+        for issuer in &settings.oidc {
+            for (number, rule) in (1..).zip(&issuer.rules) {
+                let most = rule.max_sessions;
+                if most.is_some_and(|most| !(1..=max_sessions_per_token).contains(&most)) {
+                    return Err(format!(
+                        "oidc '{}': rule {number}: max_sessions must be from 1 to max_sessions_per_token \
+                         ({max_sessions_per_token})",
+                        issuer.name
+                    ));
+                }
+            }
+        }
         let mut oidc = Oidc::new(settings.oidc)?;
         if let Some(sync) = settings.sync {
             oidc = oidc.with_sync(sync)?;
@@ -528,6 +549,7 @@ impl Settings {
             server: settings.server.unwrap_or_default(),
             idle_timeout: Duration::from_secs(idle_timeout),
             max_sessions_per_token,
+            max_session_starts_per_hour: settings.max_session_starts_per_hour.unwrap_or(0),
             max_sessions,
             max_connections,
             with_access_tool: settings.with_access_tool.unwrap_or(false),
@@ -652,6 +674,7 @@ passless = "bin/passless"
 server = "chrome-devtools"
 idle_timeout = 60
 max_sessions_per_token = 2
+max_session_starts_per_hour = 60
 max_sessions = 8
 with_access_tool = true
 audit_log = "/var/log/raa/audit.jsonl"
@@ -766,6 +789,7 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         assert_eq!(resolved.server, McpServer::ChromeDevtools);
         assert_eq!(resolved.idle_timeout, Duration::from_secs(60));
         assert_eq!(resolved.max_sessions_per_token, 2);
+        assert_eq!(resolved.max_session_starts_per_hour, 60);
         assert_eq!(resolved.max_sessions, 8);
         assert_eq!(resolved.fitting_connections(1024), 80, "464 without peers");
         assert!(resolved.with_access_tool);
@@ -836,6 +860,12 @@ chrome-devtools = ["navigate_page", "take_snapshot"]
         for (text, expected) in [
             ("idle_timeout = 0", "idle_timeout"),
             ("max_sessions_per_token = 0", "max_sessions_per_token"),
+            (
+                "max_sessions_per_token = 2\n[[oidc]]\nname = \"idp\"\nissuer = \"https://idp.example\"\n\
+                 audiences = [\"mcp\"]\n[[oidc.rules]]\nclaims = { role = \"staff\" }\nprofile = \"team\"\n\
+                 shared = true\nmax_sessions = 3",
+                "rule 1: max_sessions must be from 1 to max_sessions_per_token (2)",
+            ),
             ("peer_address = \"0.0.0.0\"", "own address"),
             ("peer_address = \"ff02::1\"", "own address"),
             ("max_sessions = 0", "max_sessions must"),

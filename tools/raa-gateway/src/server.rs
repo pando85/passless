@@ -28,6 +28,7 @@ use crate::resource;
 use crate::session::{BridgeError, Purpose, Session, Wrapper, longest_end, short};
 use crate::share::{Full, Limits, Share, Shares};
 use crate::snapshot::inline_snapshots;
+use crate::starts::{Starts, TooMany};
 use crate::tls::ServerTls;
 use crate::token::{Principal, TokenFile};
 use crate::unlock::Stores;
@@ -171,6 +172,7 @@ pub struct ServeConfig {
     pub server: McpServer,
     pub idle_timeout: Duration,
     pub max_sessions_per_token: usize,
+    pub starts: Starts,
     /// See [`START_LIMIT`].
     pub start_limit: Duration,
     /// See [`REPLACE_AFTER`].
@@ -217,6 +219,8 @@ impl SessionKey {
 enum NotOpened {
     /// The user's sessions are at their limit, and all busy.
     UserLimit,
+    /// The user started too many in the last hour.
+    StartLimit(TooMany),
     GatewayLimit,
     /// The gateway is stopping: it takes no new sessions.
     Draining,
@@ -232,6 +236,7 @@ impl NotOpened {
     fn event(self) -> (Event, &'static str) {
         match self {
             Self::UserLimit => (Event::Refusal, "session_limit"),
+            Self::StartLimit(_) => (Event::Refusal, "start_limit"),
             Self::GatewayLimit => (Event::Refusal, "gateway_session_limit"),
             Self::Draining => (Event::Refusal, "gateway_stopping"),
             Self::Store => (Event::SessionStart, "unlock_failed"),
@@ -246,6 +251,19 @@ impl NotOpened {
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many sessions for this token",
             ),
+            Self::StartLimit(TooMany { after, failed }) => {
+                // Clients try again after 503, which is what they got during the outage, but not all of them
+                // after 429.
+                let (status, text) = if failed {
+                    let text = "your last sessions could not be started; try again later";
+                    (StatusCode::SERVICE_UNAVAILABLE, text)
+                } else {
+                    let text = "too many new sessions for this token; try again later";
+                    (StatusCode::TOO_MANY_REQUESTS, text)
+                };
+                let after = [(header::RETRY_AFTER, after.to_string())];
+                (after, plain(status, text)).into_response()
+            }
             Self::GatewayLimit => plain(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "too many sessions on this gateway",
@@ -448,18 +466,36 @@ impl From<Full> for Unserved {
 impl Unserved {
     /// What peers tell each other. A new one is not understood by older gateways: they take it for an
     /// unknown result.
-    const VERDICTS: [(&str, Self); 10] = [
+    const VERDICTS: [(&str, Self); 12] = [
         ("unknown_session", Self::UnknownSession),
         ("session_ended", Self::SessionEnded),
         ("draining", Self::NotOpened(NotOpened::Draining)),
         ("pod_full", Self::NotOpened(NotOpened::GatewayLimit)),
         ("unknown_user", Self::UnknownUser),
         ("user_limit", Self::NotOpened(NotOpened::UserLimit)),
+        ("start_limit", Self::start_limit(false)),
+        ("start_limit_failed", Self::start_limit(true)),
         ("store_closed", Self::NotOpened(NotOpened::Store)),
         ("not_started", Self::NotOpened(NotOpened::Spawn)),
         (peer::OVERLOADED, Self::Overloaded),
         ("busy", Self::Busy),
     ];
+
+    /// Of another gateway, which does not say how long the user has to wait: see [`Self::waiting`].
+    const fn start_limit(failed: bool) -> Self {
+        Self::NotOpened(NotOpened::StartLimit(TooMany { after: 60, failed }))
+    }
+
+    /// With the longest time that the user has to wait at a gateway with the same limit.
+    fn waiting(self, starts: &Starts) -> Self {
+        match self {
+            Self::NotOpened(NotOpened::StartLimit(TooMany { after, failed })) => {
+                let after = starts.longest_wait().unwrap_or(after);
+                Self::NotOpened(NotOpened::StartLimit(TooMany { after, failed }))
+            }
+            other => other,
+        }
+    }
 
     fn known(verdict: &str) -> Option<Self> {
         let known = Self::VERDICTS.iter().find(|(text, _)| *text == verdict);
@@ -474,6 +510,8 @@ impl Unserved {
             Self::NotOpened(NotOpened::GatewayLimit) => "pod_full",
             Self::UnknownUser => "unknown_user",
             Self::NotOpened(NotOpened::UserLimit) => "user_limit",
+            Self::NotOpened(NotOpened::StartLimit(TooMany { failed: false, .. })) => "start_limit",
+            Self::NotOpened(NotOpened::StartLimit(_)) => "start_limit_failed",
             Self::NotOpened(NotOpened::Store) => "store_closed",
             // Without one of its own, for older gateways.
             Self::NotOpened(NotOpened::Spawn | NotOpened::AccessChanged) => "not_started",
@@ -497,6 +535,7 @@ impl Unserved {
             | Self::Busy
             | Self::NotOpened(
                 NotOpened::UserLimit
+                | NotOpened::StartLimit(_)
                 | NotOpened::Store
                 | NotOpened::Spawn
                 | NotOpened::AccessChanged,
@@ -879,7 +918,7 @@ impl Gateway {
             .count()
             + starting.get(&Starting::of(principal)).copied().unwrap_or(0);
         let is_limited = purpose != Purpose::List;
-        let full = is_limited && mine >= self.config.max_sessions_per_token;
+        let full = is_limited && mine >= self.most_sessions(principal);
         let may_go = |session: &Session, idle: Duration| match (purpose, session.purpose) {
             (Purpose::Client, Purpose::Client) => true,
             _ => idle >= self.config.replace_after,
@@ -908,6 +947,9 @@ impl Gateway {
         if is_limited && all >= self.config.max_sessions {
             return Err(NotOpened::GatewayLimit);
         }
+        // Last: nothing counts that is refused anyway.
+        let started = self.config.starts.take(&principal.token_id, Instant::now());
+        started.map_err(NotOpened::StartLimit)?;
         let key = Starting {
             is_list: !is_limited,
             ..Starting::of(principal)
@@ -922,6 +964,12 @@ impl Gateway {
         // Released before the reservation can be dropped, which locks `starting`.
         drop(starting);
         Ok((reservation, replaced))
+    }
+
+    /// How many live sessions this user may have.
+    fn most_sessions(&self, user: &Principal) -> usize {
+        let most = self.config.max_sessions_per_token;
+        user.max_sessions.map_or(most, |mine| mine.min(most))
     }
 
     /// The live session of `user` that `handle` names. A handle that is forged, another user's or whose
@@ -1002,7 +1050,7 @@ impl Gateway {
             // The new one is among them.
             let starting = self.lock_starting().get(&Starting::of(user)).copied();
             let live = live.len() + starting.unwrap_or(0);
-            if live + ending.len() <= self.config.max_sessions_per_token {
+            if live + ending.len() <= self.most_sessions(user) {
                 return;
             }
             ending
@@ -1448,6 +1496,9 @@ impl Gateway {
     ) -> Result<Arc<Session>, NotOpened> {
         let opened = self.try_open(user, token, purpose).await;
         if let Err(reason) = &opened {
+            if let NotOpened::Store | NotOpened::Spawn = reason {
+                self.config.starts.went(&user.token_id, false);
+            }
             let (event, outcome) = reason.event();
             let (method, tool) = opened_by(purpose);
             let user = Some(user.token_id.as_str());
@@ -1535,6 +1586,8 @@ impl Gateway {
             Err(_) => "timeout",
         };
         let answer = result.ok().and_then(Result::ok);
+        let starts = &self.config.starts;
+        starts.went(&principal.token_id, outcome == "ok");
         let (method, tool) = opened_by(session.purpose);
         self.audit.log_with(
             Event::SessionStart,
@@ -2432,7 +2485,10 @@ impl Routed {
                 let verdict = answer.headers_mut().remove(peer::VERDICT_HEADER);
                 let verdict = verdict.as_ref().and_then(|text| text.to_str().ok());
                 // The rest is done: no other verdict gets here.
-                return verdict.and_then(Unserved::known).map_or(Ok(answer), Err);
+                let reason = verdict.and_then(Unserved::known);
+                return reason.map_or(Ok(answer), |reason| {
+                    Err(reason.waiting(&gateway.config.starts))
+                });
             }
             Err(failed) => failed,
         };

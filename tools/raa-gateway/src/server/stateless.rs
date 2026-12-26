@@ -260,6 +260,14 @@ impl Form {
                 "You have as many browsers as you may, and all were used in the last minutes. Go on with one of \
                  them, or try again later."
             }
+            Unserved::NotOpened(NotOpened::StartLimit(TooMany { after, failed })) => {
+                let why = if failed {
+                    "Your last browsers could not be started"
+                } else {
+                    "You opened too many browsers in a short time"
+                };
+                return self.busy(&format!("{why}. Try again in {after} seconds."), after);
+            }
             Unserved::NotOpened(NotOpened::GatewayLimit | NotOpened::Draining)
             | Unserved::Overloaded
             | Unserved::Busy => "The gateway is busy, and nothing was done. Try again in a moment.",
@@ -275,6 +283,11 @@ impl Form {
             }
             Unserved::UnknownUser => unreachable!("answered above"),
         };
+        self.busy(text, 5)
+    }
+
+    /// That nothing was done, and after how many seconds to try again.
+    fn busy(&self, text: &str, after: u64) -> Response {
         if self.is_call {
             return told(&self.id, text, true);
         }
@@ -284,7 +297,7 @@ impl Form {
             INTERNAL_ERROR,
             text,
         );
-        let after = HeaderValue::from_static("5");
+        let after = HeaderValue::from(after);
         response.headers_mut().insert(header::RETRY_AFTER, after);
         response
     }

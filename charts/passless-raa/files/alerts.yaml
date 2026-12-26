@@ -104,6 +104,17 @@ groups:
         annotations:
           summary: Agents get no session ({{ $labels.outcome }})
           description: More than three sessions did not start within 15 minutes, for the reason above. Look at the log of the pods.
+      - alert: PasslessUserOverQuota
+        expr: >-
+          sum by (namespace, job)
+          (increase(raa_gateway_refusals_total{job="passless-raa-metrics", reason="start_limit"}[15m])) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: A user starts too many sessions
+          description: >-
+            A user or token used up gateway.maxSessionStartsPerHour, and more than three new sessions were refused within 15
+            minutes. The gateway's audit names them, with the outcome start_limit. Often it is an agent that opens a session
+            for each call.
       - alert: PasslessSignInsFail
         expr: >-
           sum by (namespace, job) (increase(passless_ceremonies_total{job="passless-raa-metrics", result="error"}[15m])) > 3

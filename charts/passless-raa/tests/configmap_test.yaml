@@ -115,6 +115,11 @@ tests:
     asserts:
       - matchRegex: {path: 'data["gateway.toml"]', pattern: '\nreload_on_change = true\nrestart_id = "[0-9a-f]{64}"\n(?s:.*)\nsubject = "a"\nprofile = "alice"\nblocked = true\n\n\[\[oidc.users\]\]\nsubject = "b"\nprofile = "bob"\n?$'}
       - matchRegex: {path: 'data["config.toml"]', pattern: '\[agents.profiles."alice"\]\n'}
+  - it: Limits the sessions that a user starts, and those of a rule
+    set:
+      oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], rules: [{name: team, claims: {role: staff}, shared: true, maxSessions: 2}]}
+    asserts:
+      - matchRegex: {path: 'data["gateway.toml"]', pattern: '\nmax_session_starts_per_hour = 60\n(?s:.*)\nshared = true\nmax_sessions = 2\n?'}
   - it: Follows no file if the pods are to be replaced
     set: {passless.reloadRules: false}
     asserts:

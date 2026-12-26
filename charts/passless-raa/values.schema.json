@@ -339,6 +339,11 @@
                   "chrome-devtools"
                 ]
               },
+              "maxSessions": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Live sessions of each of them; `gateway.maxSessionsPerUser` when absent, which is also the most."
+              },
               "rules": {
                 "type": "array",
                 "description": "Sites for this profile only. They belong to the profile, whichever entry holds them: only one of the entries with the same name may set them.",
@@ -469,6 +474,11 @@
                     "playwright",
                     "chrome-devtools"
                   ]
+                },
+                "maxSessions": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Live sessions of each of them; `gateway.maxSessionsPerUser` when absent, which is also the most."
                 },
                 "rules": {
                   "type": "array",
@@ -704,6 +714,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "Live sessions of each user or token."
+        },
+        "maxSessionStartsPerHour": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Sessions that each user or token may start in an hour, after 20 in a row. 0: any number."
         },
         "maxSessions": {
           "type": "integer",
