@@ -5,6 +5,71 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.38.0](https://github.com/pando85/passless/tree/v0.38.0) - 2026-12-26
+
+Agents can now ask where they may sign in, and learn why a sign-in did not work. If you run remote agent access (RAA) for several users, you can change rules and block users without interrupting the others, limit what each user takes, and turn on alerts. Agent mode, RAA and the sync are still experimental.
+
+### When you upgrade
+
+Nothing in your configuration has to change, except in these cases:
+
+- **The Helm chart, and the RAA image with its own configuration files:** each user now has limits. They can start 20 sessions in a row and then 60 an hour, and write 8 MiB a day into the daemon's audit, about 4000 sign-ins. Whoever is over a limit can start nothing new until some is free again. The audit records of the last 24 hours count already at the first start. A script that opens a session for each call can reach the first limit: let it keep its session. CI jobs with the same `sub`, and everybody who shares a token, count as one user. In the chart, raise the limits with `gateway.maxSessionStartsPerHour` and `audit.userMibPerDay`, or turn them off with 0. With your own configuration files nothing is limited until you set it.
+- **The Helm chart with `[agents.limits]` or `[agents.quota]` in `passless.extraConfig`:** yours replaces the whole table of the chart. The chart's own `[agents.limits]` now allows each session 2 sign-ins at the same moment, not 8.
+- **The Helm chart with `peers`:** old and new pods run side by side during the upgrade. A pod of 0.37.1 that restarts in that time may not start again, because it doesn't know the new settings. Its sessions end, and the upgrade goes on and replaces it. See [An update that is stuck](https://github.com/pando85/passless/blob/v0.38.0/docs/raa/high-availability.md#an-update-that-is-stuck)
+- **raa-gateway without the image:** upgrade `passless` first or together with it. The gateway starts `passless agent mcp` with an option that an older one doesn't know.
+- **raa-gateway with your own `[allowlist]`:** add `passless_list_sites` and `passless_sign_in` if your agents should have them. The default lists do.
+- **Programs that read the audit of agents:** they must accept two new kinds of records, `browser_lease.relay` and `quota.reached`, and schema version 14 (0.37.1 had 12).
+- **Tools that write the daemon's configuration file and reload it:** a profile that is missing in the file now loses its access at once. Before, the daemon refused such a file.
+
+### Added
+
+**For agents**
+
+- Tell an agent where it may sign in, where a person is asked first and where a rule refuses it, with the tool `passless_list_sites`. It says what the rules allow, not where you have a passkey. See [Where the agent may sign in](https://github.com/pando85/passless/blob/v0.38.0/docs/agents/browser-tools.md#where-the-agent-may-sign-in) (#858)
+- Open the page of a site and say what became of the sign-in, with the tool `passless_sign_in`: the passkey was used, it was refused and why, a person still has to answer, or the site did not ask for it. The page asks for the passkey as always, with the same rules, prompts and audit. See [Signing in with a result](https://github.com/pando85/passless/blob/v0.38.0/docs/agents/browser-tools.md#signing-in-with-a-result) (#858)
+- Both tools are on in RAA. On your own computer, add `--with-site-tools` to `passless agent mcp` (#858)
+- Record in the audit when an MCP server gets a browser in pipe mode (#858)
+
+**Changes without a restart**
+
+- Apply new rules by itself when the configuration file changes, with `reload_on_change` in `[agents]`. A file with a mistake changes nothing, and the log says why. See [Policy reload](https://github.com/pando85/passless/blob/v0.38.0/docs/agents/configuration.md#policy-reload) (#862)
+- raa-gateway: apply changed users and claim rules without a restart, with `reload_on_change`. Only the sessions of users who lose their access or get another profile end. With `unlock_store`, a user who gets a profile waits until the sessions of the one before have ended. See [Removing a user](https://github.com/pando85/passless/blob/v0.38.0/docs/raa/oidc.md#removing-a-user): deleting somebody from the list is not enough if a rule still matches their token (#862)
+- Helm chart: both are on. A `helm upgrade` that changes only rules, or blocks a user with the new `users[].blocked`, replaces no pod, and applies within about two minutes. `passless.reloadRules: false` turns it off. See [Changing the rules](https://github.com/pando85/passless/blob/v0.38.0/charts/passless-raa/README.md#changing-the-rules) (#862)
+- End the sessions of all profiles at once with `passless agent-admin principals revoke --all --confirm` (#862)
+
+**Limits for each user**
+
+- Limit how many sessions a user or token starts, with `max_session_starts_per_hour` in raa-gateway. A claim rule can set `max_sessions`, for fewer sessions at a time. See [Sessions](https://github.com/pando85/passless/blob/v0.38.0/tools/raa-gateway/README.md#sessions) (#862)
+- Limit what a user writes into the daemon's audit, with `audit_mib_per_day` in `[agents.quota]`, so that nobody can push out the records of the others. `passless agent-admin quota` shows who used how much. See [A quota for each user](https://github.com/pando85/passless/blob/v0.38.0/docs/agents/audit.md#a-quota-for-each-user) (#862)
+- Limit what a user's requests write into the audit file of raa-gateway, with `audit_mib_per_day` there. Over it nobody is refused, but the file only has how many there were. See [The audit trail](https://github.com/pando85/passless/blob/v0.38.0/docs/raa/security.md#the-audit-trail) (#862)
+
+**Metrics and alerts**
+
+- Show in the metrics the browsers and their memory, the volume of their profiles, both audits, used-up limits, and whether the last change of the configuration was applied. No label names a user or a site. See [Metrics](https://github.com/pando85/passless/blob/v0.38.0/docs/raa/metrics.md) (#862)
+- Helm chart: 19 alerts for the Prometheus operator, and a Grafana dashboard. Both are off by default. See [Alerts and a dashboard](https://github.com/pando85/passless/blob/v0.38.0/docs/raa/metrics.md#alerts-and-a-dashboard) (#862)
+
+### Changed
+
+- End only the sessions and browsers of the profiles that a policy reload changes. Before, any change ended all of them. Revoking a granted rule ends only those of its profile. An agent that uses the MCP server is told that the rules changed and that its pages are gone (#862)
+- Refuse to reload a file that the daemon could not start with, whatever part of it is wrong (#862)
+- Stop the sync of a profile too with `passless agent-admin profile disable`, until `profile enable` or a restart (#862)
+- When the disk is full, delete at most two of the oldest audit files within 24 hours. After that nothing is signed until there is space and the daemon was restarted, and its log says why (#862)
+
+### Fixed
+
+- Use the reloaded `max_session_ttl` for new sessions, and the reloaded settings such as `browser_command` for `passless agent-admin browser launch`. Before, both came from the file of the last start (#862)
+- Notice when `max_session_ttl = 3600` is removed from a profile (#862)
+
+### Documentation
+
+- Say what to do when an update of several pods is stuck. `helm rollback` was tried in a cluster. See [An update that is stuck](https://github.com/pando85/passless/blob/v0.38.0/docs/raa/high-availability.md#an-update-that-is-stuck) (#859)
+- Add the Security sections of 0.37.0 and 0.37.1 to the changelog (#859)
+
+### Testing
+
+- Try the sync from a user's computer to several pods before each release (#862)
+- End every software TPM with its test (#859)
+
 ## [v0.37.1](https://github.com/pando85/passless/tree/v0.37.1) - 2026-12-26
 
 This release keeps the daemon responsive when a browser or an agent's program misbehaves. Nothing in your configuration has to change.
