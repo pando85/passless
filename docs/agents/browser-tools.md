@@ -257,7 +257,10 @@ agent's principal session). While a call waits for you, the wrapper's other requ
 ### Where the agent may sign in
 
 With `--with-site-tools`, `agent mcp playwright` and `agent mcp chrome-devtools` get the tools `passless_list_sites` and `passless_sign_in`. The
-[MCP gateway](../../tools/raa-gateway/README.md) starts its sessions with them.
+[MCP gateway](../../tools/raa-gateway/README.md) starts its sessions with them. The RAA architecture page has a diagram of each,
+[of the list](../raa/architecture.md#where-may-i-sign-in) and [of a sign-in](../raa/architecture.md#a-sign-in-with-a-result). On
+your own computer it is the same without the container and the gateway, and a rule can ask you.
+
 `passless_list_sites` takes no arguments and answers with one text item:
 
 ```json

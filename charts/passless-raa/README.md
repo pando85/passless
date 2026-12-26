@@ -389,6 +389,11 @@ chart may end all sessions at each update instead of draining. Read the
 helm upgrade passless-raa oci://ghcr.io/pando85/helm-charts/passless-raa -n passless-raa --values values.yaml
 ```
 
+**To 0.38.0:** each user gets limits, 60 new sessions an hour after 20 in a row, and 8 MiB a day in the daemon's audit. A script
+that opens a session for each call can reach the first: raise it with `gateway.maxSessionStartsPerHour`. `[agents.limits]` or
+`[agents.quota]` in `passless.extraConfig` replaces the chart's own table. With `peers`, a pod of 0.37.1 that restarts during the
+upgrade may not start again, since it doesn't know the new settings. Its sessions end, and the upgrade goes on and replaces it.
+
 **To 0.37.0:** the daemon's audit log gets a limit of 512 MiB. If yours is larger, its oldest records are deleted at the
 first start: copy them first if you want to keep them, or set `audit.daemonMaxMib: 0`. 0.36.0 and older do not start with
 a log whose oldest records were deleted: before `helm rollback`,

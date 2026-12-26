@@ -197,7 +197,18 @@ default here too: with a higher value, a client that exited without `DELETE` fin
 
 **New sessions can be limited too,** with `max_session_starts_per_hour`: each costs a login to the user's store, a browser and
 lines in the audits. A token or user may start 20 in a row, then as many an hour as you say. All of a user's agents count
-together, and so does a start that fails or replaces a session. Sessions that are open go on. Over the limit:
+together, and so does a start that fails or replaces a session. Sessions that are open go on.
+
+```mermaid
+flowchart LR
+    s["a new session"] --> n{"does the user have<br/>a start left?"}
+    n -- yes --> ok["it starts"]
+    n -- no --> f{"did their last<br/>start fail?"}
+    f -- no --> r["429, with the time to wait"]
+    f -- yes --> u["503: clients try again<br/>by themselves"]
+```
+
+Over the limit:
 
 - **429** with `Retry-After`, and `start_limit` in the audit. An agent without sessions reads in how many seconds to try again.
 - **503** instead if the user's last start failed, for example while Vault was down: clients try again by themselves after 503,
